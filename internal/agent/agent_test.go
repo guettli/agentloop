@@ -18,12 +18,12 @@ func writeTemp(t *testing.T, name, content string) string {
 }
 
 func TestLoadConfig(t *testing.T) {
-	path := writeTemp(t, "acpx-config", "agent: claude\nargs: [--model, sonnet]\n")
+	path := writeTemp(t, "acpx-config", "agent: claude\nglobalArgs: [--json-strict]\nexecArgs: [--model, sonnet]\n")
 	c, err := LoadConfig(path)
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if c.Agent != "claude" || len(c.Args) != 2 {
+	if c.Agent != "claude" || len(c.GlobalArgs) != 1 || len(c.ExecArgs) != 2 {
 		t.Fatalf("got %+v", c)
 	}
 }
@@ -43,9 +43,12 @@ func TestLoadConfigMissingAgent(t *testing.T) {
 }
 
 func TestArgsOrder(t *testing.T) {
-	s := StartSpec{Config: &Config{Agent: "codex", Args: []string{"--model", "x"}}, PromptPath: "/p.md"}
+	s := StartSpec{
+		Config:     &Config{Agent: "codex", GlobalArgs: []string{"--json-strict"}, ExecArgs: []string{"--model", "x"}},
+		PromptPath: "/p.md",
+	}
 	got := strings.Join(s.args(), " ")
-	want := "codex --model x --format json --file /p.md"
+	want := "--json-strict --format json codex exec --model x --file /p.md"
 	if got != want {
 		t.Fatalf("args = %q, want %q", got, want)
 	}
@@ -102,7 +105,7 @@ func TestStartRunsDetachedStub(t *testing.T) {
 	}
 
 	out := waitForFile(t, outPath)
-	if !strings.Contains(out, "claude --format json --file "+promptPath) {
+	if !strings.Contains(out, "--format json claude exec --file "+promptPath) {
 		t.Errorf("output missing expected args: %s", out)
 	}
 	if !strings.Contains(out, `"pwd":"`+cloneDir) {

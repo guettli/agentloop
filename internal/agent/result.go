@@ -1,0 +1,93 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Result is the outcome of an agent run, parsed from acpx --format json output
+// (raw ACP JSON-RPC messages, one per line).
+type Result struct {
+	// Success is true when the stream ended with a result and no error.
+	Success bool
+
+	// StopReason is the terminal stop reason (e.g. "end_turn"), if any.
+	StopReason string
+
+	// ErrorMessage is set when the stream contained a JSON-RPC error.
+	ErrorMessage string
+
+	// Text is the concatenated assistant message text (the comment body).
+	Text string
+}
+
+// rpcMsg is the subset of an ACP JSON-RPC message we care about.
+type rpcMsg struct {
+	Method string `json:"method"`
+	Params struct {
+		SessionUpdate string `json:"sessionUpdate"`
+		Content       struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"params"`
+	Result *struct {
+		StopReason string `json:"stopReason"`
+	} `json:"result"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// ParseResult parses acpx --format json NDJSON output. A truncated or
+// result-less stream (e.g. the agent crashed) yields Success=false.
+func ParseResult(data []byte) Result {
+	var (
+		res       Result
+		text      strings.Builder
+		sawResult bool
+	)
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	// ACP messages (especially agent_message_chunk) can be large.
+	sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var m rpcMsg
+		if err := json.Unmarshal(line, &m); err != nil {
+			// A non-JSON line means a truncated/garbled stream; it cannot
+			// contribute a result, so the run is treated as unsuccessful.
+			continue
+		}
+		if m.Method == "session/update" &&
+			m.Params.SessionUpdate == "agent_message_chunk" &&
+			m.Params.Content.Type == "text" {
+			text.WriteString(m.Params.Content.Text)
+		}
+		if m.Result != nil {
+			sawResult = true
+			res.StopReason = m.Result.StopReason
+		}
+		if m.Error != nil {
+			res.ErrorMessage = m.Error.Message
+		}
+	}
+	res.Text = strings.TrimSpace(text.String())
+	res.Success = sawResult && res.ErrorMessage == ""
+	return res
+}
+
+// ReadResult reads and parses runDir/OutputFile.
+func ReadResult(runDir string) (Result, error) {
+	data, err := os.ReadFile(filepath.Join(runDir, OutputFile))
+	if err != nil {
+		return Result{}, err
+	}
+	return ParseResult(data), nil
+}
