@@ -5,6 +5,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -54,19 +55,28 @@ type Runner struct {
 
 // Run executes the loop once: ensure labels exist, then for each prompt finish
 // completed agents and start new ones.
+//
+// Errors are collected rather than fatal: one failing prompt (or one failing
+// issue within a prompt) must not prevent the others from being processed,
+// otherwise a single unresolvable error would block the whole loop forever. All
+// collected errors are joined and returned, so the caller still learns that
+// something failed (and the overall command exits non-zero).
 func (r *Runner) Run(ctx context.Context) error {
+	// A failure to ensure labels is still fatal for this loop: the label state
+	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
 		return fmt.Errorf("ensure labels: %w", err)
 	}
+	var errs []error
 	for _, p := range r.Loop.Prompts {
 		if err := r.finish(ctx, p); err != nil {
-			return fmt.Errorf("prompt %s finish: %w", p.Name, err)
+			errs = append(errs, fmt.Errorf("prompt %s finish: %w", p.Name, err))
 		}
 		if err := r.start(ctx, p); err != nil {
-			return fmt.Errorf("prompt %s start: %w", p.Name, err)
+			errs = append(errs, fmt.Errorf("prompt %s start: %w", p.Name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Runner) ensureLabels(ctx context.Context) error {
@@ -91,19 +101,23 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	// Process every issue; collect per-issue errors so one stuck issue does not
+	// block the rest.
+	var errs []error
 	for _, issue := range issues {
 		_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			continue
 		}
 		if live {
 			continue // agent still running
 		}
 		if err := r.finishOne(ctx, p, issue); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
@@ -169,23 +183,29 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	// Process every eligible issue; collect per-issue errors so one issue that
+	// fails to start does not block the rest. A failed start still consumed a
+	// concurrency slot (the issue was moved to ProcessingLabel, or its state is
+	// now uncertain), so count it as active.
+	var errs []error
 	for _, issue := range inputs {
 		if active >= p.Concurrency {
 			break
 		}
 		ok, err := r.eligible(issue)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			continue
 		}
 		if !ok {
 			continue
 		}
 		if err := r.startOne(ctx, p, issue); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 		active++
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Runner) eligible(issue forges.Issue) (bool, error) {

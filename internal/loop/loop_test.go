@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,13 +47,17 @@ type fakeTracker struct {
 	issues   map[int]*forges.Issue
 	comments map[int][]string
 	ensured  map[string]bool
+	// failComment[n] makes CreateComment for issue n return an error, used to
+	// simulate a per-issue failure that must not block other issues.
+	failComment map[int]bool
 }
 
 func newFake() *fakeTracker {
 	return &fakeTracker{
-		issues:   map[int]*forges.Issue{},
-		comments: map[int][]string{},
-		ensured:  map[string]bool{},
+		issues:      map[int]*forges.Issue{},
+		comments:    map[int][]string{},
+		ensured:     map[string]bool{},
+		failComment: map[int]bool{},
 	}
 }
 
@@ -100,6 +105,9 @@ func (f *fakeTracker) SetLabels(_ context.Context, number int, labels []string) 
 }
 
 func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) error {
+	if f.failComment[number] {
+		return fmt.Errorf("simulated comment failure for issue %d", number)
+	}
 	f.comments[number] = append(f.comments[number], body)
 	return nil
 }
@@ -307,6 +315,43 @@ func TestRunCrashWatchToSupervisor(t *testing.T) {
 	got := labelsOf(f, 1)
 	if !contains(got, SupervisorLabel) {
 		t.Fatalf("early crash should go to NeedSupervisor: %v", got)
+	}
+}
+
+// TestRunOneFailingIssueDoesNotBlockOthers verifies that a per-issue error in
+// the finish path is collected (so Run returns non-nil) but does not prevent
+// other issues from being processed.
+func TestRunOneFailingIssueDoesNotBlockOthers(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(2, "guettli", "open", "loop/plan-in-progress")
+	// Posting the success comment for issue 1 fails; issue 2 must still finish.
+	f.failComment[1] = true
+	r := newRunner(t, f, "")
+
+	for _, n := range []int{1, 2} {
+		if err := lock.Write(r.lockPath(n), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+			t.Fatal(err)
+		}
+		runDir, err := r.store(n).CreateRun(now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done ` + fmt.Sprint(n) + `"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+		if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Run must report the failure...
+	if err := r.Run(context.Background()); err == nil {
+		t.Fatal("Run should return an error when an issue fails")
+	}
+	// ...but issue 2 must have been processed despite issue 1's failure.
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-done") {
+		t.Fatalf("issue 2 should finish despite issue 1 failing: %v", got)
 	}
 }
 
