@@ -288,11 +288,18 @@ filters by author server-side; GitHub and Gitea ignore it.
 Development uses a nix flake dev shell and [Task](https://taskfile.dev):
 
 ```
-./run task check    # gofmt + go vet + go test
-./run task build    # build ./...
+./run task check          # gofmt + go vet + go test
+./run task build          # build ./...
+./run task install-acpx   # pnpm install --frozen-lockfile (materializes node_modules/.bin/acpx)
 ```
 
 (`./run` loads the flake via direnv; inside the shell you can call `task` directly.)
+
+acpx is pinned in `package.json` and `pnpm-lock.yaml`. `task install-acpx` (or
+`pnpm install --frozen-lockfile`) materializes it at `node_modules/.bin/acpx`,
+which is what agentloop launches — no global `npm install -g acpx` needed. To
+bump acpx, edit `package.json` and run `./run pnpm install` to refresh the
+lockfile, then commit both files.
 
 Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-tracked `loop/` config
 (with `plan` and `code` prompts) and the `loop-data/` runtime directory. A complete example is in
@@ -331,8 +338,10 @@ interval is safe.
 
 When agentloop runs from a nix flake dev shell (as here), cron's minimal environment lacks the
 flake tools and direnv. [contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made
-wrapper that reconstructs PATH, loads the flake and `.env` via `./run`, and logs each tick to
-`loop-data/cron.log`. Install it for a five-minute interval:
+wrapper that reconstructs PATH, loads the flake and `.env` via `./run`, runs
+`pnpm install --frozen-lockfile` so acpx matches the lockfile, prepends
+`./node_modules/.bin` to PATH, and logs each tick to `loop-data/cron.log`.
+Install it for a five-minute interval:
 
 ```
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
