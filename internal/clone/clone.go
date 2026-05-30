@@ -29,6 +29,12 @@ func Ensure(ctx context.Context, repoURL, headBranch, dir string) error {
 	return freshClone(ctx, repoURL, headBranch, dir)
 }
 
+// Remove deletes the clone directory. Removing a missing directory is not an
+// error. A re-trigger recreates the clone via Ensure's freshClone path.
+func Remove(dir string) error {
+	return os.RemoveAll(dir)
+}
+
 func freshClone(ctx context.Context, repoURL, headBranch, dir string) error {
 	empty, err := dirEmptyOrMissing(dir)
 	if err != nil {
