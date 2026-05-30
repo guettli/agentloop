@@ -9,3 +9,6 @@
 
 # Built binary (go build .)
 /agentloop
+
+# nix build output
+/result

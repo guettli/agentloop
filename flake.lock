@@ -18,6 +18,22 @@
         "type": "github"
       }
     },
+    "forge": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1779807352,
+        "narHash": "sha256-1Jod1u5SRTJFHCzQN9a8V7i6OQPmWfRFoT6cBA8c/mI=",
+        "owner": "git-pkgs",
+        "repo": "forge",
+        "rev": "d85cdfdec3cca430dac812f6d7f93aeec1c0a63a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "git-pkgs",
+        "repo": "forge",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1779971959,
@@ -37,6 +53,7 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "forge": "forge",
         "nixpkgs": "nixpkgs"
       }
     },
