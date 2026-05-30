@@ -239,7 +239,7 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	r := newRunner(t, f, "")
 
 	// Stale lock + a successful run output.
-	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, ExeName: "node"}); err != nil {
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
 	}
 	runDir, err := r.store(1).CreateRun(now())
@@ -272,7 +272,7 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/plan-in-progress")
 	r := newRunner(t, f, "")
 
-	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, ExeName: "node"}); err != nil {
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
 	}
 	runDir, err := r.store(1).CreateRun(now())
