@@ -249,7 +249,7 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}
 {"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
 `
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {

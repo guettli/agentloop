@@ -26,14 +26,21 @@ type Result struct {
 }
 
 // rpcMsg is the subset of an ACP JSON-RPC message we care about.
+//
+// A session/update notification nests the discriminated update under
+// params.update (params = {sessionId, update: {sessionUpdate, content, ...}}),
+// not directly under params — confirmed against acpx 0.10.0 /
+// claude-agent-acp 0.36.1 output.
 type rpcMsg struct {
 	Method string `json:"method"`
 	Params struct {
-		SessionUpdate string `json:"sessionUpdate"`
-		Content       struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
+		Update struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Content       struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"update"`
 	} `json:"params"`
 	Result *struct {
 		StopReason string `json:"stopReason"`
@@ -66,9 +73,9 @@ func ParseResult(data []byte) Result {
 			continue
 		}
 		if m.Method == "session/update" &&
-			m.Params.SessionUpdate == "agent_message_chunk" &&
-			m.Params.Content.Type == "text" {
-			text.WriteString(m.Params.Content.Text)
+			m.Params.Update.SessionUpdate == "agent_message_chunk" &&
+			m.Params.Update.Content.Type == "text" {
+			text.WriteString(m.Params.Update.Content.Text)
 		}
 		if m.Result != nil {
 			sawResult = true
