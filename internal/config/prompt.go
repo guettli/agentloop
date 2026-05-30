@@ -1,0 +1,160 @@
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Label namespace and reserved suffixes (see README "Label state machine").
+const (
+	// LabelNamespace prefixes every state label agentloop manages.
+	LabelNamespace = "loop/"
+
+	// InProgressSuffix and DoneSuffix derive the ProcessingLabel and
+	// OutputLabel from the InputLabel when they are not set explicitly.
+	InProgressSuffix = "-in-progress"
+	DoneSuffix       = "-done"
+)
+
+// DefaultConcurrency is the per-prompt concurrency when not set.
+const DefaultConcurrency = 1
+
+// Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
+// front-matter block followed by the markdown prompt body.
+type Prompt struct {
+	// Name is the file name without the .md extension.
+	Name string
+
+	// Path is the absolute path of the prompt file.
+	Path string
+
+	// InputLabel selects which issues get this prompt (e.g. "loop/plan").
+	InputLabel string
+
+	// ProcessingLabel is set while the agent runs. Defaults to
+	// InputLabel + InProgressSuffix.
+	ProcessingLabel string
+
+	// OutputLabel is set on success. Defaults to InputLabel + DoneSuffix.
+	OutputLabel string
+
+	// OpenOnly selects only open issues. Defaults to true.
+	OpenOnly bool
+
+	// Concurrency is the max number of agents for this prompt that may run at
+	// once. Defaults to DefaultConcurrency.
+	Concurrency int
+
+	// Body is the markdown prompt text (front-matter stripped).
+	Body string
+}
+
+// frontMatter is the strict schema of a prompt's YAML header.
+type frontMatter struct {
+	InputLabel      string `yaml:"inputLabel"`
+	ProcessingLabel string `yaml:"processingLabel"`
+	OutputLabel     string `yaml:"outputLabel"`
+	OpenOnly        *bool  `yaml:"openOnly"`
+	Concurrency     *int   `yaml:"concurrency"`
+}
+
+// LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
+// unknown fields are an error.
+func LoadPrompt(path string) (*Prompt, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	front, body, err := splitFrontMatter(content)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+
+	dec := yaml.NewDecoder(bytes.NewReader(front))
+	dec.KnownFields(true)
+	var fm frontMatter
+	if err := dec.Decode(&fm); err != nil {
+		return nil, fmt.Errorf("parse %s front-matter: %w", path, err)
+	}
+
+	p := &Prompt{
+		Name:            strings.TrimSuffix(filepath.Base(path), ".md"),
+		Path:            path,
+		InputLabel:      fm.InputLabel,
+		ProcessingLabel: fm.ProcessingLabel,
+		OutputLabel:     fm.OutputLabel,
+		OpenOnly:        true,
+		Concurrency:     DefaultConcurrency,
+		Body:            strings.TrimSpace(string(body)),
+	}
+	if fm.OpenOnly != nil {
+		p.OpenOnly = *fm.OpenOnly
+	}
+	if fm.Concurrency != nil {
+		p.Concurrency = *fm.Concurrency
+	}
+	p.applyDefaults()
+
+	if err := p.validate(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", path, err)
+	}
+	return p, nil
+}
+
+func (p *Prompt) applyDefaults() {
+	if p.ProcessingLabel == "" {
+		p.ProcessingLabel = p.InputLabel + InProgressSuffix
+	}
+	if p.OutputLabel == "" {
+		p.OutputLabel = p.InputLabel + DoneSuffix
+	}
+}
+
+func (p *Prompt) validate() error {
+	if p.InputLabel == "" {
+		return fmt.Errorf("inputLabel is required and must not be empty")
+	}
+	for _, l := range []struct{ kind, val string }{
+		{"inputLabel", p.InputLabel},
+		{"processingLabel", p.ProcessingLabel},
+		{"outputLabel", p.OutputLabel},
+	} {
+		if !strings.HasPrefix(l.val, LabelNamespace) {
+			return fmt.Errorf("%s %q must be in the %q namespace", l.kind, l.val, LabelNamespace)
+		}
+	}
+	if p.Concurrency < 1 {
+		return fmt.Errorf("concurrency must be >= 1, got %d", p.Concurrency)
+	}
+	if p.Body == "" {
+		return fmt.Errorf("prompt body must not be empty")
+	}
+	return nil
+}
+
+// splitFrontMatter separates a leading "---" delimited YAML block from the body.
+func splitFrontMatter(content []byte) (front, body []byte, err error) {
+	lines := bytes.Split(content, []byte("\n"))
+	if len(lines) == 0 || !isDelimiter(lines[0]) {
+		return nil, nil, fmt.Errorf("must start with a '---' front-matter delimiter")
+	}
+	for i := 1; i < len(lines); i++ {
+		if !isDelimiter(lines[i]) {
+			continue
+		}
+		front = bytes.Join(lines[1:i], []byte("\n"))
+		body = bytes.Join(lines[i+1:], []byte("\n"))
+		return front, body, nil
+	}
+	return nil, nil, fmt.Errorf("front-matter is not closed with '---'")
+}
+
+func isDelimiter(line []byte) bool {
+	return string(bytes.TrimRight(line, "\r")) == "---"
+}
