@@ -86,3 +86,23 @@ func TestEnsureNonEmptyNonRepoFails(t *testing.T) {
 		t.Fatal("expected error for non-empty non-repo dir")
 	}
 }
+
+func TestRemove(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "clone")
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(dir); err != nil {
+		t.Fatalf("Remove present: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("dir still exists after Remove (err=%v)", err)
+	}
+	// Removing a missing directory is not an error.
+	if err := Remove(dir); err != nil {
+		t.Fatalf("Remove missing: %v", err)
+	}
+}

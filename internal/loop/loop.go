@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -32,6 +33,14 @@ const (
 	metaSuffix        = ".meta"
 	defaultCrashWatch = 5 * time.Second
 	defaultCrashPoll  = 100 * time.Millisecond
+
+	// cleanupKeepRuns is how many of the most recent run directories to keep
+	// after a terminal transition, regardless of age (post-mortem history).
+	cleanupKeepRuns = 5
+	// cleanupRunMargin is added to meta.RateLimitWindow when pruning run dirs so
+	// the rate-limiter, which counts starts within RateLimitWindow, keeps seeing
+	// every relevant run after a prune.
+	cleanupRunMargin = 10 * time.Minute
 )
 
 // Runner processes one loop.
@@ -210,7 +219,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return err
 		}
 	}
-	return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel))
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+		return err
+	}
+	r.cleanup(issue.Number)
+	return nil
 }
 
 // fail moves an issue to NeedSupervisor: release the lock, post note, drop the
@@ -222,7 +235,25 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 			return err
 		}
 	}
-	return r.Tracker.SetLabels(ctx, issue.Number, withExtraLabel(issue, SupervisorLabel))
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withExtraLabel(issue, SupervisorLabel)); err != nil {
+		return err
+	}
+	r.cleanup(issue.Number)
+	return nil
+}
+
+// cleanup bounds disk usage after a terminal transition (success or failure):
+// remove the per-issue clone and prune old run directories. Errors are logged,
+// not returned — a cleanup failure must not flip a finished run's outcome. The
+// per-issue lock has already been released and the agent has exited by the time
+// cleanup runs, and the global lock guarantees no concurrent tick is cloning.
+func (r *Runner) cleanup(n int) {
+	if err := clone.Remove(r.cloneDir(n)); err != nil {
+		log.Printf("issue %d: remove clone: %v", n, err)
+	}
+	if err := r.store(n).PruneRuns(meta.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
+		log.Printf("issue %d: prune runs: %v", n, err)
+	}
 }
 
 func failNote(res agent.Result) string {

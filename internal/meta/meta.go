@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -128,6 +129,49 @@ func (s *Store) RunStarts() ([]time.Time, error) {
 		starts = append(starts, t)
 	}
 	return starts, nil
+}
+
+// PruneRuns deletes run directories to bound disk usage, keeping a run iff
+// EITHER it started within window before now (so rate-limit accounting over
+// RateLimitWindow stays correct when window > RateLimitWindow) OR it is among
+// the keepLatest most recent runs (for post-mortem debugging). Non-run entries
+// (key files, the lockfile) are never touched.
+func (s *Store) PruneRuns(window time.Duration, keepLatest int, now time.Time) error {
+	entries, err := os.ReadDir(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), runPrefix) {
+			names = append(names, e.Name())
+		}
+	}
+	// Run names sort chronologically, so the last keepLatest names are the most
+	// recent and are always kept.
+	sort.Strings(names)
+	cutoff := now.Add(-window)
+	keepFrom := len(names) - keepLatest
+	for i, name := range names {
+		if i >= keepFrom {
+			continue // among the keepLatest most recent
+		}
+		ts := strings.TrimSuffix(strings.TrimPrefix(name, runPrefix), "Z")
+		t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
+		if err != nil {
+			return fmt.Errorf("invalid run directory name %q: %w", name, err)
+		}
+		if t.After(cutoff) {
+			continue // within the retention window
+		}
+		if err := os.RemoveAll(filepath.Join(s.dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LatestRunDir returns the path of the most recent run directory. The bool is

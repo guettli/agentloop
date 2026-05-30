@@ -145,8 +145,18 @@ not block future cron ticks forever.
 When (re)using a clone directory: remove unknown / untracked files and reset to the configured
 head-branch (default "main"), so every agent starts from a clean, known state.
 
-Cleanup of old clone directories (to bound disk usage) is planned for later, not part of the
-current plan.
+Cleanup (to bound disk usage) runs when an issue reaches a terminal state for a tick — a successful
+finish (move to the `OutputLabel`) or a failure (move to `NeedSupervisor`):
+
+- The per-issue **clone directory** `loop-data/REPO/issues/NNNN/` is removed. It is *not* removed
+  while the agent is still running (per-issue lock live). A re-trigger (moving the issue back to the
+  `InputLabel`) recreates the clone on the next tick via `clone.Ensure`.
+- The per-issue **meta directory** `NNNN.meta/` is kept (small files: lock, k/v state, run history).
+- Old **run directories** `NNNN.meta/run-XXXX/` are pruned: a run is kept iff it started within the
+  rate-limit window (plus a margin) *or* it is among the most recent few runs (for post-mortem
+  debugging). This bounds disk on a frequently re-triggered issue.
+
+Cleanup failures are logged and never flip a finished run's outcome.
 
 # Concurrency and merge conflicts
 
@@ -227,7 +237,9 @@ Avoid continuous starting of agents. For one issue, do not start an agent more o
 per hour.
 
 The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
-pair), so the limit is enforced even though cron starts a fresh process on every tick.
+pair), so the limit is enforced even though cron starts a fresh process on every tick. Run-directory
+cleanup (see "Clone lifecycle") prunes with a margin larger than this one-hour window, so rate-limit
+accounting stays exact after a prune.
 
 # Failure handling
 

@@ -356,6 +356,41 @@ func TestRunOneFailingIssueDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
+// TestRunCleansCloneAfterFinish verifies that a successful finish removes the
+// per-issue clone directory (to bound disk) while keeping the recent run dir.
+func TestRunCleansCloneAfterFinish(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+
+	// Pretend a clone exists for this issue.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := os.Stat(r.cloneDir(1)); !os.IsNotExist(err) {
+		t.Fatalf("clone dir should be removed after finish (err=%v)", err)
+	}
+	// The just-finished run dir is recent, so it is kept.
+	if _, ok, _ := r.store(1).LatestRunDir(); !ok {
+		t.Fatal("recent run dir should be kept after cleanup")
+	}
+}
+
 func reviewPrompt() *config.Prompt {
 	return &config.Prompt{
 		Name:            "review",

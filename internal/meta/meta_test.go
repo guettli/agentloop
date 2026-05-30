@@ -117,3 +117,47 @@ func TestCreateRunRoundTripsTimestamp(t *testing.T) {
 		t.Errorf("round-trip = %v, want %v", starts[0], start)
 	}
 }
+
+func TestPruneRunsKeepsWindowAndLatest(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+
+	// 4 recent runs (within the last hour) and 4 old runs (~2h ago).
+	for i := 0; i < 4; i++ {
+		if _, err := s.CreateRun(now.Add(-time.Duration(i+1) * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := s.CreateRun(now.Add(-2*time.Hour - time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A non-run key file must survive pruning.
+	if err := s.Set("prompt", "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	// window = 70m keeps the 4 recent runs; keepLatest = 5 additionally keeps the
+	// single most recent of the old runs (the 5th-newest overall). So we expect
+	// 4 + 1 = 5 run dirs left, and the 3 oldest are pruned.
+	if err := s.PruneRuns(70*time.Minute, 5, now); err != nil {
+		t.Fatalf("PruneRuns: %v", err)
+	}
+	starts, err := s.RunStarts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(starts) != 5 {
+		t.Fatalf("after prune: %d run dirs, want 5", len(starts))
+	}
+	// The non-run key is untouched.
+	if v, ok, _ := s.Get("prompt"); !ok || v != "plan" {
+		t.Fatalf("prune must not touch key files: prompt = (%q, %v)", v, ok)
+	}
+	// Rate-limit accounting over RateLimitWindow is unchanged by pruning: the 4
+	// recent runs are all still counted.
+	if n, _ := s.StartsWithin(RateLimitWindow, now); n != 4 {
+		t.Fatalf("StartsWithin after prune = %d, want 4", n)
+	}
+}
