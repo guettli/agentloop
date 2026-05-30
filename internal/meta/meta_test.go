@@ -82,6 +82,27 @@ func TestRunStartsAndRateLimit(t *testing.T) {
 	}
 }
 
+func TestLatestRunDir(t *testing.T) {
+	s := newStore(t)
+	if _, ok, err := s.LatestRunDir(); err != nil || ok {
+		t.Fatalf("LatestRunDir empty = (_, %v, %v)", ok, err)
+	}
+	base := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		if _, err := s.CreateRun(base.Add(time.Duration(i) * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, ok, err := s.LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir = (_, %v, %v)", ok, err)
+	}
+	// latest start is base+2m
+	if want := "run-20260530T120200.000000000Z"; filepath.Base(dir) != want {
+		t.Errorf("latest = %s, want suffix %s", dir, want)
+	}
+}
+
 func TestCreateRunRoundTripsTimestamp(t *testing.T) {
 	s := newStore(t)
 	start := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
