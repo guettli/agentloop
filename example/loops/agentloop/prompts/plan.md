@@ -1,5 +1,7 @@
 ---
 inputLabel: loop/plan
+processingLabel: loop/plan-in-progress
+outputLabel: loop/plan-done
 concurrency: 3
 ---
 You are a planning agent.

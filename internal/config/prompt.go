@@ -15,8 +15,10 @@ const (
 	// LabelNamespace prefixes every state label agentloop manages.
 	LabelNamespace = "loop/"
 
-	// InProgressSuffix and DoneSuffix derive the ProcessingLabel and
-	// OutputLabel from the InputLabel when they are not set explicitly.
+	// InProgressSuffix and DoneSuffix are the recommended naming convention
+	// the init command uses to generate ProcessingLabel and OutputLabel for a
+	// new prompt. The parser does NOT derive labels: every prompt must declare
+	// all three explicitly.
 	InProgressSuffix = "-in-progress"
 	DoneSuffix       = "-done"
 )
@@ -99,7 +101,6 @@ func LoadPrompt(path string) (*Prompt, error) {
 	if fm.Concurrency != nil {
 		p.Concurrency = *fm.Concurrency
 	}
-	p.applyDefaults()
 
 	if err := p.validate(); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", path, err)
@@ -107,24 +108,18 @@ func LoadPrompt(path string) (*Prompt, error) {
 	return p, nil
 }
 
-func (p *Prompt) applyDefaults() {
-	if p.ProcessingLabel == "" {
-		p.ProcessingLabel = p.InputLabel + InProgressSuffix
-	}
-	if p.OutputLabel == "" {
-		p.OutputLabel = p.InputLabel + DoneSuffix
-	}
-}
-
+// validate requires all three labels explicitly: agentloop never derives label
+// names (see AGENTS.md "fail if something is missing"). The init command
+// generates the recommended names for new prompts.
 func (p *Prompt) validate() error {
-	if p.InputLabel == "" {
-		return fmt.Errorf("inputLabel is required and must not be empty")
-	}
 	for _, l := range []struct{ kind, val string }{
 		{"inputLabel", p.InputLabel},
 		{"processingLabel", p.ProcessingLabel},
 		{"outputLabel", p.OutputLabel},
 	} {
+		if l.val == "" {
+			return fmt.Errorf("%s is required and must not be empty", l.kind)
+		}
 		if !strings.HasPrefix(l.val, LabelNamespace) {
 			return fmt.Errorf("%s %q must be in the %q namespace", l.kind, l.val, LabelNamespace)
 		}

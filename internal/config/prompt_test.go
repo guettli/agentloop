@@ -17,9 +17,11 @@ func writePrompt(t *testing.T, name, content string) string {
 	return path
 }
 
-func TestLoadPromptDerivesLabels(t *testing.T) {
+func TestLoadPromptExplicitLabels(t *testing.T) {
 	path := writePrompt(t, "plan.md", `---
 inputLabel: loop/plan
+processingLabel: loop/plan-in-progress
+outputLabel: loop/plan-done
 ---
 Please plan issue {{number}}.
 `)
@@ -30,11 +32,8 @@ Please plan issue {{number}}.
 	if p.Name != "plan" {
 		t.Errorf("Name = %q", p.Name)
 	}
-	if p.ProcessingLabel != "loop/plan-in-progress" {
-		t.Errorf("ProcessingLabel = %q", p.ProcessingLabel)
-	}
-	if p.OutputLabel != "loop/plan-done" {
-		t.Errorf("OutputLabel = %q", p.OutputLabel)
+	if p.ProcessingLabel != "loop/plan-in-progress" || p.OutputLabel != "loop/plan-done" {
+		t.Errorf("labels = %q / %q", p.ProcessingLabel, p.OutputLabel)
 	}
 	if !p.OpenOnly {
 		t.Errorf("OpenOnly should default to true")
@@ -44,6 +43,21 @@ Please plan issue {{number}}.
 	}
 	if p.Body != "Please plan issue {{number}}." {
 		t.Errorf("Body = %q", p.Body)
+	}
+}
+
+func TestLoadPromptRequiresAllLabels(t *testing.T) {
+	cases := map[string]string{
+		"missing processingLabel": "---\ninputLabel: loop/plan\noutputLabel: loop/plan-done\n---\nb",
+		"missing outputLabel":     "---\ninputLabel: loop/plan\nprocessingLabel: loop/plan-in-progress\n---\nb",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadPrompt(writePrompt(t, "x.md", content))
+			if err == nil || !strings.Contains(err.Error(), "Label") {
+				t.Fatalf("expected a required-label error, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -112,6 +126,8 @@ body
 func TestLoadPromptEmptyBodyFails(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
 ---
 `)
 	_, err := LoadPrompt(path)
@@ -139,6 +155,8 @@ func TestLoadPromptUnclosedFrontMatterFails(t *testing.T) {
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
 concurrency: 0
 ---
 body
