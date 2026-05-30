@@ -15,3 +15,16 @@ These pull in opposite directions for the prompt front-matter:
 the word and I'll make all three required.
 
 > A:
+
+## 2. Where does the forge API token come from?
+
+forge needs an API token to create labels, move labels and post comments. The README/config
+do not say where it comes from. Storing tokens in config.yaml (committed) would be unsafe.
+
+**Proceeding with** an environment variable `AGENTLOOP_FORGE_TOKEN`, read once per agentloop
+invocation and passed to the forge client. Open points:
+- One token per invocation vs per-repo/per-domain tokens (if you run loops across multiple
+  forges needing different tokens).
+- Env var name.
+
+> A:
