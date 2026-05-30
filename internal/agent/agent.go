@@ -1,0 +1,158 @@
+// Package agent runs an agent for one issue via the acpx CLI.
+//
+// acpx is started detached (its own session, like nohup) so it keeps running
+// after the short-lived cron process exits. Its JSON output is captured to
+// run-XXXX/output.json; a later cron tick detects completion when the per-issue
+// lock goes stale and then parses that file (README "Loop", for-each-2).
+package agent
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+
+	"gopkg.in/yaml.v3"
+)
+
+// File names written inside a run directory (NNNN.meta/run-XXXX/).
+const (
+	PromptFile = "prompt.md"
+	OutputFile = "output.json"
+	StderrFile = "stderr"
+
+	// ExeName is the executable base name recorded in the per-issue lock.
+	ExeName = "acpx"
+
+	// OutputFormat is passed to acpx so output is machine-readable.
+	OutputFormat = "json"
+)
+
+// Config is the per-repo acpx-config file: which agent to run and extra flags.
+type Config struct {
+	// Agent is the acpx agent (first argument), e.g. "claude", "codex".
+	Agent string `yaml:"agent"`
+
+	// Args are extra flags passed to acpx before the agentloop-managed flags.
+	Args []string `yaml:"args"`
+}
+
+// LoadConfig reads and validates the acpx-config file. Parsing is strict:
+// unknown fields are an error.
+func LoadConfig(path string) (*Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if c.Agent == "" {
+		return nil, fmt.Errorf("invalid %s: agent is required", path)
+	}
+	return &c, nil
+}
+
+// Issue is the issue context passed to the agent in addition to the prompt.
+type Issue struct {
+	Number int
+	Title  string
+	URL    string
+	Body   string
+}
+
+// RenderPrompt combines the prompt instructions with the issue context.
+func RenderPrompt(instructions string, issue Issue) string {
+	return fmt.Sprintf("%s\n\n---\n\n# Issue #%d: %s\n\nURL: %s\n\n%s\n",
+		instructions, issue.Number, issue.Title, issue.URL, issue.Body)
+}
+
+// StartSpec describes one agent launch.
+type StartSpec struct {
+	// Bin is the acpx executable. Defaults to ExeName when empty.
+	Bin string
+
+	Config *Config
+
+	// CloneDir is the working directory for the agent (the issue's clone).
+	CloneDir string
+
+	// PromptPath is the rendered prompt file passed to acpx via --file.
+	PromptPath string
+
+	// OutputPath and StderrPath receive the agent's stdout and stderr.
+	OutputPath string
+	StderrPath string
+}
+
+// args builds the acpx argument vector.
+func (s StartSpec) args() []string {
+	args := []string{s.Config.Agent}
+	args = append(args, s.Config.Args...)
+	args = append(args, "--format", OutputFormat, "--file", s.PromptPath)
+	return args
+}
+
+// Start launches acpx detached and returns its PID. It does not wait for the
+// process: the caller records the PID in the per-issue lock and lets a later
+// cron tick detect completion.
+func Start(spec StartSpec) (int, error) {
+	if spec.Config == nil {
+		return 0, fmt.Errorf("agent: nil config")
+	}
+	bin := spec.Bin
+	if bin == "" {
+		bin = ExeName
+	}
+
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		return 0, err
+	}
+	defer stdin.Close()
+
+	out, err := os.Create(spec.OutputPath)
+	if err != nil {
+		return 0, err
+	}
+	defer out.Close()
+
+	errf, err := os.Create(spec.StderrPath)
+	if err != nil {
+		return 0, err
+	}
+	defer errf.Close()
+
+	cmd := exec.Command(bin, spec.args()...)
+	cmd.Dir = spec.CloneDir
+	cmd.Stdin = stdin
+	cmd.Stdout = out
+	cmd.Stderr = errf
+	// Setsid detaches the child into its own session so it survives the parent
+	// (the cron process) exiting.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("start %s: %w", bin, err)
+	}
+	pid := cmd.Process.Pid
+	// Release our handle so the kernel reparents the child to init on exit;
+	// we never Wait (we are about to exit too).
+	_ = cmd.Process.Release()
+	return pid, nil
+}
+
+// WritePrompt writes content to runDir/PromptFile and returns its path.
+func WritePrompt(runDir, content string) (string, error) {
+	path := filepath.Join(runDir, PromptFile)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
