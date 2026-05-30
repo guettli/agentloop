@@ -1,6 +1,9 @@
 .vscode
 /tmp
 .direnv
+
+# Local env vars loaded by direnv (dotenv_if_exists); never committed.
+.env
 # Operators keep their own loop/ in their deployment repo, and loop-data/ is
 # runtime state (clones, issue metadata). Neither belongs in this source repo;
 # the committed reference lives in example/.

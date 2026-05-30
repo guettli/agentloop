@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	forges "github.com/git-pkgs/forge"
 	gtforge "github.com/git-pkgs/forge/gitea"
@@ -41,8 +42,23 @@ type Tracker interface {
 }
 
 // builders is the canonical forge backend wiring (matches forge's own).
+//
+// RegisterDomain calls each builder with baseURL = "https://" + domain. For
+// public github.com that base must NOT be used: go-github treats any non-empty
+// base as a GitHub Enterprise host and rewrites requests to
+// "https://github.com/api/v3/...", which is not the public API
+// ("https://api.github.com/..."). The wrong endpoint makes every call look like
+// a 404 (GetLabel) or 422 (CreateLabel, mapped to "label already exists"). So we
+// special-case the public host to ghforge.New (default api.github.com base) and
+// only use NewWithBase for real Enterprise hosts. GitLab/Gitea already take a
+// baseURL and handle their public hosts correctly.
 var builders = forges.ForgeBuilders{
-	GitHub: ghforge.NewWithBase,
+	GitHub: func(baseURL, token string, hc *http.Client) forges.Forge {
+		if baseURL == "https://github.com" {
+			return ghforge.New(token, hc)
+		}
+		return ghforge.NewWithBase(baseURL, token, hc)
+	},
 	GitLab: glforge.New,
 	Gitea:  gtforge.New,
 }
