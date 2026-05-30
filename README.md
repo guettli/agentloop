@@ -1,9 +1,9 @@
 # Agent Loop
 
-Built upon giants:
+Built upon:
 
-- [Kubernetes](https://kubernetes.io/)
-- [ACPX](https://github.com/openclaw/acpx)
+- [forge](https://github.com/git-pkgs/forge) to access issue trackers (Github, Forgejo, ...)
+- [ACPX](https://github.com/openclaw/acpx) to access agents (Claude, Codex, Gemini, ...)
 
 
 
