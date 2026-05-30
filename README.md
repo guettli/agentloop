@@ -246,8 +246,7 @@ hand.
 This relies on forge being able to create labels, set labels on an issue, and post comments.
 Confirmed: forge supports all of these via its Go interface (`Labels().Create`,
 `Issues().Update{Labels}`, `Issues().CreateComment`) across GitHub/GitLab/Gitea/Bitbucket — no fork
-or CLI fallback needed. Details and two implementation caveats are in
-[forge-research.md](forge-research.md).
+or CLI fallback needed.
 
 The `loop/*` label "move" uses `Issues().Update` with the full label slice (forge replaces the whole
 set in one call). To avoid clobbering other labels, agentloop reads the issue's current labels first
@@ -305,5 +304,3 @@ wrapper that reconstructs PATH, loads the flake and `.env` via `./run`, and logs
 ```
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
-
-Open implementation questions are tracked in [questions.md](questions.md).
