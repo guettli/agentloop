@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writePrompt(t *testing.T, name, content string) string {
@@ -40,6 +41,9 @@ Please plan issue {{number}}.
 	}
 	if p.Concurrency != DefaultConcurrency {
 		t.Errorf("Concurrency = %d", p.Concurrency)
+	}
+	if p.Timeout != DefaultTimeout {
+		t.Errorf("Timeout = %s, want %s", p.Timeout, DefaultTimeout)
 	}
 	if p.Body != "Please plan issue {{number}}." {
 		t.Errorf("Body = %q", p.Body)
@@ -149,6 +153,53 @@ func TestLoadPromptUnclosedFrontMatterFails(t *testing.T) {
 	_, err := LoadPrompt(path)
 	if err == nil || !strings.Contains(err.Error(), "not closed") {
 		t.Fatalf("expected unclosed error, got: %v", err)
+	}
+}
+
+func TestLoadPromptExplicitTimeout(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
+timeout: 45m
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.Timeout != 45*time.Minute {
+		t.Errorf("Timeout = %s, want 45m", p.Timeout)
+	}
+}
+
+func TestLoadPromptBadTimeout(t *testing.T) {
+	cases := map[string]string{
+		"unparseable": `---
+inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
+timeout: forever
+---
+body
+`,
+		"non-positive": `---
+inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
+timeout: 0s
+---
+body
+`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadPrompt(writePrompt(t, "x.md", content))
+			if err == nil || !strings.Contains(err.Error(), "timeout") {
+				t.Fatalf("expected a timeout error, got: %v", err)
+			}
+		})
 	}
 }
 
