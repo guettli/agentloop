@@ -1,0 +1,15 @@
+version: "3"
+
+tasks:
+  _nix-check:
+    internal: true
+    run: once
+    preconditions:
+      - sh: test "${DIRENV_DIR#-}" = "{{.TASKFILE_DIR}}"
+        msg: "Not in nix dev shell. Run via: ./run task"
+
+  test:
+    desc: Run tests
+    deps: [_nix-check]
+    cmds:
+      ...
