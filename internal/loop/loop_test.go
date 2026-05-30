@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,6 +353,57 @@ func TestRunOneFailingIssueDoesNotBlockOthers(t *testing.T) {
 	// ...but issue 2 must have been processed despite issue 1's failure.
 	if got := labelsOf(f, 2); !contains(got, "loop/plan-done") {
 		t.Fatalf("issue 2 should finish despite issue 1 failing: %v", got)
+	}
+}
+
+func reviewPrompt() *config.Prompt {
+	return &config.Prompt{
+		Name:            "review",
+		InputLabel:      "loop/review",
+		ProcessingLabel: "loop/review-in-progress",
+		OutputLabel:     "loop/review-done",
+		OpenOnly:        true,
+		Concurrency:     1,
+		Body:            "do the review",
+	}
+}
+
+// TestRunQuarantinesMultipleLoopLabels verifies that an issue carrying more
+// than one loop/* label is moved to NeedSupervisor (all loop/* labels dropped,
+// a comment posted) and is not otherwise processed.
+func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
+	f := newFake()
+	// Two different prompts' input labels at once.
+	f.add(1, "guettli", "open", "loop/plan", "loop/review")
+	// Input label + this loop's own processing label.
+	f.add(2, "guettli", "open", "loop/plan", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPrompt(), reviewPrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	for _, n := range []int{1, 2} {
+		got := labelsOf(f, n)
+		if len(got) != 1 || got[0] != SupervisorLabel {
+			t.Fatalf("issue %d labels = %v, want [%s]", n, got, SupervisorLabel)
+		}
+		if len(f.comments[n]) != 1 {
+			t.Fatalf("issue %d comments = %v, want exactly one", n, f.comments[n])
+		}
+	}
+	// The issue-1 comment names both offending labels.
+	c := f.comments[1][0]
+	if !strings.Contains(c, "loop/plan") || !strings.Contains(c, "loop/review") {
+		t.Fatalf("issue 1 comment should name both labels: %q", c)
+	}
+	// No lock and no run dir for a quarantined issue.
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("quarantined issue should have no lock")
+	}
+	if _, ok, _ := r.store(1).LatestRunDir(); ok {
+		t.Fatal("quarantined issue should have no run dir")
 	}
 }
 
