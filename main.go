@@ -22,6 +22,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/tracker"
@@ -40,9 +41,36 @@ func main() {
 		return
 	}
 
+	// git credential-helper protocol: git invokes us as
+	// "agentloop git-credential <get|store|erase>". Resolve the token from the
+	// same source as forge (see internal/gitcred). Keep output to stdout clean.
+	if len(os.Args) > 1 && os.Args[1] == "git-credential" {
+		op := ""
+		if len(os.Args) > 2 {
+			op = os.Args[2]
+		}
+		if err := gitcred.Run(op, os.Stdin, os.Stdout); err != nil {
+			log.Fatalf("agentloop git-credential: %v", err)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		log.Fatalf("agentloop: %v", err)
 	}
+}
+
+// helperCmd is the credential.helper value installed into each clone. The
+// leading "!" tells git to run it as a shell command; the agentloop path is
+// single-quoted so a path with spaces still parses. Returns "" if the binary
+// path cannot be resolved (credential help is then disabled).
+func helperCmd() string {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Printf("cannot resolve agentloop path for git credential helper: %v", err)
+		return ""
+	}
+	return "!'" + exe + "' git-credential"
 }
 
 func run() error {
@@ -126,6 +154,7 @@ func runLoop(ctx context.Context, configDir, dataDir string) error {
 		Acpx:      acpxCfg,
 		Tracker:   tr,
 		IssuesDir: filepath.Join(dataDir, l.Name, "issues"),
+		HelperCmd: helperCmd(),
 	}
 	return r.Run(ctx)
 }

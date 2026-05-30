@@ -145,6 +145,18 @@ not block future cron ticks forever.
 When (re)using a clone directory: remove unknown / untracked files and reset to the configured
 head-branch (default "main"), so every agent starts from a clean, known state.
 
+After cloning, agentloop installs a per-clone `credential.helper` that calls back into agentloop
+(`agentloop git-credential`) to look up the forge token at push time — using the same resolution as
+forge (`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEA_TOKEN` / `BITBUCKET_TOKEN`, then `FORGE_TOKEN`, then
+`~/.config/forge/config`). This makes `git push` work non-interactively so a coding agent can open a
+PR. The literal token is never written to disk — only the helper invocation is stored in
+`.git/config` — so rotating the token needs no rewrite of any clone. If no token is found the helper
+emits nothing and the push fails fast rather than prompting (cron is non-interactive).
+
+SSH override: operators who prefer SSH can set a global rewrite, e.g.
+`git config --global url."git@github.com:".insteadOf https://github.com/`, and provide a key; the
+credential helper is then dormant.
+
 Cleanup (to bound disk usage) runs when an issue reaches a terminal state for a tick — a successful
 finish (move to the `OutputLabel`) or a failure (move to `NeedSupervisor`):
 
@@ -296,7 +308,9 @@ loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lo
 agentloop authenticates to the forge the same way the forge CLI does: a token from a
 domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN`,
 `BITBUCKET_TOKEN`), a `FORGE_TOKEN` fallback, or forge's `~/.config/forge/config`. The token must be
-able to create labels, set labels on issues and post comments.
+able to create labels, set labels on issues and post comments. For coding prompts that open PRs the
+token additionally needs push scope (`repo` / `write_repository` / equivalent); read-only access is
+enough for prompts that only plan or comment.
 
 Run it periodically from cron; each invocation processes one tick and exits:
 
