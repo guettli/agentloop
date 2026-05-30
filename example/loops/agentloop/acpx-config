@@ -1,0 +1,4 @@
+agent: claude
+# Optional acpx flags:
+# globalArgs: [--json-strict]   # acpx-global flags, placed before the agent
+# execArgs: [--model, sonnet]   # exec-scoped flags, placed after "exec"

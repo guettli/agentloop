@@ -1,3 +1,5 @@
 .vscode
 /tmp
 .direnv
+# Runtime state (clones, issue metadata). The committed example lives in example/.
+/loops

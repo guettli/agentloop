@@ -1,0 +1,6 @@
+repoURL: https://github.com/guettli/agentloop
+usernames:
+  - guettli
+exclusionLabels:
+  - NeedSupervisor
+headBranch: main
