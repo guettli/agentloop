@@ -228,6 +228,14 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	if err != nil {
 		return err
 	}
+	// acpx runs with its cwd set to the clone (CloneDir), so a relative prompt
+	// path would resolve against the clone and not be found. Pass an absolute
+	// path. The lock Match below must use the same string that appears in the
+	// agent's argv (/proc/pid/cmdline), so make it absolute here, once, for both.
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return err
+	}
 
 	pid, err := agent.Start(agent.StartSpec{
 		Bin:        r.Bin,
