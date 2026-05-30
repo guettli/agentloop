@@ -10,6 +10,17 @@ import (
 // sandbox. Linux default pid_max is 32768; this is well above it.
 const deadPID = 4000000
 
+func TestExeNameOfSelf(t *testing.T) {
+	self, _ := Self()
+	name, ok := ExeName(self.PID)
+	if !ok || name != self.ExeName {
+		t.Fatalf("ExeName(self) = (%q, %v), want %q", name, ok, self.ExeName)
+	}
+	if _, ok := ExeName(deadPID); ok {
+		t.Fatal("ExeName(deadPID) should be false")
+	}
+}
+
 func TestSelfIsLive(t *testing.T) {
 	self, err := Self()
 	if err != nil {

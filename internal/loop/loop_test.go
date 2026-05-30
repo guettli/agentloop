@@ -1,0 +1,321 @@
+package loop
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"testing"
+	"time"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
+)
+
+// initOrigin creates a local git repo with one commit on branch main and
+// returns its path, usable as a clone source.
+func initOrigin(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "origin")
+	runGit(t, "", "init", "-b", "main", dir)
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "init")
+	return dir
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// fakeTracker is an in-memory Tracker.
+type fakeTracker struct {
+	issues   map[int]*forges.Issue
+	comments map[int][]string
+	ensured  map[string]bool
+}
+
+func newFake() *fakeTracker {
+	return &fakeTracker{
+		issues:   map[int]*forges.Issue{},
+		comments: map[int][]string{},
+		ensured:  map[string]bool{},
+	}
+}
+
+func (f *fakeTracker) add(number int, author string, state string, labels ...string) {
+	f.issues[number] = &forges.Issue{
+		Number: number,
+		Title:  "T",
+		Body:   "B",
+		State:  state,
+		Author: forges.User{Login: author},
+		Labels: toLabels(labels),
+	}
+}
+
+func toLabels(names []string) []forges.Label {
+	out := make([]forges.Label, 0, len(names))
+	for _, n := range names {
+		out = append(out, forges.Label{Name: n})
+	}
+	return out
+}
+
+func (f *fakeTracker) ListIssuesByLabel(_ context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	var out []forges.Issue
+	for _, is := range f.issues {
+		if openOnly && is.State != "open" {
+			continue
+		}
+		if hasLabel(*is, label) {
+			out = append(out, *is)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
+func (f *fakeTracker) EnsureLabel(_ context.Context, name string) error {
+	f.ensured[name] = true
+	return nil
+}
+
+func (f *fakeTracker) SetLabels(_ context.Context, number int, labels []string) error {
+	f.issues[number].Labels = toLabels(labels)
+	return nil
+}
+
+func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) error {
+	f.comments[number] = append(f.comments[number], body)
+	return nil
+}
+
+// --- helpers ---
+
+const fixedNow = "2026-05-30T12:00:00Z"
+
+func now() time.Time {
+	t, _ := time.Parse(time.RFC3339, fixedNow)
+	return t
+}
+
+func planPrompt() *config.Prompt {
+	return &config.Prompt{
+		Name:            "plan",
+		InputLabel:      "loop/plan",
+		ProcessingLabel: "loop/plan-in-progress",
+		OutputLabel:     "loop/plan-done",
+		OpenOnly:        true,
+		Concurrency:     1,
+		Body:            "do the plan",
+	}
+}
+
+func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
+	t.Helper()
+	cfg := &config.Config{
+		RepoURL:    initOrigin(t),
+		Usernames:  []string{"guettli"},
+		HeadBranch: "main",
+	}
+	return &Runner{
+		Loop:       &config.Loop{Name: "r", Config: cfg, Prompts: []*config.Prompt{planPrompt()}},
+		Acpx:       &agent.Config{Agent: "claude"},
+		Tracker:    f,
+		IssuesDir:  filepath.Join(t.TempDir(), "issues"),
+		Now:        now,
+		Bin:        bin,
+		CrashWatch: 40 * time.Millisecond,
+		CrashPoll:  5 * time.Millisecond,
+	}
+}
+
+// stub writes a small acpx-like binary that runs cmd and returns its path.
+func stub(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "acpx")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func labelsOf(f *fakeTracker, n int) []string {
+	return labelNames(*f.issues[n])
+}
+
+func contains(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// --- tests ---
+
+func TestRunStartsAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-progress") || contains(got, "loop/plan") {
+		t.Fatalf("labels after start = %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("should not be NeedSupervisor: %v", got)
+	}
+	// Lock recorded and live (stub still sleeping).
+	if _, live, err := lock.IsHeldLive(r.lockPath(1)); err != nil || !live {
+		t.Fatalf("lock live = (%v, %v)", live, err)
+	}
+	// Run dir + prompt written.
+	runDir, ok, _ := r.store(1).LatestRunDir()
+	if !ok {
+		t.Fatal("no run dir created")
+	}
+	if _, err := os.Stat(filepath.Join(runDir, agent.PromptFile)); err != nil {
+		t.Fatalf("prompt not written: %v", err)
+	}
+}
+
+func TestRunSkipsDisallowedAuthor(t *testing.T) {
+	f := newFake()
+	f.add(1, "stranger", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("disallowed author should not be started: %v", got)
+	}
+}
+
+func TestRunRespectsConcurrency(t *testing.T) {
+	f := newFake()
+	// One issue already processing (fills concurrency 1), one waiting.
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(2, "guettli", "open", "loop/plan")
+	// Make #1 look like it has a live agent so finish() leaves it in place.
+	self, _ := lock.Self()
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+	if err := lock.Write(r.lockPath(1), self); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan") {
+		t.Fatalf("issue 2 should not start while concurrency is full: %v", got)
+	}
+}
+
+func TestRunFinishesSuccessfully(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+
+	// Stale lock + a successful run output.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, ExeName: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("labels after finish = %v", got)
+	}
+	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done" {
+		t.Fatalf("comment = %v", f.comments[1])
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("lock should be released after finish")
+	}
+}
+
+func TestRunFailureGoesToSupervisor(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, ExeName: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("failed issue should be NeedSupervisor: %v", got)
+	}
+}
+
+func TestRunCrashWatchToSupervisor(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "exit 1"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("early crash should go to NeedSupervisor: %v", got)
+	}
+}
+
+func TestEnsureLabelsCreatesAll(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	if err := r.ensureLabels(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []string{SupervisorLabel, "loop/plan", "loop/plan-in-progress", "loop/plan-done"} {
+		if !f.ensured[l] {
+			t.Errorf("label %q not ensured", l)
+		}
+	}
+}

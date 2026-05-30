@@ -48,6 +48,13 @@ func Live(info Info) bool {
 	return name == info.ExeName
 }
 
+// ExeName returns the executable base name of a running process, or false if
+// the process does not exist. Callers record this at start time so a later
+// liveness check can detect a recycled PID (different executable).
+func ExeName(pid int) (string, bool) {
+	return procExeName(pid)
+}
+
 // procExeName returns the executable base name of a running process, or false
 // if the process does not exist (or is not inspectable).
 func procExeName(pid int) (string, bool) {
