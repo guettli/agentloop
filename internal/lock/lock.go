@@ -1,10 +1,14 @@
-// Package lock implements the PID + executable-name lockfiles described in
-// README "Locking and crash recovery".
+// Package lock implements the PID-based lockfiles described in README
+// "Locking and crash recovery".
 //
-// A lock records the PID and executable base name of the owning process. It is
-// considered stale (and may be reclaimed) when no process with that PID exists,
-// or the process with that PID has a different executable name (the PID was
-// recycled). This makes a kill -9 or crash recoverable on the next cron tick.
+// A lock records the owner PID and a Match string expected to appear in that
+// process's command line (/proc/<pid>/cmdline). It is considered stale (and may
+// be reclaimed) when no process with that PID exists, or the process with that
+// PID has a command line that does not contain Match (the PID was recycled by
+// an unrelated process). Using a command-line substring — for the per-issue
+// agent lock, the unique run prompt path — avoids false "still alive" results
+// that a bare PID check would give after recycling, and works even though acpx
+// is an interpreted CLI (the process is "node", not "acpx").
 //
 // The implementation is Linux-specific (it reads /proc), matching the
 // documented deployment target.
@@ -22,50 +26,43 @@ import (
 
 // Info identifies the process that owns a lock.
 type Info struct {
-	PID     int    `json:"pid"`
-	ExeName string `json:"exeName"`
+	PID int `json:"pid"`
+	// Match is a substring expected in the owner's /proc/<pid>/cmdline.
+	Match string `json:"match"`
 }
 
-// Self returns the Info for the current process.
+// Self returns the Info for the current process, matching on its executable
+// base name (used by the global lock).
 func Self() (Info, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{PID: os.Getpid(), ExeName: filepath.Base(exe)}, nil
+	return Info{PID: os.Getpid(), Match: filepath.Base(exe)}, nil
 }
 
-// Live reports whether the process described by info is currently running with
-// the expected executable name.
+// Live reports whether the process described by info is currently running and
+// its command line still contains info.Match.
 func Live(info Info) bool {
-	if info.PID <= 0 {
+	if info.PID <= 0 || info.Match == "" {
 		return false
 	}
-	name, ok := procExeName(info.PID)
+	cmdline, ok := procCmdline(info.PID)
 	if !ok {
 		return false
 	}
-	return name == info.ExeName
+	return strings.Contains(cmdline, info.Match)
 }
 
-// ExeName returns the executable base name of a running process, or false if
-// the process does not exist. Callers record this at start time so a later
-// liveness check can detect a recycled PID (different executable).
-func ExeName(pid int) (string, bool) {
-	return procExeName(pid)
-}
-
-// procExeName returns the executable base name of a running process, or false
-// if the process does not exist (or is not inspectable).
-func procExeName(pid int) (string, bool) {
-	target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+// procCmdline returns the command line of a running process as a space-joined
+// string, or false if the process does not exist.
+func procCmdline(pid int) (string, bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil {
 		return "", false
 	}
-	// A running process whose binary was replaced/removed shows a
-	// " (deleted)" suffix; strip it before comparing.
-	target = strings.TrimSuffix(target, " (deleted)")
-	return filepath.Base(target), true
+	// /proc/<pid>/cmdline is NUL-separated argv.
+	return strings.ReplaceAll(string(b), "\x00", " "), true
 }
 
 // Read returns the lock Info at path. The bool is false if no lockfile exists.

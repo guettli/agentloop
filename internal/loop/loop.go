@@ -241,14 +241,13 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 
-	// Record the observed executable name of the started process so a later
-	// liveness check can detect a recycled PID. acpx is often an interpreted
-	// CLI, so this is the interpreter (e.g. "node"), not literally "acpx".
-	exeName, ok := lock.ExeName(pid)
-	if !ok {
+	// The lock matches on the unique prompt path, which appears in the agent
+	// process's command line (acpx ... --file <promptPath>). This identifies
+	// exactly this run, so a recycled PID cannot look "still alive".
+	info := lock.Info{PID: pid, Match: promptPath}
+	if !lock.Live(info) {
 		return r.fail(ctx, issue, "agentloop: the agent exited immediately on start.")
 	}
-	info := lock.Info{PID: pid, ExeName: exeName}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}

@@ -10,17 +10,6 @@ import (
 // sandbox. Linux default pid_max is 32768; this is well above it.
 const deadPID = 4000000
 
-func TestExeNameOfSelf(t *testing.T) {
-	self, _ := Self()
-	name, ok := ExeName(self.PID)
-	if !ok || name != self.ExeName {
-		t.Fatalf("ExeName(self) = (%q, %v), want %q", name, ok, self.ExeName)
-	}
-	if _, ok := ExeName(deadPID); ok {
-		t.Fatal("ExeName(deadPID) should be false")
-	}
-}
-
 func TestSelfIsLive(t *testing.T) {
 	self, err := Self()
 	if err != nil {
@@ -32,19 +21,22 @@ func TestSelfIsLive(t *testing.T) {
 }
 
 func TestLiveFalseForDeadPID(t *testing.T) {
-	if Live(Info{PID: deadPID, ExeName: "whatever"}) {
+	if Live(Info{PID: deadPID, Match: "whatever"}) {
 		t.Fatal("dead PID should not be Live")
 	}
-	if Live(Info{PID: 0, ExeName: "x"}) {
+	if Live(Info{PID: 0, Match: "x"}) {
 		t.Fatal("PID 0 should not be Live")
+	}
+	if Live(Info{PID: 1, Match: ""}) {
+		t.Fatal("empty Match should not be Live")
 	}
 }
 
-func TestLiveFalseForWrongExeName(t *testing.T) {
+func TestLiveFalseForUnmatchedCmdline(t *testing.T) {
 	self, _ := Self()
-	self.ExeName = "definitely-not-the-test-binary"
+	self.Match = "definitely-not-in-our-cmdline-xyz"
 	if Live(self) {
-		t.Fatal("matching PID but wrong exe name should not be Live")
+		t.Fatal("matching PID but unmatched cmdline should not be Live")
 	}
 }
 
@@ -53,7 +45,7 @@ func TestReadWriteRoundTrip(t *testing.T) {
 	if _, ok, err := Read(path); err != nil || ok {
 		t.Fatalf("Read missing = (_, %v, %v)", ok, err)
 	}
-	want := Info{PID: 1234, ExeName: "acpx"}
+	want := Info{PID: 1234, Match: "acpx"}
 	if err := Write(path, want); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -81,7 +73,7 @@ func TestTryAcquireFreeThenHeld(t *testing.T) {
 func TestTryAcquireReclaimsStale(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "global.lock")
 	// Pre-populate with a dead owner.
-	if err := Write(path, Info{PID: deadPID, ExeName: "agentloop"}); err != nil {
+	if err := Write(path, Info{PID: deadPID, Match: "agentloop"}); err != nil {
 		t.Fatal(err)
 	}
 	self, _ := Self()
@@ -97,7 +89,7 @@ func TestTryAcquireReclaimsStale(t *testing.T) {
 
 func TestReleaseIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
-	_ = Write(path, Info{PID: 1, ExeName: "x"})
+	_ = Write(path, Info{PID: 1, Match: "x"})
 	if err := Release(path); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
