@@ -130,6 +130,32 @@ func (s *Store) RunStarts() ([]time.Time, error) {
 	return starts, nil
 }
 
+// LatestRunDir returns the path of the most recent run directory. The bool is
+// false when there are no runs. Run directory names sort chronologically, so
+// the lexical maximum is the latest.
+func (s *Store) LatestRunDir() (string, bool, error) {
+	entries, err := os.ReadDir(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	latest := ""
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), runPrefix) {
+			continue
+		}
+		if e.Name() > latest {
+			latest = e.Name()
+		}
+	}
+	if latest == "" {
+		return "", false, nil
+	}
+	return filepath.Join(s.dir, latest), true, nil
+}
+
 // StartsWithin counts run starts that happened within window before now.
 func (s *Store) StartsWithin(window time.Duration, now time.Time) (int, error) {
 	starts, err := s.RunStarts()
