@@ -30,6 +30,14 @@ const globalLockFile = "agentloop.lock"
 
 func main() {
 	log.SetFlags(0)
+
+	if len(os.Args) > 1 && os.Args[1] == "init" {
+		if err := runInit(os.Args[2:]); err != nil {
+			log.Fatalf("agentloop init: %v", err)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		log.Fatalf("agentloop: %v", err)
 	}
