@@ -8,8 +8,40 @@ tasks:
       - sh: test "${DIRENV_DIR#-}" = "{{.TASKFILE_DIR}}"
         msg: "Not in nix dev shell. Run via: ./run task"
 
+  tidy:
+    desc: Tidy go.mod / go.sum
+    deps: [_nix-check]
+    cmds:
+      - go mod tidy
+
+  fmt:
+    desc: Format Go code
+    deps: [_nix-check]
+    cmds:
+      - gofmt -w .
+
+  vet:
+    desc: Run go vet
+    deps: [_nix-check]
+    cmds:
+      - go vet ./...
+
+  build:
+    desc: Build all packages
+    deps: [_nix-check]
+    cmds:
+      - go build ./...
+
   test:
     desc: Run tests
     deps: [_nix-check]
     cmds:
-      ...
+      - go test ./...
+
+  check:
+    desc: Format, vet and test
+    deps: [_nix-check]
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: test
