@@ -41,6 +41,8 @@
             markdownlint-cli
             ripgrep
             go-task # Task runner: run `task` to build everything
+            nodejs # acpx runtime (acpx is a Node CLI)
+            pnpm # installs acpx into node_modules/ from pnpm-lock.yaml
           ];
         };
       }
