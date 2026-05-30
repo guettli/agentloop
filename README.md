@@ -238,3 +238,42 @@ and changes only the `loop/*` one.
 
 Note: the Usernames allowlist must be filtered client-side (on the issue author) — only GitLab
 filters by author server-side; GitHub and Gitea ignore it.
+
+# Running
+
+Development uses a nix flake dev shell and [Task](https://taskfile.dev):
+
+```
+./run task check    # gofmt + go vet + go test
+./run task build    # build ./...
+```
+
+(`./run` loads the flake via direnv; inside the shell you can call `task` directly.)
+
+Configuration lives under a loops directory, one sub-directory per repository. A complete example
+is in [example/loops/](example/loops/):
+
+```
+loops/
+  agentloop/
+    config.yaml              # repoURL, usernames, exclusionLabels, headBranch
+    acpx-config              # agent (claude/codex/...), optional globalArgs/execArgs
+    prompts/
+      plan.md                # front-matter: inputLabel, concurrency, ...
+      code.md
+    issues/                  # created at runtime: per-issue clones + NNNN.meta/
+```
+
+agentloop needs a forge API token in the `AGENTLOOP_FORGE_TOKEN` environment variable (it must be
+able to create labels, set labels on issues and post comments).
+
+Run it periodically from cron; each invocation processes one tick and exits:
+
+```
+* * * * * AGENTLOOP_FORGE_TOKEN=... cd /home/agentloop && go run github.com/guettli/agentloop -loops loops
+```
+
+The global lock in `loops/agentloop.lock` ensures overlapping invocations exit immediately, so a
+short cron interval is safe.
+
+Open implementation questions are tracked in [questions.md](questions.md).
