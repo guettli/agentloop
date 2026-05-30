@@ -1,5 +1,7 @@
 ---
 inputLabel: loop/code
+processingLabel: loop/code-in-progress
+outputLabel: loop/code-done
 ---
 You are a coding agent working inside a clean checkout of this repository.
 
