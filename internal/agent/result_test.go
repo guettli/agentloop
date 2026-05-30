@@ -59,3 +59,45 @@ func TestParseResultEmpty(t *testing.T) {
 		t.Errorf("empty parse = %+v", r)
 	}
 }
+
+// TestParseResultInitOnly is the issue #2 reproduction: the stream initializes
+// and opens a session (both responses carry a top-level `result`), emits one
+// chunk, then stops with no terminal session/prompt result. The init/session
+// results must NOT be mistaken for the prompt result.
+func TestParseResultInitOnly(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial work"}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Success {
+		t.Errorf("Success should be false when only init/session results were seen (%+v)", r)
+	}
+	if r.StopReason != "" {
+		t.Errorf("StopReason = %q, want empty", r.StopReason)
+	}
+	if r.Text != "partial work" {
+		t.Errorf("Text = %q, want %q", r.Text, "partial work")
+	}
+}
+
+// TestParseResultInitThenSuccess is the happy path: init and session/new
+// results precede the real session/prompt result. Success is keyed on the
+// prompt result's stopReason, not on the earlier setup results.
+func TestParseResultInitThenSuccess(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.StopReason != "end_turn" {
+		t.Errorf("StopReason = %q, want end_turn", r.StopReason)
+	}
+	if r.Text != "done" {
+		t.Errorf("Text = %q, want %q", r.Text, "done")
+	}
+}

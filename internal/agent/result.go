@@ -77,7 +77,13 @@ func ParseResult(data []byte) Result {
 			m.Params.Update.Content.Type == "text" {
 			text.WriteString(m.Params.Update.Content.Text)
 		}
-		if m.Result != nil {
+		// Only the terminal session/prompt result counts as success. The
+		// initialize (id:0) and session/new (id:1) responses also carry a
+		// top-level `result`, but only the prompt result carries a stopReason
+		// (e.g. "end_turn"). Keying on a non-empty stopReason avoids reporting a
+		// run that crashed after session setup but before the prompt finished as
+		// successful. See issue #2.
+		if m.Result != nil && m.Result.StopReason != "" {
 			sawResult = true
 			res.StopReason = m.Result.StopReason
 		}
