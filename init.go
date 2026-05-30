@@ -78,9 +78,13 @@ headBranch: main
 
 func acpxConfig() string {
 	return `agent: claude
-# Optional acpx flags:
-# globalArgs: [--json-strict]   # acpx-global flags, placed before the agent
-# execArgs: [--model, sonnet]   # exec-scoped flags, placed after "exec"
+# The agent runs non-interactively (no TTY), so permission prompts have no one
+# to answer them and default to "deny" — the agent then cannot run any tool.
+# --approve-all auto-approves tool requests so the agent can actually work.
+globalArgs: [--approve-all]
+# Other optional acpx flags:
+# globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
+# execArgs: [--model, sonnet]                   # exec-scoped flags, after "exec"
 `
 }
 
