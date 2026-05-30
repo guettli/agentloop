@@ -8,59 +8,233 @@ Uses:
 - [ACPX](https://github.com/openclaw/acpx) to access agents (Claude, Codex, Gemini, ...)
 - Golang
 
-We recommend to run AgentLoop in a seperate user account.
+We recommend to run AgentLoop in a separate user account.
 
 Structure:
 
 - loops/REPO-NAME/config.yaml
+- loops/REPO-NAME/acpx-config (per-repo acpx config: selects the agent — claude/codex/gemini — and its flags)
 - loops/REPO-NAME/issues/NNNN
+- loops/REPO-NAME/issues/NNNN.meta/
+- loops/REPO-NAME/issues/NNNN.meta/run-XXXX/
 - loops/REPO-NAME/prompts/some-name.md
 
 loops/REPO-NAME/config.yaml:
 
-- Configures the repo-repo URL (like https://github.com/guettli/agentloop)
+- Configures the repo URL (like https://github.com/guettli/agentloop)
 - Configures a global issue selector. Required: Usernames, otherwise everybody could give
   instructions to agents by creating issues!
+- Global issue exclusion Labels. For example NeedSupervisor
+- Name of head-branch. Defaults to "main".
 
 loops/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
   clone for solving issue 1234
 
+loops/REPO-NAME/issues/NNNN.meta/:
+- Sibling metadata directory for issue NNNN (NOT inside the clone, so it survives clone cleanup).
+- One file per key-value pair. Used to persist state across cron ticks (each tick is a fresh
+  process), for example the rate-limit start timestamps and the per-issue agent lock.
+
+loops/REPO-NAME/issues/NNNN.meta/run-XXXX/:
+- One sub-directory per agent run. XXXX is a timestamp (the run start time), so runs sort
+  chronologically and never collide.
+- acpx is invoked with `--format json`; its output is written to run-XXXX/output.json.
+- Finish and success/failure are read from that JSON (not from a separate exit-code file).
+
 loops/REPO-NAME/prompts/some-name.md:
 - Markdown prompt for agent.
-- InputLabelSelector: At the top is a declaration which defines which issues get this prompt. Must not be empty.
-- ProcessingLabels: Labels which are set during processing
-- OutputLabels: Labels which are set when the process is done.
+- Each prompt declares three labels, all in the `loop/` namespace:
+  - InputLabel: selects which issues get this prompt (e.g. `loop/plan`). Must not be empty.
+    This is the label a human adds to an issue to request the prompt.
+  - ProcessingLabel: set while the agent runs (e.g. `loop/plan-in-progress`).
+  - OutputLabel: set when the agent finished successfully (e.g. `loop/plan-done`).
+- The recommended naming pattern is `loop/<prompt>` for the InputLabel, with the reserved suffixes
+  `-in-progress` and `-done` for the other two. These are only recommendations: the three label
+  names are configurable per prompt. The example below uses `plan` and `code`.
+- An issue carries at most ONE `loop/*` label at a time — that single label is the issue's state.
+  Transitions are moves (see "Label state machine" below).
 - By default only open issues are selected. Can be overwritten.
-- New labels: When an agent gets this issue, the list of new labels.
-- Concurrency level can be defined. By default 1.
+- Concurrency level can be defined. By default 1. This is **per prompt**: the maximum number of
+  agents triggered by this prompt that may run at once. It is enforced by counting the issues
+  currently in this prompt's ProcessingLabel. Example: planning prompts (which create no PRs) can
+  run concurrently (>1); coding prompts should stay at 1 so agents do not produce conflicting PRs /
+  merge conflicts.
 
 # Loop
 
 Every N minutes a Cron Job (`crontab -e` on Linux) executes `go run github.com/guettli/agentloop`.
 
-It checks if there is still one agentloop running (lock in ./loops). If yes, then terminates.
+It checks if there is still one agentloop running (global lock in ./loops). If yes, then terminates.
 
 for every loops/*/config.yaml file it starts a goroutine.
 
 For each config:
 
-for-each-1: Check if there are matching (open) issues. If yes, then check that no agent is active
-for that issue (should not happen in the happy-path). then ensure clone in
-loops/REPO-NAME/issues/NNNN exists and is on main. The directory might already exist. Set
-ProcessingLabels. Start `acpx` with the prompt.
+for-each-0 (reconcile): The set of running agents and the set of issues carrying a ProcessingLabel
+(`loop/<prompt>-in-progress`) can drift out of sync (a crashed agent leaves a stale label; a label
+removed by hand leaves an orphan agent). agentloop reconciles this on **every** invocation before
+doing anything else:
+- An issue in ProcessingLabel whose per-issue lock is stale (PID gone) is treated by for-each-2
+  (finished, or failed → `NeedSupervisor`).
+- A running agent whose issue no longer carries the matching ProcessingLabel is flagged
+  (`NeedSupervisor`) — state was tampered with.
+This makes the per-prompt concurrency count (number of issues in ProcessingLabel) trustworthy.
 
-for-each-2: Check if agents are finished. If "yes", then set OutputLabels.
+for-each-1: Check if there are matching (open) issues (carrying the prompt's InputLabel). If yes,
+then check that the prompt's concurrency limit is not reached and that no agent is active for that
+issue (should not happen in the happy-path). then ensure clone in loops/REPO-NAME/issues/NNNN exists
+and is on the configured head-branch. The directory might already exist. Move the issue to the
+ProcessingLabel (remove the InputLabel, add the ProcessingLabel). Start `acpx` via `nohup` (so the
+agent keeps running after the loop process exits):
+
+- The agent and its flags come from the per-repo acpx-config file.
+- The prompt comes from the prompt file (`--file`); the issue title, body, number and URL are
+  passed to the agent in addition to the prompt.
+- `--format json` is used; output is written to loops/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
+
+After starting, watch the subprocess for 5 seconds. If it crashes within that window, remove the
+ProcessingLabel and set the `NeedSupervisor` label so a human can look at it.
+
+for-each-2: Check if agents are finished. An agent is finished when its per-issue lock is stale
+(the acpx PID is gone) — only then is the run-XXXX/output.json complete and safe to parse (reading it
+while the agent is still running could yield partial JSON). If finished and successful, add the
+agent's final output (markdown) as a comment to the issue and move it to the OutputLabel (remove the
+ProcessingLabel, add the OutputLabel). If it failed, remove the ProcessingLabel and add
+`NeedSupervisor` instead.
+
+The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
+prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
+is only the comment.
+
+The agent only ever reads the issue **description** (title + body), never comments. This keeps the
+trust boundary at the issue author: a non-allowlisted user cannot inject instructions by commenting.
+
+# Locking and crash recovery
+
+There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** and
+the **executable name** of the owning process.
+
+- Global lock (in ./loops): ensures only one agentloop runs at a time.
+- Per-issue agent lock (in loops/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
+  issue" check. The lockfile records the `acpx` PID and exe-name.
+
+A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, or the
+process with that PID does not have the expected executable name (PID was recycled). This way a
+`kill -9` or crash does not block future cron ticks forever.
+
+# Clone lifecycle
+
+When (re)using a clone directory: remove unknown / untracked files and reset to the configured
+head-branch (default "main"), so every agent starts from a clean, known state.
+
+Cleanup of old clone directories (to bound disk usage) is planned for later, not part of the
+current plan.
+
+# Concurrency and merge conflicts
+
+agentloop does not try to prevent merge conflicts for you — it gives you the knobs and you decide.
+
+Per-prompt concurrency only serializes agents *within one prompt*. Two different coding prompts (or
+the same prompt across repos) can still run agents at the same time and open PRs against the same
+head-branch, which can conflict. Also, while a coding agent works in its clone the head-branch may
+move (another PR merges), so the clone can be behind by the time the PR is opened.
+
+It is up to the user to configure this sensibly, for example:
+- Keep coding prompts at concurrency 1, and avoid having several coding prompts active at once if
+  they touch overlapping code.
+- Accept that the agent's PR may need a rebase, and let normal PR review / CI catch conflicts.
+
+# Label state machine
+
+Every issue handled by agentloop carries at most ONE `loop/*` label at a time. That single label is
+the issue's state. agentloop moves it through the states:
+
+```
+loop/plan              (InputLabel — issue is selected, waiting for an agent)
+   │  agent starts → move
+loop/plan-in-progress  (ProcessingLabel — an agent is working)
+   │  success → move                     │  failure → move
+loop/plan-done         (OutputLabel)     │  (remove loop/*, add NeedSupervisor)
+```
+
+A move = remove the current `loop/*` label, then add the next one.
+
+When an issue reaches the OutputLabel it no longer carries the InputLabel, so it stops matching and
+is not picked up again. This is the terminal state.
+
+Re-run: to run an issue again, an allowlisted user moves it back to the InputLabel (`loop/plan`).
+That is the only intended re-trigger.
+
+These label names are the recommended default; they are configurable per prompt.
+
+## Example: a `plan` prompt and a `code` prompt
+
+Two prompts in one repo, each with its own label triple:
+
+| Prompt | InputLabel    | ProcessingLabel           | OutputLabel       | Concurrency |
+|--------|---------------|---------------------------|-------------------|-------------|
+| plan   | `loop/plan`   | `loop/plan-in-progress`   | `loop/plan-done`  | >1 (no PRs) |
+| code   | `loop/code`   | `loop/code-in-progress`   | `loop/code-done`  | 1 (one PR at a time) |
+
+A human adds `loop/plan` to an issue. agentloop runs the plan agent → posts the plan as a comment →
+moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/code` to the same
+issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR, and
+moves the issue to `loop/code-done`. Because the `plan` and `code` InputLabels are distinct, the
+issue maps to exactly one prompt at each step.
+
+## Uniqueness is enforced by agentloop, not the tracker
+
+`loop/FOO` must be unique per issue: an issue must not carry `loop/a` and `loop/b` at once. Issue
+trackers do not reliably enforce this — GitHub has no mutually-exclusive label groups at all, and
+GitLab only enforces it for scoped labels (`loop::a`), with differing behaviour across
+Gitea/Forgejo. Therefore agentloop enforces it itself: every transition removes any other `loop/*`
+label before adding the target one. If an issue is found carrying two `loop/*` labels (e.g. set by
+hand), agentloop treats it as invalid and sets `NeedSupervisor` rather than guessing.
 
 # Validation
 
-for one loops/REPO-NAME directory, all InputLabelSelectors must be unique. It is invalid when two
-would match.
+For one loops/REPO-NAME directory, all InputLabels must be unique across prompts (so one issue maps
+to exactly one prompt). InputLabel, ProcessingLabel and OutputLabel are three distinct labels per
+prompt, so a processing issue can never match its own (or another prompt's) InputLabel.
 
-ProcessingLabels must not match InputLabelSelectors. Otherwise a second agent would start when the
-first agent starts to process an issue.
+Because the default names are derived (`loop/<prompt>` plus reserved suffixes `-in-progress` and
+`-done`), agentloop validates at startup that no prompt's InputLabel collides with another prompt's
+ProcessingLabel or OutputLabel (e.g. a prompt named `plan-done` would collide with `plan`'s
+OutputLabel). agentloop knows the configured label names, so it matches issue labels against those
+exactly rather than parsing the suffix blindly.
 
 # Rate-Limit
 
-Avoid continous starting of agents. For one issue, do not start an agent more often then 10 times
+Avoid continuous starting of agents. For one issue, do not start an agent more often than 10 times
 per hour.
+
+The start timestamps are persisted in loops/REPO-NAME/issues/NNNN.meta/ (one file per key-value
+pair), so the limit is enforced even though cron starts a fresh process on every tick.
+
+# Failure handling
+
+If an agent fails (crashes early, errors, or produces unusable output), remove its `loop/*` label
+and set the `NeedSupervisor` label. Issues with `NeedSupervisor` are excluded globally (see
+config.yaml exclusion labels), so no new agent is started for them until a human intervenes. A human
+re-triggers by moving the issue back to the InputLabel.
+
+# How to create the labels in the forge?
+
+agentloop creates the required issue labels in the forge if they are missing: each prompt's
+InputLabel, ProcessingLabel and OutputLabel (all `loop/*`), plus `NeedSupervisor`. This happens per
+repo (e.g. on first run / startup for that config), so the operator does not have to create them by
+hand.
+
+This relies on forge being able to create labels, set labels on an issue, and post comments.
+Confirmed: forge supports all of these via its Go interface (`Labels().Create`,
+`Issues().Update{Labels}`, `Issues().CreateComment`) across GitHub/GitLab/Gitea/Bitbucket — no fork
+or CLI fallback needed. Details and two implementation caveats are in
+[forge-research.md](forge-research.md).
+
+The `loop/*` label "move" uses `Issues().Update` with the full label slice (forge replaces the whole
+set in one call). To avoid clobbering other labels, agentloop reads the issue's current labels first
+and changes only the `loop/*` one.
+
+Note: the Usernames allowlist must be filtered client-side (on the issue author) — only GitLab
+filters by author server-side; GitHub and Gitea ignore it.
