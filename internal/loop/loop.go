@@ -20,6 +20,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/tracker"
@@ -58,6 +59,12 @@ type Runner struct {
 
 	// Bin overrides the acpx binary (tests). Empty means "acpx".
 	Bin string
+
+	// HelperCmd is the git credential.helper installed into each clone so the
+	// agent can push (see internal/gitcred). It is typically
+	// "!'<abs agentloop path>' git-credential". Empty disables installation
+	// (tests use file:// origins that need no credentials).
+	HelperCmd string
 
 	// CrashWatch is how long startOne watches a freshly started agent for an
 	// early crash; defaults to 5s. CrashPoll is the poll interval.
@@ -432,6 +439,14 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 
 	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n)); err != nil {
 		return err
+	}
+	// Make the clone push-capable: install a credential helper that resolves the
+	// forge token at push time (see internal/gitcred). Skipped when HelperCmd is
+	// empty (tests use file:// origins).
+	if r.HelperCmd != "" {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+			return err
+		}
 	}
 	// Move input -> processing before starting the agent (README order).
 	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.ProcessingLabel)); err != nil {
