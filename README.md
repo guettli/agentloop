@@ -20,7 +20,7 @@ Structure. Configuration and data are kept apart:
 loop/                                  # config (git-tracked)
   REPO-NAME/
     config.yaml
-    acpx-config                        # selects the agent (claude/codex/gemini) and its flags
+    acpx-config                        # selects the agent and its flags
     prompts/
       some-name.md
 loop-data/                             # runtime state (not tracked)
@@ -302,7 +302,7 @@ Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-track
 loop/                        # commit this in your deployment repo
   agentloop/
     config.yaml              # repoURL, usernames, exclusionLabels, headBranch
-    acpx-config              # agent (claude/codex/...) + globalArgs: [--approve-all] (required)
+    acpx-config              # agent + globalArgs: [--approve-all] (required)
     prompts/
       plan.md                # front-matter: inputLabel, processingLabel, outputLabel, ...
       code.md
@@ -315,6 +315,14 @@ domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`,
 able to create labels, set labels on issues and post comments. For coding prompts that open PRs the
 token additionally needs push scope (`repo` / `write_repository` / equivalent); read-only access is
 enough for prompts that only plan or comment.
+
+The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
+the agent CLI under the invoking user's HOME (the exact path depends on the agent). agentloop does
+not manage these — log the agent in once as the agentloop user before the first cron tick, so its
+config exists in `$HOME` when cron fires. The [cron wrapper](contrib/agentloop-cron.sh) preserves
+HOME, so the detached agent finds the same credentials it would in an interactive shell. If you
+install your own crontab line instead of using the wrapper, make sure HOME is set to the agentloop
+user's home directory; cron's default environment does not guarantee it.
 
 Run it periodically from cron; each invocation processes one tick and exits. Use a **prebuilt
 binary**, not `go run`: a coding agent is launched detached and calls back into
