@@ -297,4 +297,13 @@ Run it periodically from cron; each invocation processes one tick and exits:
 `loop-data/agentloop.lock` ensures overlapping invocations exit immediately, so a short cron
 interval is safe.
 
+When agentloop runs from a nix flake dev shell (as here), cron's minimal environment lacks the
+flake tools and direnv. [contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made
+wrapper that reconstructs PATH, loads the flake and `.env` via `./run`, and logs each tick to
+`loop-data/cron.log`. Install it for a five-minute interval:
+
+```
+*/5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
+```
+
 Open implementation questions are tracked in [questions.md](questions.md).
