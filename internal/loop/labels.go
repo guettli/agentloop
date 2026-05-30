@@ -51,6 +51,17 @@ func isLoopLabel(name string) bool {
 	return len(name) >= len(config.LabelNamespace) && name[:len(config.LabelNamespace)] == config.LabelNamespace
 }
 
+// loopLabels returns the issue's label names in the loop/ namespace.
+func loopLabels(issue forges.Issue) []string {
+	var out []string
+	for _, l := range issue.Labels {
+		if isLoopLabel(l.Name) {
+			out = append(out, l.Name)
+		}
+	}
+	return out
+}
+
 // withLoopLabel returns the label set to write so the issue carries exactly the
 // single loop/ label target (or none if target is ""), preserving all non-loop
 // labels. This is the "move" used by the state machine.

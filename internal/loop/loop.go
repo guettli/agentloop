@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -68,6 +70,15 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
+	// Enforce loop/* label uniqueness before any prompt-level work. An issue
+	// carrying more than one loop/* label is ambiguous (trackers have no
+	// mutually-exclusive label groups), so quarantine it to NeedSupervisor.
+	// Running this first means a quarantined issue has already lost its loop/*
+	// labels by the time finish/start query the tracker, so it cannot be acted
+	// on twice in the same tick.
+	if err := r.quarantineMultiLoop(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("quarantine multi-loop: %w", err))
+	}
 	for _, p := range r.Loop.Prompts {
 		if err := r.finish(ctx, p); err != nil {
 			errs = append(errs, fmt.Errorf("prompt %s finish: %w", p.Name, err))
@@ -91,6 +102,63 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// quarantineMultiLoop moves any issue carrying more than one loop/* label to
+// NeedSupervisor. It only sees labels this loop manages (the union of every
+// prompt's input/processing/output labels), which is the same scope finish/start
+// operate on.
+func (r *Runner) quarantineMultiLoop(ctx context.Context) error {
+	managed := r.managedLabels()
+	seen := map[int]bool{}
+	var errs []error
+	for _, l := range managed {
+		issues, err := r.Tracker.ListIssuesByLabel(ctx, l, false)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list %q: %w", l, err))
+			continue
+		}
+		for _, issue := range issues {
+			if seen[issue.Number] {
+				continue
+			}
+			seen[issue.Number] = true
+			if len(loopLabels(issue)) <= 1 {
+				continue
+			}
+			if err := r.quarantineOne(ctx, issue); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// quarantineOne moves a single multi-labelled issue to NeedSupervisor, mirroring
+// fail but with a duplicate-label explanation.
+func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
+	note := fmt.Sprintf(
+		"agentloop: issue carries multiple loop/* labels (%s). "+
+			"Resolve by leaving exactly one (or none) before removing %s.",
+		strings.Join(loopLabels(issue), ", "), SupervisorLabel)
+	return r.fail(ctx, issue, note)
+}
+
+// managedLabels is the sorted, deduped union of every prompt's input,
+// processing and output labels.
+func (r *Runner) managedLabels() []string {
+	set := map[string]bool{}
+	for _, p := range r.Loop.Prompts {
+		for _, l := range []string{p.InputLabel, p.ProcessingLabel, p.OutputLabel} {
+			set[l] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for l := range set {
+		out = append(out, l)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // finish handles issues in the prompt's ProcessingLabel whose agent has exited
