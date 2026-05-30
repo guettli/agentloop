@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -87,6 +88,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	// on twice in the same tick.
 	if err := r.quarantineMultiLoop(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("quarantine multi-loop: %w", err))
+	}
+	// Flag orphan agents (a live lock whose issue no longer carries the matching
+	// ProcessingLabel) before finish/start, so the per-prompt concurrency count
+	// derived from ProcessingLabel is trustworthy in this same tick.
+	if err := r.reconcile(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile: %w", err))
 	}
 	for _, p := range r.Loop.Prompts {
 		if err := r.finish(ctx, p); err != nil {
@@ -170,6 +177,99 @@ func (r *Runner) managedLabels() []string {
 	return out
 }
 
+// reconcile flags orphan agents: a per-issue lock whose owner process is alive
+// but whose issue no longer carries the matching ProcessingLabel (the label was
+// removed or swapped externally). Such an agent runs untracked, leaks its lock
+// and is uncounted by concurrency, so the README treats it as tampered state
+// and moves the issue to NeedSupervisor (best-effort killing the agent).
+func (r *Runner) reconcile(ctx context.Context) error {
+	locks, err := r.listLiveLocks()
+	if err != nil {
+		return err
+	}
+	byName := map[string]*config.Prompt{}
+	for _, p := range r.Loop.Prompts {
+		byName[p.Name] = p
+	}
+	var errs []error
+	for _, lk := range locks {
+		if err := r.reconcileOne(ctx, lk, byName); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[string]*config.Prompt) error {
+	issue, err := r.Tracker.GetIssue(ctx, lk.number)
+	if errors.Is(err, forges.ErrNotFound) {
+		// The issue was deleted out from under a running agent: clean up the
+		// orphan, but there is no issue left to label or comment on.
+		r.dropOrphan(lk)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if r.lockMatchesLabels(lk, issue) {
+		return nil // healthy: the expected ProcessingLabel is still present
+	}
+	// Orphan: kill the agent best-effort, then route the issue to NeedSupervisor
+	// (fail releases the lock, posts the note and clears the prompt meta).
+	r.killOrphan(lk.info)
+	note := "agentloop: orphan agent detected — the processing label was removed " +
+		"externally while the agent was still running, so its state was tampered with."
+	return r.fail(ctx, issue, note)
+}
+
+// lockMatchesLabels reports whether issue still carries the ProcessingLabel that
+// the lock's prompt expects. For a lock written before the prompt name was
+// persisted (pre-upgrade) or whose prompt is no longer configured, it falls
+// back to "carries any of this loop's ProcessingLabels", so in-flight agents
+// started before an upgrade are not spuriously flagged.
+func (r *Runner) lockMatchesLabels(lk liveLock, issue forges.Issue) bool {
+	if p, ok := r.promptByName(lk.prompt); ok {
+		return hasLabel(issue, p.ProcessingLabel)
+	}
+	for _, p := range r.Loop.Prompts {
+		if hasLabel(issue, p.ProcessingLabel) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) promptByName(name string) (*config.Prompt, bool) {
+	if name == "" {
+		return nil, false
+	}
+	for _, p := range r.Loop.Prompts {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// killOrphan sends SIGTERM to a still-live orphan agent. Failures are logged,
+// not fatal: the reconcile must proceed to flag the issue regardless.
+func (r *Runner) killOrphan(info lock.Info) {
+	if !lock.Live(info) {
+		return
+	}
+	if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
+		log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+	}
+}
+
+// dropOrphan cleans up after an orphan whose issue no longer exists: kill the
+// agent, release the lock and clear the prompt meta. There is no issue to label.
+func (r *Runner) dropOrphan(lk liveLock) {
+	r.killOrphan(lk.info)
+	_ = lock.Release(r.lockPath(lk.number))
+	_ = r.store(lk.number).Delete(promptKey)
+}
+
 // finish handles issues in the prompt's ProcessingLabel whose agent has exited
 // (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
 // crashed agent leaves a stale lock and is treated here.
@@ -248,6 +348,9 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 // per-issue lock has already been released and the agent has exited by the time
 // cleanup runs, and the global lock guarantees no concurrent tick is cloning.
 func (r *Runner) cleanup(n int) {
+	// The lock is released; clear the prompt owner so reconcile does not later
+	// treat a recycled meta dir as a live lock's prompt.
+	_ = r.store(n).Delete(promptKey)
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
@@ -373,6 +476,11 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// exactly this run, so a recycled PID cannot look "still alive".
 	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+	// Record which prompt owns this lock so reconcile can resolve a live lock
+	// back to its ProcessingLabel without a tracker query.
+	if err := st.Set(promptKey, p.Name); err != nil {
 		return err
 	}
 

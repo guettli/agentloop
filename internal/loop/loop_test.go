@@ -95,6 +95,14 @@ func (f *fakeTracker) ListIssuesByLabel(_ context.Context, label string, openOnl
 	return out, nil
 }
 
+func (f *fakeTracker) GetIssue(_ context.Context, number int) (forges.Issue, error) {
+	is, ok := f.issues[number]
+	if !ok {
+		return forges.Issue{}, forges.ErrNotFound
+	}
+	return *is, nil
+}
+
 func (f *fakeTracker) EnsureLabel(_ context.Context, name string) error {
 	f.ensured[name] = true
 	return nil
@@ -439,6 +447,124 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	}
 	if _, ok, _ := r.store(1).LatestRunDir(); ok {
 		t.Fatal("quarantined issue should have no run dir")
+	}
+}
+
+// liveProc starts a harmless real child process and returns a lock.Info that
+// lock.IsHeldLive will report as live (its cmdline contains "sleep"). Using a
+// real process lets reconcile's best-effort SIGTERM target it instead of the
+// test process (which lock.Self would point at).
+func liveProc(t *testing.T) lock.Info {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	return lock.Info{PID: cmd.Process.Pid, Match: "sleep"}
+}
+
+// TestReconcileFlagsOrphanWhenLabelRemoved: a live agent lock whose issue lost
+// its ProcessingLabel (removed by hand) is flagged NeedSupervisor and its lock
+// is released.
+func TestReconcileFlagsOrphanWhenLabelRemoved(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open") // ProcessingLabel removed externally
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); len(got) != 1 || got[0] != SupervisorLabel {
+		t.Fatalf("orphan labels = %v, want [%s]", got, SupervisorLabel)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("orphan lock should be released")
+	}
+	if v, ok, _ := r.store(1).Get(promptKey); ok {
+		t.Fatalf("prompt meta should be cleared, got %q", v)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one orphan comment, got %v", f.comments[1])
+	}
+}
+
+// TestReconcileLeavesHealthyAgentAlone: a live lock whose issue still carries
+// the ProcessingLabel is left untouched.
+func TestReconcileLeavesHealthyAgentAlone(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
+		t.Fatalf("healthy agent should be left alone, labels = %v", got)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("healthy lock should be kept")
+	}
+}
+
+// TestReconcileFallbackWithoutPromptMeta: a live lock with no prompt meta
+// (pre-upgrade) falls back to "carries any ProcessingLabel" — flagged when it
+// carries none, left alone when it still carries one.
+func TestReconcileFallbackWithoutPromptMeta(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open")                          // no loop label -> orphan
+	f.add(2, "guettli", "open", "loop/plan-in-progress") // still processing -> healthy
+	r := newRunner(t, f, "")
+	for _, n := range []int{1, 2} {
+		if err := lock.Write(r.lockPath(n), liveProc(t)); err != nil {
+			t.Fatal(err)
+		}
+		// Deliberately do not set promptKey.
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("issue 1 (no label) should be flagged: %v", got)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
+		t.Fatalf("issue 2 (still processing) should be left alone: %v", got)
+	}
+}
+
+// TestReconcileHandlesDeletedIssue: a live lock whose issue no longer exists
+// (GetIssue -> ErrNotFound) is cleaned up without panicking.
+func TestReconcileHandlesDeletedIssue(t *testing.T) {
+	f := newFake() // issue 1 intentionally absent
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("lock for deleted issue should be released")
 	}
 }
 
