@@ -8,7 +8,6 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -23,11 +22,7 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// forgeTokenEnv holds the API token agentloop passes to the forge client.
-const forgeTokenEnv = "AGENTLOOP_FORGE_TOKEN"
-
-// globalLockFile is the lock (inside the loops directory) ensuring only one
-// agentloop runs at a time.
+// globalLockFile is the lock ensuring only one agentloop runs at a time.
 const globalLockFile = "agentloop.lock"
 
 func main() {
@@ -44,12 +39,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return runAll(ctx, *loopsDir, os.Getenv(forgeTokenEnv))
+	return runAll(ctx, *loopsDir)
 }
 
 // runAll acquires the global lock and runs every loop concurrently. It returns
 // nil (and does nothing) when another agentloop already holds the lock.
-func runAll(ctx context.Context, loopsDir, token string) error {
+func runAll(ctx context.Context, loopsDir string) error {
 	self, err := lock.Self()
 	if err != nil {
 		return err
@@ -65,10 +60,6 @@ func runAll(ctx context.Context, loopsDir, token string) error {
 	}
 	defer func() { _ = lock.Release(globalLock) }()
 
-	if token == "" {
-		return fmt.Errorf("%s is not set", forgeTokenEnv)
-	}
-
 	configs, err := filepath.Glob(filepath.Join(loopsDir, "*", "config.yaml"))
 	if err != nil {
 		return err
@@ -80,7 +71,7 @@ func runAll(ctx context.Context, loopsDir, token string) error {
 		wg.Add(1)
 		go func(dir string) {
 			defer wg.Done()
-			if err := runLoop(ctx, dir, token); err != nil {
+			if err := runLoop(ctx, dir); err != nil {
 				log.Printf("loop %s: %v", filepath.Base(dir), err)
 			}
 		}(dir)
@@ -90,7 +81,7 @@ func runAll(ctx context.Context, loopsDir, token string) error {
 }
 
 // runLoop loads and runs one loops/REPO-NAME directory.
-func runLoop(ctx context.Context, dir, token string) error {
+func runLoop(ctx context.Context, dir string) error {
 	l, err := config.LoadLoop(dir)
 	if err != nil {
 		return err
@@ -99,7 +90,7 @@ func runLoop(ctx context.Context, dir, token string) error {
 	if err != nil {
 		return err
 	}
-	tr, err := tracker.New(ctx, l.Config.RepoURL, token)
+	tr, err := tracker.New(ctx, l.Config.RepoURL)
 	if err != nil {
 		return err
 	}
