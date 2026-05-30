@@ -30,12 +30,23 @@ const (
 )
 
 // Config is the per-repo acpx-config file: which agent to run and extra flags.
+//
+// acpx is invoked as:
+//
+//	acpx [GlobalArgs] --format json <Agent> exec [ExecArgs] --file <prompt>
+//
+// GlobalArgs are acpx-global flags (before the agent), e.g. --json-strict,
+// --policy, --no-terminal, --suppress-reads. ExecArgs are exec-scoped prompt
+// options (after "exec").
 type Config struct {
-	// Agent is the acpx agent (first argument), e.g. "claude", "codex".
+	// Agent is the acpx agent name, e.g. "claude", "codex", "gemini".
 	Agent string `yaml:"agent"`
 
-	// Args are extra flags passed to acpx before the agentloop-managed flags.
-	Args []string `yaml:"args"`
+	// GlobalArgs are acpx-global flags placed before the agent name.
+	GlobalArgs []string `yaml:"globalArgs"`
+
+	// ExecArgs are exec-scoped flags placed after the "exec" subcommand.
+	ExecArgs []string `yaml:"execArgs"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -91,11 +102,16 @@ type StartSpec struct {
 	StderrPath string
 }
 
-// args builds the acpx argument vector.
+// args builds the acpx argument vector:
+//
+//	[GlobalArgs] --format json <Agent> exec [ExecArgs] --file <prompt>
 func (s StartSpec) args() []string {
-	args := []string{s.Config.Agent}
-	args = append(args, s.Config.Args...)
-	args = append(args, "--format", OutputFormat, "--file", s.PromptPath)
+	var args []string
+	args = append(args, s.Config.GlobalArgs...)
+	args = append(args, "--format", OutputFormat)
+	args = append(args, s.Config.Agent, "exec")
+	args = append(args, s.Config.ExecArgs...)
+	args = append(args, "--file", s.PromptPath)
 	return args
 }
 
