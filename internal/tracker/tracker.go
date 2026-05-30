@@ -31,6 +31,10 @@ type Tracker interface {
 	// only open issues are returned.
 	ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
 
+	// GetIssue returns a single issue by number. It returns forges.ErrNotFound
+	// when the issue does not exist (e.g. it was deleted).
+	GetIssue(ctx context.Context, number int) (forges.Issue, error)
+
 	// EnsureLabel creates label if it does not already exist.
 	EnsureLabel(ctx context.Context, name string) error
 
@@ -106,6 +110,14 @@ func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly b
 		State:  state,
 		Labels: []string{label},
 	})
+}
+
+func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error) {
+	issue, err := c.f.Issues().Get(ctx, c.owner, c.repo, number)
+	if err != nil {
+		return forges.Issue{}, err
+	}
+	return *issue, nil
 }
 
 func (c *Client) EnsureLabel(ctx context.Context, name string) error {

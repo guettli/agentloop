@@ -1,0 +1,74 @@
+package loop
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/guettli/agentloop/internal/lock"
+)
+
+// promptKey is the per-issue meta key recording which prompt owns the live
+// agent lock. It lets reconcile resolve a lock back to its prompt without a
+// tracker query (see reconcile).
+const promptKey = "prompt"
+
+// liveLock is one per-issue agent lock whose owner process is currently alive.
+type liveLock struct {
+	number int
+	info   lock.Info
+	// prompt is the prompt name recorded at start time, or "" for a lock
+	// written before promptKey was persisted (pre-upgrade).
+	prompt string
+}
+
+// listLiveLocks scans IssuesDir for NNNN.meta/agent.lock files whose owner
+// process is currently alive. It is the primitive that lets reconcile detect
+// orphan agents independently of any tracker query.
+func (r *Runner) listLiveLocks() ([]liveLock, error) {
+	entries, err := os.ReadDir(r.IssuesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []liveLock
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		n, ok := metaDirNumber(e.Name())
+		if !ok {
+			continue
+		}
+		info, live, err := lock.IsHeldLive(r.lockPath(n))
+		if err != nil {
+			return nil, err
+		}
+		if !live {
+			continue
+		}
+		prompt, _, err := r.store(n).Get(promptKey)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, liveLock{number: n, info: info, prompt: prompt})
+	}
+	return out, nil
+}
+
+// metaDirNumber extracts NNNN from a "NNNN.meta" directory name. The bool is
+// false for any other name (so non-meta entries are ignored).
+func metaDirNumber(name string) (int, bool) {
+	if !strings.HasSuffix(name, metaSuffix) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(name, metaSuffix))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
