@@ -16,6 +16,8 @@ import (
 	gtforge "github.com/git-pkgs/forge/gitea"
 	ghforge "github.com/git-pkgs/forge/github"
 	glforge "github.com/git-pkgs/forge/gitlab"
+
+	"github.com/guettli/agentloop/internal/auth"
 )
 
 // labelColor is used when agentloop creates a missing label.
@@ -54,12 +56,16 @@ type Client struct {
 
 var _ Tracker = (*Client)(nil)
 
-// New detects the forge for repoURL, registers it with the given API token, and
-// returns a Client bound to the repository.
-func New(ctx context.Context, repoURL, token string) (*Client, error) {
+// New detects the forge for repoURL, resolves an API token the way the forge
+// CLI does (see internal/auth), and returns a Client bound to the repository.
+func New(ctx context.Context, repoURL string) (*Client, error) {
 	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
 		return nil, err
+	}
+	token := auth.TokenForDomain(domain)
+	if token == "" {
+		return nil, fmt.Errorf("no forge token for %s: set GITHUB_TOKEN/GITLAB_TOKEN/... or FORGE_TOKEN, or add it to forge's config", domain)
 	}
 	fc := forges.NewClient()
 	if err := fc.RegisterDomain(ctx, domain, token, builders); err != nil {

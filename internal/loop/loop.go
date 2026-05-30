@@ -245,25 +245,31 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// process's command line (acpx ... --file <promptPath>). This identifies
 	// exactly this run, so a recycled PID cannot look "still alive".
 	info := lock.Info{PID: pid, Match: promptPath}
-	if !lock.Live(info) {
-		return r.fail(ctx, issue, "agentloop: the agent exited immediately on start.")
-	}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
 
-	return r.watchCrash(ctx, issue, info)
+	return r.watchStartup(ctx, p, issue, info)
 }
 
-// watchCrash watches a freshly started agent for an early crash. If the process
-// exits within CrashWatch, the issue is moved to NeedSupervisor.
-func (r *Runner) watchCrash(ctx context.Context, issue forges.Issue, info lock.Info) error {
+// watchStartup watches a freshly started agent for CrashWatch. If the agent
+// exits within that window (early crash or a fast run), its completion is
+// handled immediately via finishOne; otherwise it is left running for a later
+// tick. The "seen alive" guard tolerates the brief window before the process
+// becomes observable in /proc.
+func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forges.Issue, info lock.Info) error {
 	deadline := time.Now().Add(r.crashWatch())
+	seenLive := false
 	for time.Now().Before(deadline) {
-		if !lock.Live(info) {
-			return r.fail(ctx, issue, "agentloop: the agent crashed within 5 seconds of starting.")
+		if lock.Live(info) {
+			seenLive = true
+		} else if seenLive {
+			return r.finishOne(ctx, p, issue) // exited within the window
 		}
 		time.Sleep(r.crashPoll())
+	}
+	if !seenLive && !lock.Live(info) {
+		return r.finishOne(ctx, p, issue) // never came up
 	}
 	return nil
 }
