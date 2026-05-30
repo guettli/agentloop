@@ -1,0 +1,21 @@
+# See https://pre-commit.com. Install the hook with: ./run task setup
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      # Avoid accidentally committing large files or directories.
+      - id: check-added-large-files
+        args: [--maxkb=512]
+      # A compiled binary is executable but has no shebang, so this catches
+      # accidentally added executables (e.g. the built `agentloop` binary).
+      - id: check-executables-have-shebangs
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: go-test
+        name: go test (fast)
+        entry: go test ./...
+        language: system
+        types: [go]
+        pass_filenames: false

@@ -18,6 +18,7 @@
             gopls # Go language server
             gotools # goimports etc.
             git
+            pre-commit # git pre-commit hooks (see .pre-commit-config.yaml)
             shellcheck
             markdownlint-cli
             ripgrep
