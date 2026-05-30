@@ -16,6 +16,21 @@ the word and I'll make all three required.
 
 > A:
 
+## 3. Per-issue lock exe-name vs interpreted acpx
+
+README's lock check is "PID + executable name". But acpx is a Node CLI, so the started
+process's `/proc/<pid>/exe` resolves to the **interpreter** (`node`), not `acpx`. A hardcoded
+`"acpx"` would never match.
+
+**Proceeding with**: record the *observed* exe base name at start time (whatever the OS reports,
+e.g. `node`) and compare against that on the next tick. This still detects a recycled PID (a
+different process at that PID almost certainly has a different exe name) and works for any launcher.
+Weakness: if the PID is recycled by another process with the *same* exe name (e.g. another `node`),
+it is a false "still alive". If you want stronger identity, we could match a substring of
+`/proc/<pid>/cmdline` instead. Acceptable?
+
+> A:
+
 ## 2. Where does the forge API token come from?
 
 forge needs an API token to create labels, move labels and post comments. The README/config

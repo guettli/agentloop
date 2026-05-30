@@ -1,0 +1,322 @@
+// Package loop runs one loops/REPO-NAME directory: it drives the issue label
+// state machine described in README "Loop" using the tracker, per-issue meta
+// stores, locks, clones and the acpx agent runner.
+package loop
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/clone"
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/tracker"
+)
+
+// SupervisorLabel is added to an issue that needs human attention. It is always
+// treated as a global exclusion label.
+const SupervisorLabel = "NeedSupervisor"
+
+const (
+	lockFile          = "agent.lock"
+	metaSuffix        = ".meta"
+	defaultCrashWatch = 5 * time.Second
+	defaultCrashPoll  = 100 * time.Millisecond
+)
+
+// Runner processes one loop.
+type Runner struct {
+	Loop    *config.Loop
+	Acpx    *agent.Config
+	Tracker tracker.Tracker
+
+	// IssuesDir is loops/REPO-NAME/issues.
+	IssuesDir string
+
+	// Now is the clock; defaults to time.Now.
+	Now func() time.Time
+
+	// Bin overrides the acpx binary (tests). Empty means "acpx".
+	Bin string
+
+	// CrashWatch is how long startOne watches a freshly started agent for an
+	// early crash; defaults to 5s. CrashPoll is the poll interval.
+	CrashWatch time.Duration
+	CrashPoll  time.Duration
+}
+
+// Run executes the loop once: ensure labels exist, then for each prompt finish
+// completed agents and start new ones.
+func (r *Runner) Run(ctx context.Context) error {
+	if err := r.ensureLabels(ctx); err != nil {
+		return fmt.Errorf("ensure labels: %w", err)
+	}
+	for _, p := range r.Loop.Prompts {
+		if err := r.finish(ctx, p); err != nil {
+			return fmt.Errorf("prompt %s finish: %w", p.Name, err)
+		}
+		if err := r.start(ctx, p); err != nil {
+			return fmt.Errorf("prompt %s start: %w", p.Name, err)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) ensureLabels(ctx context.Context) error {
+	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel); err != nil {
+		return err
+	}
+	for _, p := range r.Loop.Prompts {
+		for _, l := range []string{p.InputLabel, p.ProcessingLabel, p.OutputLabel} {
+			if err := r.Tracker.EnsureLabel(ctx, l); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// finish handles issues in the prompt's ProcessingLabel whose agent has exited
+// (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
+// crashed agent leaves a stale lock and is treated here.
+func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.ProcessingLabel, false)
+	if err != nil {
+		return err
+	}
+	for _, issue := range issues {
+		_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+		if err != nil {
+			return err
+		}
+		if live {
+			continue // agent still running
+		}
+		if err := r.finishOne(ctx, p, issue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	runDir, ok, err := r.store(issue.Number).LatestRunDir()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.fail(ctx, issue, "agentloop: issue was in progress but no agent run was found.")
+	}
+	res, err := agent.ReadResult(runDir)
+	if err != nil {
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err))
+	}
+	if !res.Success {
+		return r.fail(ctx, issue, failNote(res))
+	}
+
+	_ = lock.Release(r.lockPath(issue.Number))
+	if res.Text != "" {
+		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
+			return err
+		}
+	}
+	return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel))
+}
+
+// fail moves an issue to NeedSupervisor: release the lock, post note, drop the
+// loop/ label and add SupervisorLabel.
+func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
+	_ = lock.Release(r.lockPath(issue.Number))
+	if note != "" {
+		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+			return err
+		}
+	}
+	return r.Tracker.SetLabels(ctx, issue.Number, withExtraLabel(issue, SupervisorLabel))
+}
+
+func failNote(res agent.Result) string {
+	if res.ErrorMessage != "" {
+		return fmt.Sprintf("agentloop: the agent run failed: %s", res.ErrorMessage)
+	}
+	if res.StopReason != "" {
+		return fmt.Sprintf("agentloop: the agent run ended without success (stopReason: %s).\n\n%s", res.StopReason, res.Text)
+	}
+	return "agentloop: the agent run did not complete (no result was produced)."
+}
+
+// start launches agents for the prompt's InputLabel issues, respecting the
+// per-prompt concurrency limit (counted from the ProcessingLabel).
+func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
+	processing, err := r.Tracker.ListIssuesByLabel(ctx, p.ProcessingLabel, false)
+	if err != nil {
+		return err
+	}
+	active := len(processing)
+	if active >= p.Concurrency {
+		return nil
+	}
+
+	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
+	if err != nil {
+		return err
+	}
+	for _, issue := range inputs {
+		if active >= p.Concurrency {
+			break
+		}
+		ok, err := r.eligible(issue)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := r.startOne(ctx, p, issue); err != nil {
+			return err
+		}
+		active++
+	}
+	return nil
+}
+
+func (r *Runner) eligible(issue forges.Issue) (bool, error) {
+	if !r.authorAllowed(issue) {
+		return false, nil
+	}
+	if hasAny(issue, r.excluded()) {
+		return false, nil
+	}
+	_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+	if err != nil {
+		return false, err
+	}
+	if live {
+		return false, nil // an agent is already active for this issue
+	}
+	return r.store(issue.Number).RateLimitOK(r.now())
+}
+
+func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	n := issue.Number
+
+	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n)); err != nil {
+		return err
+	}
+	// Move input -> processing before starting the agent (README order).
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.ProcessingLabel)); err != nil {
+		return err
+	}
+
+	st := r.store(n)
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return err
+	}
+	promptText := agent.RenderPrompt(p.Body, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return err
+	}
+
+	pid, err := agent.Start(agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return err
+	}
+
+	// Record the observed executable name of the started process so a later
+	// liveness check can detect a recycled PID. acpx is often an interpreted
+	// CLI, so this is the interpreter (e.g. "node"), not literally "acpx".
+	exeName, ok := lock.ExeName(pid)
+	if !ok {
+		return r.fail(ctx, issue, "agentloop: the agent exited immediately on start.")
+	}
+	info := lock.Info{PID: pid, ExeName: exeName}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+
+	return r.watchCrash(ctx, issue, info)
+}
+
+// watchCrash watches a freshly started agent for an early crash. If the process
+// exits within CrashWatch, the issue is moved to NeedSupervisor.
+func (r *Runner) watchCrash(ctx context.Context, issue forges.Issue, info lock.Info) error {
+	deadline := time.Now().Add(r.crashWatch())
+	for time.Now().Before(deadline) {
+		if !lock.Live(info) {
+			return r.fail(ctx, issue, "agentloop: the agent crashed within 5 seconds of starting.")
+		}
+		time.Sleep(r.crashPoll())
+	}
+	return nil
+}
+
+// --- helpers ---
+
+func (r *Runner) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Runner) crashWatch() time.Duration {
+	if r.CrashWatch > 0 {
+		return r.CrashWatch
+	}
+	return defaultCrashWatch
+}
+
+func (r *Runner) crashPoll() time.Duration {
+	if r.CrashPoll > 0 {
+		return r.CrashPoll
+	}
+	return defaultCrashPoll
+}
+
+func (r *Runner) cloneDir(n int) string {
+	return filepath.Join(r.IssuesDir, strconv.Itoa(n))
+}
+
+func (r *Runner) metaDir(n int) string {
+	return filepath.Join(r.IssuesDir, strconv.Itoa(n)+metaSuffix)
+}
+
+func (r *Runner) store(n int) *meta.Store {
+	return meta.New(r.metaDir(n))
+}
+
+func (r *Runner) lockPath(n int) string {
+	return filepath.Join(r.metaDir(n), lockFile)
+}
+
+func (r *Runner) authorAllowed(issue forges.Issue) bool {
+	for _, u := range r.Loop.Config.Usernames {
+		if issue.Author.Login == u {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) excluded() []string {
+	return append([]string{SupervisorLabel}, r.Loop.Config.ExclusionLabels...)
+}
