@@ -312,10 +312,13 @@ able to create labels, set labels on issues and post comments. For coding prompt
 token additionally needs push scope (`repo` / `write_repository` / equivalent); read-only access is
 enough for prompts that only plan or comment.
 
-Run it periodically from cron; each invocation processes one tick and exits:
+Run it periodically from cron; each invocation processes one tick and exits. Use a **prebuilt
+binary**, not `go run`: a coding agent is launched detached and calls back into
+`agentloop git-credential` to authenticate its push after the tick has exited, so the binary must
+persist at a fixed path (a `go run` temp binary is deleted on exit).
 
 ```
-* * * * * GITHUB_TOKEN=... cd /home/agentloop && go run github.com/guettli/agentloop
+* * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
 (`-loop` and `-loop-data` default to `./loop` and `./loop-data`.) The global lock in

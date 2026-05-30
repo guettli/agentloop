@@ -33,8 +33,12 @@ cd "$REPO"
 
 {
     echo "===== agentloop tick $(date -Is) ====="
-    # ./run loads the flake (go, forge) and .env (e.g. GITHUB_TOKEN) via direnv,
-    # then runs one tick.
-    ./run go run .
+    # ./run loads the flake (go, forge) and .env (e.g. GITHUB_TOKEN) via direnv.
+    # Build a stable binary, then run it — NOT `go run`, whose temp binary is
+    # deleted when the tick exits. The detached coding agent calls back into
+    # `agentloop git-credential` to authenticate its git push long after this
+    # tick has returned, so the binary must persist at a fixed path (issue #5).
+    ./run go build -o "$REPO/agentloop" .
+    ./run "$REPO/agentloop"
     echo "----- exit $? -----"
 } >>"$LOG" 2>&1
