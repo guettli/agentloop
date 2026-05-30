@@ -1,5 +1,11 @@
 .vscode
 /tmp
 .direnv
-# Runtime state (clones, issue metadata). The committed example lives in example/.
-/loops
+# Operators keep their own loop/ in their deployment repo, and loop-data/ is
+# runtime state (clones, issue metadata). Neither belongs in this source repo;
+# the committed reference lives in example/.
+/loop
+/loop-data
+
+# Built binary (go build .)
+/agentloop

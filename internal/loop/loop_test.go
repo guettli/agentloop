@@ -173,7 +173,10 @@ func contains(ss []string, want string) bool {
 func TestRunStartsAgent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
-	r := newRunner(t, f, stub(t, "sleep 0.5"))
+	// Two statements so /bin/sh does not exec-replace itself with `sleep`
+	// (which would drop our args from /proc/<pid>/cmdline). Real node-based
+	// acpx keeps its argv, so this only matters for the shell stub.
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
