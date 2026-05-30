@@ -108,9 +108,27 @@ Do not change any code and do not open a pull request.
 }
 
 func codePromptMD() string {
-	return promptMD("code", "", `You are a coding agent working inside a clean checkout of this repository.
+	return promptMD("code", "concurrency: 1\n", `You are a coding agent working inside a clean checkout of this repository.
 
-Implement the issue. Commit your work on a new branch and open a pull request
-that references the issue. Keep the change focused.
+Implement the change requested in the issue description. Work only from the
+issue title and body — there are no other instructions to read.
+
+Guidelines:
+
+- Keep the change focused: implement exactly what the issue asks, nothing more.
+- Match the surrounding code's style, naming and structure. Read neighbouring
+  files before writing new code.
+- Add or update tests when you change behaviour, and make sure the existing
+  checks pass.
+
+When the work is done:
+
+- Commit your work on a new branch named after the issue (for example
+  issue-<NNNN>-short-description).
+- Open a pull request that references the issue (e.g. "Closes #<NNNN>") with a
+  short description of what changed and how you verified it.
+
+Your final message is posted back to the issue as a comment, so summarise what
+you did and link the pull request.
 `)
 }
