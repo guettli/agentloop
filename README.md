@@ -74,7 +74,8 @@ loop/REPO-NAME/prompts/some-name.md:
 
 # Loop
 
-Every N minutes a Cron Job (`crontab -e` on Linux) executes `go run github.com/guettli/agentloop`.
+Every N minutes a Cron Job (`crontab -e` on Linux) runs one agentloop tick. Use a prebuilt
+`./agentloop` binary, not `go run` — see "Running" for why.
 
 It checks if there is still one agentloop running (global lock in ./loop-data). If yes, then terminates.
 
@@ -96,10 +97,13 @@ for-each-1: Check if there are matching (open) issues (carrying the prompt's Inp
 then check that the prompt's concurrency limit is not reached and that no agent is active for that
 issue (should not happen in the happy-path). then ensure clone in loop-data/REPO-NAME/issues/NNNN exists
 and is on the configured head-branch. The directory might already exist. Move the issue to the
-ProcessingLabel (remove the InputLabel, add the ProcessingLabel). Start `acpx` via `nohup` (so the
-agent keeps running after the loop process exits):
+ProcessingLabel (remove the InputLabel, add the ProcessingLabel). Start `acpx` detached in its own
+session (like `nohup`, so the agent keeps running after the loop process exits):
 
-- The agent and its flags come from the per-repo acpx-config file.
+- The agent and its flags come from the per-repo acpx-config file. Because the agent runs
+  non-interactively (no TTY), the acpx-config **must** auto-approve tool calls
+  (`globalArgs: [--approve-all]`); otherwise permission prompts default to "deny" and the agent can
+  do nothing.
 - The prompt comes from the prompt file (`--file`); the issue title, body, number and URL are
   passed to the agent in addition to the prompt.
 - `--format json` is used; output is written to loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
@@ -298,7 +302,7 @@ Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-track
 loop/                        # commit this in your deployment repo
   agentloop/
     config.yaml              # repoURL, usernames, exclusionLabels, headBranch
-    acpx-config              # agent (claude/codex/...), optional globalArgs/execArgs
+    acpx-config              # agent (claude/codex/...) + globalArgs: [--approve-all] (required)
     prompts/
       plan.md                # front-matter: inputLabel, processingLabel, outputLabel, ...
       code.md
