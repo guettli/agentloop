@@ -1,8 +1,11 @@
 // Command agentloop runs agents on issues.
 //
 // It is meant to be invoked periodically (e.g. from cron). On each invocation
-// it acquires a global lock, then for every loops/*/config.yaml it runs the
+// it acquires a global lock, then for every loop/*/config.yaml it runs the
 // reconcile and for-each steps described in README.md ("Loop").
+//
+// Configuration lives in the git-tracked loop/ directory; runtime state (clones
+// and per-issue metadata) lives in loop-data/.
 package main
 
 import (
@@ -33,23 +36,24 @@ func main() {
 }
 
 func run() error {
-	loopsDir := flag.String("loops", "loops", "path to the loops directory")
+	loopDir := flag.String("loop", "loop", "path to the (git-tracked) config directory")
+	dataDir := flag.String("loop-data", "loop-data", "path to the runtime data directory (clones, metadata)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return runAll(ctx, *loopsDir)
+	return runAll(ctx, *loopDir, *dataDir)
 }
 
 // runAll acquires the global lock and runs every loop concurrently. It returns
 // nil (and does nothing) when another agentloop already holds the lock.
-func runAll(ctx context.Context, loopsDir string) error {
+func runAll(ctx context.Context, loopDir, dataDir string) error {
 	self, err := lock.Self()
 	if err != nil {
 		return err
 	}
-	globalLock := filepath.Join(loopsDir, globalLockFile)
+	globalLock := filepath.Join(dataDir, globalLockFile)
 	acquired, err := lock.TryAcquire(globalLock, self)
 	if err != nil {
 		return err
@@ -60,33 +64,34 @@ func runAll(ctx context.Context, loopsDir string) error {
 	}
 	defer func() { _ = lock.Release(globalLock) }()
 
-	configs, err := filepath.Glob(filepath.Join(loopsDir, "*", "config.yaml"))
+	configs, err := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
 	if err != nil {
 		return err
 	}
 
 	var wg sync.WaitGroup
 	for _, cfgPath := range configs {
-		dir := filepath.Dir(cfgPath)
+		configDir := filepath.Dir(cfgPath)
 		wg.Add(1)
-		go func(dir string) {
+		go func(configDir string) {
 			defer wg.Done()
-			if err := runLoop(ctx, dir); err != nil {
-				log.Printf("loop %s: %v", filepath.Base(dir), err)
+			if err := runLoop(ctx, configDir, dataDir); err != nil {
+				log.Printf("loop %s: %v", filepath.Base(configDir), err)
 			}
-		}(dir)
+		}(configDir)
 	}
 	wg.Wait()
 	return nil
 }
 
-// runLoop loads and runs one loops/REPO-NAME directory.
-func runLoop(ctx context.Context, dir string) error {
-	l, err := config.LoadLoop(dir)
+// runLoop loads the config from loop/REPO-NAME and runs it, with runtime state
+// under loop-data/REPO-NAME.
+func runLoop(ctx context.Context, configDir, dataDir string) error {
+	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
 	}
-	acpxCfg, err := agent.LoadConfig(filepath.Join(dir, "acpx-config"))
+	acpxCfg, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
 	if err != nil {
 		return err
 	}
@@ -98,7 +103,7 @@ func runLoop(ctx context.Context, dir string) error {
 		Loop:      l,
 		Acpx:      acpxCfg,
 		Tracker:   tr,
-		IssuesDir: filepath.Join(dir, "issues"),
+		IssuesDir: filepath.Join(dataDir, l.Name, "issues"),
 	}
 	return r.Run(ctx)
 }

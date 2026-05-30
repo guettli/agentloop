@@ -10,16 +10,29 @@ Uses:
 
 We recommend to run AgentLoop in a separate user account.
 
-Structure:
+Structure. Configuration and data are kept apart:
 
-- loops/REPO-NAME/config.yaml
-- loops/REPO-NAME/acpx-config (per-repo acpx config: selects the agent — claude/codex/gemini — and its flags)
-- loops/REPO-NAME/issues/NNNN
-- loops/REPO-NAME/issues/NNNN.meta/
-- loops/REPO-NAME/issues/NNNN.meta/run-XXXX/
-- loops/REPO-NAME/prompts/some-name.md
+- `loop/` — configuration. **Meant to be tracked in git** (commit it in your deployment repo so
+  the agents' instructions are versioned and reviewable).
+- `loop-data/` — runtime state (git clones, per-issue metadata, the global lock). Not tracked.
 
-loops/REPO-NAME/config.yaml:
+```
+loop/                                  # config (git-tracked)
+  REPO-NAME/
+    config.yaml
+    acpx-config                        # selects the agent (claude/codex/gemini) and its flags
+    prompts/
+      some-name.md
+loop-data/                             # runtime state (not tracked)
+  agentloop.lock                       # global lock
+  REPO-NAME/
+    issues/
+      NNNN/                            # git clone for solving issue NNNN
+      NNNN.meta/                       # per-issue metadata (survives clone cleanup)
+        run-XXXX/                      # one dir per agent run
+```
+
+loop/REPO-NAME/config.yaml:
 
 - Configures the repo URL (like https://github.com/guettli/agentloop)
 - Configures a global issue selector. Required: Usernames, otherwise everybody could give
@@ -27,31 +40,29 @@ loops/REPO-NAME/config.yaml:
 - Global issue exclusion Labels. For example NeedSupervisor
 - Name of head-branch. Defaults to "main".
 
-loops/REPO-NAME/issues:
+loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
   clone for solving issue 1234
 
-loops/REPO-NAME/issues/NNNN.meta/:
+loop-data/REPO-NAME/issues/NNNN.meta/:
 - Sibling metadata directory for issue NNNN (NOT inside the clone, so it survives clone cleanup).
 - One file per key-value pair. Used to persist state across cron ticks (each tick is a fresh
   process), for example the rate-limit start timestamps and the per-issue agent lock.
 
-loops/REPO-NAME/issues/NNNN.meta/run-XXXX/:
+loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/:
 - One sub-directory per agent run. XXXX is a timestamp (the run start time), so runs sort
   chronologically and never collide.
 - acpx is invoked with `--format json`; its output is written to run-XXXX/output.json.
 - Finish and success/failure are read from that JSON (not from a separate exit-code file).
 
-loops/REPO-NAME/prompts/some-name.md:
+loop/REPO-NAME/prompts/some-name.md:
 - Markdown prompt for agent.
-- Each prompt declares three labels, all in the `loop/` namespace:
+- Each prompt declares three labels explicitly, all in the `loop/` namespace (agentloop never
+  derives label names — `agentloop init` generates them for new prompts):
   - InputLabel: selects which issues get this prompt (e.g. `loop/plan`). Must not be empty.
     This is the label a human adds to an issue to request the prompt.
   - ProcessingLabel: set while the agent runs (e.g. `loop/plan-in-progress`).
   - OutputLabel: set when the agent finished successfully (e.g. `loop/plan-done`).
-- The recommended naming pattern is `loop/<prompt>` for the InputLabel, with the reserved suffixes
-  `-in-progress` and `-done` for the other two. These are only recommendations: the three label
-  names are configurable per prompt. The example below uses `plan` and `code`.
 - An issue carries at most ONE `loop/*` label at a time — that single label is the issue's state.
   Transitions are moves (see "Label state machine" below).
 - By default only open issues are selected. Can be overwritten.
@@ -65,9 +76,9 @@ loops/REPO-NAME/prompts/some-name.md:
 
 Every N minutes a Cron Job (`crontab -e` on Linux) executes `go run github.com/guettli/agentloop`.
 
-It checks if there is still one agentloop running (global lock in ./loops). If yes, then terminates.
+It checks if there is still one agentloop running (global lock in ./loop-data). If yes, then terminates.
 
-for every loops/*/config.yaml file it starts a goroutine.
+for every loop/*/config.yaml file it starts a goroutine.
 
 For each config:
 
@@ -83,7 +94,7 @@ This makes the per-prompt concurrency count (number of issues in ProcessingLabel
 
 for-each-1: Check if there are matching (open) issues (carrying the prompt's InputLabel). If yes,
 then check that the prompt's concurrency limit is not reached and that no agent is active for that
-issue (should not happen in the happy-path). then ensure clone in loops/REPO-NAME/issues/NNNN exists
+issue (should not happen in the happy-path). then ensure clone in loop-data/REPO-NAME/issues/NNNN exists
 and is on the configured head-branch. The directory might already exist. Move the issue to the
 ProcessingLabel (remove the InputLabel, add the ProcessingLabel). Start `acpx` via `nohup` (so the
 agent keeps running after the loop process exits):
@@ -91,7 +102,7 @@ agent keeps running after the loop process exits):
 - The agent and its flags come from the per-repo acpx-config file.
 - The prompt comes from the prompt file (`--file`); the issue title, body, number and URL are
   passed to the agent in addition to the prompt.
-- `--format json` is used; output is written to loops/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
+- `--format json` is used; output is written to loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
 
 After starting, watch the subprocess for 5 seconds. If it crashes within that window, remove the
 ProcessingLabel and set the `NeedSupervisor` label so a human can look at it.
@@ -112,16 +123,22 @@ trust boundary at the issue author: a non-allowlisted user cannot inject instruc
 
 # Locking and crash recovery
 
-There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** and
-the **executable name** of the owning process.
+There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** of
+the owning process plus a **match string** expected in that process's command line
+(`/proc/<pid>/cmdline`).
 
-- Global lock (in ./loops): ensures only one agentloop runs at a time.
-- Per-issue agent lock (in loops/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
-  issue" check. The lockfile records the `acpx` PID and exe-name.
+- Global lock (in ./loop-data): ensures only one agentloop runs at a time. Match = the agentloop
+  executable name.
+- Per-issue agent lock (in loop-data/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
+  issue" check. Match = the unique run prompt path, which appears in the agent's argv
+  (`acpx … --file <promptPath>`).
 
 A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, or the
-process with that PID does not have the expected executable name (PID was recycled). This way a
-`kill -9` or crash does not block future cron ticks forever.
+process with that PID has a command line that no longer contains the match string (the PID was
+recycled by an unrelated process). A command-line match is used instead of the executable name
+because acpx is an interpreted CLI — the process is `node`, not `acpx` — and because the unique
+prompt path rules out a false "still alive" after PID recycling. This way a `kill -9` or crash does
+not block future cron ticks forever.
 
 # Clone lifecycle
 
@@ -194,7 +211,7 @@ hand), agentloop treats it as invalid and sets `NeedSupervisor` rather than gues
 
 # Validation
 
-For one loops/REPO-NAME directory, all InputLabels must be unique across prompts (so one issue maps
+For one loop/REPO-NAME directory, all InputLabels must be unique across prompts (so one issue maps
 to exactly one prompt). InputLabel, ProcessingLabel and OutputLabel are three distinct labels per
 prompt, so a processing issue can never match its own (or another prompt's) InputLabel.
 
@@ -209,7 +226,7 @@ exactly rather than parsing the suffix blindly.
 Avoid continuous starting of agents. For one issue, do not start an agent more often than 10 times
 per hour.
 
-The start timestamps are persisted in loops/REPO-NAME/issues/NNNN.meta/ (one file per key-value
+The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
 pair), so the limit is enforced even though cron starts a fresh process on every tick.
 
 # Failure handling
@@ -250,30 +267,34 @@ Development uses a nix flake dev shell and [Task](https://taskfile.dev):
 
 (`./run` loads the flake via direnv; inside the shell you can call `task` directly.)
 
-Configuration lives under a loops directory, one sub-directory per repository. A complete example
-is in [example/loops/](example/loops/):
+Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-tracked `loop/` config
+(with `plan` and `code` prompts) and the `loop-data/` runtime directory. A complete example is in
+[example/loop/](example/loop/):
 
 ```
-loops/
+loop/                        # commit this in your deployment repo
   agentloop/
     config.yaml              # repoURL, usernames, exclusionLabels, headBranch
     acpx-config              # agent (claude/codex/...), optional globalArgs/execArgs
     prompts/
-      plan.md                # front-matter: inputLabel, concurrency, ...
+      plan.md                # front-matter: inputLabel, processingLabel, outputLabel, ...
       code.md
-    issues/                  # created at runtime: per-issue clones + NNNN.meta/
+loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lock
 ```
 
-agentloop needs a forge API token in the `AGENTLOOP_FORGE_TOKEN` environment variable (it must be
-able to create labels, set labels on issues and post comments).
+agentloop authenticates to the forge the same way the forge CLI does: a token from a
+domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN`,
+`BITBUCKET_TOKEN`), a `FORGE_TOKEN` fallback, or forge's `~/.config/forge/config`. The token must be
+able to create labels, set labels on issues and post comments.
 
 Run it periodically from cron; each invocation processes one tick and exits:
 
 ```
-* * * * * AGENTLOOP_FORGE_TOKEN=... cd /home/agentloop && go run github.com/guettli/agentloop -loops loops
+* * * * * GITHUB_TOKEN=... cd /home/agentloop && go run github.com/guettli/agentloop
 ```
 
-The global lock in `loops/agentloop.lock` ensures overlapping invocations exit immediately, so a
-short cron interval is safe.
+(`-loop` and `-loop-data` default to `./loop` and `./loop-data`.) The global lock in
+`loop-data/agentloop.lock` ensures overlapping invocations exit immediately, so a short cron
+interval is safe.
 
 Open implementation questions are tracked in [questions.md](questions.md).
