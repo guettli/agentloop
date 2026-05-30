@@ -10,7 +10,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -77,19 +79,31 @@ func runAll(ctx context.Context, loopDir, dataDir string) error {
 		return err
 	}
 
-	var wg sync.WaitGroup
+	// Run every loop, even if some fail: one repo's error must not prevent the
+	// others from being processed. Collect the errors, log each as it happens,
+	// and return them joined so the command exits non-zero (cron surfaces the
+	// failure) without skipping any repo.
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
 	for _, cfgPath := range configs {
 		configDir := filepath.Dir(cfgPath)
 		wg.Add(1)
 		go func(configDir string) {
 			defer wg.Done()
 			if err := runLoop(ctx, configDir, dataDir); err != nil {
-				log.Printf("loop %s: %v", filepath.Base(configDir), err)
+				name := filepath.Base(configDir)
+				log.Printf("loop %s: %v", name, err)
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
+				mu.Unlock()
 			}
 		}(configDir)
 	}
 	wg.Wait()
-	return nil
+	return errors.Join(errs...)
 }
 
 // runLoop loads the config from loop/REPO-NAME and runs it, with runtime state
