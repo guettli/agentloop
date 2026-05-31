@@ -30,12 +30,22 @@ func TestInitLoopScaffolds(t *testing.T) {
 	if loaded.Config.Usernames[0] != "guettli" {
 		t.Errorf("owner not used as username: %v", loaded.Config.Usernames)
 	}
-	names := map[string]bool{}
+	byName := map[string]*config.Prompt{}
 	for _, p := range loaded.Prompts {
-		names[p.Name] = true
+		byName[p.Name] = p
 	}
-	if !names["plan"] || !names["code"] {
-		t.Errorf("expected plan and code prompts, got %v", names)
+	for _, want := range []string{"plan", "code", "merge"} {
+		if byName[want] == nil {
+			t.Errorf("expected %q prompt, got %v", want, byName)
+		}
+	}
+	// The default code prompt routes to the merge prompt so the PR is merged
+	// automatically once CI is green.
+	if got := byName["code"].Routes["merge"]; got != "loop/merge" {
+		t.Errorf("code prompt routes[merge] = %q, want loop/merge", got)
+	}
+	if got := byName["merge"].Routes["escalate"]; got != config.SupervisorLabel {
+		t.Errorf("merge prompt routes[escalate] = %q, want %q", got, config.SupervisorLabel)
 	}
 }
 
