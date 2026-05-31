@@ -218,20 +218,25 @@ That is the only intended re-trigger.
 
 These label names are the recommended default; they are configurable per prompt.
 
-## Example: a `plan` prompt and a `code` prompt
+## Example: `plan`, `code` and `merge` prompts
 
-Two prompts in one repo, each with its own label triple:
+Three prompts in one repo, each with its own label triple:
 
 | Prompt | InputLabel    | InProcessLabel           | OutputLabel       | Concurrency |
 |--------|---------------|---------------------------|-------------------|-------------|
 | plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
 | code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
+| merge  | `loop/merge`  | `loop/merge-in-process`  | `loop/merge-done` | 1 (one merge at a time) |
 
 A human adds `loop/plan` to an issue. agentloop runs the plan agent → posts the plan as a comment →
 moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/code` to the same
-issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR, and
-moves the issue to `loop/code-done`. Because the `plan` and `code` InputLabels are distinct, the
-issue maps to exactly one prompt at each step.
+issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR. The
+code prompt declares `routes: { merge: loop/merge }` and the default code prompt instructs the
+agent to emit `<!-- loop-route: merge -->`, so the issue moves to `loop/merge`. The merge agent
+then waits for CI, fixes failures on the PR branch until CI is green, and merges the PR — moving
+the issue to `loop/merge-done`. If CI cannot be made green it emits
+`<!-- loop-route: escalate -->` and the issue is moved to `NeedSupervisor` for a human to look at.
+Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at each step.
 
 ## Routing: let a prompt pick the next label itself
 

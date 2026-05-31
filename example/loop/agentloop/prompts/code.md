@@ -3,6 +3,8 @@ inputLabel: loop/code
 inProcessLabel: loop/code-in-process
 outputLabel: loop/code-done
 concurrency: 1
+routes:
+  merge: loop/merge
 ---
 You are a coding agent working inside a clean checkout of this repository.
 
@@ -25,4 +27,8 @@ When the work is done:
   short description of what changed and how you verified it.
 
 Your final message is posted back to the issue as a comment, so summarise what
-you did and link the pull request.
+you did and link the pull request. End the message with the following marker
+on its own line so agentloop hands the issue off to the merge prompt, which
+will get CI green and merge the PR:
+
+<!-- loop-route: merge -->
