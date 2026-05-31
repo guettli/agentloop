@@ -34,6 +34,7 @@
             go_1_26 # Go toolchain (matches go.mod / forge requirement)
             gopls # Go language server
             gotools # goimports etc.
+            golangci-lint # Go meta-linter (see .golangci.yaml)
             git
             forgeCli # forge CLI (issue-tracker access / auth setup)
             pre-commit # git pre-commit hooks (see .pre-commit-config.yaml)
@@ -41,6 +42,8 @@
             markdownlint-cli
             ripgrep
             go-task # Task runner: run `task` to build everything
+            nodejs # acpx runtime (acpx is a Node CLI)
+            pnpm # installs acpx into node_modules/ from pnpm-lock.yaml
           ];
         };
       }

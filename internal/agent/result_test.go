@@ -81,6 +81,36 @@ func TestParseResultInitOnly(t *testing.T) {
 	}
 }
 
+// TestParseResultRoute verifies that a trailing "<!-- loop-route: TOKEN -->"
+// marker is extracted into Result.Route and stripped from Result.Text.
+func TestParseResultRoute(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All clear.\n\n<!-- loop-route: code-ready -->"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Fatalf("Success = false (%+v)", r)
+	}
+	if r.Route != "code-ready" {
+		t.Errorf("Route = %q, want %q", r.Route, "code-ready")
+	}
+	if r.Text != "All clear." {
+		t.Errorf("Text = %q, want %q (marker should be stripped)", r.Text, "All clear.")
+	}
+}
+
+// TestParseResultNoRoute confirms that without a marker Route is empty and Text
+// is untouched.
+func TestParseResultNoRoute(t *testing.T) {
+	r := ParseResult([]byte(successStream))
+	if r.Route != "" {
+		t.Errorf("Route = %q, want empty", r.Route)
+	}
+	if r.Text != "Hello world" {
+		t.Errorf("Text = %q", r.Text)
+	}
+}
+
 // TestParseResultInitThenSuccess is the happy path: init and session/new
 // results precede the real session/prompt result. Success is keyed on the
 // prompt result's stopReason, not on the earlier setup results.
@@ -99,5 +129,94 @@ func TestParseResultInitThenSuccess(t *testing.T) {
 	}
 	if r.Text != "done" {
 		t.Errorf("Text = %q, want %q", r.Text, "done")
+	}
+}
+
+// TestParseResultFinalMessageOnly is the issue #19 reproduction: the agent
+// narrates ("working...") between tool calls, then writes a wrap-up summary
+// ("done, opened PR X") after the last tool call. Only the wrap-up belongs in
+// the posted comment.
+func TestParseResultFinalMessageOnly(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Run checks"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done, opened PR X"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.Text != "done, opened PR X" {
+		t.Errorf("Text = %q, want %q", r.Text, "done, opened PR X")
+	}
+}
+
+// TestParseResultMultipleToolCallRounds verifies that each tool call drops
+// the prior narration, so only the chunks after the *last* tool call survive.
+func TestParseResultMultipleToolCallRounds(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Now let me run the checks..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"check"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checks pass. "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Now let me create a branch..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"git"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done."}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.Text != "All done." {
+		t.Errorf("Text = %q, want %q", r.Text, "All done.")
+	}
+}
+
+// TestParseResultConsecutiveToolCalls covers the edge case where the agent
+// fires several tool calls back-to-back without text between them — the
+// reset is a no-op when the buffer is already empty.
+func TestParseResultConsecutiveToolCalls(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t2"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t2","status":"completed"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Text != "final" {
+		t.Errorf("Text = %q, want %q", r.Text, "final")
+	}
+}
+
+// TestParseResultPlanningOnly verifies the no-tool-call path is unchanged:
+// a planning run that only writes prose still yields the full concatenation.
+func TestParseResultPlanningOnly(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan: "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"step 1, "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"step 2."}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.Text != "Plan: step 1, step 2." {
+		t.Errorf("Text = %q, want %q", r.Text, "Plan: step 1, step 2.")
+	}
+}
+
+// TestParseResultToolCallBeforeAnyText: a tool call before any agent text
+// must not affect the buffer (nothing to reset), and the subsequent chunks
+// must be kept as the final message.
+func TestParseResultToolCallBeforeAnyText(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"only message"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Text != "only message" {
+		t.Errorf("Text = %q, want %q", r.Text, "only message")
 	}
 }

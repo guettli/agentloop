@@ -61,7 +61,7 @@ func configToken(domain string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	section := ""
 	sc := bufio.NewScanner(f)
