@@ -1,0 +1,9 @@
+{
+  "name": "agentloop-tools",
+  "private": true,
+  "description": "Pins the acpx CLI used to launch coding agents. Materialized to node_modules/.bin/acpx by `pnpm install --frozen-lockfile`.",
+  "packageManager": "pnpm@10.33.2",
+  "dependencies": {
+    "acpx": "0.10.0"
+  }
+}

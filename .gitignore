@@ -15,3 +15,6 @@
 
 # nix build output
 /result
+
+# pnpm install output (acpx is materialized here from pnpm-lock.yaml)
+/node_modules

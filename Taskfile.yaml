@@ -21,6 +21,12 @@ tasks:
     cmds:
       - pre-commit install
 
+  install-acpx:
+    desc: Install acpx (and its deps) from pnpm-lock.yaml into ./node_modules
+    deps: [_nix-check]
+    cmds:
+      - pnpm install --frozen-lockfile
+
   pre-commit:
     desc: Run all pre-commit hooks against all files
     deps: [_nix-check]
