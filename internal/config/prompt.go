@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +31,11 @@ const (
 
 // DefaultConcurrency is the per-prompt concurrency when not set.
 const DefaultConcurrency = 1
+
+// DefaultTimeout is the per-prompt max-runtime budget when not set. An agent
+// run alive longer than this is treated as hung and moved to NeedSupervisor by
+// the watchdog (see internal/loop).
+const DefaultTimeout = 30 * time.Minute
 
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
@@ -57,6 +63,11 @@ type Prompt struct {
 	// once. Defaults to DefaultConcurrency.
 	Concurrency int
 
+	// Timeout bounds how long a single agent run may stay alive. An agent
+	// older than this is killed and the issue moved to NeedSupervisor (see
+	// internal/loop watchdog). Defaults to DefaultTimeout.
+	Timeout time.Duration
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -74,6 +85,7 @@ type frontMatter struct {
 	OutputLabel     string            `yaml:"outputLabel"`
 	OpenOnly        *bool             `yaml:"openOnly"`
 	Concurrency     *int              `yaml:"concurrency"`
+	Timeout         *string           `yaml:"timeout"`
 	Routes          map[string]string `yaml:"routes"`
 }
 
@@ -105,6 +117,7 @@ func LoadPrompt(path string) (*Prompt, error) {
 		OutputLabel:     fm.OutputLabel,
 		OpenOnly:        true,
 		Concurrency:     DefaultConcurrency,
+		Timeout:         DefaultTimeout,
 		Routes:          fm.Routes,
 		Body:            strings.TrimSpace(string(body)),
 	}
@@ -113,6 +126,13 @@ func LoadPrompt(path string) (*Prompt, error) {
 	}
 	if fm.Concurrency != nil {
 		p.Concurrency = *fm.Concurrency
+	}
+	if fm.Timeout != nil {
+		d, err := time.ParseDuration(*fm.Timeout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s timeout: %w", path, err)
+		}
+		p.Timeout = d
 	}
 
 	if err := p.validate(); err != nil {
@@ -139,6 +159,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.Concurrency < 1 {
 		return fmt.Errorf("concurrency must be >= 1, got %d", p.Concurrency)
+	}
+	if p.Timeout <= 0 {
+		return fmt.Errorf("timeout must be > 0, got %s", p.Timeout)
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")

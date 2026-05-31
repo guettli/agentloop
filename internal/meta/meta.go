@@ -200,6 +200,22 @@ func (s *Store) LatestRunDir() (string, bool, error) {
 	return filepath.Join(s.dir, latest), true, nil
 }
 
+// LatestRunStart returns the start time of the most recent run directory. The
+// bool is false when there are no runs. It is the timestamp encoded in the
+// directory name (see CreateRun), so it does not require an extra meta key.
+func (s *Store) LatestRunStart() (time.Time, bool, error) {
+	dir, ok, err := s.LatestRunDir()
+	if err != nil || !ok {
+		return time.Time{}, false, err
+	}
+	ts := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(dir), runPrefix), "Z")
+	t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("invalid run directory name %q: %w", filepath.Base(dir), err)
+	}
+	return t, true, nil
+}
+
 // StartsWithin counts run starts that happened within window before now.
 func (s *Store) StartsWithin(window time.Duration, now time.Time) (int, error) {
 	starts, err := s.RunStarts()
