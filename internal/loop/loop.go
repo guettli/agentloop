@@ -28,7 +28,7 @@ import (
 
 // SupervisorLabel is added to an issue that needs human attention. It is always
 // treated as a global exclusion label.
-const SupervisorLabel = "NeedSupervisor"
+const SupervisorLabel = config.SupervisorLabel
 
 const (
 	lockFile          = "agent.lock"
@@ -320,17 +320,43 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, failNote(res))
 	}
 
+	target, err := routeTarget(p, res.Route)
+	if err != nil {
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
+	}
+
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
 		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+	next := withLoopLabel(issue, target)
+	if target == SupervisorLabel {
+		// Routing to NeedSupervisor uses the same shape as a failure: drop the
+		// loop/* label and add NeedSupervisor (preserving non-loop labels).
+		next = withExtraLabel(issue, SupervisorLabel)
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
 	}
 	r.cleanup(issue.Number)
 	return nil
+}
+
+// routeTarget picks the next label after a successful run. Empty route ->
+// OutputLabel. A non-empty route must match a key in p.Routes; an unknown route
+// is a configuration mismatch (the agent emitted a token the prompt does not
+// declare) and is surfaced as an error so the caller routes to NeedSupervisor.
+func routeTarget(p *config.Prompt, route string) (string, error) {
+	if route == "" {
+		return p.OutputLabel, nil
+	}
+	target, ok := p.Routes[route]
+	if !ok {
+		return "", fmt.Errorf("agent emitted unknown loop-route %q (prompt %s has no such route)", route, p.Name)
+	}
+	return target, nil
 }
 
 // fail moves an issue to NeedSupervisor: release the lock, post note, drop the
