@@ -288,7 +288,7 @@ filters by author server-side; GitHub and Gitea ignore it.
 Development uses a nix flake dev shell and [Task](https://taskfile.dev):
 
 ```
-./run task check    # gofmt + go vet + go test
+./run task check    # gofmt + go vet + golangci-lint + go test
 ./run task build    # build ./...
 ```
 
