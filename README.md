@@ -292,8 +292,19 @@ default) still throttles tight A→B→A loops.
 trackers do not reliably enforce this — GitHub has no mutually-exclusive label groups at all, and
 GitLab only enforces it for scoped labels (`loop::a`), with differing behaviour across
 Gitea/Forgejo. Therefore agentloop enforces it itself: every transition removes any other `loop/*`
-label before adding the target one. If an issue is found carrying two `loop/*` labels (e.g. set by
-hand), agentloop treats it as invalid and sets `NeedSupervisor` rather than guessing.
+label before adding the target one.
+
+If an issue is found carrying more than one `loop/*` label (e.g. set by hand), agentloop tries to
+resolve the conflict before falling back to `NeedSupervisor`:
+
+- An `OutputLabel` (e.g. `loop/plan-done`) is a terminal marker for a past prompt run, not a state
+  intent. When the only ambiguity is leftover `OutputLabel`(s), agentloop drops them and keeps the
+  live label (the `InputLabel` or `InProcessLabel` that names the issue's actual state). This handles
+  the common case of a human adding the next prompt's `InputLabel` (e.g. `loop/code`) without first
+  removing the previous prompt's `OutputLabel` (e.g. `loop/plan-done`). agentloop posts a short
+  comment naming the labels it removed.
+- Anything else (two `InputLabels`, `InputLabel` + `InProcessLabel`, etc.) is genuinely ambiguous and
+  the issue is moved to `NeedSupervisor`.
 
 # Validation
 
