@@ -71,6 +71,10 @@ loop/REPO-NAME/prompts/some-name.md:
   currently in this prompt's ProcessingLabel. Example: planning prompts (which create no PRs) can
   run concurrently (>1); coding prompts should stay at 1 so agents do not produce conflicting PRs /
   merge conflicts.
+- `timeout` (front-matter, Go duration string like `30m` or `2h`) bounds how long a single agent run
+  may stay alive. Defaults to `30m`. An agent older than its `timeout` is killed and the issue
+  moved to `NeedSupervisor` (see for-each-0 below), so a hung-but-alive agent cannot wedge the
+  per-prompt concurrency slot forever.
 
 # Loop
 
@@ -91,6 +95,9 @@ doing anything else:
   (finished, or failed → `NeedSupervisor`).
 - A running agent whose issue no longer carries the matching ProcessingLabel is flagged
   (`NeedSupervisor`) — state was tampered with.
+- A running agent whose run started longer than its prompt's `timeout` ago (default 30m) is treated
+  as hung: agentloop sends SIGTERM and moves the issue to `NeedSupervisor` with an explanatory
+  comment. This bounds how long a single agent may wedge the per-prompt concurrency slot.
 This makes the per-prompt concurrency count (number of issues in ProcessingLabel) trustworthy.
 
 for-each-1: Check if there are matching (open) issues (carrying the prompt's InputLabel). If yes,

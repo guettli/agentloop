@@ -138,6 +138,7 @@ func planPrompt() *config.Prompt {
 		OutputLabel:     "loop/plan-done",
 		OpenOnly:        true,
 		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
 		Body:            "do the plan",
 	}
 }
@@ -492,6 +493,7 @@ func reviewPrompt() *config.Prompt {
 		OutputLabel:     "loop/review-done",
 		OpenOnly:        true,
 		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
 		Body:            "do the review",
 	}
 }
@@ -650,6 +652,70 @@ func TestReconcileHandlesDeletedIssue(t *testing.T) {
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
 		t.Fatal("lock for deleted issue should be released")
+	}
+}
+
+// TestWatchdogFlagsHungAgent: a live agent lock whose run started longer than
+// the prompt's Timeout ago is killed and the issue is moved to NeedSupervisor.
+func TestWatchdogFlagsHungAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].Timeout = 10 * time.Minute
+	// Back-date the run dir to before now-Timeout: the watchdog must fire.
+	if _, err := r.store(1).CreateRun(now().Add(-30 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("hung agent labels = %v, want %s", got, SupervisorLabel)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("hung agent's lock should be released")
+	}
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "runtime budget") {
+		t.Fatalf("expected a runtime-budget comment, got %v", f.comments[1])
+	}
+}
+
+// TestWatchdogLeavesRecentAgent: a live agent lock whose run started within the
+// prompt's Timeout is left running.
+func TestWatchdogLeavesRecentAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].Timeout = 30 * time.Minute
+	// Run started 5 minutes ago: well within the budget.
+	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
+		t.Fatalf("recent agent should be left alone, labels = %v", got)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("recent agent's lock should be kept")
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("recent agent should produce no comment, got %v", f.comments[1])
 	}
 }
 
