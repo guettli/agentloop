@@ -430,3 +430,23 @@ Install it for a five-minute interval:
 ```
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
+
+## Tick summary
+
+Each loop emits a one-line structured summary at the end of every tick — a
+heartbeat that makes `cron.log` greppable:
+
+```
+tick loop=agentloop input.loop/plan=2 input.loop/code=0 started=1 finished_ok=1 finished_fail=0 orphans=0 hung=0 quarantined=0 auto_cleaned=0
+```
+
+Keys:
+
+- `loop=<name>`: the loop directory name.
+- `input.<InputLabel>=<n>`: open issues seen carrying this prompt's InputLabel.
+- `started=<n>`: agents successfully launched this tick.
+- `finished_ok` / `finished_fail`: agents whose run completed this tick, by outcome.
+- `orphans`: issues moved to `NeedSupervisor` because their `InProcessLabel` was removed externally.
+- `hung`: issues moved to `NeedSupervisor` by the watchdog (run exceeded the prompt's `timeout`).
+- `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
+- `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
