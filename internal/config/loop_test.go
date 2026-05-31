@@ -31,11 +31,11 @@ usernames: [guettli]
 `
 
 // promptMD builds prompt front-matter declaring all three labels from base,
-// e.g. base "loop/plan" -> loop/plan, loop/plan-in-progress, loop/plan-done.
+// e.g. base "loop/plan" -> loop/plan, loop/plan-in-process, loop/plan-done.
 func promptMD(base, body string) string {
 	return "---\n" +
 		"inputLabel: " + base + "\n" +
-		"processingLabel: " + base + InProgressSuffix + "\n" +
+		"inProcessLabel: " + base + InProcessSuffix + "\n" +
 		"outputLabel: " + base + DoneSuffix + "\n" +
 		"---\n" + body
 }
@@ -68,8 +68,8 @@ func TestLoadLoopNoPromptsFails(t *testing.T) {
 
 func TestLoadLoopDuplicateInputLabelFails(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
-		"a.md": "---\ninputLabel: loop/dup\nprocessingLabel: loop/a-ip\noutputLabel: loop/a-done\n---\na",
-		"b.md": "---\ninputLabel: loop/dup\nprocessingLabel: loop/b-ip\noutputLabel: loop/b-done\n---\nb",
+		"a.md": "---\ninputLabel: loop/dup\ninProcessLabel: loop/a-ip\noutputLabel: loop/a-done\n---\na",
+		"b.md": "---\ninputLabel: loop/dup\ninProcessLabel: loop/b-ip\noutputLabel: loop/b-done\n---\nb",
 	})
 	_, err := LoadLoop(dir)
 	if err == nil || !strings.Contains(err.Error(), "loop/dup") {
@@ -83,7 +83,7 @@ func TestLoadLoopRouteToAnotherPromptInput(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
 		"plan.md": "---\n" +
 			"inputLabel: loop/plan\n" +
-			"processingLabel: loop/plan-in-progress\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
 			"outputLabel: loop/plan-done\n" +
 			"routes:\n" +
 			"  code-ready: loop/code\n" +
@@ -96,22 +96,22 @@ func TestLoadLoopRouteToAnotherPromptInput(t *testing.T) {
 	}
 }
 
-// A route target that is some other prompt's processingLabel is rejected: it
+// A route target that is some other prompt's inProcessLabel is rejected: it
 // would jam the issue into a "processing" state with no live agent.
-func TestLoadLoopRouteToProcessingLabelFails(t *testing.T) {
+func TestLoadLoopRouteToInProcessLabelFails(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
 		"plan.md": "---\n" +
 			"inputLabel: loop/plan\n" +
-			"processingLabel: loop/plan-in-progress\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
 			"outputLabel: loop/plan-done\n" +
 			"routes:\n" +
-			"  go: loop/code-in-progress\n" +
+			"  go: loop/code-in-process\n" +
 			"---\nplan",
 		"code.md": promptMD("loop/code", "code"),
 	})
 	_, err := LoadLoop(dir)
-	if err == nil || !strings.Contains(err.Error(), "processingLabel") {
-		t.Fatalf("expected processingLabel error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "inProcessLabel") {
+		t.Fatalf("expected inProcessLabel error, got: %v", err)
 	}
 }
 
@@ -121,7 +121,7 @@ func TestLoadLoopRouteToUnknownLabelFails(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
 		"plan.md": "---\n" +
 			"inputLabel: loop/plan\n" +
-			"processingLabel: loop/plan-in-progress\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
 			"outputLabel: loop/plan-done\n" +
 			"routes:\n" +
 			"  go: loop/never-declared\n" +
@@ -136,8 +136,8 @@ func TestLoadLoopRouteToUnknownLabelFails(t *testing.T) {
 // One prompt's outputLabel collides with another prompt's inputLabel.
 func TestLoadLoopLabelCollisionFails(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
-		"plan.md": "---\ninputLabel: loop/plan\nprocessingLabel: loop/plan-ip\noutputLabel: loop/shared\n---\nplan",
-		"code.md": "---\ninputLabel: loop/shared\nprocessingLabel: loop/code-ip\noutputLabel: loop/code-done\n---\ncode",
+		"plan.md": "---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-ip\noutputLabel: loop/shared\n---\nplan",
+		"code.md": "---\ninputLabel: loop/shared\ninProcessLabel: loop/code-ip\noutputLabel: loop/code-done\n---\ncode",
 	})
 	_, err := LoadLoop(dir)
 	if err == nil || !strings.Contains(err.Error(), "loop/shared") {

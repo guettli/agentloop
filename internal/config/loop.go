@@ -63,14 +63,14 @@ func (l *Loop) validate() error {
 
 	// Every label managed by any prompt must be globally unique across the
 	// loop. This enforces all README invariants at once: InputLabels are
-	// unique, ProcessingLabel/OutputLabel never collide with another prompt's
+	// unique, InProcessLabel/OutputLabel never collide with another prompt's
 	// InputLabel, and the reserved-suffix derivation cannot clash (e.g. a
 	// prompt named "plan-done" colliding with "plan"'s OutputLabel).
 	owner := map[string]string{} // label -> "prompt.kind"
 	for _, p := range l.Prompts {
 		labels := []struct{ kind, val string }{
 			{"inputLabel", p.InputLabel},
-			{"processingLabel", p.ProcessingLabel},
+			{"inProcessLabel", p.InProcessLabel},
 			{"outputLabel", p.OutputLabel},
 		}
 		for _, lbl := range labels {
@@ -84,16 +84,16 @@ func (l *Loop) validate() error {
 
 	// Build the sets of valid / forbidden route targets.
 	validTargets := map[string]bool{SupervisorLabel: true}
-	processing := map[string]string{} // ProcessingLabel -> prompt name
+	processing := map[string]string{} // InProcessLabel -> prompt name
 	for _, p := range l.Prompts {
 		validTargets[p.InputLabel] = true
 		validTargets[p.OutputLabel] = true
-		processing[p.ProcessingLabel] = p.Name
+		processing[p.InProcessLabel] = p.Name
 	}
 	for _, p := range l.Prompts {
 		for token, target := range p.Routes {
 			if owner, isProc := processing[target]; isProc {
-				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's processingLabel; routes must not target a processing state",
+				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's inProcessLabel; routes must not target a processing state",
 					p.Name, token, target, owner)
 			}
 			if !validTargets[target] {

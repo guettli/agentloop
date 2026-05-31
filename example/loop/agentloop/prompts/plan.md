@@ -1,6 +1,6 @@
 ---
 inputLabel: loop/plan
-processingLabel: loop/plan-in-progress
+inProcessLabel: loop/plan-in-process
 outputLabel: loop/plan-done
 concurrency: 3
 ---
