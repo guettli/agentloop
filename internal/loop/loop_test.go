@@ -1,8 +1,10 @@
 package loop
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,17 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 )
+
+// captureLog redirects the standard log output to a buffer for the duration of
+// the test and returns it. It restores the previous writer on cleanup.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	prev := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
+}
 
 // initOrigin creates a local git repo with one commit on branch main and
 // returns its path, usable as a clone source.
@@ -821,5 +834,52 @@ func TestEnsureLabelsCreatesAll(t *testing.T) {
 		if !f.ensured[l] {
 			t.Errorf("label %q not ensured", l)
 		}
+	}
+}
+
+// TestRunEmitsTickSummary verifies that each Run emits one structured summary
+// line whose keys cover the counters described in issue #17: per-InputLabel
+// issues seen, agents started/finished, orphans, hung, multi-label
+// quarantines and auto-cleans.
+func TestRunEmitsTickSummary(t *testing.T) {
+	f := newFake()
+	// Two issues carrying the plan InputLabel: one allowed (starts), one whose
+	// author is disallowed (still counted in inputs but not started). The
+	// concurrency limit is 1 so only one start happens regardless.
+	f.add(1, "guettli", "open", "loop/plan")
+	f.add(2, "stranger", "open", "loop/plan")
+	// A multi-loop-label issue whose only ambiguity is a stale OutputLabel:
+	// resolveMultiLoop should auto-clean it.
+	f.add(3, "guettli", "open", "loop/plan-done", "loop/plan")
+
+	buf := captureLog(t)
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	out := buf.String()
+	wantTokens := []string{
+		"tick loop=r",
+		// #1 + #2 + #3 (its loop/plan label survives the auto-clean of the
+		// stale loop/plan-done) all match the input listing.
+		"input.loop/plan=3",
+		"started=1",
+		"finished_ok=0",
+		"finished_fail=0",
+		"orphans=0",
+		"hung=0",
+		"quarantined=0",
+		"auto_cleaned=1",
+	}
+	for _, tok := range wantTokens {
+		if !strings.Contains(out, tok) {
+			t.Errorf("summary missing %q\nfull log:\n%s", tok, out)
+		}
+	}
+	// Exactly one summary line per Run.
+	if got := strings.Count(out, "tick loop="); got != 1 {
+		t.Errorf("summary lines = %d, want 1\nfull log:\n%s", got, out)
 	}
 }

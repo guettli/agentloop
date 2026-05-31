@@ -1,0 +1,72 @@
+package loop
+
+import (
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+)
+
+// tickStats accumulates the counters emitted as a single structured summary
+// line at the end of each Runner.Run. Each Runner.Run gets a fresh value, so a
+// pointer field on Runner is safe (Run is single-threaded for a given Runner).
+type tickStats struct {
+	// inputs maps each prompt's InputLabel to the number of issues that were
+	// observed carrying it during start(). It is keyed by the label string
+	// (not the prompt name) so the log line is greppable for a specific label.
+	inputs map[string]int
+
+	// started counts agents successfully launched this tick (acpx.Start
+	// returned without error). watchStartup-detected early crashes therefore
+	// appear as both started and finished_fail.
+	started int
+
+	// finishedOK / finishedFail count agents whose run was completed (lock
+	// stale) this tick, by outcome.
+	finishedOK   int
+	finishedFail int
+
+	// orphans counts issues moved to NeedSupervisor by reconcile (the
+	// InProcessLabel was removed externally) plus orphans whose issue was
+	// deleted from the tracker while the agent was running.
+	orphans int
+
+	// hung counts issues moved to NeedSupervisor by the watchdog (a live
+	// agent whose run exceeded the prompt's Timeout).
+	hung int
+
+	// quarantined counts multi-loop-label issues moved to NeedSupervisor by
+	// resolveMultiLoop (genuinely ambiguous state).
+	quarantined int
+
+	// autoCleaned counts multi-loop-label issues whose only ambiguity was a
+	// stale OutputLabel and that resolveMultiLoop fixed in place.
+	autoCleaned int
+}
+
+func newTickStats() *tickStats {
+	return &tickStats{inputs: map[string]int{}}
+}
+
+// log emits the one-line structured summary for one loop's tick. Keys are
+// stable so cron.log can be grepped for, e.g., `input.loop/plan=` to see how
+// many issues that prompt saw on each tick.
+func (s *tickStats) log(loopName string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "tick loop=%s", loopName)
+
+	keys := make([]string, 0, len(s.inputs))
+	for k := range s.inputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, " input.%s=%d", k, s.inputs[k])
+	}
+
+	fmt.Fprintf(&b,
+		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d",
+		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned)
+
+	log.Println(b.String())
+}
