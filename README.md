@@ -233,6 +233,59 @@ issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which 
 moves the issue to `loop/code-done`. Because the `plan` and `code` InputLabels are distinct, the
 issue maps to exactly one prompt at each step.
 
+## Routing: let a prompt pick the next label itself
+
+A prompt can declare a `routes:` map in its front-matter to skip the default
+`OutputLabel` and send the issue to a different label based on a token the
+agent emits. The token is parsed from a **trailing HTML-comment marker** in the
+agent's final message:
+
+```text
+<the agent's normal markdown reply>
+
+<!-- loop-route: code-ready -->
+```
+
+The marker is invisible when the comment is rendered on the issue. The
+`<token>` (letters, digits, `-`, `_`) is looked up in the prompt's `routes:`:
+
+```yaml
+---
+inputLabel: loop/plan
+processingLabel: loop/plan-in-progress
+outputLabel: loop/plan-done          # default when no marker is emitted
+routes:
+  code-ready: loop/code              # small/scoped → hand off to the code prompt
+  needs-design: loop/plan            # ambiguous → run plan again
+  escalate: NeedSupervisor           # send to a human
+---
+```
+
+Semantics:
+
+- No marker (or empty token) → the issue moves to `OutputLabel` (today's
+  behaviour, unchanged).
+- Marker token matches a key in `routes:` → the issue moves to that target.
+- Marker token does **not** match any key → treated as a failure
+  (`NeedSupervisor`), because the agent emitted intent the prompt does not
+  declare. agentloop never silently demotes an unknown route to the default.
+
+Validation at loop load:
+
+- Each `routes:` value must be either `NeedSupervisor` or a label in the
+  `loop/` namespace.
+- Each `routes:` value must be a label managed by **some** prompt in the same
+  loop (i.e. an `inputLabel` or `outputLabel`) — agentloop only creates labels
+  it knows; an unknown label would not exist on the tracker.
+- A `routes:` value must **not** be another prompt's `processingLabel`:
+  routing into a "processing" state with no live agent would jam the issue.
+
+A routed handoff is just a label move — the next tick picks the issue up
+under its new label like any other transition. (Within one tick, if the target
+prompt is iterated after the source prompt in `prompts/` order, the handoff
+may also fire immediately.) The per-issue rate-limit (10 starts/hour by
+default) still throttles tight A→B→A loops.
+
 ## Uniqueness is enforced by agentloop, not the tracker
 
 `loop/FOO` must be unique per issue: an issue must not carry `loop/a` and `loop/b` at once. Issue
@@ -295,7 +348,7 @@ filters by author server-side; GitHub and Gitea ignore it.
 Development uses a nix flake dev shell and [Task](https://taskfile.dev):
 
 ```
-./run task check    # gofmt + go vet + go test
+./run task check    # gofmt + go vet + golangci-lint + go test
 ./run task build    # build ./...
 ```
 

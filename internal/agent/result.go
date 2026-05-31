@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -21,9 +22,22 @@ type Result struct {
 	// ErrorMessage is set when the stream contained a JSON-RPC error.
 	ErrorMessage string
 
-	// Text is the concatenated assistant message text (the comment body).
+	// Text is the concatenated assistant message text (the comment body),
+	// with any trailing route marker stripped.
 	Text string
+
+	// Route is the token the agent emitted in a trailing
+	// "<!-- loop-route: <token> -->" marker, or empty if no marker was found.
+	// The loop runner maps this token through the prompt's Routes map to pick
+	// the issue's next label (falling back to OutputLabel when unset).
+	Route string
 }
+
+// routeMarker matches "<!-- loop-route: TOKEN -->" with surrounding whitespace.
+// The token allows letters, digits, hyphen and underscore — enough for keys
+// like "code-ready" or "needs_design" while ruling out anything that could be
+// mistaken for prose.
+var routeMarker = regexp.MustCompile(`(?s)\s*<!--\s*loop-route:\s*([A-Za-z0-9_-]+)\s*-->\s*$`)
 
 // rpcMsg is the subset of an ACP JSON-RPC message we care about.
 //
@@ -92,6 +106,10 @@ func ParseResult(data []byte) Result {
 		}
 	}
 	res.Text = strings.TrimSpace(text.String())
+	if m := routeMarker.FindStringSubmatchIndex(res.Text); m != nil {
+		res.Route = res.Text[m[2]:m[3]]
+		res.Text = strings.TrimRight(res.Text[:m[0]], " \t\r\n")
+	}
 	res.Success = sawResult && res.ErrorMessage == ""
 	return res
 }

@@ -1,0 +1,8 @@
+# golangci-lint configuration. See https://golangci-lint.run/.
+# Run with: ./run task lint
+version: "2"
+
+linters:
+  # Default set: errcheck, govet, ineffassign, staticcheck, unused.
+  # Keep this minimal and lean on golangci-lint upstream defaults.
+  default: standard
