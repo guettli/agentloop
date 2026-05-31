@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentloop · webrtc console</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 15px/1.45 system-ui, sans-serif; margin: 0; padding: 1rem; max-width: 60rem; }
+    header { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
+    h1 { font-size: 1.1rem; margin: 0; }
+    #state { font-size: .8rem; padding: .15rem .5rem; border-radius: 1rem; background: #8884; }
+    #state.connected { background: #2a2; color: #fff; }
+    #state.failed { background: #c33; color: #fff; }
+    form { display: flex; gap: .5rem; margin: 1rem 0; flex-wrap: wrap; }
+    input, select, button, textarea { font: inherit; padding: .4rem .5rem; }
+    input[type=text] { flex: 1; min-width: 12rem; }
+    textarea { width: 100%; box-sizing: border-box; min-height: 4rem; font-family: ui-monospace, monospace; }
+    pre { background: #8881; padding: .75rem; border-radius: .4rem; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+    .muted { opacity: .6; }
+    label { font-size: .8rem; display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>agentloop · <span id="room" class="muted">…</span></h1>
+    <span id="state">connecting…</span>
+  </header>
+
+  <p class="muted" id="hint">
+    This shell connects peer-to-peer to the agent over WebRTC. The signaling
+    broker only relays the handshake; request/response traffic is direct.
+  </p>
+
+  <form id="req">
+    <select id="method">
+      <option>GET</option>
+      <option>POST</option>
+      <option>PUT</option>
+      <option>DELETE</option>
+    </select>
+    <input id="path" type="text" value="/api/status" aria-label="request path">
+    <button type="submit">Send</button>
+  </form>
+  <label for="body">Request body (optional)</label>
+  <textarea id="body" placeholder="request body"></textarea>
+
+  <h2 style="font-size:.95rem">Response</h2>
+  <pre id="out" class="muted">No request sent yet.</pre>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
