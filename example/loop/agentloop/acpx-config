@@ -5,4 +5,4 @@ agent: claude
 globalArgs: [--approve-all]
 # Other optional acpx flags:
 # globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
-# execArgs: [--model, sonnet]                   # exec-scoped flags, after "exec"
+# promptArgs: [--model, sonnet]                 # agent-scoped flags, after the agent name

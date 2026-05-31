@@ -75,6 +75,10 @@ loop/REPO-NAME/prompts/some-name.md:
   may stay alive. Defaults to `30m`. An agent older than its `timeout` is killed and the issue
   moved to `NeedSupervisor` (see for-each-0 below), so a hung-but-alive agent cannot wedge the
   per-prompt concurrency slot forever.
+- `maxRestarts` (front-matter, integer) caps how many times a crashed acpx process may be
+  relaunched against the same acpx session before the issue is escalated to `NeedSupervisor`.
+  Defaults to `3`; set to `0` to disable restart entirely (a crash escalates immediately). See
+  "Locking and crash recovery" below for what counts as a crash.
 
 # Loop
 
@@ -114,6 +118,13 @@ session (like `nohup`, so the agent keeps running after the loop process exits):
 - The prompt comes from the prompt file (`--file`); the issue title, body, number and URL are
   passed to the agent in addition to the prompt.
 - `--format json` is used; output is written to loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
+- acpx is invoked in its persistent-session form (`<agent> -s <session>`), not as
+  one-shot `<agent> exec`, so a crashed process can be relaunched against the same session in a
+  later tick (acpx transparently reconnects via `session/resume` or `session/load`). agentloop runs
+  `<agent> sessions ensure --name <session>` synchronously before each launch so the session record
+  exists when the prompt is dispatched; no extra setup is needed (acpx maintains `~/.acpx/sessions/`
+  itself). The session name is `agentloop-<repo>-issue-<NNNN>` — stable per issue (so a restart
+  resumes the same conversation) and unique per repo+issue.
 
 After starting, watch the subprocess for 5 seconds. If it crashes within that window, remove the
 InProcessLabel and set the `NeedSupervisor` label so a human can look at it.
@@ -150,6 +161,30 @@ recycled by an unrelated process). A command-line match is used instead of the e
 because acpx is an interpreted CLI — the process is `node`, not `acpx` — and because the unique
 prompt path rules out a false "still alive" after PID recycling. This way a `kill -9` or crash does
 not block future cron ticks forever.
+
+## Restart after a mid-run crash
+
+A stale per-issue lock whose `output.json` looks **truncated** — at least one JSON-RPC message was
+emitted, but no terminal `session/prompt` result and no error — is the signature of the acpx
+process dying mid-run (host reboot, OOM, `kill -9`). Because every run dispatches to a stable
+per-issue acpx session, the loop runner relaunches a fresh acpx process against the same session
+in the next tick rather than escalating: acpx then respawns the agent and reconnects via
+`session/resume` (or `session/load`), and a short comment on the issue names the restart number.
+The issue stays in its `InProcessLabel`; the per-issue lock is rewritten with the new PID; a new
+`run-XXXX/` directory captures the resumed run's output.
+
+The restart is bounded by:
+
+- `maxRestarts` (per-prompt front-matter, default 3) — once exceeded, the issue is escalated to
+  `NeedSupervisor`.
+- The per-issue rate-limit (10 starts/hour) — every restart counts as a start, so a flapping agent
+  cannot loop forever within an hour.
+- The watchdog (`timeout`) — a session that never finishes is still killed and escalated.
+
+A clean failure (the agent emitted an error message, or finished with a non-success stopReason) is
+**not** a crash: relaunching against the same session would just hit the same error, so those still
+escalate immediately. Runs started before this feature have no persisted session and also escalate
+on a crash (acpx has no session to resume).
 
 # Clone lifecycle
 

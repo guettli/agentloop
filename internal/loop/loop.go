@@ -346,6 +346,8 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	r.killOrphan(lk.info)
 	_ = lock.Release(r.lockPath(lk.number))
 	_ = r.store(lk.number).Delete(promptKey)
+	_ = r.store(lk.number).Delete(sessionKey)
+	_ = r.store(lk.number).Delete(restartsKey)
 }
 
 // watchdog flags hung-but-alive agents: a live per-issue lock whose run started
@@ -441,6 +443,18 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	if err != nil {
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err))
 	}
+	if res.Crashed {
+		restarted, err := r.maybeRestart(ctx, p, issue)
+		if err != nil {
+			return err
+		}
+		if restarted {
+			return nil
+		}
+		// Restart was declined (cap reached, rate-limit, legacy lock, ...):
+		// escalate with a note explaining why.
+		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
+	}
 	if !res.Success {
 		return r.fail(ctx, issue, failNote(res))
 	}
@@ -467,6 +481,132 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	r.cleanup(issue.Number)
 	return nil
+}
+
+// maybeRestart relaunches a crashed acpx process against the same session.
+// It returns (true, nil) when a relaunch happened (the issue stays in
+// InProcessLabel) and (false, nil) when restart is not applicable — the
+// caller then escalates via fail. Conditions for a restart:
+//   - the per-issue meta carries a session name (a legacy lock from before
+//     this feature has none, so there is no acpx-side session to resume);
+//   - the per-issue restart counter is below p.MaxRestarts;
+//   - the per-issue rate-limit window still has budget.
+func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forges.Issue) (bool, error) {
+	n := issue.Number
+	st := r.store(n)
+
+	session, hasSession, err := st.Get(sessionKey)
+	if err != nil {
+		return false, err
+	}
+	if !hasSession {
+		return false, nil // legacy run (no session persisted): cannot resume
+	}
+	if p.MaxRestarts <= 0 {
+		return false, nil
+	}
+	count, err := readRestartCount(st)
+	if err != nil {
+		return false, err
+	}
+	if count >= p.MaxRestarts {
+		return false, nil
+	}
+	ok, err := st.RateLimitOK(r.now())
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return false, err
+	}
+	resumeBody := "Your previous run was interrupted (the agent process exited unexpectedly). " +
+		"Continue from where you left off — your prior context is still loaded in this session."
+	promptText := agent.RenderPrompt(resumeBody, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return false, err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return false, err
+	}
+
+	pid, err := agent.Start(agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		Session:    session,
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return false, err
+	}
+
+	info := lock.Info{PID: pid, Match: promptPath}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return false, err
+	}
+	next := count + 1
+	if err := st.Set(restartsKey, strconv.Itoa(next)); err != nil {
+		return false, err
+	}
+	note := fmt.Sprintf(
+		"agentloop: previous agent process exited unexpectedly; resuming acpx session (restart %d/%d).",
+		next, p.MaxRestarts)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return false, err
+	}
+	return true, r.watchStartup(ctx, p, issue, info)
+}
+
+// readRestartCount returns the persisted restarts counter, defaulting to 0
+// when the key is missing or unparseable.
+func readRestartCount(st *meta.Store) (int, error) {
+	v, ok, err := st.Get(restartsKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, nil // treat a corrupt counter as zero; cleanup will rewrite it
+	}
+	return n, nil
+}
+
+// crashFailNote explains why a crashed run was escalated instead of restarted.
+// It examines the same per-issue state maybeRestart consulted, so the note
+// names the actual reason (cap reached, rate-limit, legacy lock, or no
+// restart configured).
+func (r *Runner) crashFailNote(n int, p *config.Prompt, res agent.Result) string {
+	st := r.store(n)
+	if _, ok, _ := st.Get(sessionKey); !ok {
+		return "agentloop: the agent process exited unexpectedly mid-run and the legacy run has no acpx session to resume."
+	}
+	if p.MaxRestarts <= 0 {
+		return "agentloop: the agent process exited unexpectedly mid-run; restart is disabled for this prompt (maxRestarts = 0)."
+	}
+	count, _ := readRestartCount(st)
+	if count >= p.MaxRestarts {
+		return fmt.Sprintf(
+			"agentloop: the agent process exited unexpectedly mid-run; restart cap reached (%d/%d).",
+			count, p.MaxRestarts)
+	}
+	if ok, _ := st.RateLimitOK(r.now()); !ok {
+		return "agentloop: the agent process exited unexpectedly mid-run; per-issue start rate-limit exhausted."
+	}
+	return failNote(res)
 }
 
 // routeTarget picks the next label after a successful run. Empty route ->
@@ -506,9 +646,12 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 // per-issue lock has already been released and the agent has exited by the time
 // cleanup runs, and the global lock guarantees no concurrent tick is cloning.
 func (r *Runner) cleanup(n int) {
-	// The lock is released; clear the prompt owner so reconcile does not later
-	// treat a recycled meta dir as a live lock's prompt.
+	// The lock is released; clear the per-run keys so a future run of this
+	// issue starts from a clean meta state (no leftover session/restart count
+	// from a previous prompt's run).
 	_ = r.store(n).Delete(promptKey)
+	_ = r.store(n).Delete(sessionKey)
+	_ = r.store(n).Delete(restartsKey)
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
@@ -625,10 +768,12 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 
+	session := r.sessionName(n)
 	pid, err := agent.Start(agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
+		Session:    session,
 		PromptPath: promptPath,
 		OutputPath: filepath.Join(runDir, agent.OutputFile),
 		StderrPath: filepath.Join(runDir, agent.StderrFile),
@@ -645,12 +790,23 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 	// Record which prompt owns this lock so reconcile can resolve a live lock
-	// back to its InProcessLabel without a tracker query.
+	// back to its InProcessLabel without a tracker query. Record the session
+	// name so finishOne can relaunch a crashed run against the same session.
 	if err := st.Set(promptKey, p.Name); err != nil {
+		return err
+	}
+	if err := st.Set(sessionKey, session); err != nil {
 		return err
 	}
 
 	return r.watchStartup(ctx, p, issue, info)
+}
+
+// sessionName is the stable acpx session name for an issue. It is unique per
+// repo+issue (so two issues never share a session) and stable across restarts
+// (so a relaunch resumes the same conversation rather than starting fresh).
+func (r *Runner) sessionName(n int) string {
+	return fmt.Sprintf("agentloop-%s-issue-%d", r.Loop.Name, n)
 }
 
 // watchStartup watches a freshly started agent for CrashWatch. If the agent
