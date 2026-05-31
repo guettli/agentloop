@@ -56,7 +56,7 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
@@ -131,19 +131,19 @@ func Start(spec StartSpec) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer stdin.Close()
+	defer func() { _ = stdin.Close() }()
 
 	out, err := os.Create(spec.OutputPath)
 	if err != nil {
 		return 0, err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 
 	errf, err := os.Create(spec.StderrPath)
 	if err != nil {
 		return 0, err
 	}
-	defer errf.Close()
+	defer func() { _ = errf.Close() }()
 
 	cmd := exec.Command(bin, spec.args()...)
 	cmd.Dir = spec.CloneDir
