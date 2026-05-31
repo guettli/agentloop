@@ -58,6 +58,56 @@ func TestParseResultEmpty(t *testing.T) {
 	if r.Success || r.Text != "" {
 		t.Errorf("empty parse = %+v", r)
 	}
+	if r.Crashed {
+		t.Errorf("empty output must not be Crashed (no session to resume)")
+	}
+}
+
+// TestParseResultCrashedTruncated: a stream with JSON updates but no terminal
+// session/prompt result is reported as Crashed=true (signature of a mid-run
+// process death — the loop runner will relaunch against the same session).
+func TestParseResultCrashedTruncated(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}
+{"jsonrpc":"2.0","id":"req-1","resul`
+	r := ParseResult([]byte(stream))
+	if !r.Crashed {
+		t.Errorf("Crashed = false, want true (%+v)", r)
+	}
+	if r.Success {
+		t.Error("Crashed stream must not be Success")
+	}
+}
+
+// TestParseResultCrashedAfterSetup: only the init/session-setup results were
+// seen, the prompt never produced a terminal result. The stream did produce
+// JSON, so the session exists and a restart can resume it — Crashed=true.
+func TestParseResultCrashedAfterSetup(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Crashed {
+		t.Errorf("Crashed = false, want true (%+v)", r)
+	}
+}
+
+// TestParseResultNotCrashedOnSuccess: a clean Success stream must not be
+// Crashed.
+func TestParseResultNotCrashedOnSuccess(t *testing.T) {
+	r := ParseResult([]byte(successStream))
+	if r.Crashed {
+		t.Errorf("successful run should not be Crashed (%+v)", r)
+	}
+}
+
+// TestParseResultNotCrashedOnError: an error/* message is a clean failure, not
+// a crash — relaunching it would just hit the same error.
+func TestParseResultNotCrashedOnError(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":"req-1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	r := ParseResult([]byte(stream))
+	if r.Crashed {
+		t.Errorf("error stream should not be Crashed (%+v)", r)
+	}
 }
 
 // TestParseResultInitOnly is the issue #2 reproduction: the stream initializes

@@ -4,6 +4,12 @@
 // after the short-lived cron process exits. Its JSON output is captured to
 // run-XXXX/output.json; a later cron tick detects completion when the per-issue
 // lock goes stale and then parses that file (README "Loop", for-each-2).
+//
+// Runs use acpx's persistent-session form (`<agent> -s <name>`), not the
+// one-shot `exec` form, so that a process that crashes mid-run can be relaunched
+// against the same session in a later tick. acpx itself transparently respawns
+// the agent and reconnects via session/resume or session/load (see README
+// "Locking and crash recovery").
 package agent
 
 import (
@@ -33,11 +39,13 @@ const (
 //
 // acpx is invoked as:
 //
-//	acpx [GlobalArgs] --format json <Agent> exec [ExecArgs] --file <prompt>
+//	acpx [GlobalArgs] --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
 //
 // GlobalArgs are acpx-global flags (before the agent), e.g. --json-strict,
-// --policy, --no-terminal, --suppress-reads. ExecArgs are exec-scoped prompt
-// options (after "exec").
+// --policy, --no-terminal, --suppress-reads. PromptArgs are agent-scoped flags
+// (after the agent name), e.g. --model. The persistent-session form is used
+// (no `exec` subcommand) so a crashed agent process can be relaunched against
+// the same session in a later tick (see package doc).
 type Config struct {
 	// Agent is the acpx agent name, e.g. "claude", "codex", "gemini".
 	Agent string `yaml:"agent"`
@@ -45,8 +53,9 @@ type Config struct {
 	// GlobalArgs are acpx-global flags placed before the agent name.
 	GlobalArgs []string `yaml:"globalArgs"`
 
-	// ExecArgs are exec-scoped flags placed after the "exec" subcommand.
-	ExecArgs []string `yaml:"execArgs"`
+	// PromptArgs are agent-scoped flags placed after the agent name. Examples:
+	// --model, --max-turns, --append-system-prompt.
+	PromptArgs []string `yaml:"promptArgs"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -94,6 +103,10 @@ type StartSpec struct {
 	// CloneDir is the working directory for the agent (the issue's clone).
 	CloneDir string
 
+	// Session is the acpx session name (passed via -s). Stable per issue so
+	// that a relaunch after a crash resumes the same conversation.
+	Session string
+
 	// PromptPath is the rendered prompt file passed to acpx via --file.
 	PromptPath string
 
@@ -104,27 +117,52 @@ type StartSpec struct {
 
 // args builds the acpx argument vector:
 //
-//	[GlobalArgs] --format json <Agent> exec [ExecArgs] --file <prompt>
+//	[GlobalArgs] --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
 func (s StartSpec) args() []string {
 	var args []string
 	args = append(args, s.Config.GlobalArgs...)
 	args = append(args, "--format", OutputFormat)
-	args = append(args, s.Config.Agent, "exec")
-	args = append(args, s.Config.ExecArgs...)
-	args = append(args, "--file", s.PromptPath)
+	args = append(args, s.Config.Agent)
+	args = append(args, s.Config.PromptArgs...)
+	args = append(args, "-s", s.Session, "--file", s.PromptPath)
+	return args
+}
+
+// ensureSessionArgs builds the acpx argv that creates (or no-ops) the named
+// session synchronously before a prompt is dispatched:
+//
+//	[GlobalArgs] <Agent> sessions ensure --name <Session>
+//
+// acpx's prompt form requires the session to already exist; running ensure
+// first turns a missing session into a no-op rather than a launch failure.
+func (s StartSpec) ensureSessionArgs() []string {
+	var args []string
+	args = append(args, s.Config.GlobalArgs...)
+	args = append(args, s.Config.Agent, "sessions", "ensure", "--name", s.Session)
 	return args
 }
 
 // Start launches acpx detached and returns its PID. It does not wait for the
 // process: the caller records the PID in the per-issue lock and lets a later
 // cron tick detect completion.
+//
+// Before launching the prompt, Start runs `acpx <Agent> sessions ensure` in the
+// same cwd so the session record exists when the prompt is dispatched. The
+// ensure call is synchronous; a failure aborts the launch.
 func Start(spec StartSpec) (int, error) {
 	if spec.Config == nil {
 		return 0, fmt.Errorf("agent: nil config")
 	}
+	if spec.Session == "" {
+		return 0, fmt.Errorf("agent: empty session name")
+	}
 	bin := spec.Bin
 	if bin == "" {
 		bin = ExeName
+	}
+
+	if err := ensureSession(bin, spec); err != nil {
+		return 0, err
 	}
 
 	stdin, err := os.Open(os.DevNull)
@@ -162,6 +200,18 @@ func Start(spec StartSpec) (int, error) {
 	// we never Wait (we are about to exit too).
 	_ = cmd.Process.Release()
 	return pid, nil
+}
+
+// ensureSession runs `acpx <Agent> sessions ensure --name <Session>`
+// synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
+// session already exists), so the only thing that matters is the exit code.
+func ensureSession(bin string, spec StartSpec) error {
+	cmd := exec.Command(bin, spec.ensureSessionArgs()...)
+	cmd.Dir = spec.CloneDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
+	}
+	return nil
 }
 
 // WritePrompt writes content to runDir/PromptFile and returns its path.

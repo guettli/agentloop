@@ -31,6 +31,16 @@ type Result struct {
 	// The loop runner maps this token through the prompt's Routes map to pick
 	// the issue's next label (falling back to OutputLabel when unset).
 	Route string
+
+	// Crashed reports that the stream looks truncated: at least one JSON-RPC
+	// message was parsed, but no terminal session/prompt result (stopReason)
+	// and no error message was produced. This is the signature of the agent
+	// process dying mid-run (host reboot, OOM, kill -9). Distinct from a clean
+	// failure (ErrorMessage set) and from a stream that produced no JSON at
+	// all (empty output / agent never started — both stay Success=false but
+	// Crashed=false). The loop runner uses it to decide whether to relaunch
+	// the run against the same acpx session.
+	Crashed bool
 }
 
 // routeMarker matches "<!-- loop-route: TOKEN -->" with surrounding whitespace.
@@ -78,6 +88,7 @@ func ParseResult(data []byte) Result {
 		res       Result
 		text      strings.Builder
 		sawResult bool
+		sawJSON   bool
 	)
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	// ACP messages (especially agent_message_chunk) can be large.
@@ -93,6 +104,7 @@ func ParseResult(data []byte) Result {
 			// contribute a result, so the run is treated as unsuccessful.
 			continue
 		}
+		sawJSON = true
 		if m.Method == "session/update" {
 			switch m.Params.Update.SessionUpdate {
 			case "agent_message_chunk":
@@ -130,6 +142,11 @@ func ParseResult(data []byte) Result {
 		res.Text = strings.TrimRight(res.Text[:m[0]], " \t\r\n")
 	}
 	res.Success = sawResult && res.ErrorMessage == ""
+	// "Crashed" = some JSON was produced but the stream never reached a
+	// terminal state (no stopReason, no error). An empty stream (no JSON at
+	// all) is not Crashed: the agent never started, so there is no session to
+	// resume — the loop runner must escalate instead of relaunching.
+	res.Crashed = sawJSON && !sawResult && res.ErrorMessage == ""
 	return res
 }
 

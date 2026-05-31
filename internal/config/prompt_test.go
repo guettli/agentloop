@@ -255,6 +255,56 @@ body
 	}
 }
 
+func TestLoadPromptDefaultMaxRestarts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxRestarts != DefaultMaxRestarts {
+		t.Errorf("MaxRestarts = %d, want %d", p.MaxRestarts, DefaultMaxRestarts)
+	}
+}
+
+func TestLoadPromptExplicitMaxRestarts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxRestarts: 0
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxRestarts != 0 {
+		t.Errorf("MaxRestarts = %d, want 0", p.MaxRestarts)
+	}
+}
+
+func TestLoadPromptBadMaxRestarts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxRestarts: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxRestarts") {
+		t.Fatalf("expected maxRestarts error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
