@@ -71,6 +71,10 @@ loop/REPO-NAME/prompts/some-name.md:
   currently in this prompt's ProcessingLabel. Example: planning prompts (which create no PRs) can
   run concurrently (>1); coding prompts should stay at 1 so agents do not produce conflicting PRs /
   merge conflicts.
+- `timeout` (front-matter, Go duration string like `30m` or `2h`) bounds how long a single agent run
+  may stay alive. Defaults to `30m`. An agent older than its `timeout` is killed and the issue
+  moved to `NeedSupervisor` (see for-each-0 below), so a hung-but-alive agent cannot wedge the
+  per-prompt concurrency slot forever.
 
 # Loop
 
@@ -91,6 +95,9 @@ doing anything else:
   (finished, or failed → `NeedSupervisor`).
 - A running agent whose issue no longer carries the matching ProcessingLabel is flagged
   (`NeedSupervisor`) — state was tampered with.
+- A running agent whose run started longer than its prompt's `timeout` ago (default 30m) is treated
+  as hung: agentloop sends SIGTERM and moves the issue to `NeedSupervisor` with an explanatory
+  comment. This bounds how long a single agent may wedge the per-prompt concurrency slot.
 This makes the per-prompt concurrency count (number of issues in ProcessingLabel) trustworthy.
 
 for-each-1: Check if there are matching (open) issues (carrying the prompt's InputLabel). If yes,
@@ -226,6 +233,59 @@ issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which 
 moves the issue to `loop/code-done`. Because the `plan` and `code` InputLabels are distinct, the
 issue maps to exactly one prompt at each step.
 
+## Routing: let a prompt pick the next label itself
+
+A prompt can declare a `routes:` map in its front-matter to skip the default
+`OutputLabel` and send the issue to a different label based on a token the
+agent emits. The token is parsed from a **trailing HTML-comment marker** in the
+agent's final message:
+
+```text
+<the agent's normal markdown reply>
+
+<!-- loop-route: code-ready -->
+```
+
+The marker is invisible when the comment is rendered on the issue. The
+`<token>` (letters, digits, `-`, `_`) is looked up in the prompt's `routes:`:
+
+```yaml
+---
+inputLabel: loop/plan
+processingLabel: loop/plan-in-progress
+outputLabel: loop/plan-done          # default when no marker is emitted
+routes:
+  code-ready: loop/code              # small/scoped → hand off to the code prompt
+  needs-design: loop/plan            # ambiguous → run plan again
+  escalate: NeedSupervisor           # send to a human
+---
+```
+
+Semantics:
+
+- No marker (or empty token) → the issue moves to `OutputLabel` (today's
+  behaviour, unchanged).
+- Marker token matches a key in `routes:` → the issue moves to that target.
+- Marker token does **not** match any key → treated as a failure
+  (`NeedSupervisor`), because the agent emitted intent the prompt does not
+  declare. agentloop never silently demotes an unknown route to the default.
+
+Validation at loop load:
+
+- Each `routes:` value must be either `NeedSupervisor` or a label in the
+  `loop/` namespace.
+- Each `routes:` value must be a label managed by **some** prompt in the same
+  loop (i.e. an `inputLabel` or `outputLabel`) — agentloop only creates labels
+  it knows; an unknown label would not exist on the tracker.
+- A `routes:` value must **not** be another prompt's `processingLabel`:
+  routing into a "processing" state with no live agent would jam the issue.
+
+A routed handoff is just a label move — the next tick picks the issue up
+under its new label like any other transition. (Within one tick, if the target
+prompt is iterated after the source prompt in `prompts/` order, the handoff
+may also fire immediately.) The per-issue rate-limit (10 starts/hour by
+default) still throttles tight A→B→A loops.
+
 ## Uniqueness is enforced by agentloop, not the tracker
 
 `loop/FOO` must be unique per issue: an issue must not carry `loop/a` and `loop/b` at once. Issue
@@ -288,7 +348,7 @@ filters by author server-side; GitHub and Gitea ignore it.
 Development uses a nix flake dev shell and [Task](https://taskfile.dev):
 
 ```
-./run task check          # gofmt + go vet + go test
+./run task check          # gofmt + go vet + golangci-lint + go test
 ./run task build          # build ./...
 ./run task install-acpx   # pnpm install --frozen-lockfile (materializes node_modules/.bin/acpx)
 ```
