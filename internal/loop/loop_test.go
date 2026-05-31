@@ -537,6 +537,98 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	}
 }
 
+func codePrompt() *config.Prompt {
+	return &config.Prompt{
+		Name:           "code",
+		InputLabel:     "loop/code",
+		InProcessLabel: "loop/code-in-process",
+		OutputLabel:    "loop/code-done",
+		OpenOnly:       true,
+		Concurrency:    1,
+		Timeout:        config.DefaultTimeout,
+		Body:           "do the code",
+	}
+}
+
+// TestRunAutoResolvesStaleOutputLabel verifies the README "Two loop/ label?"
+// scenario from issue #36: an OutputLabel left behind when the human adds the
+// next prompt's InputLabel is dropped silently, the live label is kept, and
+// the issue is then picked up under that label in the same tick.
+func TestRunAutoResolvesStaleOutputLabel(t *testing.T) {
+	f := newFake()
+	// loop/plan-done from a previous plan run + loop/code newly added by hand.
+	f.add(1, "guettli", "open", "loop/plan-done", "loop/code")
+	// loop/plan-done + loop/code-in-process: an agent is mid-run for code,
+	// plan-done is stale. Drop plan-done, keep the in-process label.
+	f.add(2, "guettli", "open", "loop/plan-done", "loop/code-in-process")
+	// All-OutputLabels case: drop them all, issue becomes inert.
+	f.add(3, "guettli", "open", "loop/plan-done", "loop/code-done")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	// Keep an agent "live" for issue 2 so start/finish do not act on it.
+	if err := lock.Write(r.lockPath(2), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Issue 1: plan-done is dropped; loop/code remains so start picks it up
+	// → moves to loop/code-in-process in the same tick. Neither plan-done nor
+	// NeedSupervisor must remain.
+	got1 := labelsOf(f, 1)
+	if contains(got1, "loop/plan-done") || contains(got1, SupervisorLabel) {
+		t.Fatalf("issue 1 labels = %v, want plan-done dropped and no NeedSupervisor", got1)
+	}
+	if !contains(got1, "loop/code") && !contains(got1, "loop/code-in-process") {
+		t.Fatalf("issue 1 labels = %v, want loop/code or loop/code-in-process", got1)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "loop/plan-done") {
+		t.Fatalf("issue 1 comments = %v, want note about loop/plan-done", f.comments[1])
+	}
+
+	// Issue 2: plan-done dropped, loop/code-in-process kept.
+	got2 := labelsOf(f, 2)
+	if contains(got2, "loop/plan-done") || contains(got2, SupervisorLabel) {
+		t.Fatalf("issue 2 labels = %v, want plan-done dropped and no NeedSupervisor", got2)
+	}
+	if !contains(got2, "loop/code-in-process") {
+		t.Fatalf("issue 2 labels = %v, want loop/code-in-process kept", got2)
+	}
+
+	// Issue 3: both OutputLabels dropped; no loop/* labels remain.
+	got3 := labelsOf(f, 3)
+	if contains(got3, SupervisorLabel) {
+		t.Fatalf("issue 3 labels = %v, want no NeedSupervisor", got3)
+	}
+	for _, l := range got3 {
+		if strings.HasPrefix(l, "loop/") {
+			t.Fatalf("issue 3 should have no loop/* labels, got %v", got3)
+		}
+	}
+}
+
+// TestRunPreservesNonLoopLabelsWhenAutoResolving verifies the auto-clean does
+// not clobber non-loop labels the user has set (e.g. "bug").
+func TestRunPreservesNonLoopLabelsWhenAutoResolving(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "bug", "loop/plan-done", "loop/code")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "bug") {
+		t.Fatalf("non-loop label dropped: %v", got)
+	}
+	if contains(got, "loop/plan-done") {
+		t.Fatalf("stale plan-done not dropped: %v", got)
+	}
+}
+
 // liveProc starts a harmless real child process and returns a lock.Info that
 // lock.IsHeldLive will report as live (its cmdline contains "sleep"). Using a
 // real process lets reconcile's best-effort SIGTERM target it instead of the
