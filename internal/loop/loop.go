@@ -28,7 +28,7 @@ import (
 
 // SupervisorLabel is added to an issue that needs human attention. It is always
 // treated as a global exclusion label.
-const SupervisorLabel = "NeedSupervisor"
+const SupervisorLabel = config.SupervisorLabel
 
 const (
 	lockFile          = "agent.lock"
@@ -101,6 +101,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	// derived from InProcessLabel is trustworthy in this same tick.
 	if err := r.reconcile(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile: %w", err))
+	}
+	// Bound how long a single agent run may stay alive: a live lock whose run
+	// started more than its prompt's Timeout ago is treated as hung — kill the
+	// agent and route the issue to NeedSupervisor. Runs after reconcile (which
+	// has already cleared tampered state) and before finish/start so the freed
+	// concurrency slot is usable in this same tick.
+	if err := r.watchdog(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("watchdog: %w", err))
 	}
 	for _, p := range r.Loop.Prompts {
 		if err := r.finish(ctx, p); err != nil {
@@ -277,6 +285,60 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(promptKey)
 }
 
+// watchdog flags hung-but-alive agents: a live per-issue lock whose run started
+// more than the prompt's Timeout ago is treated as failed. reconcile only
+// catches tampered state (InProcessLabel removed) and finish only catches
+// exited agents (stale lock), so without this an agent that holds the lock and
+// label but never exits would wedge its prompt's concurrency slot forever.
+func (r *Runner) watchdog(ctx context.Context) error {
+	locks, err := r.listLiveLocks()
+	if err != nil {
+		return err
+	}
+	now := r.now()
+	var errs []error
+	for _, lk := range locks {
+		if err := r.watchdogOne(ctx, lk, now); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) error {
+	p, ok := r.promptByName(lk.prompt)
+	if !ok {
+		// No prompt recorded (pre-upgrade lock) or the prompt has been removed
+		// from the config: we have no Timeout to enforce, so leave it to
+		// reconcile's fallback rather than guessing.
+		return nil
+	}
+	started, ok, err := r.store(lk.number).LatestRunStart()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil // a live lock with no run dir is itself anomalous; reconcile owns it
+	}
+	if now.Sub(started) <= p.Timeout {
+		return nil // within budget
+	}
+	issue, err := r.Tracker.GetIssue(ctx, lk.number)
+	if errors.Is(err, forges.ErrNotFound) {
+		// The issue was deleted while the agent was running; clean up the lock
+		// best-effort, there is nothing left to label or comment on.
+		r.dropOrphan(lk)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r.killOrphan(lk.info)
+	note := fmt.Sprintf(
+		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
+	return r.fail(ctx, issue, note)
+}
+
 // finish handles issues in the prompt's InProcessLabel whose agent has exited
 // (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
 // crashed agent leaves a stale lock and is treated here.
@@ -320,17 +382,43 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, failNote(res))
 	}
 
+	target, err := routeTarget(p, res.Route)
+	if err != nil {
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
+	}
+
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
 		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+	next := withLoopLabel(issue, target)
+	if target == SupervisorLabel {
+		// Routing to NeedSupervisor uses the same shape as a failure: drop the
+		// loop/* label and add NeedSupervisor (preserving non-loop labels).
+		next = withExtraLabel(issue, SupervisorLabel)
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
 	}
 	r.cleanup(issue.Number)
 	return nil
+}
+
+// routeTarget picks the next label after a successful run. Empty route ->
+// OutputLabel. A non-empty route must match a key in p.Routes; an unknown route
+// is a configuration mismatch (the agent emitted a token the prompt does not
+// declare) and is surfaced as an error so the caller routes to NeedSupervisor.
+func routeTarget(p *config.Prompt, route string) (string, error) {
+	if route == "" {
+		return p.OutputLabel, nil
+	}
+	target, ok := p.Routes[route]
+	if !ok {
+		return "", fmt.Errorf("agent emitted unknown loop-route %q (prompt %s has no such route)", route, p.Name)
+	}
+	return target, nil
 }
 
 // fail moves an issue to NeedSupervisor: release the lock, post note, drop the

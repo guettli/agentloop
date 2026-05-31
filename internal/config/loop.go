@@ -81,5 +81,26 @@ func (l *Loop) validate() error {
 			owner[lbl.val] = key
 		}
 	}
+
+	// Build the sets of valid / forbidden route targets.
+	validTargets := map[string]bool{SupervisorLabel: true}
+	processing := map[string]string{} // InProcessLabel -> prompt name
+	for _, p := range l.Prompts {
+		validTargets[p.InputLabel] = true
+		validTargets[p.OutputLabel] = true
+		processing[p.InProcessLabel] = p.Name
+	}
+	for _, p := range l.Prompts {
+		for token, target := range p.Routes {
+			if owner, isProc := processing[target]; isProc {
+				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's inProcessLabel; routes must not target a processing state",
+					p.Name, token, target, owner)
+			}
+			if !validTargets[target] {
+				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this loop (and is not %q)",
+					p.Name, token, target, SupervisorLabel)
+			}
+		}
+	}
 	return nil
 }
