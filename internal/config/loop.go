@@ -63,14 +63,14 @@ func (l *Loop) validate() error {
 
 	// Every label managed by any prompt must be globally unique across the
 	// loop. This enforces all README invariants at once: InputLabels are
-	// unique, ProcessingLabel/OutputLabel never collide with another prompt's
+	// unique, InProcessLabel/OutputLabel never collide with another prompt's
 	// InputLabel, and the reserved-suffix derivation cannot clash (e.g. a
 	// prompt named "plan-done" colliding with "plan"'s OutputLabel).
 	owner := map[string]string{} // label -> "prompt.kind"
 	for _, p := range l.Prompts {
 		labels := []struct{ kind, val string }{
 			{"inputLabel", p.InputLabel},
-			{"processingLabel", p.ProcessingLabel},
+			{"inProcessLabel", p.InProcessLabel},
 			{"outputLabel", p.OutputLabel},
 		}
 		for _, lbl := range labels {

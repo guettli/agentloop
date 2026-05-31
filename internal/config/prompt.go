@@ -15,12 +15,12 @@ const (
 	// LabelNamespace prefixes every state label agentloop manages.
 	LabelNamespace = "loop/"
 
-	// InProgressSuffix and DoneSuffix are the recommended naming convention
-	// the init command uses to generate ProcessingLabel and OutputLabel for a
+	// InProcessSuffix and DoneSuffix are the recommended naming convention
+	// the init command uses to generate InProcessLabel and OutputLabel for a
 	// new prompt. The parser does NOT derive labels: every prompt must declare
 	// all three explicitly.
-	InProgressSuffix = "-in-progress"
-	DoneSuffix       = "-done"
+	InProcessSuffix = "-in-process"
+	DoneSuffix      = "-done"
 )
 
 // DefaultConcurrency is the per-prompt concurrency when not set.
@@ -38,9 +38,9 @@ type Prompt struct {
 	// InputLabel selects which issues get this prompt (e.g. "loop/plan").
 	InputLabel string
 
-	// ProcessingLabel is set while the agent runs. Defaults to
-	// InputLabel + InProgressSuffix.
-	ProcessingLabel string
+	// InProcessLabel is set while the agent runs. Defaults to
+	// InputLabel + InProcessSuffix.
+	InProcessLabel string
 
 	// OutputLabel is set on success. Defaults to InputLabel + DoneSuffix.
 	OutputLabel string
@@ -58,11 +58,11 @@ type Prompt struct {
 
 // frontMatter is the strict schema of a prompt's YAML header.
 type frontMatter struct {
-	InputLabel      string `yaml:"inputLabel"`
-	ProcessingLabel string `yaml:"processingLabel"`
-	OutputLabel     string `yaml:"outputLabel"`
-	OpenOnly        *bool  `yaml:"openOnly"`
-	Concurrency     *int   `yaml:"concurrency"`
+	InputLabel     string `yaml:"inputLabel"`
+	InProcessLabel string `yaml:"inProcessLabel"`
+	OutputLabel    string `yaml:"outputLabel"`
+	OpenOnly       *bool  `yaml:"openOnly"`
+	Concurrency    *int   `yaml:"concurrency"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -86,14 +86,14 @@ func LoadPrompt(path string) (*Prompt, error) {
 	}
 
 	p := &Prompt{
-		Name:            strings.TrimSuffix(filepath.Base(path), ".md"),
-		Path:            path,
-		InputLabel:      fm.InputLabel,
-		ProcessingLabel: fm.ProcessingLabel,
-		OutputLabel:     fm.OutputLabel,
-		OpenOnly:        true,
-		Concurrency:     DefaultConcurrency,
-		Body:            strings.TrimSpace(string(body)),
+		Name:           strings.TrimSuffix(filepath.Base(path), ".md"),
+		Path:           path,
+		InputLabel:     fm.InputLabel,
+		InProcessLabel: fm.InProcessLabel,
+		OutputLabel:    fm.OutputLabel,
+		OpenOnly:       true,
+		Concurrency:    DefaultConcurrency,
+		Body:           strings.TrimSpace(string(body)),
 	}
 	if fm.OpenOnly != nil {
 		p.OpenOnly = *fm.OpenOnly
@@ -114,7 +114,7 @@ func LoadPrompt(path string) (*Prompt, error) {
 func (p *Prompt) validate() error {
 	for _, l := range []struct{ kind, val string }{
 		{"inputLabel", p.InputLabel},
-		{"processingLabel", p.ProcessingLabel},
+		{"inProcessLabel", p.InProcessLabel},
 		{"outputLabel", p.OutputLabel},
 	} {
 		if l.val == "" {

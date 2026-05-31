@@ -61,14 +61,14 @@ loop/REPO-NAME/prompts/some-name.md:
   derives label names — `agentloop init` generates them for new prompts):
   - InputLabel: selects which issues get this prompt (e.g. `loop/plan`). Must not be empty.
     This is the label a human adds to an issue to request the prompt.
-  - ProcessingLabel: set while the agent runs (e.g. `loop/plan-in-progress`).
+  - InProcessLabel: set while the agent runs (e.g. `loop/plan-in-process`).
   - OutputLabel: set when the agent finished successfully (e.g. `loop/plan-done`).
 - An issue carries at most ONE `loop/*` label at a time — that single label is the issue's state.
   Transitions are moves (see "Label state machine" below).
 - By default only open issues are selected. Can be overwritten.
 - Concurrency level can be defined. By default 1. This is **per prompt**: the maximum number of
   agents triggered by this prompt that may run at once. It is enforced by counting the issues
-  currently in this prompt's ProcessingLabel. Example: planning prompts (which create no PRs) can
+  currently in this prompt's InProcessLabel. Example: planning prompts (which create no PRs) can
   run concurrently (>1); coding prompts should stay at 1 so agents do not produce conflicting PRs /
   merge conflicts.
 
@@ -83,21 +83,21 @@ for every loop/*/config.yaml file it starts a goroutine.
 
 For each config:
 
-for-each-0 (reconcile): The set of running agents and the set of issues carrying a ProcessingLabel
-(`loop/<prompt>-in-progress`) can drift out of sync (a crashed agent leaves a stale label; a label
+for-each-0 (reconcile): The set of running agents and the set of issues carrying a InProcessLabel
+(`loop/<prompt>-in-process`) can drift out of sync (a crashed agent leaves a stale label; a label
 removed by hand leaves an orphan agent). agentloop reconciles this on **every** invocation before
 doing anything else:
-- An issue in ProcessingLabel whose per-issue lock is stale (PID gone) is treated by for-each-2
+- An issue in InProcessLabel whose per-issue lock is stale (PID gone) is treated by for-each-2
   (finished, or failed → `NeedSupervisor`).
-- A running agent whose issue no longer carries the matching ProcessingLabel is flagged
+- A running agent whose issue no longer carries the matching InProcessLabel is flagged
   (`NeedSupervisor`) — state was tampered with.
-This makes the per-prompt concurrency count (number of issues in ProcessingLabel) trustworthy.
+This makes the per-prompt concurrency count (number of issues in InProcessLabel) trustworthy.
 
 for-each-1: Check if there are matching (open) issues (carrying the prompt's InputLabel). If yes,
 then check that the prompt's concurrency limit is not reached and that no agent is active for that
 issue (should not happen in the happy-path). then ensure clone in loop-data/REPO-NAME/issues/NNNN exists
 and is on the configured head-branch. The directory might already exist. Move the issue to the
-ProcessingLabel (remove the InputLabel, add the ProcessingLabel). Start `acpx` detached in its own
+InProcessLabel (remove the InputLabel, add the InProcessLabel). Start `acpx` detached in its own
 session (like `nohup`, so the agent keeps running after the loop process exits):
 
 - The agent and its flags come from the per-repo acpx-config file. Because the agent runs
@@ -109,13 +109,13 @@ session (like `nohup`, so the agent keeps running after the loop process exits):
 - `--format json` is used; output is written to loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/output.json.
 
 After starting, watch the subprocess for 5 seconds. If it crashes within that window, remove the
-ProcessingLabel and set the `NeedSupervisor` label so a human can look at it.
+InProcessLabel and set the `NeedSupervisor` label so a human can look at it.
 
 for-each-2: Check if agents are finished. An agent is finished when its per-issue lock is stale
 (the acpx PID is gone) — only then is the run-XXXX/output.json complete and safe to parse (reading it
 while the agent is still running could yield partial JSON). If finished and successful, add the
 agent's final output (markdown) as a comment to the issue and move it to the OutputLabel (remove the
-ProcessingLabel, add the OutputLabel). If it failed, remove the ProcessingLabel and add
+InProcessLabel, add the OutputLabel). If it failed, remove the InProcessLabel and add
 `NeedSupervisor` instead.
 
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
@@ -196,7 +196,7 @@ the issue's state. agentloop moves it through the states:
 ```
 loop/plan              (InputLabel — issue is selected, waiting for an agent)
    │  agent starts → move
-loop/plan-in-progress  (ProcessingLabel — an agent is working)
+loop/plan-in-process  (InProcessLabel — an agent is working)
    │  success → move                     │  failure → move
 loop/plan-done         (OutputLabel)     │  (remove loop/*, add NeedSupervisor)
 ```
@@ -215,10 +215,10 @@ These label names are the recommended default; they are configurable per prompt.
 
 Two prompts in one repo, each with its own label triple:
 
-| Prompt | InputLabel    | ProcessingLabel           | OutputLabel       | Concurrency |
+| Prompt | InputLabel    | InProcessLabel           | OutputLabel       | Concurrency |
 |--------|---------------|---------------------------|-------------------|-------------|
-| plan   | `loop/plan`   | `loop/plan-in-progress`   | `loop/plan-done`  | >1 (no PRs) |
-| code   | `loop/code`   | `loop/code-in-progress`   | `loop/code-done`  | 1 (one PR at a time) |
+| plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
+| code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
 
 A human adds `loop/plan` to an issue. agentloop runs the plan agent → posts the plan as a comment →
 moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/code` to the same
@@ -238,12 +238,12 @@ hand), agentloop treats it as invalid and sets `NeedSupervisor` rather than gues
 # Validation
 
 For one loop/REPO-NAME directory, all InputLabels must be unique across prompts (so one issue maps
-to exactly one prompt). InputLabel, ProcessingLabel and OutputLabel are three distinct labels per
+to exactly one prompt). InputLabel, InProcessLabel and OutputLabel are three distinct labels per
 prompt, so a processing issue can never match its own (or another prompt's) InputLabel.
 
-Because the default names are derived (`loop/<prompt>` plus reserved suffixes `-in-progress` and
+Because the default names are derived (`loop/<prompt>` plus reserved suffixes `-in-process` and
 `-done`), agentloop validates at startup that no prompt's InputLabel collides with another prompt's
-ProcessingLabel or OutputLabel (e.g. a prompt named `plan-done` would collide with `plan`'s
+InProcessLabel or OutputLabel (e.g. a prompt named `plan-done` would collide with `plan`'s
 OutputLabel). agentloop knows the configured label names, so it matches issue labels against those
 exactly rather than parsing the suffix blindly.
 
@@ -267,7 +267,7 @@ re-triggers by moving the issue back to the InputLabel.
 # How to create the labels in the forge?
 
 agentloop creates the required issue labels in the forge if they are missing: each prompt's
-InputLabel, ProcessingLabel and OutputLabel (all `loop/*`), plus `NeedSupervisor`. This happens per
+InputLabel, InProcessLabel and OutputLabel (all `loop/*`), plus `NeedSupervisor`. This happens per
 repo (e.g. on first run / startup for that config), so the operator does not have to create them by
 hand.
 
@@ -304,7 +304,7 @@ loop/                        # commit this in your deployment repo
     config.yaml              # repoURL, usernames, exclusionLabels, headBranch
     acpx-config              # agent (claude/codex/...) + globalArgs: [--approve-all] (required)
     prompts/
-      plan.md                # front-matter: inputLabel, processingLabel, outputLabel, ...
+      plan.md                # front-matter: inputLabel, inProcessLabel, outputLabel, ...
       code.md
 loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lock
 ```

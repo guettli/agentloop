@@ -20,7 +20,7 @@ func writePrompt(t *testing.T, name, content string) string {
 func TestLoadPromptExplicitLabels(t *testing.T) {
 	path := writePrompt(t, "plan.md", `---
 inputLabel: loop/plan
-processingLabel: loop/plan-in-progress
+inProcessLabel: loop/plan-in-process
 outputLabel: loop/plan-done
 ---
 Please plan issue {{number}}.
@@ -32,8 +32,8 @@ Please plan issue {{number}}.
 	if p.Name != "plan" {
 		t.Errorf("Name = %q", p.Name)
 	}
-	if p.ProcessingLabel != "loop/plan-in-progress" || p.OutputLabel != "loop/plan-done" {
-		t.Errorf("labels = %q / %q", p.ProcessingLabel, p.OutputLabel)
+	if p.InProcessLabel != "loop/plan-in-process" || p.OutputLabel != "loop/plan-done" {
+		t.Errorf("labels = %q / %q", p.InProcessLabel, p.OutputLabel)
 	}
 	if !p.OpenOnly {
 		t.Errorf("OpenOnly should default to true")
@@ -48,8 +48,8 @@ Please plan issue {{number}}.
 
 func TestLoadPromptRequiresAllLabels(t *testing.T) {
 	cases := map[string]string{
-		"missing processingLabel": "---\ninputLabel: loop/plan\noutputLabel: loop/plan-done\n---\nb",
-		"missing outputLabel":     "---\ninputLabel: loop/plan\nprocessingLabel: loop/plan-in-progress\n---\nb",
+		"missing inProcessLabel": "---\ninputLabel: loop/plan\noutputLabel: loop/plan-done\n---\nb",
+		"missing outputLabel":    "---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\n---\nb",
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -64,7 +64,7 @@ func TestLoadPromptRequiresAllLabels(t *testing.T) {
 func TestLoadPromptExplicitOverrides(t *testing.T) {
 	path := writePrompt(t, "code.md", `---
 inputLabel: loop/code
-processingLabel: loop/code-running
+inProcessLabel: loop/code-running
 outputLabel: loop/code-finished
 openOnly: false
 concurrency: 3
@@ -75,7 +75,7 @@ Write the code.
 	if err != nil {
 		t.Fatalf("LoadPrompt: %v", err)
 	}
-	if p.ProcessingLabel != "loop/code-running" || p.OutputLabel != "loop/code-finished" {
+	if p.InProcessLabel != "loop/code-running" || p.OutputLabel != "loop/code-finished" {
 		t.Errorf("overrides not applied: %+v", p)
 	}
 	if p.OpenOnly {
@@ -126,7 +126,7 @@ body
 func TestLoadPromptEmptyBodyFails(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
-processingLabel: loop/x-in-progress
+inProcessLabel: loop/x-in-process
 outputLabel: loop/x-done
 ---
 `)
@@ -155,7 +155,7 @@ func TestLoadPromptUnclosedFrontMatterFails(t *testing.T) {
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
-processingLabel: loop/x-in-progress
+inProcessLabel: loop/x-in-process
 outputLabel: loop/x-done
 concurrency: 0
 ---
