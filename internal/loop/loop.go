@@ -88,13 +88,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	var errs []error
 	// Enforce loop/* label uniqueness before any prompt-level work. An issue
-	// carrying more than one loop/* label is ambiguous (trackers have no
-	// mutually-exclusive label groups), so quarantine it to NeedSupervisor.
-	// Running this first means a quarantined issue has already lost its loop/*
-	// labels by the time finish/start query the tracker, so it cannot be acted
-	// on twice in the same tick.
-	if err := r.quarantineMultiLoop(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("quarantine multi-loop: %w", err))
+	// carrying more than one loop/* label is usually ambiguous (trackers have
+	// no mutually-exclusive label groups), so quarantine it to NeedSupervisor.
+	// Stale OutputLabels are auto-cleaned (see resolveMultiLoop). Running this
+	// first means a quarantined or auto-cleaned issue has its loop/* labels
+	// already settled by the time finish/start query the tracker, so it cannot
+	// be acted on inconsistently in the same tick.
+	if err := r.resolveMultiLoop(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("resolve multi-loop: %w", err))
 	}
 	// Flag orphan agents (a live lock whose issue no longer carries the matching
 	// InProcessLabel) before finish/start, so the per-prompt concurrency count
@@ -135,12 +136,21 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 	return nil
 }
 
-// quarantineMultiLoop moves any issue carrying more than one loop/* label to
-// NeedSupervisor. It only sees labels this loop manages (the union of every
-// prompt's input/in-process/output labels), which is the same scope finish/start
+// resolveMultiLoop walks every issue carrying more than one loop/* label and
+// either auto-cleans it or quarantines it. An OutputLabel is a terminal marker
+// for a past prompt run, not a state intent: when the only ambiguity is
+// leftover OutputLabel(s) (the common case of a human adding the next prompt's
+// InputLabel without first removing the previous prompt's OutputLabel), we
+// drop them silently and keep the live label. Anything else (two InputLabels,
+// InputLabel + InProcessLabel, etc.) is genuinely ambiguous and quarantined to
+// NeedSupervisor.
+//
+// It only sees labels this loop manages (the union of every prompt's
+// input/in-process/output labels), which is the same scope finish/start
 // operate on.
-func (r *Runner) quarantineMultiLoop(ctx context.Context) error {
+func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 	managed := r.managedLabels()
+	outputs := r.outputLabelSet()
 	seen := map[int]bool{}
 	var errs []error
 	for _, l := range managed {
@@ -157,12 +167,55 @@ func (r *Runner) quarantineMultiLoop(ctx context.Context) error {
 			if len(loopLabels(issue)) <= 1 {
 				continue
 			}
-			if err := r.quarantineOne(ctx, issue); err != nil {
+			if err := r.resolveMultiLoopOne(ctx, issue, outputs); err != nil {
 				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// resolveMultiLoopOne decides what to do with a single multi-labelled issue.
+// If after dropping OutputLabels at most one loop/* label remains, the
+// conflict is auto-resolved (the OutputLabels were stale leftovers). Otherwise
+// the issue is quarantined to NeedSupervisor.
+func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, outputs map[string]bool) error {
+	var keep, stale []string
+	for _, l := range loopLabels(issue) {
+		if outputs[l] {
+			stale = append(stale, l)
+			continue
+		}
+		keep = append(keep, l)
+	}
+	if len(keep) > 1 {
+		return r.quarantineOne(ctx, issue)
+	}
+	return r.dropStaleOutputs(ctx, issue, stale)
+}
+
+// dropStaleOutputs rewrites the issue's labels to remove the named stale
+// OutputLabels, preserving every other label (loop/* or not). A short comment
+// explains the auto-clean so the human sees why their label disappeared.
+func (r *Runner) dropStaleOutputs(ctx context.Context, issue forges.Issue, stale []string) error {
+	drop := map[string]bool{}
+	for _, l := range stale {
+		drop[l] = true
+	}
+	var next []string
+	for _, l := range labelNames(issue) {
+		if drop[l] {
+			continue
+		}
+		next = append(next, l)
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: removed stale label(s) %s — an OutputLabel marks a previous prompt's terminal state, not the issue's current state.",
+		strings.Join(stale, ", "))
+	return r.Tracker.CreateComment(ctx, issue.Number, note)
 }
 
 // quarantineOne moves a single multi-labelled issue to NeedSupervisor, mirroring
@@ -173,6 +226,16 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 			"Resolve by leaving exactly one (or none) before removing %s.",
 		strings.Join(loopLabels(issue), ", "), SupervisorLabel)
 	return r.fail(ctx, issue, note)
+}
+
+// outputLabelSet is the set of every prompt's OutputLabel, used to recognise
+// terminal markers when resolving multi-loop-labelled issues.
+func (r *Runner) outputLabelSet() map[string]bool {
+	set := map[string]bool{}
+	for _, p := range r.Loop.Prompts {
+		set[p.OutputLabel] = true
+	}
+	return set
 }
 
 // managedLabels is the sorted, deduped union of every prompt's input,
