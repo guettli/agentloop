@@ -81,6 +81,36 @@ func TestParseResultInitOnly(t *testing.T) {
 	}
 }
 
+// TestParseResultRoute verifies that a trailing "<!-- loop-route: TOKEN -->"
+// marker is extracted into Result.Route and stripped from Result.Text.
+func TestParseResultRoute(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All clear.\n\n<!-- loop-route: code-ready -->"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Fatalf("Success = false (%+v)", r)
+	}
+	if r.Route != "code-ready" {
+		t.Errorf("Route = %q, want %q", r.Route, "code-ready")
+	}
+	if r.Text != "All clear." {
+		t.Errorf("Text = %q, want %q (marker should be stripped)", r.Text, "All clear.")
+	}
+}
+
+// TestParseResultNoRoute confirms that without a marker Route is empty and Text
+// is untouched.
+func TestParseResultNoRoute(t *testing.T) {
+	r := ParseResult([]byte(successStream))
+	if r.Route != "" {
+		t.Errorf("Route = %q, want empty", r.Route)
+	}
+	if r.Text != "Hello world" {
+		t.Errorf("Text = %q", r.Text)
+	}
+}
+
 // TestParseResultInitThenSuccess is the happy path: init and session/new
 // results precede the real session/prompt result. Success is keyed on the
 // prompt result's stopReason, not on the earlier setup results.
