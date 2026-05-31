@@ -1,0 +1,31 @@
+# Example Caddy config for the WebRTC web server (issue #49).
+#
+# DEFERRED: the deployment uses `agentloop-broker -spa ./web` over plain HTTP for
+# now (no TLS, no wildcard DNS). This file is the production target once the DNS
+# provider for the domain is chosen.
+#
+# Caddy terminates wildcard TLS for *.loop.<domain>, serves the static SPA shell
+# (web/) for any subdomain, and reverse-proxies /ws to the broker. One config
+# covers every subdomain; the SPA derives its room id from the hostname.
+#
+# Wildcard certs require the DNS-01 challenge, so you need a Caddy build with
+# your DNS provider's plugin:
+#
+#   xcaddy build --with github.com/caddy-dns/<provider>
+#
+# Replace <domain>, <provider>, and the env var name to match your setup.
+
+*.loop.<domain> {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+	}
+
+	@ws path /ws
+	reverse_proxy @ws 127.0.0.1:8080
+
+	handle {
+		root * /srv/agentloop/web
+		try_files {path} /index.html   # SPA fallback
+		file_server
+	}
+}
