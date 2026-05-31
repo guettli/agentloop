@@ -57,6 +57,13 @@ type Runner struct {
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 
+	// BootTime returns the host's last-boot wallclock time. Defaults to
+	// lock.BootTime (reads /proc/stat). It is used to classify a stale per-issue
+	// lock as either "interrupted by a reboot" (lock written before boot — the
+	// issue is re-queued) or "agent crashed" (lock written after boot — current
+	// NeedSupervisor behaviour). Tests inject a fake to stay hermetic.
+	BootTime func() (time.Time, error)
+
 	// Bin overrides the acpx binary (tests). Empty means "acpx".
 	Bin string
 
@@ -305,16 +312,40 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 }
 
 func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
-	runDir, ok, err := r.store(issue.Number).LatestRunDir()
+	runDir, runOK, err := r.store(issue.Number).LatestRunDir()
 	if err != nil {
 		return err
 	}
-	if !ok {
+	var (
+		res     agent.Result
+		readErr error
+	)
+	if runOK {
+		res, readErr = agent.ReadResult(runDir)
+	}
+	// If the run never finished (no run dir, output unreadable, or no terminal
+	// frame in the stream) AND the per-issue lock was written before the current
+	// boot, classify this as a host reboot rather than an agent crash and
+	// re-queue the issue for a fresh start on the next tick. A reboot leaves
+	// every lockfile in place but truncates output mid-stream, so the two
+	// signals together uniquely identify it. A run that recorded an explicit
+	// error or stopReason falls through to the existing fail path: the agent
+	// reported a real outcome before the reboot, which is not something to
+	// silently retry.
+	if rebootInterruption(runOK, res, readErr) {
+		rebooted, err := r.lockWrittenBeforeBoot(issue.Number)
+		if err != nil {
+			log.Printf("issue %d: classify stale lock: %v", issue.Number, err)
+		}
+		if rebooted {
+			return r.requeue(ctx, issue, p, "agentloop: agent interrupted by host reboot; re-queued.")
+		}
+	}
+	if !runOK {
 		return r.fail(ctx, issue, "agentloop: issue was in progress but no agent run was found.")
 	}
-	res, err := agent.ReadResult(runDir)
-	if err != nil {
-		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err))
+	if readErr != nil {
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", readErr))
 	}
 	if !res.Success {
 		return r.fail(ctx, issue, failNote(res))
@@ -357,6 +388,48 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 		return "", fmt.Errorf("agent emitted unknown loop-route %q (prompt %s has no such route)", route, p.Name)
 	}
 	return target, nil
+}
+
+// rebootInterruption reports whether the latest run looks like the agent was
+// cut off mid-stream rather than reporting a real outcome. It is true when
+// there is no run dir, the output file is unreadable, or the parsed result
+// contains no terminal frame at all (no stopReason and no JSON-RPC error).
+// Combined with a pre-boot lockfile, this uniquely identifies a host reboot —
+// a genuine in-band agent error has either an error message or a stopReason.
+func rebootInterruption(runOK bool, res agent.Result, readErr error) bool {
+	if !runOK || readErr != nil {
+		return true
+	}
+	return res.StopReason == "" && res.ErrorMessage == ""
+}
+
+// lockWrittenBeforeBoot reports whether the per-issue lockfile was last written
+// before the host's current boot time.
+func (r *Runner) lockWrittenBeforeBoot(n int) (bool, error) {
+	boot, err := r.bootTime()
+	if err != nil {
+		return false, err
+	}
+	return lock.WrittenBeforeBoot(r.lockPath(n), boot)
+}
+
+// requeue moves an issue from ProcessingLabel back to its prompt's InputLabel
+// without adding NeedSupervisor. Used when an in-progress agent was interrupted
+// by a host reboot (not a genuine crash), so the next tick picks it up like any
+// freshly queued issue. The per-issue rate limit still applies on that next
+// start, so a reboot loop cannot hammer the agent.
+func (r *Runner) requeue(ctx context.Context, issue forges.Issue, p *config.Prompt, note string) error {
+	_ = lock.Release(r.lockPath(issue.Number))
+	if note != "" {
+		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+			return err
+		}
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	r.cleanup(issue.Number)
+	return nil
 }
 
 // fail moves an issue to NeedSupervisor: release the lock, post note, drop the
@@ -557,6 +630,13 @@ func (r *Runner) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+func (r *Runner) bootTime() (time.Time, error) {
+	if r.BootTime != nil {
+		return r.BootTime()
+	}
+	return lock.BootTime()
 }
 
 func (r *Runner) crashWatch() time.Duration {

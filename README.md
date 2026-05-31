@@ -116,7 +116,11 @@ for-each-2: Check if agents are finished. An agent is finished when its per-issu
 while the agent is still running could yield partial JSON). If finished and successful, add the
 agent's final output (markdown) as a comment to the issue and move it to the OutputLabel (remove the
 ProcessingLabel, add the OutputLabel). If it failed, remove the ProcessingLabel and add
-`NeedSupervisor` instead.
+`NeedSupervisor` instead — *unless* the agent was interrupted by a host reboot (the lockfile was
+written before the host's current boot time and the run produced no terminal frame), in which case
+the issue is moved back to its InputLabel so the next tick re-runs it like any freshly queued issue.
+A stale lock whose mtime is *after* the current boot indicates the agent crashed under the running
+host and is still routed to `NeedSupervisor`. Boot time is read from `/proc/stat`'s `btime` line.
 
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
 prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
@@ -143,6 +147,15 @@ recycled by an unrelated process). A command-line match is used instead of the e
 because acpx is an interpreted CLI — the process is `node`, not `acpx` — and because the unique
 prompt path rules out a false "still alive" after PID recycling. This way a `kill -9` or crash does
 not block future cron ticks forever.
+
+A stale per-issue lock is then classified by comparing its lockfile mtime against the host's
+current boot time (from `/proc/stat`'s `btime` line):
+
+- mtime **before** boot AND the run produced no terminal frame (no `stopReason`, no JSON-RPC error)
+  → treated as a host reboot interruption. The issue is moved back to its InputLabel so the next
+  tick re-runs it; the per-issue rate limit (10 starts/hour) still throttles tight reboot loops.
+- mtime **after** boot, or the agent reported a real outcome before being interrupted →
+  treated as a genuine agent failure. The issue is moved to `NeedSupervisor` as before.
 
 # Clone lifecycle
 
