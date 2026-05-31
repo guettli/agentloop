@@ -160,9 +160,11 @@ func planPrompt() *config.Prompt {
 func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 	t.Helper()
 	cfg := &config.Config{
-		RepoURL:    initOrigin(t),
-		Usernames:  []string{"guettli"},
-		HeadBranch: "main",
+		RepoURL:         initOrigin(t),
+		Usernames:       []string{"guettli"},
+		HeadBranch:      "main",
+		RateLimitWindow: config.DefaultRateLimitWindow,
+		RateLimitMax:    config.DefaultRateLimitMax,
 	}
 	return &Runner{
 		Loop:       &config.Loop{Name: "r", Config: cfg, Prompts: []*config.Prompt{planPrompt()}},

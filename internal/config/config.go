@@ -4,29 +4,62 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/guettli/agentloop/internal/meta"
 )
 
 // DefaultHeadBranch is used when config.yaml does not set headBranch.
 const DefaultHeadBranch = "main"
 
+// DefaultRateLimitWindow and DefaultRateLimitMax are the per-issue rate-limit
+// defaults applied when config.yaml does not set rateLimitWindow /
+// rateLimitMax. They re-export the values defined by the meta package so the
+// rate-limit machinery and the configuration agree on a single source of
+// truth.
+const (
+	DefaultRateLimitWindow = meta.DefaultRateLimitWindow
+	DefaultRateLimitMax    = meta.DefaultRateLimitMax
+)
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
-	RepoURL string `yaml:"repoURL"`
+	RepoURL string
 
 	// Usernames is the allowlist of issue authors. Only issues created by one
 	// of these users are processed. Required and non-empty: otherwise anyone
 	// could instruct agents by creating an issue.
-	Usernames []string `yaml:"usernames"`
+	Usernames []string
 
 	// ExclusionLabels globally excludes issues carrying any of these labels,
 	// for example "NeedSupervisor".
-	ExclusionLabels []string `yaml:"exclusionLabels"`
+	ExclusionLabels []string
 
-	// HeadBranch is the branch clones are reset to. Defaults to "main".
-	HeadBranch string `yaml:"headBranch"`
+	// HeadBranch is the branch clones are reset to. Defaults to
+	// DefaultHeadBranch.
+	HeadBranch string
+
+	// RateLimitWindow and RateLimitMax bound the per-issue agent start rate
+	// (see meta.RateLimitOK). Default to DefaultRateLimitWindow and
+	// DefaultRateLimitMax, matching README's "do not start an agent more often
+	// than 10 times per hour".
+	RateLimitWindow time.Duration
+	RateLimitMax    int
+}
+
+// configYAML is the strict on-disk shape of config.yaml. It is kept separate
+// from Config so the duration field can be parsed from a Go duration string
+// (e.g. "30m", "2h") rather than yaml's untyped integer/string ambiguity.
+type configYAML struct {
+	RepoURL         string   `yaml:"repoURL"`
+	Usernames       []string `yaml:"usernames"`
+	ExclusionLabels []string `yaml:"exclusionLabels"`
+	HeadBranch      string   `yaml:"headBranch"`
+	RateLimitWindow *string  `yaml:"rateLimitWindow"`
+	RateLimitMax    *int     `yaml:"rateLimitMax"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -41,16 +74,38 @@ func Load(path string) (*Config, error) {
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 
-	var c Config
-	if err := dec.Decode(&c); err != nil {
+	var y configYAML
+	if err := dec.Decode(&y); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+
+	c := &Config{
+		RepoURL:         y.RepoURL,
+		Usernames:       y.Usernames,
+		ExclusionLabels: y.ExclusionLabels,
+		HeadBranch:      y.HeadBranch,
+		RateLimitWindow: DefaultRateLimitWindow,
+		RateLimitMax:    DefaultRateLimitMax,
+	}
+	if y.RateLimitWindow != nil {
+		d, err := time.ParseDuration(*y.RateLimitWindow)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s rateLimitWindow: %w", path, err)
+		}
+		c.RateLimitWindow = d
+	}
+	// Pointer-presence (not zero) tells "operator explicitly set this" from
+	// "field omitted", so writing rateLimitMax: 0 is surfaced as a validation
+	// error rather than silently overridden by the default.
+	if y.RateLimitMax != nil {
+		c.RateLimitMax = *y.RateLimitMax
 	}
 
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", path, err)
 	}
-	return &c, nil
+	return c, nil
 }
 
 func (c *Config) applyDefaults() {
@@ -70,6 +125,12 @@ func (c *Config) validate() error {
 		if u == "" {
 			return fmt.Errorf("usernames[%d] must not be empty", i)
 		}
+	}
+	if c.RateLimitWindow <= 0 {
+		return fmt.Errorf("rateLimitWindow must be > 0, got %s", c.RateLimitWindow)
+	}
+	if c.RateLimitMax < 1 {
+		return fmt.Errorf("rateLimitMax must be >= 1, got %d", c.RateLimitMax)
 	}
 	return nil
 }
