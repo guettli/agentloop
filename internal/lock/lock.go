@@ -21,7 +21,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Info identifies the process that owns a lock.
@@ -145,4 +148,61 @@ func Release(path string) error {
 		return nil
 	}
 	return err
+}
+
+// bootTime caches the parsed /proc/stat btime for the lifetime of the process.
+// Boot time is constant within a process, so reading /proc/stat once per
+// invocation is enough.
+var (
+	bootTimeOnce sync.Once
+	bootTimeVal  time.Time
+	bootTimeErr  error
+)
+
+// BootTime returns the host's last-boot wallclock time, parsed from the
+// `btime <unix-seconds>` line of /proc/stat. The result is cached for the
+// process lifetime.
+func BootTime() (time.Time, error) {
+	bootTimeOnce.Do(func() {
+		bootTimeVal, bootTimeErr = readBootTime("/proc/stat")
+	})
+	return bootTimeVal, bootTimeErr
+}
+
+func readBootTime(path string) (time.Time, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "btime ") {
+			continue
+		}
+		secs, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "btime ")), 10, 64)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parse btime in %s: %w", path, err)
+		}
+		return time.Unix(secs, 0), nil
+	}
+	return time.Time{}, fmt.Errorf("no btime line in %s", path)
+}
+
+// WrittenBeforeBoot reports whether the file at path was last modified before
+// the given boot time. It is used to distinguish a stale lock left by a host
+// reboot (file written before boot) from one left by a crashed agent (file
+// written after boot). A missing file is reported as (false, nil) — the caller
+// should treat that as "no surviving lock", not as a reboot.
+//
+// The boot time is taken as a parameter rather than read from /proc/stat here
+// so the caller controls the time source (the loop runner injects BootTime via
+// the same Now-style hook it uses for the wallclock, keeping tests hermetic).
+func WrittenBeforeBoot(path string, boot time.Time) (bool, error) {
+	st, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return st.ModTime().Before(boot), nil
 }

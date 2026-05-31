@@ -653,6 +653,121 @@ func TestReconcileHandlesDeletedIssue(t *testing.T) {
 	}
 }
 
+// TestFinishOneRebootRequeuesInsteadOfFailing simulates a host reboot: the
+// per-issue lockfile mtime is set before the injected BootTime, and the run's
+// output.json is truncated (no terminal frame). finishOne should re-queue the
+// issue to the prompt's InputLabel rather than route it to NeedSupervisor.
+// finishOne is exercised directly (not via Run) so the same-tick re-pickup by
+// start() does not mask the InputLabel transition under test.
+func TestFinishOneRebootRequeuesInsteadOfFailing(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	bootAt := now()
+	r.BootTime = func() (time.Time, error) { return bootAt, nil }
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	preBoot := bootAt.Add(-time.Hour)
+	if err := os.Chtimes(r.lockPath(1), preBoot, preBoot); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mid-stream truncation: only the chunk arrived, no terminal result frame.
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"in progress"}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	issue, _ := f.GetIssue(context.Background(), 1)
+	if err := r.finishOne(context.Background(), planPrompt(), issue); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan") || contains(got, SupervisorLabel) || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("reboot interruption should re-queue to InputLabel, got %v", got)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("requeue should release the lock")
+	}
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "host reboot") {
+		t.Fatalf("expected one reboot comment, got %v", f.comments[1])
+	}
+}
+
+// TestFinishOneCrashStillFails: a stale lock whose mtime is AFTER the boot time
+// is treated as a genuine agent crash under the current boot, so the existing
+// NeedSupervisor behaviour is preserved.
+func TestFinishOneCrashStillFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	// Boot one hour before the lock was written: the agent crashed under the
+	// current boot, not because of a reboot.
+	bootAt := now().Add(-time.Hour)
+	r.BootTime = func() (time.Time, error) { return bootAt, nil }
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Truncated output (no terminal frame): without the reboot signal, this is
+	// the existing "no result produced" failure.
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	issue, _ := f.GetIssue(context.Background(), 1)
+	if err := r.finishOne(context.Background(), planPrompt(), issue); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan") || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("crash under current boot should go to NeedSupervisor, got %v", got)
+	}
+}
+
+// TestFinishOneRebootWithAgentReportedErrorStillFails: when the agent reported
+// an explicit JSON-RPC error before being interrupted by a reboot, treat that
+// as a real failure rather than silently re-queueing — the agent had time to
+// say something went wrong.
+func TestFinishOneRebootWithAgentReportedErrorStillFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	bootAt := now()
+	r.BootTime = func() (time.Time, error) { return bootAt, nil }
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	preBoot := bootAt.Add(-time.Hour)
+	if err := os.Chtimes(r.lockPath(1), preBoot, preBoot); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	issue, _ := f.GetIssue(context.Background(), 1)
+	if err := r.finishOne(context.Background(), planPrompt(), issue); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan") {
+		t.Fatalf("agent-reported error during reboot should still fail, got %v", got)
+	}
+}
+
 func TestEnsureLabelsCreatesAll(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
