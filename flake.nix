@@ -34,6 +34,7 @@
             go_1_26 # Go toolchain (matches go.mod / forge requirement)
             gopls # Go language server
             gotools # goimports etc.
+            golangci-lint # Go meta-linter (see .golangci.yaml)
             git
             forgeCli # forge CLI (issue-tracker access / auth setup)
             pre-commit # git pre-commit hooks (see .pre-commit-config.yaml)
