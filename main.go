@@ -41,6 +41,13 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "status" {
+		if err := runStatus(os.Args[2:]); err != nil {
+			log.Fatalf("agentloop status: %v", err)
+		}
+		return
+	}
+
 	// git credential-helper protocol: git invokes us as
 	// "agentloop git-credential <get|store|erase>". Resolve the token from the
 	// same source as forge (see internal/gitcred). Keep output to stdout clean.

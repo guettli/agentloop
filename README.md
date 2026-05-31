@@ -519,3 +519,18 @@ Keys:
 - `hung`: issues moved to `NeedSupervisor` by the watchdog (run exceeded the prompt's `timeout`).
 - `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
+
+## Inspecting state: `agentloop status`
+
+`agentloop status` prints a read-only snapshot of every loop, derived entirely
+from `loop-data/`. It does not contact the forge, so it works offline and never
+modifies anything — useful for operators and for debugging stuck agents. For
+each issue with a meta directory it reports:
+
+- Whether the per-issue lock is live or stale (PID + match string).
+- Which prompt owns the live lock (if recorded).
+- The latest run directory and how long ago it started.
+- The parsed result of that run (success / route / stopReason / error).
+- The per-issue rate-limit count over the last hour (`N/10`).
+
+The global lock state is reported once at the top.
