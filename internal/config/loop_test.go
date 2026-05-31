@@ -77,6 +77,62 @@ func TestLoadLoopDuplicateInputLabelFails(t *testing.T) {
 	}
 }
 
+// A route targeting another prompt's input label is accepted (it is the
+// happy-path conditional handoff between prompts in the same loop).
+func TestLoadLoopRouteToAnotherPromptInput(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"processingLabel: loop/plan-in-progress\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  code-ready: loop/code\n" +
+			"  escalate: NeedSupervisor\n" +
+			"---\nplan",
+		"code.md": promptMD("loop/code", "code"),
+	})
+	if _, err := LoadLoop(dir); err != nil {
+		t.Fatalf("LoadLoop: %v", err)
+	}
+}
+
+// A route target that is some other prompt's processingLabel is rejected: it
+// would jam the issue into a "processing" state with no live agent.
+func TestLoadLoopRouteToProcessingLabelFails(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"processingLabel: loop/plan-in-progress\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  go: loop/code-in-progress\n" +
+			"---\nplan",
+		"code.md": promptMD("loop/code", "code"),
+	})
+	_, err := LoadLoop(dir)
+	if err == nil || !strings.Contains(err.Error(), "processingLabel") {
+		t.Fatalf("expected processingLabel error, got: %v", err)
+	}
+}
+
+// A route target that is not managed by any prompt (and is not NeedSupervisor)
+// is rejected — agentloop only creates labels it knows.
+func TestLoadLoopRouteToUnknownLabelFails(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"processingLabel: loop/plan-in-progress\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  go: loop/never-declared\n" +
+			"---\nplan",
+	})
+	_, err := LoadLoop(dir)
+	if err == nil || !strings.Contains(err.Error(), "loop/never-declared") {
+		t.Fatalf("expected unknown-target error, got: %v", err)
+	}
+}
+
 // One prompt's outputLabel collides with another prompt's inputLabel.
 func TestLoadLoopLabelCollisionFails(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
