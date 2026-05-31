@@ -66,6 +66,13 @@ type rpcMsg struct {
 
 // ParseResult parses acpx --format json NDJSON output. A truncated or
 // result-less stream (e.g. the agent crashed) yields Success=false.
+//
+// Text holds only the agent's *final* message: the run of agent_message_chunk
+// text that follows the last tool call. The agent narrates as it works
+// ("running checks..." → tool call → "checks pass, opening PR..." → tool call
+// → final summary), and only the wrap-up summary belongs in the issue comment
+// (issue #19). For streams without any tool calls (e.g. a planning run that
+// only writes prose) the full concatenation is kept.
 func ParseResult(data []byte) Result {
 	var (
 		res       Result
@@ -86,10 +93,22 @@ func ParseResult(data []byte) Result {
 			// contribute a result, so the run is treated as unsuccessful.
 			continue
 		}
-		if m.Method == "session/update" &&
-			m.Params.Update.SessionUpdate == "agent_message_chunk" &&
-			m.Params.Update.Content.Type == "text" {
-			text.WriteString(m.Params.Update.Content.Text)
+		if m.Method == "session/update" {
+			switch m.Params.Update.SessionUpdate {
+			case "agent_message_chunk":
+				if m.Params.Update.Content.Type == "text" {
+					text.WriteString(m.Params.Update.Content.Text)
+				}
+			case "tool_call", "tool_call_update":
+				// A tool call after some narration means the accumulated
+				// text was an interim "working on it" message, not the
+				// final summary. Drop it so only chunks following the last
+				// tool call survive. Consecutive tool calls with no text
+				// between them are a no-op.
+				if text.Len() > 0 {
+					text.Reset()
+				}
+			}
 		}
 		// Only the terminal session/prompt result counts as success. The
 		// initialize (id:0) and session/new (id:1) responses also carry a
