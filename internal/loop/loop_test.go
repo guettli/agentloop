@@ -132,13 +132,13 @@ func now() time.Time {
 
 func planPrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:            "plan",
-		InputLabel:      "loop/plan",
-		ProcessingLabel: "loop/plan-in-progress",
-		OutputLabel:     "loop/plan-done",
-		OpenOnly:        true,
-		Concurrency:     1,
-		Body:            "do the plan",
+		Name:           "plan",
+		InputLabel:     "loop/plan",
+		InProcessLabel: "loop/plan-in-process",
+		OutputLabel:    "loop/plan-done",
+		OpenOnly:       true,
+		Concurrency:    1,
+		Body:           "do the plan",
 	}
 }
 
@@ -200,7 +200,7 @@ func TestRunStartsAgent(t *testing.T) {
 	}
 
 	got := labelsOf(f, 1)
-	if !contains(got, "loop/plan-in-progress") || contains(got, "loop/plan") {
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
 		t.Fatalf("labels after start = %v", got)
 	}
 	if contains(got, SupervisorLabel) {
@@ -228,15 +228,15 @@ func TestRunSkipsDisallowedAuthor(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-progress") {
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
 		t.Fatalf("disallowed author should not be started: %v", got)
 	}
 }
 
 func TestRunRespectsConcurrency(t *testing.T) {
 	f := newFake()
-	// One issue already processing (fills concurrency 1), one waiting.
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	// One issue already in-process (fills concurrency 1), one waiting.
+	f.add(1, "guettli", "open", "loop/plan-in-process")
 	f.add(2, "guettli", "open", "loop/plan")
 	// Make #1 look like it has a live agent so finish() leaves it in place.
 	self, _ := lock.Self()
@@ -255,7 +255,7 @@ func TestRunRespectsConcurrency(t *testing.T) {
 
 func TestRunFinishesSuccessfully(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 
 	// Stale lock + a successful run output.
@@ -276,7 +276,7 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") || contains(got, "loop/plan-in-progress") {
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") || contains(got, "loop/plan-in-process") {
 		t.Fatalf("labels after finish = %v", got)
 	}
 	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done" {
@@ -289,7 +289,7 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 
 func TestRunFailureGoesToSupervisor(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
@@ -308,7 +308,7 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	got := labelsOf(f, 1)
-	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-progress") {
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-process") {
 		t.Fatalf("failed issue should be NeedSupervisor: %v", got)
 	}
 }
@@ -332,8 +332,8 @@ func TestRunCrashWatchToSupervisor(t *testing.T) {
 // other issues from being processed.
 func TestRunOneFailingIssueDoesNotBlockOthers(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
-	f.add(2, "guettli", "open", "loop/plan-in-progress")
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.add(2, "guettli", "open", "loop/plan-in-process")
 	// Posting the success comment for issue 1 fails; issue 2 must still finish.
 	f.failComment[1] = true
 	r := newRunner(t, f, "")
@@ -368,7 +368,7 @@ func TestRunOneFailingIssueDoesNotBlockOthers(t *testing.T) {
 // per-issue clone directory (to bound disk) while keeping the recent run dir.
 func TestRunCleansCloneAfterFinish(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 
 	// Pretend a clone exists for this issue.
@@ -401,13 +401,13 @@ func TestRunCleansCloneAfterFinish(t *testing.T) {
 
 func reviewPrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:            "review",
-		InputLabel:      "loop/review",
-		ProcessingLabel: "loop/review-in-progress",
-		OutputLabel:     "loop/review-done",
-		OpenOnly:        true,
-		Concurrency:     1,
-		Body:            "do the review",
+		Name:           "review",
+		InputLabel:     "loop/review",
+		InProcessLabel: "loop/review-in-process",
+		OutputLabel:    "loop/review-done",
+		OpenOnly:       true,
+		Concurrency:    1,
+		Body:           "do the review",
 	}
 }
 
@@ -418,8 +418,8 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	f := newFake()
 	// Two different prompts' input labels at once.
 	f.add(1, "guettli", "open", "loop/plan", "loop/review")
-	// Input label + this loop's own processing label.
-	f.add(2, "guettli", "open", "loop/plan", "loop/plan-in-progress")
+	// Input label + this loop's own in-process label.
+	f.add(2, "guettli", "open", "loop/plan", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{planPrompt(), reviewPrompt()}
 
@@ -468,11 +468,11 @@ func liveProc(t *testing.T) lock.Info {
 }
 
 // TestReconcileFlagsOrphanWhenLabelRemoved: a live agent lock whose issue lost
-// its ProcessingLabel (removed by hand) is flagged NeedSupervisor and its lock
+// its InProcessLabel (removed by hand) is flagged NeedSupervisor and its lock
 // is released.
 func TestReconcileFlagsOrphanWhenLabelRemoved(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open") // ProcessingLabel removed externally
+	f.add(1, "guettli", "open") // InProcessLabel removed externally
 	r := newRunner(t, f, "")
 	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
 		t.Fatal(err)
@@ -499,10 +499,10 @@ func TestReconcileFlagsOrphanWhenLabelRemoved(t *testing.T) {
 }
 
 // TestReconcileLeavesHealthyAgentAlone: a live lock whose issue still carries
-// the ProcessingLabel is left untouched.
+// the InProcessLabel is left untouched.
 func TestReconcileLeavesHealthyAgentAlone(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
 	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
 		t.Fatal(err)
@@ -514,7 +514,7 @@ func TestReconcileLeavesHealthyAgentAlone(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
 		t.Fatalf("healthy agent should be left alone, labels = %v", got)
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
@@ -523,12 +523,12 @@ func TestReconcileLeavesHealthyAgentAlone(t *testing.T) {
 }
 
 // TestReconcileFallbackWithoutPromptMeta: a live lock with no prompt meta
-// (pre-upgrade) falls back to "carries any ProcessingLabel" — flagged when it
+// (pre-upgrade) falls back to "carries any InProcessLabel" — flagged when it
 // carries none, left alone when it still carries one.
 func TestReconcileFallbackWithoutPromptMeta(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open")                          // no loop label -> orphan
-	f.add(2, "guettli", "open", "loop/plan-in-progress") // still processing -> healthy
+	f.add(1, "guettli", "open")                         // no loop label -> orphan
+	f.add(2, "guettli", "open", "loop/plan-in-process") // still in-process -> healthy
 	r := newRunner(t, f, "")
 	for _, n := range []int{1, 2} {
 		if err := lock.Write(r.lockPath(n), liveProc(t)); err != nil {
@@ -543,8 +543,8 @@ func TestReconcileFallbackWithoutPromptMeta(t *testing.T) {
 	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
 		t.Fatalf("issue 1 (no label) should be flagged: %v", got)
 	}
-	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
-		t.Fatalf("issue 2 (still processing) should be left alone: %v", got)
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("issue 2 (still in-process) should be left alone: %v", got)
 	}
 }
 
@@ -574,7 +574,7 @@ func TestEnsureLabelsCreatesAll(t *testing.T) {
 	if err := r.ensureLabels(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range []string{SupervisorLabel, "loop/plan", "loop/plan-in-progress", "loop/plan-done"} {
+	for _, l := range []string{SupervisorLabel, "loop/plan", "loop/plan-in-process", "loop/plan-done"} {
 		if !f.ensured[l] {
 			t.Errorf("label %q not ensured", l)
 		}

@@ -1,6 +1,6 @@
 ---
 inputLabel: loop/code
-processingLabel: loop/code-in-progress
+inProcessLabel: loop/code-in-process
 outputLabel: loop/code-done
 concurrency: 1
 ---

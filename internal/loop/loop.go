@@ -97,8 +97,8 @@ func (r *Runner) Run(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("quarantine multi-loop: %w", err))
 	}
 	// Flag orphan agents (a live lock whose issue no longer carries the matching
-	// ProcessingLabel) before finish/start, so the per-prompt concurrency count
-	// derived from ProcessingLabel is trustworthy in this same tick.
+	// InProcessLabel) before finish/start, so the per-prompt concurrency count
+	// derived from InProcessLabel is trustworthy in this same tick.
 	if err := r.reconcile(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile: %w", err))
 	}
@@ -118,7 +118,7 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 		return err
 	}
 	for _, p := range r.Loop.Prompts {
-		for _, l := range []string{p.InputLabel, p.ProcessingLabel, p.OutputLabel} {
+		for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel} {
 			if err := r.Tracker.EnsureLabel(ctx, l); err != nil {
 				return err
 			}
@@ -129,7 +129,7 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 
 // quarantineMultiLoop moves any issue carrying more than one loop/* label to
 // NeedSupervisor. It only sees labels this loop manages (the union of every
-// prompt's input/processing/output labels), which is the same scope finish/start
+// prompt's input/in-process/output labels), which is the same scope finish/start
 // operate on.
 func (r *Runner) quarantineMultiLoop(ctx context.Context) error {
 	managed := r.managedLabels()
@@ -168,11 +168,11 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 }
 
 // managedLabels is the sorted, deduped union of every prompt's input,
-// processing and output labels.
+// in-process and output labels.
 func (r *Runner) managedLabels() []string {
 	set := map[string]bool{}
 	for _, p := range r.Loop.Prompts {
-		for _, l := range []string{p.InputLabel, p.ProcessingLabel, p.OutputLabel} {
+		for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel} {
 			set[l] = true
 		}
 	}
@@ -185,7 +185,7 @@ func (r *Runner) managedLabels() []string {
 }
 
 // reconcile flags orphan agents: a per-issue lock whose owner process is alive
-// but whose issue no longer carries the matching ProcessingLabel (the label was
+// but whose issue no longer carries the matching InProcessLabel (the label was
 // removed or swapped externally). Such an agent runs untracked, leaks its lock
 // and is uncounted by concurrency, so the README treats it as tampered state
 // and moves the issue to NeedSupervisor (best-effort killing the agent).
@@ -219,27 +219,27 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 		return err
 	}
 	if r.lockMatchesLabels(lk, issue) {
-		return nil // healthy: the expected ProcessingLabel is still present
+		return nil // healthy: the expected InProcessLabel is still present
 	}
 	// Orphan: kill the agent best-effort, then route the issue to NeedSupervisor
 	// (fail releases the lock, posts the note and clears the prompt meta).
 	r.killOrphan(lk.info)
-	note := "agentloop: orphan agent detected — the processing label was removed " +
+	note := "agentloop: orphan agent detected — the in-process label was removed " +
 		"externally while the agent was still running, so its state was tampered with."
 	return r.fail(ctx, issue, note)
 }
 
-// lockMatchesLabels reports whether issue still carries the ProcessingLabel that
+// lockMatchesLabels reports whether issue still carries the InProcessLabel that
 // the lock's prompt expects. For a lock written before the prompt name was
 // persisted (pre-upgrade) or whose prompt is no longer configured, it falls
-// back to "carries any of this loop's ProcessingLabels", so in-flight agents
+// back to "carries any of this loop's InProcessLabels", so in-flight agents
 // started before an upgrade are not spuriously flagged.
 func (r *Runner) lockMatchesLabels(lk liveLock, issue forges.Issue) bool {
 	if p, ok := r.promptByName(lk.prompt); ok {
-		return hasLabel(issue, p.ProcessingLabel)
+		return hasLabel(issue, p.InProcessLabel)
 	}
 	for _, p := range r.Loop.Prompts {
-		if hasLabel(issue, p.ProcessingLabel) {
+		if hasLabel(issue, p.InProcessLabel) {
 			return true
 		}
 	}
@@ -277,11 +277,11 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(promptKey)
 }
 
-// finish handles issues in the prompt's ProcessingLabel whose agent has exited
+// finish handles issues in the prompt's InProcessLabel whose agent has exited
 // (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
 // crashed agent leaves a stale lock and is treated here.
 func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
-	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.ProcessingLabel, false)
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
 		return err
 	}
@@ -377,13 +377,13 @@ func failNote(res agent.Result) string {
 }
 
 // start launches agents for the prompt's InputLabel issues, respecting the
-// per-prompt concurrency limit (counted from the ProcessingLabel).
+// per-prompt concurrency limit (counted from the InProcessLabel).
 func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
-	processing, err := r.Tracker.ListIssuesByLabel(ctx, p.ProcessingLabel, false)
+	inProcess, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
 		return err
 	}
-	active := len(processing)
+	active := len(inProcess)
 	if active >= p.Concurrency {
 		return nil
 	}
@@ -394,7 +394,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	}
 	// Process every eligible issue; collect per-issue errors so one issue that
 	// fails to start does not block the rest. A failed start still consumed a
-	// concurrency slot (the issue was moved to ProcessingLabel, or its state is
+	// concurrency slot (the issue was moved to InProcessLabel, or its state is
 	// now uncertain), so count it as active.
 	var errs []error
 	for _, issue := range inputs {
@@ -448,8 +448,8 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			return err
 		}
 	}
-	// Move input -> processing before starting the agent (README order).
-	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.ProcessingLabel)); err != nil {
+	// Move input -> in-process before starting the agent (README order).
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
 		return err
 	}
 
@@ -494,7 +494,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 	// Record which prompt owns this lock so reconcile can resolve a live lock
-	// back to its ProcessingLabel without a tracker query.
+	// back to its InProcessLabel without a tracker query.
 	if err := st.Set(promptKey, p.Name); err != nil {
 		return err
 	}

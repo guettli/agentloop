@@ -89,16 +89,16 @@ globalArgs: [--approve-all]
 }
 
 // promptMD builds a prompt file declaring all three labels explicitly from the
-// recommended naming convention (loop/<name>, -in-progress, -done).
+// recommended naming convention (loop/<name>, -in-process, -done).
 func promptMD(name, extraFrontMatter, body string) string {
 	base := config.LabelNamespace + name
 	return fmt.Sprintf(`---
 inputLabel: %s
-processingLabel: %s
+inProcessLabel: %s
 outputLabel: %s
 %s---
 %s`,
-		base, base+config.InProgressSuffix, base+config.DoneSuffix, extraFrontMatter, body)
+		base, base+config.InProcessSuffix, base+config.DoneSuffix, extraFrontMatter, body)
 }
 
 func planPromptMD() string {
