@@ -41,6 +41,15 @@ func main() {
 		return
 	}
 
+	// "agentloop webrtc-agent" connects out to the signaling broker and exposes
+	// the read-only status API to a phone over WebRTC (see webrtc.go, issue #49).
+	if len(os.Args) > 1 && os.Args[1] == "webrtc-agent" {
+		if err := runWebRTCAgent(os.Args[2:]); err != nil {
+			log.Fatalf("agentloop webrtc-agent: %v", err)
+		}
+		return
+	}
+
 	// git credential-helper protocol: git invokes us as
 	// "agentloop git-credential <get|store|erase>". Resolve the token from the
 	// same source as forge (see internal/gitcred). Keep output to stdout clean.
