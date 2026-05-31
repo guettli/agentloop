@@ -430,3 +430,67 @@ Install it for a five-minute interval:
 ```
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
+
+# WebRTC web server (issue #49)
+
+agentloop runs on a NAT'd PC with no inbound ports, yet you may want to check its
+status from a phone. The WebRTC web server exposes a read-only status API from
+the agent to a phone browser over a **peer-to-peer** DataChannel. A tiny
+signaling broker relays only the WebRTC handshake (SDP/ICE); request/response
+traffic never touches the broker.
+
+```
+        ┌──────── VPS ────────┐
+        │  agentloop-broker    │  relays SDP/ICE only; one room per id
+        └──────────────────────┘
+           ▲ wss (claim id+token)   ▲ wss (phone joins room id)
+   ┌───────┴────────┐        ┌───────┴────────┐
+   │ agent on PC    │        │ phone browser  │
+   │ (answerer)     │        │ (SPA, offerer) │
+   └───────┬────────┘        └───────┬────────┘
+           └──── WebRTC DataChannel (direct P2P) ────┘
+```
+
+Roles: the phone is the **offerer**, the agent is the **answerer**; both reach
+the broker outbound over a websocket, so neither needs inbound ports. The
+subdomain (`s1` of `s1.loop.<domain>`) is the room id and the agent id — all the
+same string. This is built for **one phone per room at a time** (single-user
+monitoring): a second phone replaces the first.
+
+Components:
+
+- **`cmd/agentloop-broker`** — the signaling broker
+  ([internal/webrtc/signal](internal/webrtc/signal)). Accepts an agent claiming an
+  id with a token (first claim sets the token; later claims must match; a live
+  agent cannot be displaced), accepts a phone joining that id, and forwards
+  opaque SDP/ICE between them. `-claims <file>` persists id→token-hash so claims
+  survive a restart.
+- **the agent** — `agentloop webrtc-agent -ws <url> -id <id>` (token from
+  `AGENTLOOP_WEBRTC_TOKEN`). It dials the broker, answers offers with pion, and
+  bridges each request frame to the in-process read-only status handler
+  ([internal/webui](internal/webui)) via `httptest` — no extra listening socket.
+  Responses are chunked with backpressure so large payloads work; it reconnects
+  with its token on any socket drop.
+- **the SPA shell** ([web/](web/)) — one static bundle served on every subdomain.
+  It derives the room id from `location.hostname` (or `?id=` for local testing),
+  negotiates the DataChannel, and exposes `rpc(method, path, headers, body)`. The
+  default UI is a generic request console; build per-server UIs on top of
+  `window.agentloop.rpc(...)`.
+
+**TLS / Caddy is deferred** (the domain's DNS provider is still TBD). In
+production, Caddy terminates wildcard TLS for `*.loop.<domain>`, serves `web/`,
+and reverse-proxies `/ws` to the broker — see
+[web/Caddyfile.example](web/Caddyfile.example). Until then the broker serves the
+SPA itself over plain HTTP, giving a complete runnable system:
+
+```
+# on the VPS (or locally for testing):
+go build -o agentloop-broker ./cmd/agentloop-broker
+./agentloop-broker -addr 127.0.0.1:8080 -spa ./web -claims loop-data/webrtc-claims.json
+
+# on the NAT'd PC running agentloop:
+AGENTLOOP_WEBRTC_TOKEN=some-secret \
+  ./agentloop webrtc-agent -ws ws://BROKER_HOST:8080/ws -id s1
+
+# then open http://BROKER_HOST:8080/?id=s1 in a browser
+```
