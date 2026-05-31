@@ -138,6 +138,7 @@ func planPrompt() *config.Prompt {
 		OutputLabel:     "loop/plan-done",
 		OpenOnly:        true,
 		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
 		Body:            "do the plan",
 	}
 }
@@ -287,6 +288,91 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	}
 }
 
+// TestRunFinishesWithRoute verifies that an agent emitting a loop-route marker
+// makes finishOne move the issue to the routed target instead of OutputLabel.
+func TestRunFinishesWithRoute(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	// Add a "code" prompt so loop/code is a valid route target.
+	codeP := &config.Prompt{
+		Name:            "code",
+		InputLabel:      "loop/code",
+		ProcessingLabel: "loop/code-in-progress",
+		OutputLabel:     "loop/code-done",
+		OpenOnly:        true,
+		Concurrency:     1,
+		Body:            "code it",
+	}
+	planP := planPrompt()
+	planP.Routes = map[string]string{"code-ready": "loop/code"}
+	r.Loop.Prompts = []*config.Prompt{planP, codeP}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan looks small enough.\n\n<!-- loop-route: code-ready -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	// The route moves the issue into loop/code. The code prompt's start() may
+	// then pick it up within the same tick (loop/code -> loop/code-in-progress)
+	// — either is a valid post-route state, but it must not be plan-done or
+	// still plan-in-progress.
+	if !contains(got, "loop/code") && !contains(got, "loop/code-in-progress") {
+		t.Fatalf("routed labels = %v, want loop/code or loop/code-in-progress", got)
+	}
+	if contains(got, "loop/plan-done") || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("routed labels = %v, should not retain plan-* labels", got)
+	}
+	if len(f.comments[1]) == 0 || f.comments[1][0] != "Plan looks small enough." {
+		t.Fatalf("comment = %v; marker should be stripped", f.comments[1])
+	}
+}
+
+// TestRunFinishesWithUnknownRouteFails verifies that an agent emitting a route
+// token the prompt does not declare is treated as a failure (NeedSupervisor),
+// not silently demoted to the default OutputLabel.
+func TestRunFinishesWithUnknownRouteFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	// planPrompt has no Routes at all, so any non-empty route is "unknown".
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done.\n\n<!-- loop-route: unknown-token -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-done") {
+		t.Fatalf("unknown-route issue should be NeedSupervisor: %v", got)
+	}
+}
+
 func TestRunFailureGoesToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-progress")
@@ -407,6 +493,7 @@ func reviewPrompt() *config.Prompt {
 		OutputLabel:     "loop/review-done",
 		OpenOnly:        true,
 		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
 		Body:            "do the review",
 	}
 }
@@ -565,6 +652,70 @@ func TestReconcileHandlesDeletedIssue(t *testing.T) {
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
 		t.Fatal("lock for deleted issue should be released")
+	}
+}
+
+// TestWatchdogFlagsHungAgent: a live agent lock whose run started longer than
+// the prompt's Timeout ago is killed and the issue is moved to NeedSupervisor.
+func TestWatchdogFlagsHungAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].Timeout = 10 * time.Minute
+	// Back-date the run dir to before now-Timeout: the watchdog must fire.
+	if _, err := r.store(1).CreateRun(now().Add(-30 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("hung agent labels = %v, want %s", got, SupervisorLabel)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("hung agent's lock should be released")
+	}
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "runtime budget") {
+		t.Fatalf("expected a runtime-budget comment, got %v", f.comments[1])
+	}
+}
+
+// TestWatchdogLeavesRecentAgent: a live agent lock whose run started within the
+// prompt's Timeout is left running.
+func TestWatchdogLeavesRecentAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].Timeout = 30 * time.Minute
+	// Run started 5 minutes ago: well within the budget.
+	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-progress") || contains(got, SupervisorLabel) {
+		t.Fatalf("recent agent should be left alone, labels = %v", got)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("recent agent's lock should be kept")
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("recent agent should produce no comment, got %v", f.comments[1])
 	}
 }
 

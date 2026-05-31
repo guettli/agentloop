@@ -51,6 +51,12 @@ tasks:
     cmds:
       - go vet ./...
 
+  lint:
+    desc: Run golangci-lint
+    deps: [_nix-check]
+    cmds:
+      - golangci-lint run ./...
+
   build:
     desc: Build all packages
     deps: [_nix-check]
@@ -69,4 +75,5 @@ tasks:
     cmds:
       - task: fmt
       - task: vet
+      - task: lint
       - task: test
