@@ -50,25 +50,26 @@ func TestInvalidKeys(t *testing.T) {
 func TestRunStartsAndRateLimit(t *testing.T) {
 	s := newStore(t)
 	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+	window, max := DefaultRateLimitWindow, DefaultRateLimitMax
 
 	// No runs yet: allowed.
-	if ok, err := s.RateLimitOK(now); err != nil || !ok {
+	if ok, err := s.RateLimitOK(window, max, now); err != nil || !ok {
 		t.Fatalf("RateLimitOK empty = (%v, %v)", ok, err)
 	}
 
-	// Create RateLimitMax runs within the last hour.
-	for i := 0; i < RateLimitMax; i++ {
+	// Create max runs within the last hour.
+	for i := 0; i < max; i++ {
 		start := now.Add(-time.Duration(i+1) * time.Minute)
 		if _, err := s.CreateRun(start); err != nil {
 			t.Fatalf("CreateRun: %v", err)
 		}
 	}
 
-	n, err := s.StartsWithin(RateLimitWindow, now)
-	if err != nil || n != RateLimitMax {
-		t.Fatalf("StartsWithin = (%d, %v), want %d", n, err, RateLimitMax)
+	n, err := s.StartsWithin(window, now)
+	if err != nil || n != max {
+		t.Fatalf("StartsWithin = (%d, %v), want %d", n, err, max)
 	}
-	if ok, _ := s.RateLimitOK(now); ok {
+	if ok, _ := s.RateLimitOK(window, max, now); ok {
 		t.Fatal("should be rate-limited at the max")
 	}
 
@@ -76,9 +77,36 @@ func TestRunStartsAndRateLimit(t *testing.T) {
 	if _, err := s.CreateRun(now.Add(-2 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	n, _ = s.StartsWithin(RateLimitWindow, now)
-	if n != RateLimitMax {
+	n, _ = s.StartsWithin(window, now)
+	if n != max {
 		t.Fatalf("old run should not count: got %d", n)
+	}
+}
+
+// TestRateLimitOKConfigurable verifies that RateLimitOK honours operator-set
+// window and max values rather than the defaults.
+func TestRateLimitOKConfigurable(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+
+	// Two starts a minute apart.
+	for i := 0; i < 2; i++ {
+		if _, err := s.CreateRun(now.Add(-time.Duration(i+1) * time.Minute)); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+	}
+
+	// max=2, both within window -> at the limit.
+	if ok, _ := s.RateLimitOK(time.Hour, 2, now); ok {
+		t.Fatal("RateLimitOK should be false at max")
+	}
+	// max=3 -> under the limit, still room.
+	if ok, _ := s.RateLimitOK(time.Hour, 3, now); !ok {
+		t.Fatal("RateLimitOK should be true below max")
+	}
+	// Tiny window drops both runs out of view.
+	if ok, _ := s.RateLimitOK(30*time.Second, 1, now); !ok {
+		t.Fatal("RateLimitOK should be true when window is shorter than ages")
 	}
 }
 
@@ -155,9 +183,9 @@ func TestPruneRunsKeepsWindowAndLatest(t *testing.T) {
 	if v, ok, _ := s.Get("prompt"); !ok || v != "plan" {
 		t.Fatalf("prune must not touch key files: prompt = (%q, %v)", v, ok)
 	}
-	// Rate-limit accounting over RateLimitWindow is unchanged by pruning: the 4
-	// recent runs are all still counted.
-	if n, _ := s.StartsWithin(RateLimitWindow, now); n != 4 {
+	// Rate-limit accounting over DefaultRateLimitWindow is unchanged by pruning:
+	// the 4 recent runs are all still counted.
+	if n, _ := s.StartsWithin(DefaultRateLimitWindow, now); n != 4 {
 		t.Fatalf("StartsWithin after prune = %d, want 4", n)
 	}
 }
