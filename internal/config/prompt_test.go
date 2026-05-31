@@ -203,6 +203,58 @@ body
 	}
 }
 
+func TestLoadPromptRoutes(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+processingLabel: loop/plan-in-progress
+outputLabel: loop/plan-done
+routes:
+  code-ready: loop/code
+  escalate: NeedSupervisor
+---
+plan body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.Routes["code-ready"] != "loop/code" || p.Routes["escalate"] != "NeedSupervisor" {
+		t.Errorf("Routes = %#v", p.Routes)
+	}
+}
+
+func TestLoadPromptRoutesBadTarget(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
+routes:
+  go: not-a-loop-label
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "not-a-loop-label") {
+		t.Fatalf("expected bad-target error, got: %v", err)
+	}
+}
+
+func TestLoadPromptRoutesEmptyTarget(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+processingLabel: loop/x-in-progress
+outputLabel: loop/x-done
+routes:
+  go: ""
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("expected empty-target error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x

@@ -22,6 +22,11 @@ const (
 	// all three explicitly.
 	InProgressSuffix = "-in-progress"
 	DoneSuffix       = "-done"
+
+	// SupervisorLabel is the terminal failure label. Declared here (and
+	// re-exported as loop.SupervisorLabel) so route targets can be validated
+	// at config-load time without a config→loop dependency.
+	SupervisorLabel = "NeedSupervisor"
 )
 
 // DefaultConcurrency is the per-prompt concurrency when not set.
@@ -63,18 +68,25 @@ type Prompt struct {
 	// internal/loop watchdog). Defaults to DefaultTimeout.
 	Timeout time.Duration
 
+	// Routes is a map from a token the agent emits (in a trailing
+	// "<!-- loop-route: <token> -->" marker) to the label the issue should
+	// move to instead of OutputLabel. Empty means "no routing, always go to
+	// OutputLabel".
+	Routes map[string]string
+
 	// Body is the markdown prompt text (front-matter stripped).
 	Body string
 }
 
 // frontMatter is the strict schema of a prompt's YAML header.
 type frontMatter struct {
-	InputLabel      string  `yaml:"inputLabel"`
-	ProcessingLabel string  `yaml:"processingLabel"`
-	OutputLabel     string  `yaml:"outputLabel"`
-	OpenOnly        *bool   `yaml:"openOnly"`
-	Concurrency     *int    `yaml:"concurrency"`
-	Timeout         *string `yaml:"timeout"`
+	InputLabel      string            `yaml:"inputLabel"`
+	ProcessingLabel string            `yaml:"processingLabel"`
+	OutputLabel     string            `yaml:"outputLabel"`
+	OpenOnly        *bool             `yaml:"openOnly"`
+	Concurrency     *int              `yaml:"concurrency"`
+	Timeout         *string           `yaml:"timeout"`
+	Routes          map[string]string `yaml:"routes"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -106,6 +118,7 @@ func LoadPrompt(path string) (*Prompt, error) {
 		OpenOnly:        true,
 		Concurrency:     DefaultConcurrency,
 		Timeout:         DefaultTimeout,
+		Routes:          fm.Routes,
 		Body:            strings.TrimSpace(string(body)),
 	}
 	if fm.OpenOnly != nil {
@@ -152,6 +165,21 @@ func (p *Prompt) validate() error {
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")
+	}
+	for token, target := range p.Routes {
+		if token == "" {
+			return fmt.Errorf("routes: empty token is not allowed")
+		}
+		if target == "" {
+			return fmt.Errorf("routes[%q]: target label must not be empty", token)
+		}
+		if target == SupervisorLabel {
+			continue
+		}
+		if !strings.HasPrefix(target, LabelNamespace) {
+			return fmt.Errorf("routes[%q]: target %q must be %q or in the %q namespace",
+				token, target, SupervisorLabel, LabelNamespace)
+		}
 	}
 	return nil
 }

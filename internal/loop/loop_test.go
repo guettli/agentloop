@@ -288,6 +288,91 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	}
 }
 
+// TestRunFinishesWithRoute verifies that an agent emitting a loop-route marker
+// makes finishOne move the issue to the routed target instead of OutputLabel.
+func TestRunFinishesWithRoute(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	// Add a "code" prompt so loop/code is a valid route target.
+	codeP := &config.Prompt{
+		Name:            "code",
+		InputLabel:      "loop/code",
+		ProcessingLabel: "loop/code-in-progress",
+		OutputLabel:     "loop/code-done",
+		OpenOnly:        true,
+		Concurrency:     1,
+		Body:            "code it",
+	}
+	planP := planPrompt()
+	planP.Routes = map[string]string{"code-ready": "loop/code"}
+	r.Loop.Prompts = []*config.Prompt{planP, codeP}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan looks small enough.\n\n<!-- loop-route: code-ready -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	// The route moves the issue into loop/code. The code prompt's start() may
+	// then pick it up within the same tick (loop/code -> loop/code-in-progress)
+	// — either is a valid post-route state, but it must not be plan-done or
+	// still plan-in-progress.
+	if !contains(got, "loop/code") && !contains(got, "loop/code-in-progress") {
+		t.Fatalf("routed labels = %v, want loop/code or loop/code-in-progress", got)
+	}
+	if contains(got, "loop/plan-done") || contains(got, "loop/plan-in-progress") {
+		t.Fatalf("routed labels = %v, should not retain plan-* labels", got)
+	}
+	if len(f.comments[1]) == 0 || f.comments[1][0] != "Plan looks small enough." {
+		t.Fatalf("comment = %v; marker should be stripped", f.comments[1])
+	}
+}
+
+// TestRunFinishesWithUnknownRouteFails verifies that an agent emitting a route
+// token the prompt does not declare is treated as a failure (NeedSupervisor),
+// not silently demoted to the default OutputLabel.
+func TestRunFinishesWithUnknownRouteFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-progress")
+	r := newRunner(t, f, "")
+	// planPrompt has no Routes at all, so any non-empty route is "unknown".
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done.\n\n<!-- loop-route: unknown-token -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-done") {
+		t.Fatalf("unknown-route issue should be NeedSupervisor: %v", got)
+	}
+}
+
 func TestRunFailureGoesToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-progress")
