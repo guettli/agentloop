@@ -67,16 +67,16 @@ type Server struct {
 // New constructs a Server.
 func New(cfg Config) (*Server, error) {
 	if cfg.RPID == "" {
-		return nil, fmt.Errorf("RPID is required")
+		return nil, fmt.Errorf("rp-id is required")
 	}
 	if len(cfg.Origins) == 0 {
 		return nil, fmt.Errorf("at least one origin is required")
 	}
 	if cfg.Data == nil {
-		return nil, fmt.Errorf("Data is required")
+		return nil, fmt.Errorf("data is required")
 	}
 	if cfg.Store == nil {
-		return nil, fmt.Errorf("Store is required")
+		return nil, fmt.Errorf("store is required")
 	}
 	displayName := cfg.RPDisplayName
 	if displayName == "" {
