@@ -268,10 +268,34 @@ moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/c
 issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR. The
 code prompt declares `routes: { merge: loop/merge }` and the default code prompt instructs the
 agent to emit `<!-- loop-route: merge -->`, so the issue moves to `loop/merge`. The merge agent
-then waits for CI, fixes failures on the PR branch until CI is green, and merges the PR — moving
-the issue to `loop/merge-done`. If CI cannot be made green it emits
-`<!-- loop-route: escalate -->` and the issue is moved to `NeedSupervisor` for a human to look at.
-Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at each step.
+then rebases the PR branch onto the head branch (typically `main`) if it is behind, waits for CI,
+fixes failures on the PR branch until CI is green, and merges the PR — moving the issue to
+`loop/merge-done`. If CI cannot be made green it emits `<!-- loop-route: escalate -->` and the
+issue is moved to `NeedSupervisor` for a human to look at. Because each prompt's InputLabel is
+distinct, the issue maps to exactly one prompt at each step.
+
+### Auto-merge is opt-in per repo
+
+Auto-merge is not a separate config flag — it is configured by **which prompts the operator
+commits**. There is no second source of truth to keep in sync.
+
+- **Auto-merge on** (default scaffold): keep `merge.md` in `prompts/` and the
+  `routes: { merge: loop/merge }` line in `code.md`. The code agent hands the PR off to the merge
+  agent, which rebases, fixes CI and merges.
+- **Auto-merge off**: delete `merge.md` and drop the `routes: { merge: ... }` entry from
+  `code.md`. The code prompt then terminates at `loop/code-done` and a human reviews / merges the
+  PR by hand.
+
+Fork `merge.md` if you want a different strategy. Common variants:
+
+- **Strict rebase** (default in the scaffold): linear history, force-push the PR branch when main
+  moves.
+- **Merge-commit style**: replace the rebase step with "merge the head branch into the PR branch"
+  so a merge commit is created instead of rewriting history.
+- **Forge-side auto-merge** (e.g. `gh pr merge --auto`): hand off to the forge's own auto-merge
+  feature instead of polling. This frees the per-prompt concurrency slot while CI runs but is
+  forge-specific (GitHub-only on `gh`) and shifts CI-failure recovery off the agent — so the
+  default keeps the agent in the loop. Concurrency for `merge` stays at 1 either way.
 
 ## Routing: let a prompt pick the next label itself
 
@@ -432,7 +456,8 @@ domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`,
 `BITBUCKET_TOKEN`), a `FORGE_TOKEN` fallback, or forge's `~/.config/forge/config`. The token must be
 able to create labels, set labels on issues and post comments. For coding prompts that open PRs the
 token additionally needs push scope (`repo` / `write_repository` / equivalent); read-only access is
-enough for prompts that only plan or comment.
+enough for prompts that only plan or comment. The merge prompt also force-pushes the PR branch
+when it rebases onto the head branch — the same push scope is sufficient.
 
 The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
 the agent CLI under the invoking user's HOME (the exact path depends on the agent). agentloop does
