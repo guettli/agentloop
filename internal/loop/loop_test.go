@@ -1035,6 +1035,124 @@ func TestWatchdogLeavesRecentAgent(t *testing.T) {
 	}
 }
 
+// TestRunFailureCommentIncludesStderrTail verifies that the NeedSupervisor
+// comment posted on agent failure carries the tail of run-XXXX/stderr in a
+// fenced code block, so a supervisor can diagnose the crash from the issue
+// alone (issue #14).
+func TestRunFailureCommentIncludesStderrTail(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr := "panic: segfault\n\tgoroutine 1 [running]\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(c, "panic: segfault") || !strings.Contains(c, "goroutine 1 [running]") {
+		t.Fatalf("comment should include stderr tail: %q", c)
+	}
+	if !strings.Contains(c, "```") {
+		t.Fatalf("comment should fence stderr in a code block: %q", c)
+	}
+	if !strings.Contains(c, "agent stderr tail") {
+		t.Fatalf("comment should label the stderr section: %q", c)
+	}
+}
+
+// TestRunFailureCommentBoundsLargeStderr verifies that a huge stderr is
+// truncated so the failure comment does not blow up.
+func TestRunFailureCommentBoundsLargeStderr(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 1 MB of stderr ending with a recognisable tail marker.
+	big := strings.Repeat("x\n", 512*1024) + "TAIL_MARKER\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(c, "TAIL_MARKER") {
+		t.Fatalf("comment should preserve the tail of stderr")
+	}
+	if len(c) > 32*1024 {
+		t.Fatalf("comment too large: %d bytes", len(c))
+	}
+}
+
+// TestRunFailureCommentWithoutStderrOmitsTail verifies that when no stderr
+// file exists (or it is empty) the failure comment does not include a stray
+// stderr section, so existing failure messages stay unchanged.
+func TestRunFailureCommentWithoutStderrOmitsTail(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Empty stderr file: still no useful tail to surface.
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if strings.Contains(c, "agent stderr tail") || strings.Contains(c, "```") {
+		t.Fatalf("comment should not include a stderr section when stderr is empty: %q", c)
+	}
+}
+
 func TestEnsureLabelsCreatesAll(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")

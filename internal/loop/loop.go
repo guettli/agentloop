@@ -4,10 +4,12 @@
 package loop
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -43,6 +45,12 @@ const (
 	// pruning run dirs so the rate-limiter, which counts starts within that
 	// window, keeps seeing every relevant run after a prune.
 	cleanupRunMargin = 10 * time.Minute
+
+	// stderrTailMax bounds how many bytes of the agent's stderr tail are
+	// attached to a failure comment. Sized to leave headroom under the
+	// tracker's per-comment length limit (GitHub: 65 KB) even after the
+	// surrounding note text and code-fence markup.
+	stderrTailMax = 16 * 1024
 )
 
 // Runner processes one loop.
@@ -418,6 +426,9 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	r.stats.hung++
 	note := fmt.Sprintf(
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
+	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
+		note += stderrTail(runDir)
+	}
 	return r.fail(ctx, issue, note)
 }
 
@@ -460,7 +471,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	res, err := agent.ReadResult(runDir)
 	if err != nil {
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err))
+		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err)+stderrTail(runDir))
 	}
 	if res.Crashed {
 		restarted, err := r.maybeRestart(ctx, p, issue)
@@ -476,7 +487,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	if !res.Success {
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, failNote(res))
+		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir))
 	}
 
 	target, err := routeTarget(p, res.Route)
@@ -690,6 +701,43 @@ func failNote(res agent.Result) string {
 		return fmt.Sprintf("agentloop: the agent run ended without success (stopReason: %s).\n\n%s", res.StopReason, res.Text)
 	}
 	return "agentloop: the agent run did not complete (no result was produced)."
+}
+
+// stderrTail reads runDir/StderrFile and returns its tail formatted as a fenced
+// code block, suitable for appending to a failure note so a supervisor can
+// diagnose the crash from the issue alone instead of SSHing to read run files.
+// Returns "" when the file is absent, unreadable or empty so callers can append
+// the result unconditionally.
+func stderrTail(runDir string) string {
+	data, err := os.ReadFile(filepath.Join(runDir, agent.StderrFile))
+	if err != nil {
+		return ""
+	}
+	truncated := false
+	if len(data) > stderrTailMax {
+		data = data[len(data)-stderrTailMax:]
+		truncated = true
+		// Drop the (likely partial) first line so the tail starts on a
+		// record boundary.
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+	}
+	s := strings.TrimRight(string(data), "\n")
+	if s == "" {
+		return ""
+	}
+	// Pick a fence longer than any backtick run in the body so a stderr line
+	// that happens to contain "```" cannot terminate the code block early.
+	fence := "```"
+	for strings.Contains(s, fence) {
+		fence += "`"
+	}
+	header := "agent stderr tail"
+	if truncated {
+		header = fmt.Sprintf("agent stderr tail (last %d bytes)", stderrTailMax)
+	}
+	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, s, fence)
 }
 
 // start launches agents for the prompt's InputLabel issues, respecting the
