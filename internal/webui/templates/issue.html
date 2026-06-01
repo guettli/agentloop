@@ -1,0 +1,80 @@
+{{define "content"}}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+    <li class="breadcrumb-item"><a href="/loop/{{.LoopName}}">{{.LoopName}}</a></li>
+    <li class="breadcrumb-item active">Issue #{{.Detail.Number}}</li>
+  </ol>
+</nav>
+
+<h1 class="mb-3">Issue #{{.Detail.Number}}</h1>
+
+<dl class="row">
+  <dt class="col-sm-3">Prompt</dt>
+  <dd class="col-sm-9">{{or .Detail.Prompt "—"}}</dd>
+
+  <dt class="col-sm-3">Lock</dt>
+  <dd class="col-sm-9">
+    {{if .Detail.HasLock}}
+      <span class="{{if .Detail.LockLive}}lock-live{{else}}lock-stale{{end}}">
+        {{if .Detail.LockLive}}live{{else}}stale{{end}} — PID {{.Detail.LockPID}} (match {{.Detail.LockMatch}})
+      </span>
+    {{else}}—{{end}}
+  </dd>
+
+  <dt class="col-sm-3">Rate limit</dt>
+  <dd class="col-sm-9">{{.Detail.RateLimitCount}}/{{.Detail.RateLimitMax}} in last {{.Detail.RateLimitWindow}}</dd>
+</dl>
+
+<h2 class="h4 mt-4">Runs</h2>
+{{if not .Detail.Runs}}
+  <p class="text-muted">No runs recorded.</p>
+{{else}}
+<div class="accordion" id="runs">
+  {{range $i, $run := .Detail.Runs}}
+  <div class="accordion-item">
+    <h2 class="accordion-header">
+      <button class="accordion-button {{if $i}}collapsed{{end}}" type="button"
+              data-bs-toggle="collapse" data-bs-target="#run-{{$i}}">
+        <span class="me-3">{{$run.Name}}</span>
+        <small class="text-muted me-3">{{$run.Start.UTC.Format "2006-01-02 15:04:05 UTC"}}</small>
+        {{if $run.Result}}
+          {{if $run.Result.Success}}
+            <span class="badge text-bg-success">success</span>
+          {{else}}
+            <span class="badge text-bg-danger">incomplete</span>
+          {{end}}
+        {{else}}<span class="badge text-bg-secondary">no output</span>{{end}}
+      </button>
+    </h2>
+    <div id="run-{{$i}}" class="accordion-collapse collapse {{if not $i}}show{{end}}">
+      <div class="accordion-body">
+        {{if $run.Result}}
+          <dl class="row mb-0">
+            <dt class="col-sm-3">Stop reason</dt>
+            <dd class="col-sm-9">{{or $run.Result.StopReason "—"}}</dd>
+
+            <dt class="col-sm-3">Route</dt>
+            <dd class="col-sm-9">{{or $run.Result.Route "—"}}</dd>
+
+            {{if $run.Result.ErrorMessage}}
+              <dt class="col-sm-3">Error</dt>
+              <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.ErrorMessage}}</pre></dd>
+            {{end}}
+
+            {{if $run.Result.Text}}
+              <dt class="col-sm-3">Final message</dt>
+              <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.Text}}</pre></dd>
+            {{end}}
+          </dl>
+        {{else}}
+          <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+        {{end}}
+      </div>
+    </div>
+  </div>
+  {{end}}
+</div>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+{{end}}
+{{end}}

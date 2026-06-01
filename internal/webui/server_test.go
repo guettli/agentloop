@@ -1,0 +1,235 @@
+package webui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+func newTestServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+
+	// Minimal loop layout so the dashboard renders something.
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(Config{
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(loopDir, dataDir),
+		Store:   store.New(storeDir),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+	return s, storeDir
+}
+
+func TestUnauthenticatedRedirectsToLogin(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("/ unauthenticated: status %d, want 303", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location: %q, want /login", loc)
+	}
+}
+
+func TestLoginPageRenders(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/login", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/login: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"<title>Sign in", "Sign in with passkey", "bootstrap@5.3.3", "htmx.org"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/login: missing %q", want)
+		}
+	}
+}
+
+func TestRegisterPageRenders(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/register", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/register: status %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "Create passkey") {
+		t.Fatalf("/register body missing expected text:\n%s", w.Body.String())
+	}
+}
+
+// TestDashboardAfterLoginShowsLoops issues a session cookie out-of-band (the
+// full WebAuthn flow needs a real browser) and verifies the dashboard renders
+// the configured loop.
+func TestDashboardAfterLoginShowsLoops(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"Dashboard", "demo", "https://example.com/x/y", "Signed in as", "alice"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/: missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+func TestRegisterBeginCreatesPendingChallenge(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin",
+		strings.NewReader(`{"username":"alice","displayName":"Alice"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type %q", ct)
+	}
+	// A transient cookie must have been set, naming a real challenge record.
+	var sid string
+	for _, c := range w.Result().Cookies() {
+		if c.Name == TransientCookie {
+			sid = c.Value
+		}
+	}
+	if sid == "" {
+		t.Fatal("no transient cookie set")
+	}
+	tr, ok, err := s.cfg.Store.PopTransient(sid, s.now())
+	if err != nil || !ok {
+		t.Fatalf("PopTransient: ok=%v err=%v", ok, err)
+	}
+	if tr.Username == "" {
+		t.Fatal("transient.Username must carry the pending user blob")
+	}
+}
+
+func TestRegisterBeginValidatesUsername(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin",
+		strings.NewReader(`{"username":"has space","displayName":"X"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid username, got %d", w.Code)
+	}
+}
+
+func TestRegisterBeginRejectsTakenUsername(t *testing.T) {
+	s, _ := newTestServer(t)
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SaveUser(&store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin",
+		strings.NewReader(`{"username":"alice","displayName":"Alice"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409", w.Code)
+	}
+}
+
+func TestRegisterBeginRejectsPendingDuplicate(t *testing.T) {
+	s, _ := newTestServer(t)
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin",
+		strings.NewReader(`{"username":"alice","displayName":"Alice"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409", w.Code)
+	}
+}
+
+func TestLogoutClearsSession(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", w.Code)
+	}
+	// Session file must be gone.
+	if _, ok, _ := s.cfg.Store.GetSession(sess.Token, s.now()); ok {
+		t.Fatal("session not deleted by /logout")
+	}
+}
+
+// TestLoopPartial verifies the htmx partial endpoint that the loop page polls.
+func TestLoopPartial(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	// With no issues on disk, the partial says so. We just check that it ran.
+	if w.Header().Get("Content-Type") == "" {
+		t.Fatal("partial returned no Content-Type")
+	}
+}
+
+// Sanity check: webauthn.User implementation compiles.
+var _ webauthn.User = (*store.User)(nil)

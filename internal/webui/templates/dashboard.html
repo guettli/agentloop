@@ -1,0 +1,36 @@
+{{define "content"}}
+<h1 class="mb-4">Dashboard</h1>
+
+<div class="card mb-4">
+  <div class="card-header">Global lock</div>
+  <div class="card-body">
+    {{with .Lock}}
+      {{if .Held}}
+        <span class="{{if .Live}}lock-live{{else}}lock-stale{{end}}">
+          {{if .Live}}live{{else}}stale{{end}} (PID {{.PID}}, match {{.Match}})
+        </span>
+      {{else}}
+        <span class="text-muted">free</span>
+      {{end}}
+    {{end}}
+  </div>
+</div>
+
+<h2 class="h4">Loops</h2>
+{{if not .Loops}}
+  <p class="text-muted">No loops found.</p>
+{{else}}
+<div class="list-group">
+  {{range .Loops}}
+  <a href="/loop/{{.Name}}" class="list-group-item list-group-item-action">
+    <div class="d-flex w-100 justify-content-between">
+      <h5 class="mb-1">{{.Name}}</h5>
+      <small class="text-muted">{{len .Prompts}} prompt(s)</small>
+    </div>
+    <p class="mb-1"><code>{{.RepoURL}}</code></p>
+    <small class="text-muted">Prompts: {{range $i, $p := .Prompts}}{{if $i}}, {{end}}{{$p}}{{end}}</small>
+  </a>
+  {{end}}
+</div>
+{{end}}
+{{end}}

@@ -1,0 +1,70 @@
+{{define "content"}}
+<div class="row justify-content-center">
+<div class="col-md-6">
+<h1 class="mb-3">Sign in</h1>
+<p class="text-muted">Sign in with a previously approved passkey.</p>
+
+<div id="status" class="alert alert-secondary" role="status">Click the button and choose a passkey when your browser prompts.</div>
+
+<button id="login" type="button" class="btn btn-primary btn-lg">Sign in with passkey</button>
+
+<p class="mt-4 small text-muted">
+  No passkey yet? <a href="/register">Register one</a>. The operator must approve it
+  with <code>agentloop passkey approve &lt;username&gt;</code> before you can sign in.
+</p>
+</div>
+</div>
+
+<script>
+function b64ToBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0));
+}
+function bytesToB64(b) {
+  const s = btoa(String.fromCharCode(...new Uint8Array(b)));
+  return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+const status = document.getElementById('status');
+document.getElementById('login').addEventListener('click', async () => {
+  status.className = 'alert alert-secondary';
+  status.textContent = 'Requesting challenge…';
+  try {
+    const begin = await fetch('/auth/login/begin', {method: 'POST'});
+    if (!begin.ok) throw new Error(await begin.text());
+    const opts = await begin.json();
+    const c = opts.publicKey;
+    c.challenge = b64ToBytes(c.challenge);
+    if (c.allowCredentials) {
+      c.allowCredentials = c.allowCredentials.map(x => ({...x, id: b64ToBytes(x.id)}));
+    }
+    status.textContent = 'Waiting for your passkey…';
+    const cred = await navigator.credentials.get({publicKey: c});
+    if (!cred) throw new Error('no credential returned');
+    const payload = {
+      id: cred.id,
+      rawId: bytesToB64(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bytesToB64(cred.response.clientDataJSON),
+        authenticatorData: bytesToB64(cred.response.authenticatorData),
+        signature: bytesToB64(cred.response.signature),
+        userHandle: cred.response.userHandle ? bytesToB64(cred.response.userHandle) : null,
+      },
+    };
+    const finish = await fetch('/auth/login/finish', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    if (!finish.ok) throw new Error(await finish.text());
+    status.className = 'alert alert-success';
+    status.textContent = 'Signed in. Redirecting…';
+    window.location = '/';
+  } catch (e) {
+    status.className = 'alert alert-danger';
+    status.textContent = 'Sign-in failed: ' + e.message;
+  }
+});
+</script>
+{{end}}
