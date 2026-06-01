@@ -15,6 +15,17 @@ import (
 // tracker query (see reconcile).
 const promptKey = "prompt"
 
+// sessionKey is the per-issue meta key recording the acpx session name used
+// by this issue's runs. A lock written before this key existed (pre-upgrade)
+// has no session entry; finishOne treats those as legacy and does not attempt
+// a restart, since there is no session to resume.
+const sessionKey = "session"
+
+// restartsKey is the per-issue meta key counting how many times the crashed
+// acpx process has been relaunched against the same session. Reset by
+// cleanup on terminal transitions.
+const restartsKey = "restarts"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int

@@ -37,6 +37,11 @@ const DefaultConcurrency = 1
 // the watchdog (see internal/loop).
 const DefaultTimeout = 30 * time.Minute
 
+// DefaultMaxRestarts caps how many times the loop runner may relaunch a
+// crashed acpx process against the same session before giving up and routing
+// the issue to NeedSupervisor. Zero disables restart entirely.
+const DefaultMaxRestarts = 3
+
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
 type Prompt struct {
@@ -68,6 +73,11 @@ type Prompt struct {
 	// internal/loop watchdog). Defaults to DefaultTimeout.
 	Timeout time.Duration
 
+	// MaxRestarts caps how many times a crashed acpx process may be
+	// relaunched against the same session before the issue is escalated to
+	// NeedSupervisor. Defaults to DefaultMaxRestarts. Zero disables restart.
+	MaxRestarts int
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -86,6 +96,7 @@ type frontMatter struct {
 	OpenOnly       *bool             `yaml:"openOnly"`
 	Concurrency    *int              `yaml:"concurrency"`
 	Timeout        *string           `yaml:"timeout"`
+	MaxRestarts    *int              `yaml:"maxRestarts"`
 	Routes         map[string]string `yaml:"routes"`
 }
 
@@ -118,6 +129,7 @@ func LoadPrompt(path string) (*Prompt, error) {
 		OpenOnly:       true,
 		Concurrency:    DefaultConcurrency,
 		Timeout:        DefaultTimeout,
+		MaxRestarts:    DefaultMaxRestarts,
 		Routes:         fm.Routes,
 		Body:           strings.TrimSpace(string(body)),
 	}
@@ -133,6 +145,9 @@ func LoadPrompt(path string) (*Prompt, error) {
 			return nil, fmt.Errorf("parse %s timeout: %w", path, err)
 		}
 		p.Timeout = d
+	}
+	if fm.MaxRestarts != nil {
+		p.MaxRestarts = *fm.MaxRestarts
 	}
 
 	if err := p.validate(); err != nil {
@@ -162,6 +177,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.Timeout <= 0 {
 		return fmt.Errorf("timeout must be > 0, got %s", p.Timeout)
+	}
+	if p.MaxRestarts < 0 {
+		return fmt.Errorf("maxRestarts must be >= 0, got %d", p.MaxRestarts)
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")
