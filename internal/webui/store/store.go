@@ -89,10 +89,10 @@ type Session struct {
 // Transient is a short-lived WebAuthn challenge session (the server side of
 // one in-flight registration or login ceremony).
 type Transient struct {
-	ID        string                `json:"id"`
-	Session   webauthn.SessionData  `json:"session"`
-	Username  string                `json:"username"`
-	ExpiresAt time.Time             `json:"expiresAt"`
+	ID        string               `json:"id"`
+	Session   webauthn.SessionData `json:"session"`
+	Username  string               `json:"username"`
+	ExpiresAt time.Time            `json:"expiresAt"`
 }
 
 // Store is the on-disk state for the Web UI.
