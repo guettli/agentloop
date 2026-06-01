@@ -139,6 +139,7 @@ func planPrompt() *config.Prompt {
 		OpenOnly:       true,
 		Concurrency:    1,
 		Timeout:        config.DefaultTimeout,
+		MaxRestarts:    config.DefaultMaxRestarts,
 		Body:           "do the plan",
 	}
 }
@@ -162,12 +163,20 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 	}
 }
 
-// stub writes a small acpx-like binary that runs cmd and returns its path.
+// stub writes a small acpx-like binary that runs body and returns its path.
+// The synchronous `sessions ensure` pre-call agent.Start now performs is
+// intercepted and exits 0 silently so the per-test body only ever sees the
+// prompt invocation.
 func stub(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "acpx")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then exit 0; fi
+done
+` + body + "\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -293,7 +302,9 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 func TestRunFinishesWithRoute(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
-	r := newRunner(t, f, "")
+	// The downstream code prompt's start will launch the agent; use a stub so
+	// real acpx is not invoked when it happens to be on PATH.
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	// Add a "code" prompt so loop/code is a valid route target.
 	codeP := &config.Prompt{
 		Name:           "code",
@@ -399,6 +410,202 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 	}
 }
 
+// crashedOutput is acpx's stream signature when its process died mid-run:
+// some JSON-RPC traffic, no terminal session/prompt result and no error.
+const crashedOutput = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}
+{"jsonrpc":"2.0","id":"req-1","resul`
+
+// TestRunRestartsCrashedAgent: a crashed run (truncated JSON, no terminal
+// result) is relaunched against the same acpx session — the lock is rewritten
+// with the new PID, the InProcessLabel stays, the restart counter is bumped
+// and a short comment names the restart.
+func TestRunRestartsCrashedAgent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	// The clone survives a mid-run crash (cleanup runs only on terminal
+	// transition), so the restart can dispatch a new acpx run there.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stale lock + crashed output + persisted session = restart candidate.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("crashed-with-session should restart, labels = %v", got)
+	}
+	// Lock was overwritten with a new PID.
+	info, ok, err := lock.Read(r.lockPath(1))
+	if err != nil || !ok {
+		t.Fatalf("lock should be present after restart: ok=%v err=%v", ok, err)
+	}
+	if info.PID == 4000000 {
+		t.Fatalf("lock PID should be replaced with the relaunched agent's PID, got %d", info.PID)
+	}
+	// Restart counter bumped to 1.
+	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
+		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart 1/") {
+		t.Fatalf("expected a restart-N/CAP comment, got %v", f.comments[1])
+	}
+}
+
+// TestRunCrashedWithoutSessionFails: a legacy lock (no session meta) cannot
+// be resumed by acpx, so a crashed run falls through to NeedSupervisor.
+func TestRunCrashedWithoutSessionFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately do not set sessionKey: legacy lock.
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("legacy crashed run should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "legacy run") {
+		t.Fatalf("expected a legacy-run escalation comment, got %v", f.comments[1])
+	}
+}
+
+// TestRunCrashedAtRestartCap: a crashed run whose restart counter already
+// hit the prompt's cap falls through to NeedSupervisor.
+func TestRunCrashedAtRestartCap(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxRestarts = 2
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(restartsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("at-cap crashed run should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart cap reached") {
+		t.Fatalf("expected restart-cap comment, got %v", f.comments[1])
+	}
+}
+
+// TestRunCrashedMaxRestartsZeroDisabled: prompts with maxRestarts=0 never
+// restart, even though a session key is present.
+func TestRunCrashedMaxRestartsZeroDisabled(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxRestarts = 0
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("maxRestarts=0 should escalate immediately, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart is disabled") {
+		t.Fatalf("expected restart-disabled comment, got %v", f.comments[1])
+	}
+}
+
+// TestRunFailureNotRestartedOnErrorMessage: a clean failure (error.message
+// set) is NOT a crash and must go straight to NeedSupervisor — relaunching
+// would just hit the same error.
+func TestRunFailureNotRestartedOnErrorMessage(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"boom"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Session present, restarts under cap: only the non-crashed nature of the
+	// failure must prevent the restart.
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("clean failure should escalate (not restart), labels = %v", got)
+	}
+	if v, _, _ := r.store(1).Get(restartsKey); v != "" {
+		t.Fatalf("restarts counter must not be bumped for a clean failure, got %q", v)
+	}
+}
+
 func TestRunCrashWatchToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
@@ -494,6 +701,7 @@ func reviewPrompt() *config.Prompt {
 		OpenOnly:       true,
 		Concurrency:    1,
 		Timeout:        config.DefaultTimeout,
+		MaxRestarts:    config.DefaultMaxRestarts,
 		Body:           "do the review",
 	}
 }
@@ -546,6 +754,7 @@ func codePrompt() *config.Prompt {
 		OpenOnly:       true,
 		Concurrency:    1,
 		Timeout:        config.DefaultTimeout,
+		MaxRestarts:    config.DefaultMaxRestarts,
 		Body:           "do the code",
 	}
 }

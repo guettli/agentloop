@@ -18,12 +18,12 @@ func writeTemp(t *testing.T, name, content string) string {
 }
 
 func TestLoadConfig(t *testing.T) {
-	path := writeTemp(t, "acpx-config", "agent: claude\nglobalArgs: [--json-strict]\nexecArgs: [--model, sonnet]\n")
+	path := writeTemp(t, "acpx-config", "agent: claude\nglobalArgs: [--json-strict]\npromptArgs: [--model, sonnet]\n")
 	c, err := LoadConfig(path)
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if c.Agent != "claude" || len(c.GlobalArgs) != 1 || len(c.ExecArgs) != 2 {
+	if c.Agent != "claude" || len(c.GlobalArgs) != 1 || len(c.PromptArgs) != 2 {
 		t.Fatalf("got %+v", c)
 	}
 }
@@ -44,13 +44,26 @@ func TestLoadConfigMissingAgent(t *testing.T) {
 
 func TestArgsOrder(t *testing.T) {
 	s := StartSpec{
-		Config:     &Config{Agent: "codex", GlobalArgs: []string{"--json-strict"}, ExecArgs: []string{"--model", "x"}},
+		Config:     &Config{Agent: "codex", GlobalArgs: []string{"--json-strict"}, PromptArgs: []string{"--model", "x"}},
+		Session:    "agentloop-r-issue-7",
 		PromptPath: "/p.md",
 	}
 	got := strings.Join(s.args(), " ")
-	want := "--json-strict --format json codex exec --model x --file /p.md"
+	want := "--json-strict --format json codex --model x -s agentloop-r-issue-7 --file /p.md"
 	if got != want {
 		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureSessionArgs(t *testing.T) {
+	s := StartSpec{
+		Config:  &Config{Agent: "claude", GlobalArgs: []string{"--approve-all"}},
+		Session: "agentloop-r-issue-7",
+	}
+	got := strings.Join(s.ensureSessionArgs(), " ")
+	want := "--approve-all claude sessions ensure --name agentloop-r-issue-7"
+	if got != want {
+		t.Fatalf("ensureSessionArgs = %q, want %q", got, want)
 	}
 }
 
@@ -64,7 +77,8 @@ func TestRenderPrompt(t *testing.T) {
 }
 
 // TestStartRunsDetachedStub launches a stub "acpx" that echoes its args and cwd
-// as JSON to stdout, and verifies output capture, cwd and arg passing.
+// as JSON to stdout (for the prompt run) and exits 0 silently for the prior
+// `sessions ensure` invocation. It verifies output capture, cwd and arg passing.
 func TestStartRunsDetachedStub(t *testing.T) {
 	dir := t.TempDir()
 	cloneDir := filepath.Join(dir, "clone")
@@ -77,7 +91,14 @@ func TestStartRunsDetachedStub(t *testing.T) {
 	}
 
 	stub := filepath.Join(dir, "fakeacpx")
-	script := "#!/bin/sh\nprintf '{\"args\":\"%s\",\"pwd\":\"%s\"}' \"$*\" \"$PWD\"\n"
+	// The stub distinguishes the synchronous `sessions ensure` call (exit 0
+	// silently) from the prompt run (echo args + cwd to stdout).
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then exit 0; fi
+done
+printf '{"args":"%s","pwd":"%s"}' "$*" "$PWD"
+`
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +112,7 @@ func TestStartRunsDetachedStub(t *testing.T) {
 		Bin:        stub,
 		Config:     &Config{Agent: "claude"},
 		CloneDir:   cloneDir,
+		Session:    "agentloop-test-issue-1",
 		PromptPath: promptPath,
 		OutputPath: outPath,
 		StderrPath: filepath.Join(runDir, StderrFile),
@@ -105,8 +127,9 @@ func TestStartRunsDetachedStub(t *testing.T) {
 	}
 
 	out := waitForFile(t, outPath)
-	if !strings.Contains(out, "--format json claude exec --file "+promptPath) {
-		t.Errorf("output missing expected args: %s", out)
+	wantArgs := "--format json claude -s agentloop-test-issue-1 --file " + promptPath
+	if !strings.Contains(out, wantArgs) {
+		t.Errorf("output missing expected args %q: %s", wantArgs, out)
 	}
 	if !strings.Contains(out, `"pwd":"`+cloneDir) {
 		t.Errorf("agent did not run in clone dir: %s", out)
