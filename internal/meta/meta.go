@@ -23,10 +23,12 @@ const (
 	// It avoids ':' so it is safe on every filesystem and sorts chronologically.
 	runTimeLayout = "20060102T150405.000000000"
 
-	// RateLimitWindow and RateLimitMax implement README's "do not start an
-	// agent more often than 10 times per hour" for a single issue.
-	RateLimitWindow = time.Hour
-	RateLimitMax    = 10
+	// DefaultRateLimitWindow and DefaultRateLimitMax implement README's "do not
+	// start an agent more often than 10 times per hour" for a single issue.
+	// They are the defaults used by config.yaml when the operator does not
+	// override rateLimitWindow / rateLimitMax.
+	DefaultRateLimitWindow = time.Hour
+	DefaultRateLimitMax    = 10
 )
 
 // Store is the NNNN.meta/ directory of one issue.
@@ -133,9 +135,9 @@ func (s *Store) RunStarts() ([]time.Time, error) {
 
 // PruneRuns deletes run directories to bound disk usage, keeping a run iff
 // EITHER it started within window before now (so rate-limit accounting over
-// RateLimitWindow stays correct when window > RateLimitWindow) OR it is among
-// the keepLatest most recent runs (for post-mortem debugging). Non-run entries
-// (key files, the lockfile) are never touched.
+// the configured rate-limit window stays correct when window > that window)
+// OR it is among the keepLatest most recent runs (for post-mortem debugging).
+// Non-run entries (key files, the lockfile) are never touched.
 func (s *Store) PruneRuns(window time.Duration, keepLatest int, now time.Time) error {
 	entries, err := os.ReadDir(s.dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -232,12 +234,14 @@ func (s *Store) StartsWithin(window time.Duration, now time.Time) (int, error) {
 	return n, nil
 }
 
-// RateLimitOK reports whether another agent may be started for this issue: true
-// when fewer than RateLimitMax starts happened within RateLimitWindow of now.
-func (s *Store) RateLimitOK(now time.Time) (bool, error) {
-	n, err := s.StartsWithin(RateLimitWindow, now)
+// RateLimitOK reports whether another agent may be started for this issue:
+// true when fewer than max starts happened within window of now. The window
+// and max are configured per loop (see internal/config), defaulting to
+// DefaultRateLimitWindow and DefaultRateLimitMax.
+func (s *Store) RateLimitOK(window time.Duration, max int, now time.Time) (bool, error) {
+	n, err := s.StartsWithin(window, now)
 	if err != nil {
 		return false, err
 	}
-	return n < RateLimitMax, nil
+	return n < max, nil
 }

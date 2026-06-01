@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTemp(t *testing.T, content string) string {
@@ -56,6 +57,80 @@ usernames: [guettli]
 	}
 	if c.HeadBranch != DefaultHeadBranch {
 		t.Errorf("HeadBranch = %q, want %q", c.HeadBranch, DefaultHeadBranch)
+	}
+}
+
+// Operators who do not set rateLimitWindow / rateLimitMax must get the
+// pre-existing 10 starts/hour ceiling, so an upgrade is behaviour-preserving.
+func TestRateLimitDefaults(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.RateLimitWindow != DefaultRateLimitWindow {
+		t.Errorf("RateLimitWindow = %s, want %s", c.RateLimitWindow, DefaultRateLimitWindow)
+	}
+	if c.RateLimitMax != DefaultRateLimitMax {
+		t.Errorf("RateLimitMax = %d, want %d", c.RateLimitMax, DefaultRateLimitMax)
+	}
+}
+
+func TestRateLimitOverride(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+rateLimitWindow: 30m
+rateLimitMax: 3
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.RateLimitWindow != 30*time.Minute {
+		t.Errorf("RateLimitWindow = %s, want 30m", c.RateLimitWindow)
+	}
+	if c.RateLimitMax != 3 {
+		t.Errorf("RateLimitMax = %d, want 3", c.RateLimitMax)
+	}
+}
+
+func TestRateLimitWindowUnparseableFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+rateLimitWindow: not-a-duration
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "rateLimitWindow") {
+		t.Fatalf("expected rateLimitWindow parse error, got: %v", err)
+	}
+}
+
+func TestRateLimitMaxZeroFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+rateLimitMax: 0
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "rateLimitMax") {
+		t.Fatalf("expected rateLimitMax validation error, got: %v", err)
+	}
+}
+
+func TestRateLimitWindowZeroFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+rateLimitWindow: 0s
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "rateLimitWindow") {
+		t.Fatalf("expected rateLimitWindow validation error, got: %v", err)
 	}
 }
 
