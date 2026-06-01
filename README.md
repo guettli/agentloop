@@ -534,3 +534,63 @@ each issue with a meta directory it reports:
 - The per-issue rate-limit count over the last hour (`N/10`).
 
 The global lock state is reported once at the top.
+
+## Web UI: `agentloop serve` + `agentloop passkey`
+
+`agentloop serve` runs a small HTTP server that renders the same view the
+`status` command prints, plus per-issue run details. It is independent of the
+cron tick: it only reads `loop/` and `loop-data/`, never moves labels.
+
+```
+agentloop serve -addr 127.0.0.1:8080 -rp-id localhost
+```
+
+Pages use [Bootstrap](https://getbootstrap.com/) and
+[htmx](https://htmx.org/) loaded from public CDNs (no JS build step). The
+loop view auto-refreshes its issues table every 15 seconds via an htmx
+partial.
+
+### Authentication: passkeys, approved out-of-band
+
+Sign-in uses WebAuthn passkeys (FIDO2). Registration is split across two
+steps to keep an attacker from creating an account just because they can
+reach the server:
+
+1. The user opens `/register`, picks a username, and creates a passkey in
+   their browser. The server stores it under
+   `loop-data/webui/pending/<username>.json` — it cannot log in yet.
+2. The operator approves the registration on the same machine:
+
+   ```
+   agentloop passkey list
+   agentloop passkey approve <username>
+   ```
+
+   That moves the record to `loop-data/webui/users/<username>.json`.
+3. The user opens `/login` and signs in with the passkey.
+
+Sub-commands:
+
+| Command                            | Effect                                              |
+|---|---|
+| `agentloop passkey list`           | Show pending registrations and approved users       |
+| `agentloop passkey approve <name>` | Promote a pending registration to an approved user  |
+| `agentloop passkey reject <name>`  | Discard a pending registration                      |
+| `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
+
+`-loop-data` defaults to `./loop-data`, matching the cron command.
+
+### Flags
+
+| Flag         | Default              | Notes                                                       |
+|---|---|---|
+| `-addr`      | `127.0.0.1:8080`     | TCP listen address                                          |
+| `-rp-id`     | `localhost`          | WebAuthn Relying Party ID (effective domain, no scheme)     |
+| `-rp-name`   | `AgentLoop`          | Shown by the platform's passkey UI                          |
+| `-origins`   | derived from `-addr` | Comma-separated list of allowed browser origins             |
+| `-loop`      | `loop`               | Config directory                                            |
+| `-loop-data` | `loop-data`          | Runtime data directory                                      |
+
+For anything other than localhost, run the server behind a TLS-terminating
+reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).
+Set `-rp-id` to the public hostname and `-origins` to the HTTPS URL.
