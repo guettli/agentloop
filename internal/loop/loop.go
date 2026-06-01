@@ -70,6 +70,10 @@ type Runner struct {
 	// early crash; defaults to 5s. CrashPoll is the poll interval.
 	CrashWatch time.Duration
 	CrashPoll  time.Duration
+
+	// stats accumulates the counters emitted as a one-line structured summary
+	// at the end of each Run. It is reset on every Run call.
+	stats *tickStats
 }
 
 // Run executes the loop once: ensure labels exist, then for each prompt finish
@@ -81,6 +85,14 @@ type Runner struct {
 // collected errors are joined and returned, so the caller still learns that
 // something failed (and the overall command exits non-zero).
 func (r *Runner) Run(ctx context.Context) error {
+	r.stats = newTickStats()
+	// Pre-seed every prompt's InputLabel so the summary line has a stable
+	// shape: it always lists every configured prompt, even when start() never
+	// reached the input fetch (early error, or zero matching issues).
+	for _, p := range r.Loop.Prompts {
+		r.stats.inputs[p.InputLabel] = 0
+	}
+	defer r.stats.log(r.Loop.Name)
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
@@ -189,8 +201,10 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		keep = append(keep, l)
 	}
 	if len(keep) > 1 {
+		r.stats.quarantined++
 		return r.quarantineOne(ctx, issue)
 	}
+	r.stats.autoCleaned++
 	return r.dropStaleOutputs(ctx, issue, stale)
 }
 
@@ -284,6 +298,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 		// The issue was deleted out from under a running agent: clean up the
 		// orphan, but there is no issue left to label or comment on.
 		r.dropOrphan(lk)
+		r.stats.orphans++
 		return nil
 	}
 	if err != nil {
@@ -295,6 +310,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 	// Orphan: kill the agent best-effort, then route the issue to NeedSupervisor
 	// (fail releases the lock, posts the note and clears the prompt meta).
 	r.killOrphan(lk.info)
+	r.stats.orphans++
 	note := "agentloop: orphan agent detected — the in-process label was removed " +
 		"externally while the agent was still running, so its state was tampered with."
 	return r.fail(ctx, issue, note)
@@ -399,6 +415,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		return err
 	}
 	r.killOrphan(lk.info)
+	r.stats.hung++
 	note := fmt.Sprintf(
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	return r.fail(ctx, issue, note)
@@ -437,10 +454,12 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return err
 	}
 	if !ok {
+		r.stats.finishedFail++
 		return r.fail(ctx, issue, "agentloop: issue was in progress but no agent run was found.")
 	}
 	res, err := agent.ReadResult(runDir)
 	if err != nil {
+		r.stats.finishedFail++
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err))
 	}
 	if res.Crashed {
@@ -456,11 +475,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
 	}
 	if !res.Success {
+		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res))
 	}
 
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
+		r.stats.finishedFail++
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
 	}
 
@@ -480,6 +501,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return err
 	}
 	r.cleanup(issue.Number)
+	r.stats.finishedOK++
 	return nil
 }
 
@@ -678,13 +700,13 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		return err
 	}
 	active := len(inProcess)
-	if active >= p.Concurrency {
-		return nil
-	}
-
 	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
 	if err != nil {
 		return err
+	}
+	r.stats.inputs[p.InputLabel] += len(inputs)
+	if active >= p.Concurrency {
+		return nil
 	}
 	// Process every eligible issue; collect per-issue errors so one issue that
 	// fails to start does not block the rest. A failed start still consumed a
@@ -781,6 +803,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	if err != nil {
 		return err
 	}
+	r.stats.started++
 
 	// The lock matches on the unique prompt path, which appears in the agent
 	// process's command line (acpx ... --file <promptPath>). This identifies
