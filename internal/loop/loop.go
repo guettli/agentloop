@@ -39,9 +39,9 @@ const (
 	// cleanupKeepRuns is how many of the most recent run directories to keep
 	// after a terminal transition, regardless of age (post-mortem history).
 	cleanupKeepRuns = 5
-	// cleanupRunMargin is added to meta.RateLimitWindow when pruning run dirs so
-	// the rate-limiter, which counts starts within RateLimitWindow, keeps seeing
-	// every relevant run after a prune.
+	// cleanupRunMargin is added to the configured rate-limit window when
+	// pruning run dirs so the rate-limiter, which counts starts within that
+	// window, keeps seeing every relevant run after a prune.
 	cleanupRunMargin = 10 * time.Minute
 )
 
@@ -534,7 +534,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if count >= p.MaxRestarts {
 		return false, nil
 	}
-	ok, err := st.RateLimitOK(r.now())
+	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 	if err != nil {
 		return false, err
 	}
@@ -625,7 +625,7 @@ func (r *Runner) crashFailNote(n int, p *config.Prompt, res agent.Result) string
 			"agentloop: the agent process exited unexpectedly mid-run; restart cap reached (%d/%d).",
 			count, p.MaxRestarts)
 	}
-	if ok, _ := st.RateLimitOK(r.now()); !ok {
+	if ok, _ := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now()); !ok {
 		return "agentloop: the agent process exited unexpectedly mid-run; per-issue start rate-limit exhausted."
 	}
 	return failNote(res)
@@ -677,7 +677,7 @@ func (r *Runner) cleanup(n int) {
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
-	if err := r.store(n).PruneRuns(meta.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
+	if err := r.store(n).PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", n, err)
 	}
 }
@@ -747,7 +747,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 	if live {
 		return false, nil // an agent is already active for this issue
 	}
-	return r.store(issue.Number).RateLimitOK(r.now())
+	return r.store(issue.Number).RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 }
 
 func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {

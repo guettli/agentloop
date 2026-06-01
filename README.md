@@ -39,6 +39,8 @@ loop/REPO-NAME/config.yaml:
   instructions to agents by creating issues!
 - Global issue exclusion Labels. For example NeedSupervisor
 - Name of head-branch. Defaults to "main".
+- Per-issue rate-limit ceiling. `rateLimitWindow` (Go duration, default `1h`) and
+  `rateLimitMax` (int >= 1, default `10`). See "Rate-Limit" below.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -385,12 +387,19 @@ exactly rather than parsing the suffix blindly.
 # Rate-Limit
 
 Avoid continuous starting of agents. For one issue, do not start an agent more often than 10 times
-per hour.
+per hour by default.
+
+The limit is configurable per loop in `config.yaml`:
+
+- `rateLimitWindow` (Go duration string, e.g. `1h`, `30m`, `2h`) — defaults to `1h`.
+- `rateLimitMax` (integer >= 1) — defaults to `10`.
+
+Both keys are optional; omitting them keeps the historical 10 starts/hour ceiling. Run-directory
+cleanup (see "Clone lifecycle") prunes with a margin larger than the configured window, so
+rate-limit accounting stays exact after a prune.
 
 The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
-pair), so the limit is enforced even though cron starts a fresh process on every tick. Run-directory
-cleanup (see "Clone lifecycle") prunes with a margin larger than this one-hour window, so rate-limit
-accounting stays exact after a prune.
+pair), so the limit is enforced even though cron starts a fresh process on every tick.
 
 # Failure handling
 
