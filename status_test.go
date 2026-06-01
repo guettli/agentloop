@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/meta"
+)
+
+// fixedNow is the wall clock used by the status tests so "started X ago"
+// numbers are deterministic.
+var fixedNow = time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC)
+
+func now() time.Time { return fixedNow }
+
+// liveSelf is a lock.Info whose owner is this test process — Live() will
+// return true because the current process exists and its argv contains the
+// test binary path.
+func liveSelf(t *testing.T) lock.Info {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lock.Info{PID: os.Getpid(), Match: filepath.Base(exe)}
+}
+
+// writeConfig scaffolds a minimal valid loop directory so printStatus's glob
+// finds it. The contents do not have to parse — printStatus only treats them
+// as discovery markers.
+func writeConfig(t *testing.T, loopDir, name string) {
+	t.Helper()
+	dir := filepath.Join(loopDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("repoURL: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrintStatusNoLoops(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	if !strings.Contains(buf.String(), "no loops found") {
+		t.Fatalf("expected 'no loops found' in output:\n%s", buf.String())
+	}
+}
+
+func TestPrintStatusEmptyLoop(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"Global lock: free", "Loop: demo", "(no runtime data yet)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output:\n%s", want, out)
+		}
+	}
+}
+
+// TestPrintStatusLiveLockAndRun is the happy-path case: an issue with a live
+// per-issue lock, a recorded prompt, two run dirs (so the rate-limit count is
+// > 0) and a parseable successful result.
+func TestPrintStatusLiveLockAndRun(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	metaDir := filepath.Join(dataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info := liveSelf(t)
+	if err := lock.Write(filepath.Join(metaDir, "agent.lock"), info); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	if err := store.Set("prompt", "plan"); err != nil {
+		t.Fatal(err)
+	}
+	// Two runs: one in the current rate-limit window, one older (so the count
+	// is 1, not 2). LatestRunDir picks the newer one.
+	if _, err := store.CreateRun(now().Add(-30 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRun(now().Add(-2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	latest, ok, err := store.LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: ok=%v err=%v", ok, err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(latest, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	got := buf.String()
+	wants := []string{
+		"Loop: demo",
+		"Issue #42",
+		fmt.Sprintf("Lock: live (PID %d", info.PID),
+		"Prompt: plan",
+		"Latest run: run-",
+		"started 30m0s ago",
+		"Result: success",
+		`stopReason="end_turn"`,
+		"Rate limit: 1/10 in last hour",
+	}
+	for _, w := range wants {
+		if !strings.Contains(got, w) {
+			t.Errorf("expected %q in output:\n%s", w, got)
+		}
+	}
+}
+
+// TestPrintStatusStaleLockAndMissingOutput covers the "stuck agent" case the
+// status command is meant to surface: the lockfile names a long-dead PID and
+// the run produced no parseable output yet.
+func TestPrintStatusStaleLockAndMissingOutput(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// PID well outside the live range; Live() will return false.
+	if err := lock.Write(filepath.Join(metaDir, "agent.lock"),
+		lock.Info{PID: 4000000, Match: "nonexistent"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := meta.New(metaDir).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	got := buf.String()
+	for _, w := range []string{
+		"Issue #7",
+		"Lock: stale (PID 4000000",
+		"Result: not available",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("expected %q in output:\n%s", w, got)
+		}
+	}
+}
+
+func TestPrintStatusReportsGlobalLock(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	info := liveSelf(t)
+	if err := lock.Write(filepath.Join(dataDir, globalLockFile), info); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Global lock: live") {
+		t.Fatalf("expected live global lock in output:\n%s", buf.String())
+	}
+}
+
+func TestMetaDirNumber(t *testing.T) {
+	cases := map[string]struct {
+		n  int
+		ok bool
+	}{
+		"42.meta":  {42, true},
+		"0.meta":   {0, true},
+		"42":       {0, false},
+		"x.meta":   {0, false},
+		"4.meta.x": {0, false},
+	}
+	for in, want := range cases {
+		n, ok := metaDirNumber(in)
+		if n != want.n || ok != want.ok {
+			t.Errorf("metaDirNumber(%q) = (%d, %v), want (%d, %v)", in, n, ok, want.n, want.ok)
+		}
+	}
+}
+
+func TestRunStatusRejectsArgs(t *testing.T) {
+	if err := runStatus([]string{"unexpected-positional"}); err == nil {
+		t.Fatal("runStatus with positional args should error")
+	}
+}
