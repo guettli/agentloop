@@ -1,0 +1,69 @@
+{{define "content"}}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+    <li class="breadcrumb-item active">{{.Loop.Name}}</li>
+  </ol>
+</nav>
+
+<h1 class="mb-3">{{.Loop.Name}}</h1>
+<p class="text-muted"><code>{{.Loop.Config.RepoURL}}</code></p>
+
+<h2 class="h4">Issues</h2>
+<div id="issues" hx-get="/loop/{{.Loop.Name}}/issues" hx-trigger="every 15s">
+  {{template "issues-table" .}}
+</div>
+{{end}}
+
+{{define "issues-table"}}
+{{if not .Issues}}
+  <p class="text-muted">No per-issue runtime data yet.</p>
+{{else}}
+<div class="table-responsive">
+<table class="table table-sm table-hover align-middle">
+  <thead>
+    <tr>
+      <th>#</th>
+      <th>Prompt</th>
+      <th>Lock</th>
+      <th>Latest run</th>
+      <th>Result</th>
+      <th>Rate limit</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Issues}}
+    <tr>
+      <td><a href="/loop/{{$.Loop.Name}}/issue/{{.Number}}">#{{.Number}}</a></td>
+      <td>{{or .Prompt "—"}}</td>
+      <td>
+        {{if .HasLock}}
+          <span class="{{if .LockLive}}lock-live{{else}}lock-stale{{end}}">
+            {{if .LockLive}}live{{else}}stale{{end}} PID {{.LockPID}}
+          </span>
+        {{else}}<span class="text-muted">—</span>{{end}}
+      </td>
+      <td>
+        {{if .HasLatestRun}}
+          <span title="{{.LatestRunStart}}">{{.LatestRun}}</span>
+        {{else}}<span class="text-muted">—</span>{{end}}
+      </td>
+      <td>
+        {{if .Result}}
+          {{if .Result.Success}}
+            <span class="run-success">success</span>
+            {{if .Result.StopReason}}<small class="text-muted">({{.Result.StopReason}})</small>{{end}}
+          {{else}}
+            <span class="run-failure">incomplete</span>
+            {{if .Result.ErrorMessage}}<small class="text-muted">{{.Result.ErrorMessage}}</small>{{end}}
+          {{end}}
+        {{else}}<span class="text-muted">—</span>{{end}}
+      </td>
+      <td>{{.RateLimitCount}}/{{.RateLimitMax}}</td>
+    </tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+{{end}}
+{{end}}

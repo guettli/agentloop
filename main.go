@@ -48,6 +48,20 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		if err := runServe(os.Args[2:]); err != nil {
+			log.Fatalf("agentloop serve: %v", err)
+		}
+		return
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "passkey" {
+		if err := runPasskey(os.Args[2:]); err != nil {
+			log.Fatalf("agentloop passkey: %v", err)
+		}
+		return
+	}
+
 	// git credential-helper protocol: git invokes us as
 	// "agentloop git-credential <get|store|erase>". Resolve the token from the
 	// same source as forge (see internal/gitcred). Keep output to stdout clean.
