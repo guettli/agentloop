@@ -1,0 +1,529 @@
+package webui
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+//go:embed templates/*.html
+var templatesFS embed.FS
+
+// SessionCookie is the cookie name carrying the authenticated session token.
+const SessionCookie = "agentloop_session"
+
+// TransientCookie is the cookie name carrying the in-flight WebAuthn ceremony
+// id (registration or login).
+const TransientCookie = "agentloop_webauthn"
+
+// SessionTTL is the default authenticated-session lifetime.
+const SessionTTL = 24 * time.Hour
+
+// TransientTTL bounds how long a WebAuthn ceremony challenge stays valid.
+const TransientTTL = 5 * time.Minute
+
+// Config configures a Server.
+type Config struct {
+	// RPID is the Relying Party ID — the effective domain the UI is served
+	// from (e.g. "agentloop.example.com" or "localhost"). Required.
+	RPID string
+
+	// RPDisplayName is shown by the platform's passkey UI.
+	RPDisplayName string
+
+	// Origins is the set of allowed browser origins (e.g.
+	// "https://agentloop.example.com", "http://localhost:8080"). Required.
+	Origins []string
+
+	// Data exposes loop/loop-data read helpers.
+	Data *Data
+
+	// Store persists users, sessions and transient ceremony data.
+	Store *store.Store
+}
+
+// Server is the Web UI HTTP handler.
+type Server struct {
+	cfg       Config
+	wa        *webauthn.WebAuthn
+	templates *template.Template
+	mux       *http.ServeMux
+	now       func() time.Time
+}
+
+// New constructs a Server.
+func New(cfg Config) (*Server, error) {
+	if cfg.RPID == "" {
+		return nil, fmt.Errorf("rp-id is required")
+	}
+	if len(cfg.Origins) == 0 {
+		return nil, fmt.Errorf("at least one origin is required")
+	}
+	if cfg.Data == nil {
+		return nil, fmt.Errorf("data is required")
+	}
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("store is required")
+	}
+	displayName := cfg.RPDisplayName
+	if displayName == "" {
+		displayName = "AgentLoop"
+	}
+	wa, err := webauthn.New(&webauthn.Config{
+		RPID:          cfg.RPID,
+		RPDisplayName: displayName,
+		RPOrigins:     cfg.Origins,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("webauthn: %w", err)
+	}
+	tmpl, err := template.ParseFS(templatesFS, "templates/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse templates: %w", err)
+	}
+	s := &Server{cfg: cfg, wa: wa, templates: tmpl, mux: http.NewServeMux(), now: time.Now}
+	s.routes()
+	return s, nil
+}
+
+// SetClock overrides time.Now for tests.
+func (s *Server) SetClock(now func() time.Time) { s.now = now }
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /{$}", s.requireAuth(s.handleDashboard))
+	s.mux.HandleFunc("GET /loop/{name}", s.requireAuth(s.handleLoop))
+	s.mux.HandleFunc("GET /loop/{name}/issues", s.requireAuth(s.handleLoopIssues))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}", s.requireAuth(s.handleIssue))
+
+	s.mux.HandleFunc("GET /login", s.handleLoginPage)
+	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
+	s.mux.HandleFunc("POST /logout", s.handleLogout)
+
+	s.mux.HandleFunc("POST /auth/register/begin", s.handleRegisterBegin)
+	s.mux.HandleFunc("POST /auth/register/finish", s.handleRegisterFinish)
+	s.mux.HandleFunc("POST /auth/login/begin", s.handleLoginBegin)
+	s.mux.HandleFunc("POST /auth/login/finish", s.handleLoginFinish)
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+// requireAuth gates a handler behind a valid session cookie. Unauthenticated
+// requests are redirected to /login.
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.currentUser(r); !ok {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) currentUser(r *http.Request) (string, bool) {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return "", false
+	}
+	sess, ok, err := s.cfg.Store.GetSession(c.Value, s.now())
+	if err != nil || !ok {
+		return "", false
+	}
+	return sess.Username, true
+}
+
+// pageData is the common shape passed to every layout render.
+type pageData struct {
+	Title string
+	User  string
+	Flash string
+	Data  any
+}
+
+// renderPage executes the named page template inside the shared layout. Each
+// page file declares a "content" template; we always render the "layout"
+// template, which references {{template "content" .}}. Because all page files
+// are parsed into the same template.Template, the last parsed file's "content"
+// definition wins — so before rendering we must re-parse the page we want.
+func (s *Server) renderPage(w http.ResponseWriter, page string, data any) {
+	clone, err := s.templates.Clone()
+	if err != nil {
+		log.Printf("webui: clone templates: %v", err)
+		return
+	}
+	if _, err := clone.ParseFS(templatesFS, "templates/layout.html", "templates/"+page+".html"); err != nil {
+		log.Printf("webui: re-parse %s: %v", page, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := clone.ExecuteTemplate(w, "layout", data); err != nil {
+		log.Printf("webui: render %s: %v", page, err)
+	}
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	loops, err := s.cfg.Data.Loops()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	lock, err := s.cfg.Data.GlobalLock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "dashboard", dashboardPage{Title: "Dashboard", User: username, Loops: loops, Lock: lock})
+}
+
+type dashboardPage struct {
+	Title string
+	User  string
+	Flash string
+	Loops []LoopView
+	Lock  GlobalLockView
+}
+
+type loopPage struct {
+	Title  string
+	User   string
+	Flash  string
+	Loop   *loopHeader
+	Issues []IssueView
+}
+
+type loopHeader struct {
+	Name   string
+	Config struct{ RepoURL string }
+}
+
+type issuePage struct {
+	Title    string
+	User     string
+	Flash    string
+	LoopName string
+	Detail   *IssueDetail
+}
+
+func (s *Server) handleLoop(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	l, err := s.cfg.Data.FindLoop(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	issues, err := s.cfg.Data.Issues(name, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	username, _ := s.currentUser(r)
+	hdr := &loopHeader{Name: l.Name}
+	hdr.Config.RepoURL = l.Config.RepoURL
+	s.renderPage(w, "loop", loopPage{Title: l.Name, User: username, Loop: hdr, Issues: issues})
+}
+
+// handleLoopIssues serves the htmx partial that refreshes the issues table.
+func (s *Server) handleLoopIssues(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, err := s.cfg.Data.FindLoop(name); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	issues, err := s.cfg.Data.Issues(name, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	hdr := &loopHeader{Name: name}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.templates.ExecuteTemplate(w, "issues-table", loopPage{
+		Loop: hdr, Issues: issues,
+	}); err != nil {
+		log.Printf("webui: render issues partial: %v", err)
+	}
+}
+
+func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	detail, err := s.cfg.Data.Issue(name, n, s.now())
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "issue", issuePage{
+		Title: fmt.Sprintf("Issue #%d", n), User: username, LoopName: name, Detail: detail,
+	})
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "login", pageData{Title: "Sign in", User: username})
+}
+
+func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "register", pageData{Title: "Register", User: username})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		_ = s.cfg.Store.DeleteSession(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// registerRequest is the JSON body POSTed to /auth/register/begin.
+type registerRequest struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+}
+
+func (s *Server) handleRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if err := store.ValidateUsername(req.Username); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.DisplayName == "" {
+		req.DisplayName = req.Username
+	}
+	if _, ok, err := s.cfg.Store.GetUser(req.Username); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	} else if ok {
+		http.Error(w, "username already taken", http.StatusConflict)
+		return
+	}
+	if _, ok, err := s.cfg.Store.GetPending(req.Username); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	} else if ok {
+		http.Error(w, "a registration for this username is already pending approval", http.StatusConflict)
+		return
+	}
+	id, err := store.NewUserHandle()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	user := &store.User{
+		ID: id, Name: req.Username, DisplayName: req.DisplayName, CreatedAt: s.now(),
+	}
+	creation, session, err := s.wa.BeginRegistration(user,
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+	)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// Stash both the WebAuthn session and the pending user under one transient
+	// id so finish can resume with the same User.ID.
+	tr, err := s.cfg.Store.NewTransient(*session, encodePendingUser(user), TransientTTL, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     TransientCookie,
+		Value:    tr.ID,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(TransientTTL.Seconds()),
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(creation)
+}
+
+func (s *Server) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
+	tc, err := r.Cookie(TransientCookie)
+	if err != nil {
+		http.Error(w, "no in-flight registration", http.StatusBadRequest)
+		return
+	}
+	tr, ok, err := s.cfg.Store.PopTransient(tc.Value, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "registration expired or not found", http.StatusBadRequest)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+
+	user, err := decodePendingUser(tr.Username)
+	if err != nil {
+		http.Error(w, "internal: bad transient", http.StatusInternalServerError)
+		return
+	}
+	cred, err := s.wa.FinishRegistration(user, tr.Session, r)
+	if err != nil {
+		http.Error(w, "registration failed: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	user.Credentials = append(user.Credentials, *cred)
+	pending := &store.Pending{
+		User:       *user,
+		CreatedAt:  s.now(),
+		RemoteAddr: r.RemoteAddr,
+	}
+	if err := s.cfg.Store.SavePending(pending); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "pending"})
+}
+
+func (s *Server) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
+	assertion, session, err := s.wa.BeginDiscoverableLogin()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	tr, err := s.cfg.Store.NewTransient(*session, "", TransientTTL, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     TransientCookie,
+		Value:    tr.ID,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(TransientTTL.Seconds()),
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(assertion)
+}
+
+func (s *Server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
+	tc, err := r.Cookie(TransientCookie)
+	if err != nil {
+		http.Error(w, "no in-flight login", http.StatusBadRequest)
+		return
+	}
+	tr, ok, err := s.cfg.Store.PopTransient(tc.Value, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		http.Error(w, "login expired or not found", http.StatusBadRequest)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+
+	var loggedIn *store.User
+	handler := func(_, userHandle []byte) (webauthn.User, error) {
+		u, err := s.cfg.Store.GetUserByHandle(userHandle)
+		if err != nil {
+			return nil, err
+		}
+		loggedIn = u
+		return u, nil
+	}
+	cred, err := s.wa.FinishDiscoverableLogin(handler, tr.Session, r)
+	if err != nil {
+		http.Error(w, "login failed: "+err.Error(), http.StatusUnauthorized)
+		return
+	}
+	if loggedIn == nil {
+		http.Error(w, "login failed", http.StatusUnauthorized)
+		return
+	}
+	// Replace the matching credential in-place so its sign-count is persisted.
+	for i := range loggedIn.Credentials {
+		if equalBytes(loggedIn.Credentials[i].ID, cred.ID) {
+			loggedIn.Credentials[i] = *cred
+			break
+		}
+	}
+	if err := s.cfg.Store.SaveUser(loggedIn); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	sess, err := s.cfg.Store.NewSession(loggedIn.Name, SessionTTL, s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookie,
+		Value:    sess.Token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(SessionTTL.Seconds()),
+	})
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+// encodePendingUser / decodePendingUser stash the in-flight registration user
+// inside the Transient.Username field so finish can resume it. JSON keeps the
+// User.ID round-trippable; the transient is short-lived and never seen by the
+// browser, so the format is internal.
+func encodePendingUser(u *store.User) string {
+	b, _ := json.Marshal(u)
+	return string(b)
+}
+
+func decodePendingUser(s string) (*store.User, error) {
+	var u store.User
+	if err := json.Unmarshal([]byte(s), &u); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func equalBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
