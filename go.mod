@@ -4,6 +4,7 @@ go 1.26.3
 
 require (
 	github.com/git-pkgs/forge v0.5.1
+	github.com/go-webauthn/webauthn v0.17.4
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -16,7 +17,6 @@ require (
 	github.com/git-pkgs/vers v0.2.5 // indirect
 	github.com/go-fed/httpsig v1.1.0 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
-	github.com/go-webauthn/webauthn v0.17.4 // indirect
 	github.com/go-webauthn/x v0.2.6 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/go-github/v82 v82.0.0 // indirect
