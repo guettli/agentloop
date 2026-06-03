@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"gopkg.in/yaml.v3"
@@ -192,6 +193,7 @@ func Start(spec StartSpec) (int, error) {
 	// (the cron process) exiting.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
+	sealInheritedFDs()
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("start %s: %w", bin, err)
 	}
@@ -221,4 +223,22 @@ func WritePrompt(runDir, content string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// sealInheritedFDs marks all open file descriptors ≥ 3 (non-stdio) as
+// close-on-exec. This prevents the detached acpx child from inheriting lock
+// descriptors or other fds that leaked into this process from its parent (e.g.
+// a flock fd opened by a cron wrapper script).
+func sealInheritedFDs() {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		n, err := strconv.Atoi(e.Name())
+		if err != nil || n < 3 {
+			continue
+		}
+		syscall.CloseOnExec(n)
+	}
 }

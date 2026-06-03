@@ -62,6 +62,14 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "cron" {
+		if err := runCron(os.Args[2:]); err != nil {
+			// Error already logged to the log file by runCron.
+			os.Exit(1)
+		}
+		return
+	}
+
 	// git credential-helper protocol: git invokes us as
 	// "agentloop git-credential <get|store|erase>". Resolve the token from the
 	// same source as forge (see internal/gitcred). Keep output to stdout clean.
