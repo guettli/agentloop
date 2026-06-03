@@ -753,6 +753,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		return err
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
+	sortByPriority(inputs)
 	if active >= p.Concurrency {
 		return nil
 	}
