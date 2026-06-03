@@ -36,17 +36,22 @@ const (
 	OutputFormat = "json"
 )
 
+// defaultTimeout is the maximum seconds an acpx session may run. Operators can
+// override it with a timeout field in their acpx-config.
+const defaultTimeout = 1800
+
 // Config is the per-repo acpx-config file: which agent to run and extra flags.
 //
 // acpx is invoked as:
 //
-//	acpx [GlobalArgs] --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
+//	acpx [GlobalArgs] --timeout <n> --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
 //
-// GlobalArgs are acpx-global flags (before the agent), e.g. --json-strict,
-// --policy, --no-terminal, --suppress-reads. PromptArgs are agent-scoped flags
-// (after the agent name), e.g. --model. The persistent-session form is used
-// (no `exec` subcommand) so a crashed agent process can be relaunched against
-// the same session in a later tick (see package doc).
+// GlobalArgs are acpx-global flags placed before the agent name, e.g.
+// --json-strict, --policy, --no-terminal, --suppress-reads. PromptArgs are
+// agent-scoped flags placed after the agent name, e.g. --model. The
+// persistent-session form is used (no `exec` subcommand) so a crashed agent
+// process can be relaunched against the same session in a later tick (see
+// package doc).
 type Config struct {
 	// Agent is the acpx agent name, e.g. "claude", "codex", "gemini".
 	Agent string `yaml:"agent"`
@@ -57,6 +62,11 @@ type Config struct {
 	// PromptArgs are agent-scoped flags placed after the agent name. Examples:
 	// --model, --max-turns, --append-system-prompt.
 	PromptArgs []string `yaml:"promptArgs"`
+
+	// Timeout is the maximum number of seconds an acpx session may run before
+	// it is killed. Defaults to defaultTimeout when zero or unset.
+	// Set to -1 to disable the timeout entirely.
+	Timeout int `yaml:"timeout"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -76,6 +86,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Agent == "" {
 		return nil, fmt.Errorf("invalid %s: agent is required", path)
+	}
+	if c.Timeout == 0 {
+		c.Timeout = defaultTimeout
 	}
 	return &c, nil
 }
@@ -118,10 +131,13 @@ type StartSpec struct {
 
 // args builds the acpx argument vector:
 //
-//	[GlobalArgs] --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
+//	[GlobalArgs] --timeout <n> --format json <Agent> [PromptArgs] -s <Session> --file <prompt>
 func (s StartSpec) args() []string {
 	var args []string
 	args = append(args, s.Config.GlobalArgs...)
+	if s.Config.Timeout > 0 {
+		args = append(args, "--timeout", strconv.Itoa(s.Config.Timeout))
+	}
 	args = append(args, "--format", OutputFormat)
 	args = append(args, s.Config.Agent)
 	args = append(args, s.Config.PromptArgs...)
