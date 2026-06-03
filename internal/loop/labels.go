@@ -1,10 +1,29 @@
 package loop
 
 import (
+	"sort"
+
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/config"
 )
+
+// UrgentLabel is the issue label that moves an issue to the front of the
+// processing queue, ahead of the default oldest-first ordering.
+const UrgentLabel = "Urgent"
+
+// sortByPriority sorts issues so that Urgent-labelled issues come first; within
+// each tier issues are ordered oldest (lowest number) first.
+func sortByPriority(issues []forges.Issue) {
+	sort.SliceStable(issues, func(i, j int) bool {
+		ui := hasLabel(issues[i], UrgentLabel)
+		uj := hasLabel(issues[j], UrgentLabel)
+		if ui != uj {
+			return ui
+		}
+		return issues[i].Number < issues[j].Number
+	})
+}
 
 // labelNames returns the issue's label names.
 func labelNames(issue forges.Issue) []string {
