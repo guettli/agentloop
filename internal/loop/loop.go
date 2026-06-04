@@ -813,6 +813,11 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			return err
 		}
 	}
+	// Activate pre-commit hooks if the clone ships a .pre-commit-config.yaml,
+	// so commits the agent makes run the same checks a developer would locally.
+	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
+		return err
+	}
 	// Move input -> in-process before starting the agent (README order).
 	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
 		return err

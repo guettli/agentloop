@@ -205,6 +205,11 @@ SSH override: operators who prefer SSH can set a global rewrite, e.g.
 `git config --global url."git@github.com:".insteadOf https://github.com/`, and provide a key; the
 credential helper is then dormant.
 
+If the clone contains a `.pre-commit-config.yaml`, agentloop runs `pre-commit install` in it so the
+configured hooks fire on commits the agent makes — the agent runs the same checks a developer would
+see locally. The step is skipped when the file is missing; `pre-commit` must be on PATH when it is
+present (the nix dev shell includes it).
+
 Cleanup (to bound disk usage) runs when an issue reaches a terminal state for a tick — a successful
 finish (move to the `OutputLabel`) or a failure (move to `NeedSupervisor`):
 
