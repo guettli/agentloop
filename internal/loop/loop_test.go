@@ -62,6 +62,9 @@ type fakeTracker struct {
 	issues   map[int]*forges.Issue
 	comments map[int][]string
 	ensured  map[string]bool
+	// labelDesc records the most recent description passed to EnsureLabel for
+	// each label so tests can assert on what gets written.
+	labelDesc map[string]string
 	// failComment[n] makes CreateComment for issue n return an error, used to
 	// simulate a per-issue failure that must not block other issues.
 	failComment map[int]bool
@@ -80,6 +83,7 @@ func newFake() *fakeTracker {
 		issues:      map[int]*forges.Issue{},
 		comments:    map[int][]string{},
 		ensured:     map[string]bool{},
+		labelDesc:   map[string]string{},
 		failComment: map[int]bool{},
 		prsByPrefix: map[string]*tracker.PR{},
 		ciStatus:    map[string]string{},
@@ -127,8 +131,9 @@ func (f *fakeTracker) GetIssue(_ context.Context, number int) (forges.Issue, err
 	return *is, nil
 }
 
-func (f *fakeTracker) EnsureLabel(_ context.Context, name string) error {
+func (f *fakeTracker) EnsureLabel(_ context.Context, name, description string) error {
 	f.ensured[name] = true
+	f.labelDesc[name] = description
 	return nil
 }
 
@@ -1186,6 +1191,41 @@ func TestEnsureLabelsCreatesAll(t *testing.T) {
 		if !f.ensured[l] {
 			t.Errorf("label %q not ensured", l)
 		}
+	}
+}
+
+// ensureLabels must attach a description to every label so a reader in the
+// forge UI knows what each label triggers. The descriptions distinguish
+// built-in prompts (body lives in the binary, override at prompts/<name>.md)
+// from user prompts (body lives on disk).
+func TestEnsureLabelsWritesDescriptions(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	// Mark the only prompt as built-in for this run so we exercise the
+	// built-in description branch as well as the user branch.
+	r.Loop.Builtin = map[string]bool{"plan": true}
+	if err := r.ensureLabels(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if desc := f.labelDesc[SupervisorLabel]; desc == "" {
+		t.Errorf("supervisor description is empty")
+	}
+	if desc := f.labelDesc["loop/plan"]; !strings.Contains(desc, "built-in") {
+		t.Errorf("built-in input description should mention 'built-in', got %q", desc)
+	}
+	if desc := f.labelDesc["loop/plan-in-process"]; !strings.Contains(desc, "running") {
+		t.Errorf("in-process description should mention 'running', got %q", desc)
+	}
+
+	// Same prompt, but as a user-supplied (non-built-in) prompt: description
+	// should now point at the on-disk file rather than the built-in source.
+	f2 := newFake()
+	r2 := newRunner(t, f2, "")
+	if err := r2.ensureLabels(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if desc := f2.labelDesc["loop/plan"]; strings.Contains(desc, "built-in") {
+		t.Errorf("user-prompt input description should not mention 'built-in', got %q", desc)
 	}
 }
 
