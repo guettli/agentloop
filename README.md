@@ -41,6 +41,11 @@ loop/REPO-NAME/config.yaml:
 - Name of head-branch. Defaults to "main".
 - Per-issue rate-limit ceiling. `rateLimitWindow` (Go duration, default `1h`) and
   `rateLimitMax` (int >= 1, default `10`). See "Rate-Limit" below.
+- `defaultPrompts` (bool, default `true`). When true (the default), the
+  built-in `plan` / `code` / `merge` prompts are merged into the loop for any
+  name not already supplied by a user file in `prompts/`. Set to false to
+  require every prompt to come from `prompts/` (an empty `prompts/` directory
+  then fails to load).
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -315,14 +320,17 @@ distinct, the issue maps to exactly one prompt at each step.
 Auto-merge is not a separate config flag — it is configured by **which prompts the operator
 commits**. There is no second source of truth to keep in sync.
 
-- **Auto-merge on** (default scaffold): keep `merge.md` in `prompts/` and the
-  `routes: { merge: loop/merge }` line in `code.md`. The code agent hands the PR off to the merge
-  agent, which rebases, fixes CI and merges.
-- **Auto-merge off**: delete `merge.md` and drop the `routes: { merge: ... }` entry from
-  `code.md`. The code prompt then terminates at `loop/code-done` and a human reviews / merges the
-  PR by hand.
+- **Auto-merge on** (default workflow): leave `prompts/` empty. The built-in
+  `code` routes to the built-in `merge`, which rebases, fixes CI and merges.
+- **Auto-merge off**: drop a `prompts/code.md` whose front-matter omits
+  `routes: { merge: ... }` — for example one with `default: code` (to keep the
+  built-in body) plus an empty `routes:` map, or a full custom file. The code
+  prompt then terminates at `loop/code-done` and a human reviews / merges the
+  PR by hand. The unused built-in `merge` still loads but is only triggered if
+  a human manually adds `loop/merge` to an issue; to drop it from the loop
+  entirely, set `defaultPrompts: false` and ship your own prompts.
 
-Fork `merge.md` if you want a different strategy. Common variants:
+Drop a custom `prompts/merge.md` if you want a different strategy. Common variants:
 
 - **Strict rebase** (default in the scaffold): linear history, force-push the PR branch when main
   moves.
@@ -447,7 +455,10 @@ re-triggers by moving the issue back to the InputLabel.
 agentloop creates the required issue labels in the forge if they are missing: each prompt's
 InputLabel, InProcessLabel and OutputLabel (all `loop/*`), plus `NeedSupervisor`. This happens per
 repo (e.g. on first run / startup for that config), so the operator does not have to create them by
-hand.
+hand. Every label is created (or updated) with a short description so a reader in the forge UI
+knows what triggers each label and where to find the prompt body — built-in prompts say "override
+at prompts/<name>.md" and user prompts say "edit prompts/<name>.md". Descriptions are capped at
+100 characters (GitHub's per-label limit) and truncated with an ellipsis when they overflow.
 
 This relies on forge being able to create labels, set labels on an issue, and post comments.
 Confirmed: forge supports all of these via its Go interface (`Labels().Create`,
@@ -486,13 +497,32 @@ Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-track
 ```
 loop/                        # commit this in your deployment repo
   agentloop/
-    config.yaml              # repoURL, usernames, exclusionLabels, headBranch
+    config.yaml              # repoURL, usernames, exclusionLabels, headBranch, defaultPrompts
     acpx-config              # agent + globalArgs: [--approve-all] (required)
-    prompts/
-      plan.md                # front-matter: inputLabel, inProcessLabel, outputLabel, ...
-      code.md
+    prompts/                 # empty by default; drop *.md here to override built-ins
 loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lock
 ```
+
+`agentloop init` does not write any prompt files: the default `plan` / `code` /
+`merge` workflow is embedded in the binary, so a freshly-scaffolded loop runs
+the full plan → code → merge pipeline with no further configuration. Drop a
+file into `prompts/` to override one of the built-ins:
+
+- **Replace the body and metadata wholesale.** A file named `prompts/plan.md`
+  fully replaces the built-in `plan` (the built-in's body, concurrency, timeout
+  and routes are discarded). The unmodified built-ins still run.
+- **Keep the default body, change only the labels (or some routes).** Drop a
+  file with `default: plan` in its front-matter; the body, concurrency, timeout
+  and routes are inherited from the built-in, but every field you set
+  explicitly wins. The file may not also contain an inline body — that
+  combination is rejected as ambiguous.
+- **Opt out entirely.** Set `defaultPrompts: false` in `config.yaml` and the
+  built-ins are no longer merged in; the loop then fails to load unless you
+  ship every prompt yourself.
+
+The built-in prompt sources live in
+[`internal/config/defaults/`](internal/config/defaults/) — copy one into
+`prompts/` as a starting point for customization.
 
 agentloop authenticates to the forge the same way the forge CLI does: a token from a
 domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `GITEA_TOKEN`,

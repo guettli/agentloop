@@ -148,21 +148,82 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) ensureLabels(ctx context.Context) error {
-	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel); err != nil {
+	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
 	for _, p := range r.Loop.Prompts {
-		labels := []string{p.InputLabel, p.InProcessLabel, p.OutputLabel}
+		builtin := r.Loop.Builtin[p.Name]
+		labels := []struct{ name, desc string }{
+			{p.InputLabel, inputLabelDescription(p, builtin)},
+			{p.InProcessLabel, inProcessLabelDescription(p)},
+			{p.OutputLabel, outputLabelDescription(p)},
+		}
 		if p.CIGateLabel != "" {
-			labels = append(labels, p.CIGateLabel)
+			labels = append(labels, struct{ name, desc string }{p.CIGateLabel, ciGateLabelDescription(p)})
 		}
 		for _, l := range labels {
-			if err := r.Tracker.EnsureLabel(ctx, l); err != nil {
+			if err := r.Tracker.EnsureLabel(ctx, l.name, l.desc); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// supervisorDescription returns the description used for the global
+// NeedSupervisor label.
+func supervisorDescription() string {
+	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
+}
+
+// inputLabelDescription returns a short blurb explaining what adding the
+// prompt's input label does. Built-in prompts mention that their body lives in
+// the binary so a human reader knows where the instructions come from.
+func inputLabelDescription(p *config.Prompt, builtin bool) string {
+	if builtin {
+		return fmt.Sprintf("Add to run the built-in %q prompt; override at prompts/%s.md.", p.Name, p.Name)
+	}
+	return fmt.Sprintf("Add to run the %q prompt; edit prompts/%s.md to change the instructions.", p.Name, p.Name)
+}
+
+// inProcessLabelDescription describes the in-process holding state for one prompt.
+func inProcessLabelDescription(p *config.Prompt) string {
+	return fmt.Sprintf("Agent for the %q prompt is currently running on this issue.", p.Name)
+}
+
+// outputLabelDescription describes the success terminal state, listing any
+// configured next-prompt routes so a reader sees the handoff at a glance.
+func outputLabelDescription(p *config.Prompt) string {
+	base := fmt.Sprintf("Prompt %q finished successfully.", p.Name)
+	if next := nextPromptLabel(p); next != "" {
+		return base + " Next step: " + next + "."
+	}
+	return base
+}
+
+// ciGateLabelDescription describes the CI-hold state on a CI-gated prompt.
+func ciGateLabelDescription(p *config.Prompt) string {
+	return fmt.Sprintf("Prompt %q finished; waiting for the PR's CI to pass before advancing.", p.Name)
+}
+
+// nextPromptLabel returns the first route target that names another prompt's
+// InputLabel (i.e. the declared handoff target). Routes to NeedSupervisor are
+// skipped — those are escalation paths, not the "next step" a reader cares
+// about. Returns "" when no handoff route is declared.
+func nextPromptLabel(p *config.Prompt) string {
+	keys := make([]string, 0, len(p.Routes))
+	for k := range p.Routes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		target := p.Routes[k]
+		if target == SupervisorLabel {
+			continue
+		}
+		return target
+	}
+	return ""
 }
 
 // resolveMultiLoop walks every issue carrying more than one loop/* label and

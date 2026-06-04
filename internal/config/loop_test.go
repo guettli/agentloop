@@ -40,8 +40,13 @@ func promptMD(base, body string) string {
 		"---\n" + body
 }
 
+// noDefaultsCfg disables the built-in plan/code/merge prompts so tests that
+// only exercise user-supplied prompts can assert exact counts without the
+// built-ins being silently merged in.
+const noDefaultsCfg = validCfg + "defaultPrompts: false\n"
+
 func TestLoadLoopValid(t *testing.T) {
-	dir := writeLoop(t, validCfg, map[string]string{
+	dir := writeLoop(t, noDefaultsCfg, map[string]string{
 		"plan.md": promptMD("loop/plan", "plan it"),
 		"code.md": promptMD("loop/code", "code it"),
 	})
@@ -59,10 +64,57 @@ func TestLoadLoopValid(t *testing.T) {
 }
 
 func TestLoadLoopNoPromptsFails(t *testing.T) {
-	dir := writeLoop(t, validCfg, nil)
+	dir := writeLoop(t, noDefaultsCfg, nil)
 	_, err := LoadLoop(dir)
 	if err == nil || !strings.Contains(err.Error(), "no prompts") {
 		t.Fatalf("expected no-prompts error, got: %v", err)
+	}
+}
+
+// With the default workflow on (the default), an empty prompts/ directory is
+// no longer a configuration error — the three built-in prompts populate the
+// loop on their own.
+func TestLoadLoopEmptyPromptsUsesBuiltins(t *testing.T) {
+	dir := writeLoop(t, validCfg, nil)
+	loop, err := LoadLoop(dir)
+	if err != nil {
+		t.Fatalf("LoadLoop: %v", err)
+	}
+	if len(loop.Prompts) != len(DefaultNames) {
+		t.Fatalf("expected %d built-in prompts, got %d", len(DefaultNames), len(loop.Prompts))
+	}
+	for _, name := range DefaultNames {
+		if !loop.Builtin[name] {
+			t.Errorf("Builtin[%q] = false, want true", name)
+		}
+	}
+}
+
+// A user file named plan.md must fully replace the built-in plan (body and
+// metadata), while the unmodified code and merge built-ins stay in effect.
+func TestLoadLoopUserOverridesBuiltinByName(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"plan.md": promptMD("loop/plan", "custom plan body"),
+	})
+	loop, err := LoadLoop(dir)
+	if err != nil {
+		t.Fatalf("LoadLoop: %v", err)
+	}
+	if len(loop.Prompts) != len(DefaultNames) {
+		t.Fatalf("expected %d prompts, got %d", len(DefaultNames), len(loop.Prompts))
+	}
+	byName := map[string]*Prompt{}
+	for _, p := range loop.Prompts {
+		byName[p.Name] = p
+	}
+	if byName["plan"].Body != "custom plan body" {
+		t.Errorf("user plan not used: body = %q", byName["plan"].Body)
+	}
+	if loop.Builtin["plan"] {
+		t.Errorf("Builtin[plan] should be false after override")
+	}
+	if !loop.Builtin["code"] || !loop.Builtin["merge"] {
+		t.Errorf("non-overridden built-ins should remain: %v", loop.Builtin)
 	}
 }
 

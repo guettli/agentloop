@@ -121,6 +121,7 @@ type frontMatter struct {
 	CIGateLabel    string            `yaml:"ciGateLabel"`
 	MaxCIFixes     *int              `yaml:"maxCIFixes"`
 	Routes         map[string]string `yaml:"routes"`
+	Default        string            `yaml:"default"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -130,22 +131,28 @@ func LoadPrompt(path string) (*Prompt, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parsePrompt(strings.TrimSuffix(filepath.Base(path), ".md"), path, content)
+}
 
+// parsePrompt is the shared front-matter + body parser used by LoadPrompt (on
+// disk) and LoadDefaultPrompt (embedded). name becomes Prompt.Name; pathLabel
+// is the source label used in error messages and stored as Prompt.Path.
+func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	front, body, err := splitFrontMatter(content)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", pathLabel, err)
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(front))
 	dec.KnownFields(true)
 	var fm frontMatter
 	if err := dec.Decode(&fm); err != nil {
-		return nil, fmt.Errorf("parse %s front-matter: %w", path, err)
+		return nil, fmt.Errorf("parse %s front-matter: %w", pathLabel, err)
 	}
 
 	p := &Prompt{
-		Name:           strings.TrimSuffix(filepath.Base(path), ".md"),
-		Path:           path,
+		Name:           name,
+		Path:           pathLabel,
 		InputLabel:     fm.InputLabel,
 		InProcessLabel: fm.InProcessLabel,
 		OutputLabel:    fm.OutputLabel,
@@ -167,7 +174,7 @@ func LoadPrompt(path string) (*Prompt, error) {
 	if fm.Timeout != nil {
 		d, err := time.ParseDuration(*fm.Timeout)
 		if err != nil {
-			return nil, fmt.Errorf("parse %s timeout: %w", path, err)
+			return nil, fmt.Errorf("parse %s timeout: %w", pathLabel, err)
 		}
 		p.Timeout = d
 	}
@@ -178,8 +185,12 @@ func LoadPrompt(path string) (*Prompt, error) {
 		p.MaxCIFixes = *fm.MaxCIFixes
 	}
 
+	if err := applyDefault(p, &fm, pathLabel); err != nil {
+		return nil, err
+	}
+
 	if err := p.validate(); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", path, err)
+		return nil, fmt.Errorf("invalid %s: %w", pathLabel, err)
 	}
 	return p, nil
 }
