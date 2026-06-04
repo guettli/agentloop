@@ -73,6 +73,9 @@ func (l *Loop) validate() error {
 			{"inProcessLabel", p.InProcessLabel},
 			{"outputLabel", p.OutputLabel},
 		}
+		if p.CIGateLabel != "" {
+			labels = append(labels, struct{ kind, val string }{"ciGateLabel", p.CIGateLabel})
+		}
 		for _, lbl := range labels {
 			key := fmt.Sprintf("%s.%s", p.Name, lbl.kind)
 			if prev, ok := owner[lbl.val]; ok {
@@ -83,18 +86,22 @@ func (l *Loop) validate() error {
 	}
 
 	// Build the sets of valid / forbidden route targets.
+	type holding struct{ owner, kind string }
 	validTargets := map[string]bool{SupervisorLabel: true}
-	processing := map[string]string{} // InProcessLabel -> prompt name
+	processing := map[string]holding{} // holding-state label -> {prompt, kind}
 	for _, p := range l.Prompts {
 		validTargets[p.InputLabel] = true
 		validTargets[p.OutputLabel] = true
-		processing[p.InProcessLabel] = p.Name
+		processing[p.InProcessLabel] = holding{owner: p.Name, kind: "inProcessLabel"}
+		if p.CIGateLabel != "" {
+			processing[p.CIGateLabel] = holding{owner: p.Name, kind: "ciGateLabel"}
+		}
 	}
 	for _, p := range l.Prompts {
 		for token, target := range p.Routes {
-			if owner, isProc := processing[target]; isProc {
-				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's inProcessLabel; routes must not target a processing state",
-					p.Name, token, target, owner)
+			if h, isProc := processing[target]; isProc {
+				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's %s; routes must not target a processing state",
+					p.Name, token, target, h.owner, h.kind)
 			}
 			if !validTargets[target] {
 				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this loop (and is not %q)",
