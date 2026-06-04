@@ -81,6 +81,11 @@ loop/REPO-NAME/prompts/some-name.md:
   relaunched against the same acpx session before the issue is escalated to `NeedSupervisor`.
   Defaults to `3`; set to `0` to disable restart entirely (a crash escalates immediately). See
   "Locking and crash recovery" below for what counts as a crash.
+- `ciGateLabel` (front-matter, optional `loop/*` label) holds a successful agent run pending CI on
+  the PR it opened instead of advancing it to `OutputLabel`. See "CI gate" below.
+- `maxCIFixes` (front-matter, integer) caps how many times the same acpx session may be resumed
+  to fix a CI failure on its PR before the issue is escalated to `NeedSupervisor`. Defaults to `3`;
+  set to `0` to escalate on the first CI failure. Only consulted when `ciGateLabel` is set.
 
 # Loop
 
@@ -187,6 +192,30 @@ A clean failure (the agent emitted an error message, or finished with a non-succ
 **not** a crash: relaunching against the same session would just hit the same error, so those still
 escalate immediately. Runs started before this feature have no persisted session and also escalate
 on a crash (acpx has no session to resume).
+
+## CI gate: hold a successful run until CI passes
+
+A coding prompt may declare a `ciGateLabel` in its front-matter (e.g. `loop/code-ci-pending`). When
+set, a successful agent run that would otherwise transition to `OutputLabel` is instead held in
+`ciGateLabel`. agentloop then polls CI on the agent's open PR each tick:
+
+- **CI pass** → the issue advances to `OutputLabel` and the run is fully cleaned up.
+- **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks.
+- **CI failure** → the same acpx session is resumed with a CI-fix prompt and the issue moves back
+  to `InProcessLabel` for the normal lifecycle to handle the resumed run. The clone directory and
+  session name survive the hold, so the resumed agent has its prior context.
+
+The CI-fix loop is bounded by `maxCIFixes` (per-prompt front-matter, default 3). Once exceeded —
+or when CI fails on a legacy held issue with no recorded session — the issue is escalated to
+`NeedSupervisor`. The CI-fix counter is independent from `maxRestarts` (process-crash budget); the
+two failure modes have their own budgets and do not deplete each other. A non-default route (e.g.
+the agent emitting `<!-- loop-route: escalate -->`) bypasses the CI gate, since the agent has
+explicitly redirected the issue.
+
+PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
+first open PR whose head branch starts with `issue-<N>-`. If no PR has been opened yet, the gate
+keeps waiting. CI status is the combined commit-status conclusion across all contexts on the PR's
+head commit — any failure wins, then any pending, otherwise success.
 
 # Clone lifecycle
 

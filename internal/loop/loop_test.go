@@ -18,6 +18,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/tracker"
 )
 
 // captureLog redirects the standard log output to a buffer for the duration of
@@ -64,6 +65,14 @@ type fakeTracker struct {
 	// failComment[n] makes CreateComment for issue n return an error, used to
 	// simulate a per-issue failure that must not block other issues.
 	failComment map[int]bool
+
+	// prsByPrefix maps a branch prefix (e.g. "issue-1-") to the PR the next
+	// FindPRByBranchPrefix call should return; nil means "no PR yet".
+	prsByPrefix map[string]*tracker.PR
+
+	// ciStatus maps a head SHA to the CI conclusion GetCIStatus should
+	// return. A missing entry is treated as pending.
+	ciStatus map[string]string
 }
 
 func newFake() *fakeTracker {
@@ -72,6 +81,8 @@ func newFake() *fakeTracker {
 		comments:    map[int][]string{},
 		ensured:     map[string]bool{},
 		failComment: map[int]bool{},
+		prsByPrefix: map[string]*tracker.PR{},
+		ciStatus:    map[string]string{},
 	}
 }
 
@@ -132,6 +143,18 @@ func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) 
 	}
 	f.comments[number] = append(f.comments[number], body)
 	return nil
+}
+
+func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+	return f.prsByPrefix[prefix], nil
+}
+
+func (f *fakeTracker) GetCIStatus(_ context.Context, sha string) (string, error) {
+	s, ok := f.ciStatus[sha]
+	if !ok {
+		return tracker.CIStatusPending, nil
+	}
+	return s, nil
 }
 
 // --- helpers ---
@@ -1210,5 +1233,258 @@ func TestRunEmitsTickSummary(t *testing.T) {
 	// Exactly one summary line per Run.
 	if got := strings.Count(out, "tick loop="); got != 1 {
 		t.Errorf("summary lines = %d, want 1\nfull log:\n%s", got, out)
+	}
+}
+
+// codeWithCIGatePrompt is a clone of codePrompt() with the CI gate enabled,
+// modelling the sharedinbox setup where the code prompt's PR must pass CI
+// before the issue advances to OutputLabel.
+func codeWithCIGatePrompt() *config.Prompt {
+	return &config.Prompt{
+		Name:           "code",
+		InputLabel:     "loop/code",
+		InProcessLabel: "loop/code-in-process",
+		OutputLabel:    "loop/code-done",
+		CIGateLabel:    "loop/code-ci-pending",
+		MaxCIFixes:     config.DefaultMaxCIFixes,
+		OpenOnly:       true,
+		Concurrency:    1,
+		Timeout:        config.DefaultTimeout,
+		MaxRestarts:    config.DefaultMaxRestarts,
+		Body:           "do the code",
+	}
+}
+
+// TestCIGateHoldsAfterSuccess: a successful agent run for a CI-gated prompt
+// is moved to CIGateLabel (not OutputLabel) and the clone + session meta
+// survive for a potential CI-fix relaunch.
+func TestCIGateHoldsAfterSuccess(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "code"); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PR opened"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || contains(got, "loop/code-done") {
+		t.Fatalf("labels after CI hold = %v", got)
+	}
+	if _, err := os.Stat(r.cloneDir(1)); err != nil {
+		t.Fatalf("clone dir should survive CI hold: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(sessionKey); !ok || v == "" {
+		t.Fatal("sessionKey should survive CI hold")
+	}
+	if _, ok, _ := r.store(1).Get(promptKey); ok {
+		t.Fatal("promptKey should be cleared after CI hold (re-set on relaunch)")
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("lock should be released after CI hold")
+	}
+	if len(f.comments[1]) == 0 || f.comments[1][0] != "PR opened" {
+		t.Fatalf("agent comment should be posted: %v", f.comments[1])
+	}
+}
+
+// TestCIGatePassAdvancesToOutput: an issue in CIGateLabel with a passing CI
+// run is moved to OutputLabel and cleaned up.
+func TestCIGatePassAdvancesToOutput(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusSuccess
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Simulate the surviving state from a CI hold so we can verify cleanup.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") || contains(got, "loop/code-ci-pending") {
+		t.Fatalf("labels after CI pass = %v", got)
+	}
+	if _, err := os.Stat(r.cloneDir(1)); !os.IsNotExist(err) {
+		t.Fatalf("clone dir should be removed after CI pass (err=%v)", err)
+	}
+	if _, ok, _ := r.store(1).Get(sessionKey); ok {
+		t.Fatal("sessionKey should be cleared after CI pass")
+	}
+}
+
+// TestCIGatePendingWaits: a pending CI run leaves the issue in CIGateLabel
+// for a later tick.
+func TestCIGatePendingWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("pending CI should leave issue in gate: %v", got)
+	}
+}
+
+// TestCIGateNoPRYetWaits: when the agent has not opened the PR yet
+// (FindPRByBranchPrefix returns nil), the issue stays in CIGateLabel.
+func TestCIGateNoPRYetWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR registered.
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("missing PR should leave issue in gate: %v", got)
+	}
+}
+
+// TestCIGateFailRelaunches: a failing CI run resumes the same acpx session,
+// bumps ciFixAttemptsKey and moves the issue back to InProcessLabel.
+func TestCIGateFailRelaunches(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("CI failure should relaunch into in-process: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(ciFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("ciFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("lock should be written for the relaunched agent")
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	}
+	// restartsKey (process-crash budget) must not be touched.
+	if v, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Fatalf("restarts counter should stay untouched, got %q", v)
+	}
+}
+
+// TestCIGateFailEscalatesAtCap: a CI failure when the CI-fix budget is
+// already exhausted escalates to NeedSupervisor instead of relaunching.
+func TestCIGateFailEscalatesAtCap(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, "")
+	p := codeWithCIGatePrompt()
+	p.MaxCIFixes = 2
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(ciFixAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("at-cap CI failure should escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "budget exhausted") {
+		t.Fatalf("expected a budget-exhausted comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateFailWithoutSessionEscalates: a CI-pending issue with no
+// sessionKey (legacy state) cannot be relaunched, so a CI failure escalates.
+func TestCIGateFailWithoutSessionEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	// No sessionKey set.
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("CI failure without session should escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "no acpx session") {
+		t.Fatalf("expected a no-session escalation comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateLabelEnsured: the CI gate label is created at run start, the
+// same way the other managed labels are.
+func TestCIGateLabelEnsured(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !f.ensured["loop/code-ci-pending"] {
+		t.Fatal("CIGateLabel must be ensured")
 	}
 }

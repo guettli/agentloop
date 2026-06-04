@@ -42,6 +42,12 @@ const DefaultTimeout = 30 * time.Minute
 // the issue to NeedSupervisor. Zero disables restart entirely.
 const DefaultMaxRestarts = 3
 
+// DefaultMaxCIFixes caps how many times the loop runner may resume the same
+// acpx session to fix a CI failure on the PR before escalating to
+// NeedSupervisor. Only consulted when CIGateLabel is set. Zero disables CI-fix
+// retry entirely (a single failure goes straight to NeedSupervisor).
+const DefaultMaxCIFixes = 3
+
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
 type Prompt struct {
@@ -78,6 +84,21 @@ type Prompt struct {
 	// NeedSupervisor. Defaults to DefaultMaxRestarts. Zero disables restart.
 	MaxRestarts int
 
+	// CIGateLabel is the holding label set on success when the prompt's
+	// output is a PR whose CI must pass before the issue advances to
+	// OutputLabel. When empty (the default) the success transition goes
+	// straight to OutputLabel. When set, finishOne moves the issue here and
+	// the loop polls CI each tick: pass -> OutputLabel, fail -> resume the
+	// same acpx session with a CI-fix prompt (up to MaxCIFixes times) or
+	// escalate to NeedSupervisor.
+	CIGateLabel string
+
+	// MaxCIFixes caps how many times the loop runner may resume the same
+	// acpx session to fix a CI failure on the PR before escalating to
+	// NeedSupervisor. Only consulted when CIGateLabel is set. Defaults to
+	// DefaultMaxCIFixes. Zero disables CI-fix retry entirely.
+	MaxCIFixes int
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -97,6 +118,8 @@ type frontMatter struct {
 	Concurrency    *int              `yaml:"concurrency"`
 	Timeout        *string           `yaml:"timeout"`
 	MaxRestarts    *int              `yaml:"maxRestarts"`
+	CIGateLabel    string            `yaml:"ciGateLabel"`
+	MaxCIFixes     *int              `yaml:"maxCIFixes"`
 	Routes         map[string]string `yaml:"routes"`
 }
 
@@ -130,6 +153,8 @@ func LoadPrompt(path string) (*Prompt, error) {
 		Concurrency:    DefaultConcurrency,
 		Timeout:        DefaultTimeout,
 		MaxRestarts:    DefaultMaxRestarts,
+		CIGateLabel:    fm.CIGateLabel,
+		MaxCIFixes:     DefaultMaxCIFixes,
 		Routes:         fm.Routes,
 		Body:           strings.TrimSpace(string(body)),
 	}
@@ -148,6 +173,9 @@ func LoadPrompt(path string) (*Prompt, error) {
 	}
 	if fm.MaxRestarts != nil {
 		p.MaxRestarts = *fm.MaxRestarts
+	}
+	if fm.MaxCIFixes != nil {
+		p.MaxCIFixes = *fm.MaxCIFixes
 	}
 
 	if err := p.validate(); err != nil {
@@ -180,6 +208,23 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxRestarts < 0 {
 		return fmt.Errorf("maxRestarts must be >= 0, got %d", p.MaxRestarts)
+	}
+	if p.MaxCIFixes < 0 {
+		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)
+	}
+	if p.CIGateLabel != "" {
+		if !strings.HasPrefix(p.CIGateLabel, LabelNamespace) {
+			return fmt.Errorf("ciGateLabel %q must be in the %q namespace", p.CIGateLabel, LabelNamespace)
+		}
+		for _, l := range []struct{ kind, val string }{
+			{"inputLabel", p.InputLabel},
+			{"inProcessLabel", p.InProcessLabel},
+			{"outputLabel", p.OutputLabel},
+		} {
+			if p.CIGateLabel == l.val {
+				return fmt.Errorf("ciGateLabel %q must differ from %s", p.CIGateLabel, l.kind)
+			}
+		}
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")

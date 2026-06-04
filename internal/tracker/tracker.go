@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	forges "github.com/git-pkgs/forge"
 	gtforge "github.com/git-pkgs/forge/gitea"
@@ -23,6 +24,24 @@ import (
 
 // labelColor is used when agentloop creates a missing label.
 const labelColor = "ededed"
+
+// CI status values returned by Tracker.GetCIStatus, mirroring the canonical
+// commit-status states across forge backends.
+const (
+	CIStatusSuccess = "success"
+	CIStatusFailure = "failure"
+	CIStatusPending = "pending"
+)
+
+// PR is the small slice of a pull request agentloop's CI gate cares about: the
+// PR's number, head branch and head commit SHA (already resolved). The SHA is
+// what callers feed into GetCIStatus.
+type PR struct {
+	Number  int
+	Head    string
+	HeadSHA string
+	HTMLURL string
+}
 
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
 // the loop logic can be tested with a fake.
@@ -43,6 +62,19 @@ type Tracker interface {
 
 	// CreateComment posts a comment on the issue.
 	CreateComment(ctx context.Context, number int, body string) error
+
+	// FindPRByBranchPrefix returns the first open PR whose head branch
+	// starts with prefix, with HeadSHA resolved. It returns (nil, nil) when
+	// no such PR exists yet (the agent may still be opening it). The prefix
+	// match accommodates the agent's "issue-<N>-<slug>" naming convention,
+	// where only the issue-N- part is known to the caller.
+	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+
+	// GetCIStatus returns the combined CI conclusion for sha:
+	// CIStatusSuccess, CIStatusFailure or CIStatusPending. An empty status
+	// set (no CI configured, or no statuses posted yet) is reported as
+	// pending so the gate keeps waiting rather than passing prematurely.
+	GetCIStatus(ctx context.Context, sha string) (string, error)
 }
 
 // builders is the canonical forge backend wiring (matches forge's own).
@@ -154,4 +186,85 @@ func (c *Client) SetLabels(ctx context.Context, number int, labels []string) err
 func (c *Client) CreateComment(ctx context.Context, number int, body string) error {
 	_, err := c.f.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
 	return err
+}
+
+// FindPRByBranchPrefix walks open PRs and returns the first one whose head
+// branch starts with prefix. HeadSHA is resolved via Branches().List because
+// the forge's PullRequest abstraction does not carry the head SHA.
+func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+		State: "open",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list PRs: %w", err)
+	}
+	for _, pr := range prs {
+		if !strings.HasPrefix(pr.Head, prefix) {
+			continue
+		}
+		sha, err := c.branchSHA(ctx, pr.Head)
+		if err != nil {
+			return nil, err
+		}
+		return &PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			HeadSHA: sha,
+			HTMLURL: pr.HTMLURL,
+		}, nil
+	}
+	return nil, nil
+}
+
+// branchSHA looks up the tip SHA of a single branch. forges.BranchService has
+// no Get-by-name primitive, so we list and filter; the branch namespace per
+// repo is small enough for this to be cheap in practice.
+func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
+	branches, err := c.f.Branches().List(ctx, c.owner, c.repo, forges.ListBranchOpts{})
+	if err != nil {
+		return "", fmt.Errorf("list branches: %w", err)
+	}
+	for _, b := range branches {
+		if b.Name == name {
+			return b.SHA, nil
+		}
+	}
+	return "", fmt.Errorf("branch %q not found", name)
+}
+
+// GetCIStatus combines every commit status on sha into a single conclusion.
+// The reduction is: any failure/error wins, then any pending, otherwise
+// (every status success) success. An empty list means CI has not posted yet,
+// reported as pending so the gate keeps waiting.
+func (c *Client) GetCIStatus(ctx context.Context, sha string) (string, error) {
+	statuses, err := c.f.CommitStatuses().List(ctx, c.owner, c.repo, sha)
+	if err != nil {
+		return "", fmt.Errorf("list commit statuses: %w", err)
+	}
+	if len(statuses) == 0 {
+		return CIStatusPending, nil
+	}
+	// Multiple contexts (e.g. "ci/build", "ci/test") may post separately:
+	// keep only the latest entry per context so an earlier "pending" no
+	// longer overrides the final "success".
+	latest := map[string]forges.CommitStatus{}
+	for _, s := range statuses {
+		prev, ok := latest[s.Context]
+		if !ok || s.CreatedAt.After(prev.CreatedAt) {
+			latest[s.Context] = s
+		}
+	}
+	anyPending := false
+	for _, s := range latest {
+		switch s.State {
+		case "failure", "error":
+			return CIStatusFailure, nil
+		case "pending", "running", "queued", "":
+			anyPending = true
+		}
+	}
+	if anyPending {
+		return CIStatusPending, nil
+	}
+	return CIStatusSuccess, nil
 }
