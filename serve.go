@@ -31,7 +31,7 @@ const webuiStoreDirName = "webui"
 // doing.
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
+	loopDir := fs.String("loop-dir", "loop", "path to the (git-tracked) config directory")
 	dataDir := fs.String("loop-data", "loop-data", "path to the runtime data directory")
 	addr := fs.String("addr", "127.0.0.1:8080", "TCP address to listen on")
 	rpID := fs.String("rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")

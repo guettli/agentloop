@@ -17,7 +17,7 @@ import (
 
 func runCron(args []string) error {
 	fs := flag.NewFlagSet("cron", flag.ContinueOnError)
-	loopFlag := fs.String("loop", "", "loop config dir (default: <binary-dir>/loop)")
+	loopFlag := fs.String("loop-dir", "", "loop config dir (default: <binary-dir>/loop)")
 	dataFlag := fs.String("loop-data", "", "loop data dir (default: <binary-dir>/loop-data)")
 	logFlag := fs.String("log", "", "log file (default: $HOME/.sharedinbox-agent-logs/agentloop-cron.log)")
 	if err := fs.Parse(args); err != nil {

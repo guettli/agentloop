@@ -21,16 +21,16 @@ import (
 // inspector with no other coupling to the loop runner.
 const metaSuffix = ".meta"
 
-// runStatus implements: agentloop status [-loop dir] [-loop-data dir]
+// runStatus implements: agentloop status [-loop-dir dir] [-loop-data dir]
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
+	loopDir := fs.String("loop-dir", "loop", "path to the (git-tracked) config directory")
 	dataDir := fs.String("loop-data", "loop-data", "path to the runtime data directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: agentloop status [-loop dir] [-loop-data dir]")
+		return fmt.Errorf("usage: agentloop status [-loop-dir dir] [-loop-data dir]")
 	}
 	return printStatus(os.Stdout, *loopDir, *dataDir, time.Now())
 }
