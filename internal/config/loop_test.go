@@ -144,3 +144,35 @@ func TestLoadLoopLabelCollisionFails(t *testing.T) {
 		t.Fatalf("expected collision error, got: %v", err)
 	}
 }
+
+// A ciGateLabel that collides with another prompt's input/output label is
+// rejected by the loop-level uniqueness check.
+func TestLoadLoopCIGateLabelCollisionFails(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"code.md":   "---\ninputLabel: loop/code\ninProcessLabel: loop/code-ip\noutputLabel: loop/code-done\nciGateLabel: loop/shared\n---\ncode",
+		"review.md": "---\ninputLabel: loop/shared\ninProcessLabel: loop/review-ip\noutputLabel: loop/review-done\n---\nreview",
+	})
+	_, err := LoadLoop(dir)
+	if err == nil || !strings.Contains(err.Error(), "loop/shared") {
+		t.Fatalf("expected collision error, got: %v", err)
+	}
+}
+
+// A route target that lands on another prompt's ciGateLabel is rejected: it
+// would jam the issue into a holding state with no live agent.
+func TestLoadLoopRouteToCIGateLabelFails(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  go: loop/code-ci-pending\n" +
+			"---\nplan",
+		"code.md": "---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\nciGateLabel: loop/code-ci-pending\n---\ncode",
+	})
+	_, err := LoadLoop(dir)
+	if err == nil || !strings.Contains(err.Error(), "ciGateLabel") {
+		t.Fatalf("expected ciGateLabel-route error, got: %v", err)
+	}
+}
