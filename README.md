@@ -14,7 +14,9 @@ Structure. Configuration and data are kept apart:
 
 - `loop/` — configuration. **Meant to be tracked in git** (commit it in your deployment repo so
   the agents' instructions are versioned and reviewable).
-- `loop-data/` — runtime state (git clones, per-issue metadata, the global lock). Not tracked.
+- `<loop-data>/` — runtime state (git clones, per-issue metadata, the global lock). Defaults to
+  `$XDG_CACHE_HOME/agentloop/<name>` (see "Running" for how `<name>` is derived); pass
+  `-loop-data` to override. Not tracked.
 
 ```
 loop/                                  # config (git-tracked)
@@ -519,9 +521,14 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-(`-loop` and `-loop-data` default to `./loop` and `./loop-data`.) The global lock in
-`loop-data/agentloop.lock` ensures overlapping invocations exit immediately, so a short cron
-interval is safe.
+`-loop` defaults to `./loop`. `-loop-data` defaults to
+`${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`, where `<name>` is the
+absolute parent directory of the loop dir with the `$HOME` prefix stripped and
+remaining slashes replaced by underscores. Example: a loop at
+`/home/u/foo/loop` defaults its data dir to `/home/u/.cache/agentloop/foo`.
+Pass `-loop-data` explicitly to override. The global lock at
+`<loop-data>/agentloop.lock` ensures overlapping invocations exit immediately,
+so a short cron interval is safe.
 
 When agentloop runs from a nix flake dev shell (as here), cron's minimal environment lacks the
 flake tools and direnv. [contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made
@@ -612,7 +619,9 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`-loop-data` defaults to `./loop-data`, matching the cron command.
+`-loop` and `-loop-data` default the same way as the cron command (see
+"Running" above): `-loop-data` is derived from `XDG_CACHE_HOME` and the loop
+dir's parent when not given explicitly.
 
 ### Flags
 
@@ -623,7 +632,7 @@ Sub-commands:
 | `-rp-name`   | `AgentLoop`          | Shown by the platform's passkey UI                          |
 | `-origins`   | derived from `-addr` | Comma-separated list of allowed browser origins             |
 | `-loop`      | `loop`               | Config directory                                            |
-| `-loop-data` | `loop-data`          | Runtime data directory                                      |
+| `-loop-data` | derived from `-loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
 
 For anything other than localhost, run the server behind a TLS-terminating
 reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).

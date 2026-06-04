@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -104,13 +105,64 @@ func helperCmd() string {
 
 func run() error {
 	loopDir := flag.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := flag.String("loop-data", "loop-data", "path to the runtime data directory (clones, metadata)")
+	dataDir := flag.String("loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 	flag.Parse()
+
+	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return runAll(ctx, *loopDir, *dataDir)
+	return runAll(ctx, *loopDir, resolvedData)
+}
+
+// dataDirFlagHelp is the trailing default-clause shown in -loop-data flag help.
+// Kept short so flag usage lines stay readable.
+const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the loop dir's parent)"
+
+// resolveDataDir returns the runtime data dir to use. An explicit dataDir is
+// returned as-is; an empty dataDir is derived from loopDir via defaultDataDir.
+func resolveDataDir(loopDir, dataDir string) (string, error) {
+	if dataDir != "" {
+		return dataDir, nil
+	}
+	return defaultDataDir(loopDir)
+}
+
+// defaultDataDir derives the runtime data directory from loopDir following the
+// XDG cache convention. The result is "$XDG_CACHE_HOME/agentloop/<name>"
+// (falling back to "$HOME/.cache/agentloop/<name>" when XDG_CACHE_HOME is
+// unset), where <name> is the absolute parent directory of loopDir with the
+// $HOME prefix stripped and remaining slashes replaced by underscores.
+//
+// Example: loopDir="/home/u/foo/loop" → "/home/u/.cache/agentloop/foo".
+func defaultDataDir(loopDir string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve $HOME: %w", err)
+	}
+	abs, err := filepath.Abs(loopDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute loop dir: %w", err)
+	}
+	parent := filepath.Dir(abs)
+	sep := string(filepath.Separator)
+	if parent == home {
+		return "", fmt.Errorf("cannot derive data dir: loop dir %q sits directly in $HOME; pass -loop-data explicitly", loopDir)
+	}
+	prefix := home + sep
+	if !strings.HasPrefix(parent, prefix) {
+		return "", fmt.Errorf("cannot derive data dir: loop dir %q is not under $HOME (%q); pass -loop-data explicitly", loopDir, home)
+	}
+	name := strings.ReplaceAll(parent[len(prefix):], sep, "_")
+	cache := os.Getenv("XDG_CACHE_HOME")
+	if cache == "" {
+		cache = filepath.Join(home, ".cache")
+	}
+	return filepath.Join(cache, "agentloop", name), nil
 }
 
 // runAll acquires the global lock and runs every loop concurrently. It returns
