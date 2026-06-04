@@ -32,7 +32,7 @@ const webuiStoreDirName = "webui"
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := fs.String("loop-data", "loop-data", "path to the runtime data directory")
+	dataDir := fs.String("loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	addr := fs.String("addr", "127.0.0.1:8080", "TCP address to listen on")
 	rpID := fs.String("rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	rpName := fs.String("rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
@@ -42,6 +42,11 @@ func runServe(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("usage: agentloop serve [flags]")
+	}
+
+	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
+	if err != nil {
+		return err
 	}
 
 	originList := splitOrigins(*origins)
@@ -55,8 +60,8 @@ func runServe(args []string) error {
 		RPID:          *rpID,
 		RPDisplayName: *rpName,
 		Origins:       originList,
-		Data:          webui.NewData(*loopDir, *dataDir),
-		Store:         store.New(filepath.Join(*dataDir, webuiStoreDirName)),
+		Data:          webui.NewData(*loopDir, resolvedData),
+		Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 	})
 	if err != nil {
 		return err
