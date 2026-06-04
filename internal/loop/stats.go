@@ -42,6 +42,17 @@ type tickStats struct {
 	// autoCleaned counts multi-loop-label issues whose only ambiguity was a
 	// stale OutputLabel and that resolveMultiLoop fixed in place.
 	autoCleaned int
+
+	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
+	// instead of straight to OutputLabel this tick.
+	ciHeld int
+
+	// ciPassed / ciFailed count CI-gate decisions made by pollCIGateOne this
+	// tick: pass moves the issue to OutputLabel, fail either relaunches the
+	// session (ciRelaunched++) or escalates to NeedSupervisor.
+	ciPassed     int
+	ciFailed     int
+	ciRelaunched int
 }
 
 func newTickStats() *tickStats {
@@ -65,8 +76,10 @@ func (s *tickStats) log(loopName string) {
 	}
 
 	fmt.Fprintf(&b,
-		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d",
-		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned)
+		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
+			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d",
+		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
+		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched)
 
 	log.Println(b.String())
 }

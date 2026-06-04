@@ -138,6 +138,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err := r.start(ctx, p); err != nil {
 			errs = append(errs, fmt.Errorf("prompt %s start: %w", p.Name, err))
 		}
+		if p.CIGateLabel != "" {
+			if err := r.pollCIGates(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("prompt %s poll-ci: %w", p.Name, err))
+			}
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -147,7 +152,11 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 		return err
 	}
 	for _, p := range r.Loop.Prompts {
-		for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel} {
+		labels := []string{p.InputLabel, p.InProcessLabel, p.OutputLabel}
+		if p.CIGateLabel != "" {
+			labels = append(labels, p.CIGateLabel)
+		}
+		for _, l := range labels {
 			if err := r.Tracker.EnsureLabel(ctx, l); err != nil {
 				return err
 			}
@@ -261,12 +270,15 @@ func (r *Runner) outputLabelSet() map[string]bool {
 }
 
 // managedLabels is the sorted, deduped union of every prompt's input,
-// in-process and output labels.
+// in-process, output and CI-gate labels.
 func (r *Runner) managedLabels() []string {
 	set := map[string]bool{}
 	for _, p := range r.Loop.Prompts {
 		for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel} {
 			set[l] = true
+		}
+		if p.CIGateLabel != "" {
+			set[p.CIGateLabel] = true
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -372,6 +384,7 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(promptKey)
 	_ = r.store(lk.number).Delete(sessionKey)
 	_ = r.store(lk.number).Delete(restartsKey)
+	_ = r.store(lk.number).Delete(ciFixAttemptsKey)
 }
 
 // watchdog flags hung-but-alive agents: a live per-issue lock whose run started
@@ -496,6 +509,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
 	}
 
+	// CI gate: a CIGateLabel-configured prompt that succeeded along the
+	// default (OutputLabel) path is held pending CI on the PR instead of
+	// transitioning to OutputLabel. A non-default route (e.g. routing to
+	// NeedSupervisor or another prompt entirely) bypasses the gate.
+	if p.CIGateLabel != "" && target == p.OutputLabel {
+		return r.holdForCI(ctx, p, issue, res)
+	}
+
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
 		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
@@ -513,6 +534,36 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	r.cleanup(issue.Number)
 	r.stats.finishedOK++
+	return nil
+}
+
+// holdForCI moves a successful agent run into the prompt's CIGateLabel and
+// keeps just enough per-issue state (sessionKey + clone dir) for a later
+// CI-fix relaunch. The lock is released and the agent's final comment posted
+// the same way as the normal success path, but cleanup is deferred: the run
+// is only "finished" once pollCIGateOne sees CI pass (then full cleanup
+// happens) or fail past MaxCIFixes (then fail() handles cleanup).
+func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.Issue, res agent.Result) error {
+	_ = lock.Release(r.lockPath(issue.Number))
+	if res.Text != "" {
+		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
+			return err
+		}
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIGateLabel)); err != nil {
+		return err
+	}
+	// Partial cleanup: drop the per-attempt prompt + process-crash counter
+	// (the next attempt is a CI fix, not a crash restart) and prune old run
+	// dirs to bound disk. Keep sessionKey and the clone so relaunchForCIFix
+	// can resume against the same acpx session in the same workspace.
+	st := r.store(issue.Number)
+	_ = st.Delete(promptKey)
+	_ = st.Delete(restartsKey)
+	if err := st.PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
+		log.Printf("issue %d: prune runs: %v", issue.Number, err)
+	}
+	r.stats.ciHeld++
 	return nil
 }
 
@@ -604,7 +655,19 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 // readRestartCount returns the persisted restarts counter, defaulting to 0
 // when the key is missing or unparseable.
 func readRestartCount(st *meta.Store) (int, error) {
-	v, ok, err := st.Get(restartsKey)
+	return readCounter(st, restartsKey)
+}
+
+// readCIFixCount returns the persisted CI-fix attempt counter, defaulting to
+// 0 when the key is missing or unparseable. Independent of restartsKey: the
+// two budgets count different failure modes (process crash vs CI failure)
+// and must not deplete each other.
+func readCIFixCount(st *meta.Store) (int, error) {
+	return readCounter(st, ciFixAttemptsKey)
+}
+
+func readCounter(st *meta.Store, key string) (int, error) {
+	v, ok, err := st.Get(key)
 	if err != nil {
 		return 0, err
 	}
@@ -685,12 +748,163 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(promptKey)
 	_ = r.store(n).Delete(sessionKey)
 	_ = r.store(n).Delete(restartsKey)
+	_ = r.store(n).Delete(ciFixAttemptsKey)
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
 	if err := r.store(n).PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", n, err)
 	}
+}
+
+// pollCIGates walks every issue in the prompt's CIGateLabel and routes it
+// based on the latest CI conclusion on the open PR.
+func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.CIGateLabel, false)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, issue := range issues {
+		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// pollCIGateOne resolves one CI-pending issue:
+//   - no PR yet -> wait until next tick (the agent may still be opening it);
+//   - CI pending -> wait;
+//   - CI success -> advance to OutputLabel and full cleanup;
+//   - CI failure -> resume the same acpx session with a CI-fix prompt
+//     (relaunchForCIFix), or escalate to NeedSupervisor when the budget is
+//     exhausted.
+func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	prefix := fmt.Sprintf("issue-%d-", issue.Number)
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if pr == nil {
+		return nil // PR not opened yet; check next tick
+	}
+	status, err := r.Tracker.GetCIStatus(ctx, pr.HeadSHA)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case tracker.CIStatusPending:
+		return nil
+	case tracker.CIStatusSuccess:
+		r.stats.ciPassed++
+		if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+			return err
+		}
+		r.cleanup(issue.Number)
+		return nil
+	case tracker.CIStatusFailure:
+		r.stats.ciFailed++
+		return r.relaunchForCIFix(ctx, p, issue, pr)
+	default:
+		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
+	}
+}
+
+// relaunchForCIFix resumes the same acpx session with a CI-fix prompt,
+// moving the issue back to InProcessLabel for the loop's normal lifecycle to
+// pick up. Modelled on maybeRestart, but counts against ciFixAttemptsKey
+// instead of restartsKey: CI fixes and process-crash restarts are independent
+// failure modes with their own budgets.
+func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) error {
+	n := issue.Number
+	st := r.store(n)
+
+	session, hasSession, err := st.Get(sessionKey)
+	if err != nil {
+		return err
+	}
+	if !hasSession {
+		return r.fail(ctx, issue, "agentloop: CI failed on the open PR but no acpx session is recorded to resume; escalating.")
+	}
+	count, err := readCIFixCount(st)
+	if err != nil {
+		return err
+	}
+	if p.MaxCIFixes <= 0 || count >= p.MaxCIFixes {
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: CI failed on PR #%d; CI-fix budget exhausted (%d/%d).",
+			pr.Number, count, p.MaxCIFixes))
+	}
+	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: CI failed on PR #%d; per-issue start rate-limit exhausted.", pr.Number))
+	}
+
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return err
+	}
+	fixBody := fmt.Sprintf(
+		"CI failed on the pull request you opened (%s, branch %s). "+
+			"Inspect the failing checks, fix the code on the same branch and push. "+
+			"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
+		pr.HTMLURL, pr.Head)
+	promptText := agent.RenderPrompt(fixBody, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return err
+	}
+
+	pid, err := agent.Start(agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		Session:    session,
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return err
+	}
+
+	info := lock.Info{PID: pid, Match: promptPath}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+	// Re-record promptKey (cleared by holdForCI) so reconcile can resolve the
+	// new lock back to this prompt.
+	if err := st.Set(promptKey, p.Name); err != nil {
+		return err
+	}
+	next := count + 1
+	if err := st.Set(ciFixAttemptsKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	// Move the issue back to InProcessLabel so the normal finish path picks
+	// up the resumed run on the next tick.
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: CI failed on PR #%d; resuming acpx session to fix (attempt %d/%d).",
+		pr.Number, next, p.MaxCIFixes)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	r.stats.ciRelaunched++
+	return r.watchStartup(ctx, p, issue, info)
 }
 
 func failNote(res agent.Result) string {

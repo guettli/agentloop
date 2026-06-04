@@ -305,6 +305,93 @@ body
 	}
 }
 
+func TestLoadPromptCIGate(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+maxCIFixes: 2
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIGateLabel != "loop/code-ci-pending" {
+		t.Errorf("CIGateLabel = %q", p.CIGateLabel)
+	}
+	if p.MaxCIFixes != 2 {
+		t.Errorf("MaxCIFixes = %d", p.MaxCIFixes)
+	}
+}
+
+func TestLoadPromptDefaultsWhenCIGateUnset(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIGateLabel != "" {
+		t.Errorf("CIGateLabel should default to empty, got %q", p.CIGateLabel)
+	}
+	if p.MaxCIFixes != DefaultMaxCIFixes {
+		t.Errorf("MaxCIFixes = %d, want %d", p.MaxCIFixes, DefaultMaxCIFixes)
+	}
+}
+
+func TestLoadPromptBadCIGateNamespace(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciGateLabel: ci-pending
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciGateLabel") {
+		t.Fatalf("expected ciGateLabel namespace error, got: %v", err)
+	}
+}
+
+func TestLoadPromptCIGateCollidesWithOutput(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciGateLabel: loop/x-done
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciGateLabel") {
+		t.Fatalf("expected ciGateLabel-collides error, got: %v", err)
+	}
+}
+
+func TestLoadPromptBadMaxCIFixes(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+maxCIFixes: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxCIFixes") {
+		t.Fatalf("expected maxCIFixes error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x

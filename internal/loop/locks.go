@@ -26,6 +26,12 @@ const sessionKey = "session"
 // cleanup on terminal transitions.
 const restartsKey = "restarts"
 
+// ciFixAttemptsKey is the per-issue meta key counting how many times the
+// acpx session has been resumed to fix a CI failure on the open PR. Separate
+// from restartsKey (process crashes) so the two budgets do not interfere.
+// Reset by cleanup on terminal transitions.
+const ciFixAttemptsKey = "ci-fix-attempts"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
