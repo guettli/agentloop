@@ -519,7 +519,7 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-(`-loop` and `-loop-data` default to `./loop` and `./loop-data`.) The global lock in
+(`-loop-dir` and `-loop-data` default to `./loop` and `./loop-data`.) The global lock in
 `loop-data/agentloop.lock` ensures overlapping invocations exit immediately, so a short cron
 interval is safe.
 
@@ -622,7 +622,7 @@ Sub-commands:
 | `-rp-id`     | `localhost`          | WebAuthn Relying Party ID (effective domain, no scheme)     |
 | `-rp-name`   | `AgentLoop`          | Shown by the platform's passkey UI                          |
 | `-origins`   | derived from `-addr` | Comma-separated list of allowed browser origins             |
-| `-loop`      | `loop`               | Config directory                                            |
+| `-loop-dir`  | `loop`               | Config directory                                            |
 | `-loop-data` | `loop-data`          | Runtime data directory                                      |
 
 For anything other than localhost, run the server behind a TLS-terminating

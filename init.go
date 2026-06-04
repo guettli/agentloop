@@ -12,16 +12,16 @@ import (
 	"github.com/guettli/agentloop/internal/loop"
 )
 
-// runInit implements: agentloop init [-loop dir] [-loop-data dir] <repo-url>
+// runInit implements: agentloop init [-loop-dir dir] [-loop-data dir] <repo-url>
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "config directory to create")
+	loopDir := fs.String("loop-dir", "loop", "config directory to create")
 	dataDir := fs.String("loop-data", "loop-data", "runtime data directory to create")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: agentloop init [-loop dir] [-loop-data dir] <repo-url>")
+		return fmt.Errorf("usage: agentloop init [-loop-dir dir] [-loop-data dir] <repo-url>")
 	}
 	return initLoop(*loopDir, *dataDir, fs.Arg(0))
 }

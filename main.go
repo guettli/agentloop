@@ -103,7 +103,7 @@ func helperCmd() string {
 }
 
 func run() error {
-	loopDir := flag.String("loop", "loop", "path to the (git-tracked) config directory")
+	loopDir := flag.String("loop-dir", "loop", "path to the (git-tracked) config directory")
 	dataDir := flag.String("loop-data", "loop-data", "path to the runtime data directory (clones, metadata)")
 	flag.Parse()
 
