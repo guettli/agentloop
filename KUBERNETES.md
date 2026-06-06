@@ -27,31 +27,18 @@ overlapping ticks even when the inner loop fires faster than a tick takes.
 | Container image         | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
 | `PersistentVolumeClaim` | Backs `<loop-data>/` so per-issue meta, locks and the rate-limit state survive restarts (see README "Loop"). |
 | `Secret`                | Holds `GITHUB_TOKEN` (or the equivalent forge token) and any agent credentials. |
-| `ConfigMap` or git-sync | Provides the `loop/` config tree. Mount a `ConfigMap` for a tiny config, or run a `git-sync` sidecar that pulls your deployment repo (the recommended pattern — `loop/` is meant to be git-tracked). |
+| `git-sync` sidecar      | Pulls your deployment repo so the Pod sees the `loop/` config tree at a mounted path. `loop/` is meant to be git-tracked, so git-sync is the intended way to deliver it. |
 | `Deployment`            | One replica running the tick loop. **Do not scale beyond 1**: the global lock is filesystem-local, and `ReadWriteOnce` volumes can only mount to one Pod anyway. |
 
 ## Building the image
 
-There is no shipped Dockerfile yet; a minimal one looks like this (place it
-next to the repo, build with `docker build -t agentloop:dev .`):
+The repo ships a Dockerfile at [`docker/Dockerfile`](docker/Dockerfile), and
+CI publishes a multi-arch (amd64/arm64) image to `ghcr.io/guettli/agentloop`
+on every version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. Use
+the published image directly (as the manifests below do), or build your own:
 
-```dockerfile
-# Build stage
-FROM golang:1.23 AS build
-WORKDIR /src
-COPY . .
-RUN go build -o /out/agentloop .
-
-# Runtime stage
-FROM node:22-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini && rm -rf /var/lib/apt/lists/*
-WORKDIR /agentloop
-COPY package.json pnpm-lock.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
-COPY --from=build /out/agentloop /usr/local/bin/agentloop
-ENV PATH=/agentloop/node_modules/.bin:$PATH
-ENTRYPOINT ["/usr/bin/tini", "--"]
+```bash
+docker build -f docker/Dockerfile -t agentloop:dev .
 ```
 
 `tini` reaps zombie children, which matters because agentloop spawns detached
@@ -107,19 +94,22 @@ spec:
   strategy:
     type: Recreate                # ReadWriteOnce volume → no rolling updates.
   selector:
-    matchLabels: { app: agentloop }
+    matchLabels:
+      app: agentloop
   template:
     metadata:
-      labels: { app: agentloop }
+      labels:
+        app: agentloop
     spec:
       securityContext:
         runAsUser: 1000
         fsGroup: 1000
       containers:
         - name: agentloop
-          image: agentloop:dev
+          image: ghcr.io/guettli/agentloop:latest
           envFrom:
-            - secretRef: { name: agentloop-secrets }
+            - secretRef:
+                name: agentloop-secrets
           env:
             - name: HOME
               value: /home/agentloop
@@ -134,9 +124,13 @@ spec:
                 sleep 300                # 5-minute tick
               done
           volumeMounts:
-            - { name: loop,   mountPath: /loop, readOnly: true }
-            - { name: data,   mountPath: /data }
-            - { name: home,   mountPath: /home/agentloop }
+            - name: loop
+              mountPath: /loop
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: home
+              mountPath: /home/agentloop
         - name: git-sync
           image: registry.k8s.io/git-sync/git-sync:v4.3.0
           args:
@@ -145,14 +139,16 @@ spec:
             - --period=60s
             - --link=current
           volumeMounts:
-            - { name: loop, mountPath: /loop }
+            - name: loop
+              mountPath: /loop
       volumes:
         - name: loop
           emptyDir: {}
         - name: data
-          persistentVolumeClaim: { claimName: loop-data }
+          persistentVolumeClaim:
+            claimName: loop-data
         - name: home
-          emptyDir: {}              # holds ~/.acpx/sessions/ across restarts? See note.
+          emptyDir: {}              # not durable across restarts — see note below
 ```
 
 Two things to know about this manifest:
@@ -165,47 +161,49 @@ Two things to know about this manifest:
   the `loop-data` PVC) so a crashed agent can be resumed from its real
   session in the next tick.
 - **`loop/` from `git-sync`.** The `git-sync` sidecar pulls your deployment
-  repo every minute; agentloop reads the rendered tree at `/loop`. For a
-  smaller setup (a handful of files), replace the sidecar with a `ConfigMap`
-  mount — but remember to re-deploy when you edit a prompt.
+  repo every minute; agentloop reads the rendered tree at `/loop`. `loop/` is
+  meant to be git-tracked, so git-sync is the intended way to deliver it.
 
 ## Quickstart on k3s
 
 ```bash
-# 1. Install k3s on a Linux VM (use --write-kubeconfig-mode 644 so kubectl works as your user).
-curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 644
-export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+# 1. Install k3s on a Linux VM. Its kubeconfig is written to
+#    /etc/rancher/k3s/k3s.yaml, root-owned and mode 600 — leave it that way.
+curl -sfL https://get.k3s.io | sh -
 
-# 2. Build and import the image (k3s ships with containerd, not docker).
-docker build -t agentloop:dev .
-docker save agentloop:dev | sudo k3s ctr images import -
+# 2. From your workstation, copy the kubeconfig over with scp (don't widen its
+#    permissions on the VM), then repoint it at the VM's address.
+scp root@<vm>:/etc/rancher/k3s/k3s.yaml ~/.kube/agentloop.yaml
+chmod 600 ~/.kube/agentloop.yaml
+sed -i 's#https://127.0.0.1:6443#https://<vm>:6443#' ~/.kube/agentloop.yaml
+export KUBECONFIG=~/.kube/agentloop.yaml
 
-# 3. Edit the Secret in the manifest above, then apply it.
+# 3. Edit the Secret in the manifest above, then apply it. k3s pulls
+#    ghcr.io/guettli/agentloop:latest from the registry automatically.
 kubectl apply -f agentloop.yaml
 
 # 4. Watch the tick log.
 kubectl -n agentloop logs -f deploy/agentloop
 ```
 
+To run a locally built image instead of the published one, import it into
+k3s's containerd and set the Deployment's `image:` to match:
+
+```bash
+docker build -f docker/Dockerfile -t agentloop:dev .
+docker save agentloop:dev | sudo k3s ctr images import -
+```
+
 You should see one tick-summary line per cycle (see README "Tick summary").
 
 ## Other Kubernetes distributions
 
-The manifest above is plain Kubernetes; only the StorageClass and image-load
-step differ between distributions:
-
-| Distribution             | Notes                                                                                  |
-|---|---|
-| **k3s** (this guide)     | Default StorageClass is `local-path`. Import images with `k3s ctr images import`.       |
-| **GKE** (Google Cloud)   | Default StorageClass is `standard-rwo` (regional persistent disk). Push to Artifact Registry. |
-| **AKS** (Azure)          | Default StorageClass is `managed-csi`. Push to ACR.                                     |
-| **EKS** (AWS)            | Install the EBS CSI driver, then use `gp3`. Push to ECR.                                |
-| **Syself** (Hetzner)     | Hetzner CSI driver provides the default StorageClass. Push to any OCI registry the cluster can reach. |
-| **kind / minikube**      | Use the cluster's image-load command (`kind load docker-image`, `minikube image load`). |
-
-Nothing in agentloop talks to a cloud provider directly — it only needs a
-mountable volume for `<loop-data>/`, network egress to your forge, and the
-forge token in `GITHUB_TOKEN` (or equivalent).
+The manifest above is plain Kubernetes. Only two things differ between
+distributions: the default `StorageClass` that backs the PVC, and how the
+image reaches the cluster — the published `ghcr.io` image works anywhere with
+registry egress, otherwise use your distribution's load command (e.g.
+`k3s ctr images import`, `kind load docker-image`). Check your distribution's
+docs for both.
 
 ## Optional: expose the web UI
 
