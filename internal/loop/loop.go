@@ -473,6 +473,8 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(sessionKey)
 	_ = r.store(lk.number).Delete(restartsKey)
 	_ = r.store(lk.number).Delete(ciFixAttemptsKey)
+	_ = r.store(lk.number).Delete(issueUpdateAttemptsKey)
+	_ = deleteSnapshot(r.metaDir(lk.number))
 }
 
 // watchdog flags hung-but-alive agents: a live per-issue lock whose run started
@@ -605,6 +607,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// target happens to be OutputLabel itself.
 	if p.CIGateLabel != "" && res.Route == "" {
 		return r.holdForCI(ctx, p, issue, res)
+	}
+
+	// Issue-update gate: before moving to OutputLabel, check whether the
+	// user updated the issue while the agent was working. If yes, resume
+	// the same acpx session with the diff so the agent can adapt before
+	// the run is marked done (issue #83). Routed handoffs are deliberate
+	// "I'm done, hand off to the next prompt" signals and bypass the check.
+	if target == p.OutputLabel && p.MaxIssueUpdates > 0 {
+		redone, err := r.maybeRedoForUpdate(ctx, p, issue)
+		if err != nil {
+			return err
+		}
+		if redone {
+			return nil
+		}
 	}
 
 	_ = lock.Release(r.lockPath(issue.Number))
@@ -751,6 +768,135 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	return true, r.watchStartup(ctx, p, issue, info)
 }
 
+// maybeRedoForUpdate compares the issue's current state against the
+// snapshot captured at agent start. If the issue changed (title, body, or
+// an allowlisted user's comment was added/edited/removed), it resumes the
+// acpx session with a follow-up prompt that contains the diff. Returns
+// (true, nil) when a resume was dispatched (the issue stays in
+// InProcessLabel) and (false, nil) when no resume is applicable — no
+// change observed, no snapshot persisted (legacy run), no session
+// recorded, budget exhausted or the per-issue rate-limit is. The caller
+// then falls through to the normal OutputLabel transition.
+func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue forges.Issue) (bool, error) {
+	n := issue.Number
+	st := r.store(n)
+
+	prev, ok, err := readSnapshot(r.metaDir(n))
+	if err != nil {
+		log.Printf("issue %d: read snapshot: %v", n, err)
+		return false, nil
+	}
+	if !ok {
+		return false, nil // legacy run: no snapshot to diff against
+	}
+
+	curr, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.Usernames)
+	if err != nil {
+		return false, fmt.Errorf("capture snapshot for diff: %w", err)
+	}
+
+	diff := diffSnapshot(prev, curr)
+	if diff == "" {
+		return false, nil // no observable change
+	}
+
+	session, hasSession, err := st.Get(sessionKey)
+	if err != nil {
+		return false, err
+	}
+	if !hasSession {
+		return false, nil // no acpx session to resume against
+	}
+	count, err := readIssueUpdateCount(st)
+	if err != nil {
+		return false, err
+	}
+	if count >= p.MaxIssueUpdates {
+		return false, nil // budget exhausted: fall through to OutputLabel
+	}
+	ok, err = st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+
+	// Refresh the local branch before resuming so the agent picks up
+	// commits that landed on the base branch while it was working. A
+	// sync failure (typically a merge conflict on the agent's branch)
+	// needs a human, so escalate instead of resuming on a stale tree.
+	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
+		return true, r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: cannot resume acpx session to react to a user issue update — syncing the local branch failed: %v", err))
+	}
+
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return false, err
+	}
+	body := "The issue was updated by an allowlisted user while you were working on it. " +
+		"Before this run is marked done, review the diff below and decide whether your previous answer " +
+		"(or the changes you have already made) needs to be adjusted. If yes, adapt and emit a new " +
+		"final message; if not, re-emit your previous final answer as-is so the run can finish.\n\n" +
+		"Diff between the issue state when you started and now:\n\n" + diff
+	promptText := agent.RenderPrompt(body, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return false, err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return false, err
+	}
+
+	pid, err := agent.Start(agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		Session:    session,
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return false, err
+	}
+
+	info := lock.Info{PID: pid, Match: promptPath}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return false, err
+	}
+	next := count + 1
+	if err := st.Set(issueUpdateAttemptsKey, strconv.Itoa(next)); err != nil {
+		return false, err
+	}
+	// Re-baseline the snapshot so a second update during this resumed
+	// run diffs against the post-update state, not the original.
+	if err := writeSnapshot(r.metaDir(n), curr); err != nil {
+		log.Printf("issue %d: rewrite snapshot: %v", n, err)
+	}
+	r.stats.issueUpdated++
+	note := fmt.Sprintf(
+		"agentloop: the issue was updated while the agent was working; resuming acpx session to adapt (attempt %d/%d).",
+		next, p.MaxIssueUpdates)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return false, err
+	}
+	return true, r.watchStartup(ctx, p, issue, info)
+}
+
+// readIssueUpdateCount returns the persisted issue-update attempts
+// counter, defaulting to 0 when the key is missing or unparseable.
+// Independent of restartsKey and ciFixAttemptsKey: the three budgets
+// count different failure modes (process crash, CI failure, user
+// update) and must not deplete each other.
+func readIssueUpdateCount(st *meta.Store) (int, error) {
+	return readCounter(st, issueUpdateAttemptsKey)
+}
+
 // readRestartCount returns the persisted restarts counter, defaulting to 0
 // when the key is missing or unparseable.
 func readRestartCount(st *meta.Store) (int, error) {
@@ -848,6 +994,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sessionKey)
 	_ = r.store(n).Delete(restartsKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
+	_ = r.store(n).Delete(issueUpdateAttemptsKey)
+	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
@@ -1223,6 +1371,16 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return err
+	}
+	// Snapshot the issue's current state so finishOne can detect updates
+	// the user posts while the agent is working (issue #83). Failure is
+	// non-fatal: a missing snapshot just skips the diff check on finish.
+	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.Usernames); err == nil {
+		if err := writeSnapshot(r.metaDir(n), snap); err != nil {
+			log.Printf("issue %d: write snapshot: %v", n, err)
+		}
+	} else {
+		log.Printf("issue %d: capture snapshot: %v", n, err)
 	}
 	promptText := agent.RenderPrompt(p.Body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
