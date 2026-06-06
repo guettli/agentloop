@@ -36,16 +36,16 @@ func TestLoadDefaultPromptUnknownName(t *testing.T) {
 	}
 }
 
-// The built-in "code" prompt routes to the built-in "merge" prompt, so the
-// default workflow is self-contained — a fresh `agentloop init` user gets the
-// full plan -> code -> merge chain without writing any prompt file.
-func TestDefaultCodePromptRoutesToMerge(t *testing.T) {
+// The built-in "code" prompt is terminal: it opens the PR and then leaves
+// review/merge to a human (or to forge-side auto-merge), so it declares no
+// routes off OutputLabel.
+func TestDefaultCodePromptHasNoRoutes(t *testing.T) {
 	code, err := LoadDefaultPrompt("code")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := code.Routes["merge"]; got != "loop/merge" {
-		t.Errorf("code routes[merge] = %q, want loop/merge", got)
+	if len(code.Routes) != 0 {
+		t.Errorf("code routes = %#v, want empty", code.Routes)
 	}
 }
 

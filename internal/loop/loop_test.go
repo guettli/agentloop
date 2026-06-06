@@ -1706,24 +1706,24 @@ func TestCIGateLabelEnsured(t *testing.T) {
 	}
 }
 
-// mergeWithCIGatePrompt models the simplified merge prompt: opt-in to the
-// CI gate, with CIPassLabel pointing back at its own InputLabel so a CI
-// pass re-triggers the prompt for the final merge action.
-func mergeWithCIGatePrompt() *config.Prompt {
+// gatedSelfRetriggerPrompt models a user-written prompt that opts in to the
+// CI gate with CIPassLabel pointing back at its own InputLabel — so a CI pass
+// re-triggers the prompt under the same session for a follow-up action.
+func gatedSelfRetriggerPrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:           "merge",
-		InputLabel:     "loop/merge",
-		InProcessLabel: "loop/merge-in-process",
-		OutputLabel:    "loop/merge-done",
-		CIGateLabel:    "loop/merge-ci-pending",
-		CIPassLabel:    "loop/merge",
+		Name:           "gated",
+		InputLabel:     "loop/gated",
+		InProcessLabel: "loop/gated-in-process",
+		OutputLabel:    "loop/gated-done",
+		CIGateLabel:    "loop/gated-ci-pending",
+		CIPassLabel:    "loop/gated",
 		MaxCIFixes:     config.DefaultMaxCIFixes,
 		OpenOnly:       true,
 		Concurrency:    1,
 		Timeout:        config.DefaultTimeout,
 		MaxRestarts:    config.DefaultMaxRestarts,
-		Routes:         map[string]string{"merged": "loop/merge-done"},
-		Body:           "merge it",
+		Routes:         map[string]string{"done": "loop/gated-done"},
+		Body:           "do the gated thing",
 	}
 }
 
@@ -1733,12 +1733,12 @@ func mergeWithCIGatePrompt() *config.Prompt {
 // resumed agent picks up where it left off.
 func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/merge-ci-pending")
+	f.add(1, "guettli", "open", "loop/gated-ci-pending")
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
 	f.ciStatus["abc123"] = tracker.CIStatusSuccess
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{mergeWithCIGatePrompt()}
+	r.Loop.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -1754,13 +1754,13 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	// CI pass routes back to InputLabel; start() may pick the issue up in the
 	// same tick and move it to InProcessLabel, but it must not advance to
 	// OutputLabel and the gate label must be cleared.
-	if contains(got, "loop/merge-done") {
+	if contains(got, "loop/gated-done") {
 		t.Fatalf("CI pass with CIPassLabel must not advance to OutputLabel: %v", got)
 	}
-	if contains(got, "loop/merge-ci-pending") {
+	if contains(got, "loop/gated-ci-pending") {
 		t.Fatalf("CI pass should leave the gate label: %v", got)
 	}
-	if !contains(got, "loop/merge") && !contains(got, "loop/merge-in-process") {
+	if !contains(got, "loop/gated") && !contains(got, "loop/gated-in-process") {
 		t.Fatalf("CI pass should route to CIPassLabel (or onward into in-process): %v", got)
 	}
 	// Clone and session must survive so the re-triggered agent has its prior
@@ -1917,14 +1917,14 @@ func TestRunFinishUpdatesBodyForPlanPrompt(t *testing.T) {
 
 // TestCIGateSkippedOnExplicitRoute: a successful run that emits an explicit
 // loop-route marker bypasses the gate, even when CIGateLabel is set. This
-// lets the merge prompt exit with `merged` after the final PR merge and
-// advance to OutputLabel without re-entering the gate (where no open PR
+// lets a gated prompt exit with an explicit route after a deliberate handoff
+// and advance to OutputLabel without re-entering the gate (where no open PR
 // would be found and the issue would stall).
 func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 	f := newFake()
-	f.add(1, "guettli", "open", "loop/merge-in-process")
+	f.add(1, "guettli", "open", "loop/gated-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{mergeWithCIGatePrompt()}
+	r.Loop.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -1935,14 +1935,14 @@ func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.store(1).Set(promptKey, "merge"); err != nil {
+	if err := r.store(1).Set(promptKey, "gated"); err != nil {
 		t.Fatal(err)
 	}
 	runDir, err := r.store(1).CreateRun(now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PR merged.\n\n<!-- loop-route: merged -->"}}}}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done.\n\n<!-- loop-route: done -->"}}}}
 {"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
 `
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
@@ -1953,10 +1953,10 @@ func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	got := labelsOf(f, 1)
-	if !contains(got, "loop/merge-done") {
-		t.Fatalf("explicit `merged` route should advance to OutputLabel: %v", got)
+	if !contains(got, "loop/gated-done") {
+		t.Fatalf("explicit `done` route should advance to OutputLabel: %v", got)
 	}
-	if contains(got, "loop/merge-ci-pending") {
+	if contains(got, "loop/gated-ci-pending") {
 		t.Fatalf("explicit route must bypass the gate: %v", got)
 	}
 	// Cleanup ran: clone removed, session cleared.

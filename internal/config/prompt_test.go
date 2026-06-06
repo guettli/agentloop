@@ -378,12 +378,12 @@ body
 }
 
 func TestLoadPromptCIPassLabel(t *testing.T) {
-	path := writePrompt(t, "merge.md", `---
-inputLabel: loop/merge
-inProcessLabel: loop/merge-in-process
-outputLabel: loop/merge-done
-ciGateLabel: loop/merge-ci-pending
-ciPassLabel: loop/merge
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciGateLabel: loop/x-ci-pending
+ciPassLabel: loop/x
 ---
 body
 `)
@@ -391,8 +391,8 @@ body
 	if err != nil {
 		t.Fatalf("LoadPrompt: %v", err)
 	}
-	if p.CIPassLabel != "loop/merge" {
-		t.Errorf("CIPassLabel = %q, want loop/merge", p.CIPassLabel)
+	if p.CIPassLabel != "loop/x" {
+		t.Errorf("CIPassLabel = %q, want loop/x", p.CIPassLabel)
 	}
 }
 

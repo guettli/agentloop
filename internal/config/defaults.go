@@ -10,9 +10,9 @@ import (
 var defaultFS embed.FS
 
 // DefaultNames is the closed set of built-in prompt names, in the order they
-// run in the default plan -> code -> merge workflow. Iteration order here is
-// the order built-ins are appended to a loop's prompt set when not overridden.
-var DefaultNames = []string{"plan", "code", "merge"}
+// run in the default plan -> code workflow. Iteration order here is the order
+// built-ins are appended to a loop's prompt set when not overridden.
+var DefaultNames = []string{"plan", "code"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.

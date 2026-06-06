@@ -40,9 +40,9 @@ func promptMD(base, body string) string {
 		"---\n" + body
 }
 
-// noDefaultsCfg disables the built-in plan/code/merge prompts so tests that
-// only exercise user-supplied prompts can assert exact counts without the
-// built-ins being silently merged in.
+// noDefaultsCfg disables the built-in plan/code prompts so tests that only
+// exercise user-supplied prompts can assert exact counts without the built-ins
+// being silently merged in.
 const noDefaultsCfg = validCfg + "defaultPrompts: false\n"
 
 func TestLoadLoopValid(t *testing.T) {
@@ -72,8 +72,8 @@ func TestLoadLoopNoPromptsFails(t *testing.T) {
 }
 
 // With the default workflow on (the default), an empty prompts/ directory is
-// no longer a configuration error — the three built-in prompts populate the
-// loop on their own.
+// no longer a configuration error — the built-in prompts populate the loop on
+// their own.
 func TestLoadLoopEmptyPromptsUsesBuiltins(t *testing.T) {
 	dir := writeLoop(t, validCfg, nil)
 	loop, err := LoadLoop(dir)
@@ -91,7 +91,7 @@ func TestLoadLoopEmptyPromptsUsesBuiltins(t *testing.T) {
 }
 
 // A user file named plan.md must fully replace the built-in plan (body and
-// metadata), while the unmodified code and merge built-ins stay in effect.
+// metadata), while the unmodified code built-in stays in effect.
 func TestLoadLoopUserOverridesBuiltinByName(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
 		"plan.md": promptMD("loop/plan", "custom plan body"),
@@ -113,7 +113,7 @@ func TestLoadLoopUserOverridesBuiltinByName(t *testing.T) {
 	if loop.Builtin["plan"] {
 		t.Errorf("Builtin[plan] should be false after override")
 	}
-	if !loop.Builtin["code"] || !loop.Builtin["merge"] {
+	if !loop.Builtin["code"] {
 		t.Errorf("non-overridden built-ins should remain: %v", loop.Builtin)
 	}
 }
@@ -215,13 +215,13 @@ func TestLoadLoopCIGateLabelCollisionFails(t *testing.T) {
 // next tick picks the issue up.
 func TestLoadLoopCIPassLabelMustBeInputLabel(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
-		"merge.md": "---\n" +
-			"inputLabel: loop/merge\n" +
-			"inProcessLabel: loop/merge-in-process\n" +
-			"outputLabel: loop/merge-done\n" +
-			"ciGateLabel: loop/merge-ci-pending\n" +
-			"ciPassLabel: loop/merge-done\n" + // OutputLabel, not InputLabel
-			"---\nmerge",
+		"x.md": "---\n" +
+			"inputLabel: loop/x\n" +
+			"inProcessLabel: loop/x-in-process\n" +
+			"outputLabel: loop/x-done\n" +
+			"ciGateLabel: loop/x-ci-pending\n" +
+			"ciPassLabel: loop/x-done\n" + // OutputLabel, not InputLabel
+			"---\nx",
 	})
 	_, err := LoadLoop(dir)
 	if err == nil || !strings.Contains(err.Error(), "ciPassLabel") {
@@ -229,17 +229,17 @@ func TestLoadLoopCIPassLabelMustBeInputLabel(t *testing.T) {
 	}
 }
 
-// A ciPassLabel that names this prompt's own InputLabel (the merge prompt
-// re-triggering itself) loads cleanly.
+// A ciPassLabel that names this prompt's own InputLabel (so the prompt
+// re-triggers itself after CI passes) loads cleanly.
 func TestLoadLoopCIPassLabelOwnInputLabel(t *testing.T) {
 	dir := writeLoop(t, validCfg, map[string]string{
-		"merge.md": "---\n" +
-			"inputLabel: loop/merge\n" +
-			"inProcessLabel: loop/merge-in-process\n" +
-			"outputLabel: loop/merge-done\n" +
-			"ciGateLabel: loop/merge-ci-pending\n" +
-			"ciPassLabel: loop/merge\n" +
-			"---\nmerge",
+		"x.md": "---\n" +
+			"inputLabel: loop/x\n" +
+			"inProcessLabel: loop/x-in-process\n" +
+			"outputLabel: loop/x-done\n" +
+			"ciGateLabel: loop/x-ci-pending\n" +
+			"ciPassLabel: loop/x\n" +
+			"---\nx",
 	})
 	if _, err := LoadLoop(dir); err != nil {
 		t.Fatalf("LoadLoop: %v", err)
