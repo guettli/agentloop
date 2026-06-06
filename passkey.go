@@ -23,12 +23,17 @@ func runPasskey(args []string) error {
 	sub, rest := args[0], args[1:]
 
 	fs := flag.NewFlagSet("passkey "+sub, flag.ContinueOnError)
-	dataDir := fs.String("loop-data", "loop-data", "path to the runtime data directory")
+	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
+	dataDir := fs.String("loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 
-	s := store.New(filepath.Join(*dataDir, webuiStoreDirName))
+	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
+	if err != nil {
+		return err
+	}
+	s := store.New(filepath.Join(resolvedData, webuiStoreDirName))
 
 	switch sub {
 	case "list":
@@ -56,7 +61,7 @@ func runPasskey(args []string) error {
 }
 
 func passkeyUsageError() error {
-	return fmt.Errorf("usage: agentloop passkey {list|approve <username>|reject <username>|delete <username>} [-loop-data dir]")
+	return fmt.Errorf("usage: agentloop passkey {list|approve <username>|reject <username>|delete <username>} [-loop dir] [-loop-data dir]")
 }
 
 // passkeyList prints both approved users and pending registrations. Pending

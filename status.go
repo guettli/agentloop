@@ -25,14 +25,18 @@ const metaSuffix = ".meta"
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := fs.String("loop-data", "loop-data", "path to the runtime data directory")
+	dataDir := fs.String("loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("usage: agentloop status [-loop dir] [-loop-data dir]")
 	}
-	return printStatus(os.Stdout, *loopDir, *dataDir, time.Now())
+	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
+	if err != nil {
+		return err
+	}
+	return printStatus(os.Stdout, *loopDir, resolvedData, time.Now())
 }
 
 // printStatus walks every loop/*/config.yaml and reports the on-disk state of
