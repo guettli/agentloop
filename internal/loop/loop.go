@@ -609,7 +609,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
-		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
+		if err := r.postResult(ctx, p, issue, res.Text); err != nil {
 			return err
 		}
 	}
@@ -636,7 +636,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.Issue, res agent.Result) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
-		if err := r.Tracker.CreateComment(ctx, issue.Number, res.Text); err != nil {
+		if err := r.postResult(ctx, p, issue, res.Text); err != nil {
 			return err
 		}
 	}
@@ -1028,6 +1028,65 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	}
 	r.stats.ciRelaunched++
 	return r.watchStartup(ctx, p, issue, info)
+}
+
+// postResult delivers a successful agent's final message back to the issue.
+// The default is a new comment (today's behaviour). When the prompt has
+// UpdateIssueBody set (the built-in plan prompt), the result is spliced into
+// the issue body between "<!-- agentloop:<name> -->" markers instead — a
+// re-run of the prompt replaces the previous content rather than stacking a
+// new comment under the old one.
+func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+	if !p.UpdateIssueBody {
+		return r.Tracker.CreateComment(ctx, issue.Number, text)
+	}
+	// Refresh the body so concurrent edits between this tick's start and now
+	// are not clobbered.
+	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
+	if err != nil {
+		return fmt.Errorf("get issue for body update: %w", err)
+	}
+	body := spliceManagedSection(fresh.Body, planSectionMarker(p.Name), text)
+	return r.Tracker.UpdateIssueBody(ctx, issue.Number, body)
+}
+
+// planSectionMarker is the HTML-comment tag agentloop uses to delimit a
+// prompt-owned section in an issue body. The name is the prompt's Name so
+// two prompts on the same loop never overwrite each other's section.
+func planSectionMarker(name string) string {
+	return "agentloop:" + name
+}
+
+// spliceManagedSection rewrites the section of body delimited by
+// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the opening
+// marker is absent (first run, or a maintainer deleted it) the section is
+// appended after the existing body, so maintainer text is never lost. An
+// opening marker with no closing marker is treated as absent for the same
+// reason — splicing into a malformed section would silently truncate
+// whatever followed.
+func spliceManagedSection(body, marker, content string) string {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+	section := openTag + "\n" + content + "\n" + closeTag
+
+	start := strings.Index(body, openTag)
+	if start < 0 {
+		return appendSection(body, section)
+	}
+	rel := strings.Index(body[start+len(openTag):], closeTag)
+	if rel < 0 {
+		return appendSection(body, section)
+	}
+	end := start + len(openTag) + rel + len(closeTag)
+	return body[:start] + section + body[end:]
+}
+
+func appendSection(body, section string) string {
+	body = strings.TrimRight(body, "\n")
+	if body == "" {
+		return section + "\n"
+	}
+	return body + "\n\n" + section + "\n"
 }
 
 func failNote(res agent.Result) string {

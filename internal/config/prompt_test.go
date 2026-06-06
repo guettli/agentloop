@@ -459,6 +459,41 @@ body
 	}
 }
 
+func TestLoadPromptUpdateIssueBody(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+updateIssueBody: true
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if !p.UpdateIssueBody {
+		t.Errorf("UpdateIssueBody = false, want true")
+	}
+}
+
+func TestLoadPromptUpdateIssueBodyDefaultsFalse(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.UpdateIssueBody {
+		t.Errorf("UpdateIssueBody should default to false")
+	}
+}
+
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
