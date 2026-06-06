@@ -61,7 +61,12 @@ func runGit(t *testing.T, dir string, args ...string) {
 type fakeTracker struct {
 	issues   map[int]*forges.Issue
 	comments map[int][]string
-	ensured  map[string]bool
+	// authoredComments simulates inbound comments visible to
+	// ListIssueComments. CreateComment does NOT add to this map (those
+	// are agentloop's own bot posts and must not influence the snapshot
+	// diff); tests that exercise the diff path populate this directly.
+	authoredComments map[int][]forges.Comment
+	ensured          map[string]bool
 	// labelDesc records the most recent description passed to EnsureLabel for
 	// each label so tests can assert on what gets written.
 	labelDesc map[string]string
@@ -80,13 +85,14 @@ type fakeTracker struct {
 
 func newFake() *fakeTracker {
 	return &fakeTracker{
-		issues:      map[int]*forges.Issue{},
-		comments:    map[int][]string{},
-		ensured:     map[string]bool{},
-		labelDesc:   map[string]string{},
-		failComment: map[int]bool{},
-		prsByPrefix: map[string]*tracker.PR{},
-		ciStatus:    map[string]string{},
+		issues:           map[int]*forges.Issue{},
+		comments:         map[int][]string{},
+		authoredComments: map[int][]forges.Comment{},
+		ensured:          map[string]bool{},
+		labelDesc:        map[string]string{},
+		failComment:      map[int]bool{},
+		prsByPrefix:      map[string]*tracker.PR{},
+		ciStatus:         map[string]string{},
 	}
 }
 
@@ -157,6 +163,10 @@ func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string
 	}
 	is.Body = body
 	return nil
+}
+
+func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges.Comment, error) {
+	return append([]forges.Comment(nil), f.authoredComments[number]...), nil
 }
 
 func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
@@ -1955,5 +1965,345 @@ func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 	}
 	if _, ok, _ := r.store(1).Get(sessionKey); ok {
 		t.Fatal("sessionKey should be cleared after explicit-route success")
+	}
+}
+
+// --- issue #83: diff-check the issue before transitioning to OutputLabel ---
+
+// successOutput is the JSON-RPC stream of a successful agent run, with text
+// as the final message. Reused across the issue-update tests.
+func successOutput(text string) string {
+	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + text + `"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+}
+
+// stageUpdatePending sets up a stale-lock + successful run for the plan
+// prompt with a persisted snapshot and session, ready for finishOne to
+// notice the user updated the issue and trigger a resume.
+func stageUpdatePending(t *testing.T, r *Runner, n int, prev issueSnapshot, finalText string) {
+	t.Helper()
+	if err := lock.Write(r.lockPath(n), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(n).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(successOutput(finalText)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(n).Set(sessionKey, "agentloop-r-issue-"+fmt.Sprint(n)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(r.cloneDir(n), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSnapshot(r.metaDir(n), prev); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIssueUpdateTriggersResume: a user adds a comment between the
+// agent's start and its finish; finishOne notices the diff, resumes the
+// acpx session, keeps the issue in InProcessLabel, and bumps the
+// issue-update counter.
+func TestIssueUpdateTriggersResume(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	// A new comment authored by the issue allowlist's user is the diff
+	// trigger; a stranger's comment would have been filtered out.
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "Also handle the empty case"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Stays in InProcessLabel — the resume is pending, not done.
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") || contains(got, "loop/plan-done") {
+		t.Fatalf("issue-updated run should stay in-process, labels = %v", got)
+	}
+	// New lock was written with a fresh PID.
+	info, ok, err := lock.Read(r.lockPath(1))
+	if err != nil || !ok {
+		t.Fatalf("lock should be present after update resume: ok=%v err=%v", ok, err)
+	}
+	if info.PID == 4000000 {
+		t.Fatalf("lock PID should be replaced with the resumed agent's PID, got %d", info.PID)
+	}
+	// Counter went 0 -> 1.
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); !ok || v != "1" {
+		t.Fatalf("issueUpdateAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// A note explaining the resume was posted on the issue.
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	}
+	// The agent's success text must NOT be posted: the run is not done.
+	for _, c := range f.comments[1] {
+		if c == "All done" {
+			t.Fatalf("agent success text must not be posted while a resume is pending: %v", f.comments[1])
+		}
+	}
+	// Snapshot was re-baselined to the current state so a follow-up diff
+	// is relative to the post-update issue, not the original.
+	snap, ok, err := readSnapshot(r.metaDir(1))
+	if err != nil || !ok {
+		t.Fatalf("snapshot should be re-written, ok=%v err=%v", ok, err)
+	}
+	if len(snap.Comments) != 1 || snap.Comments[0].Body != "Also handle the empty case" {
+		t.Errorf("re-baselined snapshot mismatch: %+v", snap)
+	}
+	// Other counters (restartsKey, ciFixAttemptsKey) must stay untouched
+	// — the three failure-mode budgets are independent.
+	if v, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restartsKey should stay untouched, got %q", v)
+	}
+}
+
+// TestIssueUpdateSkippedWhenUnchanged: identical pre- and post-snapshots
+// produce no diff, so finishOne transitions to OutputLabel as today.
+func TestIssueUpdateSkippedWhenUnchanged(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	// No new comments and the issue body matches the snapshot below.
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+
+	// Snapshot Title/Body match the fakeTracker.add defaults ("T"/"B").
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("unchanged issue should still finish, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
+		t.Errorf("issueUpdateAttempts should not be bumped, got %q", v)
+	}
+	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done" {
+		t.Errorf("normal success comment expected, got %v", f.comments[1])
+	}
+}
+
+// TestIssueUpdateIgnoresNonAllowlistedComments: a comment authored by a
+// non-allowlisted user is filtered out and does not trigger a resume —
+// the trust boundary stays at the issue-author allowlist (same as which
+// issues are processed in the first place).
+func TestIssueUpdateIgnoresNonAllowlistedComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "stranger"}, Body: "this should be ignored"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("stranger comment should not block finish, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
+		t.Errorf("issueUpdateAttempts should not be bumped for a stranger comment, got %q", v)
+	}
+}
+
+// TestIssueUpdateLegacyRunSkipsDiff: a run with no persisted snapshot
+// (started before this feature) finishes normally — there is nothing to
+// diff against, so the new path silently falls through.
+func TestIssueUpdateLegacyRunSkipsDiff(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "new comment, but no snapshot"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+
+	// Same as stageUpdatePending but deliberately omits writeSnapshot.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(successOutput("All done")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("legacy run should still finish, labels = %v", got)
+	}
+}
+
+// TestIssueUpdateAtCapFallsThrough: an issue whose update-resume budget
+// is already exhausted falls through to OutputLabel (the alternative —
+// escalating to NeedSupervisor — would let one repeat editor wedge an
+// otherwise-good answer).
+func TestIssueUpdateAtCapFallsThrough(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "another edit"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxIssueUpdates = 2
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+	if err := r.store(1).Set(issueUpdateAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("at-cap update should fall through to OutputLabel, labels = %v", got)
+	}
+}
+
+// TestIssueUpdateMaxZeroDisablesCheck: maxIssueUpdates=0 disables the
+// feature entirely — a real user update is ignored and the run finishes
+// straight to OutputLabel as before this feature.
+func TestIssueUpdateMaxZeroDisablesCheck(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "I changed my mind"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxIssueUpdates = 0
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("maxIssueUpdates=0 should disable check, labels = %v", got)
+	}
+}
+
+// TestIssueUpdateRouteBypassesCheck: an agent that emitted a route
+// (deliberate handoff to another prompt) is not held back by the
+// issue-update check — the agent has explicitly signalled it is done.
+func TestIssueUpdateRouteBypassesCheck(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "extra context"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	planP := planPrompt()
+	planP.MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	planP.Routes = map[string]string{"code-ready": "loop/code"}
+	r.Loop.Prompts = []*config.Prompt{planP, codePrompt()}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := successOutput("Plan ready.\\n\\n<!-- loop-route: code-ready -->")
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSnapshot(r.metaDir(1), issueSnapshot{Title: "T", Body: "B"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	// Either loop/code (route landed and waiting for code start) or
+	// loop/code-in-process (start picked it up in the same tick).
+	if !contains(got, "loop/code") && !contains(got, "loop/code-in-process") {
+		t.Fatalf("routed handoff should bypass issue-update check, labels = %v", got)
+	}
+	if contains(got, "loop/plan-in-process") {
+		t.Fatalf("routed handoff must not stay in plan-in-process: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
+		t.Errorf("issueUpdateAttempts should not be bumped on a routed handoff, got %q", v)
+	}
+}
+
+// TestStartCapturesSnapshot: launching an agent persists a snapshot of
+// the issue's title + body + allowlisted comments under the meta dir, so
+// finishOne can diff against it later.
+func TestStartCapturesSnapshot(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	// Pre-existing allowlisted comment that should land in the snapshot;
+	// the stranger comment is filtered out.
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "initial context"},
+		{Author: forges.User{Login: "stranger"}, Body: "not in snapshot"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	snap, ok, err := readSnapshot(r.metaDir(1))
+	if err != nil || !ok {
+		t.Fatalf("snapshot should be persisted after start, ok=%v err=%v", ok, err)
+	}
+	if snap.Title != "T" || snap.Body != "B" {
+		t.Errorf("snapshot title/body = %q/%q, want T/B", snap.Title, snap.Body)
+	}
+	if len(snap.Comments) != 1 || snap.Comments[0].Author != "guettli" || snap.Comments[0].Body != "initial context" {
+		t.Errorf("snapshot comments mismatch: %+v", snap.Comments)
+	}
+}
+
+// TestCleanupRemovesSnapshot: a terminal transition (success) deletes the
+// snapshot + counter, so a re-trigger starts from a clean slate.
+func TestCleanupRemovesSnapshot(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+	if err := r.store(1).Set(issueUpdateAttemptsKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("should finish, labels = %v", got)
+	}
+	if _, ok, _ := readSnapshot(r.metaDir(1)); ok {
+		t.Error("snapshot should be removed after terminal transition")
+	}
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
+		t.Errorf("issueUpdateAttempts should be cleared, got %q", v)
 	}
 }

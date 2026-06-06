@@ -66,6 +66,9 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.MaxCIFixes == nil {
 		p.MaxCIFixes = base.MaxCIFixes
 	}
+	if fm.MaxIssueUpdates == nil {
+		p.MaxIssueUpdates = base.MaxIssueUpdates
+	}
 	if len(fm.Routes) == 0 && len(base.Routes) > 0 {
 		p.Routes = make(map[string]string, len(base.Routes))
 		for k, v := range base.Routes {
