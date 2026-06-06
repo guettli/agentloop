@@ -44,10 +44,10 @@ loop/REPO-NAME/config.yaml:
 - Per-issue rate-limit ceiling. `rateLimitWindow` (Go duration, default `1h`) and
   `rateLimitMax` (int >= 1, default `10`). See "Rate-Limit" below.
 - `defaultPrompts` (bool, default `true`). When true (the default), the
-  built-in `plan` / `code` / `merge` prompts are merged into the loop for any
-  name not already supplied by a user file in `prompts/`. Set to false to
-  require every prompt to come from `prompts/` (an empty `prompts/` directory
-  then fails to load).
+  built-in `plan` / `code` prompts are merged into the loop for any name not
+  already supplied by a user file in `prompts/`. Set to false to require every
+  prompt to come from `prompts/` (an empty `prompts/` directory then fails to
+  load).
 - `supervisorNotifyURLs` (list of strings, optional). Each entry is a
   [shoutrrr](https://containrrr.dev/shoutrrr/) URL. When an issue is observed
   carrying `NeedSupervisor` for the first time (set by agentloop itself OR by a
@@ -101,8 +101,8 @@ loop/REPO-NAME/prompts/some-name.md:
 - `ciPassLabel` (front-matter, optional `loop/*` label) re-triggers the prompt instead of advancing
   to `OutputLabel` when CI passes. The label must be an `InputLabel` of some prompt in the same loop
   (typically this prompt's own `InputLabel`). The per-issue clone and acpx session are preserved so
-  the agent resumes with its prior context. Used by the built-in `merge` prompt so each invocation
-  does one thing (rebase / fix / final merge) and exits; see "CI gate" below.
+  the agent resumes with its prior context. Useful for a user-written "do one thing per invocation"
+  prompt (e.g. rebase → wait for CI → merge); see "CI gate" below.
 
 # Glossary
 
@@ -141,9 +141,9 @@ deep-dive section and only cross-referenced here.
 - **Prompt** — a markdown file under `loop/REPO-NAME/prompts/` (or one of the
   built-ins embedded in the binary). The body is the instruction sent to the
   agent; the YAML front-matter declares the prompt's three labels, concurrency,
-  timeout, restart/CI-fix budgets, and routes. The built-in `plan` / `code` /
-  `merge` workflow is shipped in the binary; user files in `prompts/` override
-  or add to it.
+  timeout, restart/CI-fix budgets, and routes. The built-in `plan` / `code`
+  workflow is shipped in the binary; user files in `prompts/` override or add
+  to it.
 - **Issue** — a tracker issue carrying one `loop/*` label. The label selects
   which prompt runs; the agent works against the issue's title + body and
   opens a PR back when the prompt is a coding prompt. One issue maps to at
@@ -363,11 +363,10 @@ The check is bounded by:
   sees commits that landed while it was working. A sync failure escalates to `NeedSupervisor`.
 
 The check applies only to the default `OutputLabel` transition. An agent that emitted a route
-marker (e.g. the `code` prompt's `<!-- loop-route: merge -->`) has explicitly signalled "I'm
-done, hand off to the next prompt"; the next prompt re-reads the issue from scratch, so a fresh
-diff check there would be redundant. Similarly, the CI-gate path's CI-pass transition runs in
-`pollCIGateOne` and currently bypasses this check; CI-gated prompts get the snapshot capture
-and cleanup but not the diff resume.
+marker has explicitly signalled "I'm done, hand off to the next prompt"; the next prompt re-reads
+the issue from scratch, so a fresh diff check there would be redundant. Similarly, the CI-gate
+path's CI-pass transition runs in `pollCIGateOne` and currently bypasses this check; CI-gated
+prompts get the snapshot capture and cleanup but not the diff resume.
 
 The update-attempt counter (`issueUpdateAttemptsKey` in the per-issue meta) is independent of
 the process-crash budget (`maxRestarts`) and the CI-fix budget (`maxCIFixes`) — the three
@@ -390,7 +389,7 @@ The CI-fix loop is bounded by `maxCIFixes` (per-prompt front-matter, default 3).
 or when CI fails on a legacy held issue with no recorded session — the issue is escalated to
 `NeedSupervisor`. The CI-fix counter is independent from `maxRestarts` (process-crash budget); the
 two failure modes have their own budgets and do not deplete each other. An explicit route emitted
-by the agent (any `<!-- loop-route: <token> -->` marker, e.g. `escalate` or `merged`) bypasses the
+by the agent (any `<!-- loop-route: <token> -->` marker, e.g. `escalate` or `done`) bypasses the
 CI gate, since the agent has deliberately redirected the issue.
 
 PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
@@ -403,13 +402,13 @@ head commit — any failure wins, then any pending, otherwise success.
 A CI-gated prompt may also declare `ciPassLabel` (per-prompt front-matter, an `InputLabel` of some
 prompt in the same loop). When set, a CI pass moves the issue to `ciPassLabel` instead of advancing
 to `OutputLabel`, and the per-issue clone + acpx session are kept. The next tick picks the issue up
-under that input label and re-runs the agent against the same session. This is how the built-in
-**merge** prompt stays "do one thing per invocation": its first run rebases or fixes CI, the gate
-waits for CI, and on CI pass the merge prompt is re-triggered to perform the actual PR merge. To
-exit the loop on the final action, the agent emits an explicit route marker (e.g.
-`<!-- loop-route: merged -->`) — the route bypasses the gate and the issue advances to
-`OutputLabel`. Coding prompts that only need to "wait for CI and then mark done" leave
-`ciPassLabel` empty (the default) and keep today's straight-to-`OutputLabel` behaviour.
+under that input label and re-runs the agent against the same session. This is the building block
+for a user-written "do one thing per invocation" prompt — for example a custom merge prompt whose
+first run rebases or fixes CI, the gate waits for CI, and on CI pass the same prompt is
+re-triggered to perform the actual PR merge. To exit the loop on the final action, the agent emits
+an explicit route marker (e.g. `<!-- loop-route: done -->`) — the route bypasses the gate and the
+issue advances to `OutputLabel`. Coding prompts that only need to "wait for CI and then mark done"
+leave `ciPassLabel` empty (the default) and keep the straight-to-`OutputLabel` behaviour.
 
 # Clone lifecycle
 
@@ -483,56 +482,42 @@ That is the only intended re-trigger.
 
 These label names are the recommended default; they are configurable per prompt.
 
-## Example: `plan`, `code` and `merge` prompts
+## Example: `plan` and `code` prompts
 
-Three prompts in one repo, each with its own label triple:
+Two prompts in one repo, each with its own label triple:
 
 | Prompt | InputLabel    | InProcessLabel           | OutputLabel       | Concurrency |
 |--------|---------------|---------------------------|-------------------|-------------|
 | plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
 | code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
-| merge  | `loop/merge`  | `loop/merge-in-process`  | `loop/merge-done` | 1 (one merge at a time) |
 
 A human adds `loop/plan` to an issue. agentloop runs the plan agent → splices the plan into the
 issue body between `<!-- agentloop:plan -->` markers (re-triggering replaces the section instead of
 stacking a new comment) → moves the issue to `loop/plan-done`. A human reviews the plan, then adds
-`loop/code` to the same
-issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR. The
-code prompt declares `routes: { merge: loop/merge }` and the default code prompt instructs the
-agent to emit `<!-- loop-route: merge -->`, so the issue moves to `loop/merge`. The merge agent
-runs **one** action per invocation — rebase if behind, fix CI if failing, or perform the final PR
-merge when CI is green — and exits. agentloop's CI gate polls the PR between invocations and
-re-triggers the merge prompt under the same acpx session (`ciPassLabel`) so the agent never has to
-wait. When the final merge happens the agent emits `<!-- loop-route: merged -->` and the issue
-moves to `loop/merge-done`. If CI cannot be made green it emits `<!-- loop-route: escalate -->` and
-the issue is moved to `NeedSupervisor` for a human to look at. Because each prompt's InputLabel is
-distinct, the issue maps to exactly one prompt at each step.
+`loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code agent,
+which opens a PR and exits. The issue terminates in `loop/code-done`; a human reviews the PR and
+merges it. Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at
+each step.
 
-### Auto-merge is opt-in per repo
+### Auto-merge: hand off to the forge
 
-Auto-merge is not a separate config flag — it is configured by **which prompts the operator
-commits**. There is no second source of truth to keep in sync.
+agentloop ships no built-in "merge the PR" prompt. The two real workflows are:
 
-- **Auto-merge on** (default workflow): leave `prompts/` empty. The built-in
-  `code` routes to the built-in `merge`, which rebases, fixes CI and merges.
-- **Auto-merge off**: drop a `prompts/code.md` whose front-matter omits
-  `routes: { merge: ... }` — for example one with `default: code` (to keep the
-  built-in body) plus an empty `routes:` map, or a full custom file. The code
-  prompt then terminates at `loop/code-done` and a human reviews / merges the
-  PR by hand. The unused built-in `merge` still loads but is only triggered if
-  a human manually adds `loop/merge` to an issue; to drop it from the loop
-  entirely, set `defaultPrompts: false` and ship your own prompts.
+- **Auto-merge** — the code agent enables the forge's own auto-merge feature
+  (e.g. `gh pr merge --auto` on GitHub, `glab mr merge --auto-merge` on GitLab)
+  right before exiting. The forge merges the PR itself once CI is green and any
+  required reviews are in. The default `code` prompt body suggests this as an
+  opt-in step.
+- **Review then merge** — the code agent just opens the PR and exits. A human
+  reviews, updates the branch if main has moved (the forge's "Update branch"
+  button works), and merges manually. This is the default behaviour with the
+  built-in `code` prompt.
 
-Drop a custom `prompts/merge.md` if you want a different strategy. Common variants:
-
-- **Strict rebase** (default in the scaffold): linear history, force-push the PR branch when main
-  moves.
-- **Merge-commit style**: replace the rebase step with "merge the head branch into the PR branch"
-  so a merge commit is created instead of rewriting history.
-- **Forge-side auto-merge** (e.g. `gh pr merge --auto`): hand off to the forge's own auto-merge
-  feature instead of polling. This frees the per-prompt concurrency slot while CI runs but is
-  forge-specific (GitHub-only on `gh`) and shifts CI-failure recovery off the agent — so the
-  default keeps the agent in the loop. Concurrency for `merge` stays at 1 either way.
+If you want agentloop to actively rebase / fix CI / merge from inside the loop
+(the old built-in `merge` prompt's job), drop your own `prompts/merge.md` with
+the labels and `ciGateLabel` / `ciPassLabel` / `routes:` plumbing wired
+up — the loop machinery for that workflow is still in place; only the embedded
+default has been removed.
 
 ## Routing: let a prompt pick the next label itself
 
@@ -733,10 +718,10 @@ loop/                        # commit this in your deployment repo
 loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lock
 ```
 
-`agentloop init` does not write any prompt files: the default `plan` / `code` /
-`merge` workflow is embedded in the binary, so a freshly-scaffolded loop runs
-the full plan → code → merge pipeline with no further configuration. Drop a
-file into `prompts/` to override one of the built-ins:
+`agentloop init` does not write any prompt files: the default `plan` / `code`
+workflow is embedded in the binary, so a freshly-scaffolded loop runs the full
+plan → code pipeline with no further configuration. Drop a file into `prompts/`
+to override one of the built-ins:
 
 - **Replace the body and metadata wholesale.** A file named `prompts/plan.md`
   fully replaces the built-in `plan` (the built-in's body, concurrency, timeout
@@ -759,8 +744,8 @@ domain-specific environment variable (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`,
 `BITBUCKET_TOKEN`), a `FORGE_TOKEN` fallback, or forge's `~/.config/forge/config`. The token must be
 able to create labels, set labels on issues and post comments. For coding prompts that open PRs the
 token additionally needs push scope (`repo` / `write_repository` / equivalent); read-only access is
-enough for prompts that only plan or comment. The merge prompt also force-pushes the PR branch
-when it rebases onto the head branch — the same push scope is sufficient.
+enough for prompts that only plan or comment. A user-written merge-style prompt that rebases and
+force-pushes the PR branch needs the same push scope.
 
 The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
 the agent CLI under the invoking user's HOME (the exact path depends on the agent). agentloop does

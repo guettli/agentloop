@@ -46,7 +46,7 @@ func TestInitLoopScaffolds(t *testing.T) {
 	for _, p := range loaded.Prompts {
 		byName[p.Name] = p
 	}
-	for _, want := range []string{"plan", "code", "merge"} {
+	for _, want := range []string{"plan", "code"} {
 		if byName[want] == nil {
 			t.Errorf("expected %q prompt, got %v", want, byName)
 		}
@@ -54,13 +54,11 @@ func TestInitLoopScaffolds(t *testing.T) {
 			t.Errorf("Builtin[%q] = false, want true", want)
 		}
 	}
-	// The default code prompt routes to the merge prompt so the PR is merged
-	// automatically once CI is green.
-	if got := byName["code"].Routes["merge"]; got != "loop/merge" {
-		t.Errorf("code prompt routes[merge] = %q, want loop/merge", got)
-	}
-	if got := byName["merge"].Routes["escalate"]; got != config.SupervisorLabel {
-		t.Errorf("merge prompt routes[escalate] = %q, want %q", got, config.SupervisorLabel)
+	// The default code prompt is terminal: it opens the PR and lets the
+	// human (or forge auto-merge) take it from there, so it declares no
+	// routes off OutputLabel.
+	if len(byName["code"].Routes) != 0 {
+		t.Errorf("code prompt should declare no routes, got %v", byName["code"].Routes)
 	}
 }
 
