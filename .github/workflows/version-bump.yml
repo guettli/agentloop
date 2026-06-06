@@ -1,0 +1,80 @@
+# On every push to main, create the next vMAJOR.MINOR.(PATCH+1) tag.
+# Versions start at v0.0.0 and bump patch on each commit; no GitHub Release
+# is created (tags are the source of truth for the Go module).
+name: Version bump
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Never drop a bump: if two pushes land back-to-back, queue them so each
+# gets its own tag.
+concurrency:
+  group: version-bump-main
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: bump patch tag
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Re-runs (or a manual tag landing on the same SHA) must not create a
+      # duplicate tag. If HEAD already has a vMAJOR.MINOR.PATCH tag, exit.
+      - name: skip if HEAD already tagged
+        id: guard
+        run: |
+          set -euo pipefail
+          if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "HEAD already has a vMAJOR.MINOR.PATCH tag; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: compute next patch tag
+        if: steps.guard.outputs.skip != 'true'
+        id: next
+        run: |
+          set -euo pipefail
+          latest=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n1)
+          if [ -z "$latest" ]; then
+            latest=v0.0.0
+          fi
+          # Fail instead of guessing: refuse to bump from a non-strict tag
+          # (e.g. v1.2.3-rc1) so a human resolves the ambiguity.
+          if ! [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::highest tag is not vMAJOR.MINOR.PATCH: $latest"
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]}
+          minor=${BASH_REMATCH[2]}
+          patch=${BASH_REMATCH[3]}
+          next="v${major}.${minor}.$((patch + 1))"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "next=$next"     >> "$GITHUB_OUTPUT"
+          {
+            echo "Previous tag: \`$latest\`"
+            echo "New tag:      \`$next\`"
+            echo "Commit:       \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: push tag
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          LATEST: ${{ steps.next.outputs.latest }}
+          NEXT: ${{ steps.next.outputs.next }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT" -m "auto patch bump from $LATEST" "$GITHUB_SHA"
+          git push origin "$NEXT"
