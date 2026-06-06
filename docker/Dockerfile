@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 # Runtime stage
 FROM node:22-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini python3-pre-commit && rm -rf /var/lib/apt/lists/*
+        git ca-certificates tini pre-commit && rm -rf /var/lib/apt/lists/*
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile
