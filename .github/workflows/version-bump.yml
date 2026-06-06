@@ -112,6 +112,8 @@ jobs:
             echo "tags=$name:$TAG,$name:latest"
           } >> "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-qemu-action@v3
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -124,5 +126,13 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.image.outputs.tags }}
+          # Links the published package to this repo (and inherits its
+          # visibility) in the GHCR Packages UI.
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          # Reuse layers across runs so back-to-back patch bumps don't
+          # rebuild the Go deps / apt / pnpm layers from scratch.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
