@@ -1,0 +1,22 @@
+# Keep the build context small and reproducible: ship only what `go build`
+# and the runtime stage actually need. Mirrors .gitignore for runtime state
+# that must never leak into an image.
+.git
+.github
+.direnv
+.vscode
+.envrc
+.env
+
+# pnpm install output (recreated inside the image).
+node_modules
+
+# Local build artifacts.
+/agentloop
+/result
+/tmp
+/loop
+/loop-data
+
+# Docs / planning files are not needed at runtime.
+*.md
