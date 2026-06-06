@@ -9,6 +9,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/notify"
 )
 
 // DefaultHeadBranch is used when config.yaml does not set headBranch.
@@ -53,19 +54,27 @@ type Config struct {
 	// merged into the loop when not overridden by a user file. Defaults to
 	// true. Set to false to require all prompts to come from prompts/*.md.
 	DefaultPrompts bool
+
+	// SupervisorNotifyURLs is the list of shoutrrr URLs the runner fans a
+	// notification out to whenever an issue is observed carrying
+	// SupervisorLabel for the first time. Empty disables notifications. See
+	// internal/notify and https://containrrr.dev/shoutrrr/ for the URL syntax
+	// (e.g. smtp://, telegram://, slack://).
+	SupervisorNotifyURLs []string
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
 // from Config so the duration field can be parsed from a Go duration string
 // (e.g. "30m", "2h") rather than yaml's untyped integer/string ambiguity.
 type configYAML struct {
-	RepoURL         string   `yaml:"repoURL"`
-	Usernames       []string `yaml:"usernames"`
-	ExclusionLabels []string `yaml:"exclusionLabels"`
-	HeadBranch      string   `yaml:"headBranch"`
-	RateLimitWindow *string  `yaml:"rateLimitWindow"`
-	RateLimitMax    *int     `yaml:"rateLimitMax"`
-	DefaultPrompts  *bool    `yaml:"defaultPrompts"`
+	RepoURL              string   `yaml:"repoURL"`
+	Usernames            []string `yaml:"usernames"`
+	ExclusionLabels      []string `yaml:"exclusionLabels"`
+	HeadBranch           string   `yaml:"headBranch"`
+	RateLimitWindow      *string  `yaml:"rateLimitWindow"`
+	RateLimitMax         *int     `yaml:"rateLimitMax"`
+	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
+	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -86,13 +95,14 @@ func Load(path string) (*Config, error) {
 	}
 
 	c := &Config{
-		RepoURL:         y.RepoURL,
-		Usernames:       y.Usernames,
-		ExclusionLabels: y.ExclusionLabels,
-		HeadBranch:      y.HeadBranch,
-		RateLimitWindow: DefaultRateLimitWindow,
-		RateLimitMax:    DefaultRateLimitMax,
-		DefaultPrompts:  true,
+		RepoURL:              y.RepoURL,
+		Usernames:            y.Usernames,
+		ExclusionLabels:      y.ExclusionLabels,
+		HeadBranch:           y.HeadBranch,
+		RateLimitWindow:      DefaultRateLimitWindow,
+		RateLimitMax:         DefaultRateLimitMax,
+		DefaultPrompts:       true,
+		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
 	}
 	if y.DefaultPrompts != nil {
 		c.DefaultPrompts = *y.DefaultPrompts
@@ -141,6 +151,9 @@ func (c *Config) validate() error {
 	}
 	if c.RateLimitMax < 1 {
 		return fmt.Errorf("rateLimitMax must be >= 1, got %d", c.RateLimitMax)
+	}
+	if err := notify.Validate(c.SupervisorNotifyURLs); err != nil {
+		return err
 	}
 	return nil
 }

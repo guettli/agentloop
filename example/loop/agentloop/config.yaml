@@ -4,3 +4,8 @@ usernames:
 exclusionLabels:
   - NeedSupervisor
 headBranch: main
+# Optional: send a notification each time an issue gets the NeedSupervisor
+# label. Each entry is a shoutrrr URL (https://containrrr.dev/shoutrrr/).
+# supervisorNotifyURLs:
+#   - smtp://user:pass@smtp.example.com:587/?from=alerts@example.com&to=foo@example.com
+#   - telegram://<bot-token>@telegram?chats=@fooUser
