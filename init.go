@@ -76,7 +76,7 @@ func initLoop(loopDir, dataDir, repoURL string) error {
 
 	fmt.Printf("Created %s (commit it in git) and %s (runtime, git-ignored).\n", dest, dataDir)
 	fmt.Printf("Edit %s to set the allowed usernames, then run agentloop.\n", filepath.Join(dest, "config.yaml"))
-	fmt.Printf("The default plan/code/merge workflow is built in; drop files into %s to customize it.\n",
+	fmt.Printf("The default plan/code workflow is built in; drop files into %s to customize it.\n",
 		promptsDir)
 	return nil
 }
