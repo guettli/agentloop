@@ -22,7 +22,19 @@ func TestInitLoopScaffolds(t *testing.T) {
 		t.Fatalf("loop-data not created: %v", err)
 	}
 
-	// The generated loop must load and validate, with plan + code prompts.
+	// The scaffolded prompts/ directory is left empty: the default workflow
+	// lives in the binary, and the directory only exists as a hook for users
+	// who want to customize it.
+	promptsDir := filepath.Join(loopDir, "agentloop", "prompts")
+	entries, err := os.ReadDir(promptsDir)
+	if err != nil {
+		t.Fatalf("read prompts dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected prompts/ to be empty after init, got %v", entries)
+	}
+
+	// The generated loop must load and validate via the built-in defaults.
 	loaded, err := config.LoadLoop(filepath.Join(loopDir, "agentloop"))
 	if err != nil {
 		t.Fatalf("generated loop is invalid: %v", err)
@@ -37,6 +49,9 @@ func TestInitLoopScaffolds(t *testing.T) {
 	for _, want := range []string{"plan", "code", "merge"} {
 		if byName[want] == nil {
 			t.Errorf("expected %q prompt, got %v", want, byName)
+		}
+		if !loaded.Builtin[want] {
+			t.Errorf("Builtin[%q] = false, want true", want)
 		}
 	}
 	// The default code prompt routes to the merge prompt so the PR is merged

@@ -1,0 +1,76 @@
+package config
+
+import (
+	"embed"
+	"fmt"
+	"path"
+)
+
+//go:embed defaults/*.md
+var defaultFS embed.FS
+
+// DefaultNames is the closed set of built-in prompt names, in the order they
+// run in the default plan -> code -> merge workflow. Iteration order here is
+// the order built-ins are appended to a loop's prompt set when not overridden.
+var DefaultNames = []string{"plan", "code", "merge"}
+
+// LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
+// "plan"). It returns an error when name is not in DefaultNames.
+func LoadDefaultPrompt(name string) (*Prompt, error) {
+	if !isDefaultName(name) {
+		return nil, fmt.Errorf("unknown default prompt %q (known: %v)", name, DefaultNames)
+	}
+	virtual := path.Join("<builtin>", name+".md")
+	content, err := defaultFS.ReadFile("defaults/" + name + ".md")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded %s: %w", virtual, err)
+	}
+	return parsePrompt(name, virtual, content)
+}
+
+func isDefaultName(name string) bool {
+	for _, n := range DefaultNames {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// applyDefault resolves a `default:` front-matter directive by merging the
+// embedded built-in's body / Concurrency / Timeout / Routes into p where the
+// user's front-matter omitted them. The user's labels (and any explicitly set
+// concurrency/timeout/etc.) always win. Mixing `default:` with an inline body
+// is rejected as ambiguous.
+func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
+	if fm.Default == "" {
+		return nil
+	}
+	if p.Body != "" {
+		return fmt.Errorf("invalid %s: cannot combine a body with default: %q (drop one)", pathLabel, fm.Default)
+	}
+	base, err := LoadDefaultPrompt(fm.Default)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", pathLabel, err)
+	}
+	p.Body = base.Body
+	if fm.Concurrency == nil {
+		p.Concurrency = base.Concurrency
+	}
+	if fm.Timeout == nil {
+		p.Timeout = base.Timeout
+	}
+	if fm.MaxRestarts == nil {
+		p.MaxRestarts = base.MaxRestarts
+	}
+	if fm.MaxCIFixes == nil {
+		p.MaxCIFixes = base.MaxCIFixes
+	}
+	if len(fm.Routes) == 0 && len(base.Routes) > 0 {
+		p.Routes = make(map[string]string, len(base.Routes))
+		for k, v := range base.Routes {
+			p.Routes[k] = v
+		}
+	}
+	return nil
+}

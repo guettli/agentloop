@@ -25,6 +25,12 @@ import (
 // labelColor is used when agentloop creates a missing label.
 const labelColor = "ededed"
 
+// MaxLabelDescriptionLen is the cap agentloop applies before sending a label
+// description to the forge. GitHub rejects descriptions longer than 100
+// characters, so we use that as the universal lower bound; GitLab/Gitea/Forgejo
+// accept much more but are happy with the same shorter text.
+const MaxLabelDescriptionLen = 100
+
 // CI status values returned by Tracker.GetCIStatus, mirroring the canonical
 // commit-status states across forge backends.
 const (
@@ -54,8 +60,9 @@ type Tracker interface {
 	// when the issue does not exist (e.g. it was deleted).
 	GetIssue(ctx context.Context, number int) (forges.Issue, error)
 
-	// EnsureLabel creates label if it does not already exist.
-	EnsureLabel(ctx context.Context, name string) error
+	// EnsureLabel creates label if it does not already exist, and updates its
+	// description when an existing label's description has drifted.
+	EnsureLabel(ctx context.Context, name, description string) error
 
 	// SetLabels replaces the issue's full label set with labels.
 	SetLabels(ctx context.Context, number int, labels []string) error
@@ -152,9 +159,19 @@ func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error)
 	return *issue, nil
 }
 
-func (c *Client) EnsureLabel(ctx context.Context, name string) error {
-	_, err := c.f.Labels().Get(ctx, c.owner, c.repo, name)
+func (c *Client) EnsureLabel(ctx context.Context, name, description string) error {
+	description = TruncateLabelDescription(description)
+	existing, err := c.f.Labels().Get(ctx, c.owner, c.repo, name)
 	if err == nil {
+		if existing.Description == description {
+			return nil
+		}
+		desc := description
+		if _, err := c.f.Labels().Update(ctx, c.owner, c.repo, name, forges.UpdateLabelOpts{
+			Description: &desc,
+		}); err != nil {
+			return fmt.Errorf("update label %q description: %w", name, err)
+		}
 		return nil
 	}
 	if !errors.Is(err, forges.ErrNotFound) {
@@ -163,11 +180,22 @@ func (c *Client) EnsureLabel(ctx context.Context, name string) error {
 	if _, err := c.f.Labels().Create(ctx, c.owner, c.repo, forges.CreateLabelOpts{
 		Name:        name,
 		Color:       labelColor,
-		Description: "Managed by agentloop",
+		Description: description,
 	}); err != nil {
 		return fmt.Errorf("create label %q: %w", name, err)
 	}
 	return nil
+}
+
+// TruncateLabelDescription shortens s to fit within MaxLabelDescriptionLen,
+// appending an ellipsis when truncation actually happens so a reader sees the
+// text was cut.
+func TruncateLabelDescription(s string) string {
+	if len(s) <= MaxLabelDescriptionLen {
+		return s
+	}
+	const ellipsis = "…"
+	return s[:MaxLabelDescriptionLen-len(ellipsis)] + ellipsis
 }
 
 func (c *Client) SetLabels(ctx context.Context, number int, labels []string) error {
