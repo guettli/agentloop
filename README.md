@@ -93,6 +93,11 @@ loop/REPO-NAME/prompts/some-name.md:
 - `maxCIFixes` (front-matter, integer) caps how many times the same acpx session may be resumed
   to fix a CI failure on its PR before the issue is escalated to `NeedSupervisor`. Defaults to `3`;
   set to `0` to escalate on the first CI failure. Only consulted when `ciGateLabel` is set.
+- `ciPassLabel` (front-matter, optional `loop/*` label) re-triggers the prompt instead of advancing
+  to `OutputLabel` when CI passes. The label must be an `InputLabel` of some prompt in the same loop
+  (typically this prompt's own `InputLabel`). The per-issue clone and acpx session are preserved so
+  the agent resumes with its prior context. Used by the built-in `merge` prompt so each invocation
+  does one thing (rebase / fix / final merge) and exits; see "CI gate" below.
 
 # Loop
 
@@ -213,7 +218,8 @@ A coding prompt may declare a `ciGateLabel` in its front-matter (e.g. `loop/code
 set, a successful agent run that would otherwise transition to `OutputLabel` is instead held in
 `ciGateLabel`. agentloop then polls CI on the agent's open PR each tick:
 
-- **CI pass** → the issue advances to `OutputLabel` and the run is fully cleaned up.
+- **CI pass** → the issue advances to `OutputLabel` (or to the prompt's `ciPassLabel`, see below)
+  and the run is fully cleaned up.
 - **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks.
 - **CI failure** → the same acpx session is resumed with a CI-fix prompt and the issue moves back
   to `InProcessLabel` for the normal lifecycle to handle the resumed run. The clone directory and
@@ -222,14 +228,27 @@ set, a successful agent run that would otherwise transition to `OutputLabel` is 
 The CI-fix loop is bounded by `maxCIFixes` (per-prompt front-matter, default 3). Once exceeded —
 or when CI fails on a legacy held issue with no recorded session — the issue is escalated to
 `NeedSupervisor`. The CI-fix counter is independent from `maxRestarts` (process-crash budget); the
-two failure modes have their own budgets and do not deplete each other. A non-default route (e.g.
-the agent emitting `<!-- loop-route: escalate -->`) bypasses the CI gate, since the agent has
-explicitly redirected the issue.
+two failure modes have their own budgets and do not deplete each other. An explicit route emitted
+by the agent (any `<!-- loop-route: <token> -->` marker, e.g. `escalate` or `merged`) bypasses the
+CI gate, since the agent has deliberately redirected the issue.
 
 PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
 first open PR whose head branch starts with `issue-<N>-`. If no PR has been opened yet, the gate
 keeps waiting. CI status is the combined commit-status conclusion across all contexts on the PR's
 head commit — any failure wins, then any pending, otherwise success.
+
+### CI-pass re-trigger: `ciPassLabel`
+
+A CI-gated prompt may also declare `ciPassLabel` (per-prompt front-matter, an `InputLabel` of some
+prompt in the same loop). When set, a CI pass moves the issue to `ciPassLabel` instead of advancing
+to `OutputLabel`, and the per-issue clone + acpx session are kept. The next tick picks the issue up
+under that input label and re-runs the agent against the same session. This is how the built-in
+**merge** prompt stays "do one thing per invocation": its first run rebases or fixes CI, the gate
+waits for CI, and on CI pass the merge prompt is re-triggered to perform the actual PR merge. To
+exit the loop on the final action, the agent emits an explicit route marker (e.g.
+`<!-- loop-route: merged -->`) — the route bypasses the gate and the issue advances to
+`OutputLabel`. Coding prompts that only need to "wait for CI and then mark done" leave
+`ciPassLabel` empty (the default) and keep today's straight-to-`OutputLabel` behaviour.
 
 # Clone lifecycle
 
@@ -318,10 +337,12 @@ moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/c
 issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR. The
 code prompt declares `routes: { merge: loop/merge }` and the default code prompt instructs the
 agent to emit `<!-- loop-route: merge -->`, so the issue moves to `loop/merge`. The merge agent
-then rebases the PR branch onto the head branch (typically `main`) if it is behind, waits for CI,
-fixes failures on the PR branch until CI is green, and merges the PR — moving the issue to
-`loop/merge-done`. If CI cannot be made green it emits `<!-- loop-route: escalate -->` and the
-issue is moved to `NeedSupervisor` for a human to look at. Because each prompt's InputLabel is
+runs **one** action per invocation — rebase if behind, fix CI if failing, or perform the final PR
+merge when CI is green — and exits. agentloop's CI gate polls the PR between invocations and
+re-triggers the merge prompt under the same acpx session (`ciPassLabel`) so the agent never has to
+wait. When the final merge happens the agent emits `<!-- loop-route: merged -->` and the issue
+moves to `loop/merge-done`. If CI cannot be made green it emits `<!-- loop-route: escalate -->` and
+the issue is moved to `NeedSupervisor` for a human to look at. Because each prompt's InputLabel is
 distinct, the issue maps to exactly one prompt at each step.
 
 ### Auto-merge is opt-in per repo
