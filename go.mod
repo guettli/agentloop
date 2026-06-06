@@ -5,6 +5,7 @@ go 1.26.3
 require (
 	github.com/git-pkgs/forge v0.5.1
 	github.com/go-webauthn/webauthn v0.17.4
+	github.com/guettli/sync-branch v0.0.14
 	gopkg.in/yaml.v3 v3.0.1
 )
 
