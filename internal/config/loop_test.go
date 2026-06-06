@@ -210,6 +210,42 @@ func TestLoadLoopCIGateLabelCollisionFails(t *testing.T) {
 	}
 }
 
+// A ciPassLabel that does not name some prompt's inputLabel is rejected:
+// the CI-pass re-trigger relies on the target being an InputLabel so the
+// next tick picks the issue up.
+func TestLoadLoopCIPassLabelMustBeInputLabel(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"merge.md": "---\n" +
+			"inputLabel: loop/merge\n" +
+			"inProcessLabel: loop/merge-in-process\n" +
+			"outputLabel: loop/merge-done\n" +
+			"ciGateLabel: loop/merge-ci-pending\n" +
+			"ciPassLabel: loop/merge-done\n" + // OutputLabel, not InputLabel
+			"---\nmerge",
+	})
+	_, err := LoadLoop(dir)
+	if err == nil || !strings.Contains(err.Error(), "ciPassLabel") {
+		t.Fatalf("expected ciPassLabel-not-inputLabel error, got: %v", err)
+	}
+}
+
+// A ciPassLabel that names this prompt's own InputLabel (the merge prompt
+// re-triggering itself) loads cleanly.
+func TestLoadLoopCIPassLabelOwnInputLabel(t *testing.T) {
+	dir := writeLoop(t, validCfg, map[string]string{
+		"merge.md": "---\n" +
+			"inputLabel: loop/merge\n" +
+			"inProcessLabel: loop/merge-in-process\n" +
+			"outputLabel: loop/merge-done\n" +
+			"ciGateLabel: loop/merge-ci-pending\n" +
+			"ciPassLabel: loop/merge\n" +
+			"---\nmerge",
+	})
+	if _, err := LoadLoop(dir); err != nil {
+		t.Fatalf("LoadLoop: %v", err)
+	}
+}
+
 // A route target that lands on another prompt's ciGateLabel is rejected: it
 // would jam the issue into a holding state with no live agent.
 func TestLoadLoopRouteToCIGateLabelFails(t *testing.T) {

@@ -99,6 +99,17 @@ type Prompt struct {
 	// DefaultMaxCIFixes. Zero disables CI-fix retry entirely.
 	MaxCIFixes int
 
+	// CIPassLabel changes where the issue goes when CI on the agent's PR
+	// passes. Empty (the default) keeps today's behaviour: the issue
+	// advances to OutputLabel and the per-issue clone + session are torn
+	// down. When set (must be an InputLabel of some prompt in this loop,
+	// typically this prompt itself), the issue moves to CIPassLabel and
+	// the per-issue clone + session are preserved so the agent can be
+	// re-run for a follow-up action (e.g. the merge prompt rebases /
+	// fixes CI in one tick, then on CI pass re-runs to perform the
+	// actual merge). Only consulted when CIGateLabel is set.
+	CIPassLabel string
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -120,6 +131,7 @@ type frontMatter struct {
 	MaxRestarts    *int              `yaml:"maxRestarts"`
 	CIGateLabel    string            `yaml:"ciGateLabel"`
 	MaxCIFixes     *int              `yaml:"maxCIFixes"`
+	CIPassLabel    string            `yaml:"ciPassLabel"`
 	Routes         map[string]string `yaml:"routes"`
 	Default        string            `yaml:"default"`
 }
@@ -162,6 +174,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		MaxRestarts:    DefaultMaxRestarts,
 		CIGateLabel:    fm.CIGateLabel,
 		MaxCIFixes:     DefaultMaxCIFixes,
+		CIPassLabel:    fm.CIPassLabel,
 		Routes:         fm.Routes,
 		Body:           strings.TrimSpace(string(body)),
 	}
@@ -235,6 +248,14 @@ func (p *Prompt) validate() error {
 			if p.CIGateLabel == l.val {
 				return fmt.Errorf("ciGateLabel %q must differ from %s", p.CIGateLabel, l.kind)
 			}
+		}
+	}
+	if p.CIPassLabel != "" {
+		if p.CIGateLabel == "" {
+			return fmt.Errorf("ciPassLabel %q requires ciGateLabel to be set", p.CIPassLabel)
+		}
+		if !strings.HasPrefix(p.CIPassLabel, LabelNamespace) {
+			return fmt.Errorf("ciPassLabel %q must be in the %q namespace", p.CIPassLabel, LabelNamespace)
 		}
 	}
 	if p.Body == "" {

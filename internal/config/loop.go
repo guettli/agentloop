@@ -113,10 +113,12 @@ func (l *Loop) validate() error {
 	// Build the sets of valid / forbidden route targets.
 	type holding struct{ owner, kind string }
 	validTargets := map[string]bool{SupervisorLabel: true}
+	inputLabels := map[string]bool{}
 	processing := map[string]holding{} // holding-state label -> {prompt, kind}
 	for _, p := range l.Prompts {
 		validTargets[p.InputLabel] = true
 		validTargets[p.OutputLabel] = true
+		inputLabels[p.InputLabel] = true
 		processing[p.InProcessLabel] = holding{owner: p.Name, kind: "inProcessLabel"}
 		if p.CIGateLabel != "" {
 			processing[p.CIGateLabel] = holding{owner: p.Name, kind: "ciGateLabel"}
@@ -132,6 +134,13 @@ func (l *Loop) validate() error {
 				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this loop (and is not %q)",
 					p.Name, token, target, SupervisorLabel)
 			}
+		}
+		// ciPassLabel must name an InputLabel of some prompt in this loop:
+		// moving to an OutputLabel would not re-trigger anything, and a
+		// processing label would jam the issue without a live agent.
+		if p.CIPassLabel != "" && !inputLabels[p.CIPassLabel] {
+			return fmt.Errorf("prompt %s: ciPassLabel %q must name an inputLabel of some prompt in this loop",
+				p.Name, p.CIPassLabel)
 		}
 	}
 	return nil
