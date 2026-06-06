@@ -993,6 +993,13 @@ func TestRunPreservesNonLoopLabelsWhenAutoResolving(t *testing.T) {
 // lock.IsHeldLive will report as live (its cmdline contains "sleep"). Using a
 // real process lets reconcile's best-effort SIGTERM target it instead of the
 // test process (which lock.Self would point at).
+//
+// cmd.Start returns once execve has succeeded, but on a loaded kernel
+// /proc/<pid>/cmdline can be briefly empty before the new mm's arg_start /
+// arg_end are observable to a /proc reader. lock.Live treats an empty cmdline
+// as "not live", so callers that immediately rely on liveness (e.g.
+// listLiveLocks) would flake. Poll until the precondition the tests assume
+// actually holds, with a bounded deadline and a self-diagnosing failure.
 func liveProc(t *testing.T) lock.Info {
 	t.Helper()
 	cmd := exec.Command("sleep", "60")
@@ -1003,7 +1010,16 @@ func liveProc(t *testing.T) lock.Info {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
-	return lock.Info{PID: cmd.Process.Pid, Match: "sleep"}
+	info := lock.Info{PID: cmd.Process.Pid, Match: "sleep"}
+	deadline := time.Now().Add(2 * time.Second)
+	for !lock.Live(info) {
+		if time.Now().After(deadline) {
+			b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", info.PID))
+			t.Fatalf("liveProc: pid %d not live after 2s; cmdline=%q", info.PID, b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return info
 }
 
 // TestReconcileFlagsOrphanWhenLabelRemoved: a live agent lock whose issue lost
