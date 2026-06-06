@@ -79,6 +79,7 @@ func newRootCmd() *cobra.Command {
 		newStatusCmd(),
 		newServeCmd(),
 		newCronCmd(),
+		newValidateCmd(),
 		newPasskeyCmd(),
 		newGitCredentialCmd(),
 	)
@@ -176,6 +177,16 @@ func runAll(ctx context.Context, loopDir, dataDir string) error {
 
 	configs, err := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
 	if err != nil {
+		return err
+	}
+
+	// Validate every loop's config (config.yaml + prompts + acpx-config) before
+	// dispatching any agent work. A typo in front-matter that the strict YAML
+	// decoder rejects would otherwise be discovered only inside the per-loop
+	// goroutine, once per tick, every tick — see issue #56 for the
+	// processingLabel-vs-inProcessLabel incident that motivated the upfront
+	// check.
+	if err := validateLoops(configs); err != nil {
 		return err
 	}
 
