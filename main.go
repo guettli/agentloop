@@ -11,7 +11,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -20,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
@@ -32,61 +33,70 @@ import (
 // globalLockFile is the lock ensuring only one agentloop runs at a time.
 const globalLockFile = "agentloop.lock"
 
+// dataDirFlagHelp is the trailing default-clause shown in --loop-data flag help.
+// Kept short so flag usage lines stay readable.
+const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the loop dir's parent)"
+
 func main() {
 	log.SetFlags(0)
 
-	if len(os.Args) > 1 && os.Args[1] == "init" {
-		if err := runInit(os.Args[2:]); err != nil {
-			log.Fatalf("agentloop init: %v", err)
-		}
-		return
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if len(os.Args) > 1 && os.Args[1] == "status" {
-		if err := runStatus(os.Args[2:]); err != nil {
-			log.Fatalf("agentloop status: %v", err)
-		}
-		return
-	}
-
-	if len(os.Args) > 1 && os.Args[1] == "serve" {
-		if err := runServe(os.Args[2:]); err != nil {
-			log.Fatalf("agentloop serve: %v", err)
-		}
-		return
-	}
-
-	if len(os.Args) > 1 && os.Args[1] == "passkey" {
-		if err := runPasskey(os.Args[2:]); err != nil {
-			log.Fatalf("agentloop passkey: %v", err)
-		}
-		return
-	}
-
-	if len(os.Args) > 1 && os.Args[1] == "cron" {
-		if err := runCron(os.Args[2:]); err != nil {
-			// Error already logged to the log file by runCron.
-			os.Exit(1)
-		}
-		return
-	}
-
-	// git credential-helper protocol: git invokes us as
-	// "agentloop git-credential <get|store|erase>". Resolve the token from the
-	// same source as forge (see internal/gitcred). Keep output to stdout clean.
-	if len(os.Args) > 1 && os.Args[1] == "git-credential" {
-		op := ""
-		if len(os.Args) > 2 {
-			op = os.Args[2]
-		}
-		if err := gitcred.Run(op, os.Stdin, os.Stdout); err != nil {
-			log.Fatalf("agentloop git-credential: %v", err)
-		}
-		return
-	}
-
-	if err := run(); err != nil {
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		log.Fatalf("agentloop: %v", err)
+	}
+}
+
+// newRootCmd returns the top-level "agentloop" command. With no subcommand it
+// runs one tick (the same behaviour the cron job uses), so existing scheduled
+// invocations keep working unchanged.
+func newRootCmd() *cobra.Command {
+	var loopDir, dataDir string
+	cmd := &cobra.Command{
+		Use:   "agentloop",
+		Short: "Run agents on issues",
+		// Cobra would otherwise print the usage block and a duplicate "Error:"
+		// line for every RunE failure. main()'s log.Fatalf already reports the
+		// error, and most failures are not usage errors.
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			if err != nil {
+				return err
+			}
+			return runAll(cmd.Context(), loopDir, resolvedData)
+		},
+	}
+	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
+
+	cmd.AddCommand(
+		newInitCmd(),
+		newStatusCmd(),
+		newServeCmd(),
+		newCronCmd(),
+		newPasskeyCmd(),
+		newGitCredentialCmd(),
+	)
+	return cmd
+}
+
+// newGitCredentialCmd implements the git credential-helper protocol. Git
+// invokes us as "agentloop git-credential <get|store|erase>" via the
+// credential.helper value installed by helperCmd().
+func newGitCredentialCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:           "git-credential <get|store|erase>",
+		Short:         "Git credential helper (invoked by git, not by users)",
+		Args:          cobra.ExactArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return gitcred.Run(args[0], os.Stdin, os.Stdout)
+		},
 	}
 }
 
@@ -102,26 +112,6 @@ func helperCmd() string {
 	}
 	return "!'" + exe + "' git-credential"
 }
-
-func run() error {
-	loopDir := flag.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := flag.String("loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
-	flag.Parse()
-
-	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
-	if err != nil {
-		return err
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	return runAll(ctx, *loopDir, resolvedData)
-}
-
-// dataDirFlagHelp is the trailing default-clause shown in -loop-data flag help.
-// Kept short so flag usage lines stay readable.
-const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the loop dir's parent)"
 
 // resolveDataDir returns the runtime data dir to use. An explicit dataDir is
 // returned as-is; an empty dataDir is derived from loopDir via defaultDataDir.
@@ -151,11 +141,11 @@ func defaultDataDir(loopDir string) (string, error) {
 	parent := filepath.Dir(abs)
 	sep := string(filepath.Separator)
 	if parent == home {
-		return "", fmt.Errorf("cannot derive data dir: loop dir %q sits directly in $HOME; pass -loop-data explicitly", loopDir)
+		return "", fmt.Errorf("cannot derive data dir: loop dir %q sits directly in $HOME; pass --loop-data explicitly", loopDir)
 	}
 	prefix := home + sep
 	if !strings.HasPrefix(parent, prefix) {
-		return "", fmt.Errorf("cannot derive data dir: loop dir %q is not under $HOME (%q); pass -loop-data explicitly", loopDir, home)
+		return "", fmt.Errorf("cannot derive data dir: loop dir %q is not under $HOME (%q); pass --loop-data explicitly", loopDir, home)
 	}
 	name := strings.ReplaceAll(parent[len(prefix):], sep, "_")
 	cache := os.Getenv("XDG_CACHE_HOME")
