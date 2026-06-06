@@ -160,6 +160,12 @@ agent's final output (markdown) as a comment to the issue and move it to the Out
 InProcessLabel, add the OutputLabel). If it failed, remove the InProcessLabel and add
 `NeedSupervisor` instead.
 
+Prompts that set `updateIssueBody: true` in front-matter (the built-in `plan` prompt does) deliver
+the agent's final output by rewriting a delimited section of the **issue body** instead of posting a
+comment. The section is wrapped in `<!-- agentloop:<prompt-name> -->` / `<!-- /agentloop:<prompt-name> -->`
+markers, so re-triggering the prompt replaces the previous output in place rather than stacking a
+second comment under the first. Text outside the markers is preserved verbatim.
+
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
 prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
 is only the comment.
@@ -337,8 +343,10 @@ Three prompts in one repo, each with its own label triple:
 | code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
 | merge  | `loop/merge`  | `loop/merge-in-process`  | `loop/merge-done` | 1 (one merge at a time) |
 
-A human adds `loop/plan` to an issue. agentloop runs the plan agent → posts the plan as a comment →
-moves the issue to `loop/plan-done`. A human reviews the plan, then adds `loop/code` to the same
+A human adds `loop/plan` to an issue. agentloop runs the plan agent → splices the plan into the
+issue body between `<!-- agentloop:plan -->` markers (re-triggering replaces the section instead of
+stacking a new comment) → moves the issue to `loop/plan-done`. A human reviews the plan, then adds
+`loop/code` to the same
 issue (moving it out of `loop/plan-done`). agentloop runs the code agent, which opens a PR. The
 code prompt declares `routes: { merge: loop/merge }` and the default code prompt instructs the
 agent to emit `<!-- loop-route: merge -->`, so the issue moves to `loop/merge`. The merge agent

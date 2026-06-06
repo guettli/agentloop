@@ -150,6 +150,15 @@ func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) 
 	return nil
 }
 
+func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string) error {
+	is, ok := f.issues[number]
+	if !ok {
+		return forges.ErrNotFound
+	}
+	is.Body = body
+	return nil
+}
+
 func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
 	return f.prsByPrefix[prefix], nil
 }
@@ -1751,6 +1760,148 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	}
 	if v, ok, _ := r.store(1).Get(sessionKey); !ok || v == "" {
 		t.Fatal("sessionKey should survive CI pass with CIPassLabel")
+	}
+}
+
+// TestSpliceManagedSection covers the body-edit primitive that powers the
+// plan prompt's UpdateIssueBody mode: marker absent => appended; marker
+// present => section replaced; maintainer text outside the markers is
+// preserved verbatim.
+func TestSpliceManagedSection(t *testing.T) {
+	const marker = "agentloop:plan"
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	t.Run("marker absent is appended", func(t *testing.T) {
+		body := "Original request from the maintainer.\n"
+		got := spliceManagedSection(body, marker, "first plan")
+		want := "Original request from the maintainer.\n\n" + openTag + "\nfirst plan\n" + closeTag + "\n"
+		if got != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("marker present is replaced", func(t *testing.T) {
+		body := "Original.\n\n" + openTag + "\nold plan\n" + closeTag + "\n"
+		got := spliceManagedSection(body, marker, "new plan")
+		want := "Original.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n"
+		if got != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("text outside markers is preserved", func(t *testing.T) {
+		body := "Top text.\n\n" + openTag + "\nold plan\n" + closeTag + "\n\nBottom text.\n"
+		got := spliceManagedSection(body, marker, "new plan")
+		want := "Top text.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n\nBottom text.\n"
+		if got != want {
+			t.Fatalf("text outside markers should be untouched\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("empty body becomes one section", func(t *testing.T) {
+		got := spliceManagedSection("", marker, "first plan")
+		want := openTag + "\nfirst plan\n" + closeTag + "\n"
+		if got != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("unterminated marker is appended, not spliced", func(t *testing.T) {
+		// Opening marker present, closing missing: we cannot tell where the
+		// previous section ended, so appending a fresh one is safer than
+		// guessing — guessing would silently truncate maintainer text below.
+		body := "Top.\n\n" + openTag + "\nbroken section, no close\nSome trailing prose.\n"
+		got := spliceManagedSection(body, marker, "new plan")
+		// The original (malformed) section is left in place; the new section
+		// is appended cleanly. No data lost.
+		if !strings.Contains(got, "broken section, no close") {
+			t.Fatalf("malformed section should not be discarded, got:\n%q", got)
+		}
+		if !strings.Contains(got, "\n"+openTag+"\nnew plan\n"+closeTag+"\n") {
+			t.Fatalf("expected appended section in:\n%q", got)
+		}
+	})
+}
+
+// TestRunFinishUpdatesBodyForPlanPrompt: when the plan prompt's
+// UpdateIssueBody is true, a successful run rewrites the issue body
+// in-place between the agentloop:plan markers instead of posting a
+// comment. The next plan run with a different result replaces the
+// previous section rather than stacking a new comment.
+func TestRunFinishUpdatesBodyForPlanPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	// Replace the bare "B" placeholder add() inserts with realistic
+	// maintainer prose so the splice has something to preserve.
+	f.issues[1].Body = "Original request from the maintainer.\n"
+
+	r := newRunner(t, f, "")
+	planP := planPrompt()
+	planP.UpdateIssueBody = true
+	r.Loop.Prompts = []*config.Prompt{planP}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first plan"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("UpdateIssueBody mode should not post a comment, got %v", f.comments[1])
+	}
+	body := f.issues[1].Body
+	if !strings.Contains(body, "Original request from the maintainer.") {
+		t.Fatalf("maintainer text must be preserved, body=%q", body)
+	}
+	if !strings.Contains(body, "<!-- agentloop:plan -->\nfirst plan\n<!-- /agentloop:plan -->") {
+		t.Fatalf("plan section missing from body=%q", body)
+	}
+
+	// Re-trigger: maintainer puts loop/plan back on the issue, the agent
+	// runs again and emits a different plan. The body section must be
+	// replaced — not appended a second time.
+	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process"})
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir2, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2 := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second plan"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir2, agent.OutputFile), []byte(out2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (re-trigger): %v", err)
+	}
+
+	body = f.issues[1].Body
+	if strings.Contains(body, "first plan") {
+		t.Fatalf("re-run should have replaced the previous plan, body=%q", body)
+	}
+	if !strings.Contains(body, "<!-- agentloop:plan -->\nsecond plan\n<!-- /agentloop:plan -->") {
+		t.Fatalf("re-run plan missing from body=%q", body)
+	}
+	// And still no comments — that is the whole point of the change.
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("re-run must not post a comment, got %v", f.comments[1])
 	}
 }
 
