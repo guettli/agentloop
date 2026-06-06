@@ -1,0 +1,6 @@
+# This is a multi-stage build: only the compiled binary leaves the build
+# stage (COPY --from=build), so nothing in the build context can leak into
+# the final image. These two entries exist solely to keep the context small
+# and the `COPY . .` layer cache stable — everything else is tiny and harmless.
+.git
+node_modules

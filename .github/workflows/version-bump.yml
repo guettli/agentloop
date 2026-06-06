@@ -1,6 +1,7 @@
-# On every push to main, create the next vMAJOR.MINOR.(PATCH+1) tag.
-# Versions start at v0.0.0 and bump patch on each commit; no GitHub Release
-# is created (tags are the source of truth for the Go module).
+# On every push to main, create the next vMAJOR.MINOR.(PATCH+1) tag and
+# publish a matching container image to ghcr.io. Versions start at v0.0.0
+# and bump patch on each commit; no GitHub Release is created (tags are the
+# source of truth for the Go module).
 name: Version bump
 
 on:
@@ -9,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 # Never drop a bump: if two pushes land back-to-back, queue them so each
 # gets its own tag.
@@ -20,6 +22,9 @@ jobs:
   bump:
     name: bump patch tag
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.next.outputs.next }}
+      skip: ${{ steps.guard.outputs.skip }}
     defaults:
       run:
         shell: bash
@@ -78,3 +83,56 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$NEXT" -m "auto patch bump from $LATEST" "$GITHUB_SHA"
           git push origin "$NEXT"
+
+  image:
+    name: build and push container image
+    needs: bump
+    if: needs.bump.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Image names must be lower-case; github.repository may be mixed case.
+      - name: compute image reference
+        id: image
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          name="ghcr.io/${REPO,,}"
+          {
+            echo "name=$name"
+            echo "tags=$name:$TAG,$name:latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          # Links the published package to this repo (and inherits its
+          # visibility) in the GHCR Packages UI.
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          # Reuse layers across runs so back-to-back patch bumps don't
+          # rebuild the Go deps / apt / pnpm layers from scratch.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
