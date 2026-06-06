@@ -200,6 +200,13 @@ A clean failure (the agent emitted an error message, or finished with a non-succ
 escalate immediately. Runs started before this feature have no persisted session and also escalate
 on a crash (acpx has no session to resume).
 
+Before every resumed launch agentloop refreshes the local branch with upstream changes (via
+[`sync-branch`](https://github.com/guettli/sync-branch)): `git fetch origin` followed by merging
+`origin/<branch>` and the repository's base branch (typically `origin/main`) into the working copy.
+This way the resumed agent picks up commits that landed while it was paused, instead of fixing code
+that has already moved on. A merge conflict needs a human, so a sync failure escalates the issue to
+`NeedSupervisor` without burning a restart slot.
+
 ## CI gate: hold a successful run until CI passes
 
 A coding prompt may declare a `ciGateLabel` in its front-matter (e.g. `loop/code-ci-pending`). When

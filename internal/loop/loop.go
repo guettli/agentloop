@@ -79,9 +79,24 @@ type Runner struct {
 	CrashWatch time.Duration
 	CrashPoll  time.Duration
 
+	// SyncBranch refreshes the local branch in a clone with upstream changes
+	// before a resumed acpx session is dispatched (process-crash restart and
+	// CI-fix relaunch). nil means clone.SyncBranch — tests inject a no-op.
+	SyncBranch func(ctx context.Context, dir string) error
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
+}
+
+// syncBranch resolves the configured SyncBranch hook, defaulting to the real
+// clone.SyncBranch when none is set so production code does not have to wire
+// it explicitly.
+func (r *Runner) syncBranch(ctx context.Context, dir string) error {
+	if r.SyncBranch != nil {
+		return r.SyncBranch(ctx, dir)
+	}
+	return clone.SyncBranch(ctx, dir)
 }
 
 // Run executes the loop once: ensure labels exist, then for each prompt finish
@@ -665,6 +680,15 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		return false, nil
 	}
 
+	// Refresh the local branch before resuming so the agent picks up commits
+	// that landed on the base branch while it was paused. A sync failure
+	// (typically a merge conflict on the agent's branch) needs a human, so
+	// escalate instead of resuming on a stale or conflicted tree.
+	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
+		return true, r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: cannot resume acpx session — syncing the local branch failed: %v", err))
+	}
+
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return false, err
@@ -904,6 +928,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	if !ok {
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI failed on PR #%d; per-issue start rate-limit exhausted.", pr.Number))
+	}
+
+	// Refresh the PR branch before resuming so the CI-fix agent sees any
+	// commits that landed on the base branch while CI was running. A merge
+	// conflict here needs human resolution, so escalate instead of resuming.
+	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: CI failed on PR #%d but syncing the local branch failed: %v", pr.Number, err))
 	}
 
 	runDir, err := st.CreateRun(r.now())
