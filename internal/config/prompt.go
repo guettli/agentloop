@@ -48,6 +48,13 @@ const DefaultMaxRestarts = 3
 // retry entirely (a single failure goes straight to NeedSupervisor).
 const DefaultMaxCIFixes = 3
 
+// DefaultMaxIssueUpdates caps how many times the loop runner may resume the
+// same acpx session to react to an issue update (title/body/allowlisted
+// comment changed between the agent's start and its finish). Zero disables
+// the diff check entirely, so a successful run transitions to OutputLabel
+// without inspecting the current issue state.
+const DefaultMaxIssueUpdates = 3
+
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
 type Prompt struct {
@@ -99,6 +106,14 @@ type Prompt struct {
 	// DefaultMaxCIFixes. Zero disables CI-fix retry entirely.
 	MaxCIFixes int
 
+	// MaxIssueUpdates caps how many times the loop runner may resume the
+	// same acpx session to react to a user updating the issue
+	// (title/body/allowlisted comment changed between the agent's start
+	// and its finish). Defaults to DefaultMaxIssueUpdates. Zero disables
+	// the diff check entirely — a successful run then transitions to
+	// OutputLabel without inspecting the current issue state.
+	MaxIssueUpdates int
+
 	// CIPassLabel changes where the issue goes when CI on the agent's PR
 	// passes. Empty (the default) keeps today's behaviour: the issue
 	// advances to OutputLabel and the per-issue clone + session are torn
@@ -139,6 +154,7 @@ type frontMatter struct {
 	MaxRestarts     *int              `yaml:"maxRestarts"`
 	CIGateLabel     string            `yaml:"ciGateLabel"`
 	MaxCIFixes      *int              `yaml:"maxCIFixes"`
+	MaxIssueUpdates *int              `yaml:"maxIssueUpdates"`
 	CIPassLabel     string            `yaml:"ciPassLabel"`
 	Routes          map[string]string `yaml:"routes"`
 	UpdateIssueBody *bool             `yaml:"updateIssueBody"`
@@ -172,20 +188,21 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 
 	p := &Prompt{
-		Name:           name,
-		Path:           pathLabel,
-		InputLabel:     fm.InputLabel,
-		InProcessLabel: fm.InProcessLabel,
-		OutputLabel:    fm.OutputLabel,
-		OpenOnly:       true,
-		Concurrency:    DefaultConcurrency,
-		Timeout:        DefaultTimeout,
-		MaxRestarts:    DefaultMaxRestarts,
-		CIGateLabel:    fm.CIGateLabel,
-		MaxCIFixes:     DefaultMaxCIFixes,
-		CIPassLabel:    fm.CIPassLabel,
-		Routes:         fm.Routes,
-		Body:           strings.TrimSpace(string(body)),
+		Name:            name,
+		Path:            pathLabel,
+		InputLabel:      fm.InputLabel,
+		InProcessLabel:  fm.InProcessLabel,
+		OutputLabel:     fm.OutputLabel,
+		OpenOnly:        true,
+		Concurrency:     DefaultConcurrency,
+		Timeout:         DefaultTimeout,
+		MaxRestarts:     DefaultMaxRestarts,
+		CIGateLabel:     fm.CIGateLabel,
+		MaxCIFixes:      DefaultMaxCIFixes,
+		MaxIssueUpdates: DefaultMaxIssueUpdates,
+		CIPassLabel:     fm.CIPassLabel,
+		Routes:          fm.Routes,
+		Body:            strings.TrimSpace(string(body)),
 	}
 	if fm.UpdateIssueBody != nil {
 		p.UpdateIssueBody = *fm.UpdateIssueBody
@@ -208,6 +225,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.MaxCIFixes != nil {
 		p.MaxCIFixes = *fm.MaxCIFixes
+	}
+	if fm.MaxIssueUpdates != nil {
+		p.MaxIssueUpdates = *fm.MaxIssueUpdates
 	}
 
 	if err := applyDefault(p, &fm, pathLabel); err != nil {
@@ -247,6 +267,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxCIFixes < 0 {
 		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)
+	}
+	if p.MaxIssueUpdates < 0 {
+		return fmt.Errorf("maxIssueUpdates must be >= 0, got %d", p.MaxIssueUpdates)
 	}
 	if p.CIGateLabel != "" {
 		if !strings.HasPrefix(p.CIGateLabel, LabelNamespace) {

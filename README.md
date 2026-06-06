@@ -223,6 +223,47 @@ This way the resumed agent picks up commits that landed while it was paused, ins
 that has already moved on. A merge conflict needs a human, so a sync failure escalates the issue to
 `NeedSupervisor` without burning a restart slot.
 
+## Pre-OutputLabel diff check: react to user updates mid-run
+
+A user may edit the issue (title, body, or a follow-up comment) while the agent is working — and
+without this check the agent's answer would be silently posted against stale input. So before
+moving an issue to its `OutputLabel`, agentloop compares the issue's current state against a
+snapshot it captured at agent start:
+
+- **At start time**: `startOne` persists a snapshot
+  (`loop-data/REPO/issues/NNNN.meta/snapshot.json`) containing the issue's title, body and the
+  list of comments authored by allowlisted users. Comments by non-allowlisted users (bots,
+  strangers) are filtered out — the trust boundary stays at the issue-author allowlist, same as
+  for selecting which issues are processed at all.
+- **At finish time**: `finishOne` re-captures the same snapshot and computes a diff. If the diff
+  is empty (the user did not touch the issue), the transition to `OutputLabel` proceeds normally.
+  If the diff is non-empty, the same acpx session is resumed with a follow-up prompt that
+  includes the diff and asks the agent to either adapt its previous answer or re-emit it as-is.
+  The issue stays in `InProcessLabel` until the resumed run finishes — and that finish goes
+  through the same check, so multiple updates are caught in turn.
+
+The check is bounded by:
+
+- `maxIssueUpdates` (per-prompt front-matter, default 3). Once exceeded, the issue falls through
+  to `OutputLabel` even though a late update was observed — the alternative (escalating to
+  `NeedSupervisor`) would let one repeat editor wedge an otherwise-good answer. Set to `0` to
+  disable the check entirely.
+- The per-issue rate-limit (10 starts/hour) — every resume counts as a start, so a tight
+  edit/resume loop is naturally throttled.
+- `syncBranch` runs before each resume (same as the crash-restart path), so the resumed agent
+  sees commits that landed while it was working. A sync failure escalates to `NeedSupervisor`.
+
+The check applies only to the default `OutputLabel` transition. An agent that emitted a route
+marker (e.g. the `code` prompt's `<!-- loop-route: merge -->`) has explicitly signalled "I'm
+done, hand off to the next prompt"; the next prompt re-reads the issue from scratch, so a fresh
+diff check there would be redundant. Similarly, the CI-gate path's CI-pass transition runs in
+`pollCIGateOne` and currently bypasses this check; CI-gated prompts get the snapshot capture
+and cleanup but not the diff resume.
+
+The update-attempt counter (`issueUpdateAttemptsKey` in the per-issue meta) is independent of
+the process-crash budget (`maxRestarts`) and the CI-fix budget (`maxCIFixes`) — the three
+failure modes count different things and do not deplete each other.
+
 ## CI gate: hold a successful run until CI passes
 
 A coding prompt may declare a `ciGateLabel` in its front-matter (e.g. `loop/code-ci-pending`). When
@@ -669,6 +710,7 @@ Keys:
 - `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
+- `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 
 ## Inspecting state: `agentloop status`
 

@@ -74,6 +74,11 @@ type Tracker interface {
 	// rewrite a delimited section in-place instead of piling up comments.
 	UpdateIssueBody(ctx context.Context, number int, body string) error
 
+	// ListIssueComments returns every comment on the issue in
+	// chronological order. The loop uses it to detect user updates
+	// posted while the agent was working (see internal/loop/snapshot.go).
+	ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error)
+
 	// FindPRByBranchPrefix returns the first open PR whose head branch
 	// starts with prefix, with HeadSHA resolved. It returns (nil, nil) when
 	// no such PR exists yet (the agent may still be opening it). The prefix
@@ -225,6 +230,10 @@ func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) e
 		Body: &body,
 	})
 	return err
+}
+
+func (c *Client) ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error) {
+	return c.f.Issues().ListComments(ctx, c.owner, c.repo, number)
 }
 
 // FindPRByBranchPrefix walks open PRs and returns the first one whose head
