@@ -53,6 +53,10 @@ type tickStats struct {
 	ciPassed     int
 	ciFailed     int
 	ciRelaunched int
+
+	// supervisorNotified counts NeedSupervisor issues for which a notification
+	// was sent this tick (deduped against supervisorNotifiedKey).
+	supervisorNotified int
 }
 
 func newTickStats() *tickStats {
@@ -77,9 +81,9 @@ func (s *tickStats) log(loopName string) {
 
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
-			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d",
+			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
-		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched)
+		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified)
 
 	log.Println(b.String())
 }
