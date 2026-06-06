@@ -25,6 +25,7 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -58,6 +59,11 @@ type Runner struct {
 	Loop    *config.Loop
 	Acpx    *agent.Config
 	Tracker tracker.Tracker
+
+	// Notifier fans a supervisor escalation out to every configured channel
+	// (see internal/notify). nil disables notifications — equivalent to an
+	// empty SupervisorNotifyURLs list, used by tests that don't care.
+	Notifier notify.Notifier
 
 	// IssuesDir is loops/REPO-NAME/issues.
 	IssuesDir string
@@ -158,6 +164,12 @@ func (r *Runner) Run(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("prompt %s poll-ci: %w", p.Name, err))
 			}
 		}
+	}
+	// Notify supervisors after every prompt has been processed so this tick's
+	// own escalations (fail, watchdog, multi-loop quarantine) are caught in the
+	// same query as manually-applied labels.
+	if err := r.notifySupervisor(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
 	}
 	return errors.Join(errs...)
 }

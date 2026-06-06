@@ -198,6 +198,36 @@ defaultPrompts: false
 	}
 }
 
+func TestSupervisorNotifyURLsParsed(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+supervisorNotifyURLs:
+  - smtp://user:pass@smtp.example.com:587/?from=a@example.com&to=b@example.com
+  - generic://example.com/hook
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(c.SupervisorNotifyURLs) != 2 {
+		t.Fatalf("SupervisorNotifyURLs = %v", c.SupervisorNotifyURLs)
+	}
+}
+
+func TestSupervisorNotifyURLsInvalidFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+supervisorNotifyURLs:
+  - not-a-url
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "supervisorNotifyURLs") {
+		t.Fatalf("expected supervisorNotifyURLs validation error, got: %v", err)
+	}
+}
+
 func TestEmptyUsernameFails(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop

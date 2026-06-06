@@ -1,0 +1,182 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// recordedNotifier captures every Notify call so tests can assert on what was
+// sent without exercising any network code.
+type recordedNotifier struct {
+	mu    sync.Mutex
+	calls []notifyCall
+	// err, when set, is returned by Notify; used to model a notification
+	// outage so we can assert the dedupe key is not written on failure.
+	err error
+}
+
+type notifyCall struct {
+	title, body string
+}
+
+func (n *recordedNotifier) Notify(_ context.Context, title, body string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.calls = append(n.calls, notifyCall{title: title, body: body})
+	return n.err
+}
+
+func (n *recordedNotifier) snapshot() []notifyCall {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]notifyCall, len(n.calls))
+	copy(out, n.calls)
+	return out
+}
+
+// A failed run quarantined by agentloop must trigger exactly one supervisor
+// notification, naming the issue. The dedupe key prevents a second
+// notification on the next tick.
+func TestRunNotifiesSupervisorOnFailure(t *testing.T) {
+	f := newFake()
+	// quarantine path: two loop/* labels means resolveMultiLoop escalates the
+	// issue without needing any agent run setup.
+	f.add(7, "guettli", "open", "loop/plan", "loop/plan-in-process")
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	calls := n.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("Notify call count = %d, want 1; calls=%+v", len(calls), calls)
+	}
+	if !strings.Contains(calls[0].title, "#7") {
+		t.Errorf("title %q should name issue #7", calls[0].title)
+	}
+	if !strings.Contains(calls[0].body, "NeedSupervisor") {
+		t.Errorf("body %q should mention NeedSupervisor", calls[0].body)
+	}
+
+	// Second tick: nothing changes for the issue, so no new notification.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	if got := len(n.snapshot()); got != 1 {
+		t.Fatalf("second tick should not re-notify; got %d total calls", got)
+	}
+}
+
+// A label applied by a human (not by agentloop) still triggers a notification:
+// the runner listens to whatever issues carry SupervisorLabel at tick time.
+func TestRunNotifiesSupervisorOnManualLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := n.snapshot(); len(got) != 1 || !strings.Contains(got[0].body, "#1") {
+		t.Fatalf("manual-label notification = %+v", got)
+	}
+}
+
+// A transient notify failure must not write the dedupe key: the next tick
+// retries the send. This is what keeps a five-minute SMTP outage from silently
+// dropping the only escalation notice.
+func TestRunNotifyFailureIsRetried(t *testing.T) {
+	captureLog(t)
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	n := &recordedNotifier{err: errors.New("smtp down")}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := len(n.snapshot()); got != 1 {
+		t.Fatalf("first tick Notify count = %d, want 1", got)
+	}
+	// The dedupe key must NOT be written when Notify failed.
+	if _, ok, _ := r.store(1).Get(supervisorNotifiedKey); ok {
+		t.Fatalf("dedupe key should not be written after a notify failure")
+	}
+
+	// Recover and re-run: a second Notify call happens (the retry).
+	n.err = nil
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	if got := len(n.snapshot()); got != 2 {
+		t.Fatalf("second tick should retry; total Notify count = %d", got)
+	}
+	if _, ok, _ := r.store(1).Get(supervisorNotifiedKey); !ok {
+		t.Fatalf("dedupe key should be written after a successful retry")
+	}
+}
+
+// Re-entering SupervisorLabel after a human cleared it must trigger a fresh
+// notification — the dedupe key is cleared as soon as the issue leaves the
+// label.
+func TestRunReNotifiesAfterSupervisorCleared(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := len(n.snapshot()); got != 1 {
+		t.Fatalf("first notify count = %d, want 1", got)
+	}
+
+	// Simulate a human clearing the label.
+	if err := f.SetLabels(context.Background(), 1, []string{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (no-label): %v", err)
+	}
+	if got := len(n.snapshot()); got != 1 {
+		t.Fatalf("notify count should stay 1 while label is absent, got %d", got)
+	}
+	if _, ok, _ := r.store(1).Get(supervisorNotifiedKey); ok {
+		t.Fatalf("dedupe key should be cleared once issue leaves SupervisorLabel")
+	}
+
+	// Now the label comes back (e.g. another fail later): notify again.
+	if err := f.SetLabels(context.Background(), 1, []string{SupervisorLabel}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (re-flagged): %v", err)
+	}
+	if got := len(n.snapshot()); got != 2 {
+		t.Fatalf("re-flagged issue should notify again, got %d total calls", got)
+	}
+}
+
+// A nil Notifier disables the feature entirely — no SupervisorLabel queries,
+// no errors, no log noise. Tests that don't care about notifications can keep
+// the field unset.
+func TestRunNilNotifierIsNoop(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	r := newRunner(t, f, "")
+	// Notifier left nil.
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

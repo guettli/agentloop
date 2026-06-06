@@ -27,6 +27,7 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -220,10 +221,15 @@ func runLoop(ctx context.Context, configDir, dataDir string) error {
 	if err != nil {
 		return err
 	}
+	notifier, err := notify.New(l.Config.SupervisorNotifyURLs)
+	if err != nil {
+		return fmt.Errorf("notifier: %w", err)
+	}
 	r := &loop.Runner{
 		Loop:      l,
 		Acpx:      acpxCfg,
 		Tracker:   tr,
+		Notifier:  notifier,
 		IssuesDir: filepath.Join(dataDir, l.Name, "issues"),
 		HelperCmd: helperCmd(),
 	}

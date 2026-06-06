@@ -48,6 +48,11 @@ loop/REPO-NAME/config.yaml:
   name not already supplied by a user file in `prompts/`. Set to false to
   require every prompt to come from `prompts/` (an empty `prompts/` directory
   then fails to load).
+- `supervisorNotifyURLs` (list of strings, optional). Each entry is a
+  [shoutrrr](https://containrrr.dev/shoutrrr/) URL. When an issue is observed
+  carrying `NeedSupervisor` for the first time (set by agentloop itself OR by a
+  human), each URL is delivered a one-line "issue #N needs supervisor"
+  notification. See "Supervisor notifications" below.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -459,6 +464,43 @@ and set the `NeedSupervisor` label. Issues with `NeedSupervisor` are excluded gl
 config.yaml exclusion labels), so no new agent is started for them until a human intervenes. A human
 re-triggers by moving the issue back to the InputLabel.
 
+# Supervisor notifications
+
+A `NeedSupervisor` label means agentloop has given up on the issue (failed run,
+hung agent, ambiguous label state, …) and a human needs to look at it. Quiet
+escalations are easy to miss, so each loop can fan a one-line message out to
+any number of channels whenever it sees an issue carrying the label that it has
+not announced yet.
+
+Configure under `supervisorNotifyURLs` in `loop/REPO-NAME/config.yaml`:
+
+```yaml
+supervisorNotifyURLs:
+  - smtp://user:pass@smtp.example.com:587/?from=alerts@example.com&to=foo@example.com
+  - telegram://<bot-token>@telegram?chats=@fooUser
+```
+
+Each entry is a [shoutrrr](https://containrrr.dev/shoutrrr/) URL — the URL
+syntax encodes both the channel (mail, Telegram, Slack, Discord, Pushover,
+Gotify, generic webhook, …) and the credentials, so adding a channel needs no
+code change. URLs are parsed on config load; an unparseable URL fails the
+loop at startup.
+
+Behaviour, per tick (after every prompt has been processed):
+
+- agentloop lists every issue currently carrying `NeedSupervisor` — both ones
+  it just escalated itself and ones labelled by a human.
+- For each new one (no `supervisor-notified` meta key set yet), one Notify call
+  is sent that fans out to every configured URL. The key is written **only on
+  successful send**, so a transient mail outage is retried automatically next
+  tick.
+- When a human removes the label (typically by moving the issue back to an
+  `InputLabel`), the meta key is cleared on the next tick so a future
+  escalation triggers a fresh notification.
+
+The notification body names the issue number, title and URL. The tick summary
+gains a `supervisor_notified=<n>` counter for greppability.
+
 # How to create the labels in the forge?
 
 agentloop creates the required issue labels in the forge if they are missing: each prompt's
@@ -584,7 +626,7 @@ Each loop emits a one-line structured summary at the end of every tick — a
 heartbeat that makes `cron.log` greppable:
 
 ```
-tick loop=agentloop input.loop/plan=2 input.loop/code=0 started=1 finished_ok=1 finished_fail=0 orphans=0 hung=0 quarantined=0 auto_cleaned=0
+tick loop=agentloop input.loop/plan=2 input.loop/code=0 started=1 finished_ok=1 finished_fail=0 orphans=0 hung=0 quarantined=0 auto_cleaned=0 supervisor_notified=0
 ```
 
 Keys:
@@ -597,6 +639,7 @@ Keys:
 - `hung`: issues moved to `NeedSupervisor` by the watchdog (run exceeded the prompt's `timeout`).
 - `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
+- `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 
 ## Inspecting state: `agentloop status`
 
