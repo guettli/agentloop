@@ -104,6 +104,115 @@ loop/REPO-NAME/prompts/some-name.md:
   the agent resumes with its prior context. Used by the built-in `merge` prompt so each invocation
   does one thing (rebase / fix / final merge) and exits; see "CI gate" below.
 
+# Glossary
+
+The rest of the README assumes the vocabulary in this section. Capitalised terms
+(InputLabel, NeedSupervisor, …) are defined where they appear in the relevant
+deep-dive section and only cross-referenced here.
+
+- **AgentLoop** — this project. A small Go binary, run periodically from cron,
+  that picks up labelled issues from an issue tracker and launches an agent for
+  each one.
+- **Tick** — one invocation of the `agentloop` binary by cron. Each tick
+  acquires the global lock, runs every loop's reconcile + for-each pass once,
+  and exits. State that needs to outlive a tick lives in
+  `loop-data/REPO-NAME/issues/NNNN.meta/`. The tick summary line (see "Tick
+  summary") is one log line per loop per tick.
+- **Loop** — the config + runtime state for one repository. On disk: one
+  `loop/REPO-NAME/config.yaml` and the matching `loop-data/REPO-NAME/`. Each
+  loop is processed concurrently within a tick.
+- **Forge** (general term) — umbrella name for an issue tracker / git host:
+  GitHub, GitLab, Gitea, Forgejo, Bitbucket. AgentLoop talks to forges to read
+  issues, move labels and post comments.
+- **forge (Go package)** — [`github.com/git-pkgs/forge`](https://github.com/git-pkgs/forge),
+  the library AgentLoop uses to abstract over forges. A single Go interface
+  (`Labels().Create`, `Issues().Update`, `Issues().CreateComment`, …) works
+  across all supported hosts, so the loop code does not branch on forge type.
+- **acpx** — [`github.com/openclaw/acpx`](https://github.com/openclaw/acpx),
+  the CLI AgentLoop launches to talk to an agent. It abstracts over agent
+  providers (Claude, Codex, Gemini, …) behind a uniform `acpx <agent> …`
+  interface, owns the persistent-session store under `~/.acpx/sessions/`, and
+  emits machine-readable JSON-RPC output (`--format json`) that the loop parses
+  after the run finishes.
+- **Agent** — the AI assistant that does the actual work (writes the plan,
+  edits the code, opens the PR). Selected per loop in `acpx-config` and invoked
+  via `acpx <Agent> …`. Each agent run reads only the issue title + body — never
+  comments — so the trust boundary stays at the issue author.
+- **Prompt** — a markdown file under `loop/REPO-NAME/prompts/` (or one of the
+  built-ins embedded in the binary). The body is the instruction sent to the
+  agent; the YAML front-matter declares the prompt's three labels, concurrency,
+  timeout, restart/CI-fix budgets, and routes. The built-in `plan` / `code` /
+  `merge` workflow is shipped in the binary; user files in `prompts/` override
+  or add to it.
+- **Issue** — a tracker issue carrying one `loop/*` label. The label selects
+  which prompt runs; the agent works against the issue's title + body and
+  opens a PR back when the prompt is a coding prompt. One issue maps to at
+  most one prompt at a time (the loop validates `InputLabel` uniqueness).
+- **Session** (acpx session) — a persistent conversation record managed by
+  acpx, stored under `~/.acpx/sessions/<name>`. A session survives across
+  ticks and across crashes of the acpx process: launching `acpx <agent> -s
+  <name>` against an existing session transparently resumes it via
+  `session/resume` or `session/load`. This is how a mid-run crash recovers
+  without losing context.
+- **Issue ↔ session relationship** — one issue has exactly one session for
+  its lifetime. The session name is `agentloop-<repo>-issue-<NNNN>`, stable
+  per issue and unique per (repo, issue). A re-trigger of the same issue,
+  a CI-fix relaunch, and a crash-recovery restart all reuse this one session
+  so the agent keeps its prior context. The session is reset only when an
+  operator deletes it explicitly; cleanup of the clone directory does not
+  touch it.
+- **Run** — one launched agent process for one issue. Recorded under
+  `NNNN.meta/run-XXXX/` (XXXX is the start time). Each run writes its
+  `output.json` (the acpx JSON-RPC stream) and a stderr file; the result is
+  parsed when the per-issue lock goes stale. A single session can have many
+  runs (initial launch, crash restart, CI-fix relaunch, re-trigger…). Old
+  run directories are pruned by the cleanup pass (see "Clone lifecycle").
+- **Clone** — the per-issue git working copy at
+  `loop-data/REPO-NAME/issues/NNNN/`, where the agent edits code and creates
+  its PR branch. Reset to the configured head-branch before each (re)use, and
+  removed when the issue reaches a terminal state. Distinct from the meta
+  directory `NNNN.meta/`, which holds state that must survive clone cleanup.
+- **Meta directory** — `loop-data/REPO-NAME/issues/NNNN.meta/`. Per-issue
+  persistent state: the per-issue lock, rate-limit timestamps, restart and
+  CI-fix counters, `supervisor-notified` marker, and the `run-XXXX/`
+  sub-directories. Survives clone cleanup so re-triggering an issue does not
+  lose its history.
+- **Lock** — a lockfile storing the owning process's PID plus a match string
+  expected on that PID's command line (`/proc/<pid>/cmdline`). Two instances:
+  the **global lock** (`loop-data/agentloop.lock`, match = the agentloop
+  executable name) keeps ticks serialised; the **per-issue agent lock**
+  (`NNNN.meta/…`, match = the run's unique prompt path) is the "an agent is
+  active for this issue" signal. A lock is stale (and reclaimable) when the
+  PID is gone or its command line no longer matches.
+- **Label state machine** — every issue carries at most one `loop/*` label;
+  that label is its state. Each prompt declares an `InputLabel` (selected,
+  waiting), `InProcessLabel` (an agent is running), and `OutputLabel`
+  (finished). A "move" removes the current `loop/*` label and adds the next.
+  See "Label state machine" below.
+- **Route** — an HTML-comment marker (`<!-- loop-route: <token> -->`) the
+  agent emits in its final message to pick the next label itself. The token
+  is looked up in the prompt's front-matter `routes:` map. No marker → the
+  default `OutputLabel`; unknown token → `NeedSupervisor`.
+- **CI gate** — a holding state, configured per prompt via `ciGateLabel`,
+  for a successful run whose PR's CI still has to pass. Subsequent ticks poll
+  CI on the PR; a pass advances the issue (optionally re-triggering the same
+  prompt via `ciPassLabel`), a failure resumes the same session with a
+  CI-fix prompt. See "CI gate" below.
+- **NeedSupervisor** — the escalation label. Set when AgentLoop gives up on
+  an issue (failed run, hung agent, exhausted restart budget, ambiguous
+  label state, sync conflict, …). Excluded globally, so no new agent starts
+  for the issue until a human moves it back to an `InputLabel`. A
+  one-line notification is fanned out per `supervisorNotifyURLs` the first
+  time the label is observed (see "Supervisor notifications").
+- **Supervisor** — the human on the receiving end of `NeedSupervisor`. Not a
+  role configured in AgentLoop, just the operator notified via
+  `supervisorNotifyURLs` when an issue needs attention.
+- **Allowlisted user** — a username in the loop's `config.yaml` `usernames:`
+  list. Only issues authored by an allowlisted user are eligible for any
+  prompt — this is the trust boundary that stops a random tracker user from
+  instructing an agent. The allowlist is enforced client-side because most
+  forges do not filter by author server-side.
+
 # Loop
 
 Every N minutes a Cron Job (`crontab -e` on Linux) runs one agentloop tick. Use a prebuilt
