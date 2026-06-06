@@ -784,6 +784,12 @@ Install it for a five-minute interval:
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
 
+## Running in Kubernetes
+
+See [KUBERNETES.md](KUBERNETES.md) for how to run agentloop on a Kubernetes
+cluster (k3s, GKE, AKS, EKS, Syself, …). The detached-agent design needs a
+long-lived `Deployment` Pod rather than a `CronJob`.
+
 ## Tick summary
 
 Each loop emits a one-line structured summary at the end of every tick — a
