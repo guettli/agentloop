@@ -585,11 +585,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
 	}
 
-	// CI gate: a CIGateLabel-configured prompt that succeeded along the
-	// default (OutputLabel) path is held pending CI on the PR instead of
-	// transitioning to OutputLabel. A non-default route (e.g. routing to
-	// NeedSupervisor or another prompt entirely) bypasses the gate.
-	if p.CIGateLabel != "" && target == p.OutputLabel {
+	// CI gate: a CIGateLabel-configured prompt that succeeded without
+	// emitting an explicit route is held pending CI on the PR instead of
+	// transitioning to OutputLabel. An explicit route (e.g. the merge
+	// prompt emitting "merged" after performing the final PR merge) is a
+	// deliberate handoff and bypasses the gate — even when the route
+	// target happens to be OutputLabel itself.
+	if p.CIGateLabel != "" && res.Route == "" {
 		return r.holdForCI(ctx, p, issue, res)
 	}
 
@@ -883,17 +885,33 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 		return nil
 	case tracker.CIStatusSuccess:
 		r.stats.ciPassed++
-		if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
-			return err
-		}
-		r.cleanup(issue.Number)
-		return nil
+		return r.handleCIPass(ctx, p, issue)
 	case tracker.CIStatusFailure:
 		r.stats.ciFailed++
 		return r.relaunchForCIFix(ctx, p, issue, pr)
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
 	}
+}
+
+// handleCIPass routes a CI-passing issue out of the CI gate.
+//
+// When CIPassLabel is unset (the default), the issue advances to OutputLabel
+// and the per-issue clone + session are torn down — today's behaviour.
+//
+// When CIPassLabel is set (e.g. the merge prompt re-triggering itself), the
+// issue moves to that label and the per-issue clone + session are preserved
+// so the next tick can resume the agent under the same session for a
+// follow-up action (such as performing the final PR merge after CI passed).
+func (r *Runner) handleCIPass(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	if p.CIPassLabel != "" {
+		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIPassLabel))
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
+		return err
+	}
+	r.cleanup(issue.Number)
+	return nil
 }
 
 // relaunchForCIFix resumes the same acpx session with a CI-fix prompt,
