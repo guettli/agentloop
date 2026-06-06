@@ -203,6 +203,10 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 		Bin:        bin,
 		CrashWatch: 40 * time.Millisecond,
 		CrashPoll:  5 * time.Millisecond,
+		// Default to a no-op sync so the resume tests can exercise the resume
+		// machinery without spinning up a real git/forge interaction. Tests
+		// that care about sync behaviour set this explicitly.
+		SyncBranch: func(context.Context, string) error { return nil },
 	}
 }
 
@@ -646,6 +650,91 @@ func TestRunFailureNotRestartedOnErrorMessage(t *testing.T) {
 	}
 	if v, _, _ := r.store(1).Get(restartsKey); v != "" {
 		t.Fatalf("restarts counter must not be bumped for a clean failure, got %q", v)
+	}
+}
+
+// TestRunRestartSyncsBranchFirst: the resume path calls SyncBranch with the
+// issue's clone dir before launching the new acpx process, so the resumed
+// agent sees commits that landed on the base branch while it was paused.
+func TestRunRestartSyncsBranchFirst(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	var syncedDir string
+	r.SyncBranch = func(_ context.Context, dir string) error {
+		syncedDir = dir
+		return nil
+	}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if syncedDir != r.cloneDir(1) {
+		t.Fatalf("SyncBranch called with %q, want %q", syncedDir, r.cloneDir(1))
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("restart with successful sync should stay in-process: %v", got)
+	}
+}
+
+// TestRunRestartSyncFailureEscalates: when SyncBranch errors (typically a
+// merge conflict on the agent's branch), the resume is abandoned and the
+// issue is escalated to NeedSupervisor. The restart budget must not be
+// charged because no acpx run was actually started.
+func TestRunRestartSyncFailureEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.SyncBranch = func(context.Context, string) error {
+		return fmt.Errorf("merge conflict")
+	}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("sync failure should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "syncing the local branch failed") {
+		t.Fatalf("expected a sync-failure escalation comment, got %v", f.comments[1])
+	}
+	if v, _, _ := r.store(1).Get(restartsKey); v != "" {
+		t.Fatalf("restarts counter must not be bumped when sync fails before launch, got %q", v)
 	}
 }
 
@@ -1511,6 +1600,75 @@ func TestCIGateFailWithoutSessionEscalates(t *testing.T) {
 	}
 	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "no acpx session") {
 		t.Fatalf("expected a no-session escalation comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateFixSyncsBranchFirst: the CI-fix relaunch syncs the PR branch
+// with the base branch before resuming, so the resumed agent fixes against
+// up-to-date code rather than a stale tree.
+func TestCIGateFixSyncsBranchFirst(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	var syncedDir string
+	r.SyncBranch = func(_ context.Context, dir string) error {
+		syncedDir = dir
+		return nil
+	}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if syncedDir != r.cloneDir(1) {
+		t.Fatalf("SyncBranch called with %q, want %q", syncedDir, r.cloneDir(1))
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("CI fix with successful sync should move to in-process: %v", got)
+	}
+}
+
+// TestCIGateFixSyncFailureEscalates: when SyncBranch errors during a CI-fix
+// relaunch, the issue is escalated to NeedSupervisor and the CI-fix attempts
+// counter is not bumped (no acpx run was actually started).
+func TestCIGateFixSyncFailureEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.SyncBranch = func(context.Context, string) error {
+		return fmt.Errorf("merge conflict")
+	}
+
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("sync failure during CI fix should escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "syncing the local branch failed") {
+		t.Fatalf("expected sync-failure comment, got %v", f.comments[1])
+	}
+	if v, _, _ := r.store(1).Get(ciFixAttemptsKey); v != "" {
+		t.Fatalf("ciFixAttempts must not be bumped when sync fails, got %q", v)
 	}
 }
 
