@@ -806,6 +806,22 @@ Keys:
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 
+## Validating configuration: `agentloop validate`
+
+`agentloop validate [--loop <dir>]` loads every `loop/*/config.yaml`,
+`prompts/*.md` and `acpx-config` and runs the same strict YAML parser the cron
+tick uses. Unknown front-matter fields (the classic typo: `processingLabel`
+instead of `inProcessLabel`) and missing required fields are surfaced as
+errors that name the file and field. Exit `0` means every config is valid;
+exit `1` means at least one error — all of them are listed.
+
+The command is side-effect-free: it never contacts the forge, never acquires
+the global lock and never spawns agents, so it is safe to wire into a
+pre-commit hook or CI step. `agentloop` and `agentloop cron` run the same
+validation upfront before dispatching any agent work — a typo in `loop/`
+therefore stops the very first tick instead of failing silently in the cron
+log forever.
+
 ## Inspecting state: `agentloop status`
 
 `agentloop status` prints a read-only snapshot of every loop, derived entirely
