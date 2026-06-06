@@ -2,66 +2,117 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 
+	"github.com/spf13/cobra"
+
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
-// runPasskey implements: agentloop passkey {list|approve|reject|delete}
+// newPasskeyCmd implements: agentloop passkey {list|approve|reject|delete}
 //
 // It manages the Web UI credential store on disk so the operator does not
 // need a running serve process to approve registrations.
-func runPasskey(args []string) error {
-	if len(args) == 0 {
-		return passkeyUsageError()
+//
+// The --loop and --loop-data flags are declared on the parent as persistent
+// flags so every child subcommand inherits them with a single declaration.
+func newPasskeyCmd() *cobra.Command {
+	var loopDir, dataDir string
+	cmd := &cobra.Command{
+		Use:           "passkey",
+		Short:         "Manage Web UI passkey registrations",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return fmt.Errorf("passkey: subcommand required (list|approve|reject|delete)")
+		},
 	}
-	sub, rest := args[0], args[1:]
+	cmd.PersistentFlags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.PersistentFlags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 
-	fs := flag.NewFlagSet("passkey "+sub, flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := fs.String("loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	if err := fs.Parse(rest); err != nil {
-		return err
+	// passkeyStore resolves the credential store from the inherited flags.
+	// Each child re-reads them via the closure so a child's RunE sees the
+	// values the user actually passed (after cobra parsed them).
+	passkeyStore := func() (*store.Store, error) {
+		resolvedData, err := resolveDataDir(loopDir, dataDir)
+		if err != nil {
+			return nil, err
+		}
+		return store.New(filepath.Join(resolvedData, webuiStoreDirName)), nil
 	}
 
-	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
-	if err != nil {
-		return err
-	}
-	s := store.New(filepath.Join(resolvedData, webuiStoreDirName))
-
-	switch sub {
-	case "list":
-		if fs.NArg() != 0 {
-			return passkeyUsageError()
-		}
-		return passkeyList(os.Stdout, s)
-	case "approve":
-		if fs.NArg() != 1 {
-			return passkeyUsageError()
-		}
-		return passkeyApprove(os.Stdout, s, fs.Arg(0))
-	case "reject":
-		if fs.NArg() != 1 {
-			return passkeyUsageError()
-		}
-		return passkeyReject(os.Stdout, s, fs.Arg(0))
-	case "delete":
-		if fs.NArg() != 1 {
-			return passkeyUsageError()
-		}
-		return passkeyDelete(os.Stdout, s, fs.Arg(0))
-	}
-	return passkeyUsageError()
+	cmd.AddCommand(
+		&cobra.Command{
+			Use:           "list",
+			Short:         "List pending registrations and approved users",
+			Args:          cobra.NoArgs,
+			SilenceUsage:  true,
+			SilenceErrors: true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				s, err := passkeyStore()
+				if err != nil {
+					return err
+				}
+				return passkeyList(os.Stdout, s)
+			},
+		},
+		&cobra.Command{
+			Use:           "approve <username>",
+			Short:         "Approve a pending registration",
+			Args:          cobra.ExactArgs(1),
+			SilenceUsage:  true,
+			SilenceErrors: true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				s, err := passkeyStore()
+				if err != nil {
+					return err
+				}
+				return passkeyApprove(os.Stdout, s, args[0])
+			},
+		},
+		&cobra.Command{
+			Use:           "reject <username>",
+			Short:         "Reject a pending registration",
+			Args:          cobra.ExactArgs(1),
+			SilenceUsage:  true,
+			SilenceErrors: true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				s, err := passkeyStore()
+				if err != nil {
+					return err
+				}
+				return passkeyReject(os.Stdout, s, args[0])
+			},
+		},
+		&cobra.Command{
+			Use:           "delete <username>",
+			Short:         "Delete an approved user",
+			Args:          cobra.ExactArgs(1),
+			SilenceUsage:  true,
+			SilenceErrors: true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				s, err := passkeyStore()
+				if err != nil {
+					return err
+				}
+				return passkeyDelete(os.Stdout, s, args[0])
+			},
+		},
+	)
+	return cmd
 }
 
-func passkeyUsageError() error {
-	return fmt.Errorf("usage: agentloop passkey {list|approve <username>|reject <username>|delete <username>} [-loop dir] [-loop-data dir]")
+// runPasskey lets tests exercise the passkey command without constructing the
+// full root command tree.
+func runPasskey(args []string) error {
+	cmd := newPasskeyCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
 }
 
 // passkeyList prints both approved users and pending registrations. Pending

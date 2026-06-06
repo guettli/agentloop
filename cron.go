@@ -1,29 +1,51 @@
 package main
 
 import (
-	"context"
-	"flag"
 	"fmt"
 	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/auth"
 )
 
-func runCron(args []string) error {
-	fs := flag.NewFlagSet("cron", flag.ContinueOnError)
-	loopFlag := fs.String("loop", "", "loop config dir (default: <binary-dir>/loop)")
-	dataFlag := fs.String("loop-data", "", "loop data dir (default: "+dataDirFlagHelp+")")
-	logFlag := fs.String("log", "", "log file (default: $HOME/.sharedinbox-agent-logs/agentloop-cron.log)")
-	if err := fs.Parse(args); err != nil {
-		return err
+// newCronCmd implements: agentloop cron [--loop dir] [--loop-data dir] [--log file]
+//
+// Unlike the other subcommands, cron's --loop defaults to the empty string so
+// runCron can fall back to <binary-dir>/loop — the path cron's stripped
+// environment knows nothing about.
+func newCronCmd() *cobra.Command {
+	var loopFlag, dataFlag, logFlag string
+	cmd := &cobra.Command{
+		Use:           "cron",
+		Short:         "Run one tick under cron, with a fixed PATH and a log file",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := runCronTick(cmd, loopFlag, dataFlag, logFlag); err != nil {
+				// runCronTick has already written the error to the log file;
+				// exit non-zero without going through main()'s log.Fatalf so
+				// the message is not duplicated.
+				os.Exit(1)
+			}
+			return nil
+		},
 	}
+	cmd.Flags().StringVar(&loopFlag, "loop", "", "loop config dir (default: <binary-dir>/loop)")
+	cmd.Flags().StringVar(&dataFlag, "loop-data", "", "loop data dir (default: "+dataDirFlagHelp+")")
+	cmd.Flags().StringVar(&logFlag, "log", "", "log file (default: $HOME/.sharedinbox-agent-logs/agentloop-cron.log)")
+	return cmd
+}
 
+// runCronTick is the cron command's body, split out so it can return an error
+// (which the RunE wrapper converts to os.Exit(1) after the log file is
+// already populated).
+func runCronTick(cmd *cobra.Command, loopFlag, dataFlag, logFlag string) error {
 	// Resolve installation directory from the binary path so loop/ and
 	// loop-data/ are found regardless of the working directory cron uses.
 	instDir, err := binaryDir()
@@ -31,11 +53,11 @@ func runCron(args []string) error {
 		return fmt.Errorf("resolve binary dir: %w", err)
 	}
 
-	loopDir := *loopFlag
+	loopDir := loopFlag
 	if loopDir == "" {
 		loopDir = filepath.Join(instDir, "loop")
 	}
-	dataDir, err := resolveDataDir(loopDir, *dataFlag)
+	dataDir, err := resolveDataDir(loopDir, dataFlag)
 	if err != nil {
 		return err
 	}
@@ -59,7 +81,7 @@ func runCron(args []string) error {
 		}
 	}
 
-	logPath := *logFlag
+	logPath := logFlag
 	if logPath == "" {
 		logPath = filepath.Join(home, ".sharedinbox-agent-logs", "agentloop-cron.log")
 	}
@@ -74,11 +96,8 @@ func runCron(args []string) error {
 	// The OS closes the fd on exit.
 	log.SetOutput(lf)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	log.Printf("[%s] starting agentloop", time.Now().Format(time.RFC3339))
-	runErr := runAll(ctx, loopDir, dataDir)
+	runErr := runAll(cmd.Context(), loopDir, dataDir)
 	if runErr != nil {
 		log.Printf("[%s] error: %v", time.Now().Format(time.RFC3339), runErr)
 	} else {
