@@ -70,6 +70,10 @@ type Tracker interface {
 	// CreateComment posts a comment on the issue.
 	CreateComment(ctx context.Context, number int, body string) error
 
+	// UpdateIssueBody replaces the issue's body. Used by the plan flow to
+	// rewrite a delimited section in-place instead of piling up comments.
+	UpdateIssueBody(ctx context.Context, number int, body string) error
+
 	// FindPRByBranchPrefix returns the first open PR whose head branch
 	// starts with prefix, with HeadSHA resolved. It returns (nil, nil) when
 	// no such PR exists yet (the agent may still be opening it). The prefix
@@ -213,6 +217,13 @@ func (c *Client) SetLabels(ctx context.Context, number int, labels []string) err
 
 func (c *Client) CreateComment(ctx context.Context, number int, body string) error {
 	_, err := c.f.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
+	return err
+}
+
+func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) error {
+	_, err := c.f.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
+		Body: &body,
+	})
 	return err
 }
 

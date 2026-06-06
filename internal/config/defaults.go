@@ -72,5 +72,8 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 			p.Routes[k] = v
 		}
 	}
+	if fm.UpdateIssueBody == nil {
+		p.UpdateIssueBody = base.UpdateIssueBody
+	}
 	return nil
 }

@@ -116,24 +116,33 @@ type Prompt struct {
 	// OutputLabel".
 	Routes map[string]string
 
+	// UpdateIssueBody, when true, makes the prompt's final message rewrite
+	// a delimited section in the issue body instead of being posted as a
+	// new comment. The section is wrapped in
+	// "<!-- agentloop:<Name> -->" / "<!-- /agentloop:<Name> -->" markers
+	// so re-runs replace the previous plan instead of stacking comments.
+	// Designed for the built-in plan prompt: see internal/loop/loop.go.
+	UpdateIssueBody bool
+
 	// Body is the markdown prompt text (front-matter stripped).
 	Body string
 }
 
 // frontMatter is the strict schema of a prompt's YAML header.
 type frontMatter struct {
-	InputLabel     string            `yaml:"inputLabel"`
-	InProcessLabel string            `yaml:"inProcessLabel"`
-	OutputLabel    string            `yaml:"outputLabel"`
-	OpenOnly       *bool             `yaml:"openOnly"`
-	Concurrency    *int              `yaml:"concurrency"`
-	Timeout        *string           `yaml:"timeout"`
-	MaxRestarts    *int              `yaml:"maxRestarts"`
-	CIGateLabel    string            `yaml:"ciGateLabel"`
-	MaxCIFixes     *int              `yaml:"maxCIFixes"`
-	CIPassLabel    string            `yaml:"ciPassLabel"`
-	Routes         map[string]string `yaml:"routes"`
-	Default        string            `yaml:"default"`
+	InputLabel      string            `yaml:"inputLabel"`
+	InProcessLabel  string            `yaml:"inProcessLabel"`
+	OutputLabel     string            `yaml:"outputLabel"`
+	OpenOnly        *bool             `yaml:"openOnly"`
+	Concurrency     *int              `yaml:"concurrency"`
+	Timeout         *string           `yaml:"timeout"`
+	MaxRestarts     *int              `yaml:"maxRestarts"`
+	CIGateLabel     string            `yaml:"ciGateLabel"`
+	MaxCIFixes      *int              `yaml:"maxCIFixes"`
+	CIPassLabel     string            `yaml:"ciPassLabel"`
+	Routes          map[string]string `yaml:"routes"`
+	UpdateIssueBody *bool             `yaml:"updateIssueBody"`
+	Default         string            `yaml:"default"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -177,6 +186,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		CIPassLabel:    fm.CIPassLabel,
 		Routes:         fm.Routes,
 		Body:           strings.TrimSpace(string(body)),
+	}
+	if fm.UpdateIssueBody != nil {
+		p.UpdateIssueBody = *fm.UpdateIssueBody
 	}
 	if fm.OpenOnly != nil {
 		p.OpenOnly = *fm.OpenOnly
