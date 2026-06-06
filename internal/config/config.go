@@ -48,6 +48,11 @@ type Config struct {
 	// than 10 times per hour".
 	RateLimitWindow time.Duration
 	RateLimitMax    int
+
+	// DefaultPrompts toggles whether the built-in plan/code/merge prompts are
+	// merged into the loop when not overridden by a user file. Defaults to
+	// true. Set to false to require all prompts to come from prompts/*.md.
+	DefaultPrompts bool
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
@@ -60,6 +65,7 @@ type configYAML struct {
 	HeadBranch      string   `yaml:"headBranch"`
 	RateLimitWindow *string  `yaml:"rateLimitWindow"`
 	RateLimitMax    *int     `yaml:"rateLimitMax"`
+	DefaultPrompts  *bool    `yaml:"defaultPrompts"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -86,6 +92,10 @@ func Load(path string) (*Config, error) {
 		HeadBranch:      y.HeadBranch,
 		RateLimitWindow: DefaultRateLimitWindow,
 		RateLimitMax:    DefaultRateLimitMax,
+		DefaultPrompts:  true,
+	}
+	if y.DefaultPrompts != nil {
+		c.DefaultPrompts = *y.DefaultPrompts
 	}
 	if y.RateLimitWindow != nil {
 		d, err := time.ParseDuration(*y.RateLimitWindow)

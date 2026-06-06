@@ -17,12 +17,18 @@ type Loop struct {
 	// Config is the parsed config.yaml.
 	Config *Config
 
-	// Prompts are the parsed prompts/*.md, sorted by Name.
+	// Prompts are the parsed prompts (user files plus any built-ins merged in),
+	// sorted by Name.
 	Prompts []*Prompt
+
+	// Builtin records, by prompt Name, whether the prompt body came from the
+	// embedded defaults (true) rather than a user file in prompts/ (false).
+	Builtin map[string]bool
 }
 
 // LoadLoop loads and validates one loops/REPO-NAME directory: config.yaml and
-// every prompts/*.md file.
+// every prompts/*.md file, merging in the built-in plan/code/merge prompts for
+// any name the user did not override (unless Config.DefaultPrompts is false).
 func LoadLoop(dir string) (*Loop, error) {
 	cfg, err := Load(filepath.Join(dir, "config.yaml"))
 	if err != nil {
@@ -36,12 +42,30 @@ func LoadLoop(dir string) (*Loop, error) {
 	sort.Strings(promptPaths)
 
 	var prompts []*Prompt
+	builtin := map[string]bool{}
+	userNames := map[string]bool{}
 	for _, p := range promptPaths {
 		prompt, err := LoadPrompt(p)
 		if err != nil {
 			return nil, err
 		}
+		userNames[prompt.Name] = true
 		prompts = append(prompts, prompt)
+	}
+
+	if cfg.DefaultPrompts {
+		for _, name := range DefaultNames {
+			if userNames[name] {
+				continue
+			}
+			d, err := LoadDefaultPrompt(name)
+			if err != nil {
+				return nil, err
+			}
+			builtin[name] = true
+			prompts = append(prompts, d)
+		}
+		sort.Slice(prompts, func(i, j int) bool { return prompts[i].Name < prompts[j].Name })
 	}
 
 	loop := &Loop{
@@ -49,6 +73,7 @@ func LoadLoop(dir string) (*Loop, error) {
 		Dir:     dir,
 		Config:  cfg,
 		Prompts: prompts,
+		Builtin: builtin,
 	}
 	if err := loop.validate(); err != nil {
 		return nil, fmt.Errorf("invalid loop %s: %w", dir, err)

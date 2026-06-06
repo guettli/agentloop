@@ -169,6 +169,35 @@ repoURL: https://github.com/guettli/agentloop
 	}
 }
 
+func TestDefaultPromptsTrueByDefault(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.DefaultPrompts {
+		t.Errorf("DefaultPrompts should default to true")
+	}
+}
+
+func TestDefaultPromptsExplicitFalse(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+defaultPrompts: false
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.DefaultPrompts {
+		t.Errorf("DefaultPrompts should be false when explicitly set")
+	}
+}
+
 func TestEmptyUsernameFails(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop
