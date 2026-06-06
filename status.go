@@ -1,7 +1,6 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
@@ -21,22 +22,34 @@ import (
 // inspector with no other coupling to the loop runner.
 const metaSuffix = ".meta"
 
-// runStatus implements: agentloop status [-loop dir] [-loop-data dir]
+// newStatusCmd implements: agentloop status [--loop dir] [--loop-data dir]
+func newStatusCmd() *cobra.Command {
+	var loopDir, dataDir string
+	cmd := &cobra.Command{
+		Use:           "status",
+		Short:         "Report on-disk state of every loop (read-only)",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			if err != nil {
+				return err
+			}
+			return printStatus(os.Stdout, loopDir, resolvedData, time.Now())
+		},
+	}
+	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	return cmd
+}
+
+// runStatus lets tests exercise the status command without constructing the
+// full root command tree.
 func runStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "path to the (git-tracked) config directory")
-	dataDir := fs.String("loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: agentloop status [-loop dir] [-loop-data dir]")
-	}
-	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
-	if err != nil {
-		return err
-	}
-	return printStatus(os.Stdout, *loopDir, resolvedData, time.Now())
+	cmd := newStatusCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
 }
 
 // printStatus walks every loop/*/config.yaml and reports the on-disk state of

@@ -16,7 +16,7 @@ Structure. Configuration and data are kept apart:
   the agents' instructions are versioned and reviewable).
 - `<loop-data>/` — runtime state (git clones, per-issue metadata, the global lock). Defaults to
   `$XDG_CACHE_HOME/agentloop/<name>` (see "Running" for how `<name>` is derived); pass
-  `-loop-data` to override. Not tracked.
+  `--loop-data` to override. Not tracked.
 
 ```
 loop/                                  # config (git-tracked)
@@ -558,12 +558,12 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-`-loop` defaults to `./loop`. `-loop-data` defaults to
+`--loop` defaults to `./loop`. `--loop-data` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`, where `<name>` is the
 absolute parent directory of the loop dir with the `$HOME` prefix stripped and
 remaining slashes replaced by underscores. Example: a loop at
 `/home/u/foo/loop` defaults its data dir to `/home/u/.cache/agentloop/foo`.
-Pass `-loop-data` explicitly to override. The global lock at
+Pass `--loop-data` explicitly to override. The global lock at
 `<loop-data>/agentloop.lock` ensures overlapping invocations exit immediately,
 so a short cron interval is safe.
 
@@ -620,7 +620,7 @@ The global lock state is reported once at the top.
 cron tick: it only reads `loop/` and `loop-data/`, never moves labels.
 
 ```
-agentloop serve -addr 127.0.0.1:8080 -rp-id localhost
+agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
 ```
 
 Pages use [Bootstrap](https://getbootstrap.com/) and
@@ -656,21 +656,21 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`-loop` and `-loop-data` default the same way as the cron command (see
-"Running" above): `-loop-data` is derived from `XDG_CACHE_HOME` and the loop
+`--loop` and `--loop-data` default the same way as the cron command (see
+"Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the loop
 dir's parent when not given explicitly.
 
 ### Flags
 
 | Flag         | Default              | Notes                                                       |
 |---|---|---|
-| `-addr`      | `127.0.0.1:8080`     | TCP listen address                                          |
-| `-rp-id`     | `localhost`          | WebAuthn Relying Party ID (effective domain, no scheme)     |
-| `-rp-name`   | `AgentLoop`          | Shown by the platform's passkey UI                          |
-| `-origins`   | derived from `-addr` | Comma-separated list of allowed browser origins             |
-| `-loop`      | `loop`               | Config directory                                            |
-| `-loop-data` | derived from `-loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
+| `--addr`      | `127.0.0.1:8080`      | TCP listen address                                          |
+| `--rp-id`     | `localhost`           | WebAuthn Relying Party ID (effective domain, no scheme)     |
+| `--rp-name`   | `AgentLoop`           | Shown by the platform's passkey UI                          |
+| `--origins`   | derived from `--addr` | Comma-separated list of allowed browser origins             |
+| `--loop`      | `loop`                | Config directory                                            |
+| `--loop-data` | derived from `--loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
 
 For anything other than localhost, run the server behind a TLS-terminating
 reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).
-Set `-rp-id` to the public hostname and `-origins` to the HTTPS URL.
+Set `--rp-id` to the public hostname and `--origins` to the HTTPS URL.

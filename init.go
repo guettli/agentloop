@@ -1,32 +1,44 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	forges "github.com/git-pkgs/forge"
+	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/loop"
 )
 
-// runInit implements: agentloop init [-loop dir] [-loop-data dir] <repo-url>
+// newInitCmd implements: agentloop init [--loop dir] [--loop-data dir] <repo-url>
+func newInitCmd() *cobra.Command {
+	var loopDir, dataDir string
+	cmd := &cobra.Command{
+		Use:           "init <repo-url>",
+		Short:         "Scaffold a new loop directory for a repository",
+		Args:          cobra.ExactArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			if err != nil {
+				return err
+			}
+			return initLoop(loopDir, resolvedData, args[0])
+		},
+	}
+	cmd.Flags().StringVar(&loopDir, "loop", "loop", "config directory to create")
+	cmd.Flags().StringVar(&dataDir, "loop-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
+	return cmd
+}
+
+// runInit lets tests exercise the init command without constructing the full
+// root command tree. It mirrors what main() does for a real invocation.
 func runInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	loopDir := fs.String("loop", "loop", "config directory to create")
-	dataDir := fs.String("loop-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: agentloop init [-loop dir] [-loop-data dir] <repo-url>")
-	}
-	resolvedData, err := resolveDataDir(*loopDir, *dataDir)
-	if err != nil {
-		return err
-	}
-	return initLoop(*loopDir, resolvedData, fs.Arg(0))
+	cmd := newInitCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
 }
 
 // initLoop scaffolds loopDir/<repo> (config.yaml, acpx-config, prompts/) and
