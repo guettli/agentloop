@@ -377,6 +377,73 @@ body
 	}
 }
 
+func TestLoadPromptCIPassLabel(t *testing.T) {
+	path := writePrompt(t, "merge.md", `---
+inputLabel: loop/merge
+inProcessLabel: loop/merge-in-process
+outputLabel: loop/merge-done
+ciGateLabel: loop/merge-ci-pending
+ciPassLabel: loop/merge
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIPassLabel != "loop/merge" {
+		t.Errorf("CIPassLabel = %q, want loop/merge", p.CIPassLabel)
+	}
+}
+
+func TestLoadPromptCIPassLabelDefaultsEmpty(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIPassLabel != "" {
+		t.Errorf("CIPassLabel should default to empty, got %q", p.CIPassLabel)
+	}
+}
+
+func TestLoadPromptCIPassLabelRequiresCIGate(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciPassLabel: loop/x
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciPassLabel") || !strings.Contains(err.Error(), "ciGateLabel") {
+		t.Fatalf("expected ciPassLabel-requires-ciGateLabel error, got: %v", err)
+	}
+}
+
+func TestLoadPromptCIPassLabelNamespace(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciGateLabel: loop/x-ci-pending
+ciPassLabel: bad
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciPassLabel") {
+		t.Fatalf("expected ciPassLabel namespace error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadMaxCIFixes(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
