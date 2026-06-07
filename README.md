@@ -53,6 +53,10 @@ loop/REPO-NAME/config.yaml:
   carrying `NeedSupervisor` for the first time (set by agentloop itself OR by a
   human), each URL is delivered a one-line "issue #N needs supervisor"
   notification. See "Supervisor notifications" below.
+- `idleAlertWindow` (Go duration, default `6h`). The "pushme" idle warning:
+  when no agent has been started across this loop for at least the window, a
+  brief notification fans out through `supervisorNotifyURLs`. On by default;
+  set to `0` to disable. See "Idle alert (pushme)" below.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -720,6 +724,38 @@ Behaviour, per tick (after every prompt has been processed):
 The notification body names the issue number, title and URL. The tick summary
 gains a `supervisor_notified=<n>` counter for greppability.
 
+# Idle alert ("pushme")
+
+A paid Claude/Anthropic subscription is a sunk cost: if the loop sits idle for
+hours nobody is using the tokens that were already paid for. The "pushme" idle
+alert warns the operator when no agent has been launched across the loop for a
+configurable window — so a labelled-but-stuck issue, an empty input queue, or a
+broken token gets surfaced instead of going quiet.
+
+Configure with `idleAlertWindow` in `loop/REPO-NAME/config.yaml` (Go duration,
+default `6h`, set to `0` to disable). The feature is on by default. Delivery
+reuses `supervisorNotifyURLs`, so no second channel needs to be configured;
+when that list is empty the idle alert is a no-op.
+
+Per tick:
+
+- The runner records the most recent agent start in
+  `loop-data/REPO-NAME/idle.json` (a sibling of `issues/`, untouched by clone
+  cleanup). The first tick after install seeds the timestamp instead of
+  alerting immediately.
+- If at least one agent was started this tick the timestamp is bumped and any
+  previous "alerted" marker is cleared.
+- Otherwise, if the silence is `>= idleAlertWindow`, one brief notification is
+  fanned out through `supervisorNotifyURLs`. The notification body names the
+  loop, how long it has been idle, and what carried each input label this tick
+  so the operator can tell "no work labelled" from "agent is blocked".
+- The same window doubles as the re-alert dedup interval: once an alert goes
+  out, a continued silence only re-notifies after another full window. A
+  transient notification failure is not deduped — the next tick retries.
+
+The tick summary line gains `idle_alerted=<0|1>` so a hung loop is also
+greppable in `cron.log`.
+
 # How to create the labels in the forge?
 
 agentloop creates the required issue labels in the forge if they are missing: each prompt's
@@ -866,6 +902,7 @@ Keys:
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
+- `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
 
 ## Inspecting state: `agentloop status`
 

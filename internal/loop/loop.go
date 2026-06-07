@@ -182,6 +182,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.notifySupervisor(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
 	}
+	// Pushme: warn the operator when no agent has been launched for a
+	// configurable window. Runs last so r.stats.started already reflects
+	// every start in this tick.
+	if err := r.checkIdle(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("check idle: %w", err))
+	}
 	return errors.Join(errs...)
 }
 

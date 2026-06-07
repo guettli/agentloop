@@ -25,6 +25,10 @@ const (
 	DefaultRateLimitMax    = meta.DefaultRateLimitMax
 )
 
+// DefaultIdleAlertWindow is used when config.yaml does not set
+// idleAlertWindow. See Config.IdleAlertWindow.
+const DefaultIdleAlertWindow = 6 * time.Hour
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
@@ -61,6 +65,14 @@ type Config struct {
 	// internal/notify and https://containrrr.dev/shoutrrr/ for the URL syntax
 	// (e.g. smtp://, telegram://, slack://).
 	SupervisorNotifyURLs []string
+
+	// IdleAlertWindow is the "pushme" idle warning: when no agent has been
+	// started across this loop for at least this long, a brief notification
+	// fans out through SupervisorNotifyURLs. Defaults to
+	// DefaultIdleAlertWindow. Set to 0 to disable. The same duration also
+	// dedupes the alert: once sent, a re-alert is only emitted after another
+	// full window of continued silence.
+	IdleAlertWindow time.Duration
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
@@ -75,6 +87,7 @@ type configYAML struct {
 	RateLimitMax         *int     `yaml:"rateLimitMax"`
 	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
 	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
+	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -103,6 +116,7 @@ func Load(path string) (*Config, error) {
 		RateLimitMax:         DefaultRateLimitMax,
 		DefaultPrompts:       true,
 		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
+		IdleAlertWindow:      DefaultIdleAlertWindow,
 	}
 	if y.DefaultPrompts != nil {
 		c.DefaultPrompts = *y.DefaultPrompts
@@ -119,6 +133,13 @@ func Load(path string) (*Config, error) {
 	// error rather than silently overridden by the default.
 	if y.RateLimitMax != nil {
 		c.RateLimitMax = *y.RateLimitMax
+	}
+	if y.IdleAlertWindow != nil {
+		d, err := time.ParseDuration(*y.IdleAlertWindow)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s idleAlertWindow: %w", path, err)
+		}
+		c.IdleAlertWindow = d
 	}
 
 	c.applyDefaults()
@@ -151,6 +172,9 @@ func (c *Config) validate() error {
 	}
 	if c.RateLimitMax < 1 {
 		return fmt.Errorf("rateLimitMax must be >= 1, got %d", c.RateLimitMax)
+	}
+	if c.IdleAlertWindow < 0 {
+		return fmt.Errorf("idleAlertWindow must be >= 0, got %s", c.IdleAlertWindow)
 	}
 	if err := notify.Validate(c.SupervisorNotifyURLs); err != nil {
 		return err
