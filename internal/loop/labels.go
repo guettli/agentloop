@@ -92,10 +92,14 @@ func withLoopLabel(issue forges.Issue, target string) []string {
 	return labels
 }
 
-// withExtraLabel returns the issue's non-loop labels plus extra (deduped),
-// dropping any loop/ label. Used to move a failed issue to NeedSupervisor.
+// withExtraLabel returns the issue's labels with extra appended (deduped).
+// All labels, including any loop/* label, are preserved so a supervisor
+// escalation does not erase the state the issue failed from — the supervisor
+// can see at a glance which step (InputLabel, InProcessLabel, ...) it broke
+// at. Re-processing of escalated issues is prevented elsewhere by skipping
+// any issue that carries NeedSupervisor, not by stripping its loop/* label.
 func withExtraLabel(issue forges.Issue, extra string) []string {
-	labels := nonLoopLabels(issue)
+	labels := labelNames(issue)
 	for _, l := range labels {
 		if l == extra {
 			return labels
