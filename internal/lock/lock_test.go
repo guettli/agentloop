@@ -40,6 +40,32 @@ func TestLiveFalseForUnmatchedCmdline(t *testing.T) {
 	}
 }
 
+func TestSelfRecordsStart(t *testing.T) {
+	self, err := Self()
+	if err != nil {
+		t.Fatalf("Self: %v", err)
+	}
+	if self.Start == 0 {
+		t.Fatal("Self() should record a non-zero Start on Linux")
+	}
+}
+
+// TestLiveFalseForReusedPID is the daemon-as-PID-1 regression: the lock names
+// a live PID whose command line still matches (a successor daemon reusing the
+// same PID and executable name), but the recorded start time differs, so the
+// lock must be treated as stale rather than perpetually "live".
+func TestLiveFalseForReusedPID(t *testing.T) {
+	self, err := Self()
+	if err != nil {
+		t.Fatalf("Self: %v", err)
+	}
+	stale := self
+	stale.Start = self.Start + 1 // start time of an earlier process at this PID
+	if Live(stale) {
+		t.Fatal("matching PID/cmdline but mismatched start time should not be Live")
+	}
+}
+
 func TestReadWriteRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	if _, ok, err := Read(path); err != nil || ok {
