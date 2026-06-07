@@ -143,6 +143,11 @@ func ParseResult(data []byte) Result {
 			if m.Error.Data != nil {
 				res.ErrorKind = m.Error.Data.ErrorKind
 			}
+			if res.ErrorKind == "rate_limit" {
+				if email := getClaudeAccount(); email != "" {
+					res.ErrorMessage = res.ErrorMessage + " (account: " + email + ")"
+				}
+			}
 		}
 	}
 	res.Text = strings.TrimSpace(text.String())
@@ -166,4 +171,25 @@ func ReadResult(runDir string) (Result, error) {
 		return Result{}, err
 	}
 	return ParseResult(data), nil
+}
+
+func getClaudeAccount() string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return ""
+	}
+	path := filepath.Join(home, ".claude.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var config struct {
+		OauthAccount struct {
+			EmailAddress string `json:"emailAddress"`
+		} `json:"oauthAccount"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		return ""
+	}
+	return config.OauthAccount.EmailAddress
 }
