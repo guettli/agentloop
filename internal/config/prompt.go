@@ -55,6 +55,12 @@ const DefaultMaxCIFixes = 3
 // without inspecting the current issue state.
 const DefaultMaxIssueUpdates = 3
 
+// DefaultMaxPRFeedback caps how many times the loop runner may resume the
+// same acpx session to forward new PR review comments posted by an
+// allowlisted user while the issue is in the OutputLabel state. Zero
+// disables PR feedback forwarding entirely.
+const DefaultMaxPRFeedback = 3
+
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
 type Prompt struct {
@@ -114,6 +120,12 @@ type Prompt struct {
 	// OutputLabel without inspecting the current issue state.
 	MaxIssueUpdates int
 
+	// MaxPRFeedback caps how many times the loop runner may resume the
+	// same acpx session to forward new PR review comments (from an
+	// allowlisted user) while the issue sits in OutputLabel. Defaults to
+	// DefaultMaxPRFeedback. Zero disables PR feedback forwarding.
+	MaxPRFeedback int
+
 	// CIPassLabel changes where the issue goes when CI on the agent's PR
 	// passes. Empty (the default) keeps today's behaviour: the issue
 	// advances to OutputLabel and the per-issue clone + session are torn
@@ -155,6 +167,7 @@ type frontMatter struct {
 	CIGateLabel     string            `yaml:"ciGateLabel"`
 	MaxCIFixes      *int              `yaml:"maxCIFixes"`
 	MaxIssueUpdates *int              `yaml:"maxIssueUpdates"`
+	MaxPRFeedback   *int              `yaml:"maxPRFeedback"`
 	CIPassLabel     string            `yaml:"ciPassLabel"`
 	Routes          map[string]string `yaml:"routes"`
 	UpdateIssueBody *bool             `yaml:"updateIssueBody"`
@@ -200,6 +213,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		CIGateLabel:     fm.CIGateLabel,
 		MaxCIFixes:      DefaultMaxCIFixes,
 		MaxIssueUpdates: DefaultMaxIssueUpdates,
+		MaxPRFeedback:   DefaultMaxPRFeedback,
 		CIPassLabel:     fm.CIPassLabel,
 		Routes:          fm.Routes,
 		Body:            strings.TrimSpace(string(body)),
@@ -228,6 +242,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.MaxIssueUpdates != nil {
 		p.MaxIssueUpdates = *fm.MaxIssueUpdates
+	}
+	if fm.MaxPRFeedback != nil {
+		p.MaxPRFeedback = *fm.MaxPRFeedback
 	}
 
 	if err := applyDefault(p, &fm, pathLabel); err != nil {
@@ -270,6 +287,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxIssueUpdates < 0 {
 		return fmt.Errorf("maxIssueUpdates must be >= 0, got %d", p.MaxIssueUpdates)
+	}
+	if p.MaxPRFeedback < 0 {
+		return fmt.Errorf("maxPRFeedback must be >= 0, got %d", p.MaxPRFeedback)
 	}
 	if p.CIGateLabel != "" {
 		if !strings.HasPrefix(p.CIGateLabel, LabelNamespace) {

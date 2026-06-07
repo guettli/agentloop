@@ -164,6 +164,11 @@ func (r *Runner) Run(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("prompt %s poll-ci: %w", p.Name, err))
 			}
 		}
+		if p.MaxPRFeedback > 0 {
+			if err := r.pollPRFeedback(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("prompt %s poll-pr-feedback: %w", p.Name, err))
+			}
+		}
 	}
 	// Notify supervisors after every prompt has been processed so this tick's
 	// own escalations (fail, watchdog, multi-loop quarantine) are caught in the
@@ -1178,6 +1183,212 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	return r.watchStartup(ctx, p, issue, info)
 }
 
+// pollPRFeedback checks every issue in the prompt's OutputLabel for new PR
+// review comments posted by an allowlisted user since the last forwarded
+// comment. When new comments are found it resumes the acpx session so the
+// agent can address the feedback and push a fix.
+func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.OutputLabel, false)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, issue := range issues {
+		if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.
+// It finds the open PR by branch prefix, lists its comments, filters to
+// allowlisted authors and comments newer than the last forwarded ID, and
+// resumes the acpx session when new feedback is present.
+func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	n := issue.Number
+
+	// Find the open PR the agent opened for this issue.
+	prefix := fmt.Sprintf("issue-%d-", n)
+	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if pr == nil {
+		return nil // no PR yet
+	}
+
+	// List all PR comments and identify new ones from allowlisted authors.
+	comments, err := r.Tracker.ListPRComments(ctx, pr.Number)
+	if err != nil {
+		return err
+	}
+
+	st := r.store(n)
+	lastID, err := readPRFeedbackLastID(st)
+	if err != nil {
+		return err
+	}
+
+	var newComments []forges.Comment
+	maxID := lastID
+	for _, c := range comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+		if c.ID > lastID && r.loginAllowed(c.Author.Login) {
+			newComments = append(newComments, c)
+		}
+	}
+	if len(newComments) == 0 {
+		return nil
+	}
+
+	// Check the per-issue PR-feedback budget.
+	count, err := readPRFeedbackCount(st)
+	if err != nil {
+		return err
+	}
+	if count >= p.MaxPRFeedback {
+		return nil // budget exhausted; human must intervene
+	}
+
+	// Check the per-issue start rate-limit.
+	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
+	// Ensure the clone exists (it was removed by cleanup on the OutputLabel
+	// transition) so the agent has a workspace to push fixes from.
+	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n)); err != nil {
+		return err
+	}
+	if r.HelperCmd != "" {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+			return err
+		}
+	}
+	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
+		return err
+	}
+
+	// Move to InProcessLabel before starting the agent (README order).
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+		return err
+	}
+
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return err
+	}
+
+	body := buildPRFeedbackBody(pr, newComments)
+	promptText := agent.RenderPrompt(body, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return err
+	}
+
+	// The session name is deterministic, so we can resume it even after
+	// cleanup cleared the stored sessionKey.
+	session := r.sessionName(n)
+	pid, err := agent.Start(agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		Session:    session,
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return err
+	}
+
+	info := lock.Info{PID: pid, Match: promptPath}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+	// Re-record promptKey and sessionKey so reconcile and finishOne can
+	// resolve this lock back to the correct prompt.
+	if err := st.Set(promptKey, p.Name); err != nil {
+		return err
+	}
+	if err := st.Set(sessionKey, session); err != nil {
+		return err
+	}
+
+	// Update tracking: record the max comment ID seen so the same
+	// comments are not forwarded again on the next tick.
+	if err := st.Set(prFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
+		return err
+	}
+	next := count + 1
+	if err := st.Set(prFeedbackAttemptsKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+
+	note := fmt.Sprintf(
+		"agentloop: new PR feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
+		pr.Number, next, p.MaxPRFeedback)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	r.stats.prFeedbackRelaunched++
+	return r.watchStartup(ctx, p, issue, info)
+}
+
+// buildPRFeedbackBody formats the new PR comments into a prompt body for
+// the resumed acpx session.
+func buildPRFeedbackBody(pr *tracker.PR, comments []forges.Comment) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb,
+		"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
+			"Please address each comment, push the necessary changes to the same branch (%s), "+
+			"and emit a brief summary of what you changed.\n\n",
+		pr.HTMLURL, pr.Head)
+	for i, c := range comments {
+		fmt.Fprintf(&sb, "### Comment %d by @%s\n\n%s\n", i+1, c.Author.Login, c.Body)
+		if i < len(comments)-1 {
+			sb.WriteString("\n")
+		}
+	}
+	return sb.String()
+}
+
+// readPRFeedbackLastID returns the persisted max PR comment ID that was
+// forwarded to the agent. Defaults to 0 (no comments forwarded yet).
+func readPRFeedbackLastID(st *meta.Store) (int64, error) {
+	v, ok, err := st.Get(prFeedbackLastIDKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, nil // treat corrupt value as zero
+	}
+	return id, nil
+}
+
+// readPRFeedbackCount returns the persisted PR-feedback attempt counter.
+// Defaults to 0.
+func readPRFeedbackCount(st *meta.Store) (int, error) {
+	return readCounter(st, prFeedbackAttemptsKey)
+}
+
 // postResult delivers a successful agent's final message back to the issue.
 // The default is a new comment (today's behaviour). When the prompt has
 // UpdateIssueBody set (the built-in plan prompt), the result is spliced into
@@ -1501,13 +1712,17 @@ func (r *Runner) lockPath(n int) string {
 	return filepath.Join(r.metaDir(n), lockFile)
 }
 
-func (r *Runner) authorAllowed(issue forges.Issue) bool {
+func (r *Runner) loginAllowed(login string) bool {
 	for _, u := range r.Loop.Config.Usernames {
-		if issue.Author.Login == u {
+		if login == u {
 			return true
 		}
 	}
 	return false
+}
+
+func (r *Runner) authorAllowed(issue forges.Issue) bool {
+	return r.loginAllowed(issue.Author.Login)
 }
 
 func (r *Runner) excluded() []string {
