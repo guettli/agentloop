@@ -84,6 +84,8 @@ func newRootCmd() *cobra.Command {
 		newGitCredentialCmd(),
 		newDaemonCmd(),
 		newVersionCmd(),
+		newSchedulerCmd(),
+		newRunIssueCmd(),
 	)
 	return cmd
 }

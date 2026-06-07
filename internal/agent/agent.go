@@ -13,6 +13,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -180,6 +181,54 @@ func (s StartSpec) wrapCommand(bin string, args []string) (string, []string) {
 		return "nix", nixArgs
 	}
 	return bin, args
+}
+
+// Run executes one acpx invocation in the foreground and blocks until it
+// finishes. It is the launch path used by the per-issue worker Pod under
+// Kubernetes (the worker process IS the agent's parent and exits when acpx
+// exits), as opposed to Start, which detaches acpx into its own session for
+// the local cron-tick model.
+//
+// The session-ensure step and stream wiring match Start so output.json is
+// produced the same way regardless of which dispatch mode launched the agent.
+func Run(ctx context.Context, spec StartSpec) error {
+	if spec.Config == nil {
+		return fmt.Errorf("agent: nil config")
+	}
+	if spec.Session == "" {
+		return fmt.Errorf("agent: empty session name")
+	}
+	bin := spec.Bin
+	if bin == "" {
+		bin = ExeName
+	}
+	if err := ensureSession(bin, spec); err != nil {
+		return err
+	}
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stdin.Close() }()
+	out, err := os.Create(spec.OutputPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+	errf, err := os.Create(spec.StderrPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = errf.Close() }()
+	runBin, runArgs := spec.wrapCommand(bin, spec.args())
+	cmd := exec.CommandContext(ctx, runBin, runArgs...)
+	cmd.Dir = spec.CloneDir
+	cmd.Stdin = stdin
+	cmd.Stdout = out
+	cmd.Stderr = errf
+	// No Setsid: the worker Pod's lifecycle is the agent's lifecycle, so the
+	// child should die with us on Pod shutdown rather than be reparented.
+	return cmd.Run()
 }
 
 // Start launches acpx detached and returns its PID. It does not wait for the
