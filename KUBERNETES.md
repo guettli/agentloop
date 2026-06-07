@@ -82,7 +82,9 @@ metadata:
 type: Opaque
 stringData:
   GITHUB_TOKEN: "ghp_replace_me"
-  # Add forge tokens / agent credentials as needed.
+  # For Codeberg / Forgejo repos:
+  # GITEA_TOKEN: "your_codeberg_token"
+  # Add other forge tokens / agent credentials as needed.
 ---
 apiVersion: apps/v1
 kind: Deployment
