@@ -17,7 +17,10 @@
 
 {{define "issues-table"}}
 {{if not .Issues}}
-  <p class="text-muted">No per-issue runtime data yet.</p>
+  <div class="alert alert-info" role="status">
+    <p class="mb-1"><strong>No per-issue runtime data yet.</strong> The loop is configured, but agentloop has not yet observed an issue carrying one of its prompt labels.</p>
+    <p class="mb-0 small">Open or label an issue with a prompt's <code>InputLabel</code> (e.g. <code>loop/plan</code>), then wait for the next cron tick. See <a href="https://github.com/guettli/agentloop#label-state-machine" target="_blank" rel="noopener">README &rarr; Label state machine</a> for how labels drive the loop.</p>
+  </div>
 {{else}}
 <div class="table-responsive">
 <table class="table table-sm table-hover align-middle">

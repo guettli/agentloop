@@ -212,6 +212,8 @@ func TestLogoutClearsSession(t *testing.T) {
 }
 
 // TestLoopPartial verifies the htmx partial endpoint that the loop page polls.
+// With no issues on disk, the partial must render a helpful empty state that
+// links to the README — see issue #148.
 func TestLoopPartial(t *testing.T) {
 	s, _ := newTestServer(t)
 	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
@@ -225,9 +227,92 @@ func TestLoopPartial(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("/loop/demo/issues: %d", w.Code)
 	}
-	// With no issues on disk, the partial says so. We just check that it ran.
 	if w.Header().Get("Content-Type") == "" {
 		t.Fatal("partial returned no Content-Type")
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No per-issue runtime data yet",
+		"InputLabel",
+		"https://github.com/guettli/agentloop#label-state-machine",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("empty-state partial missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestDashboardEmptyState verifies a fresh install with no loops shows
+// onboarding guidance pointing at the README — see issue #148.
+func TestDashboardEmptyState(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+	s, err := New(Config{
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(loopDir, dataDir),
+		Store:   store.New(storeDir),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No loops yet",
+		"agentloop init",
+		"https://github.com/guettli/agentloop#running",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard empty state missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssueEmptyStateNoRuns verifies the issue page shows onboarding guidance
+// when an issue meta directory exists but has no runs yet — see issue #148.
+func TestIssueEmptyStateNoRuns(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Create an empty meta directory so the issue page renders without runs.
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issue/42: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No runs recorded yet",
+		"InputLabel",
+		"https://github.com/guettli/agentloop#loop",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue empty state missing %q in body:\n%s", want, body)
+		}
 	}
 }
 
