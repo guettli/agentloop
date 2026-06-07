@@ -29,6 +29,31 @@ func TestFilterCommentsByAuthorKeepsOnlyAllowlisted(t *testing.T) {
 	}
 }
 
+// TestFilterCommentsByAuthorDropsAgentloopOwnComments guards against the
+// endless loop in issue #128: even when the bot account is on the allowlist,
+// agentloop's own automated notes must never be captured, otherwise each
+// "resuming (attempt N/M)" note reads as a fresh user update and re-triggers
+// maybeRedoForUpdate until MaxIssueUpdates is exhausted.
+func TestFilterCommentsByAuthorDropsAgentloopOwnComments(t *testing.T) {
+	cs := []forges.Comment{
+		{Author: forges.User{Login: "guettlibot"}, Body: "real feedback"},
+		{Author: forges.User{Login: "guettlibot"}, Body: "agentloop: the issue was updated while the agent was working; resuming acpx session to adapt (attempt 1/3)."},
+		{Author: forges.User{Login: "guettlibot"}, Body: "  agentloop: previous agent process exited unexpectedly; resuming acpx session (restart 1/3)."},
+	}
+	got := filterCommentsByAuthor(cs, []string{"guettlibot"})
+	want := []snapshotComment{
+		{Author: "guettlibot", Body: "real feedback"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("filtered length = %d, want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
 func TestDiffSnapshotEmptyWhenUnchanged(t *testing.T) {
 	s := issueSnapshot{
 		Title: "T", Body: "B",
