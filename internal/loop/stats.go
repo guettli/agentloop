@@ -72,6 +72,11 @@ type tickStats struct {
 	// parked the loop in cooldown instead of escalating to NeedSupervisor
 	// (see finishOne, rateLimitWait).
 	rateLimited int
+
+	// waiting counts InputLabel issues that were skipped this tick because
+	// at least one declared dependency (a "Depends on #N" line in the issue
+	// body) is still open or unreachable.
+	waiting int
 }
 
 func newTickStats() *tickStats {
@@ -97,10 +102,10 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" rate_limited=%d",
+			" rate_limited=%d waiting=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.rateLimited)
+		s.rateLimited, s.waiting)
 
 	log.Println(b.String())
 }
