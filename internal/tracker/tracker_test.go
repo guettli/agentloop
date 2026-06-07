@@ -28,6 +28,65 @@ func TestTruncateLabelDescription(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunVerdict(t *testing.T) {
+	cases := []struct {
+		status, conclusion, want string
+	}{
+		{"queued", "", CIStatusPending},
+		{"in_progress", "", CIStatusPending},
+		{"completed", "success", CIStatusSuccess},
+		{"completed", "skipped", CIStatusSuccess},
+		{"completed", "neutral", CIStatusSuccess},
+		{"completed", "failure", CIStatusFailure},
+		{"completed", "cancelled", CIStatusFailure},
+		{"completed", "timed_out", CIStatusFailure},
+		{"completed", "action_required", CIStatusFailure},
+		{"completed", "startup_failure", CIStatusFailure},
+		{"completed", "", CIStatusPending},
+	}
+	for _, c := range cases {
+		if got := workflowRunVerdict(c.status, c.conclusion); got != c.want {
+			t.Errorf("workflowRunVerdict(%q,%q) = %q, want %q", c.status, c.conclusion, got, c.want)
+		}
+	}
+}
+
+func TestCommitStatusVerdict(t *testing.T) {
+	cases := []struct{ state, want string }{
+		{"success", CIStatusSuccess},
+		{"failure", CIStatusFailure},
+		{"error", CIStatusFailure},
+		{"pending", CIStatusPending},
+		{"", CIStatusPending},
+	}
+	for _, c := range cases {
+		if got := commitStatusVerdict(c.state); got != c.want {
+			t.Errorf("commitStatusVerdict(%q) = %q, want %q", c.state, got, c.want)
+		}
+	}
+}
+
+func TestCombineCIVerdicts(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"no signals is pending", nil, CIStatusPending},
+		{"all success", []string{CIStatusSuccess, CIStatusSuccess}, CIStatusSuccess},
+		{"any failure wins", []string{CIStatusSuccess, CIStatusFailure, CIStatusPending}, CIStatusFailure},
+		{"pending over success", []string{CIStatusSuccess, CIStatusPending}, CIStatusPending},
+		// Regression: a GitHub Actions failure must win even though the legacy
+		// commit-status API reports nothing (the bug behind issue #111).
+		{"actions failure with empty status", []string{CIStatusFailure}, CIStatusFailure},
+	}
+	for _, c := range cases {
+		if got := combineCIVerdicts(c.in); got != c.want {
+			t.Errorf("%s: combineCIVerdicts(%v) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
 func TestNewRequiresToken(t *testing.T) {
 	t.Setenv("FORGE_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")

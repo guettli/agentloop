@@ -1126,7 +1126,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
-	status, err := r.Tracker.GetCIStatus(ctx, pr.HeadSHA)
+	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
 	}
