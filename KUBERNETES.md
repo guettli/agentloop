@@ -129,7 +129,7 @@ spec:
               # full sleep interval.
               until [ -e /loop/current ]; do sleep 1; done
               while true; do
-                agentloop --loop /loop --loop-data /data/agentloop || true
+                agentloop --loop-dir /loop --loop-data /data/agentloop || true
                 sleep 300                # 5-minute tick
               done
           volumeMounts:
