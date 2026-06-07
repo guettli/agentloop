@@ -91,6 +91,10 @@ type Tracker interface {
 	// set (no CI configured, or no statuses posted yet) is reported as
 	// pending so the gate keeps waiting rather than passing prematurely.
 	GetCIStatus(ctx context.Context, sha string) (string, error)
+
+	// ListPRComments returns every general (non-review-thread) comment on
+	// the pull request identified by prNumber, in chronological order.
+	ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error)
 }
 
 // builders is the canonical forge backend wiring (matches forge's own).
@@ -284,6 +288,10 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 // The reduction is: any failure/error wins, then any pending, otherwise
 // (every status success) success. An empty list means CI has not posted yet,
 // reported as pending so the gate keeps waiting.
+func (c *Client) ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error) {
+	return c.f.PullRequests().ListComments(ctx, c.owner, c.repo, prNumber)
+}
+
 func (c *Client) GetCIStatus(ctx context.Context, sha string) (string, error) {
 	statuses, err := c.f.CommitStatuses().List(ctx, c.owner, c.repo, sha)
 	if err != nil {
