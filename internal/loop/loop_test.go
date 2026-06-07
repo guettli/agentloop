@@ -81,6 +81,10 @@ type fakeTracker struct {
 	// ciStatus maps a head SHA to the CI conclusion GetCIStatus should
 	// return. A missing entry is treated as pending.
 	ciStatus map[string]string
+
+	// prComments maps a PR number to the list of comments on that PR.
+	// Tests populate this to simulate new review feedback.
+	prComments map[int][]forges.Comment
 }
 
 func newFake() *fakeTracker {
@@ -93,6 +97,7 @@ func newFake() *fakeTracker {
 		failComment:      map[int]bool{},
 		prsByPrefix:      map[string]*tracker.PR{},
 		ciStatus:         map[string]string{},
+		prComments:       map[int][]forges.Comment{},
 	}
 }
 
@@ -171,6 +176,10 @@ func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges
 
 func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
 	return f.prsByPrefix[prefix], nil
+}
+
+func (f *fakeTracker) ListPRComments(_ context.Context, prNumber int) ([]forges.Comment, error) {
+	return append([]forges.Comment(nil), f.prComments[prNumber]...), nil
 }
 
 func (f *fakeTracker) GetCIStatus(_ context.Context, sha string) (string, error) {
@@ -2334,6 +2343,220 @@ func TestStartCapturesSnapshot(t *testing.T) {
 	}
 	if len(snap.Comments) != 1 || snap.Comments[0].Author != "guettli" || snap.Comments[0].Body != "initial context" {
 		t.Errorf("snapshot comments mismatch: %+v", snap.Comments)
+	}
+}
+
+// --- issue #107: forward PR feedback to agent ---
+
+// codePromptWithPRFeedback is a code prompt with PR feedback enabled.
+func codePromptWithPRFeedback() *config.Prompt {
+	p := codePrompt()
+	p.MaxPRFeedback = config.DefaultMaxPRFeedback
+	return p
+}
+
+// TestPRFeedbackRelaunches: an issue in OutputLabel with a new allowed-author
+// PR comment is moved to InProcessLabel and the agent is resumed.
+func TestPRFeedbackRelaunches(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Please fix the typo on line 5"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Issue should move to InProcessLabel for the agent to address feedback.
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-in-process") || contains(got, "loop/code-done") {
+		t.Fatalf("PR feedback should move issue to in-process, labels = %v", got)
+	}
+	// Counter should be bumped.
+	if v, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); !ok || v != "1" {
+		t.Fatalf("prFeedbackAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// Last ID should be set to the comment's ID.
+	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "10" {
+		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"10\", true)", v, ok)
+	}
+	// A note should be posted on the issue.
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	}
+	// A lock should be written for the relaunched agent.
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("lock should be written for the relaunched agent")
+	}
+}
+
+// TestPRFeedbackNoPRYetWaits: an OutputLabel issue with no open PR is left
+// untouched; pollPRFeedback simply returns without relaunching.
+func TestPRFeedbackNoPRYetWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	// No PR registered.
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("no-PR issue should stay in OutputLabel: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts should not be set when no PR found")
+	}
+}
+
+// TestPRFeedbackIgnoresNonAllowlistedComments: a PR comment from a
+// non-allowlisted author is filtered out and does not trigger a relaunch.
+func TestPRFeedbackIgnoresNonAllowlistedComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "stranger"}, Body: "bot comment — ignore me"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("non-allowlisted PR comment should not relaunch: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts should stay zero for non-allowlisted comments")
+	}
+}
+
+// TestPRFeedbackSkipsAlreadySentComments: a comment whose ID is at or below
+// the stored prFeedbackLastIDKey is not forwarded again.
+func TestPRFeedbackSkipsAlreadySentComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "already sent"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	// Simulate that comment 10 was already forwarded.
+	if err := r.store(1).Set(prFeedbackLastIDKey, "10"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("already-sent comment should not trigger relaunch: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts must not be bumped for already-sent comments")
+	}
+}
+
+// TestPRFeedbackAtCapDoesNotRelaunch: when the PR-feedback budget is
+// exhausted the issue stays in OutputLabel.
+func TestPRFeedbackAtCapDoesNotRelaunch(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 20, Author: forges.User{Login: "guettli"}, Body: "one more fix please"},
+	}
+	r := newRunner(t, f, "")
+	p := codePromptWithPRFeedback()
+	p.MaxPRFeedback = 2
+	r.Loop.Prompts = []*config.Prompt{p}
+	// Budget already at cap.
+	if err := r.store(1).Set(prFeedbackAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("at-cap PR feedback should leave issue in OutputLabel: %v", got)
+	}
+}
+
+// TestPRFeedbackMaxZeroDisablesFeature: maxPRFeedback=0 disables the
+// feature — PR comments are never forwarded.
+func TestPRFeedbackMaxZeroDisablesFeature(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 5, Author: forges.User{Login: "guettli"}, Body: "should be ignored"},
+	}
+	r := newRunner(t, f, "")
+	p := codePrompt() // MaxPRFeedback defaults to 0 when not set
+	p.MaxPRFeedback = 0
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("maxPRFeedback=0 should disable feedback polling: %v", got)
+	}
+}
+
+// TestPRFeedbackNoCommentsWaits: an OutputLabel issue whose PR has no
+// comments is left untouched.
+func TestPRFeedbackNoCommentsWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	// Empty prComments[7] — no comments yet.
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("issue with no PR comments should stay in OutputLabel: %v", got)
+	}
+}
+
+// TestPRFeedbackOnlyNewComments: when some comments were already forwarded
+// (prFeedbackLastIDKey set) only comments with a higher ID are forwarded.
+func TestPRFeedbackOnlyNewComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "old comment"},
+		{ID: 20, Author: forges.User{Login: "guettli"}, Body: "new feedback"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	// Only comment 10 was already sent.
+	if err := r.store(1).Set(prFeedbackLastIDKey, "10"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// The new comment (ID 20) should trigger a relaunch.
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("new PR comment should relaunch, labels = %v", got)
+	}
+	// lastID should advance to the max comment ID seen (20).
+	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "20" {
+		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"20\", true)", v, ok)
 	}
 }
 

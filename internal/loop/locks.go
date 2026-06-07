@@ -40,6 +40,20 @@ const ciFixAttemptsKey = "ci-fix-attempts"
 // transitions.
 const issueUpdateAttemptsKey = "issue-update-attempts"
 
+// prFeedbackAttemptsKey is the per-issue meta key counting how many times
+// the acpx session has been resumed to address new PR review comments left
+// by an allowlisted user while the issue was in OutputLabel. Intentionally
+// NOT reset by cleanup so the budget accumulates across OutputLabel
+// re-entries and prevents an infinite feedback loop.
+const prFeedbackAttemptsKey = "pr-feedback-attempts"
+
+// prFeedbackLastIDKey is the per-issue meta key storing the maximum
+// forges.Comment ID that was forwarded to the agent in the most recent PR
+// feedback relaunch. Only comments with a higher ID are forwarded in
+// subsequent ticks. Intentionally NOT reset by cleanup so the agent is
+// never sent the same PR comment twice across OutputLabel transitions.
+const prFeedbackLastIDKey = "pr-feedback-last-id"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
