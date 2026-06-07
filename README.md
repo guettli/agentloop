@@ -468,11 +468,14 @@ the issue's state. agentloop moves it through the states:
 loop/plan              (InputLabel — issue is selected, waiting for an agent)
    │  agent starts → move
 loop/plan-in-process  (InProcessLabel — an agent is working)
-   │  success → move                     │  failure → move
-loop/plan-done         (OutputLabel)     │  (remove loop/*, add NeedSupervisor)
+   │  success → move                     │  failure → escalate
+loop/plan-done         (OutputLabel)     │  (add NeedSupervisor; loop/* label is preserved)
 ```
 
-A move = remove the current `loop/*` label, then add the next one.
+A move = remove the current `loop/*` label, then add the next one. An escalation to
+`NeedSupervisor` is an exception: the current `loop/*` label stays on the issue so the
+supervisor sees which step failed. The next tick skips any issue carrying `NeedSupervisor`,
+so the preserved `loop/*` label cannot cause a re-trigger.
 
 When an issue reaches the OutputLabel it no longer carries the InputLabel, so it stops matching and
 is not picked up again. This is the terminal state.
