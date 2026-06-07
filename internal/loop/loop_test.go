@@ -385,7 +385,7 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") || contains(got, "loop/plan-in-process") {
 		t.Fatalf("labels after finish = %v", got)
 	}
-	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done" {
+	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done\n\n<sub>agentloop · agent: claude</sub>" {
 		t.Fatalf("comment = %v", f.comments[1])
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
@@ -443,7 +443,7 @@ func TestRunFinishesWithRoute(t *testing.T) {
 	if contains(got, "loop/plan-done") || contains(got, "loop/plan-in-process") {
 		t.Fatalf("routed labels = %v, should not retain plan-* labels", got)
 	}
-	if len(f.comments[1]) == 0 || f.comments[1][0] != "Plan looks small enough." {
+	if len(f.comments[1]) == 0 || f.comments[1][0] != "Plan looks small enough.\n\n<sub>agentloop · agent: claude</sub>" {
 		t.Fatalf("comment = %v; marker should be stripped", f.comments[1])
 	}
 }
@@ -1584,7 +1584,7 @@ func TestCIGateHoldsAfterSuccess(t *testing.T) {
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
 		t.Fatal("lock should be released after CI hold")
 	}
-	if len(f.comments[1]) == 0 || f.comments[1][0] != "PR opened" {
+	if len(f.comments[1]) == 0 || f.comments[1][0] != "PR opened\n\n<sub>agentloop · agent: claude</sub>" {
 		t.Fatalf("agent comment should be posted: %v", f.comments[1])
 	}
 }
@@ -1976,6 +1976,10 @@ func TestRunFinishUpdatesBodyForPlanPrompt(t *testing.T) {
 	f.issues[1].Body = "Original request from the maintainer.\n"
 
 	r := newRunner(t, f, "")
+	// Set an Account label so the appended footer carries it. This also
+	// asserts the footer is spliced inside the agentloop:plan markers (so a
+	// re-run replaces it cleanly instead of stacking).
+	r.Acpx = &agent.Config{Agent: "claude", Account: "work"}
 	planP := planPrompt()
 	planP.UpdateIssueBody = true
 	r.Loop.Prompts = []*config.Prompt{planP}
@@ -2005,8 +2009,9 @@ func TestRunFinishUpdatesBodyForPlanPrompt(t *testing.T) {
 	if !strings.Contains(body, "Original request from the maintainer.") {
 		t.Fatalf("maintainer text must be preserved, body=%q", body)
 	}
-	if !strings.Contains(body, "<!-- agentloop:plan -->\nfirst plan\n<!-- /agentloop:plan -->") {
-		t.Fatalf("plan section missing from body=%q", body)
+	wantSection := "<!-- agentloop:plan -->\nfirst plan\n\n<sub>agentloop · agent: claude · account: work</sub>\n<!-- /agentloop:plan -->"
+	if !strings.Contains(body, wantSection) {
+		t.Fatalf("plan section with footer missing from body=%q", body)
 	}
 
 	// Re-trigger: maintainer puts loop/plan back on the issue, the agent
@@ -2035,12 +2040,79 @@ func TestRunFinishUpdatesBodyForPlanPrompt(t *testing.T) {
 	if strings.Contains(body, "first plan") {
 		t.Fatalf("re-run should have replaced the previous plan, body=%q", body)
 	}
-	if !strings.Contains(body, "<!-- agentloop:plan -->\nsecond plan\n<!-- /agentloop:plan -->") {
-		t.Fatalf("re-run plan missing from body=%q", body)
+	wantSection2 := "<!-- agentloop:plan -->\nsecond plan\n\n<sub>agentloop · agent: claude · account: work</sub>\n<!-- /agentloop:plan -->"
+	if !strings.Contains(body, wantSection2) {
+		t.Fatalf("re-run plan with footer missing from body=%q", body)
 	}
 	// And still no comments — that is the whole point of the change.
 	if len(f.comments[1]) != 0 {
 		t.Fatalf("re-run must not post a comment, got %v", f.comments[1])
+	}
+}
+
+// TestPostResultFooter exercises the agent-info footer that postResult appends
+// to comments. When acpx-config sets `account:`, the footer carries both the
+// agent type and the account label; with no account set, only the agent
+// segment appears. The footer is wrapped in <sub>…</sub> so GitHub renders it
+// muted.
+func TestPostResultFooter(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		account string
+		want    string
+	}{
+		{"account set", "work", "Done\n\n<sub>agentloop · agent: claude · account: work</sub>"},
+		{"account empty", "", "Done\n\n<sub>agentloop · agent: claude</sub>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			f.add(1, "guettli", "open", "loop/plan-in-process")
+			r := newRunner(t, f, "")
+			r.Acpx = &agent.Config{Agent: "claude", Account: tc.account}
+
+			if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+				t.Fatal(err)
+			}
+			runDir, err := r.store(1).CreateRun(now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+			if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := r.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if len(f.comments[1]) != 1 || f.comments[1][0] != tc.want {
+				t.Fatalf("comment = %q, want %q", f.comments[1], tc.want)
+			}
+		})
+	}
+}
+
+// TestRunFooter directly covers the helper that renders the agent-info footer:
+// empty when no config is wired (test fakes) or no agent is set, otherwise
+// agent and optional account joined with " · " inside a <sub>…</sub> wrapper.
+func TestRunFooter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *agent.Config
+		want string
+	}{
+		{"nil config", nil, ""},
+		{"empty agent", &agent.Config{}, ""},
+		{"agent only", &agent.Config{Agent: "claude"}, "<sub>agentloop · agent: claude</sub>"},
+		{"agent and account", &agent.Config{Agent: "claude", Account: "work"}, "<sub>agentloop · agent: claude · account: work</sub>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runFooter(tc.cfg); got != tc.want {
+				t.Errorf("runFooter = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -2217,7 +2289,7 @@ func TestIssueUpdateSkippedWhenUnchanged(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
 		t.Errorf("issueUpdateAttempts should not be bumped, got %q", v)
 	}
-	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done" {
+	if len(f.comments[1]) != 1 || f.comments[1][0] != "All done\n\n<sub>agentloop · agent: claude</sub>" {
 		t.Errorf("normal success comment expected, got %v", f.comments[1])
 	}
 }

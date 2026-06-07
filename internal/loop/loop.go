@@ -1494,9 +1494,17 @@ func readPRFeedbackCount(st *meta.Store) (int, error) {
 // the issue body between "<!-- agentloop:<name> -->" markers instead — a
 // re-run of the prompt replaces the previous content rather than stacking a
 // new comment under the old one.
+//
+// A short footer identifying the acpx agent type (and operator-supplied
+// account label when set) is appended so users running multiple agent logins
+// can tell at a glance which one produced the output.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+	body := text
+	if footer := runFooter(r.Acpx); footer != "" {
+		body = text + "\n\n" + footer
+	}
 	if !p.UpdateIssueBody {
-		return r.Tracker.CreateComment(ctx, issue.Number, text)
+		return r.Tracker.CreateComment(ctx, issue.Number, body)
 	}
 	// Refresh the body so concurrent edits between this tick's start and now
 	// are not clobbered.
@@ -1504,8 +1512,23 @@ func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.
 	if err != nil {
 		return fmt.Errorf("get issue for body update: %w", err)
 	}
-	body := spliceManagedSection(fresh.Body, planSectionMarker(p.Name), text)
-	return r.Tracker.UpdateIssueBody(ctx, issue.Number, body)
+	merged := spliceManagedSection(fresh.Body, planSectionMarker(p.Name), body)
+	return r.Tracker.UpdateIssueBody(ctx, issue.Number, merged)
+}
+
+// runFooter renders the one-line "agent: X · account: Y" footer appended to
+// every successful agent output (see postResult). Returns "" when no agent
+// config is wired (test fakes) or no agent name is set, so callers can append
+// it unconditionally without producing stray blank lines.
+func runFooter(cfg *agent.Config) string {
+	if cfg == nil || cfg.Agent == "" {
+		return ""
+	}
+	parts := []string{"agent: " + cfg.Agent}
+	if cfg.Account != "" {
+		parts = append(parts, "account: "+cfg.Account)
+	}
+	return "<sub>agentloop · " + strings.Join(parts, " · ") + "</sub>"
 }
 
 // planSectionMarker is the HTML-comment tag agentloop uses to delimit a
