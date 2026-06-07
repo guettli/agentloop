@@ -114,6 +114,32 @@ func deleteSnapshot(metaDir string) error {
 	return err
 }
 
+func cleanBody(body string) string {
+	const (
+		planOpen  = "<!-- agentloop:plan -->"
+		planClose = "<!-- /agentloop:plan -->"
+	)
+	for {
+		startIdx := strings.Index(body, planOpen)
+		if startIdx < 0 {
+			break
+		}
+		endIdx := strings.Index(body[startIdx:], planClose)
+		if endIdx < 0 {
+			body = body[:startIdx]
+			break
+		}
+		endIdx += startIdx + len(planClose)
+		body = body[:startIdx] + body[endIdx:]
+	}
+
+	if idx := strings.Index(body, summaryDelimiter); idx >= 0 {
+		body = body[:idx]
+	}
+
+	return strings.TrimSpace(body)
+}
+
 // diffSnapshot returns a human-readable summary of how curr differs from
 // prev. Empty string means "no observable change" — the caller then knows
 // the agent's answer is still based on the current issue state and can
@@ -125,10 +151,12 @@ func diffSnapshot(prev, curr issueSnapshot) string {
 			"## Title changed\n\n### Before\n\n%s\n\n### After\n\n%s",
 			prev.Title, curr.Title))
 	}
-	if prev.Body != curr.Body {
+	cleanedPrev := cleanBody(prev.Body)
+	cleanedCurr := cleanBody(curr.Body)
+	if cleanedPrev != cleanedCurr {
 		sections = append(sections, fmt.Sprintf(
 			"## Body changed\n\n### Before\n\n%s\n\n### After\n\n%s",
-			prev.Body, curr.Body))
+			cleanedPrev, cleanedCurr))
 	}
 	if cs := diffComments(prev.Comments, curr.Comments); cs != "" {
 		sections = append(sections, "## Comments changed\n\n"+cs)
