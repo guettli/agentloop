@@ -28,6 +28,17 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestLoadConfigAccount(t *testing.T) {
+	path := writeTemp(t, "acpx-config", "agent: claude\naccount: personal\n")
+	c, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if c.Account != "personal" {
+		t.Errorf("Account = %q, want %q", c.Account, "personal")
+	}
+}
+
 func TestLoadConfigUnknownField(t *testing.T) {
 	path := writeTemp(t, "acpx-config", "agent: claude\nbogus: 1\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "bogus") {
