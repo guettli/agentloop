@@ -255,8 +255,14 @@ func (s *Server) handleLoopIssues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hdr := &loopHeader{Name: name}
+	clone, err := s.templates.Clone()
+	if err != nil {
+		log.Printf("webui: clone templates for partial: %v", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.templates.ExecuteTemplate(w, "issues-table", loopPage{
+	if err := clone.ExecuteTemplate(w, "issues-table", loopPage{
 		Loop: hdr, Issues: issues,
 	}); err != nil {
 		log.Printf("webui: render issues partial: %v", err)
