@@ -28,7 +28,10 @@
 
 <h2 class="h4 mt-4">Runs</h2>
 {{if not .Detail.Runs}}
-  <p class="text-muted">No runs recorded.</p>
+  <div class="alert alert-info" role="status">
+    <p class="mb-1"><strong>No runs recorded yet.</strong> agentloop will launch the agent for this issue at the next tick, provided the issue still carries a prompt's <code>InputLabel</code> and is below the per-issue rate limit.</p>
+    <p class="mb-0 small">See <a href="https://github.com/guettli/agentloop#loop" target="_blank" rel="noopener">README &rarr; Loop</a> for how runs are scheduled, or <a href="https://github.com/guettli/agentloop#rate-limit" target="_blank" rel="noopener">README &rarr; Rate-Limit</a> if the counter shows this issue is throttled.</p>
+  </div>
 {{else}}
 <div class="accordion" id="runs">
   {{range $i, $run := .Detail.Runs}}
