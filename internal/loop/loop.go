@@ -96,9 +96,48 @@ type Runner struct {
 	// CI-fix relaunch). nil means clone.SyncBranch — tests inject a no-op.
 	SyncBranch func(ctx context.Context, dir string) error
 
+	// Dispatcher launches the per-issue agent and reports whether previously
+	// launched instances are still alive. nil falls back to
+	// agent.LocalDispatcher{}, which keeps today's detached-subprocess
+	// behaviour. Set to a k8s.JobDispatcher under Kubernetes so each agent run
+	// lives in its own worker Pod.
+	Dispatcher agent.Dispatcher
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
+}
+
+// dispatcher returns r.Dispatcher or the default agent.LocalDispatcher so the
+// rest of the loop code does not need to nil-check.
+func (r *Runner) dispatcher() agent.Dispatcher {
+	if r.Dispatcher != nil {
+		return r.Dispatcher
+	}
+	return agent.LocalDispatcher{}
+}
+
+// dispatch starts an agent run via the configured dispatcher.
+func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.StartSpec) (lock.Info, error) {
+	return r.dispatcher().Start(ctx, issue, spec)
+}
+
+// live reports whether the lock owner identified by info is still alive,
+// going through the configured dispatcher so K8s mode can poll a Job's status
+// instead of /proc.
+func (r *Runner) live(info lock.Info) bool {
+	return r.dispatcher().Live(info)
+}
+
+// isHeldLive is the dispatcher-aware analogue of lock.IsHeldLive: read the
+// lockfile and ask the dispatcher whether its owner is alive. Returns the
+// Info, a liveness bool, and any I/O error.
+func (r *Runner) isHeldLive(path string) (lock.Info, bool, error) {
+	info, ok, err := lock.Read(path)
+	if err != nil || !ok {
+		return lock.Info{}, false, err
+	}
+	return info, r.live(info), nil
 }
 
 // syncBranch resolves the configured SyncBranch hook, defaulting to the real
@@ -508,13 +547,17 @@ func (r *Runner) promptByName(name string) (*config.Prompt, bool) {
 }
 
 // killOrphan sends SIGTERM to a still-live orphan agent. Failures are logged,
-// not fatal: the reconcile must proceed to flag the issue regardless.
+// not fatal: the reconcile must proceed to flag the issue regardless. PID 0
+// (no process to signal — e.g. a Job-dispatched run whose lock has no PID
+// recorded) is left to the dispatcher's own teardown.
 func (r *Runner) killOrphan(info lock.Info) {
-	if !lock.Live(info) {
+	if !r.live(info) {
 		return
 	}
-	if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
-		log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+	if info.PID > 0 {
+		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
+			log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+		}
 	}
 }
 
@@ -609,7 +652,7 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
-		_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+		_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			continue
@@ -841,7 +884,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		return false, err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -853,8 +898,6 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if err != nil {
 		return false, err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return false, err
 	}
@@ -958,7 +1001,9 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		return false, err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -970,8 +1015,6 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err != nil {
 		return false, err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return false, err
 	}
@@ -1265,7 +1308,9 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1277,8 +1322,6 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	if err != nil {
 		return err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1443,7 +1486,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// The session name is deterministic, so we can resume it even after
 	// cleanup cleared the stored sessionKey.
 	session := r.sessionName(n)
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1455,8 +1500,6 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if err != nil {
 		return err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1728,7 +1771,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 	if r.now().Before(until) {
 		return false, nil
 	}
-	_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+	_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 	if err != nil {
 		return false, err
 	}
@@ -1794,7 +1837,9 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 
 	session := r.sessionName(n)
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1808,10 +1853,10 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 	r.stats.started++
 
-	// The lock matches on the unique prompt path, which appears in the agent
-	// process's command line (acpx ... --file <promptPath>). This identifies
-	// exactly this run, so a recycled PID cannot look "still alive".
-	info := lock.Info{PID: pid, Match: promptPath}
+	// The local dispatcher fills the lock with PID + the unique prompt path
+	// (which appears in the agent's argv); the Kubernetes dispatcher fills it
+	// with the worker Job name. Either way, info uniquely identifies this run
+	// so a recycled identifier cannot later look "still alive".
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1847,14 +1892,14 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 	deadline := time.Now().Add(r.crashWatch())
 	seenLive := false
 	for time.Now().Before(deadline) {
-		if lock.Live(info) {
+		if r.live(info) {
 			seenLive = true
 		} else if seenLive {
 			return r.finishOne(ctx, p, issue) // exited within the window
 		}
 		time.Sleep(r.crashPoll())
 	}
-	if !seenLive && !lock.Live(info) {
+	if !seenLive && !r.live(info) {
 		return r.finishOne(ctx, p, issue) // never came up
 	}
 	return nil

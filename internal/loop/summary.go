@@ -15,7 +15,6 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
-	"github.com/guettli/agentloop/internal/lock"
 )
 
 const (
@@ -171,7 +170,7 @@ func renderSummarySection(runs []runSummary) string {
 }
 
 func (r *Runner) updateIssueSummary(ctx context.Context, issue forges.Issue) error {
-	info, live, _ := lock.IsHeldLive(r.lockPath(issue.Number))
+	info, live, _ := r.isHeldLive(r.lockPath(issue.Number))
 	livePID := 0
 	if live {
 		livePID = info.PID
