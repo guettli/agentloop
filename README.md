@@ -298,21 +298,28 @@ trust boundary at the issue author: a non-allowlisted user cannot inject instruc
 # Locking and crash recovery
 
 There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** of
-the owning process plus a **match string** expected in that process's command line
-(`/proc/<pid>/cmdline`).
+the owning process, a **match string** expected in that process's command line
+(`/proc/<pid>/cmdline`), and the owner's process **start time** (field 22 of `/proc/<pid>/stat`).
 
 - Global lock (in ./loop-data): ensures only one agentloop runs at a time. Match = the agentloop
-  executable name.
+  executable name; start time = the agentloop process's own start time.
 - Per-issue agent lock (in loop-data/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
   issue" check. Match = the unique run prompt path, which appears in the agent's argv
   (`acpx … --file <promptPath>`).
 
-A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, or the
-process with that PID has a command line that no longer contains the match string (the PID was
-recycled by an unrelated process). A command-line match is used instead of the executable name
-because acpx is an interpreted CLI — the process is `node`, not `acpx` — and because the unique
-prompt path rules out a false "still alive" after PID recycling. This way a `kill -9` or crash does
-not block future cron ticks forever.
+A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, the
+process with that PID has a command line that no longer contains the match string, or (when the
+lock records a start time) the PID is in use but its start time differs from the recorded one. A
+command-line match is used instead of the executable name because acpx is an interpreted CLI — the
+process is `node`, not `acpx` — and because the unique prompt path rules out a false "still alive"
+after PID recycling. The start time additionally guards against PID reuse by a *same-named*
+process: the `daemon` always runs as **PID 1** named `agentloop`, so without it a leftover `pid:1`
+global lock from a previous (killed) daemon would look perpetually alive to its successor and wedge
+the loop. This way a `kill -9` or crash does not block future ticks forever.
+
+> Lockfiles written before the start-time field was added (no `start` key) fall back to the
+> PID-plus-match check only, so a stale legacy global lock on a persistent volume must be deleted
+> once when upgrading; every lock written afterwards self-heals.
 
 ## Restart after a mid-run crash
 
