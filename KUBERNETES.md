@@ -163,6 +163,32 @@ Two things to know about this manifest:
 - **`loop/` from `git-sync`.** The `git-sync` sidecar pulls your deployment
   repo every minute; agentloop reads the rendered tree at `/loop`. `loop/` is
   meant to be git-tracked, so git-sync is the intended way to deliver it.
+- **Private repo authentication for git-sync.** The manifest above uses a
+  public repo URL. For a private repo, git-sync v4 supports
+  `GITSYNC_USERNAME` / `GITSYNC_PASSWORD` env vars. Inject the password
+  directly from the existing `agentloop-secrets` Secret so the token is never
+  embedded in the repo URL:
+
+  ```yaml
+  - name: git-sync
+    image: registry.k8s.io/git-sync/git-sync:v4.3.0
+    env:
+      - name: GITSYNC_USERNAME
+        value: x-token
+      - name: GITSYNC_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: agentloop-secrets
+            key: GITHUB_TOKEN
+    args:
+      - --repo=https://github.com/your-org/your-private-gitops-repo
+      - --root=/gitops
+      - --period=60s
+      - --link=current
+  ```
+
+  `x-token` is the conventional username for GitHub token-based HTTPS auth;
+  the value does not matter, only the token does.
 
 ## Quickstart on k3s
 
