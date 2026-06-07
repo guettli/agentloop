@@ -343,7 +343,10 @@ snapshot it captured at agent start:
   (`loop-data/REPO/issues/NNNN.meta/snapshot.json`) containing the issue's title, body and the
   list of comments authored by allowlisted users. Comments by non-allowlisted users (bots,
   strangers) are filtered out — the trust boundary stays at the issue-author allowlist, same as
-  for selecting which issues are processed at all.
+  for selecting which issues are processed at all. agentloop's own automated comments (every
+  note it posts starts with `agentloop:`) are also dropped, even when the bot account is itself
+  on the allowlist; otherwise each "resuming (attempt N/M)" note would read as a fresh update and
+  re-trigger the check until the budget is spent (issue #128).
 - **At finish time**: `finishOne` re-captures the same snapshot and computes a diff. If the diff
   is empty (the user did not touch the issue), the transition to `OutputLabel` proceeds normally.
   If the diff is non-empty, the same acpx session is resumed with a follow-up prompt that

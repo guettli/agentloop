@@ -2481,6 +2481,30 @@ func TestPRFeedbackIgnoresNonAllowlistedComments(t *testing.T) {
 	}
 }
 
+// TestPRFeedbackIgnoresAgentloopOwnComments: a PR comment posted by
+// agentloop itself (allowlisted author, body prefixed with "agentloop:")
+// is filtered out and does not trigger a relaunch — see issue #128.
+func TestPRFeedbackIgnoresAgentloopOwnComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "agentloop: new PR feedback on #1; resuming acpx session to address it (attempt 1/3)."},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("agentloop's own PR comment should not relaunch: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts should stay zero for agentloop's own comments")
+	}
+}
+
 // TestPRFeedbackSkipsAlreadySentComments: a comment whose ID is at or below
 // the stored prFeedbackLastIDKey is not forwarded again.
 func TestPRFeedbackSkipsAlreadySentComments(t *testing.T) {

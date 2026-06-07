@@ -21,6 +21,15 @@ import (
 // the issue mid-run (see maybeRedoForUpdate).
 const snapshotFile = "snapshot.json"
 
+// agentloopCommentPrefix marks comments agentloop posts itself (resume
+// notes, restart notes, failure notes — every CreateComment body starts
+// with it). Such comments must never count as a user update: the bot's own
+// account may be on the allowlist, so without this filter each "resuming
+// (attempt N/M)" note would itself read as a fresh issue change and
+// re-trigger maybeRedoForUpdate, looping until MaxIssueUpdates is spent
+// (see issue #128).
+const agentloopCommentPrefix = "agentloop:"
+
 // snapshotComment is the slice of a comment captured in an issueSnapshot:
 // only what the diff needs. Comment IDs are intentionally omitted so the
 // diff is stable across forge backends (each backend numbers comments
@@ -60,6 +69,8 @@ func captureSnapshot(ctx context.Context, t tracker.Tracker, issue forges.Issue,
 // filterCommentsByAuthor keeps only comments whose author is in allowed,
 // preserving order. Used both at capture time (drop bots and strangers
 // before persisting) and as the trust boundary for the diff check.
+// agentloop's own automated comments are always dropped, even when the bot
+// account is on the allowlist, so they cannot be mistaken for a user update.
 func filterCommentsByAuthor(cs []forges.Comment, allowed []string) []snapshotComment {
 	set := map[string]bool{}
 	for _, u := range allowed {
@@ -69,6 +80,9 @@ func filterCommentsByAuthor(cs []forges.Comment, allowed []string) []snapshotCom
 	for _, c := range cs {
 		if !set[c.Author.Login] {
 			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
+			continue // agentloop's own note, not a user update
 		}
 		out = append(out, snapshotComment{Author: c.Author.Login, Body: c.Body})
 	}

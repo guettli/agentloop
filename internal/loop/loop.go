@@ -1331,7 +1331,8 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		if c.ID > maxID {
 			maxID = c.ID
 		}
-		if c.ID > lastID && r.loginAllowed(c.Author.Login) {
+		if c.ID > lastID && r.loginAllowed(c.Author.Login) &&
+			!strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
 			newComments = append(newComments, c)
 		}
 	}
