@@ -231,5 +231,41 @@ func TestLoopPartial(t *testing.T) {
 	}
 }
 
+// TestPartialThenFullPage verifies that executing a partial template (which does not use layout)
+// does not prevent subsequent full page rendering from executing (the template clone bug).
+func TestPartialThenFullPage(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Call the partial endpoint (which executes the partial template)
+	req1 := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req1.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w1 := httptest.NewRecorder()
+	s.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("partial endpoint failed: status %d", w1.Code)
+	}
+
+	// 2. Call a full page endpoint that calls renderPage (which clones s.templates)
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w2 := httptest.NewRecorder()
+	s.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("full page endpoint failed after partial: status %d", w2.Code)
+	}
+
+	body := w2.Body.String()
+	if body == "" {
+		t.Fatal("full page endpoint returned empty body")
+	}
+	if !strings.Contains(body, "Dashboard") {
+		t.Fatalf("full page response does not contain 'Dashboard': %q", body)
+	}
+}
+
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
