@@ -324,3 +324,20 @@ func TestParseResultRateLimitErrorWithAccount(t *testing.T) {
 		t.Errorf("ErrorMessage = %q, want %q", r.ErrorMessage, wantMsg)
 	}
 }
+
+func TestParseResultSuccessWithUsage(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":"req-1","method":"session/prompt","params":{"sessionId":"s1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":1234,"outputTokens":567}}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.InputTokens != 1234 {
+		t.Errorf("InputTokens = %d, want 1234", r.InputTokens)
+	}
+	if r.OutputTokens != 567 {
+		t.Errorf("OutputTokens = %d, want 567", r.OutputTokens)
+	}
+}

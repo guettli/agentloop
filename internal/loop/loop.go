@@ -545,6 +545,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
+		writeRunStats(runDir, agent.Result{}, false, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -595,14 +596,19 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	res, err := agent.ReadResult(runDir)
 	if err != nil {
 		r.stats.finishedFail++
+		writeRunStats(runDir, agent.Result{}, false, r.now())
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err)+stderrTail(runDir))
 	}
+	writeRunStats(runDir, res, res.Success, r.now())
 	if res.Crashed {
 		until, err := r.getCooldown()
 		if err != nil {
 			return err
 		}
 		if r.now().Before(until) {
+			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+				_ = r.updateIssueSummary(ctx, refreshed)
+			}
 			return nil // wait, in cooldown
 		}
 		restarted, err := r.maybeRestart(ctx, p, issue)
@@ -630,6 +636,9 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.cleanup(issue.Number)
+			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+				_ = r.updateIssueSummary(ctx, refreshed)
+			}
 			return nil
 		}
 		r.stats.finishedFail++
@@ -682,10 +691,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		next = withExtraLabel(issue, SupervisorLabel)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
-		return err
-	}
+			return err
+		}
 	r.cleanup(issue.Number)
 	r.stats.finishedOK++
+	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return nil
 }
 
@@ -716,6 +728,9 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 		log.Printf("issue %d: prune runs: %v", issue.Number, err)
 	}
 	r.stats.ciHeld++
+	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return nil
 }
 
@@ -809,6 +824,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		next, p.MaxRestarts)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
+	}
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
 	}
 	return true, r.watchStartup(ctx, p, issue, info)
 }
@@ -930,6 +948,9 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return true, r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1026,6 +1047,9 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 		return err
 	}
 	r.cleanup(issue.Number)
+	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return nil
 }
 
@@ -1236,6 +1260,9 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	r.stats.ciRelaunched++
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1401,6 +1428,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	r.stats.prFeedbackRelaunched++
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
 	return r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1702,6 +1732,9 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 	if err := st.Set(sessionKey, session); err != nil {
 		return err
+	}
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
 	}
 
 	return r.watchStartup(ctx, p, issue, info)
