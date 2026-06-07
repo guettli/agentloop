@@ -397,8 +397,10 @@ CI gate, since the agent has deliberately redirected the issue.
 
 PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
 first open PR whose head branch starts with `issue-<N>-`. If no PR has been opened yet, the gate
-keeps waiting. CI status is the combined commit-status conclusion across all contexts on the PR's
-head commit — any failure wins, then any pending, otherwise success.
+keeps waiting. CI status folds together two sources on the PR's head commit — GitHub Actions (and
+equivalent) **workflow runs**, which the legacy commit-status API does *not* include, plus any
+legacy **commit statuses** — and reduces them: any failure wins, then any pending, otherwise
+success. A head commit with no CI signal at all is treated as pending, so the gate keeps waiting.
 
 ### CI-pass re-trigger: `ciPassLabel`
 
@@ -492,18 +494,20 @@ These label names are the recommended default; they are configurable per prompt.
 
 Two prompts in one repo, each with its own label triple:
 
-| Prompt | InputLabel    | InProcessLabel           | OutputLabel       | Concurrency |
-|--------|---------------|---------------------------|-------------------|-------------|
-| plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
-| code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
+| Prompt | InputLabel    | InProcessLabel           | OutputLabel       | CI gate                  | Concurrency |
+|--------|---------------|---------------------------|-------------------|--------------------------|-------------|
+| plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | —                        | >1 (no PRs) |
+| code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | `loop/code-ci-pending`   | 1 (one PR at a time) |
 
 A human adds `loop/plan` to an issue. agentloop runs the plan agent → splices the plan into the
 issue body between `<!-- agentloop:plan -->` markers (re-triggering replaces the section instead of
 stacking a new comment) → moves the issue to `loop/plan-done`. A human reviews the plan, then adds
 `loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code agent,
-which opens a PR and exits. The issue terminates in `loop/code-done`; a human reviews the PR and
-merges it. Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at
-each step.
+which opens a PR and exits. Because the `code` prompt declares a `ciGateLabel`, the issue is then
+held in `loop/code-ci-pending` until CI on that PR passes: a failure resumes the agent to fix it
+(up to `maxCIFixes` times, then `NeedSupervisor`), and only a green CI advances the issue to
+`loop/code-done`. A human reviews the PR and merges it. Because each prompt's InputLabel is
+distinct, the issue maps to exactly one prompt at each step. (See "CI gate" above.)
 
 ### Auto-merge: hand off to the forge
 
@@ -518,6 +522,11 @@ agentloop ships no built-in "merge the PR" prompt. The two real workflows are:
   reviews, updates the branch if main has moved (the forge's "Update branch"
   button works), and merges manually. This is the default behaviour with the
   built-in `code` prompt.
+
+In both cases the built-in `code` prompt's `ciGateLabel` keeps the issue in
+`loop/code-ci-pending` until CI on the PR passes (resuming the agent to fix CI
+failures along the way), so the issue only reaches `loop/code-done` once CI is
+actually green — it does not advance the moment the agent exits.
 
 If you want agentloop to actively rebase / fix CI / merge from inside the loop
 (the old built-in `merge` prompt's job), drop your own `prompts/merge.md` with

@@ -182,7 +182,7 @@ func (f *fakeTracker) ListPRComments(_ context.Context, prNumber int) ([]forges.
 	return append([]forges.Comment(nil), f.prComments[prNumber]...), nil
 }
 
-func (f *fakeTracker) GetCIStatus(_ context.Context, sha string) (string, error) {
+func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (string, error) {
 	s, ok := f.ciStatus[sha]
 	if !ok {
 		return tracker.CIStatusPending, nil

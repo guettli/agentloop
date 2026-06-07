@@ -49,6 +49,23 @@ func TestDefaultCodePromptHasNoRoutes(t *testing.T) {
 	}
 }
 
+// The built-in "code" prompt gates on CI: a successful run is held in
+// loop/code-ci-pending until the PR's CI passes before advancing to
+// loop/code-done, rather than marking the issue done the moment the agent
+// exits (issue #111).
+func TestDefaultCodePromptGatesOnCI(t *testing.T) {
+	code, err := LoadDefaultPrompt("code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code.CIGateLabel != "loop/code-ci-pending" {
+		t.Errorf("code CIGateLabel = %q, want loop/code-ci-pending", code.CIGateLabel)
+	}
+	if code.MaxCIFixes < 1 {
+		t.Errorf("code MaxCIFixes = %d, want >= 1 so CI failures are retried", code.MaxCIFixes)
+	}
+}
+
 // A user file with `default: plan` adopts the built-in's body, concurrency,
 // timeout and routes while keeping whatever the user explicitly set in
 // front-matter (here: an override of the InputLabel).
