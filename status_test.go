@@ -193,6 +193,65 @@ func TestPrintStatusReportsGlobalLock(t *testing.T) {
 	}
 }
 
+// TestPrintStatusReportsCooldown surfaces the loop-wide Anthropic-quota wait
+// finishOne writes (issue #126). When the file is present and in the future,
+// it must show up in the loop's section so operators can see why a loop is
+// quiet.
+func TestPrintStatusReportsCooldown(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	cooldownPath := filepath.Join(dataDir, "demo", "cooldown.json")
+	if err := os.MkdirAll(filepath.Dir(cooldownPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	until := now().Add(2 * time.Hour)
+	cd := fmt.Sprintf(`{"until":%q}`, until.UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(cooldownPath, []byte(cd), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	got := buf.String()
+	if !strings.Contains(got, "Cooldown: rate-limited until") {
+		t.Errorf("expected cooldown line in output:\n%s", got)
+	}
+	if !strings.Contains(got, "in 2h0m0s") {
+		t.Errorf("expected remaining-time hint in output:\n%s", got)
+	}
+}
+
+// TestPrintStatusReportsExpiredCooldown: a stale cooldown file (whose reset
+// time has already passed) is reported as "expired" so an operator can tell
+// "still pausing" from "the next tick will resume".
+func TestPrintStatusReportsExpiredCooldown(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeConfig(t, loopDir, "demo")
+
+	cooldownPath := filepath.Join(dataDir, "demo", "cooldown.json")
+	if err := os.MkdirAll(filepath.Dir(cooldownPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	past := now().Add(-30 * time.Minute)
+	cd := fmt.Sprintf(`{"until":%q}`, past.UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(cooldownPath, []byte(cd), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+		t.Fatalf("printStatus: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Cooldown: expired") {
+		t.Fatalf("expected expired-cooldown line:\n%s", buf.String())
+	}
+}
+
 func TestMetaDirNumber(t *testing.T) {
 	cases := map[string]struct {
 		n  int

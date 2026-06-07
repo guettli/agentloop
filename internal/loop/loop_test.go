@@ -585,6 +585,59 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 	}
 }
 
+// TestRunRateLimitDoesNotEscalate is the issue #126 regression test: a
+// quota error whose JSON-RPC payload does NOT carry error.data.errorKind
+// (older acpx, bare-API code paths) must still be recognised by the
+// message text and park the loop in cooldown instead of escalating the
+// issue to NeedSupervisor.
+func TestRunRateLimitDoesNotEscalate(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Error message exactly as reported in issue #126, with no error.data
+	// (so res.ErrorKind is empty — the old code path that escalated).
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You've hit your limit · resets 9am (UTC)"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("rate-limit error must not escalate to NeedSupervisor, labels = %v", got)
+	}
+	// The issue is dropped back to InputLabel so the next tick (post-cooldown)
+	// picks it up again.
+	if !contains(got, "loop/plan") {
+		t.Fatalf("rate-limited issue should be returned to InputLabel, labels = %v", got)
+	}
+	// Loop-wide cooldown is set so start() pauses the whole loop until reset.
+	until, err := r.getCooldown()
+	if err != nil {
+		t.Fatalf("getCooldown: %v", err)
+	}
+	if until.IsZero() {
+		t.Fatal("cooldown was not set")
+	}
+	if !until.After(now()) {
+		t.Fatalf("cooldown %v must be in the future relative to %v", until, now())
+	}
+	// A single explanatory comment is posted — no second "failure" comment.
+	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "Anthropic quota") {
+		t.Fatalf("expected one quota-pause comment, got %v", f.comments[1])
+	}
+}
+
 // crashedOutput is acpx's stream signature when its process died mid-run:
 // some JSON-RPC traffic, no terminal session/prompt result and no error.
 const crashedOutput = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}
