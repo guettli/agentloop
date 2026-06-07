@@ -67,6 +67,11 @@ type tickStats struct {
 	// PR review comments from an allowlisted user while the issue was in
 	// OutputLabel (see pollPRFeedback).
 	prFeedbackRelaunched int
+
+	// rateLimited counts agent runs that hit the Anthropic quota and
+	// parked the loop in cooldown instead of escalating to NeedSupervisor
+	// (see finishOne, rateLimitWait).
+	rateLimited int
 }
 
 func newTickStats() *tickStats {
@@ -91,9 +96,11 @@ func (s *tickStats) log(loopName string) {
 
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
-			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d",
+			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
+			" rate_limited=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
-		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched)
+		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
+		s.rateLimited)
 
 	log.Println(b.String())
 }

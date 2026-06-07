@@ -352,6 +352,22 @@ This way the resumed agent picks up commits that landed while it was paused, ins
 that has already moved on. A merge conflict needs a human, so a sync failure escalates the issue to
 `NeedSupervisor` without burning a restart slot.
 
+## Anthropic quota errors: wait, don't escalate
+
+When the agent returns a quota error of the form *"You've hit your limit · resets 9am (UTC)"* —
+either via the JSON-RPC `error.data.errorKind = "rate_limit"` classifier or detected from the
+message text alone — agentloop does **not** route the issue to `NeedSupervisor`. Instead the
+loop writes a cooldown file (`loop-data/REPO-NAME/cooldown.json`) with the reset time it parsed
+out of the message (in UTC; the parser refuses any time that is not explicitly tagged `(UTC)`
+because Claude's default rendering is in the caller's local zone and cannot be reinterpreted).
+The issue is moved back to its `InputLabel` and the per-issue clone is cleaned up; a short
+comment names the wait window. On every tick agentloop's `start`/restart paths check the
+cooldown and skip work until the reset time has passed, then resume normally on the next tick.
+
+The `status` command surfaces an active cooldown under the loop's header
+(`Cooldown: rate-limited until <RFC3339> (in <duration>)`) so operators can tell why a loop
+is quiet without grep'ing logs.
+
 ## Pre-OutputLabel diff check: react to user updates mid-run
 
 A user may edit the issue (title, body, or a follow-up comment) while the agent is working — and

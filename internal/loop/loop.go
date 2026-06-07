@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -664,12 +663,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
 	}
 	if !res.Success {
-		if res.ErrorKind == "rate_limit" {
-			resetTime := r.now().Add(time.Hour)
-			if parsed, ok := parseResetTime(res.ErrorMessage, r.now()); ok {
-				resetTime = parsed
-			}
-			if err := r.setCooldown(resetTime); err != nil {
+		if until, ok := rateLimitWait(res, r.now()); ok {
+			if err := r.setCooldown(until); err != nil {
 				return err
 			}
 			_ = lock.Release(r.lockPath(issue.Number))
@@ -677,6 +672,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.cleanup(issue.Number)
+			note := fmt.Sprintf(
+				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s)",
+				until.Format(time.RFC3339), res.ErrorMessage)
+			if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+				return err
+			}
+			r.stats.rateLimited++
 			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
 				_ = r.updateIssueSummary(ctx, refreshed)
 			}
@@ -1860,30 +1862,25 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 
 // --- helpers ---
 
-func parseResetTime(msg string, now time.Time) (time.Time, bool) {
-	re := regexp.MustCompile(`resets\s+(\d+)(?::(\d+))?\s*(am|pm)?\s*\(UTC\)`)
-	matches := re.FindStringSubmatch(msg)
-	if matches == nil {
-		return time.Time{}, false
+// rateLimitWait classifies a failed agent result as an Anthropic quota error
+// and returns when the quota is expected to reset. It accepts both signals
+// acpx may surface: an explicit error.data.errorKind == "rate_limit", or a
+// message text containing the "resets <H>(:MM)? (am|pm) (UTC)" tail. Older
+// acpx builds (and bare-Claude-API code paths) only set the message text,
+// so detecting on text alone is required — otherwise the run would fall
+// through to fail() and the issue would be escalated to NeedSupervisor for
+// a transient quota event. See issue #126.
+func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
+	if t, ok := agent.RateLimitReset(res.ErrorMessage, now); ok {
+		return t, true
 	}
-	hour, _ := strconv.Atoi(matches[1])
-	min := 0
-	if matches[2] != "" {
-		min, _ = strconv.Atoi(matches[2])
+	if res.ErrorKind == "rate_limit" {
+		// Explicit classification but no parseable reset time: fall back to
+		// a conservative one-hour wait so the loop still pauses instead of
+		// escalating.
+		return now.Add(time.Hour), true
 	}
-	ampm := strings.ToLower(matches[3])
-	if ampm == "pm" && hour < 12 {
-		hour += 12
-	} else if ampm == "am" && hour == 12 {
-		hour = 0
-	}
-
-	nowUTC := now.UTC()
-	resetTime := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), hour, min, 0, 0, time.UTC)
-	if !resetTime.After(nowUTC) {
-		resetTime = resetTime.AddDate(0, 0, 1)
-	}
-	return resetTime, true
+	return time.Time{}, false
 }
 
 func (r *Runner) getCooldown() (time.Time, error) {
