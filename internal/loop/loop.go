@@ -178,6 +178,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.notifySupervisor(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
 	}
+	// File issues for any workflow whose most recent run failed. Runs after
+	// prompt processing (and supervisor notification) so a newly opened
+	// CI-failure issue's loop/code label does not race with start() in the
+	// same tick — the code agent picks it up on the next tick instead, which
+	// keeps the start-of-tick concurrency snapshot accurate.
+	if err := r.checkCIWorkflows(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
+	}
 	return errors.Join(errs...)
 }
 
@@ -199,6 +207,14 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 			if err := r.Tracker.EnsureLabel(ctx, l.name, l.desc); err != nil {
 				return err
 			}
+		}
+	}
+	// Marker label for the per-tick CI workflow check (see checkCIWorkflows).
+	// Registered only when there is a code prompt to consume the issues
+	// agentloop would open; otherwise the label and the check are pointless.
+	if r.ciInputLabel() != "" {
+		if err := r.Tracker.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -238,6 +254,34 @@ func outputLabelDescription(p *config.Prompt) string {
 // ciGateLabelDescription describes the CI-hold state on a CI-gated prompt.
 func ciGateLabelDescription(p *config.Prompt) string {
 	return fmt.Sprintf("Prompt %q finished; waiting for the PR's CI to pass before advancing.", p.Name)
+}
+
+// ciFailureLabelDescription describes the marker label agentloop attaches to
+// issues it opens to report a failing CI workflow (see checkCIWorkflows).
+func ciFailureLabelDescription() string {
+	return "Issue opened by agentloop to track a failing CI workflow; used for deduplication."
+}
+
+// ciInputLabel returns the InputLabel of the code prompt — the one
+// checkCIWorkflows attaches to newly opened CI-failure issues so the code
+// agent picks them up. Returns "" when no such prompt is configured (which
+// disables the per-tick CI workflow check).
+//
+// We prefer a prompt named "code" (matching the built-in defaults) and fall
+// back to the conventional "loop/code" InputLabel for setups that renamed
+// the prompt but kept the canonical label.
+func (r *Runner) ciInputLabel() string {
+	for _, p := range r.Loop.Prompts {
+		if p.Name == "code" {
+			return p.InputLabel
+		}
+	}
+	for _, p := range r.Loop.Prompts {
+		if p.InputLabel == "loop/code" {
+			return p.InputLabel
+		}
+	}
+	return ""
 }
 
 // nextPromptLabel returns the first route target that names another prompt's
@@ -359,6 +403,77 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 			"Resolve by leaving exactly one (or none) before removing %s.",
 		strings.Join(loopLabels(issue), ", "), SupervisorLabel)
 	return r.fail(ctx, issue, note)
+}
+
+// checkCIWorkflows polls the latest run of every configured CI workflow and
+// opens a tracking issue (labelled with the code prompt's InputLabel and the
+// global CIFailureLabel marker) for any whose conclusion is "failure". The
+// title is deterministic per workflow ("CI workflow failed: <name>"), and
+// every existing open issue carrying CIFailureLabel is consulted before
+// creating a new one, so a single failing workflow does not pile up
+// duplicates tick after tick.
+//
+// The check is a no-op when the loop has no prompt to consume the issues
+// (see ciInputLabel) or when the tracker reports no workflow runs (non-GitHub
+// forge, or a repository without GitHub Actions configured).
+func (r *Runner) checkCIWorkflows(ctx context.Context) error {
+	codeLabel := r.ciInputLabel()
+	if codeLabel == "" {
+		return nil
+	}
+	runs, err := r.Tracker.ListWorkflowRuns(ctx)
+	if err != nil {
+		return fmt.Errorf("list workflow runs: %w", err)
+	}
+	if len(runs) == 0 {
+		return nil
+	}
+	existing, err := r.Tracker.ListIssuesByLabel(ctx, config.CIFailureLabel, true)
+	if err != nil {
+		return fmt.Errorf("list %q: %w", config.CIFailureLabel, err)
+	}
+	openTitles := map[string]bool{}
+	for _, iss := range existing {
+		openTitles[iss.Title] = true
+	}
+	var errs []error
+	for _, run := range runs {
+		if run.Conclusion != "failure" {
+			continue
+		}
+		title := ciFailureIssueTitle(run.WorkflowName)
+		if openTitles[title] {
+			continue
+		}
+		body := ciFailureIssueBody(run.WorkflowName, run.HTMLURL)
+		if _, err := r.Tracker.CreateIssue(ctx, title, body, []string{codeLabel, config.CIFailureLabel}); err != nil {
+			errs = append(errs, fmt.Errorf("create issue for workflow %q: %w", run.WorkflowName, err))
+			continue
+		}
+		// Mark the title as taken so a second failing workflow with the
+		// same name in this same tick (unlikely, but possible if two runs
+		// share a name) does not get a second issue.
+		openTitles[title] = true
+		r.stats.ciWorkflowIssuesCreated++
+	}
+	return errors.Join(errs...)
+}
+
+// ciFailureIssueTitle is the deterministic title used for an issue tracking
+// a failing workflow. The exact match against existing open issues' titles
+// is how checkCIWorkflows avoids creating duplicates.
+func ciFailureIssueTitle(workflowName string) string {
+	return "CI workflow failed: " + workflowName
+}
+
+// ciFailureIssueBody is the body checkCIWorkflows writes into the issue it
+// opens. The run URL is included so the code agent can navigate straight to
+// the failing run.
+func ciFailureIssueBody(workflowName, runURL string) string {
+	if runURL == "" {
+		return fmt.Sprintf("The most recent run of CI workflow **%s** failed.\n\nPlease investigate and fix.", workflowName)
+	}
+	return fmt.Sprintf("The most recent run of CI workflow **%s** failed.\n\nRun: %s\n\nPlease investigate and fix.", workflowName, runURL)
 }
 
 // outputLabelSet is the set of every prompt's OutputLabel, used to recognise
