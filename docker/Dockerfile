@@ -22,6 +22,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN mkdir -m 0755 /nix && chown node:node /nix
 RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
 
+# Enable corepack as root first
+RUN corepack enable
+
 USER node
 ENV USER=node
 RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
@@ -29,9 +32,8 @@ RUN mkdir -p /home/node/.config/nix && echo "experimental-features = nix-command
 
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 COPY --from=build /out/agentloop /usr/local/bin/agentloop
 ENV PATH=/home/node/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/agentloop/node_modules/.bin:$PATH
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["agentloop"]
-
