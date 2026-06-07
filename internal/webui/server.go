@@ -16,6 +16,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -90,17 +91,58 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("webauthn: %w", err)
 	}
-	tmpl, err := template.ParseFS(templatesFS, "templates/*.html")
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now}
+	// The "build" template func returns a footer-ready snapshot of the running
+	// binary's version/commit/start-time. The layout pulls it via
+	// {{with build}}…{{end}} so every page shows the same info without each
+	// handler having to thread it through its page struct.
+	tmpl, err := template.New("").Funcs(template.FuncMap{
+		"build": s.buildView,
+	}).ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse templates: %w", err)
 	}
-	s := &Server{cfg: cfg, wa: wa, templates: tmpl, mux: http.NewServeMux(), now: time.Now}
+	s.templates = tmpl
 	s.routes()
 	return s, nil
 }
 
 // SetClock overrides time.Now for tests.
 func (s *Server) SetClock(now func() time.Time) { s.now = now }
+
+// BuildView is the footer-ready snapshot of build metadata. The fields are
+// pre-formatted strings so the template can render them without extra logic.
+type BuildView struct {
+	Version          string
+	Commit           string
+	CommitShort      string
+	Date             string
+	GoVersion        string
+	StartTimeRFC     string
+	StartTimeDisplay string
+	UptimeDisplay    string
+	Copy             string
+}
+
+// buildView returns the BuildView for the current request. It is registered as
+// a template func so every page can render the footer without per-handler
+// plumbing. The clock comes from s.now so tests can pin uptime deterministically.
+func (s *Server) buildView() BuildView {
+	i := buildinfo.Get()
+	now := s.now()
+	up := i.Uptime(now)
+	return BuildView{
+		Version:          i.Version,
+		Commit:           i.Commit,
+		CommitShort:      i.CommitShort,
+		Date:             i.Date,
+		GoVersion:        i.GoVersion,
+		StartTimeRFC:     i.StartTime.UTC().Format(time.RFC3339),
+		StartTimeDisplay: i.StartTime.UTC().Format("2006-01-02 15:04:05 UTC"),
+		UptimeDisplay:    up.String(),
+		Copy:             fmt.Sprintf("%s · started %s · up %s", i.String(), i.StartTime.UTC().Format(time.RFC3339), up),
+	}
+}
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.requireAuth(s.handleDashboard))

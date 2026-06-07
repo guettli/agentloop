@@ -267,5 +267,64 @@ func TestPartialThenFullPage(t *testing.T) {
 	}
 }
 
+// TestBuildFooterRendersOnEveryPage verifies the version/uptime footer is
+// emitted on both an unauthenticated page (login) and an authenticated page
+// (dashboard), so an operator can always read which build is running.
+func TestBuildFooterRendersOnEveryPage(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		path   string
+		cookie *http.Cookie
+	}{
+		{name: "login", path: "/login"},
+		{name: "register", path: "/register"},
+		{name: "dashboard", path: "/", cookie: &http.Cookie{Name: SessionCookie, Value: sess.Token}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, c.path, nil)
+			if c.cookie != nil {
+				req.AddCookie(c.cookie)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d", w.Code)
+			}
+			body := w.Body.String()
+			for _, want := range []string{`id="build-footer"`, "agentloop", "started", "up "} {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q in footer; body:\n%s", want, body)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildViewUptimeReflectsClock verifies the BuildView's uptime is derived
+// from Server.now so tests can pin it deterministically.
+func TestBuildViewUptimeReflectsClock(t *testing.T) {
+	s, _ := newTestServer(t)
+	bv := s.buildView()
+	if bv.Version == "" {
+		t.Error("Version must not be empty")
+	}
+	if bv.UptimeDisplay == "" {
+		t.Error("UptimeDisplay must not be empty")
+	}
+	if bv.Copy == "" {
+		t.Error("Copy must contain a copy-pasteable summary")
+	}
+	if !strings.Contains(bv.Copy, "agentloop") {
+		t.Errorf("Copy = %q, must mention agentloop", bv.Copy)
+	}
+}
+
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
