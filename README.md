@@ -269,15 +269,21 @@ agent's final output (markdown) as a comment to the issue and move it to the Out
 InProcessLabel, add the OutputLabel). If it failed, remove the InProcessLabel and add
 `NeedSupervisor` instead.
 
-Prompts that set `updateIssueBody: true` in front-matter (the built-in `plan` prompt does) deliver
-the agent's final output by rewriting a delimited section of the **issue body** instead of posting a
-comment. The section is wrapped in `<!-- agentloop:<prompt-name> -->` / `<!-- /agentloop:<prompt-name> -->`
-markers, so re-triggering the prompt replaces the previous output in place rather than stacking a
-second comment under the first. Text outside the markers is preserved verbatim.
+Prompts that set `updateIssueBody: true` in front-matter (the built-in `plan` prompt does) publish
+the agent's final output as `ISSUE-NNN.md` in a dedicated **do-not-merge pull request** instead of
+posting an issue comment. The PR's branch is `plan-issue-NNN`, the loop opens (or re-uses) it on
+every plan run, and it carries the `do-not-merge` label so humans and automation alike treat it as
+review-only. The **issue body** is updated to put a link to the PR's "Files changed" diff view at
+the top, wrapped in `<!-- agentloop:<prompt-name> -->` markers so the link is replaced (rather than
+duplicated) on every re-trigger. Text outside the markers is preserved verbatim.
+
+Users leave feedback as inline diff comments on the plan PR; agentloop forwards them to the planning
+agent on the next tick via the existing PR-feedback flow, so the agent revises the plan in place and
+agentloop pushes the file update.
 
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
-prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
-is only the comment.
+prompt is a coding prompt; the PR references the issue. Planning prompts emit only the plan text —
+agentloop is what opens the do-not-merge PR around it.
 
 The agent only ever reads the issue **description** (title + body), never comments. This keeps the
 trust boundary at the issue author: a non-allowlisted user cannot inject instructions by commenting.
@@ -497,13 +503,16 @@ Two prompts in one repo, each with its own label triple:
 | plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
 | code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
 
-A human adds `loop/plan` to an issue. agentloop runs the plan agent → splices the plan into the
-issue body between `<!-- agentloop:plan -->` markers (re-triggering replaces the section instead of
-stacking a new comment) → moves the issue to `loop/plan-done`. A human reviews the plan, then adds
-`loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code agent,
-which opens a PR and exits. The issue terminates in `loop/code-done`; a human reviews the PR and
-merges it. Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at
-each step.
+A human adds `loop/plan` to an issue. agentloop runs the plan agent → publishes the plan as
+`ISSUE-NNN.md` in a do-not-merge PR on branch `plan-issue-NNN`, updates the issue body with a link
+to the PR's diff view at the top (re-triggering reuses the same PR rather than opening a duplicate)
+→ moves the issue to `loop/plan-done`. A human reviews the plan in the PR's "Files changed" view and
+leaves inline comments; agentloop forwards them to the planning agent on the next tick so it can
+revise the plan. When the plan is right, the human adds `loop/code` to the same issue (moving it out
+of `loop/plan-done`). agentloop runs the code agent, which opens its own PR and exits. The issue
+terminates in `loop/code-done`; a human reviews the code PR and merges it. The plan PR remains open
+as a review-only artefact and must not be merged. Because each prompt's InputLabel is distinct, the
+issue maps to exactly one prompt at each step.
 
 ### Auto-merge: hand off to the forge
 

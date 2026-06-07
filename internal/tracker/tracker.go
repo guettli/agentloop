@@ -92,9 +92,27 @@ type Tracker interface {
 	// pending so the gate keeps waiting rather than passing prematurely.
 	GetCIStatus(ctx context.Context, sha string) (string, error)
 
+	// CreatePR opens a pull request from opts.Head into opts.Base with the
+	// given title, body and labels and returns its number and HTML URL.
+	// The plan flow uses it to publish the plan as a do-not-merge PR.
+	CreatePR(ctx context.Context, opts CreatePROpts) (number int, htmlURL string, err error)
+
+	// UpdatePRBody replaces an existing PR's body. The plan flow uses it
+	// on a re-run to refresh the description without opening a duplicate PR.
+	UpdatePRBody(ctx context.Context, number int, body string) error
+
 	// ListPRComments returns every general (non-review-thread) comment on
 	// the pull request identified by prNumber, in chronological order.
 	ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error)
+}
+
+// CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
+type CreatePROpts struct {
+	Head   string
+	Base   string
+	Title  string
+	Body   string
+	Labels []string
 }
 
 // builders is the canonical forge backend wiring (matches forge's own).
@@ -284,14 +302,35 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 	return "", fmt.Errorf("branch %q not found", name)
 }
 
-// GetCIStatus combines every commit status on sha into a single conclusion.
-// The reduction is: any failure/error wins, then any pending, otherwise
-// (every status success) success. An empty list means CI has not posted yet,
-// reported as pending so the gate keeps waiting.
+func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {
+	pr, err := c.f.PullRequests().Create(ctx, c.owner, c.repo, forges.CreatePROpts{
+		Title:  opts.Title,
+		Body:   opts.Body,
+		Head:   opts.Head,
+		Base:   opts.Base,
+		Labels: opts.Labels,
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	return pr.Number, pr.HTMLURL, nil
+}
+
+func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) error {
+	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+		Body: &body,
+	})
+	return err
+}
+
 func (c *Client) ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error) {
 	return c.f.PullRequests().ListComments(ctx, c.owner, c.repo, prNumber)
 }
 
+// GetCIStatus combines every commit status on sha into a single conclusion.
+// The reduction is: any failure/error wins, then any pending, otherwise
+// (every status success) success. An empty list means CI has not posted yet,
+// reported as pending so the gate keeps waiting.
 func (c *Client) GetCIStatus(ctx context.Context, sha string) (string, error) {
 	statuses, err := c.f.CommitStatuses().List(ctx, c.owner, c.repo, sha)
 	if err != nil {

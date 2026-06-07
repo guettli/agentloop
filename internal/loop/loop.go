@@ -35,6 +35,11 @@ import (
 // treated as a global exclusion label.
 const SupervisorLabel = config.SupervisorLabel
 
+// PlanPRLabel is added to every plan PR the loop opens. It signals
+// to humans and automation alike that the PR is a review-only artefact
+// of the plan flow and must never be merged into the base branch.
+const PlanPRLabel = "do-not-merge"
+
 const (
 	lockFile          = "agent.lock"
 	metaSuffix        = ".meta"
@@ -185,6 +190,13 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
+	// PlanPRLabel marks plan PRs as review-only; only ensure it for loops that
+	// use the plan flow (any prompt with UpdateIssueBody=true).
+	if r.hasPlanPrompt() {
+		if err := r.Tracker.EnsureLabel(ctx, PlanPRLabel, planPRLabelDescription()); err != nil {
+			return err
+		}
+	}
 	for _, p := range r.Loop.Prompts {
 		builtin := r.Loop.Builtin[p.Name]
 		labels := []struct{ name, desc string }{
@@ -208,6 +220,23 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 // NeedSupervisor label.
 func supervisorDescription() string {
 	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
+}
+
+// planPRLabelDescription returns the description used for PlanPRLabel.
+func planPRLabelDescription() string {
+	return "Plan PR — review only, do not merge."
+}
+
+// hasPlanPrompt reports whether any prompt in this loop emits a plan PR
+// (i.e. has UpdateIssueBody set). The plan flow opens PRs labelled with
+// PlanPRLabel, so the label only needs to exist on loops that use it.
+func (r *Runner) hasPlanPrompt() bool {
+	for _, p := range r.Loop.Prompts {
+		if p.UpdateIssueBody {
+			return true
+		}
+	}
+	return false
 }
 
 // inputLabelDescription returns a short blurb explaining what adding the
@@ -1297,17 +1326,31 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 }
 
 // pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.
-// It finds the open PR by branch prefix, lists its comments, filters to
-// allowlisted authors and comments newer than the last forwarded ID, and
-// resumes the acpx session when new feedback is present.
+// It finds the open PR (plan PRs by recorded number, code PRs by branch
+// prefix), lists its comments, filters to allowlisted authors and comments
+// newer than the last forwarded ID, and resumes the acpx session when new
+// feedback is present.
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
-	// Find the open PR the agent opened for this issue.
-	prefix := fmt.Sprintf("issue-%d-", n)
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
-	if err != nil {
-		return err
+	// Locate the PR this prompt opened for the issue.
+	// For the plan prompt, the loop creates the PR itself and records its
+	// number/URL in meta; FindPRByBranchPrefix would either miss it (the
+	// branch is "plan-issue-N", not "issue-N-...") or, worse, race with a
+	// concurrent code PR on the same issue. For other prompts, the agent
+	// names its branch "issue-N-<slug>" so the prefix lookup wins.
+	var pr *tracker.PR
+	if p.UpdateIssueBody {
+		if num, url, ok := readPlanPR(r.store(n)); ok {
+			pr = &tracker.PR{Number: num, HTMLURL: url, Head: planBranchName(n)}
+		}
+	} else {
+		prefix := fmt.Sprintf("issue-%d-", n)
+		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+		if err != nil {
+			return err
+		}
+		pr = found
 	}
 	if pr == nil {
 		return nil // no PR yet
@@ -1382,7 +1425,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	body := buildPRFeedbackBody(pr, newComments)
+	body := buildPRFeedbackBody(p, pr, newComments)
 	promptText := agent.RenderPrompt(body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
@@ -1448,14 +1491,25 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 }
 
 // buildPRFeedbackBody formats the new PR comments into a prompt body for
-// the resumed acpx session.
-func buildPRFeedbackBody(pr *tracker.PR, comments []forges.Comment) string {
+// the resumed acpx session. The wording differs between code prompts (the
+// agent is expected to push changes) and plan prompts (the agent re-emits
+// the plan text and the loop pushes the file update).
+func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, comments []forges.Comment) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb,
-		"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
-			"Please address each comment, push the necessary changes to the same branch (%s), "+
-			"and emit a brief summary of what you changed.\n\n",
-		pr.HTMLURL, pr.Head)
+	if p.UpdateIssueBody {
+		fmt.Fprintf(&sb,
+			"Your plan PR (%s) received the following new review comment(s) from the project maintainer. "+
+				"Revise the plan to incorporate the feedback, then emit only the revised plan as your "+
+				"final message — agentloop will update the plan file (ISSUE-NNN.md) and the PR for you. "+
+				"Do not push any commits yourself.\n\n",
+			pr.HTMLURL)
+	} else {
+		fmt.Fprintf(&sb,
+			"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
+				"Please address each comment, push the necessary changes to the same branch (%s), "+
+				"and emit a brief summary of what you changed.\n\n",
+			pr.HTMLURL, pr.Head)
+	}
 	for i, c := range comments {
 		fmt.Fprintf(&sb, "### Comment %d by @%s\n\n%s\n", i+1, c.Author.Login, c.Body)
 		if i < len(comments)-1 {
@@ -1490,22 +1544,15 @@ func readPRFeedbackCount(st *meta.Store) (int, error) {
 
 // postResult delivers a successful agent's final message back to the issue.
 // The default is a new comment (today's behaviour). When the prompt has
-// UpdateIssueBody set (the built-in plan prompt), the result is spliced into
-// the issue body between "<!-- agentloop:<name> -->" markers instead — a
-// re-run of the prompt replaces the previous content rather than stacking a
-// new comment under the old one.
+// UpdateIssueBody set (the built-in plan prompt), the result is published
+// as a do-not-merge PR containing ISSUE-NNN.md, and the issue body is
+// updated with a link to that PR's diff view at the top — a re-run of the
+// prompt updates the same PR rather than opening a duplicate.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
 	if !p.UpdateIssueBody {
 		return r.Tracker.CreateComment(ctx, issue.Number, text)
 	}
-	// Refresh the body so concurrent edits between this tick's start and now
-	// are not clobbered.
-	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
-	if err != nil {
-		return fmt.Errorf("get issue for body update: %w", err)
-	}
-	body := spliceManagedSection(fresh.Body, planSectionMarker(p.Name), text)
-	return r.Tracker.UpdateIssueBody(ctx, issue.Number, body)
+	return r.publishPlanPR(ctx, p, issue, text)
 }
 
 // planSectionMarker is the HTML-comment tag agentloop uses to delimit a

@@ -54,6 +54,18 @@ const prFeedbackAttemptsKey = "pr-feedback-attempts"
 // never sent the same PR comment twice across OutputLabel transitions.
 const prFeedbackLastIDKey = "pr-feedback-last-id"
 
+// planPRNumberKey is the per-issue meta key storing the plan PR's number.
+// The plan flow opens a do-not-merge PR containing the plan markdown and
+// records its number here so subsequent ticks (re-runs, PR feedback) can
+// update the same PR instead of opening a duplicate. Intentionally NOT
+// reset by cleanup so a follow-on plan re-trigger reuses the same PR.
+const planPRNumberKey = "plan-pr-number"
+
+// planPRURLKey is the per-issue meta key storing the plan PR's HTML URL,
+// saved alongside planPRNumberKey so pollPRFeedback can render the URL in
+// the resumed prompt without an extra forge round trip.
+const planPRURLKey = "plan-pr-url"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
