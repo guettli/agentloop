@@ -1166,6 +1166,50 @@ func TestReconcileHandlesDeletedIssue(t *testing.T) {
 	}
 }
 
+func TestReconcileStopsAgentWhenIssueClosed(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store(1).CreateRun(now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("lock for closed issue should be released")
+	}
+}
+
+func TestReconcileStopsAgentWhenSupervisorLabelSet(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store(1).CreateRun(now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("lock for supervisor-labelled issue should be released")
+	}
+}
+
 // TestWatchdogFlagsHungAgent: a live agent lock whose run started longer than
 // the prompt's Timeout ago is killed and the issue is moved to NeedSupervisor.
 func TestWatchdogFlagsHungAgent(t *testing.T) {
