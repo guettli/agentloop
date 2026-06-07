@@ -38,6 +38,23 @@ func TestParseResultError(t *testing.T) {
 	if r.ErrorMessage != "boom" {
 		t.Errorf("ErrorMessage = %q", r.ErrorMessage)
 	}
+	if r.ErrorKind != "" {
+		t.Errorf("ErrorKind = %q, want empty", r.ErrorKind)
+	}
+}
+
+func TestParseResultRateLimitError(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: You've hit your limit · resets 9am (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	r := ParseResult([]byte(stream))
+	if r.Success {
+		t.Error("Success should be false on rate limit error")
+	}
+	if r.ErrorMessage != "Internal error: You've hit your limit · resets 9am (UTC)" {
+		t.Errorf("ErrorMessage = %q", r.ErrorMessage)
+	}
+	if r.ErrorKind != "rate_limit" {
+		t.Errorf("ErrorKind = %q, want %q", r.ErrorKind, "rate_limit")
+	}
 }
 
 func TestParseResultTruncated(t *testing.T) {

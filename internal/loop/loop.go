@@ -6,11 +6,13 @@ package loop
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -596,6 +598,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err)+stderrTail(runDir))
 	}
 	if res.Crashed {
+		until, err := r.getCooldown()
+		if err != nil {
+			return err
+		}
+		if r.now().Before(until) {
+			return nil // wait, in cooldown
+		}
 		restarted, err := r.maybeRestart(ctx, p, issue)
 		if err != nil {
 			return err
@@ -608,6 +617,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
 	}
 	if !res.Success {
+		if res.ErrorKind == "rate_limit" {
+			resetTime := r.now().Add(time.Hour)
+			if parsed, ok := parseResetTime(res.ErrorMessage, r.now()); ok {
+				resetTime = parsed
+			}
+			if err := r.setCooldown(resetTime); err != nil {
+				return err
+			}
+			_ = lock.Release(r.lockPath(issue.Number))
+			if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+				return err
+			}
+			r.cleanup(issue.Number)
+			return nil
+		}
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir))
 	}
@@ -1078,6 +1102,13 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 		return r.handleCIPass(ctx, p, issue)
 	case tracker.CIStatusFailure:
 		r.stats.ciFailed++
+		until, err := r.getCooldown()
+		if err != nil {
+			return err
+		}
+		if r.now().Before(until) {
+			return nil // wait, in cooldown
+		}
 		return r.relaunchForCIFix(ctx, p, issue, pr)
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
@@ -1569,6 +1600,13 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 	if hasAny(issue, r.excluded()) {
 		return false, nil
 	}
+	until, err := r.getCooldown()
+	if err != nil {
+		return false, err
+	}
+	if r.now().Before(until) {
+		return false, nil
+	}
 	_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
 	if err != nil {
 		return false, err
@@ -1699,6 +1737,64 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 }
 
 // --- helpers ---
+
+func parseResetTime(msg string, now time.Time) (time.Time, bool) {
+	re := regexp.MustCompile(`resets\s+(\d+)(?::(\d+))?\s*(am|pm)?\s*\(UTC\)`)
+	matches := re.FindStringSubmatch(msg)
+	if matches == nil {
+		return time.Time{}, false
+	}
+	hour, _ := strconv.Atoi(matches[1])
+	min := 0
+	if matches[2] != "" {
+		min, _ = strconv.Atoi(matches[2])
+	}
+	ampm := strings.ToLower(matches[3])
+	if ampm == "pm" && hour < 12 {
+		hour += 12
+	} else if ampm == "am" && hour == 12 {
+		hour = 0
+	}
+
+	nowUTC := now.UTC()
+	resetTime := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), hour, min, 0, 0, time.UTC)
+	if !resetTime.After(nowUTC) {
+		resetTime = resetTime.AddDate(0, 0, 1)
+	}
+	return resetTime, true
+}
+
+func (r *Runner) getCooldown() (time.Time, error) {
+	path := filepath.Join(filepath.Dir(r.IssuesDir), "cooldown.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	var cd struct {
+		Until time.Time `json:"until"`
+	}
+	if err := json.Unmarshal(data, &cd); err != nil {
+		return time.Time{}, err
+	}
+	return cd.Until, nil
+}
+
+func (r *Runner) setCooldown(until time.Time) error {
+	path := filepath.Join(filepath.Dir(r.IssuesDir), "cooldown.json")
+	cd := struct {
+		Until time.Time `json:"until"`
+	}{
+		Until: until,
+	}
+	data, err := json.Marshal(cd)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
 
 func (r *Runner) now() time.Time {
 	if r.Now != nil {
