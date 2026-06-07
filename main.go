@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
@@ -82,8 +83,24 @@ func newRootCmd() *cobra.Command {
 		newPasskeyCmd(),
 		newGitCredentialCmd(),
 		newDaemonCmd(),
+		newVersionCmd(),
 	)
 	return cmd
+}
+
+// newVersionCmd prints the build version, commit and start time of this
+// binary. The same data is exposed in the Web UI footer, but a CLI flag is
+// useful when the operator is shelled into the container.
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print build version, commit and start time",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), buildinfo.Get().String())
+			return err
+		},
+	}
 }
 
 // newGitCredentialCmd implements the git credential-helper protocol. Git
