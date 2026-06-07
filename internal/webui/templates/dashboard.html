@@ -18,7 +18,10 @@
 
 <h2 class="h4">Loops</h2>
 {{if not .Loops}}
-  <p class="text-muted">No loops found.</p>
+  <div class="alert alert-info" role="status">
+    <p class="mb-1"><strong>No loops yet.</strong> Scaffold one with <code>agentloop init &lt;repo-url&gt;</code>, then point cron at the binary so it ticks.</p>
+    <p class="mb-0 small">See <a href="https://github.com/guettli/agentloop#running" target="_blank" rel="noopener">README &rarr; Running</a> for the walkthrough.</p>
+  </div>
 {{else}}
 <div class="list-group">
   {{range .Loops}}
