@@ -72,6 +72,11 @@ type tickStats struct {
 	// parked the loop in cooldown instead of escalating to NeedSupervisor
 	// (see finishOne, rateLimitWait).
 	rateLimited int
+
+	// idleAlerted counts "pushme" idle warnings emitted this tick (see
+	// checkIdle). Bounded at 1 by the dedup in checkIdle, but logged as an
+	// int so the counter stays consistent with the rest of tickStats.
+	idleAlerted int
 }
 
 func newTickStats() *tickStats {
@@ -97,10 +102,10 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" rate_limited=%d",
+			" rate_limited=%d idle_alerted=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.rateLimited)
+		s.rateLimited, s.idleAlerted)
 
 	log.Println(b.String())
 }
