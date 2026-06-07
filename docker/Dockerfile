@@ -25,10 +25,16 @@ RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
 # Enable corepack as root first
 RUN corepack enable
 
+# Disable sandbox syscall filtering to support building under QEMU emulation
+RUN mkdir -p /etc/nix && echo "filter-syscalls = false" > /etc/nix/nix.conf
+
 USER node
 ENV USER=node
 RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
-RUN mkdir -p /home/node/.config/nix && echo "experimental-features = nix-command flakes" >> /home/node/.config/nix/nix.conf
+RUN mkdir -p /home/node/.config/nix && ( \
+    echo "experimental-features = nix-command flakes" && \
+    echo "filter-syscalls = false" \
+    ) >> /home/node/.config/nix/nix.conf
 
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
