@@ -16,8 +16,15 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 
 # Runtime stage
 FROM node:22-slim
+# pre-commit is installed via pip, not apt: Debian's package is pinned to an
+# old release (< 3.2.0) that rejects the `pre-commit` build stage emitted by
+# modern hook manifests (pre-commit-hooks v5.0.0), which makes every agent
+# commit fail with InvalidManifestError. The pin is tracked by the Renovate
+# customManager in renovate.json5.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini pre-commit curl xz-utils && rm -rf /var/lib/apt/lists/*
+        git ca-certificates tini python3-pip curl xz-utils \
+    && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -m 0755 /nix && chown node:node /nix
 RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
