@@ -126,7 +126,10 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          # amd64-only: the target cluster is amd64 and building both
+          # arches roughly doubles wall-clock (and therefore the time until
+          # keel rolls the Deployment to the new digest). See KUBERNETES.md.
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.image.outputs.tags }}
           # Links the published package to this repo (and inherits its

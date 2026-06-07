@@ -33,9 +33,12 @@ overlapping ticks even when the inner loop fires faster than a tick takes.
 ## Building the image
 
 The repo ships a Dockerfile at [`docker/Dockerfile`](docker/Dockerfile), and
-CI publishes a multi-arch (amd64/arm64) image to `ghcr.io/guettli/agentloop`
-on every version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. Use
-the published image directly (as the manifests below do), or build your own:
+CI publishes an **amd64-only** image to `ghcr.io/guettli/agentloop` on every
+version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. amd64-only
+roughly halves the publish wall-clock and therefore the time until keel rolls
+the Deployment (see "Auto-deploy with keel" below). If you need arm64, build
+your own image from `docker/Dockerfile`. Use the published image directly (as
+the manifests below do), or build your own:
 
 ```bash
 docker build -f docker/Dockerfile -t agentloop:dev .
@@ -121,6 +124,10 @@ spec:
           args:
             - |
               set -e
+              # Wait for git-sync's initial clone before the first tick,
+              # otherwise the first cycle no-ops and real work waits one
+              # full sleep interval.
+              until [ -e /loop/current ]; do sleep 1; done
               while true; do
                 agentloop --loop /loop --loop-data /data/agentloop || true
                 sleep 300                # 5-minute tick
@@ -216,6 +223,40 @@ same `loop` and `loop-data` volumes, then put a `Service` and `Ingress` in
 front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
+
+## Auto-deploy with keel
+
+A merge to `main` triggers CI to publish a new `:latest` digest to
+`ghcr.io/guettli/agentloop`. To roll the Pod onto that digest without a manual
+`kubectl rollout restart`, install [keel](https://keel.sh/) in the cluster and
+add these annotations to the agentloop `Deployment`:
+
+```yaml
+metadata:
+  name: agentloop
+  namespace: agentloop
+  annotations:
+    keel.sh/policy: force            # roll when the :latest digest changes
+    keel.sh/trigger: poll
+    keel.sh/pollSchedule: "@every 1m"
+```
+
+keel polls GHCR from inside the cluster, so no CI credentials need to leave
+the cluster. It honours the Deployment's update strategy, so `Recreate`
+(required because `loop-data` is `ReadWriteOnce`) keeps the old Pod from
+holding the PVC while the new one starts.
+
+After CI finishes a version bump, watch the new Pod come up and confirm its
+running image digest matches the freshly built `:latest`:
+
+```bash
+kubectl -n agentloop get pod -l app=agentloop -w
+kubectl -n agentloop get pod -l app=agentloop \
+  -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="agentloop")].imageID}'
+```
+
+With `@every 1m` polling, keel typically rolls within a minute of the digest
+appearing in GHCR.
 
 ## Operational notes
 
