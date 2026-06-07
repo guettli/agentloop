@@ -22,6 +22,9 @@ type Result struct {
 	// ErrorMessage is set when the stream contained a JSON-RPC error.
 	ErrorMessage string
 
+	// ErrorKind is the classified error kind from JSON-RPC error.data.errorKind.
+	ErrorKind string
+
 	// Text is the concatenated assistant message text (the comment body),
 	// with any trailing route marker stripped.
 	Text string
@@ -71,6 +74,9 @@ type rpcMsg struct {
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
+		Data    *struct {
+			ErrorKind string `json:"errorKind"`
+		} `json:"data"`
 	} `json:"error"`
 }
 
@@ -134,6 +140,9 @@ func ParseResult(data []byte) Result {
 		}
 		if m.Error != nil {
 			res.ErrorMessage = m.Error.Message
+			if m.Error.Data != nil {
+				res.ErrorKind = m.Error.Data.ErrorKind
+			}
 		}
 	}
 	res.Text = strings.TrimSpace(text.String())
