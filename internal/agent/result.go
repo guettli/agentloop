@@ -44,6 +44,12 @@ type Result struct {
 	// Crashed=false). The loop runner uses it to decide whether to relaunch
 	// the run against the same acpx session.
 	Crashed bool
+
+	// InputTokens is the number of input tokens consumed by the agent.
+	InputTokens int
+
+	// OutputTokens is the number of output tokens consumed by the agent.
+	OutputTokens int
 }
 
 // routeMarker matches "<!-- loop-route: TOKEN -->" with surrounding whitespace.
@@ -71,6 +77,10 @@ type rpcMsg struct {
 	} `json:"params"`
 	Result *struct {
 		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			InputTokens  int `json:"inputTokens"`
+			OutputTokens int `json:"outputTokens"`
+		} `json:"usage"`
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
@@ -137,6 +147,10 @@ func ParseResult(data []byte) Result {
 		if m.Result != nil && m.Result.StopReason != "" {
 			sawResult = true
 			res.StopReason = m.Result.StopReason
+			if m.Result.Usage != nil {
+				res.InputTokens = m.Result.Usage.InputTokens
+				res.OutputTokens = m.Result.Usage.OutputTokens
+			}
 		}
 		if m.Error != nil {
 			res.ErrorMessage = m.Error.Message
