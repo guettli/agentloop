@@ -1155,7 +1155,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
-	status, err := r.Tracker.GetCIStatus(ctx, pr.HeadSHA)
+	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
 	}
@@ -1548,11 +1548,34 @@ func readPRFeedbackCount(st *meta.Store) (int, error) {
 // as a do-not-merge PR containing ISSUE-NNN.md, and the issue body is
 // updated with a link to that PR's diff view at the top — a re-run of the
 // prompt updates the same PR rather than opening a duplicate.
+//
+// A short footer identifying the acpx agent type (and operator-supplied
+// account label when set) is appended to comment results so users running
+// multiple agent logins can tell at a glance which one produced the output.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+	body := text
+	if footer := runFooter(r.Acpx); footer != "" {
+		body = text + "\n\n" + footer
+	}
 	if !p.UpdateIssueBody {
-		return r.Tracker.CreateComment(ctx, issue.Number, text)
+		return r.Tracker.CreateComment(ctx, issue.Number, body)
 	}
 	return r.publishPlanPR(ctx, p, issue, text)
+}
+
+// runFooter renders the one-line "agent: X · account: Y" footer appended to
+// every successful agent output (see postResult). Returns "" when no agent
+// config is wired (test fakes) or no agent name is set, so callers can append
+// it unconditionally without producing stray blank lines.
+func runFooter(cfg *agent.Config) string {
+	if cfg == nil || cfg.Agent == "" {
+		return ""
+	}
+	parts := []string{"agent: " + cfg.Agent}
+	if cfg.Account != "" {
+		parts = append(parts, "account: "+cfg.Account)
+	}
+	return "<sub>agentloop · " + strings.Join(parts, " · ") + "</sub>"
 }
 
 // planSectionMarker is the HTML-comment tag agentloop uses to delimit a

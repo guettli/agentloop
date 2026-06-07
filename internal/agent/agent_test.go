@@ -28,6 +28,17 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestLoadConfigAccount(t *testing.T) {
+	path := writeTemp(t, "acpx-config", "agent: claude\naccount: personal\n")
+	c, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if c.Account != "personal" {
+		t.Errorf("Account = %q, want %q", c.Account, "personal")
+	}
+}
+
 func TestLoadConfigUnknownField(t *testing.T) {
 	path := writeTemp(t, "acpx-config", "agent: claude\nbogus: 1\n")
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "bogus") {
@@ -148,4 +159,179 @@ func waitForFile(t *testing.T, path string) string {
 	}
 	t.Fatalf("file %s not written in time", path)
 	return ""
+}
+
+func TestStartRunsWorkspaceSetupScript(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create setup script that writes a sentinel file
+	sentinel := filepath.Join(cloneDir, "sentinel.txt")
+	script := `#!/bin/bash
+echo "setup_ok" > ` + sentinel + `
+`
+	if err := os.WriteFile(filepath.Join(cloneDir, "agentloop-setup.bash"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(dir, "fakeacpx")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-setup-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	if _, err := Start(spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Verify setup script ran
+	data, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("could not read sentinel: %v", err)
+	}
+	if strings.TrimSpace(string(data)) != "setup_ok" {
+		t.Errorf("unexpected sentinel data: %q", data)
+	}
+}
+
+func TestStartRunsWorkspaceSetupScriptFailure(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create setup script that exits with error
+	script := `#!/bin/bash
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(cloneDir, "agentloop-setup.bash"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(dir, "fakeacpx")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-setup-fail",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	if _, err := Start(spec); err == nil {
+		t.Fatal("expected error from failed setup script, got nil")
+	} else if !strings.Contains(err.Error(), "workspace setup failed") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestStartNixWrapping(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create flake.nix
+	if err := os.WriteFile(filepath.Join(cloneDir, "flake.nix"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create mock nix executable
+	mockBinDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(mockBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mockNixLog := filepath.Join(dir, "nix_call.log")
+	mockNixScript := `#!/bin/sh
+echo "$*" >> ` + mockNixLog + `
+`
+	if err := os.WriteFile(filepath.Join(mockBinDir, "nix"), []byte(mockNixScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Override PATH so our mock nix is found
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", mockBinDir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Setenv("PATH", oldPath); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	stub := filepath.Join(dir, "fakeacpx")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-nix",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	if _, err := Start(spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Verify nix was run
+	data, err := os.ReadFile(mockNixLog)
+	if err != nil {
+		t.Fatalf("nix call log missing: %v", err)
+	}
+	nixCall := string(data)
+	if !strings.Contains(nixCall, "develop --command") {
+		t.Errorf("nix not invoked correctly: %q", nixCall)
+	}
+	if !strings.Contains(nixCall, stub) {
+		t.Errorf("wrapped binary %s not in nix call: %q", stub, nixCall)
+	}
 }
