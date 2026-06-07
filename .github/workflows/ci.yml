@@ -21,9 +21,9 @@ jobs:
     name: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
@@ -40,10 +40,10 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      # v8 installs golangci-lint v2, matching the `version: "2"` .golangci.yaml.
+      # v9 installs golangci-lint v2, matching the `version: "2"` .golangci.yaml.
       # The pinned version must be built with Go >= the go.mod toolchain, so it
       # is kept in lockstep with the local nix-pinned golangci-lint (v2.12.2).
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12.2
 
