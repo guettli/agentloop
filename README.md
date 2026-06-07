@@ -275,6 +275,13 @@ comment. The section is wrapped in `<!-- agentloop:<prompt-name> -->` / `<!-- /a
 markers, so re-triggering the prompt replaces the previous output in place rather than stacking a
 second comment under the first. Text outside the markers is preserved verbatim.
 
+Every output agentloop writes back to the issue (the comment in the default path and the spliced
+section in `updateIssueBody` mode) ends with a one-line footer identifying the acpx agent type and,
+when set, the operator-supplied account label: `<sub>agentloop · agent: <agent> · account: <label></sub>`.
+Set `account:` in `acpx-config` to a free-text label (e.g. `personal`, `work`) so users running
+multiple agent logins can tell at a glance which one produced the output. Agent CLIs do not expose
+the signed-in account, so this label is the only reliable signal.
+
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
 prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
 is only the comment.

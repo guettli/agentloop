@@ -63,6 +63,14 @@ type Config struct {
 	// --model, --max-turns, --append-system-prompt.
 	PromptArgs []string `yaml:"promptArgs"`
 
+	// Account is a free-text label (e.g. "personal", "work@acme") that
+	// disambiguates which agent login agentloop is invoking. Agent CLIs do not
+	// expose the signed-in account, so this label is the operator's only way to
+	// tell two accounts apart at a glance. agentloop appends it to every output
+	// it writes back to an issue (see internal/loop.postResult). Empty by
+	// default; no validation.
+	Account string `yaml:"account"`
+
 	// Timeout is the maximum number of seconds an acpx session may run before
 	// it is killed. Defaults to defaultTimeout when zero or unset.
 	// Set to -1 to disable the timeout entirely.

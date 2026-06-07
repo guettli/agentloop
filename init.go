@@ -100,5 +100,9 @@ globalArgs: [--approve-all]
 # Other optional acpx flags:
 # globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
 # execArgs: [--model, sonnet]                   # exec-scoped flags, after "exec"
+# A free-text label distinguishing this agent login (e.g. "personal", "work")
+# from your other accounts. agentloop appends it to every issue summary so two
+# accounts on the same host are easy to tell apart.
+# account: personal
 `
 }
