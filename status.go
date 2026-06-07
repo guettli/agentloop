@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -77,9 +78,43 @@ func printStatus(w io.Writer, loopDir, dataDir string, now time.Time) error {
 		}
 		name := filepath.Base(filepath.Dir(cfgPath))
 		sw.printf("Loop: %s\n", name)
+		printLoopCooldown(sw, filepath.Join(dataDir, name, "cooldown.json"), now)
 		printLoopStatus(sw, filepath.Join(dataDir, name, "issues"), now)
 	}
 	return sw.err
+}
+
+// printLoopCooldown surfaces the loop-wide Anthropic-quota wait set by
+// finishOne when an agent run hit the rate limit (issue #126). The file is
+// absent in the common case and the line is then suppressed; a wait whose
+// reset time has already passed is reported as such so an operator can tell
+// "still pausing" from "ready to resume on the next tick".
+func printLoopCooldown(sw *statusWriter, path string, now time.Time) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		sw.printf("  Cooldown: error reading %s: %v\n", path, err)
+		return
+	}
+	var cd struct {
+		Until time.Time `json:"until"`
+	}
+	if err := json.Unmarshal(data, &cd); err != nil {
+		sw.printf("  Cooldown: error parsing %s: %v\n", path, err)
+		return
+	}
+	if cd.Until.IsZero() {
+		return
+	}
+	until := cd.Until.UTC()
+	if now.Before(until) {
+		sw.printf("  Cooldown: rate-limited until %s (in %s)\n",
+			until.Format(time.RFC3339), until.Sub(now).Round(time.Second))
+		return
+	}
+	sw.printf("  Cooldown: expired at %s (ready to resume)\n", until.Format(time.RFC3339))
 }
 
 // statusWriter is a thin wrapper that records the first write error so the
