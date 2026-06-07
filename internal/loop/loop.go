@@ -281,6 +281,13 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 				continue
 			}
 			seen[issue.Number] = true
+			// An already-escalated issue keeps its loop/* labels (fail()
+			// preserves them), so without this guard a multi-loop
+			// quarantine would re-fire on every tick and stack duplicate
+			// comments. The supervisor owns the resolution.
+			if hasLabel(issue, SupervisorLabel) {
+				continue
+			}
 			if len(loopLabels(issue)) <= 1 {
 				continue
 			}
@@ -547,6 +554,13 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	// block the rest.
 	var errs []error
 	for _, issue := range issues {
+		// fail() preserves the InProcessLabel alongside SupervisorLabel so
+		// the supervisor sees which step broke. Skip such already-escalated
+		// issues here so the next tick does not re-run finishOne (and post
+		// a second failure comment) on the same dead run.
+		if hasLabel(issue, SupervisorLabel) {
+			continue
+		}
 		_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
@@ -632,8 +646,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	next := withLoopLabel(issue, target)
 	if target == SupervisorLabel {
-		// Routing to NeedSupervisor uses the same shape as a failure: drop the
-		// loop/* label and add NeedSupervisor (preserving non-loop labels).
+		// Routing to NeedSupervisor uses the same shape as a failure:
+		// preserve every existing label (including the current loop/* one
+		// so the supervisor sees the state the run failed from) and just
+		// add NeedSupervisor.
 		next = withExtraLabel(issue, SupervisorLabel)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
@@ -965,8 +981,11 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 	return target, nil
 }
 
-// fail moves an issue to NeedSupervisor: release the lock, post note, drop the
-// loop/ label and add SupervisorLabel.
+// fail moves an issue to NeedSupervisor: release the lock, post note and add
+// SupervisorLabel. The issue's existing loop/* label is preserved so the
+// supervisor sees which step the issue failed at; finish/start/pollCIGates
+// each skip any issue already carrying SupervisorLabel so the preserved
+// loop/* label cannot cause a re-trigger on the next tick.
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
@@ -1013,6 +1032,12 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 	}
 	var errs []error
 	for _, issue := range issues {
+		// fail() preserves the CIGateLabel alongside SupervisorLabel.
+		// Skip already-escalated issues so the gate is not polled (and
+		// re-escalated) again after the supervisor has been notified.
+		if hasLabel(issue, SupervisorLabel) {
+			continue
+		}
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}

@@ -448,6 +448,11 @@ func TestRunFinishesWithUnknownRouteFails(t *testing.T) {
 	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-done") {
 		t.Fatalf("unknown-route issue should be NeedSupervisor: %v", got)
 	}
+	// The current loop/* label (loop/plan-in-process) is preserved so the
+	// supervisor sees the state the issue failed from.
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("escalation should preserve loop/plan-in-process: %v", got)
+	}
 }
 
 func TestRunFailureGoesToSupervisor(t *testing.T) {
@@ -471,8 +476,13 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	got := labelsOf(f, 1)
-	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-process") {
+	if !contains(got, SupervisorLabel) {
 		t.Fatalf("failed issue should be NeedSupervisor: %v", got)
+	}
+	// The loop/* label the issue was failing under is preserved so the
+	// supervisor sees which step broke (issue #119).
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("escalation should preserve loop/plan-in-process: %v", got)
 	}
 }
 
@@ -858,8 +868,10 @@ func reviewPrompt() *config.Prompt {
 }
 
 // TestRunQuarantinesMultipleLoopLabels verifies that an issue carrying more
-// than one loop/* label is moved to NeedSupervisor (all loop/* labels dropped,
-// a comment posted) and is not otherwise processed.
+// than one loop/* label is moved to NeedSupervisor (NeedSupervisor added, a
+// comment posted) and is not otherwise processed. The loop/* labels are
+// preserved so the supervisor sees the conflict the comment refers to
+// (issue #119).
 func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	f := newFake()
 	// Two different prompts' input labels at once.
@@ -875,12 +887,22 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 
 	for _, n := range []int{1, 2} {
 		got := labelsOf(f, n)
-		if len(got) != 1 || got[0] != SupervisorLabel {
-			t.Fatalf("issue %d labels = %v, want [%s]", n, got, SupervisorLabel)
+		if !contains(got, SupervisorLabel) {
+			t.Fatalf("issue %d labels = %v, want NeedSupervisor", n, got)
 		}
 		if len(f.comments[n]) != 1 {
 			t.Fatalf("issue %d comments = %v, want exactly one", n, f.comments[n])
 		}
+	}
+	// Issue 1's original loop/* labels are preserved alongside NeedSupervisor
+	// so the supervisor sees the conflict.
+	got1 := labelsOf(f, 1)
+	if !contains(got1, "loop/plan") || !contains(got1, "loop/review") {
+		t.Fatalf("issue 1 should preserve both conflicting loop labels: %v", got1)
+	}
+	got2 := labelsOf(f, 2)
+	if !contains(got2, "loop/plan") || !contains(got2, "loop/plan-in-process") {
+		t.Fatalf("issue 2 should preserve both conflicting loop labels: %v", got2)
 	}
 	// The issue-1 comment names both offending labels.
 	c := f.comments[1][0]
@@ -893,6 +915,18 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	}
 	if _, ok, _ := r.store(1).LatestRunDir(); ok {
 		t.Fatal("quarantined issue should have no run dir")
+	}
+
+	// A second tick must not re-fire the quarantine (no new comment, no new
+	// label edit). Without the SupervisorLabel guard in resolveMultiLoop the
+	// preserved loop/* labels would re-trigger this path every tick.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	for _, n := range []int{1, 2} {
+		if len(f.comments[n]) != 1 {
+			t.Fatalf("issue %d should not get a duplicate quarantine comment on tick 2: %v", n, f.comments[n])
+		}
 	}
 }
 
@@ -1144,8 +1178,13 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) || contains(got, "loop/plan-in-process") {
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
 		t.Fatalf("hung agent labels = %v, want %s", got, SupervisorLabel)
+	}
+	// The loop/* label is preserved on escalation so the supervisor sees
+	// which step the agent was working on when it hung (issue #119).
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("hung agent escalation should preserve loop/plan-in-process: %v", got)
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
 		t.Fatal("hung agent's lock should be released")
