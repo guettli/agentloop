@@ -23,7 +23,7 @@ import (
 // inspector with no other coupling to the loop runner.
 const metaSuffix = ".meta"
 
-// newStatusCmd implements: agentloop status [--loop dir] [--loop-data dir]
+// newStatusCmd implements: agentloop status [--loop-dir dir] [--loop-data dir]
 func newStatusCmd() *cobra.Command {
 	var loopDir, dataDir string
 	cmd := &cobra.Command{
@@ -40,7 +40,7 @@ func newStatusCmd() *cobra.Command {
 			return printStatus(os.Stdout, loopDir, resolvedData, time.Now())
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	return cmd
 }

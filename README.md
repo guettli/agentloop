@@ -819,7 +819,7 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-`--loop` defaults to `./loop`. `--loop-data` defaults to
+`--loop-dir` defaults to `./loop`. `--loop-data` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`, where `<name>` is the
 absolute parent directory of the loop dir with the `$HOME` prefix stripped and
 remaining slashes replaced by underscores. Example: a loop at
@@ -925,7 +925,7 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`--loop` and `--loop-data` default the same way as the cron command (see
+`--loop-dir` and `--loop-data` default the same way as the cron command (see
 "Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the loop
 dir's parent when not given explicitly.
 
@@ -937,8 +937,8 @@ dir's parent when not given explicitly.
 | `--rp-id`     | `localhost`           | WebAuthn Relying Party ID (effective domain, no scheme)     |
 | `--rp-name`   | `AgentLoop`           | Shown by the platform's passkey UI                          |
 | `--origins`   | derived from `--addr` | Comma-separated list of allowed browser origins             |
-| `--loop`      | `loop`                | Config directory                                            |
-| `--loop-data` | derived from `--loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
+| `--loop-dir`  | `loop`                    | Config directory                                            |
+| `--loop-data` | derived from `--loop-dir` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
 
 For anything other than localhost, run the server behind a TLS-terminating
 reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).
