@@ -1601,7 +1601,13 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
-	active := len(inProcess)
+	active := 0
+	for _, issue := range inProcess {
+		if issue.State == "closed" || hasAny(issue, r.excluded()) {
+			continue
+		}
+		active++
+	}
 	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
 	if err != nil {
 		return err

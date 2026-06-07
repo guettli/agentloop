@@ -338,6 +338,27 @@ func TestRunRespectsConcurrency(t *testing.T) {
 	}
 }
 
+func TestRunRespectsConcurrencyExcludesClosedAndSupervisor(t *testing.T) {
+	f := newFake()
+	// Issue #1 is closed but has loop/plan-in-process.
+	f.add(1, "guettli", "closed", "loop/plan-in-process")
+	// Issue #2 has SupervisorLabel and loop/plan-in-process.
+	f.add(2, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
+	// Issue #3 is open and waiting to start.
+	f.add(3, "guettli", "open", "loop/plan")
+
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Issue #3 should have started (meaning loop/plan-in-process label added)
+	// because the closed and supervisor-labeled issues are ignored for concurrency.
+	if got := labelsOf(f, 3); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue 3 should start since closed/escalated issues do not consume concurrency: %v", got)
+	}
+}
+
 func TestRunFinishesSuccessfully(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
