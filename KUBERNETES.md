@@ -120,7 +120,7 @@ spec:
             - |
               set -e
               while true; do
-                agentloop --loop /loop --loop-data /data/agentloop || true
+                agentloop --loop /loop/current --loop-data /data/agentloop || true
                 sleep 300                # 5-minute tick
               done
           volumeMounts:
