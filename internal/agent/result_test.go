@@ -1,6 +1,10 @@
 package agent
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // successStream mirrors real acpx 0.10.0 / claude-agent-acp 0.36.1 output:
 // session/update params carry {sessionId, update:{sessionUpdate, content}},
@@ -44,6 +48,10 @@ func TestParseResultError(t *testing.T) {
 }
 
 func TestParseResultRateLimitError(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", "")
+
 	stream := `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: You've hit your limit · resets 9am (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
 	r := ParseResult([]byte(stream))
 	if r.Success {
@@ -285,5 +293,34 @@ func TestParseResultToolCallBeforeAnyText(t *testing.T) {
 	r := ParseResult([]byte(stream))
 	if r.Text != "only message" {
 		t.Errorf("Text = %q, want %q", r.Text, "only message")
+	}
+}
+
+func TestParseResultRateLimitErrorWithAccount(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+
+	tmp, err := os.MkdirTemp("", "agentloop-test-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+
+	_ = os.Setenv("HOME", tmp)
+
+	// Write mock .claude.json
+	mockConfig := `{"oauthAccount":{"emailAddress":"test-user@googlemail.com"}}`
+	if err := os.WriteFile(filepath.Join(tmp, ".claude.json"), []byte(mockConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stream := `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: You've hit your limit · resets 9am (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	r := ParseResult([]byte(stream))
+	if r.Success {
+		t.Error("Success should be false on rate limit error")
+	}
+	wantMsg := "Internal error: You've hit your limit · resets 9am (UTC) (account: test-user@googlemail.com)"
+	if r.ErrorMessage != wantMsg {
+		t.Errorf("ErrorMessage = %q, want %q", r.ErrorMessage, wantMsg)
 	}
 }
