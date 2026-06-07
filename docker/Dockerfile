@@ -17,11 +17,21 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 # Runtime stage
 FROM node:22-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini pre-commit && rm -rf /var/lib/apt/lists/*
+        git ca-certificates tini pre-commit curl xz-utils && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -m 0755 /nix && chown node:node /nix
+RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
+
+USER node
+ENV USER=node
+RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
+RUN mkdir -p /home/node/.config/nix && echo "experimental-features = nix-command flakes" >> /home/node/.config/nix/nix.conf
+
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile
 COPY --from=build /out/agentloop /usr/local/bin/agentloop
-ENV PATH=/agentloop/node_modules/.bin:$PATH
+ENV PATH=/home/node/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/agentloop/node_modules/.bin:$PATH
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["agentloop"]
+
