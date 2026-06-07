@@ -426,6 +426,18 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 	if err != nil {
 		return err
 	}
+	if issue.State == "closed" || hasLabel(issue, SupervisorLabel) {
+		r.killOrphan(lk.info)
+		if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
+			writeRunStats(runDir, agent.Result{}, false, r.now())
+		}
+		_ = lock.Release(r.lockPath(lk.number))
+		r.cleanup(lk.number)
+		if refreshed, err := r.Tracker.GetIssue(ctx, lk.number); err == nil {
+			_ = r.updateIssueSummary(ctx, refreshed)
+		}
+		return nil
+	}
 	if r.lockMatchesLabels(lk, issue) {
 		return nil // healthy: the expected InProcessLabel is still present
 	}
