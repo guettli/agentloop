@@ -691,8 +691,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		next = withExtraLabel(issue, SupervisorLabel)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
-			return err
-		}
+		return err
+	}
 	r.cleanup(issue.Number)
 	r.stats.finishedOK++
 	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
