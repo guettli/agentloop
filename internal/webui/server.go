@@ -392,6 +392,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Lock:    lock,
 		Summary: total,
 		PerLoop: perLoop,
+		Now:     s.now(),
 	})
 }
 
@@ -403,6 +404,10 @@ type dashboardPage struct {
 	Lock    GlobalLockView
 	Summary SummaryView
 	PerLoop map[string]SummaryView
+	// Now is the wall clock at request time; the dashboard template passes it
+	// into SummaryView.Badge so "stale" is computed against the same instant
+	// the rest of the page sees.
+	Now time.Time
 }
 
 type loopPage struct {
