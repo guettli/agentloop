@@ -87,6 +87,119 @@ func TestEnsureNonEmptyNonRepoFails(t *testing.T) {
 	}
 }
 
+func TestSeedFromCache(t *testing.T) {
+	origin := initOrigin(t)
+	cache := filepath.Join(t.TempDir(), "clone-cache")
+	ctx := context.Background()
+
+	// Prime the cache from origin (same shape as the Runner does once per
+	// tick before seeding).
+	if err := Ensure(ctx, origin, "main", cache); err != nil {
+		t.Fatalf("Ensure cache: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "issues", "1234")
+	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+		t.Fatalf("SeedFromCache: %v", err)
+	}
+
+	// Tracked file was copied via the local clone.
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		t.Fatalf("seeded file missing: %v", err)
+	}
+
+	// origin URL must point at the forge (repoURL), not the local cache, so
+	// the agent's push and subsequent fetches go upstream.
+	remote := gitOutput(t, dir, "remote", "get-url", "origin")
+	if remote != origin {
+		t.Fatalf("origin URL = %q, want %q", remote, origin)
+	}
+
+	// HEAD must be on headBranch.
+	head := gitOutput(t, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if head != "main" {
+		t.Fatalf("HEAD branch = %q, want main", head)
+	}
+}
+
+// TestSeedFromCacheDoesNotTouchRepoURL verifies the network/forge URL is
+// never consulted on the per-issue seed: SeedFromCache succeeds even when
+// repoURL points at a directory that doesn't exist, as long as cacheDir is
+// already populated. This is what makes the cache worth having.
+func TestSeedFromCacheDoesNotTouchRepoURL(t *testing.T) {
+	origin := initOrigin(t)
+	cache := filepath.Join(t.TempDir(), "clone-cache")
+	ctx := context.Background()
+
+	if err := Ensure(ctx, origin, "main", cache); err != nil {
+		t.Fatalf("Ensure cache: %v", err)
+	}
+
+	bogusRepoURL := filepath.Join(t.TempDir(), "does-not-exist")
+	dir := filepath.Join(t.TempDir(), "issues", "1234")
+	if err := SeedFromCache(ctx, bogusRepoURL, "main", cache, dir); err != nil {
+		t.Fatalf("SeedFromCache must not contact repoURL: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		t.Fatalf("seeded file missing: %v", err)
+	}
+	// origin gets rewritten to bogusRepoURL; that's fine — the point of this
+	// test is that the seed step itself never tried to read it.
+}
+
+// TestSeedFromCacheRefreshesExistingClone ensures the existing-dir path
+// behaves like Ensure (fetch + reset from the forge), so a clone that's
+// already on disk still picks up upstream changes.
+func TestSeedFromCacheRefreshesExistingClone(t *testing.T) {
+	origin := initOrigin(t)
+	cache := filepath.Join(t.TempDir(), "clone-cache")
+	ctx := context.Background()
+
+	if err := Ensure(ctx, origin, "main", cache); err != nil {
+		t.Fatalf("Ensure cache: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "1234")
+	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+		t.Fatalf("SeedFromCache (initial): %v", err)
+	}
+
+	// Dirty the working copy.
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untracked := filepath.Join(dir, "junk.txt")
+	if err := os.WriteFile(untracked, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+		t.Fatalf("SeedFromCache (refresh): %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "README.md"))
+	if err != nil || string(got) != "hello\n" {
+		t.Fatalf("tracked file not restored: %q (%v)", got, err)
+	}
+	if _, err := os.Stat(untracked); !os.IsNotExist(err) {
+		t.Fatalf("untracked file not removed (err=%v)", err)
+	}
+}
+
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	s := string(out)
+	for len(s) > 0 && (s[len(s)-1] == '\n' || s[len(s)-1] == '\r') {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
 func TestRemove(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "clone")
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
