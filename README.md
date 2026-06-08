@@ -28,6 +28,7 @@ loop/                                  # config (git-tracked)
 loop-data/                             # runtime state (not tracked)
   agentloop.lock                       # global lock
   REPO-NAME/
+    clone-cache/                       # shared local clone, seed for per-issue clones
     issues/
       NNNN/                            # git clone for solving issue NNNN
       NNNN.meta/                       # per-issue metadata (survives clone cleanup)
@@ -480,6 +481,15 @@ line counts it under `ci_workflow_issues_created=`.
 
 When (re)using a clone directory: remove unknown / untracked files and reset to the configured
 head-branch (default "main"), so every agent starts from a clean, known state.
+
+To avoid re-downloading the full repository history from the forge for every issue, agentloop
+keeps a shared local clone of the configured head-branch at `loop-data/REPO-NAME/clone-cache/`.
+At most once per tick it is refreshed (`git fetch origin` + reset to `origin/<head-branch>`), and
+a fresh per-issue clone is seeded from it via `git clone --local` (which hard-links pack files on
+the same filesystem). The per-issue clone's `origin` URL is then rewritten back to the forge so
+the agent's push and any later `git fetch` go upstream — not to the local cache. An existing
+per-issue clone is refreshed in place against the forge as before; the cache is only consulted
+when a per-issue clone has to be created from scratch.
 
 After cloning, agentloop installs a per-clone `credential.helper` that calls back into agentloop
 (`agentloop git-credential`) to look up the forge token at push time — using the same resolution as
