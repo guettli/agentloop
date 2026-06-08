@@ -168,20 +168,7 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
-func (s StartSpec) hasFlake() bool {
-	_, err := os.Stat(filepath.Join(s.CloneDir, "flake.nix"))
-	return err == nil
-}
 
-func (s StartSpec) wrapCommand(bin string, args []string) (string, []string) {
-	if s.hasFlake() {
-		var nixArgs []string
-		nixArgs = append(nixArgs, "develop", "--command", bin)
-		nixArgs = append(nixArgs, args...)
-		return "nix", nixArgs
-	}
-	return bin, args
-}
 
 // Run executes one acpx invocation in the foreground and blocks until it
 // finishes. It is the launch path used by the per-issue worker Pod under
@@ -220,8 +207,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		return err
 	}
 	defer func() { _ = errf.Close() }()
-	runBin, runArgs := spec.wrapCommand(bin, spec.args())
-	cmd := exec.CommandContext(ctx, runBin, runArgs...)
+	cmd := exec.CommandContext(ctx, bin, spec.args()...)
 	cmd.Dir = spec.CloneDir
 	cmd.Stdin = stdin
 	cmd.Stdout = out
@@ -253,16 +239,7 @@ func Start(spec StartSpec) (int, error) {
 	// Run workspace setup script if present
 	setupScript := "agentloop-setup.bash"
 	if _, err := os.Stat(filepath.Join(spec.CloneDir, setupScript)); err == nil {
-		var runBin string
-		var runArgs []string
-		if spec.hasFlake() {
-			runBin = "nix"
-			runArgs = []string{"develop", "--command", "bash", "./" + setupScript}
-		} else {
-			runBin = "bash"
-			runArgs = []string{"./" + setupScript}
-		}
-		cmd := exec.Command(runBin, runArgs...)
+		cmd := exec.Command("bash", "./"+setupScript)
 		cmd.Dir = spec.CloneDir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return 0, fmt.Errorf("workspace setup failed: %w: %s", err, out)
@@ -291,8 +268,7 @@ func Start(spec StartSpec) (int, error) {
 	}
 	defer func() { _ = errf.Close() }()
 
-	runBin, runArgs := spec.wrapCommand(bin, spec.args())
-	cmd := exec.Command(runBin, runArgs...)
+	cmd := exec.Command(bin, spec.args()...)
 	cmd.Dir = spec.CloneDir
 	cmd.Stdin = stdin
 	cmd.Stdout = out
@@ -316,8 +292,7 @@ func Start(spec StartSpec) (int, error) {
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
 func ensureSession(bin string, spec StartSpec) error {
-	runBin, runArgs := spec.wrapCommand(bin, spec.ensureSessionArgs())
-	cmd := exec.Command(runBin, runArgs...)
+	cmd := exec.Command(bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
