@@ -73,6 +73,11 @@ type tickStats struct {
 	// (see finishOne, rateLimitWait).
 	rateLimited int
 
+	// waiting counts InputLabel issues that were skipped this tick because
+	// at least one declared dependency (a "Depends on #N" line in the issue
+	// body) is still open or unreachable.
+	waiting int
+
 	// idleAlerted counts "pushme" idle warnings emitted this tick (see
 	// checkIdle). Bounded at 1 by the dedup in checkIdle, but logged as an
 	// int so the counter stays consistent with the rest of tickStats.
@@ -102,10 +107,10 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" rate_limited=%d idle_alerted=%d",
+			" rate_limited=%d waiting=%d idle_alerted=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.rateLimited, s.idleAlerted)
+		s.rateLimited, s.waiting, s.idleAlerted)
 
 	log.Println(b.String())
 }
