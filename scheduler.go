@@ -20,11 +20,13 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// defaultSchedulerInterval is the time between two ticks the long-running
-// scheduler runs. 5 minutes is the same cadence the cron deployment uses, so
-// behaviour does not change when you migrate from cron + while-loop to
-// `agentloop scheduler` in a Pod.
-const defaultSchedulerInterval = 5 * time.Minute
+// defaultSchedulerInterval is the time between two scheduled ticks the
+// long-running scheduler runs. With forge webhooks waking the daemon in
+// between, this is the safety-net cadence (cooldown expiry, idle-alert
+// window, missed/dropped events). Webhook delivery is not yet wired in
+// `scheduler` mode under Kubernetes, so a busy in-cluster install can
+// still pass --interval=5m to keep the historical cadence.
+const defaultSchedulerInterval = time.Hour
 
 // defaultLeaseName is the Lease object the scheduler campaigns on. Operators
 // can override with --lease-name when running multiple agentloop instances
@@ -80,7 +82,7 @@ func newSchedulerCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
-	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "tick interval (time between scheduled runs)")
+	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election (in-cluster only)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
 	return cmd

@@ -29,7 +29,14 @@
   {{end}}
 </nav>
 
-<h1 class="mb-3">Issue #{{.Detail.Number}}</h1>
+<h1 class="mb-3">
+  Issue #{{.Detail.Number}}
+  {{if .Detail.IssueURL}}
+    <a href="{{.Detail.IssueURL}}" target="_blank" rel="noopener noreferrer"
+       class="ms-2 fs-6 align-middle"
+       title="Open issue #{{.Detail.Number}} on the forge">view on forge &#8599;</a>
+  {{end}}
+</h1>
 
 <dl class="row">
   <dt class="col-sm-3">Prompt</dt>
@@ -46,6 +53,20 @@
 
   <dt class="col-sm-3">Rate limit</dt>
   <dd class="col-sm-9">{{.Detail.RateLimitCount}}/{{.Detail.RateLimitMax}} in last {{.Detail.RateLimitWindow}}</dd>
+
+  {{if .Detail.PlanPRURL}}
+  <dt class="col-sm-3">Plan PR</dt>
+  <dd class="col-sm-9">
+    <a href="{{.Detail.PlanPRURL}}" target="_blank" rel="noopener noreferrer">#{{.Detail.PlanPRNumber}} &#8599;</a>
+  </dd>
+  {{end}}
+
+  {{if .Detail.CodePRURL}}
+  <dt class="col-sm-3">Code PR</dt>
+  <dd class="col-sm-9">
+    <a href="{{.Detail.CodePRURL}}" target="_blank" rel="noopener noreferrer">#{{.Detail.CodePRNumber}} &#8599;</a>
+  </dd>
+  {{end}}
 </dl>
 
 <h2 class="h4 mt-4">Runs</h2>
@@ -91,9 +112,13 @@
               <dt class="col-sm-3">Final message</dt>
               <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.Text}}</pre></dd>
             {{end}}
+
+            <dt class="col-sm-3">Transcript</dt>
+            <dd class="col-sm-9"><a href="/loop/{{$.LoopName}}/issue/{{$.Detail.Number}}/run/{{$run.Name}}">View full transcript &rarr;</a></dd>
           </dl>
         {{else}}
-          <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+          <p class="text-muted mb-1">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+          <p class="mb-0"><a href="/loop/{{$.LoopName}}/issue/{{$.Detail.Number}}/run/{{$run.Name}}">View transcript &rarr;</a></p>
         {{end}}
       </div>
     </div>

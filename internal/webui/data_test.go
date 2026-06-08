@@ -181,7 +181,10 @@ func TestSummariesEndToEnd(t *testing.T) {
 	if !ok {
 		t.Fatalf("no summary for demo; got %v", perLoop)
 	}
-	want := SummaryView{Total: 5, Running: 1, AwaitingCI: 1, Failed24h: 1, Done: 1}
+	want := SummaryView{
+		Total: 5, Running: 1, AwaitingCI: 1, Failed24h: 1, Done: 1,
+		LatestRunStart: now.Add(-15 * time.Minute),
+	}
 	if got != want {
 		t.Errorf("perLoop[demo] = %+v, want %+v", got, want)
 	}
@@ -258,6 +261,83 @@ func TestIssueNumbersMatchesIssues(t *testing.T) {
 	// A loop with no issues directory returns nil without error.
 	if got, err := d.IssueNumbers("missing"); err != nil || got != nil {
 		t.Errorf("missing loop: got=%v err=%v, want nil/nil", got, err)
+	}
+}
+
+func TestSummaryBadge(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		s         SummaryView
+		wantKind  string
+		wantCount int
+	}{
+		{
+			name:     "empty summary is stale",
+			s:        SummaryView{},
+			wantKind: "stale",
+		},
+		{
+			name:     "old activity outside the window is stale",
+			s:        SummaryView{Total: 1, Done: 1, LatestRunStart: now.Add(-8 * 24 * time.Hour)},
+			wantKind: "stale",
+		},
+		{
+			name:      "recent successful run is idle",
+			s:         SummaryView{Total: 1, Done: 1, LatestRunStart: now.Add(-time.Hour)},
+			wantKind:  "idle",
+			wantCount: 1,
+		},
+		{
+			name:      "awaiting CI counts toward idle",
+			s:         SummaryView{Total: 2, AwaitingCI: 1, Done: 1, LatestRunStart: now.Add(-time.Hour)},
+			wantKind:  "idle",
+			wantCount: 2,
+		},
+		{
+			name:      "live agent goes active",
+			s:         SummaryView{Total: 1, Running: 1, LatestRunStart: now.Add(-time.Minute)},
+			wantKind:  "active",
+			wantCount: 1,
+		},
+		{
+			name:      "active wins over old idle history",
+			s:         SummaryView{Total: 3, Running: 2, Done: 1, LatestRunStart: now.Add(-time.Minute)},
+			wantKind:  "active",
+			wantCount: 2,
+		},
+		{
+			name:      "fresh failure goes failing",
+			s:         SummaryView{Total: 1, Failed24h: 1, LatestRunStart: now.Add(-2 * time.Hour)},
+			wantKind:  "failing",
+			wantCount: 1,
+		},
+		{
+			name:      "stale lock counts as failing",
+			s:         SummaryView{Total: 1, StaleLocks: 1, LatestRunStart: now.Add(-time.Minute)},
+			wantKind:  "failing",
+			wantCount: 1,
+		},
+		{
+			name:      "failing wins over active",
+			s:         SummaryView{Total: 2, Running: 1, Failed24h: 1, LatestRunStart: now.Add(-time.Minute)},
+			wantKind:  "failing",
+			wantCount: 1,
+		},
+		{
+			name:      "failed + stale locks sum together",
+			s:         SummaryView{Total: 3, Failed24h: 2, StaleLocks: 1, LatestRunStart: now.Add(-time.Hour)},
+			wantKind:  "failing",
+			wantCount: 3,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := c.s.Badge(now)
+			if got.Kind != c.wantKind || got.Count != c.wantCount {
+				t.Errorf("Badge() = %+v, want {Kind:%q Count:%d}", got, c.wantKind, c.wantCount)
+			}
+		})
 	}
 }
 

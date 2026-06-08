@@ -13,3 +13,10 @@ headBranch: main
 # across this loop for at least the window. Default 6h, on by default. Set to
 # 0 to disable.
 # idleAlertWindow: 6h
+# Webhook receipt: when set, POST /webhooks/<loop> on the daemon's Web UI
+# accepts HMAC-signed forge deliveries (GitHub / Gitea / Forgejo) or a plain
+# shared-token compare (GitLab) and wakes the tick loop. Run
+# `agentloop webhook info <loop>` to print the URL, secret and event list
+# to register in the forge UI. Pick one of the two forms (mutually exclusive):
+# webhookSecret: "a-long-random-string-at-least-16-chars"
+# webhookSecretEnv: AGENTLOOP_AGENTLOOP_HOOK_SECRET

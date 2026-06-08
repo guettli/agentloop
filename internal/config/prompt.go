@@ -70,6 +70,30 @@ const DefaultMaxIssueUpdates = 3
 // disables PR feedback forwarding entirely.
 const DefaultMaxPRFeedback = 3
 
+// DefaultMaxConflictFixes caps how many times the loop runner may resume
+// the same acpx session to merge the base branch into the PR branch and
+// resolve conflicts before escalating to NeedSupervisor. Only consulted
+// when AutoMergeLabel is set. Zero disables conflict-fix retry entirely
+// (a single observed conflict goes straight to NeedSupervisor).
+const DefaultMaxConflictFixes = 3
+
+// DefaultMergeMethod is the forge merge method used when the AutoMergeLabel
+// marker is present on a PR that is ready to merge. Squash flattens the
+// "merge base in" commits that conflict resolution may have introduced.
+const DefaultMergeMethod = "squash"
+
+// DefaultAutoMergeLabel is the non-namespaced marker agentloop watches on PRs
+// to opt them into the auto-merge flow. It lives outside the LabelNamespace
+// so it survives the issue's loop/* state-machine transitions (set once,
+// applies all the way through to merge).
+const DefaultAutoMergeLabel = "automerge"
+
+// DefaultWaitingForReviewLabel is the marker agentloop sets on a code-flow
+// PR that is CI-green, mergeable and current with base but has NOT opted in
+// to auto-merge — i.e. the maintainer's review is the only thing standing
+// between the PR and merge.
+const DefaultWaitingForReviewLabel = "waiting-for-review"
+
 // Prompt is a parsed loops/REPO-NAME/prompts/some-name.md file: a YAML
 // front-matter block followed by the markdown prompt body.
 type Prompt struct {
@@ -146,6 +170,31 @@ type Prompt struct {
 	// actual merge). Only consulted when CIGateLabel is set.
 	CIPassLabel string
 
+	// AutoMergeLabel is the non-namespaced PR label that opts the PR in to
+	// the auto-merge flow (see internal/loop pollAutoMerge). Empty (the
+	// default) disables the auto-merge step entirely. Lives outside the
+	// LabelNamespace so it survives the issue's loop/* state-machine
+	// transitions.
+	AutoMergeLabel string
+
+	// WaitingForReviewLabel is the non-namespaced label agentloop sets on
+	// a code-flow PR that is CI-green, mergeable and current with base
+	// but is NOT opted in to auto-merge. Only consulted when
+	// AutoMergeLabel is set. Empty disables setting the label without
+	// disabling the rest of the auto-merge / self-healing behaviour.
+	WaitingForReviewLabel string
+
+	// MergeMethod is the forge merge method used when MergePR fires
+	// ("squash", "merge" or "rebase"). Defaults to DefaultMergeMethod.
+	MergeMethod string
+
+	// MaxConflictFixes caps how many times the loop runner may resume the
+	// same acpx session to merge the base branch into the PR branch and
+	// resolve conflicts before escalating to NeedSupervisor. Only
+	// consulted when AutoMergeLabel is set. Defaults to
+	// DefaultMaxConflictFixes. Zero disables conflict-fix retry entirely.
+	MaxConflictFixes int
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -166,21 +215,25 @@ type Prompt struct {
 
 // frontMatter is the strict schema of a prompt's YAML header.
 type frontMatter struct {
-	InputLabel      string            `yaml:"inputLabel"`
-	InProcessLabel  string            `yaml:"inProcessLabel"`
-	OutputLabel     string            `yaml:"outputLabel"`
-	OpenOnly        *bool             `yaml:"openOnly"`
-	Concurrency     *int              `yaml:"concurrency"`
-	Timeout         *string           `yaml:"timeout"`
-	MaxRestarts     *int              `yaml:"maxRestarts"`
-	CIGateLabel     string            `yaml:"ciGateLabel"`
-	MaxCIFixes      *int              `yaml:"maxCIFixes"`
-	MaxIssueUpdates *int              `yaml:"maxIssueUpdates"`
-	MaxPRFeedback   *int              `yaml:"maxPRFeedback"`
-	CIPassLabel     string            `yaml:"ciPassLabel"`
-	Routes          map[string]string `yaml:"routes"`
-	UpdateIssueBody *bool             `yaml:"updateIssueBody"`
-	Default         string            `yaml:"default"`
+	InputLabel            string            `yaml:"inputLabel"`
+	InProcessLabel        string            `yaml:"inProcessLabel"`
+	OutputLabel           string            `yaml:"outputLabel"`
+	OpenOnly              *bool             `yaml:"openOnly"`
+	Concurrency           *int              `yaml:"concurrency"`
+	Timeout               *string           `yaml:"timeout"`
+	MaxRestarts           *int              `yaml:"maxRestarts"`
+	CIGateLabel           string            `yaml:"ciGateLabel"`
+	MaxCIFixes            *int              `yaml:"maxCIFixes"`
+	MaxIssueUpdates       *int              `yaml:"maxIssueUpdates"`
+	MaxPRFeedback         *int              `yaml:"maxPRFeedback"`
+	CIPassLabel           string            `yaml:"ciPassLabel"`
+	AutoMergeLabel        string            `yaml:"autoMergeLabel"`
+	WaitingForReviewLabel string            `yaml:"waitingForReviewLabel"`
+	MergeMethod           string            `yaml:"mergeMethod"`
+	MaxConflictFixes      *int              `yaml:"maxConflictFixes"`
+	Routes                map[string]string `yaml:"routes"`
+	UpdateIssueBody       *bool             `yaml:"updateIssueBody"`
+	Default               string            `yaml:"default"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -210,22 +263,32 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 
 	p := &Prompt{
-		Name:            name,
-		Path:            pathLabel,
-		InputLabel:      fm.InputLabel,
-		InProcessLabel:  fm.InProcessLabel,
-		OutputLabel:     fm.OutputLabel,
-		OpenOnly:        true,
-		Concurrency:     DefaultConcurrency,
-		Timeout:         DefaultTimeout,
-		MaxRestarts:     DefaultMaxRestarts,
-		CIGateLabel:     fm.CIGateLabel,
-		MaxCIFixes:      DefaultMaxCIFixes,
-		MaxIssueUpdates: DefaultMaxIssueUpdates,
-		MaxPRFeedback:   DefaultMaxPRFeedback,
-		CIPassLabel:     fm.CIPassLabel,
-		Routes:          fm.Routes,
-		Body:            strings.TrimSpace(string(body)),
+		Name:                  name,
+		Path:                  pathLabel,
+		InputLabel:            fm.InputLabel,
+		InProcessLabel:        fm.InProcessLabel,
+		OutputLabel:           fm.OutputLabel,
+		OpenOnly:              true,
+		Concurrency:           DefaultConcurrency,
+		Timeout:               DefaultTimeout,
+		MaxRestarts:           DefaultMaxRestarts,
+		CIGateLabel:           fm.CIGateLabel,
+		MaxCIFixes:            DefaultMaxCIFixes,
+		MaxIssueUpdates:       DefaultMaxIssueUpdates,
+		MaxPRFeedback:         DefaultMaxPRFeedback,
+		CIPassLabel:           fm.CIPassLabel,
+		AutoMergeLabel:        fm.AutoMergeLabel,
+		WaitingForReviewLabel: fm.WaitingForReviewLabel,
+		MergeMethod:           DefaultMergeMethod,
+		MaxConflictFixes:      DefaultMaxConflictFixes,
+		Routes:                fm.Routes,
+		Body:                  strings.TrimSpace(string(body)),
+	}
+	if fm.MergeMethod != "" {
+		p.MergeMethod = fm.MergeMethod
+	}
+	if fm.MaxConflictFixes != nil {
+		p.MaxConflictFixes = *fm.MaxConflictFixes
 	}
 	if fm.UpdateIssueBody != nil {
 		p.UpdateIssueBody = *fm.UpdateIssueBody
@@ -321,6 +384,23 @@ func (p *Prompt) validate() error {
 		if !strings.HasPrefix(p.CIPassLabel, LabelNamespace) {
 			return fmt.Errorf("ciPassLabel %q must be in the %q namespace", p.CIPassLabel, LabelNamespace)
 		}
+	}
+	if p.AutoMergeLabel != "" && strings.HasPrefix(p.AutoMergeLabel, LabelNamespace) {
+		return fmt.Errorf("autoMergeLabel %q must NOT be in the %q namespace (it lives on the PR and must survive loop/* transitions)", p.AutoMergeLabel, LabelNamespace)
+	}
+	if p.WaitingForReviewLabel != "" && strings.HasPrefix(p.WaitingForReviewLabel, LabelNamespace) {
+		return fmt.Errorf("waitingForReviewLabel %q must NOT be in the %q namespace", p.WaitingForReviewLabel, LabelNamespace)
+	}
+	if p.WaitingForReviewLabel != "" && p.AutoMergeLabel == "" {
+		return fmt.Errorf("waitingForReviewLabel %q requires autoMergeLabel to be set", p.WaitingForReviewLabel)
+	}
+	switch p.MergeMethod {
+	case "squash", "merge", "rebase":
+	default:
+		return fmt.Errorf("mergeMethod %q must be one of squash, merge, rebase", p.MergeMethod)
+	}
+	if p.MaxConflictFixes < 0 {
+		return fmt.Errorf("maxConflictFixes must be >= 0, got %d", p.MaxConflictFixes)
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")
