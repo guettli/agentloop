@@ -100,6 +100,16 @@ type fakeTracker struct {
 	// Tests populate this to simulate new review feedback.
 	prComments map[int][]forges.Comment
 
+	// workflowRuns is what ListWorkflowRuns returns; nil means "no
+	// workflows configured" (the typical case for tests that do not
+	// exercise the CI workflow check).
+	workflowRuns []tracker.WorkflowRun
+
+	// nextIssueNumber is the number assigned to the next CreateIssue
+	// call. It starts at 1000 to keep auto-created issue numbers well
+	// clear of the small literal numbers tests use for fixtures.
+	nextIssueNumber int
+
 	// prsByNumber records PRs the fake has opened, keyed by their assigned
 	// number. CreatePR appends a new entry and writes back to prsByPrefix so
 	// a subsequent FindPRByBranchPrefix can resolve it.
@@ -132,6 +142,7 @@ func newFake() *fakeTracker {
 		prsByPrefix:      map[string]*tracker.PR{},
 		ciStatus:         map[string]string{},
 		prComments:       map[int][]forges.Comment{},
+		nextIssueNumber:  1000,
 		prsByNumber:      map[int]*fakePR{},
 		nextPRNumber:     1000,
 	}
@@ -257,6 +268,24 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 		return tracker.CIStatusPending, nil
 	}
 	return s, nil
+}
+
+func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
+	return append([]tracker.WorkflowRun(nil), f.workflowRuns...), nil
+}
+
+func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
+	n := f.nextIssueNumber
+	f.nextIssueNumber++
+	issue := &forges.Issue{
+		Number: n,
+		Title:  title,
+		Body:   body,
+		State:  "open",
+		Labels: toLabels(labels),
+	}
+	f.issues[n] = issue
+	return *issue, nil
 }
 
 // --- helpers ---

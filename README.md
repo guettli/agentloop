@@ -455,6 +455,27 @@ an explicit route marker (e.g. `<!-- loop-route: done -->`) — the route bypass
 issue advances to `OutputLabel`. Coding prompts that only need to "wait for CI and then mark done"
 leave `ciPassLabel` empty (the default) and keep the straight-to-`OutputLabel` behaviour.
 
+## CI workflow failure tracking
+
+While `ciGateLabel` reacts to CI on the *agent's own* PR, a separate per-tick check looks at the
+repository's own GitHub Actions workflows. Each tick (after the prompt loop) agentloop fetches the
+most-recent run of every workflow on the repository and, for any whose conclusion is `failure`,
+opens an issue titled `CI workflow failed: <workflow name>` carrying the code prompt's `InputLabel`
+(typically `loop/code`) plus a `ci-failure` marker label. The code agent then picks it up on its
+next start and can investigate and fix the broken CI.
+
+Deduplication is title-exact-match among the open issues that carry the `ci-failure` marker: if a
+tracking issue for the same workflow is already open, no new issue is created. The marker label
+deliberately sits outside the `loop/` namespace so the loop/* state transitions performed by the
+agent's lifecycle preserve it; the dedup check therefore keeps working all the way through the
+agent's investigation. Closing the issue (with or without fixing CI) does end the dedup — the next
+failing tick opens a fresh one, which is intentional: a misguided close should not silently mask a
+still-broken workflow.
+
+The check is a no-op on non-GitHub forges (it relies on the GitHub Actions API) and on loops with
+no code prompt to consume the issues. When active, each tick this opens an issue, the tick summary
+line counts it under `ci_workflow_issues_created=`.
+
 # Clone lifecycle
 
 When (re)using a clone directory: remove unknown / untracked files and reset to the configured
@@ -937,6 +958,7 @@ Keys:
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
+- `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
 - `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
 - `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
 
