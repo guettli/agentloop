@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -635,6 +636,127 @@ func TestIssuePageRendersRelativeTimestamp(t *testing.T) {
 	// tooltip, not as the visible timestamp.
 	if !strings.Contains(body, `title="`+legacy+`"`) {
 		t.Errorf("expected %q to appear only inside title= attribute. Body:\n%s", legacy, body)
+	}
+}
+
+// TestIssuePagePrevNextNav seeds three issues and walks through the middle
+// one to verify the prev/next nav, the position indicator and the keyboard
+// shortcut script. It then re-renders the first and last issues to assert
+// the corresponding end of the nav is disabled.
+func TestIssuePagePrevNextNav(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	for _, n := range []int{10, 42, 99} {
+		mp := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(n)+MetaSuffix)
+		if err := os.MkdirAll(mp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		number      int
+		wantSubs    []string
+		notWantSubs []string
+	}{
+		{
+			name:   "middle issue has both links and a position",
+			number: 42,
+			wantSubs: []string{
+				`id="prev-issue"`,
+				`href="/loop/demo/issue/10"`,
+				`Previous (#10)`,
+				`id="next-issue"`,
+				`href="/loop/demo/issue/99"`,
+				`Next (#99)`,
+				`Issue 2 of 3`,
+				`ArrowLeft`,
+				`ArrowRight`,
+			},
+		},
+		{
+			name:   "first issue disables previous",
+			number: 10,
+			wantSubs: []string{
+				`id="next-issue"`,
+				`href="/loop/demo/issue/42"`,
+				`Issue 1 of 3`,
+				`btn-outline-secondary disabled`,
+			},
+			notWantSubs: []string{`id="prev-issue"`},
+		},
+		{
+			name:   "last issue disables next",
+			number: 99,
+			wantSubs: []string{
+				`id="prev-issue"`,
+				`href="/loop/demo/issue/42"`,
+				`Issue 3 of 3`,
+				`btn-outline-secondary disabled`,
+			},
+			notWantSubs: []string{`id="next-issue"`},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet,
+				"/loop/demo/issue/"+strconv.Itoa(c.number), nil)
+			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d", w.Code)
+			}
+			body := w.Body.String()
+			for _, want := range c.wantSubs {
+				if !strings.Contains(body, want) {
+					t.Errorf("body missing %q. Body:\n%s", want, body)
+				}
+			}
+			for _, bad := range c.notWantSubs {
+				if strings.Contains(body, bad) {
+					t.Errorf("body must not contain %q. Body:\n%s", bad, body)
+				}
+			}
+		})
+	}
+}
+
+// TestIssuePageSingleIssueNav verifies a loop with exactly one issue renders
+// the position indicator and disables both ends of the nav strip.
+func TestIssuePageSingleIssueNav(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	mp := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(7)+MetaSuffix)
+	if err := os.MkdirAll(mp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/7", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{`Issue 1 of 1`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q. Body:\n%s", want, body)
+		}
+	}
+	for _, bad := range []string{`id="prev-issue"`, `id="next-issue"`} {
+		if strings.Contains(body, bad) {
+			t.Errorf("body must not contain %q. Body:\n%s", bad, body)
+		}
 	}
 }
 

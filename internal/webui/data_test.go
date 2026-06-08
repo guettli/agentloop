@@ -193,6 +193,74 @@ func TestSummariesEndToEnd(t *testing.T) {
 	}
 }
 
+// TestIssueNumbersMatchesIssues asserts the lightweight IssueNumbers helper
+// returns the same ascending ordering Issues() uses, so the issue detail
+// page's previous/next nav can rely on it without paying the per-issue meta
+// cost.
+func TestIssueNumbersMatchesIssues(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed several issues out of order on disk to make sure the helper sorts
+	// rather than returning ReadDir's traversal order.
+	for _, n := range []int{99, 7, 42, 3} {
+		dir := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(n)+MetaSuffix)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stray non-meta directory must be ignored.
+	if err := os.MkdirAll(filepath.Join(dataDir, "demo", "issues", "scratch"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	nums, err := d.IssueNumbers("demo")
+	if err != nil {
+		t.Fatalf("IssueNumbers: %v", err)
+	}
+	want := []int{3, 7, 42, 99}
+	if len(nums) != len(want) {
+		t.Fatalf("IssueNumbers = %v, want %v", nums, want)
+	}
+	for i, n := range want {
+		if nums[i] != n {
+			t.Errorf("IssueNumbers[%d] = %d, want %d", i, nums[i], n)
+		}
+	}
+
+	// Cross-check the ordering against Issues().
+	issues, err := d.Issues("demo", time.Now())
+	if err != nil {
+		t.Fatalf("Issues: %v", err)
+	}
+	if len(issues) != len(nums) {
+		t.Fatalf("Issues count = %d, IssueNumbers count = %d", len(issues), len(nums))
+	}
+	for i := range issues {
+		if issues[i].Number != nums[i] {
+			t.Errorf("ordering drift at %d: Issues=%d IssueNumbers=%d",
+				i, issues[i].Number, nums[i])
+		}
+	}
+
+	// A loop with no issues directory returns nil without error.
+	if got, err := d.IssueNumbers("missing"); err != nil || got != nil {
+		t.Errorf("missing loop: got=%v err=%v, want nil/nil", got, err)
+	}
+}
+
 // issueFixture is the on-disk state for one synthetic NNNN.meta directory.
 type issueFixture struct {
 	prompt    string

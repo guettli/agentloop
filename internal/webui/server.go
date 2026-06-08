@@ -348,6 +348,16 @@ type issuePage struct {
 	Flash    string
 	LoopName string
 	Detail   *IssueDetail
+	// PrevNum and NextNum are the neighbour issue numbers in the same order
+	// the loop's issues table uses; either is 0 when there is no neighbour
+	// (first / last issue, or the current issue is not in the listing).
+	PrevNum int
+	NextNum int
+	// Position is the 1-based index of the current issue in the loop's
+	// ordering and Total is the total number of issues. Both are 0 when the
+	// current issue is not in the listing.
+	Position int
+	Total    int
 }
 
 func (s *Server) handleLoop(w http.ResponseWriter, r *http.Request) {
@@ -420,10 +430,30 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	username, _ := s.currentUser(r)
-	s.renderPage(w, "issue", issuePage{
-		Title: fmt.Sprintf("Issue #%d", n), User: username, LoopName: name, Detail: detail,
-	})
+	nums, err := s.cfg.Data.IssueNumbers(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	page := issuePage{
+		Title: fmt.Sprintf("Issue #%d", n), LoopName: name, Detail: detail,
+		Total: len(nums),
+	}
+	page.User, _ = s.currentUser(r)
+	for i, m := range nums {
+		if m != n {
+			continue
+		}
+		page.Position = i + 1
+		if i > 0 {
+			page.PrevNum = nums[i-1]
+		}
+		if i+1 < len(nums) {
+			page.NextNum = nums[i+1]
+		}
+		break
+	}
+	s.renderPage(w, "issue", page)
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
