@@ -100,6 +100,15 @@ type fakeTracker struct {
 	// Tests populate this to simulate new review feedback.
 	prComments map[int][]forges.Comment
 
+	// prDetails maps a PR number to the auto-merge view of that PR. Tests
+	// populate this to drive pollAutoMerge.
+	prDetails map[int]*tracker.PRDetail
+
+	// merged records every PR number passed to MergePR, in call order, so
+	// tests can assert that the auto-merge flow merged the right PR with
+	// the right method.
+	merged []mergeCall
+
 	// workflowRuns is what ListWorkflowRuns returns; nil means "no
 	// workflows configured" (the typical case for tests that do not
 	// exercise the CI workflow check).
@@ -131,6 +140,14 @@ type fakePR struct {
 	HTMLURL string
 }
 
+// mergeCall captures one MergePR invocation: which PR was merged and which
+// method the loop selected. Tests inspect fakeTracker.merged to assert the
+// auto-merge flow merged the right PR with the right strategy.
+type mergeCall struct {
+	Number int
+	Method string
+}
+
 func newFake() *fakeTracker {
 	return &fakeTracker{
 		issues:           map[int]*forges.Issue{},
@@ -142,6 +159,7 @@ func newFake() *fakeTracker {
 		prsByPrefix:      map[string]*tracker.PR{},
 		ciStatus:         map[string]string{},
 		prComments:       map[int][]forges.Comment{},
+		prDetails:        map[int]*tracker.PRDetail{},
 		nextIssueNumber:  1000,
 		prsByNumber:      map[int]*fakePR{},
 		nextPRNumber:     1000,
@@ -272,6 +290,35 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 
 func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
 	return append([]tracker.WorkflowRun(nil), f.workflowRuns...), nil
+}
+
+func (f *fakeTracker) GetPR(_ context.Context, number int) (*tracker.PRDetail, error) {
+	d, ok := f.prDetails[number]
+	if !ok {
+		return nil, forges.ErrNotFound
+	}
+	// Return a copy so callers cannot mutate the test fixture in place.
+	cp := *d
+	cp.Labels = append([]string(nil), d.Labels...)
+	return &cp, nil
+}
+
+func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
+	f.merged = append(f.merged, mergeCall{Number: number, Method: method})
+	if d, ok := f.prDetails[number]; ok {
+		d.Merged = true
+		d.State = "merged"
+	}
+	return nil
+}
+
+func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string) error {
+	d, ok := f.prDetails[number]
+	if !ok {
+		return forges.ErrNotFound
+	}
+	d.Labels = append([]string(nil), labels...)
+	return nil
 }
 
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {

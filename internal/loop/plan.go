@@ -235,9 +235,40 @@ func readPlanPR(st storeGetter) (int, string, bool) {
 	return num, url, true
 }
 
+// recordCodePR persists the code PR's number and HTML URL into per-issue
+// meta when they differ from what is already on disk. Best-effort: the
+// keys exist so the Web UI can link to the PR (issue #135), so a write
+// error is logged via the returned error but should not block the caller.
+func recordCodePR(st codePRWriter, number int, url string) error {
+	if number <= 0 {
+		return nil
+	}
+	want := strconv.Itoa(number)
+	if cur, ok, _ := st.Get(codePRNumberKey); !ok || cur != want {
+		if err := st.Set(codePRNumberKey, want); err != nil {
+			return err
+		}
+	}
+	if url == "" {
+		return nil
+	}
+	if cur, ok, _ := st.Get(codePRURLKey); !ok || cur != url {
+		if err := st.Set(codePRURLKey, url); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // storeGetter is the read-only slice of meta.Store readPlanPR needs.
 // Defined as an interface so tests can exercise readPlanPR without a
 // full meta directory on disk.
 type storeGetter interface {
 	Get(key string) (string, bool, error)
+}
+
+// codePRWriter is the read/write slice of meta.Store recordCodePR needs.
+type codePRWriter interface {
+	storeGetter
+	Set(key, value string) error
 }

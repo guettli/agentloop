@@ -51,6 +51,22 @@ type IssueView struct {
 	RateLimitMax    int
 	RateLimitWindow time.Duration
 
+	// IssueURL is the forge HTML URL for this issue (always set), built from
+	// the loop's repoURL. The UI renders it so a reviewer can jump from the
+	// row directly to the source-of-truth issue page on the forge.
+	IssueURL string
+
+	// PlanPRNumber / PlanPRURL are the plan PR (if one has been opened for
+	// this issue). Read from per-issue meta written by the plan flow.
+	PlanPRNumber int
+	PlanPRURL    string
+
+	// CodePRNumber / CodePRURL are the code PR (if one has been discovered
+	// for this issue). Read from per-issue meta written by the loop when it
+	// resolves the PR via Tracker.FindPRByBranchPrefix.
+	CodePRNumber int
+	CodePRURL    string
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -126,6 +142,11 @@ const (
 // caller and the issue description (#137) names the window explicitly.
 const summaryWindow = 24 * time.Hour
 
+// stalenessWindow is the "no activity for a long time" threshold for the
+// per-loop status badge (#145): a loop with its latest run older than this
+// (or with no runs at all) shows up as grey.
+const stalenessWindow = 7 * 24 * time.Hour
+
 // SummaryView is the per-loop (and aggregated) bucket counts shown in the
 // dashboard summary strip. Each issue contributes to Total plus exactly one of
 // the four visible counters (Running, AwaitingCI, Failed24h, Done) — or to
@@ -137,6 +158,12 @@ type SummaryView struct {
 	AwaitingCI int
 	Failed24h  int
 	Done       int
+
+	// LatestRunStart is the most recent run start across all issues in the
+	// loop (or the zero value when no runs exist). Powers the "stale" branch
+	// of Badge — a loop with no recent activity stands out in grey so the
+	// dashboard makes it easy to spot loops the cron has stopped feeding.
+	LatestRunStart time.Time
 }
 
 // Health classifies the summary into a traffic-light state used to colour the
@@ -150,6 +177,38 @@ func (s SummaryView) Health() string {
 		return "amber"
 	}
 	return "green"
+}
+
+// LoopBadge is the single-status badge shown next to a loop on the dashboard
+// (#145). It collapses the per-loop SummaryView into one of four colours so
+// the user can scan the dashboard and click only into loops that need
+// attention, instead of clicking into every loop to find out.
+type LoopBadge struct {
+	// Kind is one of "failing", "active", "idle", "stale". The template maps
+	// it to a CSS class (loop-badge-<kind>) and a human label.
+	Kind string
+
+	// Count is the headline number that drove the colour: failing issues for
+	// red, live agents for blue, healthy issues for green. Zero for stale.
+	Count int
+}
+
+// Badge picks the dominant per-loop status from the summary, with precedence
+// failing > active > idle > stale so the dashboard never hides a fresh
+// failure behind a running agent or a long history of success. "stale" means
+// no run in the last 7 days (or no runs at all) — those loops likely need a
+// human nudge.
+func (s SummaryView) Badge(now time.Time) LoopBadge {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return LoopBadge{Kind: "failing", Count: s.Failed24h + s.StaleLocks}
+	}
+	if s.Running > 0 {
+		return LoopBadge{Kind: "active", Count: s.Running}
+	}
+	if !s.LatestRunStart.IsZero() && now.Sub(s.LatestRunStart) <= stalenessWindow {
+		return LoopBadge{Kind: "idle", Count: s.AwaitingCI + s.Done}
+	}
+	return LoopBadge{Kind: "stale", Count: 0}
 }
 
 // Summaries walks every loop's issues directory once and returns the per-loop
@@ -184,6 +243,9 @@ func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, er
 		total.AwaitingCI += s.AwaitingCI
 		total.Failed24h += s.Failed24h
 		total.Done += s.Done
+		if s.LatestRunStart.After(total.LatestRunStart) {
+			total.LatestRunStart = s.LatestRunStart
+		}
 	}
 	return perLoop, total, nil
 }
@@ -206,6 +268,9 @@ func summarize(issues []IssueView, ciGates map[string]string, now time.Time) Sum
 			s.Failed24h++
 		case PhaseDone:
 			s.Done++
+		}
+		if iv.HasLatestRun && iv.LatestRunStart.After(s.LatestRunStart) {
+			s.LatestRunStart = iv.LatestRunStart
 		}
 	}
 	return s
@@ -408,7 +473,12 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 
 func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Time) (IssueView, error) {
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
-	v := IssueView{Number: n, RateLimitMax: cfg.RateLimitMax, RateLimitWindow: cfg.RateLimitWindow}
+	v := IssueView{
+		Number:          n,
+		RateLimitMax:    cfg.RateLimitMax,
+		RateLimitWindow: cfg.RateLimitWindow,
+		IssueURL:        issueURL(cfg.RepoURL, n),
+	}
 	if info, ok, err := lock.Read(filepath.Join(metaDir, "agent.lock")); err != nil {
 		return v, err
 	} else if ok {
@@ -437,7 +507,41 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	if count, err := store.StartsWithin(cfg.RateLimitWindow, now); err == nil {
 		v.RateLimitCount = count
 	}
+	// Per-issue meta keys recorded by internal/loop when it opens/discovers
+	// the plan PR and the code PR. Hard-coded here (rather than imported)
+	// so this read-only filesystem viewer stays decoupled from the loop
+	// package; see internal/loop/locks.go for the authoritative names.
+	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
+	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
 	return v, nil
+}
+
+// issueURL builds the forge HTML URL for an issue from a repo URL.
+//
+// GitHub is the only forge wired into internal/tracker today, so a path
+// join is sufficient: repoURL is the HTML root (e.g.
+// https://github.com/<owner>/<repo>) and the issue lives at
+// repoURL/issues/<n>. A future forge would revisit this.
+func issueURL(repoURL string, n int) string {
+	if repoURL == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/issues/%d", strings.TrimRight(repoURL, "/"), n)
+}
+
+// readPRMeta returns the PR number and URL stored under the given meta
+// keys, or (0, "") when no PR has been recorded yet for this issue.
+func readPRMeta(store *meta.Store, numberKey, urlKey string) (int, string) {
+	numStr, ok, err := store.Get(numberKey)
+	if err != nil || !ok || strings.TrimSpace(numStr) == "" {
+		return 0, ""
+	}
+	num, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil {
+		return 0, ""
+	}
+	url, _, _ := store.Get(urlKey)
+	return num, strings.TrimSpace(url)
 }
 
 // Run returns the parsed view of one run-XXXX directory for the per-run page.
@@ -492,12 +596,9 @@ var rawFileAllowList = map[string]bool{
 
 // RunFile reads one whitelisted file from a run directory. file is matched
 // against rawFileAllowList exactly (no glob), and runName must pass
-// validRunName, so the handler cannot be tricked into serving anything else.
-func (d *Data) RunFile(loopName string, number int, runName, file string) ([]byte, error) {
-	if !validRunName(runName) {
-		return nil, fs.ErrNotExist
-	}
-	if !rawFileAllowList[file] {
+// validRunName so a crafted path cannot escape the meta dir.
+func (d *Data) RunFile(loopName string, number int, runName string, file string) ([]byte, error) {
+	if !validRunName(runName) || !rawFileAllowList[file] {
 		return nil, fs.ErrNotExist
 	}
 	if _, err := d.FindLoop(loopName); err != nil {

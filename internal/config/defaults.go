@@ -69,6 +69,18 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.MaxIssueUpdates == nil {
 		p.MaxIssueUpdates = base.MaxIssueUpdates
 	}
+	if fm.AutoMergeLabel == "" {
+		p.AutoMergeLabel = base.AutoMergeLabel
+	}
+	if fm.WaitingForReviewLabel == "" {
+		p.WaitingForReviewLabel = base.WaitingForReviewLabel
+	}
+	if fm.MergeMethod == "" {
+		p.MergeMethod = base.MergeMethod
+	}
+	if fm.MaxConflictFixes == nil {
+		p.MaxConflictFixes = base.MaxConflictFixes
+	}
 	if len(fm.Routes) == 0 && len(base.Routes) > 0 {
 		p.Routes = make(map[string]string, len(base.Routes))
 		for k, v := range base.Routes {

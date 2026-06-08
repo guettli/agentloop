@@ -32,6 +32,13 @@ const restartsKey = "restarts"
 // Reset by cleanup on terminal transitions.
 const ciFixAttemptsKey = "ci-fix-attempts"
 
+// conflictFixAttemptsKey is the per-issue meta key counting how many times
+// the acpx session has been resumed to merge the base branch into the PR
+// branch and resolve a conflict. Separate from ciFixAttemptsKey so each
+// failure mode has its own bounded budget. Intentionally NOT reset by
+// cleanup so the budget accumulates across OutputLabel re-entries.
+const conflictFixAttemptsKey = "conflict-fix-attempts"
+
 // issueUpdateAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed because the user updated the issue
 // (title/body/allowlisted comment) between the agent's start and its
@@ -65,6 +72,18 @@ const planPRNumberKey = "plan-pr-number"
 // saved alongside planPRNumberKey so pollPRFeedback can render the URL in
 // the resumed prompt without an extra forge round trip.
 const planPRURLKey = "plan-pr-url"
+
+// codePRNumberKey is the per-issue meta key storing the code PR's number.
+// Unlike the plan PR (which the loop creates itself), code PRs are opened
+// by the agent and discovered by FindPRByBranchPrefix. The loop persists
+// the number here so the Web UI can link to the PR without having to
+// re-query the forge. Intentionally NOT reset by cleanup so the link
+// survives the OutputLabel transition that tears down the agent's clone.
+const codePRNumberKey = "code-pr-number"
+
+// codePRURLKey is the per-issue meta key storing the code PR's HTML URL,
+// saved alongside codePRNumberKey for the same reason.
+const codePRURLKey = "code-pr-url"
 
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {

@@ -108,6 +108,17 @@ loop/REPO-NAME/prompts/some-name.md:
   (typically this prompt's own `InputLabel`). The per-issue clone and acpx session are preserved so
   the agent resumes with its prior context. Useful for a user-written "do one thing per invocation"
   prompt (e.g. rebase → wait for CI → merge); see "CI gate" below.
+- `autoMergeLabel` (front-matter, optional non-namespaced label) turns on the per-PR auto-merge
+  + self-healing flow on this prompt's `OutputLabel` issues. Empty (the default) disables the
+  feature. See "Auto-merge and `waiting-for-review`" below.
+- `waitingForReviewLabel` (front-matter, optional non-namespaced label, default `waiting-for-review`
+  when set) is the marker agentloop attaches to a code-flow PR that is CI-green, mergeable and
+  current with base but has NOT opted in to auto-merge. Only consulted when `autoMergeLabel` is set.
+- `mergeMethod` (front-matter, optional, default `squash`) is the forge merge method used when
+  auto-merge fires (`squash`, `merge` or `rebase`).
+- `maxConflictFixes` (front-matter, integer, default `3`) caps how many times the same acpx
+  session may be resumed to merge the base branch into the PR branch and resolve a conflict
+  before the issue is escalated to `NeedSupervisor`. Only consulted when `autoMergeLabel` is set.
 
 # Glossary
 
@@ -455,6 +466,47 @@ re-triggered to perform the actual PR merge. To exit the loop on the final actio
 an explicit route marker (e.g. `<!-- loop-route: done -->`) — the route bypasses the gate and the
 issue advances to `OutputLabel`. Coding prompts that only need to "wait for CI and then mark done"
 leave `ciPassLabel` empty (the default) and keep the straight-to-`OutputLabel` behaviour.
+
+## Auto-merge and `waiting-for-review`
+
+A coding prompt may declare `autoMergeLabel` (default empty) plus optional
+`waitingForReviewLabel`, `mergeMethod` and `maxConflictFixes` front-matter.
+When `autoMergeLabel` is set, agentloop walks every issue in the prompt's
+`OutputLabel` each tick and decides what to do with the open PR:
+
+- **PR already merged** → no-op; the "Closes #N" link in the PR description
+  closes the issue itself.
+- **CI failing** → the same acpx session is resumed with a CI-fix prompt
+  (bounded by `maxCIFixes`), so a `code-done` PR that later regressed is
+  healed instead of being left broken for the human.
+- **PR no longer mergeable (conflict with base)** → the same session is
+  resumed with a "merge base into your branch, resolve, push" instruction
+  (bounded by `maxConflictFixes`, default 3). agentloop deliberately does
+  NOT rebase — a rebase rewrites the PR's commits and would need a
+  force-push that could clobber other work. The default `squash` merge
+  method flattens the intermediate "merge base in" commits into one.
+- **CI green AND mergeable**:
+  - If the **`automerge`** marker (the non-namespaced `autoMergeLabel`) is
+    on the PR, agentloop merges via the forge API and the issue's terminal
+    state is reached.
+  - Otherwise — **review mode** — agentloop sets
+    `waitingForReviewLabel` (default `waiting-for-review`) on the PR
+    (idempotent) so a reviewer sees at a glance that this PR is ready
+    right now.
+
+Like `automerge`, the `waiting-for-review` marker lives on the **PR**
+(where the human is looking), not on the issue. It is cleared whenever
+agentloop re-engages to heal the PR (CI breaks, conflict appears) so the
+label always means "actually ready right now."
+
+The `autoMergeLabel` is intentionally **non-namespaced** (it lives outside
+`loop/`): a maintainer applies it once and it survives every loop/*
+state-machine transition until the PR is merged. The matching budget
+counter (`maxConflictFixes`) is tracked alongside `maxCIFixes` and
+`maxRestarts` — each failure mode has its own bounded retries and they do
+not deplete each other.
+
+Tick summary keys: `merged=`, `merge_conflict_fixes=`, `waiting_for_review=`.
 
 ## CI workflow failure tracking
 
@@ -941,6 +993,66 @@ Install it for a five-minute interval:
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
 
+## Webhooks: skip the wait between ticks
+
+The long-running modes (`agentloop daemon`, `agentloop scheduler`) tick on
+their own interval *and* on forge webhook delivery. A webhook is just a
+"wake the tick loop" signal — agentloop still reconciles every issue against
+the forge on each tick, so a missed or duplicate delivery is harmless and
+the safety-net interval (default `1h`) covers any gap.
+
+The default scheduled interval was lowered from 5 minutes to 1 hour because
+webhooks now drive the responsive path: a labelled issue picks an agent
+within seconds of the label move, a CI status change advances a CI-gated PR
+right away, etc. Set `--interval=5m` to restore the historical cadence (for
+example in `scheduler` mode where webhook delivery is not yet wired — see
+[KUBERNETES.md](KUBERNETES.md)).
+
+To enable webhook receipt for a loop:
+
+1. Add a webhook secret to the loop's `config.yaml`:
+
+   ```yaml
+   webhookSecret: "<a long random string, ≥ 16 chars>"
+   # or, to keep the secret out of git:
+   # webhookSecretEnv: AGENTLOOP_AGENTLOOP_HOOK_SECRET
+   ```
+
+2. Run `agentloop webhook info <loop> --base-url https://your.host` to print
+   the URL, secret and event list to paste into the forge UI:
+
+   ```
+   $ agentloop webhook info agentloop --base-url https://agentloop.example.com
+   URL:          https://agentloop.example.com/webhooks/agentloop
+   Content type: application/json
+   Secret:       <secret>
+   Events to enable in the forge UI:
+     - Issues (labeled / unlabeled / edited)
+     - Issue comments
+     - Pull requests / Merge requests (opened, synced, labeled, closed, merged)
+     - Check runs / Statuses / Workflow runs (or Pipelines on GitLab)
+   ```
+
+3. Register the webhook in the forge:
+   - GitHub: *Settings → Webhooks → Add webhook*. Use the printed URL and
+     secret, pick "application/json", and tick the listed events.
+   - Gitea / Forgejo: *Settings → Webhooks → Add webhook → Gitea*. Same
+     URL, secret, content type, events.
+   - GitLab: *Settings → Webhooks*. Paste the secret into "Secret Token"
+     (GitLab uses a plain shared-token compare, not HMAC), enable Issue,
+     Note, Merge Request and Pipeline events.
+
+agentloop ignores `push` / `fork` / `watch` events and answers the forge's
+test "ping" delivery with HTTP 200 (no tick is queued) so the forge UI
+reports a green test. Deliveries for the wrong repository are rejected with
+HTTP 400. agentloop never installs webhooks itself — it would need
+repo-admin scope and an ownership model for deletion.
+
+`agentloop serve` (the read-only Web UI) is *not* a webhook receiver: its
+`/webhooks/*` endpoint returns HTTP 503 because there is no tick loop to
+wake. Point your forge at the URL of the `agentloop daemon` instance
+instead.
+
 ## Running in Kubernetes
 
 See [KUBERNETES.md](KUBERNETES.md) for how to run agentloop on a Kubernetes
@@ -971,6 +1083,9 @@ Keys:
 - `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
 - `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
 - `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
+- `merged`: PRs merged by the auto-merge flow this tick (see "Auto-merge and `waiting-for-review`").
+- `merge_conflict_fixes`: acpx sessions resumed by the auto-merge flow this tick to merge base into a PR branch and resolve a conflict.
+- `waiting_for_review`: review-mode PRs flagged ready for review this tick (waiting-for-review label set).
 
 ## Inspecting state: `agentloop status`
 

@@ -7,7 +7,14 @@
   </ol>
 </nav>
 
-<h1 class="mb-3">Issue #{{.Detail.Number}}</h1>
+<h1 class="mb-3">
+  Issue #{{.Detail.Number}}
+  {{if .Detail.IssueURL}}
+    <a href="{{.Detail.IssueURL}}" target="_blank" rel="noopener noreferrer"
+       class="ms-2 fs-6 align-middle"
+       title="Open issue #{{.Detail.Number}} on the forge">view on forge &#8599;</a>
+  {{end}}
+</h1>
 
 <dl class="row">
   <dt class="col-sm-3">Prompt</dt>
@@ -24,6 +31,20 @@
 
   <dt class="col-sm-3">Rate limit</dt>
   <dd class="col-sm-9">{{.Detail.RateLimitCount}}/{{.Detail.RateLimitMax}} in last {{.Detail.RateLimitWindow}}</dd>
+
+  {{if .Detail.PlanPRURL}}
+  <dt class="col-sm-3">Plan PR</dt>
+  <dd class="col-sm-9">
+    <a href="{{.Detail.PlanPRURL}}" target="_blank" rel="noopener noreferrer">#{{.Detail.PlanPRNumber}} &#8599;</a>
+  </dd>
+  {{end}}
+
+  {{if .Detail.CodePRURL}}
+  <dt class="col-sm-3">Code PR</dt>
+  <dd class="col-sm-9">
+    <a href="{{.Detail.CodePRURL}}" target="_blank" rel="noopener noreferrer">#{{.Detail.CodePRNumber}} &#8599;</a>
+  </dd>
+  {{end}}
 </dl>
 
 {{if and .Detail.HasLock .Detail.LockLive .Detail.HasLatestRun}}
