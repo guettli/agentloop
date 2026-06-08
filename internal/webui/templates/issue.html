@@ -7,6 +7,28 @@
   </ol>
 </nav>
 
+<nav class="d-flex justify-content-between align-items-center mb-3" aria-label="Issue navigation">
+  {{if .PrevNum}}
+    <a id="prev-issue" class="btn btn-sm btn-outline-secondary"
+       href="/loop/{{.LoopName}}/issue/{{.PrevNum}}"
+       title="Previous issue (←)" aria-keyshortcuts="ArrowLeft">&larr; Previous (#{{.PrevNum}})</a>
+  {{else}}
+    <span class="btn btn-sm btn-outline-secondary disabled" aria-disabled="true">&larr; Previous</span>
+  {{end}}
+
+  {{if .Total}}
+    <span class="text-muted small" id="issue-position">Issue {{.Position}} of {{.Total}}</span>
+  {{end}}
+
+  {{if .NextNum}}
+    <a id="next-issue" class="btn btn-sm btn-outline-secondary"
+       href="/loop/{{.LoopName}}/issue/{{.NextNum}}"
+       title="Next issue (→)" aria-keyshortcuts="ArrowRight">Next (#{{.NextNum}}) &rarr;</a>
+  {{else}}
+    <span class="btn btn-sm btn-outline-secondary disabled" aria-disabled="true">Next &rarr;</span>
+  {{end}}
+</nav>
+
 <h1 class="mb-3">Issue #{{.Detail.Number}}</h1>
 
 <dl class="row">
@@ -80,4 +102,21 @@
 </div>
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
 {{end}}
+<script>
+// Wire ←/→ to the previous/next issue links. We intentionally skip when an
+// input element has focus or a modifier key is held so the shortcuts don't
+// collide with native browser behaviour.
+(function () {
+  document.addEventListener('keydown', function (e) {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    var t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    var sel = e.key === 'ArrowLeft' ? '#prev-issue' :
+              e.key === 'ArrowRight' ? '#next-issue' : null;
+    if (!sel) return;
+    var a = document.querySelector(sel);
+    if (a && a.href) { e.preventDefault(); window.location.assign(a.href); }
+  });
+})();
+</script>
 {{end}}

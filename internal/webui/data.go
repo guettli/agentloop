@@ -325,6 +325,27 @@ func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 	if err != nil {
 		return nil, err
 	}
+	nums, err := d.IssueNumbers(loopName)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]IssueView, 0, len(nums))
+	for _, n := range nums {
+		v, err := d.readIssue(loopName, n, l.Config, now)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// IssueNumbers returns the issue numbers for a loop in the same ascending
+// order that the issues table renders. It only reads directory names, so it
+// is safe to call from handlers that just need positional context (e.g. the
+// previous/next nav on the issue detail page) without paying the per-issue
+// meta cost of Issues().
+func (d *Data) IssueNumbers(loopName string) ([]int, error) {
 	issuesDir := filepath.Join(d.DataDir, loopName, "issues")
 	entries, err := os.ReadDir(issuesDir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -345,15 +366,7 @@ func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 		nums = append(nums, n)
 	}
 	sort.Ints(nums)
-	out := make([]IssueView, 0, len(nums))
-	for _, n := range nums {
-		v, err := d.readIssue(loopName, n, l.Config, now)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, nil
+	return nums, nil
 }
 
 // Issue returns the detailed view of one issue including every run.
