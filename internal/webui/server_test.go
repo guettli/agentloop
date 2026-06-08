@@ -114,6 +114,9 @@ func TestDashboardAfterLoginShowsLoops(t *testing.T) {
 		// and the four named buckets are always present.
 		"summary-strip-green", "All loops",
 		"running", "awaiting CI", "failed (24h)", "done",
+		// per-loop status badge (issue #145): a loop with no issues at all
+		// has no runs so its Badge falls through to "stale".
+		`class="loop-badge loop-badge-stale"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/: missing %q in body:\n%s", want, body)
@@ -146,10 +149,47 @@ func TestDashboardSummaryRedOnFailure(t *testing.T) {
 		t.Fatalf("/: status %d", w.Code)
 	}
 	body := w.Body.String()
-	for _, want := range []string{"summary-strip-red", "1</span> failed (24h)"} {
+	for _, want := range []string{
+		"summary-strip-red", "1</span> failed (24h)",
+		// per-loop status badge (issue #145): a fresh failure flips the loop
+		// badge to "failing" with the failure count.
+		`class="loop-badge loop-badge-failing"`,
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/: missing %q in body:\n%s", want, body)
 		}
+	}
+}
+
+// TestDashboardLoopBadgeIdleAfterSuccess seeds a fresh successful run and
+// asserts the per-loop badge (#145) flips to "idle" rather than staying
+// "stale" or jumping to "failing".
+func TestDashboardLoopBadgeIdleAfterSuccess(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 11, issueFixture{
+		prompt:    "plan",
+		runStart:  s.now().Add(-30 * time.Minute),
+		runOutput: `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `class="loop-badge loop-badge-idle"`) {
+		t.Errorf("/: missing idle loop badge in body:\n%s", body)
+	}
+	if strings.Contains(body, `class="loop-badge loop-badge-stale"`) {
+		t.Errorf("/: did not expect a stale badge alongside a fresh idle run; body:\n%s", body)
 	}
 }
 
@@ -735,7 +775,6 @@ func TestIssuePageSingleIssueNav(t *testing.T) {
 	if err := os.MkdirAll(mp, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
 	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
 	if err != nil {
 		t.Fatal(err)
@@ -760,5 +799,576 @@ func TestIssuePageSingleIssueNav(t *testing.T) {
 	}
 }
 
+// TestRunPageRendersTranscript writes one run with a realistic ACP stream
+// (thought, tool call + update, agent message, terminal result) and asserts
+// the run page renders each entry kind, the raw-file links, and the result
+// badge.
+func TestRunPageRendersTranscript(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-15 * time.Minute)
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{},"status":"pending","title":"Terminal"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","rawInput":{"command":"ls"},"status":"completed","title":"ls","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":22}}}
+`
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: stream,
+	})
+
+	// Also drop a stub prompt.md and stderr so the "raw files" row gets links
+	// instead of "(missing)" placeholders.
+	runDir := filepath.Join(dataDir, "demo", "issues", "42.meta",
+		"run-"+runStart.UTC().Format("20060102T150405.000000000")+"Z")
+	if err := os.WriteFile(filepath.Join(runDir, "prompt.md"), []byte("# prompt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "stderr"), []byte("warn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runName := filepath.Base(runDir)
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/run/"+runName, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		runName,             // breadcrumb / heading
+		"text-bg-success",   // success badge
+		"end_turn",          // stop reason
+		"11 in / 22 out",    // tokens
+		">thinking<",        // thought entry rendered
+		"<code>Bash</code>", // tool name shown
+		">ls<",              // tool title/preview
+		">All done.<",       // final agent message
+		"raw/output.json",   // raw link
+		"raw/prompt.md",     // raw link
+		"raw/stderr",        // raw link
+		`id="entry-0"`,      // accordion ids present
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("run page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestRunPageMissing returns 404 when the run directory doesn't exist or the
+// name fails validation (path traversal guard).
+func TestRunPageMissing(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{prompt: "plan"})
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"unknown run", "/loop/demo/issue/42/run/run-20260101T000000.000000000Z"},
+		{"bad run name", "/loop/demo/issue/42/run/not-a-run"},
+		{"unknown issue", "/loop/demo/issue/99/run/run-20260101T000000.000000000Z"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, c.path, nil)
+			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusNotFound {
+				t.Errorf("status %d, want 404", w.Code)
+			}
+		})
+	}
+}
+
+// TestRunRawAllowList verifies the raw endpoint serves only the whitelisted
+// files (output.json, prompt.md, stderr) and rejects everything else —
+// agent.lock, ../etc, agent-config.yaml — even when those files exist on disk.
+func TestRunRawAllowList(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+	runDir := filepath.Join(dataDir, "demo", "issues", "42.meta",
+		"run-"+runStart.UTC().Format("20060102T150405.000000000")+"Z")
+	if err := os.WriteFile(filepath.Join(runDir, "prompt.md"), []byte("# prompt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Drop a file that exists but is NOT on the allow list.
+	if err := os.WriteFile(filepath.Join(runDir, "secret"), []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runName := filepath.Base(runDir)
+	base := "/loop/demo/issue/42/run/" + runName + "/raw/"
+
+	// Allowed file → 200 with the actual contents.
+	req := httptest.NewRequest(http.MethodGet, base+"prompt.md", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("prompt.md status %d", w.Code)
+	}
+	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") {
+		t.Errorf("Content-Type = %q", w.Header().Get("Content-Type"))
+	}
+	if w.Body.String() != "# prompt" {
+		t.Errorf("body = %q", w.Body.String())
+	}
+
+	// Non-allowed file present on disk → 404.
+	req = httptest.NewRequest(http.MethodGet, base+"secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("non-whitelisted file status %d, want 404", w.Code)
+	}
+}
+
+// TestIssuePageLinksToRun verifies the existing issue page now carries a link
+// to the per-run transcript page for each run.
+func TestIssuePageLinksToRun(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-5 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+	runName := "run-" + runStart.UTC().Format("20060102T150405.000000000") + "Z"
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	want := "/loop/demo/issue/42/run/" + runName
+	if !strings.Contains(body, want) {
+		t.Errorf("issue page missing transcript link %q; body:\n%s", want, body)
+	}
+}
+
+// seedPending writes a pending registration with the given username and a
+// canned remote address into the store. Tests use it instead of going through
+// the full WebAuthn ceremony (which needs a real browser).
+func seedPending(t *testing.T, s *Server, name string) {
+	t.Helper()
+	id, err := store.NewUserHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &store.Pending{
+		User:       store.User{ID: id, Name: name, DisplayName: name, CreatedAt: s.now()},
+		CreatedAt:  s.now(),
+		RemoteAddr: "203.0.113.5:54321",
+	}
+	if err := s.cfg.Store.SavePending(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdminPasskeysRequiresAuth verifies the admin page is behind the same
+// auth gate as the dashboard.
+func TestAdminPasskeysRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location: %q, want /login", loc)
+	}
+}
+
+// TestAdminPasskeysListsPending seeds two pending registrations and asserts
+// the admin page renders their usernames, display names, and remote address.
+func TestAdminPasskeysListsPending(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+	// Also seed one approved user so the "Approved users" section is exercised.
+	if id, err := store.NewUserHandle(); err == nil {
+		_ = s.cfg.Store.SaveUser(&store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()})
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Pending registrations",
+		"Approved users",
+		">bob<", ">carol<", ">alice<",
+		"203.0.113.5:54321",
+		`hx-post="/admin/passkeys/approve"`,
+		`hx-post="/admin/passkeys/reject"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("admin page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestAdminPasskeyApprovePromotes verifies POST approve moves a pending entry
+// into the approved set and returns the updated pending-table partial.
+func TestAdminPasskeyApprovePromotes(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if u, ok, err := s.cfg.Store.GetUser("bob"); err != nil || !ok || u == nil {
+		t.Fatalf("GetUser(bob) ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after approve")
+	}
+	// The partial body should reflect the new empty state.
+	if !strings.Contains(w.Body.String(), "No pending registrations") {
+		t.Errorf("approve response missing empty-state partial:\n%s", w.Body.String())
+	}
+}
+
+// TestAdminPasskeyRejectRemoves verifies POST reject deletes the pending entry
+// without promoting it to an approved user.
+func TestAdminPasskeyRejectRemoves(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after reject")
+	}
+	if _, ok, _ := s.cfg.Store.GetUser("bob"); ok {
+		t.Fatal("reject must not promote to approved user")
+	}
+}
+
+// TestAdminPasskeyApprove404OnMissing verifies the handlers return 404 when
+// the username does not name a pending entry.
+func TestAdminPasskeyApprove404OnMissing(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/admin/passkeys/approve", "/admin/passkeys/reject"} {
+		req := httptest.NewRequest(http.MethodPost, path,
+			strings.NewReader("username=ghost"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s on missing entry: status %d, want 404", path, w.Code)
+		}
+	}
+}
+
+// TestAdminPasskeyRejectSelfBlocked verifies an operator cannot reject a
+// pending second-device registration filed under their own username — both
+// the per-row button is hidden and the server enforces it.
+func TestAdminPasskeyRejectSelfBlocked(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Approve "alice" first (otherwise SavePending refuses the duplicate).
+	// We can't do both, so we test the server guard directly by signing in as
+	// "bob" and trying to reject a pending "bob".
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("bob", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("self-reject status %d, want 400", w.Code)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); !ok {
+		t.Fatal("self-reject must not delete the pending entry")
+	}
+}
+
+// TestAdminPasskeyValidatesUsername verifies obviously malformed usernames
+// (e.g. with a slash) are rejected before they reach the store.
+func TestAdminPasskeyValidatesUsername(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=../etc/passwd"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", w.Code)
+	}
+}
+
+// TestDashboardShowsPendingAlert verifies the dashboard surfaces a callout
+// and the navbar shows a badge when pending registrations exist.
+func TestDashboardShowsPendingAlert(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"2 passkey registration(s) awaiting approval",
+		`href="/admin/passkeys"`,
+		`title="2 pending registration(s) awaiting approval"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestRegisterPageMentionsUIApproval verifies the register page documents the
+// UI approval path alongside the CLI one.
+func TestRegisterPageMentionsUIApproval(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/register", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Passkeys</a> admin page",
+		"agentloop passkey approve",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("register page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
+
+// TestIssueURL covers issue-link construction for the common cases plus a
+// trailing slash on RepoURL (operators sometimes paste one in config.yaml).
+func TestIssueURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		repoURL string
+		n       int
+		want    string
+	}{
+		{"github", "https://github.com/guettli/agentloop", 135, "https://github.com/guettli/agentloop/issues/135"},
+		{"trailing slash", "https://github.com/guettli/agentloop/", 7, "https://github.com/guettli/agentloop/issues/7"},
+		{"empty repo url", "", 1, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := issueURL(c.repoURL, c.n); got != c.want {
+				t.Errorf("issueURL(%q, %d) = %q, want %q", c.repoURL, c.n, got, c.want)
+			}
+		})
+	}
+}
+
+// TestLoopPartialRendersForgeLinks seeds a NNNN.meta directory with the
+// plan-pr-* and code-pr-* keys and asserts the partial renders the
+// source-of-truth issue link plus both PR links — see issue #135.
+func TestLoopPartialRendersForgeLinks(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ k, v string }{
+		{"plan-pr-number", "111"},
+		{"plan-pr-url", "https://example.com/x/y/pull/111"},
+		{"code-pr-number", "222"},
+		{"code-pr-url", "https://example.com/x/y/pull/222"},
+	} {
+		if err := os.WriteFile(filepath.Join(metaDir, kv.k), []byte(kv.v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`href="https://example.com/x/y/issues/42"`,
+		`target="_blank"`,
+		`https://example.com/x/y/pull/111`,
+		`plan PR #111`,
+		`https://example.com/x/y/pull/222`,
+		`PR #222`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("loop partial missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssuePageRendersForgeLinks asserts the issue detail page exposes
+// the forge issue link and the recorded PR links — see issue #135.
+func TestIssuePageRendersForgeLinks(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ k, v string }{
+		{"plan-pr-number", "111"},
+		{"plan-pr-url", "https://example.com/x/y/pull/111"},
+		{"code-pr-number", "222"},
+		{"code-pr-url", "https://example.com/x/y/pull/222"},
+	} {
+		if err := os.WriteFile(filepath.Join(metaDir, kv.k), []byte(kv.v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issue/42: %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`href="https://example.com/x/y/issues/42"`,
+		`view on forge`,
+		`href="https://example.com/x/y/pull/111"`,
+		`>#111`,
+		`href="https://example.com/x/y/pull/222"`,
+		`>#222`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue page missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestLoopPartialIssueLinkWithoutPRs verifies the forge issue link still
+// renders when no PRs have been recorded for this issue.
+func TestLoopPartialIssueLinkWithoutPRs(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "7.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `href="https://example.com/x/y/issues/7"`) {
+		t.Errorf("loop partial missing forge issue link in body:\n%s", body)
+	}
+	// No PRs recorded -> Links cell renders the placeholder dash.
+	if strings.Contains(body, "plan PR #") || strings.Contains(body, "pull/") {
+		t.Errorf("loop partial unexpectedly contains PR link in body:\n%s", body)
+	}
+}

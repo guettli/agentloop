@@ -87,6 +87,21 @@ type tickStats struct {
 	// checkIdle). Bounded at 1 by the dedup in checkIdle, but logged as an
 	// int so the counter stays consistent with the rest of tickStats.
 	idleAlerted int
+
+	// merged counts pull requests merged by pollAutoMerge this tick (the
+	// per-PR `automerge` marker was present and the PR was CI-green,
+	// mergeable and up to date).
+	merged int
+
+	// mergeConflictFixes counts agent sessions resumed by pollAutoMerge
+	// this tick to merge the base branch into a PR branch and resolve a
+	// conflict.
+	mergeConflictFixes int
+
+	// waitingForReview counts review-mode PRs (auto-merge marker absent)
+	// that pollAutoMerge flagged as ready for human review this tick by
+	// setting WaitingForReviewLabel.
+	waitingForReview int
 }
 
 func newTickStats() *tickStats {
@@ -112,10 +127,12 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d idle_alerted=%d",
+			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d idle_alerted=%d"+
+			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.idleAlerted)
+		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.idleAlerted,
+		s.merged, s.mergeConflictFixes, s.waitingForReview)
 
 	log.Println(b.String())
 }

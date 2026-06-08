@@ -4,8 +4,9 @@
 <h1 class="mb-3">Register a passkey</h1>
 <p class="text-muted">
   Choose a username and create a passkey. The new passkey will be
-  <em>pending</em> until the operator approves it from the agentloop CLI:
-  <code>agentloop passkey approve &lt;username&gt;</code>.
+  <em>pending</em> until an existing operator approves it — either from the
+  <a href="/admin/passkeys">Passkeys</a> admin page in the UI, or with
+  <code>agentloop passkey approve &lt;username&gt;</code> on the CLI.
 </p>
 
 <div class="mb-3">
@@ -80,7 +81,7 @@ document.getElementById('register').addEventListener('click', async () => {
     });
     if (!finish.ok) throw new Error(await finish.text());
     status.className = 'alert alert-success';
-    status.innerHTML = 'Passkey registered. Ask the operator to approve it: <code>agentloop passkey approve ' + username + '</code>';
+    status.innerHTML = 'Passkey registered. An existing operator can approve it from the <a href="/admin/passkeys">Passkeys</a> page, or with <code>agentloop passkey approve ' + username + '</code>.';
   } catch (e) {
     status.className = 'alert alert-danger';
     status.textContent = 'Registration failed: ' + e.message;

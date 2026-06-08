@@ -1,0 +1,100 @@
+{{define "content"}}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+    <li class="breadcrumb-item active">Passkeys</li>
+  </ol>
+</nav>
+
+<h1 class="mb-3">Passkeys</h1>
+<p class="text-muted">
+  Approve or reject passkey registrations from this page. The same actions are
+  available on the CLI as <code>agentloop passkey approve|reject &lt;username&gt;</code>.
+</p>
+
+<h2 class="h4">Pending registrations</h2>
+<div id="pending-table">
+  {{template "pending-table" .}}
+</div>
+
+<h2 class="h4 mt-4">Approved users</h2>
+{{if not .Users}}
+  <div class="alert alert-secondary" role="status">No approved users yet.</div>
+{{else}}
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+  <thead>
+    <tr>
+      <th>Username</th>
+      <th>Display name</th>
+      <th>Passkeys</th>
+      <th>Approved</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Users}}
+    <tr>
+      <td><code>{{.Name}}</code></td>
+      <td>{{.DisplayName}}</td>
+      <td>{{len .Credentials}}</td>
+      <td>{{template "ago" .CreatedAt}}</td>
+    </tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+<p class="small text-muted">
+  Removing an approved user is CLI-only:
+  <code>agentloop passkey delete &lt;username&gt;</code>.
+</p>
+{{end}}
+{{end}}
+
+{{define "pending-table"}}
+{{if not .Pending}}
+  <div class="alert alert-info" role="status">
+    <strong>No pending registrations.</strong> When someone registers a passkey
+    at <a href="/register">/register</a> it will appear here for your approval.
+  </div>
+{{else}}
+<div class="table-responsive">
+<table class="table table-sm table-hover align-middle">
+  <thead>
+    <tr>
+      <th>Username</th>
+      <th>Display name</th>
+      <th>Remote address</th>
+      <th>Requested</th>
+      <th class="text-end">Action</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Pending}}
+    <tr>
+      <td><code>{{.User.Name}}</code></td>
+      <td>{{.User.DisplayName}}</td>
+      <td><code>{{.RemoteAddr}}</code></td>
+      <td>{{template "ago" .CreatedAt}}</td>
+      <td class="text-end">
+        <form class="d-inline" hx-post="/admin/passkeys/approve"
+              hx-target="#pending-table" hx-swap="innerHTML"
+              hx-confirm="Approve {{.User.Name}} ({{.User.DisplayName}})?">
+          <input type="hidden" name="username" value="{{.User.Name}}">
+          <button type="submit" class="btn btn-sm btn-success">Approve</button>
+        </form>
+        {{if ne .User.Name $.Self}}
+        <form class="d-inline" hx-post="/admin/passkeys/reject"
+              hx-target="#pending-table" hx-swap="innerHTML"
+              hx-confirm="Reject and delete the registration request from {{.User.Name}}?">
+          <input type="hidden" name="username" value="{{.User.Name}}">
+          <button type="submit" class="btn btn-sm btn-outline-danger">Reject</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+{{end}}
+{{end}}

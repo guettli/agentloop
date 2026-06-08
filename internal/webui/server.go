@@ -16,6 +16,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -54,6 +55,13 @@ type Config struct {
 
 	// Store persists users, sessions and transient ceremony data.
 	Store *store.Store
+
+	// OnWebhook is invoked when a verified, relevant forge webhook arrives
+	// for the named loop. Nil disables webhook receipt: POST /webhooks/<loop>
+	// then returns HTTP 503. The handler executes the callback synchronously
+	// before responding 202, so the callback must not block (it is meant to
+	// be a non-blocking "wake the tick loop" channel send).
+	OnWebhook func(loopName string)
 }
 
 // Server is the Web UI HTTP handler.
@@ -97,10 +105,14 @@ func New(cfg Config) (*Server, error) {
 	// {{with build}}…{{end}} so every page shows the same info without each
 	// handler having to thread it through its page struct.
 	tmpl, err := template.New("").Funcs(template.FuncMap{
-		"build":    s.buildView,
-		"relTime":  s.relTime,
-		"utcStamp": utcStamp,
-		"isoStamp": isoStamp,
+		"build":        s.buildView,
+		"relTime":      s.relTime,
+		"utcStamp":     utcStamp,
+		"isoStamp":     isoStamp,
+		"entryBadge":   entryBadge,
+		"entryLabel":   entryLabel,
+		"entryPreview": entryPreview,
+		"pendingCount": s.pendingCount,
 	}).ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse templates: %w", err)
@@ -217,11 +229,88 @@ func isoStamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// entryBadge picks the Bootstrap badge colour for a transcript entry kind.
+func entryBadge(kind string) string {
+	switch kind {
+	case agent.EntryAgentMessage:
+		return "primary"
+	case agent.EntryAgentThought:
+		return "info"
+	case agent.EntryUserMessage:
+		return "secondary"
+	case agent.EntryToolCall:
+		return "dark"
+	case agent.EntryError:
+		return "danger"
+	case agent.EntryResult:
+		return "success"
+	}
+	return "secondary"
+}
+
+// entryLabel is the short human label shown inside the badge for each kind.
+func entryLabel(kind string) string {
+	switch kind {
+	case agent.EntryAgentMessage:
+		return "message"
+	case agent.EntryAgentThought:
+		return "thought"
+	case agent.EntryUserMessage:
+		return "user"
+	case agent.EntryToolCall:
+		return "tool"
+	case agent.EntryError:
+		return "error"
+	case agent.EntryResult:
+		return "result"
+	}
+	return kind
+}
+
+// entryPreview is the single-line summary shown in an entry's collapsed header
+// so a 200-entry transcript is still scannable without opening every row.
+func entryPreview(e agent.Entry) string {
+	if e.Title != "" {
+		return truncatePreview(e.Title)
+	}
+	if e.Text != "" {
+		return truncatePreview(firstLine(e.Text))
+	}
+	if e.Output != "" {
+		return truncatePreview(firstLine(e.Output))
+	}
+	if e.Input != "" {
+		return truncatePreview(firstLine(e.Input))
+	}
+	return ""
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func truncatePreview(s string) string {
+	const max = 120
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.requireAuth(s.handleDashboard))
 	s.mux.HandleFunc("GET /loop/{name}", s.requireAuth(s.handleLoop))
 	s.mux.HandleFunc("GET /loop/{name}/issues", s.requireAuth(s.handleLoopIssues))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}", s.requireAuth(s.handleIssue))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}", s.requireAuth(s.handleRun))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}/raw/{file}", s.requireAuth(s.handleRunRaw))
+
+	s.mux.HandleFunc("GET /admin/passkeys", s.requireAuth(s.handleAdminPasskeys))
+	s.mux.HandleFunc("POST /admin/passkeys/approve", s.requireAuth(s.handleAdminPasskeyApprove))
+	s.mux.HandleFunc("POST /admin/passkeys/reject", s.requireAuth(s.handleAdminPasskeyReject))
 
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)
 	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
@@ -231,6 +320,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /auth/register/finish", s.handleRegisterFinish)
 	s.mux.HandleFunc("POST /auth/login/begin", s.handleLoginBegin)
 	s.mux.HandleFunc("POST /auth/login/finish", s.handleLoginFinish)
+
+	s.mux.HandleFunc("POST /webhooks/{loop}", s.handleWebhook)
 }
 
 // ServeHTTP implements http.Handler.
@@ -248,6 +339,19 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// pendingCount returns the number of pending passkey registrations awaiting
+// operator approval. It is exposed as a template func so the layout can show
+// an "Admin" badge on every authenticated page without each handler having to
+// plumb it through. A transient I/O error returns 0 — the badge is a hint,
+// not a correctness gate.
+func (s *Server) pendingCount() int {
+	pending, err := s.cfg.Store.ListPending()
+	if err != nil {
+		return 0
+	}
+	return len(pending)
 }
 
 func (s *Server) currentUser(r *http.Request) (string, bool) {
@@ -315,6 +419,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Lock:    lock,
 		Summary: total,
 		PerLoop: perLoop,
+		Now:     s.now(),
 	})
 }
 
@@ -326,6 +431,10 @@ type dashboardPage struct {
 	Lock    GlobalLockView
 	Summary SummaryView
 	PerLoop map[string]SummaryView
+	// Now is the wall clock at request time; the dashboard template passes it
+	// into SummaryView.Badge so "stale" is computed against the same instant
+	// the rest of the page sees.
+	Now time.Time
 }
 
 type loopPage struct {
@@ -358,6 +467,15 @@ type issuePage struct {
 	// current issue is not in the listing.
 	Position int
 	Total    int
+}
+
+type runPage struct {
+	Title    string
+	User     string
+	Flash    string
+	LoopName string
+	IssueNum int
+	Run      *RunDetail
 }
 
 func (s *Server) handleLoop(w http.ResponseWriter, r *http.Request) {
@@ -454,6 +572,154 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 	s.renderPage(w, "issue", page)
+}
+
+func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	runName := r.PathValue("run")
+	rd, err := s.cfg.Data.Run(name, n, runName)
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "run", runPage{
+		Title:    fmt.Sprintf("Run %s", rd.Name),
+		User:     username,
+		LoopName: name,
+		IssueNum: n,
+		Run:      rd,
+	})
+}
+
+func (s *Server) handleRunRaw(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := s.cfg.Data.RunFile(name, n, r.PathValue("run"), r.PathValue("file"))
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(data)
+}
+
+// adminPasskeysPage is the data shape for /admin/passkeys.
+type adminPasskeysPage struct {
+	Title   string
+	User    string
+	Flash   string
+	Pending []*store.Pending
+	Users   []*store.User
+	// Self is the username of the signed-in operator. The reject button is
+	// suppressed for a row matching Self so the operator cannot lock themselves
+	// out by rejecting a fresh second-device registration under their own name.
+	Self string
+}
+
+func (s *Server) handleAdminPasskeys(w http.ResponseWriter, r *http.Request) {
+	username, _ := s.currentUser(r)
+	pending, err := s.cfg.Store.ListPending()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	users, err := s.cfg.Store.ListUsers()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderPage(w, "admin_passkeys", adminPasskeysPage{
+		Title:   "Passkeys",
+		User:    username,
+		Pending: pending,
+		Users:   users,
+		Self:    username,
+	})
+}
+
+// renderPendingPartial writes the htmx swap target for the pending table.
+// Called by approve and reject after they mutate the store so the row the
+// operator clicked disappears (or, on error, the table stays consistent).
+func (s *Server) renderPendingPartial(w http.ResponseWriter, self string) {
+	pending, err := s.cfg.Store.ListPending()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	clone, err := s.templates.Clone()
+	if err != nil {
+		log.Printf("webui: clone templates for partial: %v", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := clone.ExecuteTemplate(w, "pending-table", adminPasskeysPage{
+		Pending: pending, Self: self,
+	}); err != nil {
+		log.Printf("webui: render pending partial: %v", err)
+	}
+}
+
+func (s *Server) handleAdminPasskeyApprove(w http.ResponseWriter, r *http.Request) {
+	self, _ := s.currentUser(r)
+	name := strings.TrimSpace(r.PostFormValue("username"))
+	if err := store.ValidateUsername(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, err := s.cfg.Store.Approve(name); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(w, fmt.Sprintf("no pending registration for %q", name), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderPendingPartial(w, self)
+}
+
+func (s *Server) handleAdminPasskeyReject(w http.ResponseWriter, r *http.Request) {
+	self, _ := s.currentUser(r)
+	name := strings.TrimSpace(r.PostFormValue("username"))
+	if err := store.ValidateUsername(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Guard the bootstrap-operator from rejecting their own pending second
+	// device. The button is hidden in the template too, but the server check
+	// keeps the rule honest against a hand-crafted POST.
+	if name == self {
+		http.Error(w, "cannot reject your own registration", http.StatusBadRequest)
+		return
+	}
+	if err := s.cfg.Store.RejectPending(name); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			http.Error(w, fmt.Sprintf("no pending registration for %q", name), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderPendingPartial(w, self)
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {

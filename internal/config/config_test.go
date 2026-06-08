@@ -296,6 +296,75 @@ idleAlertWindow: not-a-duration
 	}
 }
 
+func TestWebhookSecretInline(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+webhookSecret: "this-is-a-long-secret"
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.WebhookSecret != "this-is-a-long-secret" {
+		t.Errorf("WebhookSecret = %q", c.WebhookSecret)
+	}
+}
+
+func TestWebhookSecretFromEnv(t *testing.T) {
+	t.Setenv("AGENTLOOP_TEST_HOOK_SECRET", "env-resolved-secret-xx")
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+webhookSecretEnv: AGENTLOOP_TEST_HOOK_SECRET
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.WebhookSecret != "env-resolved-secret-xx" {
+		t.Errorf("WebhookSecret = %q", c.WebhookSecret)
+	}
+}
+
+func TestWebhookSecretEnvUnsetFails(t *testing.T) {
+	t.Setenv("AGENTLOOP_TEST_HOOK_SECRET", "")
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+webhookSecretEnv: AGENTLOOP_TEST_HOOK_SECRET
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "webhookSecretEnv") {
+		t.Fatalf("expected webhookSecretEnv error, got: %v", err)
+	}
+}
+
+func TestWebhookSecretMutuallyExclusive(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+webhookSecret: "this-is-a-long-secret"
+webhookSecretEnv: AGENTLOOP_TEST_HOOK_SECRET
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutually-exclusive error, got: %v", err)
+	}
+}
+
+func TestWebhookSecretTooShortFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+webhookSecret: "short"
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "webhookSecret") {
+		t.Fatalf("expected webhookSecret length error, got: %v", err)
+	}
+}
+
 func TestEmptyUsernameFails(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop
