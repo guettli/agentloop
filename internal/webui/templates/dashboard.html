@@ -1,6 +1,14 @@
 {{define "content"}}
 <h1 class="mb-4">Dashboard</h1>
 
+{{$pc := pendingCount}}
+{{if gt $pc 0}}
+<div class="alert alert-warning d-flex justify-content-between align-items-center" role="status">
+  <span><strong>{{$pc}} passkey registration(s) awaiting approval.</strong></span>
+  <a href="/admin/passkeys" class="btn btn-sm btn-warning">Review</a>
+</div>
+{{end}}
+
 {{if .Loops}}
 <div class="card mb-4 summary-strip summary-strip-{{.Summary.Health}}" aria-label="Issue summary across all loops">
   <div class="card-body py-2">

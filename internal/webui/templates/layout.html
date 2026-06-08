@@ -37,8 +37,15 @@ pre { font-size: 0.85rem; }
 <nav class="navbar navbar-expand-md navbar-dark bg-dark fixed-top">
   <div class="container-fluid">
     <a class="navbar-brand" href="/">AgentLoop</a>
-    <div class="d-flex">
+    <div class="d-flex align-items-center">
       {{if .User}}
+        <a href="/admin/passkeys" class="btn btn-sm btn-outline-light me-2 position-relative">
+          Passkeys
+          {{$pc := pendingCount}}
+          {{if gt $pc 0}}
+            <span class="badge bg-warning text-dark ms-1" title="{{$pc}} pending registration(s) awaiting approval">{{$pc}}</span>
+          {{end}}
+        </a>
         <span class="navbar-text me-3">Signed in as <strong>{{.User}}</strong></span>
         <form method="post" action="/logout" class="d-inline">
           <button type="submit" class="btn btn-sm btn-outline-light">Sign out</button>

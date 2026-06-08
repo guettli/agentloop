@@ -858,5 +858,253 @@ func TestIssuePageLinksToRun(t *testing.T) {
 	}
 }
 
+// seedPending writes a pending registration with the given username and a
+// canned remote address into the store. Tests use it instead of going through
+// the full WebAuthn ceremony (which needs a real browser).
+func seedPending(t *testing.T, s *Server, name string) {
+	t.Helper()
+	id, err := store.NewUserHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &store.Pending{
+		User:       store.User{ID: id, Name: name, DisplayName: name, CreatedAt: s.now()},
+		CreatedAt:  s.now(),
+		RemoteAddr: "203.0.113.5:54321",
+	}
+	if err := s.cfg.Store.SavePending(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdminPasskeysRequiresAuth verifies the admin page is behind the same
+// auth gate as the dashboard.
+func TestAdminPasskeysRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location: %q, want /login", loc)
+	}
+}
+
+// TestAdminPasskeysListsPending seeds two pending registrations and asserts
+// the admin page renders their usernames, display names, and remote address.
+func TestAdminPasskeysListsPending(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+	// Also seed one approved user so the "Approved users" section is exercised.
+	if id, err := store.NewUserHandle(); err == nil {
+		_ = s.cfg.Store.SaveUser(&store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()})
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Pending registrations",
+		"Approved users",
+		">bob<", ">carol<", ">alice<",
+		"203.0.113.5:54321",
+		`hx-post="/admin/passkeys/approve"`,
+		`hx-post="/admin/passkeys/reject"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("admin page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestAdminPasskeyApprovePromotes verifies POST approve moves a pending entry
+// into the approved set and returns the updated pending-table partial.
+func TestAdminPasskeyApprovePromotes(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if u, ok, err := s.cfg.Store.GetUser("bob"); err != nil || !ok || u == nil {
+		t.Fatalf("GetUser(bob) ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after approve")
+	}
+	// The partial body should reflect the new empty state.
+	if !strings.Contains(w.Body.String(), "No pending registrations") {
+		t.Errorf("approve response missing empty-state partial:\n%s", w.Body.String())
+	}
+}
+
+// TestAdminPasskeyRejectRemoves verifies POST reject deletes the pending entry
+// without promoting it to an approved user.
+func TestAdminPasskeyRejectRemoves(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after reject")
+	}
+	if _, ok, _ := s.cfg.Store.GetUser("bob"); ok {
+		t.Fatal("reject must not promote to approved user")
+	}
+}
+
+// TestAdminPasskeyApprove404OnMissing verifies the handlers return 404 when
+// the username does not name a pending entry.
+func TestAdminPasskeyApprove404OnMissing(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/admin/passkeys/approve", "/admin/passkeys/reject"} {
+		req := httptest.NewRequest(http.MethodPost, path,
+			strings.NewReader("username=ghost"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s on missing entry: status %d, want 404", path, w.Code)
+		}
+	}
+}
+
+// TestAdminPasskeyRejectSelfBlocked verifies an operator cannot reject a
+// pending second-device registration filed under their own username — both
+// the per-row button is hidden and the server enforces it.
+func TestAdminPasskeyRejectSelfBlocked(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Approve "alice" first (otherwise SavePending refuses the duplicate).
+	// We can't do both, so we test the server guard directly by signing in as
+	// "bob" and trying to reject a pending "bob".
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("bob", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("self-reject status %d, want 400", w.Code)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); !ok {
+		t.Fatal("self-reject must not delete the pending entry")
+	}
+}
+
+// TestAdminPasskeyValidatesUsername verifies obviously malformed usernames
+// (e.g. with a slash) are rejected before they reach the store.
+func TestAdminPasskeyValidatesUsername(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=../etc/passwd"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", w.Code)
+	}
+}
+
+// TestDashboardShowsPendingAlert verifies the dashboard surfaces a callout
+// and the navbar shows a badge when pending registrations exist.
+func TestDashboardShowsPendingAlert(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"2 passkey registration(s) awaiting approval",
+		`href="/admin/passkeys"`,
+		`title="2 pending registration(s) awaiting approval"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestRegisterPageMentionsUIApproval verifies the register page documents the
+// UI approval path alongside the CLI one.
+func TestRegisterPageMentionsUIApproval(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/register", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Passkeys</a> admin page",
+		"agentloop passkey approve",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("register page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
