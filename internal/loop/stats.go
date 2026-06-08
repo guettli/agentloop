@@ -68,6 +68,11 @@ type tickStats struct {
 	// OutputLabel (see pollPRFeedback).
 	prFeedbackRelaunched int
 
+	// ciWorkflowIssuesCreated counts CI-failure tracking issues opened by
+	// checkCIWorkflows this tick (after deduplication against existing
+	// open issues carrying CIFailureLabel).
+	ciWorkflowIssuesCreated int
+
 	// rateLimited counts agent runs that hit the Anthropic quota and
 	// parked the loop in cooldown instead of escalating to NeedSupervisor
 	// (see finishOne, rateLimitWait).
@@ -107,10 +112,10 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" rate_limited=%d waiting=%d idle_alerted=%d",
+			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d idle_alerted=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.rateLimited, s.waiting, s.idleAlerted)
+		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.idleAlerted)
 
 	log.Println(b.String())
 }

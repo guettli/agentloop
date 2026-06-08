@@ -108,6 +108,15 @@ type Tracker interface {
 	// ListPRComments returns every general (non-review-thread) comment on
 	// the pull request identified by prNumber, in chronological order.
 	ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error)
+
+	// ListWorkflowRuns returns the most recent run for each workflow
+	// configured on the repository. Returns an empty slice (no error) on
+	// non-GitHub forges or when the repository has no workflows.
+	ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error)
+
+	// CreateIssue opens a new issue with the given title, body and labels.
+	// Returns the created issue (with its assigned Number and HTMLURL).
+	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
@@ -143,9 +152,11 @@ var builders = forges.ForgeBuilders{
 
 // Client is a Tracker bound to one repository.
 type Client struct {
-	f     forges.Forge
-	owner string
-	repo  string
+	f      forges.Forge
+	owner  string
+	repo   string
+	domain string
+	token  string
 }
 
 var _ Tracker = (*Client)(nil)
@@ -169,7 +180,7 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{f: f, owner: owner, repo: repo}, nil
+	return &Client{f: f, owner: owner, repo: repo, domain: domain, token: token}, nil
 }
 
 // Repo returns the bound owner and repository name.
@@ -438,4 +449,16 @@ func combineCIVerdicts(verdicts []string) string {
 		return CIStatusPending
 	}
 	return CIStatusSuccess
+}
+
+func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {
+	issue, err := c.f.Issues().Create(ctx, c.owner, c.repo, forges.CreateIssueOpts{
+		Title:  title,
+		Body:   body,
+		Labels: labels,
+	})
+	if err != nil {
+		return forges.Issue{}, err
+	}
+	return *issue, nil
 }

@@ -27,6 +27,15 @@ const (
 	// re-exported as loop.SupervisorLabel) so route targets can be validated
 	// at config-load time without a config→loop dependency.
 	SupervisorLabel = "NeedSupervisor"
+
+	// CIFailureLabel marks issues that agentloop opened to report a failing
+	// CI workflow (see internal/loop checkCIWorkflows). It deliberately
+	// lives outside LabelNamespace so the loop/* state-machine
+	// transitions (which replace the issue's loop/* label) preserve it —
+	// otherwise the marker would be wiped as soon as the code prompt
+	// picked the issue up, and a duplicate issue would be opened on the
+	// next failing tick.
+	CIFailureLabel = "ci-failure"
 )
 
 // DefaultConcurrency is the per-prompt concurrency when not set.
