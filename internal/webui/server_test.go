@@ -106,9 +106,78 @@ func TestDashboardAfterLoginShowsLoops(t *testing.T) {
 		t.Fatalf("/: status %d", w.Code)
 	}
 	body := w.Body.String()
-	for _, want := range []string{"Dashboard", "demo", "https://example.com/x/y", "Signed in as", "alice"} {
+	for _, want := range []string{
+		"Dashboard", "demo", "https://example.com/x/y", "Signed in as", "alice",
+		// summary strip (issue #137): a loop with no issues renders as green
+		// and the four named buckets are always present.
+		"summary-strip-green", "All loops",
+		"running", "awaiting CI", "failed (24h)", "done",
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/: missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestDashboardSummaryRedOnFailure seeds a fresh failure on disk and asserts
+// the dashboard's summary strip turns red and the per-loop strip reports the
+// failure count.
+func TestDashboardSummaryRedOnFailure(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Seed a single failed run under the demo loop.
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 7, issueFixture{
+		prompt:    "plan",
+		runStart:  s.now().Add(-2 * time.Hour),
+		runOutput: `{"jsonrpc":"2.0","id":2,"error":{"message":"boom"}}` + "\n",
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"summary-strip-red", "1</span> failed (24h)"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/: missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestLoopPartialIncludesSummary verifies the htmx partial that refreshes the
+// loop page also re-renders the per-loop summary strip — otherwise a failure
+// that just appeared would not show up until the user reloaded the page.
+func TestLoopPartialIncludesSummary(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 8, issueFixture{
+		prompt:    "plan",
+		runStart:  s.now().Add(-30 * time.Minute),
+		runOutput: `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"summary-strip-green", "1</span> done"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("partial missing %q in body:\n%s", want, body)
 		}
 	}
 }

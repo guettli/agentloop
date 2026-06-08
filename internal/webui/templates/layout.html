@@ -15,6 +15,17 @@ body { padding-top: 4.5rem; padding-bottom: 4.5rem; }
 pre { font-size: 0.85rem; }
 .build-footer { font-size: 0.8rem; color: #6c757d; }
 .build-footer code { color: inherit; }
+.summary-strip { border-left-width: 0.4rem; border-left-style: solid; }
+.summary-strip-green { border-left-color: #198754; background-color: #f0f9f4; }
+.summary-strip-amber { border-left-color: #f59f00; background-color: #fff8e1; }
+.summary-strip-red { border-left-color: #dc3545; background-color: #fdecee; }
+.summary-count { font-size: 0.95rem; color: #495057; white-space: nowrap; }
+.summary-count-num { font-weight: 600; color: #212529; }
+.summary-count-running .summary-count-num { color: #0d6efd; }
+.summary-count-awaiting-ci .summary-count-num { color: #b8860b; }
+.summary-count-failed .summary-count-num { color: #dc3545; }
+.summary-count-done .summary-count-num { color: #198754; }
+.summary-count-stale .summary-count-num { color: #b02a37; }
 </style>
 </head>
 <body>
