@@ -55,6 +55,13 @@ type Config struct {
 
 	// Store persists users, sessions and transient ceremony data.
 	Store *store.Store
+
+	// OnWebhook is invoked when a verified, relevant forge webhook arrives
+	// for the named loop. Nil disables webhook receipt: POST /webhooks/<loop>
+	// then returns HTTP 503. The handler executes the callback synchronously
+	// before responding 202, so the callback must not block (it is meant to
+	// be a non-blocking "wake the tick loop" channel send).
+	OnWebhook func(loopName string)
 }
 
 // Server is the Web UI HTTP handler.
@@ -313,6 +320,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /auth/register/finish", s.handleRegisterFinish)
 	s.mux.HandleFunc("POST /auth/login/begin", s.handleLoginBegin)
 	s.mux.HandleFunc("POST /auth/login/finish", s.handleLoginFinish)
+
+	s.mux.HandleFunc("POST /webhooks/{loop}", s.handleWebhook)
 }
 
 // ServeHTTP implements http.Handler.
