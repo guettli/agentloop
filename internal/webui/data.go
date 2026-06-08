@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,6 +70,20 @@ type RunView struct {
 	Name   string
 	Start  time.Time
 	Result *agent.Result
+}
+
+// RunDetail is one run-XXXX/ directory with its parsed transcript and the
+// presence of the auxiliary files the UI can link to as raw downloads.
+type RunDetail struct {
+	LoopName   string
+	IssueNum   int
+	Name       string
+	Start      time.Time
+	Result     *agent.Result
+	Transcript agent.Transcript
+	HasOutput  bool
+	HasPrompt  bool
+	HasStderr  bool
 }
 
 // GlobalLockView is the state of the global agentloop.lock file.
@@ -423,6 +438,95 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 		v.RateLimitCount = count
 	}
 	return v, nil
+}
+
+// Run returns the parsed view of one run-XXXX directory for the per-run page.
+// runName is the on-disk basename (e.g. "run-20260607T180755.163788196Z");
+// validated against runNameRE so a crafted name cannot escape the meta dir.
+func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, error) {
+	if !validRunName(runName) {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	runDir := filepath.Join(metaDir, runName)
+	if _, err := os.Stat(runDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	rd := &RunDetail{LoopName: loopName, IssueNum: number, Name: runName}
+	if t, ok := runStartFromName(runName); ok {
+		rd.Start = t
+	}
+	if r, err := agent.ReadResult(runDir); err == nil {
+		rd.Result = &r
+	}
+	tr, err := agent.ReadTranscript(runDir)
+	if err != nil {
+		return nil, err
+	}
+	rd.Transcript = tr
+	rd.HasOutput = fileExists(filepath.Join(runDir, agent.OutputFile))
+	rd.HasPrompt = fileExists(filepath.Join(runDir, agent.PromptFile))
+	rd.HasStderr = fileExists(filepath.Join(runDir, agent.StderrFile))
+	return rd, nil
+}
+
+// rawFileAllowList is the explicit set of files the raw endpoint will serve.
+// Anything else (lock files, future per-run artifacts) is a 404 by default.
+var rawFileAllowList = map[string]bool{
+	agent.OutputFile: true,
+	agent.PromptFile: true,
+	agent.StderrFile: true,
+}
+
+// RunFile reads one whitelisted file from a run directory. file is matched
+// against rawFileAllowList exactly (no glob), and runName must pass
+// validRunName, so the handler cannot be tricked into serving anything else.
+func (d *Data) RunFile(loopName string, number int, runName, file string) ([]byte, error) {
+	if !validRunName(runName) {
+		return nil, fs.ErrNotExist
+	}
+	if !rawFileAllowList[file] {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix, runName, file)
+	return os.ReadFile(path)
+}
+
+// runNameRE matches "run-" + the timestamp layout used by meta.Store.CreateRun.
+// Anchored at both ends so no traversal sequences (".." or "/") can slip in.
+var runNameRE = regexp.MustCompile(`^run-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z$`)
+
+func validRunName(name string) bool { return runNameRE.MatchString(name) }
+
+// runStartFromName reverses runDirName so the per-run page can render the run's
+// start time without a second on-disk lookup.
+func runStartFromName(name string) (time.Time, bool) {
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, "run-"), "Z")
+	t, err := time.ParseInLocation("20060102T150405.000000000", ts, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // metaDirNumber extracts NNNN from a "NNNN.meta" directory name.

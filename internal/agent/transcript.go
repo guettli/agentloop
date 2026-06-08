@@ -1,0 +1,381 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// EntryCap bounds how many entries ParseTranscript retains. Long acpx runs can
+// produce thousands of session/update messages; the cap keeps the rendered page
+// small while still walking the entire stream to capture the terminal result.
+const EntryCap = 2000
+
+// Entry kinds emitted by ParseTranscript.
+const (
+	EntryAgentMessage = "agent_message"
+	EntryAgentThought = "agent_thought"
+	EntryUserMessage  = "user_message"
+	EntryToolCall     = "tool_call"
+	EntryError        = "error"
+	EntryResult       = "result"
+)
+
+// Entry is one element on the transcript timeline. Tool-call updates are merged
+// into the originating Entry (matched by ToolID) so a single Bash invocation
+// renders as one collapsible row whose Output grows as updates arrive.
+type Entry struct {
+	Kind   string
+	Text   string
+	Tool   string
+	Status string
+	ToolID string
+	Title  string
+	Input  string
+	Output string
+}
+
+// Transcript is the full ordered timeline of one run's output.json.
+type Transcript struct {
+	Entries      []Entry
+	InputTokens  int
+	OutputTokens int
+	StopReason   string
+	ErrorMessage string
+	ErrorKind    string
+	Success      bool
+	Truncated    bool
+	BytesRead    int
+}
+
+// transcriptMsg is the subset of the ACP JSON-RPC envelope ParseTranscript
+// inspects. params.update is left as RawMessage and decoded a second time
+// keyed on sessionUpdate so unknown discriminator values do not break parsing.
+type transcriptMsg struct {
+	Method string `json:"method"`
+	Params struct {
+		Update json.RawMessage `json:"update"`
+	} `json:"params"`
+	Result *struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			InputTokens  int `json:"inputTokens"`
+			OutputTokens int `json:"outputTokens"`
+		} `json:"usage"`
+	} `json:"result"`
+	Error *struct {
+		Message string `json:"message"`
+		Data    *struct {
+			ErrorKind string `json:"errorKind"`
+		} `json:"data"`
+	} `json:"error"`
+}
+
+// updateMsg is the inner session/update payload. content has two distinct
+// shapes depending on sessionUpdate — an object for message/thought chunks,
+// an array for tool calls — so it stays as RawMessage and is decoded a second
+// time at the call site.
+type updateMsg struct {
+	SessionUpdate string          `json:"sessionUpdate"`
+	Content       json.RawMessage `json:"content"`
+	ToolCallID    string          `json:"toolCallId"`
+	Title         string          `json:"title"`
+	Status        string          `json:"status"`
+	RawInput      json.RawMessage `json:"rawInput"`
+	RawOutput     json.RawMessage `json:"rawOutput"`
+	Meta          struct {
+		ClaudeCode struct {
+			ToolName string `json:"toolName"`
+		} `json:"claudeCode"`
+	} `json:"_meta"`
+}
+
+// chunkContent is the {type, text} object inside message/thought updates.
+type chunkContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// toolContentEntry is one element of a tool_call(_update)'s content array.
+type toolContentEntry struct {
+	Type    string `json:"type"`
+	Content struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+// ParseTranscript walks output.json's NDJSON and returns the full ordered
+// transcript. Unlike ParseResult, every message, thought and tool call is
+// preserved (capped at EntryCap entries to bound page weight; the terminal
+// result is still captured even past the cap).
+func ParseTranscript(data []byte) Transcript {
+	var (
+		t      Transcript
+		toolIx = make(map[string]int)
+	)
+	t.BytesRead = len(data)
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
+
+	// pendingMessage holds the in-progress agent_message_chunk text until a
+	// non-text event flushes it. Otherwise every chunk becomes its own row,
+	// which is unreadable for long final messages.
+	var pendingMessage, pendingThought strings.Builder
+	flushMessage := func() {
+		if pendingMessage.Len() == 0 {
+			return
+		}
+		t.appendEntry(Entry{Kind: EntryAgentMessage, Text: strings.TrimRight(pendingMessage.String(), "\n")})
+		pendingMessage.Reset()
+	}
+	flushThought := func() {
+		if pendingThought.Len() == 0 {
+			return
+		}
+		t.appendEntry(Entry{Kind: EntryAgentThought, Text: strings.TrimRight(pendingThought.String(), "\n")})
+		pendingThought.Reset()
+	}
+
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var m transcriptMsg
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		if m.Method == "session/update" && len(m.Params.Update) > 0 {
+			var u updateMsg
+			if err := json.Unmarshal(m.Params.Update, &u); err != nil {
+				continue
+			}
+			switch u.SessionUpdate {
+			case "agent_message_chunk":
+				flushThought()
+				if c, ok := chunkText(u.Content); ok {
+					pendingMessage.WriteString(c)
+				}
+			case "agent_thought_chunk":
+				flushMessage()
+				if c, ok := chunkText(u.Content); ok {
+					pendingThought.WriteString(c)
+				}
+			case "user_message_chunk":
+				flushMessage()
+				flushThought()
+				if c, ok := chunkText(u.Content); ok {
+					t.appendEntry(Entry{Kind: EntryUserMessage, Text: c})
+				}
+			case "tool_call":
+				flushMessage()
+				flushThought()
+				e := Entry{
+					Kind:   EntryToolCall,
+					ToolID: u.ToolCallID,
+					Tool:   u.Meta.ClaudeCode.ToolName,
+					Title:  u.Title,
+					Status: u.Status,
+					Input:  prettyJSON(u.RawInput),
+				}
+				if e.Tool == "" {
+					e.Tool = u.Title
+				}
+				if u.ToolCallID != "" {
+					if idx, ok := toolIx[u.ToolCallID]; ok {
+						// Tool already seen — merge instead of duplicating.
+						t.mergeTool(idx, u)
+						continue
+					}
+					if i, ok := t.appendEntryAt(e); ok {
+						toolIx[u.ToolCallID] = i
+					}
+				} else {
+					t.appendEntry(e)
+				}
+			case "tool_call_update":
+				// Merge into the existing entry if we have one; otherwise the
+				// update arrived before its tool_call (or past the cap) and we
+				// create a fresh entry so the user still sees the data.
+				if idx, ok := toolIx[u.ToolCallID]; ok {
+					t.mergeTool(idx, u)
+					continue
+				}
+				flushMessage()
+				flushThought()
+				e := Entry{
+					Kind:   EntryToolCall,
+					ToolID: u.ToolCallID,
+					Tool:   u.Meta.ClaudeCode.ToolName,
+					Title:  u.Title,
+					Status: u.Status,
+					Input:  prettyJSON(u.RawInput),
+					Output: toolOutputText(u),
+				}
+				if e.Tool == "" {
+					e.Tool = u.Title
+				}
+				if u.ToolCallID != "" {
+					if i, ok := t.appendEntryAt(e); ok {
+						toolIx[u.ToolCallID] = i
+					}
+				} else {
+					t.appendEntry(e)
+				}
+			}
+		}
+
+		// Terminal result is honoured even after the entry cap fires, so
+		// Success/StopReason/Tokens always reflect the whole stream.
+		if m.Result != nil && m.Result.StopReason != "" {
+			flushMessage()
+			flushThought()
+			t.StopReason = m.Result.StopReason
+			t.Success = t.ErrorMessage == ""
+			if m.Result.Usage != nil {
+				t.InputTokens = m.Result.Usage.InputTokens
+				t.OutputTokens = m.Result.Usage.OutputTokens
+			}
+			t.appendEntry(Entry{Kind: EntryResult, Text: m.Result.StopReason})
+		}
+		if m.Error != nil {
+			flushMessage()
+			flushThought()
+			t.ErrorMessage = m.Error.Message
+			if m.Error.Data != nil {
+				t.ErrorKind = m.Error.Data.ErrorKind
+			}
+			t.Success = false
+			t.appendEntry(Entry{Kind: EntryError, Text: m.Error.Message})
+		}
+	}
+	flushMessage()
+	flushThought()
+	return t
+}
+
+// appendEntry adds e unless the cap has been reached, in which case the
+// Truncated flag is set and the entry is dropped.
+func (t *Transcript) appendEntry(e Entry) {
+	if len(t.Entries) >= EntryCap {
+		t.Truncated = true
+		return
+	}
+	t.Entries = append(t.Entries, e)
+}
+
+// appendEntryAt is like appendEntry but returns the index the entry landed at,
+// so a later tool_call_update can merge into it. ok=false when the cap has hit.
+func (t *Transcript) appendEntryAt(e Entry) (int, bool) {
+	if len(t.Entries) >= EntryCap {
+		t.Truncated = true
+		return 0, false
+	}
+	idx := len(t.Entries)
+	t.Entries = append(t.Entries, e)
+	return idx, true
+}
+
+// mergeTool folds a tool_call_update into the existing tool-call entry,
+// preserving accumulated state so a multi-update tool renders as one row.
+func (t *Transcript) mergeTool(idx int, u updateMsg) {
+	if idx < 0 || idx >= len(t.Entries) {
+		return
+	}
+	e := &t.Entries[idx]
+	if u.Title != "" {
+		e.Title = u.Title
+	}
+	if u.Status != "" {
+		e.Status = u.Status
+	}
+	if u.Meta.ClaudeCode.ToolName != "" {
+		e.Tool = u.Meta.ClaudeCode.ToolName
+	}
+	if len(u.RawInput) > 0 && string(u.RawInput) != "{}" {
+		if p := prettyJSON(u.RawInput); p != "" {
+			e.Input = p
+		}
+	}
+	if out := toolOutputText(u); out != "" {
+		if e.Output == "" {
+			e.Output = out
+		} else {
+			e.Output = e.Output + "\n" + out
+		}
+	}
+}
+
+// toolOutputText concatenates the text bodies inside a tool_call(_update)'s
+// content[].content.text array. acpx wraps the agent-visible tool output here
+// (typically a single fenced code block) — this is what the user wants to see.
+func toolOutputText(u updateMsg) string {
+	if len(u.Content) == 0 {
+		return ""
+	}
+	var arr []toolContentEntry
+	if err := json.Unmarshal(u.Content, &arr); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, c := range arr {
+		if c.Type == "content" && c.Content.Type == "text" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(c.Content.Text)
+		}
+	}
+	return b.String()
+}
+
+// chunkText decodes the {type:"text", text:"..."} object used by message and
+// thought chunks. ok=false when the content is missing or not a text chunk.
+func chunkText(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var c chunkContent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return "", false
+	}
+	if c.Type != "text" {
+		return "", false
+	}
+	return c.Text, true
+}
+
+// prettyJSON renders raw JSON with two-space indentation. Empty / "{}" inputs
+// yield an empty string so the renderer can omit the section entirely.
+func prettyJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "{}" || s == "null" {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return s
+	}
+	return buf.String()
+}
+
+// ReadTranscript reads runDir/OutputFile and parses it. It returns a zero
+// Transcript when the file is missing, which lets handlers render an empty
+// timeline instead of erroring on a brand-new run directory.
+func ReadTranscript(runDir string) (Transcript, error) {
+	data, err := os.ReadFile(filepath.Join(runDir, OutputFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Transcript{}, nil
+		}
+		return Transcript{}, err
+	}
+	return ParseTranscript(data), nil
+}

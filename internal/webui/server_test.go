@@ -638,5 +638,185 @@ func TestIssuePageRendersRelativeTimestamp(t *testing.T) {
 	}
 }
 
+// TestRunPageRendersTranscript writes one run with a realistic ACP stream
+// (thought, tool call + update, agent message, terminal result) and asserts
+// the run page renders each entry kind, the raw-file links, and the result
+// badge.
+func TestRunPageRendersTranscript(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-15 * time.Minute)
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{},"status":"pending","title":"Terminal"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","rawInput":{"command":"ls"},"status":"completed","title":"ls","content":[{"type":"content","content":{"type":"text","text":"a\nb"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":22}}}
+`
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: stream,
+	})
+
+	// Also drop a stub prompt.md and stderr so the "raw files" row gets links
+	// instead of "(missing)" placeholders.
+	runDir := filepath.Join(dataDir, "demo", "issues", "42.meta",
+		"run-"+runStart.UTC().Format("20060102T150405.000000000")+"Z")
+	if err := os.WriteFile(filepath.Join(runDir, "prompt.md"), []byte("# prompt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "stderr"), []byte("warn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runName := filepath.Base(runDir)
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/run/"+runName, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		runName,             // breadcrumb / heading
+		"text-bg-success",   // success badge
+		"end_turn",          // stop reason
+		"11 in / 22 out",    // tokens
+		">thinking<",        // thought entry rendered
+		"<code>Bash</code>", // tool name shown
+		">ls<",              // tool title/preview
+		">All done.<",       // final agent message
+		"raw/output.json",   // raw link
+		"raw/prompt.md",     // raw link
+		"raw/stderr",        // raw link
+		`id="entry-0"`,      // accordion ids present
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("run page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestRunPageMissing returns 404 when the run directory doesn't exist or the
+// name fails validation (path traversal guard).
+func TestRunPageMissing(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{prompt: "plan"})
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"unknown run", "/loop/demo/issue/42/run/run-20260101T000000.000000000Z"},
+		{"bad run name", "/loop/demo/issue/42/run/not-a-run"},
+		{"unknown issue", "/loop/demo/issue/99/run/run-20260101T000000.000000000Z"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, c.path, nil)
+			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusNotFound {
+				t.Errorf("status %d, want 404", w.Code)
+			}
+		})
+	}
+}
+
+// TestRunRawAllowList verifies the raw endpoint serves only the whitelisted
+// files (output.json, prompt.md, stderr) and rejects everything else —
+// agent.lock, ../etc, agent-config.yaml — even when those files exist on disk.
+func TestRunRawAllowList(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+	runDir := filepath.Join(dataDir, "demo", "issues", "42.meta",
+		"run-"+runStart.UTC().Format("20060102T150405.000000000")+"Z")
+	if err := os.WriteFile(filepath.Join(runDir, "prompt.md"), []byte("# prompt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Drop a file that exists but is NOT on the allow list.
+	if err := os.WriteFile(filepath.Join(runDir, "secret"), []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runName := filepath.Base(runDir)
+	base := "/loop/demo/issue/42/run/" + runName + "/raw/"
+
+	// Allowed file → 200 with the actual contents.
+	req := httptest.NewRequest(http.MethodGet, base+"prompt.md", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("prompt.md status %d", w.Code)
+	}
+	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") {
+		t.Errorf("Content-Type = %q", w.Header().Get("Content-Type"))
+	}
+	if w.Body.String() != "# prompt" {
+		t.Errorf("body = %q", w.Body.String())
+	}
+
+	// Non-allowed file present on disk → 404.
+	req = httptest.NewRequest(http.MethodGet, base+"secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("non-whitelisted file status %d, want 404", w.Code)
+	}
+}
+
+// TestIssuePageLinksToRun verifies the existing issue page now carries a link
+// to the per-run transcript page for each run.
+func TestIssuePageLinksToRun(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-5 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+	runName := "run-" + runStart.UTC().Format("20060102T150405.000000000") + "Z"
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	want := "/loop/demo/issue/42/run/" + runName
+	if !strings.Contains(body, want) {
+		t.Errorf("issue page missing transcript link %q; body:\n%s", want, body)
+	}
+}
+
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
