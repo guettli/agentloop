@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -53,17 +54,25 @@ func TestCheckCIWorkflowsOpensIssueOnFailure(t *testing.T) {
 
 // TestCheckCIWorkflowsDedupesAgainstOpenIssue verifies that a second
 // failing tick for the same workflow does NOT open a duplicate issue while
-// the first one is still open. The first one would already carry both the
-// code InputLabel and CIFailureLabel.
+// the first one is still open. By the time the dedup query runs on a later
+// tick the issue's loop/code label has typically already been promoted to
+// loop/code-in-process by start(), so the fixture mirrors that with a live
+// lock; the marker label (and not the loop/* state) is what carries dedup.
 func TestCheckCIWorkflowsDedupesAgainstOpenIssue(t *testing.T) {
 	f := newFake()
-	f.add(7, "guettli", "open", "loop/code", config.CIFailureLabel)
+	f.add(7, "guettli", "open", "loop/code-in-process", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
 		{WorkflowName: "build", RunID: 9, Conclusion: "failure", HTMLURL: "https://example.test/runs/9"},
 	}
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	// A live lock keeps finish() and reconcile from acting on issue 7,
+	// which would otherwise try to read a missing run output or flag the
+	// lock as orphaned and pull the test off the dedup path under test.
+	if err := lock.Write(r.lockPath(7), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
