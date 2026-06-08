@@ -1,0 +1,92 @@
+{{define "content"}}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+    <li class="breadcrumb-item"><a href="/loop/{{.LoopName}}">{{.LoopName}}</a></li>
+    <li class="breadcrumb-item"><a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}">Issue #{{.IssueNum}}</a></li>
+    <li class="breadcrumb-item active">{{.Run.Name}}</li>
+  </ol>
+</nav>
+
+<h1 class="h3 mb-3">Run <code class="small">{{.Run.Name}}</code></h1>
+
+<dl class="row mb-4">
+  <dt class="col-sm-3">Started</dt>
+  <dd class="col-sm-9">{{template "ago" .Run.Start}}</dd>
+
+  <dt class="col-sm-3">Status</dt>
+  <dd class="col-sm-9">
+    {{if .Run.Result}}
+      {{if .Run.Result.Success}}
+        <span class="badge text-bg-success">success</span>
+      {{else}}
+        <span class="badge text-bg-danger">incomplete</span>
+      {{end}}
+      {{if .Run.Result.StopReason}}<span class="text-muted ms-2">{{.Run.Result.StopReason}}</span>{{end}}
+    {{else}}<span class="badge text-bg-secondary">no parseable result</span>{{end}}
+  </dd>
+
+  {{if .Run.Result}}
+    {{if .Run.Result.ErrorMessage}}
+      <dt class="col-sm-3">Error</dt>
+      <dd class="col-sm-9"><pre class="bg-light p-2 mb-0">{{.Run.Result.ErrorMessage}}</pre></dd>
+    {{end}}
+    {{if .Run.Result.Route}}
+      <dt class="col-sm-3">Route</dt>
+      <dd class="col-sm-9"><code>{{.Run.Result.Route}}</code></dd>
+    {{end}}
+    {{if or .Run.Result.InputTokens .Run.Result.OutputTokens}}
+      <dt class="col-sm-3">Tokens</dt>
+      <dd class="col-sm-9">{{.Run.Result.InputTokens}} in / {{.Run.Result.OutputTokens}} out</dd>
+    {{end}}
+  {{end}}
+
+  <dt class="col-sm-3">Raw files</dt>
+  <dd class="col-sm-9">
+    {{if .Run.HasOutput}}<a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Run.Name}}/raw/output.json" target="_blank" rel="noopener">output.json</a>{{else}}<span class="text-muted">output.json (missing)</span>{{end}}
+    ·
+    {{if .Run.HasPrompt}}<a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Run.Name}}/raw/prompt.md" target="_blank" rel="noopener">prompt.md</a>{{else}}<span class="text-muted">prompt.md (missing)</span>{{end}}
+    ·
+    {{if .Run.HasStderr}}<a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Run.Name}}/raw/stderr" target="_blank" rel="noopener">stderr</a>{{else}}<span class="text-muted">stderr (missing)</span>{{end}}
+  </dd>
+</dl>
+
+<h2 class="h4 mt-4">Transcript</h2>
+{{if .Run.Transcript.Truncated}}
+  <div class="alert alert-warning" role="status">
+    <strong>Transcript truncated.</strong> Only the first {{len .Run.Transcript.Entries}} entries are rendered.
+    Open <a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Run.Name}}/raw/output.json" target="_blank" rel="noopener">output.json</a> to see the full stream.
+  </div>
+{{end}}
+
+{{if not .Run.Transcript.Entries}}
+  <p class="text-muted">No transcript entries yet. The run may still be in flight, or output.json is missing.</p>
+{{else}}
+<div class="accordion mb-4" id="transcript">
+  {{range $i, $e := .Run.Transcript.Entries}}
+  <div class="accordion-item">
+    <h2 class="accordion-header">
+      <button class="accordion-button collapsed entry-kind-{{$e.Kind}}" type="button"
+              data-bs-toggle="collapse" data-bs-target="#entry-{{$i}}">
+        <span class="badge text-bg-{{entryBadge $e.Kind}} me-2">{{entryLabel $e.Kind}}</span>
+        {{if $e.Tool}}<span class="me-2"><code>{{$e.Tool}}</code></span>{{end}}
+        {{if $e.Status}}<span class="me-2 text-muted small">{{$e.Status}}</span>{{end}}
+        <span class="text-truncate text-muted small">{{entryPreview $e}}</span>
+      </button>
+    </h2>
+    <div id="entry-{{$i}}" class="accordion-collapse collapse">
+      <div class="accordion-body">
+        {{if $e.Title}}<p class="mb-1"><strong>Title:</strong> <code>{{$e.Title}}</code></p>{{end}}
+        {{if $e.Input}}<p class="mb-1"><strong>Input</strong></p><pre class="bg-light p-2">{{$e.Input}}</pre>{{end}}
+        {{if $e.Output}}<p class="mb-1"><strong>Output</strong></p><pre class="bg-light p-2">{{$e.Output}}</pre>{{end}}
+        {{if $e.Text}}<pre class="bg-light p-2 mb-0">{{$e.Text}}</pre>{{end}}
+      </div>
+    </div>
+  </div>
+  {{end}}
+</div>
+<p class="text-muted small">Parsed {{.Run.Transcript.BytesRead}} bytes · {{len .Run.Transcript.Entries}} entries.</p>
+{{end}}
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+{{end}}

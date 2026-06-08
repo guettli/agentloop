@@ -86,9 +86,13 @@
             <dt class="col-sm-3">Final message</dt>
             <dd class="col-sm-9"><pre class="bg-light p-2">{{.Result.Text}}</pre></dd>
           {{end}}
+
+          <dt class="col-sm-3">Transcript</dt>
+          <dd class="col-sm-9"><a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Name}}">View full transcript &rarr;</a></dd>
         </dl>
       {{else}}
-        <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+        <p class="text-muted mb-1">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+        <p class="mb-0"><a href="/loop/{{.LoopName}}/issue/{{.IssueNum}}/run/{{.Name}}">View transcript &rarr;</a></p>
       {{end}}
     </div>
   </div>

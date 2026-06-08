@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,14 +80,30 @@ type IssueDetail struct {
 
 // RunView is one run-XXXX/ directory.
 type RunView struct {
-	Name   string
-	ID     string // CSS-safe variant of Name, used as the accordion collapse id
-	Start  time.Time
-	Result *agent.Result
+	Name     string
+	ID       string // CSS-safe variant of Name, used as the accordion collapse id
+	Start    time.Time
+	Result   *agent.Result
+	LoopName string
+	IssueNum int
 	// Expanded is set on the run that should render with its accordion body
 	// already open. The server only sets this on the latest run of the initial
 	// page render; lazily-loaded older batches all stay collapsed.
 	Expanded bool
+}
+
+// RunDetail is one run-XXXX/ directory with its parsed transcript and the
+// presence of the auxiliary files the UI can link to as raw downloads.
+type RunDetail struct {
+	LoopName   string
+	IssueNum   int
+	Name       string
+	Start      time.Time
+	Result     *agent.Result
+	Transcript agent.Transcript
+	HasOutput  bool
+	HasPrompt  bool
+	HasStderr  bool
 }
 
 // GlobalLockView is the state of the global agentloop.lock file.
@@ -129,6 +146,11 @@ const (
 // caller and the issue description (#137) names the window explicitly.
 const summaryWindow = 24 * time.Hour
 
+// stalenessWindow is the "no activity for a long time" threshold for the
+// per-loop status badge (#145): a loop with its latest run older than this
+// (or with no runs at all) shows up as grey.
+const stalenessWindow = 7 * 24 * time.Hour
+
 // SummaryView is the per-loop (and aggregated) bucket counts shown in the
 // dashboard summary strip. Each issue contributes to Total plus exactly one of
 // the four visible counters (Running, AwaitingCI, Failed24h, Done) — or to
@@ -140,6 +162,12 @@ type SummaryView struct {
 	AwaitingCI int
 	Failed24h  int
 	Done       int
+
+	// LatestRunStart is the most recent run start across all issues in the
+	// loop (or the zero value when no runs exist). Powers the "stale" branch
+	// of Badge — a loop with no recent activity stands out in grey so the
+	// dashboard makes it easy to spot loops the cron has stopped feeding.
+	LatestRunStart time.Time
 }
 
 // Health classifies the summary into a traffic-light state used to colour the
@@ -153,6 +181,38 @@ func (s SummaryView) Health() string {
 		return "amber"
 	}
 	return "green"
+}
+
+// LoopBadge is the single-status badge shown next to a loop on the dashboard
+// (#145). It collapses the per-loop SummaryView into one of four colours so
+// the user can scan the dashboard and click only into loops that need
+// attention, instead of clicking into every loop to find out.
+type LoopBadge struct {
+	// Kind is one of "failing", "active", "idle", "stale". The template maps
+	// it to a CSS class (loop-badge-<kind>) and a human label.
+	Kind string
+
+	// Count is the headline number that drove the colour: failing issues for
+	// red, live agents for blue, healthy issues for green. Zero for stale.
+	Count int
+}
+
+// Badge picks the dominant per-loop status from the summary, with precedence
+// failing > active > idle > stale so the dashboard never hides a fresh
+// failure behind a running agent or a long history of success. "stale" means
+// no run in the last 7 days (or no runs at all) — those loops likely need a
+// human nudge.
+func (s SummaryView) Badge(now time.Time) LoopBadge {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return LoopBadge{Kind: "failing", Count: s.Failed24h + s.StaleLocks}
+	}
+	if s.Running > 0 {
+		return LoopBadge{Kind: "active", Count: s.Running}
+	}
+	if !s.LatestRunStart.IsZero() && now.Sub(s.LatestRunStart) <= stalenessWindow {
+		return LoopBadge{Kind: "idle", Count: s.AwaitingCI + s.Done}
+	}
+	return LoopBadge{Kind: "stale", Count: 0}
 }
 
 // Summaries walks every loop's issues directory once and returns the per-loop
@@ -187,6 +247,9 @@ func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, er
 		total.AwaitingCI += s.AwaitingCI
 		total.Failed24h += s.Failed24h
 		total.Done += s.Done
+		if s.LatestRunStart.After(total.LatestRunStart) {
+			total.LatestRunStart = s.LatestRunStart
+		}
 	}
 	return perLoop, total, nil
 }
@@ -209,6 +272,9 @@ func summarize(issues []IssueView, ciGates map[string]string, now time.Time) Sum
 			s.Failed24h++
 		case PhaseDone:
 			s.Done++
+		}
+		if iv.HasLatestRun && iv.LatestRunStart.After(s.LatestRunStart) {
+			s.LatestRunStart = iv.LatestRunStart
 		}
 	}
 	return s
@@ -394,7 +460,7 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 	if err != nil {
 		return nil, err
 	}
-	runs, total, err := d.runsWindow(metaDir, 0, DefaultRunPageSize)
+	runs, total, err := d.runsWindow(loopName, number, metaDir, 0, DefaultRunPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +494,7 @@ func (d *Data) IssueRuns(loopName string, number, offset, limit int) ([]RunView,
 	if limit > MaxRunPageSize {
 		limit = MaxRunPageSize
 	}
-	return d.runsWindow(metaDir, offset, limit)
+	return d.runsWindow(loopName, number, metaDir, offset, limit)
 }
 
 // runsWindow lists every run directory under metaDir, sorts the start times
@@ -436,7 +502,7 @@ func (d *Data) IssueRuns(loopName string, number, offset, limit int) ([]RunView,
 // The total count is the unbounded length of the underlying list. Listing run
 // dir names is one ReadDir; the per-run agent.ReadResult is only paid for the
 // runs that will actually render.
-func (d *Data) runsWindow(metaDir string, offset, limit int) ([]RunView, int, error) {
+func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset, limit int) ([]RunView, int, error) {
 	store := meta.New(metaDir)
 	starts, err := store.RunStarts()
 	if err != nil {
@@ -460,10 +526,12 @@ func (d *Data) runsWindow(metaDir string, offset, limit int) ([]RunView, int, er
 		}
 		name := filepath.Base(runDir)
 		runs = append(runs, RunView{
-			Name:   name,
-			ID:     runDirID(name),
-			Start:  t,
-			Result: res,
+			Name:     name,
+			ID:       runDirID(name),
+			Start:    t,
+			Result:   res,
+			LoopName: loopName,
+			IssueNum: issueNum,
 		})
 	}
 	return runs, total, nil
@@ -508,6 +576,95 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 		v.RateLimitCount = count
 	}
 	return v, nil
+}
+
+// Run returns the parsed view of one run-XXXX directory for the per-run page.
+// runName is the on-disk basename (e.g. "run-20260607T180755.163788196Z");
+// validated against runNameRE so a crafted name cannot escape the meta dir.
+func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, error) {
+	if !validRunName(runName) {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	runDir := filepath.Join(metaDir, runName)
+	if _, err := os.Stat(runDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	rd := &RunDetail{LoopName: loopName, IssueNum: number, Name: runName}
+	if t, ok := runStartFromName(runName); ok {
+		rd.Start = t
+	}
+	if r, err := agent.ReadResult(runDir); err == nil {
+		rd.Result = &r
+	}
+	tr, err := agent.ReadTranscript(runDir)
+	if err != nil {
+		return nil, err
+	}
+	rd.Transcript = tr
+	rd.HasOutput = fileExists(filepath.Join(runDir, agent.OutputFile))
+	rd.HasPrompt = fileExists(filepath.Join(runDir, agent.PromptFile))
+	rd.HasStderr = fileExists(filepath.Join(runDir, agent.StderrFile))
+	return rd, nil
+}
+
+// rawFileAllowList is the explicit set of files the raw endpoint will serve.
+// Anything else (lock files, future per-run artifacts) is a 404 by default.
+var rawFileAllowList = map[string]bool{
+	agent.OutputFile: true,
+	agent.PromptFile: true,
+	agent.StderrFile: true,
+}
+
+// RunFile reads one whitelisted file from a run directory. file is matched
+// against rawFileAllowList exactly (no glob), and runName must pass
+// validRunName, so the handler cannot be tricked into serving anything else.
+func (d *Data) RunFile(loopName string, number int, runName, file string) ([]byte, error) {
+	if !validRunName(runName) {
+		return nil, fs.ErrNotExist
+	}
+	if !rawFileAllowList[file] {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix, runName, file)
+	return os.ReadFile(path)
+}
+
+// runNameRE matches "run-" + the timestamp layout used by meta.Store.CreateRun.
+// Anchored at both ends so no traversal sequences (".." or "/") can slip in.
+var runNameRE = regexp.MustCompile(`^run-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z$`)
+
+func validRunName(name string) bool { return runNameRE.MatchString(name) }
+
+// runStartFromName reverses runDirName so the per-run page can render the run's
+// start time without a second on-disk lookup.
+func runStartFromName(name string) (time.Time, bool) {
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, "run-"), "Z")
+	t, err := time.ParseInLocation("20060102T150405.000000000", ts, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // metaDirNumber extracts NNNN from a "NNNN.meta" directory name.
