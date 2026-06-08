@@ -168,8 +168,6 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
-
-
 // Run executes one acpx invocation in the foreground and blocks until it
 // finishes. It is the launch path used by the per-issue worker Pod under
 // Kubernetes (the worker process IS the agent's parent and exits when acpx

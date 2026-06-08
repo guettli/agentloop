@@ -258,4 +258,3 @@ exit 1
 		t.Errorf("unexpected error: %v", err)
 	}
 }
-
