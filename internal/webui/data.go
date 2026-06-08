@@ -51,6 +51,22 @@ type IssueView struct {
 	RateLimitMax    int
 	RateLimitWindow time.Duration
 
+	// IssueURL is the forge HTML URL for this issue (always set), built from
+	// the loop's repoURL. The UI renders it so a reviewer can jump from the
+	// row directly to the source-of-truth issue page on the forge.
+	IssueURL string
+
+	// PlanPRNumber / PlanPRURL are the plan PR (if one has been opened for
+	// this issue). Read from per-issue meta written by the plan flow.
+	PlanPRNumber int
+	PlanPRURL    string
+
+	// CodePRNumber / CodePRURL are the code PR (if one has been discovered
+	// for this issue). Read from per-issue meta written by the loop when it
+	// resolves the PR via Tracker.FindPRByBranchPrefix.
+	CodePRNumber int
+	CodePRURL    string
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -457,7 +473,12 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 
 func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Time) (IssueView, error) {
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
-	v := IssueView{Number: n, RateLimitMax: cfg.RateLimitMax, RateLimitWindow: cfg.RateLimitWindow}
+	v := IssueView{
+		Number:          n,
+		RateLimitMax:    cfg.RateLimitMax,
+		RateLimitWindow: cfg.RateLimitWindow,
+		IssueURL:        issueURL(cfg.RepoURL, n),
+	}
 	if info, ok, err := lock.Read(filepath.Join(metaDir, "agent.lock")); err != nil {
 		return v, err
 	} else if ok {
@@ -486,7 +507,41 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	if count, err := store.StartsWithin(cfg.RateLimitWindow, now); err == nil {
 		v.RateLimitCount = count
 	}
+	// Per-issue meta keys recorded by internal/loop when it opens/discovers
+	// the plan PR and the code PR. Hard-coded here (rather than imported)
+	// so this read-only filesystem viewer stays decoupled from the loop
+	// package; see internal/loop/locks.go for the authoritative names.
+	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
+	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
 	return v, nil
+}
+
+// issueURL builds the forge HTML URL for an issue from a repo URL.
+//
+// GitHub is the only forge wired into internal/tracker today, so a path
+// join is sufficient: repoURL is the HTML root (e.g.
+// https://github.com/<owner>/<repo>) and the issue lives at
+// repoURL/issues/<n>. A future forge would revisit this.
+func issueURL(repoURL string, n int) string {
+	if repoURL == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/issues/%d", strings.TrimRight(repoURL, "/"), n)
+}
+
+// readPRMeta returns the PR number and URL stored under the given meta
+// keys, or (0, "") when no PR has been recorded yet for this issue.
+func readPRMeta(store *meta.Store, numberKey, urlKey string) (int, string) {
+	numStr, ok, err := store.Get(numberKey)
+	if err != nil || !ok || strings.TrimSpace(numStr) == "" {
+		return 0, ""
+	}
+	num, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil {
+		return 0, ""
+	}
+	url, _, _ := store.Get(urlKey)
+	return num, strings.TrimSpace(url)
 }
 
 // Run returns the parsed view of one run-XXXX directory for the per-run page.
@@ -541,12 +596,9 @@ var rawFileAllowList = map[string]bool{
 
 // RunFile reads one whitelisted file from a run directory. file is matched
 // against rawFileAllowList exactly (no glob), and runName must pass
-// validRunName, so the handler cannot be tricked into serving anything else.
-func (d *Data) RunFile(loopName string, number int, runName, file string) ([]byte, error) {
-	if !validRunName(runName) {
-		return nil, fs.ErrNotExist
-	}
-	if !rawFileAllowList[file] {
+// validRunName so a crafted path cannot escape the meta dir.
+func (d *Data) RunFile(loopName string, number int, runName string, file string) ([]byte, error) {
+	if !validRunName(runName) || !rawFileAllowList[file] {
 		return nil, fs.ErrNotExist
 	}
 	if _, err := d.FindLoop(loopName); err != nil {
