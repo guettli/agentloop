@@ -1321,6 +1321,9 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
+	if err := recordCodePR(r.store(issue.Number), pr.Number, pr.HTMLURL); err != nil {
+		return err
+	}
 	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
@@ -1517,6 +1520,11 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 			return err
 		}
 		pr = found
+		if pr != nil {
+			if err := recordCodePR(r.store(n), pr.Number, pr.HTMLURL); err != nil {
+				return err
+			}
+		}
 	}
 	if pr == nil {
 		return nil // no PR yet

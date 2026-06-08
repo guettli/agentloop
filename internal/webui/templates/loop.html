@@ -32,12 +32,19 @@
       <th>Latest run</th>
       <th>Result</th>
       <th>Rate limit</th>
+      <th>Links</th>
     </tr>
   </thead>
   <tbody>
     {{range .Issues}}
     <tr>
-      <td><a href="/loop/{{$.Loop.Name}}/issue/{{.Number}}">#{{.Number}}</a></td>
+      <td>
+        <a href="/loop/{{$.Loop.Name}}/issue/{{.Number}}">#{{.Number}}</a>
+        {{if .IssueURL}}
+          <a href="{{.IssueURL}}" target="_blank" rel="noopener noreferrer"
+             title="Open issue #{{.Number}} on the forge">&#8599;</a>
+        {{end}}
+      </td>
       <td>{{or .Prompt "—"}}</td>
       <td>
         {{if .HasLock}}
@@ -63,6 +70,16 @@
         {{else}}<span class="text-muted">—</span>{{end}}
       </td>
       <td>{{.RateLimitCount}}/{{.RateLimitMax}}</td>
+      <td>
+        {{if .PlanPRURL}}
+          <a href="{{.PlanPRURL}}" target="_blank" rel="noopener noreferrer">plan PR #{{.PlanPRNumber}} &#8599;</a>
+        {{end}}
+        {{if and .PlanPRURL .CodePRURL}}<br>{{end}}
+        {{if .CodePRURL}}
+          <a href="{{.CodePRURL}}" target="_blank" rel="noopener noreferrer">PR #{{.CodePRNumber}} &#8599;</a>
+        {{end}}
+        {{if and (not .PlanPRURL) (not .CodePRURL)}}<span class="text-muted">—</span>{{end}}
+      </td>
     </tr>
     {{end}}
   </tbody>

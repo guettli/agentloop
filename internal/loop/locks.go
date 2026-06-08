@@ -66,6 +66,18 @@ const planPRNumberKey = "plan-pr-number"
 // the resumed prompt without an extra forge round trip.
 const planPRURLKey = "plan-pr-url"
 
+// codePRNumberKey is the per-issue meta key storing the code PR's number.
+// Unlike the plan PR (which the loop creates itself), code PRs are opened
+// by the agent and discovered by FindPRByBranchPrefix. The loop persists
+// the number here so the Web UI can link to the PR without having to
+// re-query the forge. Intentionally NOT reset by cleanup so the link
+// survives the OutputLabel transition that tears down the agent's clone.
+const codePRNumberKey = "code-pr-number"
+
+// codePRURLKey is the per-issue meta key storing the code PR's HTML URL,
+// saved alongside codePRNumberKey for the same reason.
+const codePRURLKey = "code-pr-url"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int

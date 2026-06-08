@@ -413,3 +413,146 @@ func TestBuildViewUptimeReflectsClock(t *testing.T) {
 
 // Sanity check: webauthn.User implementation compiles.
 var _ webauthn.User = (*store.User)(nil)
+
+// TestIssueURL covers issue-link construction for the common cases plus a
+// trailing slash on RepoURL (operators sometimes paste one in config.yaml).
+func TestIssueURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		repoURL string
+		n       int
+		want    string
+	}{
+		{"github", "https://github.com/guettli/agentloop", 135, "https://github.com/guettli/agentloop/issues/135"},
+		{"trailing slash", "https://github.com/guettli/agentloop/", 7, "https://github.com/guettli/agentloop/issues/7"},
+		{"empty repo url", "", 1, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := issueURL(c.repoURL, c.n); got != c.want {
+				t.Errorf("issueURL(%q, %d) = %q, want %q", c.repoURL, c.n, got, c.want)
+			}
+		})
+	}
+}
+
+// TestLoopPartialRendersForgeLinks seeds a NNNN.meta directory with the
+// plan-pr-* and code-pr-* keys and asserts the partial renders the
+// source-of-truth issue link plus both PR links — see issue #135.
+func TestLoopPartialRendersForgeLinks(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ k, v string }{
+		{"plan-pr-number", "111"},
+		{"plan-pr-url", "https://example.com/x/y/pull/111"},
+		{"code-pr-number", "222"},
+		{"code-pr-url", "https://example.com/x/y/pull/222"},
+	} {
+		if err := os.WriteFile(filepath.Join(metaDir, kv.k), []byte(kv.v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`href="https://example.com/x/y/issues/42"`,
+		`target="_blank"`,
+		`https://example.com/x/y/pull/111`,
+		`plan PR #111`,
+		`https://example.com/x/y/pull/222`,
+		`PR #222`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("loop partial missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssuePageRendersForgeLinks asserts the issue detail page exposes
+// the forge issue link and the recorded PR links — see issue #135.
+func TestIssuePageRendersForgeLinks(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ k, v string }{
+		{"plan-pr-number", "111"},
+		{"plan-pr-url", "https://example.com/x/y/pull/111"},
+		{"code-pr-number", "222"},
+		{"code-pr-url", "https://example.com/x/y/pull/222"},
+	} {
+		if err := os.WriteFile(filepath.Join(metaDir, kv.k), []byte(kv.v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issue/42: %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`href="https://example.com/x/y/issues/42"`,
+		`view on forge`,
+		`href="https://example.com/x/y/pull/111"`,
+		`>#111`,
+		`href="https://example.com/x/y/pull/222"`,
+		`>#222`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue page missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestLoopPartialIssueLinkWithoutPRs verifies the forge issue link still
+// renders when no PRs have been recorded for this issue.
+func TestLoopPartialIssueLinkWithoutPRs(t *testing.T) {
+	s, _ := newTestServer(t)
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "7.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issues: %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `href="https://example.com/x/y/issues/7"`) {
+		t.Errorf("loop partial missing forge issue link in body:\n%s", body)
+	}
+	// No PRs recorded -> Links cell renders the placeholder dash.
+	if strings.Contains(body, "plan PR #") || strings.Contains(body, "pull/") {
+		t.Errorf("loop partial unexpectedly contains PR link in body:\n%s", body)
+	}
+}
