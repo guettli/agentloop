@@ -26,6 +26,115 @@
   <dd class="col-sm-9">{{.Detail.RateLimitCount}}/{{.Detail.RateLimitMax}} in last {{.Detail.RateLimitWindow}}</dd>
 </dl>
 
+{{if and .Detail.HasLock .Detail.LockLive .Detail.HasLatestRun}}
+<section class="mb-4" id="live-tail">
+  <div class="d-flex align-items-center mb-2">
+    <h2 class="h4 mb-0">Live tail</h2>
+    <span class="badge text-bg-danger ms-2" title="Agent is running">● live</span>
+    <small class="text-muted ms-3"><code>{{.Detail.LatestRun}}</code> · PID {{.Detail.LockPID}}</small>
+    <div class="ms-auto d-flex align-items-center gap-3">
+      <div class="form-check form-switch mb-0">
+        <input class="form-check-input" type="checkbox" id="tail-scroll" checked>
+        <label class="form-check-label small" for="tail-scroll">Auto-scroll</label>
+      </div>
+      <button id="tail-pause" type="button" class="btn btn-sm btn-outline-secondary">Pause</button>
+    </div>
+  </div>
+  <pre id="tail-output"
+       class="bg-light p-2 mb-0"
+       data-tail-url="/loop/{{.LoopName}}/issue/{{.Detail.Number}}/tail"
+       style="max-height: 60vh; overflow:auto; white-space: pre-wrap; word-break: break-word; min-height: 6rem;"></pre>
+  <p class="text-muted small mt-1 mb-0">Streamed from the agent's <code>output.json</code> in real time. The page reloads when the run ends.</p>
+</section>
+<script>
+(function() {
+  var pre = document.getElementById('tail-output');
+  if (!pre) return;
+  var url = pre.dataset.tailUrl;
+  if (!url) return;
+  var paused = false;
+  var autoScroll = true;
+  var pending = [];
+
+  function spanFor(cls, text) {
+    var s = document.createElement('span');
+    if (cls) s.className = cls;
+    s.textContent = text;
+    return s;
+  }
+  function appendNode(node) {
+    if (paused) { pending.push(node); return; }
+    pre.appendChild(node);
+    if (autoScroll) pre.scrollTop = pre.scrollHeight;
+  }
+  function parse(e) {
+    try { return JSON.parse(e.data); } catch (_) { return null; }
+  }
+
+  var es = new EventSource(url);
+  es.addEventListener('chunk', function(e) {
+    var d = parse(e); if (!d) return;
+    appendNode(document.createTextNode(d.text));
+  });
+  es.addEventListener('thought', function(e) {
+    var d = parse(e); if (!d) return;
+    appendNode(spanFor('text-muted', '\n[thinking: ' + d.text + ']\n'));
+  });
+  es.addEventListener('tool', function(e) {
+    var d = parse(e); if (!d) return;
+    var label = d.name || d.title || 'tool';
+    appendNode(spanFor('text-primary', '\n→ ' + label + '\n'));
+  });
+  es.addEventListener('rpc_error', function(e) {
+    var d = parse(e); if (!d) return;
+    appendNode(spanFor('text-danger', '\n✗ ' + d.message + '\n'));
+  });
+  es.addEventListener('result', function(e) {
+    var d = parse(e); if (!d) return;
+    var msg = '\n✓ finished (' + d.stopReason + ')';
+    if (d.inputTokens || d.outputTokens) {
+      msg += ' · ' + d.inputTokens + ' in / ' + d.outputTokens + ' out';
+    }
+    appendNode(spanFor('text-success', msg + '\n'));
+  });
+  es.addEventListener('end', function(e) {
+    var d = parse(e) || {};
+    appendNode(spanFor('text-muted', '\n— stream ended' + (d.reason ? ' (' + d.reason + ')' : '') + ' —\n'));
+    es.close();
+    // Reload so the now-completed run shows up in the regular accordion with
+    // its parsed result, route and tokens. Skip for idle to avoid a reload
+    // loop when the page is reopened against a stale lock.
+    if (d.reason && d.reason !== 'idle') {
+      setTimeout(function() { window.location.reload(); }, 1500);
+    }
+  });
+  es.addEventListener('idle', function() { es.close(); });
+
+  document.getElementById('tail-pause').addEventListener('click', function(e) {
+    paused = !paused;
+    e.target.textContent = paused ? 'Resume' : 'Pause';
+    if (!paused) {
+      for (var i = 0; i < pending.length; i++) pre.appendChild(pending[i]);
+      pending.length = 0;
+      if (autoScroll) pre.scrollTop = pre.scrollHeight;
+    }
+  });
+  document.getElementById('tail-scroll').addEventListener('change', function(e) {
+    autoScroll = e.target.checked;
+    if (autoScroll) pre.scrollTop = pre.scrollHeight;
+  });
+  // Drop sticky-bottom when the user scrolls up manually; re-arm by checking
+  // the box again.
+  pre.addEventListener('scroll', function() {
+    if (pre.scrollTop + pre.clientHeight < pre.scrollHeight - 8) {
+      var cb = document.getElementById('tail-scroll');
+      if (cb && cb.checked) { cb.checked = false; autoScroll = false; }
+    }
+  });
+})();
+</script>
+{{end}}
+
 <h2 class="h4 mt-4">Runs</h2>
 {{if not .Detail.Runs}}
   <div class="alert alert-info" role="status">

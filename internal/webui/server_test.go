@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -815,6 +816,179 @@ func TestIssuePageLinksToRun(t *testing.T) {
 	want := "/loop/demo/issue/42/run/" + runName
 	if !strings.Contains(body, want) {
 		t.Errorf("issue page missing transcript link %q; body:\n%s", want, body)
+	}
+}
+
+// TestIssueTailRequiresAuth verifies the new SSE endpoint is gated behind a
+// session cookie like every other UI route. The browser EventSource will fail
+// the connection on the redirect, which is the right behaviour — anonymous
+// tailing of an issue would leak prompt text and tool inputs.
+func TestIssueTailRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/tail", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location = %q, want /login", loc)
+	}
+}
+
+// TestIssueTailIdleWhenNoLock seeds an issue meta directory whose lock file
+// is absent; the handler must reply with a single SSE "idle" frame so the
+// client knows there's nothing to tail and stops reconnecting.
+func TestIssueTailIdleWhenNoLock(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-5 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/tail", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Errorf("Content-Type = %q, want text/event-stream", ct)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "event: idle") {
+		t.Errorf("body missing idle event:\n%s", body)
+	}
+}
+
+// TestIssueTailStreamsAndEndsOnResult seeds an issue with a live lock and a
+// complete output.json, then verifies the SSE response carries the parsed
+// events in order and finishes with end/reason=success.
+func TestIssueTailStreamsAndEndsOnResult(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-2 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	stream := strings.Join([]string{
+		`{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}`,
+		`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"Bash","_meta":{"claudeCode":{"toolName":"Bash"}}}}}`,
+		`{"id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":2}}}`,
+		``,
+	}, "\n")
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: stream,
+		lock:      liveLockInfo(t),
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/tail", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"event: chunk",
+		`"text":"hi"`,
+		"event: tool",
+		`"name":"Bash"`,
+		"event: result",
+		`"stopReason":"end_turn"`,
+		"event: end",
+		`"reason":"success"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("tail body missing %q\nfull body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssuePageRendersLiveTailSection seeds a live-lock issue and asserts the
+// per-issue page renders the live-tail section with the SSE URL the client
+// will subscribe to. This guards the template branch behind
+// {{.Detail.LockLive}}.
+func TestIssuePageRendersLiveTailSection(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-2 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:   "plan",
+		runStart: runStart,
+		lock:     liveLockInfo(t),
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`id="live-tail"`,
+		`id="tail-output"`,
+		`id="tail-pause"`,
+		`id="tail-scroll"`,
+		`data-tail-url="/loop/demo/issue/42/tail"`,
+		"Live tail",
+		"new EventSource",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue page missing %q\nfull body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssuePageOmitsLiveTailWhenLockStale verifies the live-tail section is
+// suppressed when the lock is not live. Otherwise an EventSource would open
+// on every page load, the server would say "idle", and the user would briefly
+// see an empty pane that promises a stream that never arrives.
+func TestIssuePageOmitsLiveTailWhenLockStale(t *testing.T) {
+	s, _ := newTestServer(t)
+	runStart := s.now().Add(-2 * time.Minute)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  runStart,
+		runOutput: `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n",
+		lock:      &lock.Info{PID: 1, Match: "nope"},
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, unwanted := range []string{`id="live-tail"`, `id="tail-output"`, "new EventSource"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("stale-lock issue page must not contain %q\nfull body:\n%s", unwanted, body)
+		}
 	}
 }
 

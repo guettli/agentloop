@@ -299,6 +299,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}", s.requireAuth(s.handleIssue))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}", s.requireAuth(s.handleRun))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}/raw/{file}", s.requireAuth(s.handleRunRaw))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/tail", s.requireAuth(s.handleIssueTail))
 
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)
 	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
