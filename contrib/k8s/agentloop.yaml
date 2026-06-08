@@ -1,0 +1,222 @@
+# Highly available agentloop deployment for Kubernetes.
+#
+# Compared to the single-replica setup in KUBERNETES.md, this manifest:
+#
+#   * Runs `agentloop scheduler` in two or more replicas. Only one replica is
+#     leader at any moment (Lease in coordination.k8s.io/v1); the others sit
+#     idle and take over within ~LeaseDuration of a leader failure.
+#   * Dispatches per-issue agent runs to short-lived worker Pods (batch/v1.Job),
+#     so the agent's process tree is decoupled from the leader Pod's lifecycle.
+#   * Mounts a shared ReadWriteMany loop-data PVC into both the schedulers and
+#     every worker Job (the agent writes run-XXXX/output.json into it, the
+#     leader reads it back). Adjust storageClassName for your cluster.
+#
+# Secrets and tokens are pulled from a single Secret by both leader and worker,
+# so there is no handover step (the worker Pod authenticates directly to the
+# tracker and to the agent CLI; the leader never copies tokens through env or
+# args).
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentloop
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentloop
+  namespace: agentloop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentloop
+  namespace: agentloop
+rules:
+  # Leader election uses Leases.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "watch", "list"]
+  # The scheduler creates Jobs for per-issue workers and watches their status.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "create", "update", "delete", "list", "watch"]
+  # Worker Pod status is read for liveness / logs.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+  # The dispatcher reads the worker PodSpec from a ConfigMap.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentloop
+  namespace: agentloop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentloop
+subjects:
+  - kind: ServiceAccount
+    name: agentloop
+    namespace: agentloop
+---
+# Tokens shared between leader and worker — both authenticate to the tracker
+# from their own Pods, so there is no leader-to-worker handover.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentloop-secrets
+  namespace: agentloop
+type: Opaque
+stringData:
+  GITHUB_TOKEN: "ghp_replace_me"
+  # For Codeberg / Forgejo repos uncomment:
+  # GITEA_TOKEN: "your_codeberg_token"
+---
+# Shared runtime state: per-issue clones, the rate-limit history, the acpx
+# session store, the per-issue run/ directories the agent writes into and the
+# scheduler reads from. MUST be ReadWriteMany so multiple Pods (scheduler
+# replicas + worker Jobs) can mount it at the same time.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loop-data
+  namespace: agentloop
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 20Gi
+  # Pick a RWX-capable StorageClass for your cluster — e.g. nfs-client,
+  # longhorn (with the rwx feature gate), efs-sc on EKS, azurefile-csi on AKS,
+  # filestore-csi on GKE.
+  # storageClassName: nfs-client
+---
+# Operator-supplied PodSpec for the per-issue worker. The scheduler overlays
+# container[0].command and args (agentloop run-issue ...) and injects three
+# AGENTLOOP_ISSUE_* env vars; the rest (image, securityContext, volumes,
+# envFrom, resources) is passed through verbatim. This is how the leader hands
+# auth to the worker: by referencing the same Secret you give the leader.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentloop-job-template
+  namespace: agentloop
+data:
+  pod-spec.json: |
+    {
+      "restartPolicy": "Never",
+      "serviceAccountName": "agentloop",
+      "securityContext": {
+        "runAsUser": 1000,
+        "fsGroup": 1000
+      },
+      "containers": [
+        {
+          "name": "worker",
+          "image": "ghcr.io/guettli/agentloop:latest",
+          "envFrom": [
+            { "secretRef": { "name": "agentloop-secrets" } }
+          ],
+          "env": [
+            { "name": "HOME", "value": "/home/agentloop" },
+            { "name": "XDG_CACHE_HOME", "value": "/data" }
+          ],
+          "volumeMounts": [
+            { "name": "loop",      "mountPath": "/loop",            "readOnly": true },
+            { "name": "data",      "mountPath": "/data" },
+            { "name": "home",      "mountPath": "/home/agentloop" }
+          ]
+        }
+      ],
+      "volumes": [
+        { "name": "loop", "configMap": { "name": "agentloop-loop" } },
+        { "name": "data", "persistentVolumeClaim": { "claimName": "loop-data" } },
+        { "name": "home", "emptyDir": {} }
+      ]
+    }
+---
+# Highly available scheduler Deployment. Two replicas — one leader and one
+# warm standby. Only the leader runs ticks; followers sit idle on the Lease.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentloop
+  namespace: agentloop
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: agentloop
+  template:
+    metadata:
+      labels:
+        app: agentloop
+    spec:
+      serviceAccountName: agentloop
+      securityContext:
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: scheduler
+          image: ghcr.io/guettli/agentloop:latest
+          command: ["agentloop", "scheduler"]
+          args:
+            - --loop=/loop
+            - --loop-data=/data/agentloop
+            - --interval=5m
+            - --lease-name=agentloop
+            - --job-template=agentloop-job-template
+          env:
+            # Downward API: lease identity == Pod name.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HOME
+              value: /home/agentloop
+            - name: XDG_CACHE_HOME
+              value: /data
+          envFrom:
+            - secretRef:
+                name: agentloop-secrets
+          volumeMounts:
+            - name: loop
+              mountPath: /loop
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: home
+              mountPath: /home/agentloop
+      volumes:
+        - name: loop
+          configMap:
+            name: agentloop-loop
+        - name: data
+          persistentVolumeClaim:
+            claimName: loop-data
+        - name: home
+          emptyDir: {}
+---
+# Keep at least one leader available across voluntary disruptions (node drain,
+# rollout). The Lease takes care of leader handoff; the PDB ensures we never
+# go to zero candidate Pods during a maintenance window.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentloop
+  namespace: agentloop
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: agentloop

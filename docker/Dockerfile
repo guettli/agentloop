@@ -16,12 +16,36 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 
 # Runtime stage
 FROM node:22-slim
+# pre-commit is installed via pip, not apt: Debian's package is pinned to an
+# old release (< 3.2.0) that rejects the `pre-commit` build stage emitted by
+# modern hook manifests (pre-commit-hooks v5.0.0), which makes every agent
+# commit fail with InvalidManifestError. The pin is tracked by the Renovate
+# customManager in renovate.json5.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini pre-commit && rm -rf /var/lib/apt/lists/*
+        git ca-certificates tini python3-pip curl xz-utils \
+    && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -m 0755 /nix && chown node:node /nix
+RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
+
+# Enable corepack as root first
+RUN corepack enable
+
+# Configure Nix globally (disabled sandbox filtering for QEMU + enabled flakes)
+RUN mkdir -p /etc/nix && ( \
+    echo "filter-syscalls = false" && \
+    echo "experimental-features = nix-command flakes" \
+    ) > /etc/nix/nix.conf
+
+USER node
+ENV USER=node
+RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
+
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 COPY --from=build /out/agentloop /usr/local/bin/agentloop
-ENV PATH=/agentloop/node_modules/.bin:$PATH
+ENV PATH=/home/node/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/agentloop/node_modules/.bin:$PATH
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["agentloop"]

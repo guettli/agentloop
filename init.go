@@ -11,7 +11,7 @@ import (
 	"github.com/guettli/agentloop/internal/loop"
 )
 
-// newInitCmd implements: agentloop init [--loop dir] [--loop-data dir] <repo-url>
+// newInitCmd implements: agentloop init [--loop-dir dir] [--loop-data dir] <repo-url>
 func newInitCmd() *cobra.Command {
 	var loopDir, dataDir string
 	cmd := &cobra.Command{
@@ -28,7 +28,7 @@ func newInitCmd() *cobra.Command {
 			return initLoop(loopDir, resolvedData, args[0])
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop", "loop", "config directory to create")
+	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "config directory to create")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
 	return cmd
 }
@@ -100,5 +100,9 @@ globalArgs: [--approve-all]
 # Other optional acpx flags:
 # globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
 # execArgs: [--model, sonnet]                   # exec-scoped flags, after "exec"
+# A free-text label distinguishing this agent login (e.g. "personal", "work")
+# from your other accounts. agentloop appends it to every issue summary so two
+# accounts on the same host are easy to tell apart.
+# account: personal
 `
 }

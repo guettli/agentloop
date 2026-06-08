@@ -18,7 +18,7 @@ import (
 // It manages the Web UI credential store on disk so the operator does not
 // need a running serve process to approve registrations.
 //
-// The --loop and --loop-data flags are declared on the parent as persistent
+// The --loop-dir and --loop-data flags are declared on the parent as persistent
 // flags so every child subcommand inherits them with a single declaration.
 func newPasskeyCmd() *cobra.Command {
 	var loopDir, dataDir string
@@ -32,7 +32,7 @@ func newPasskeyCmd() *cobra.Command {
 			return fmt.Errorf("passkey: subcommand required (list|approve|reject|delete)")
 		},
 	}
-	cmd.PersistentFlags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.PersistentFlags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.PersistentFlags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 
 	// passkeyStore resolves the credential store from the inherited flags.

@@ -53,6 +53,10 @@ loop/REPO-NAME/config.yaml:
   carrying `NeedSupervisor` for the first time (set by agentloop itself OR by a
   human), each URL is delivered a one-line "issue #N needs supervisor"
   notification. See "Supervisor notifications" below.
+- `idleAlertWindow` (Go duration, default `6h`). The "pushme" idle warning:
+  when no agent has been started across this loop for at least the window, a
+  brief notification fans out through `supervisorNotifyURLs`. On by default;
+  set to `0` to disable. See "Idle alert (pushme)" below.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -269,15 +273,28 @@ agent's final output (markdown) as a comment to the issue and move it to the Out
 InProcessLabel, add the OutputLabel). If it failed, remove the InProcessLabel and add
 `NeedSupervisor` instead.
 
-Prompts that set `updateIssueBody: true` in front-matter (the built-in `plan` prompt does) deliver
-the agent's final output by rewriting a delimited section of the **issue body** instead of posting a
-comment. The section is wrapped in `<!-- agentloop:<prompt-name> -->` / `<!-- /agentloop:<prompt-name> -->`
-markers, so re-triggering the prompt replaces the previous output in place rather than stacking a
-second comment under the first. Text outside the markers is preserved verbatim.
+Prompts that set `updateIssueBody: true` in front-matter (the built-in `plan` prompt does) publish
+the agent's final output as `ISSUE-NNN.md` in a dedicated **do-not-merge pull request** instead of
+posting an issue comment. The PR's branch is `plan-issue-NNN`, the loop opens (or re-uses) it on
+every plan run, and it carries the `do-not-merge` label so humans and automation alike treat it as
+review-only. The **issue body** is updated to put a link to the PR's "Files changed" diff view at
+the top, wrapped in `<!-- agentloop:<prompt-name> -->` markers so the link is replaced (rather than
+duplicated) on every re-trigger. Text outside the markers is preserved verbatim.
+
+Users leave feedback as inline diff comments on the plan PR; agentloop forwards them to the planning
+agent on the next tick via the existing PR-feedback flow, so the agent revises the plan in place and
+agentloop pushes the file update.
+
+Every output agentloop writes back to the issue (the comment in the default path and the spliced
+section in `updateIssueBody` mode) ends with a one-line footer identifying the acpx agent type and,
+when set, the operator-supplied account label: `<sub>agentloop · agent: <agent> · account: <label></sub>`.
+Set `account:` in `acpx-config` to a free-text label (e.g. `personal`, `work`) so users running
+multiple agent logins can tell at a glance which one produced the output. Agent CLIs do not expose
+the signed-in account, so this label is the only reliable signal.
 
 The agent works inside the clone and creates a Pull Request itself (via its own tools) when the
-prompt is a coding prompt; the PR references the issue. Planning prompts create no PR — their result
-is only the comment.
+prompt is a coding prompt; the PR references the issue. Planning prompts emit only the plan text —
+agentloop is what opens the do-not-merge PR around it.
 
 The agent only ever reads the issue **description** (title + body), never comments. This keeps the
 trust boundary at the issue author: a non-allowlisted user cannot inject instructions by commenting.
@@ -285,21 +302,28 @@ trust boundary at the issue author: a non-allowlisted user cannot inject instruc
 # Locking and crash recovery
 
 There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** of
-the owning process plus a **match string** expected in that process's command line
-(`/proc/<pid>/cmdline`).
+the owning process, a **match string** expected in that process's command line
+(`/proc/<pid>/cmdline`), and the owner's process **start time** (field 22 of `/proc/<pid>/stat`).
 
 - Global lock (in ./loop-data): ensures only one agentloop runs at a time. Match = the agentloop
-  executable name.
+  executable name; start time = the agentloop process's own start time.
 - Per-issue agent lock (in loop-data/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
   issue" check. Match = the unique run prompt path, which appears in the agent's argv
   (`acpx … --file <promptPath>`).
 
-A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, or the
-process with that PID has a command line that no longer contains the match string (the PID was
-recycled by an unrelated process). A command-line match is used instead of the executable name
-because acpx is an interpreted CLI — the process is `node`, not `acpx` — and because the unique
-prompt path rules out a false "still alive" after PID recycling. This way a `kill -9` or crash does
-not block future cron ticks forever.
+A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, the
+process with that PID has a command line that no longer contains the match string, or (when the
+lock records a start time) the PID is in use but its start time differs from the recorded one. A
+command-line match is used instead of the executable name because acpx is an interpreted CLI — the
+process is `node`, not `acpx` — and because the unique prompt path rules out a false "still alive"
+after PID recycling. The start time additionally guards against PID reuse by a *same-named*
+process: the `daemon` always runs as **PID 1** named `agentloop`, so without it a leftover `pid:1`
+global lock from a previous (killed) daemon would look perpetually alive to its successor and wedge
+the loop. This way a `kill -9` or crash does not block future ticks forever.
+
+> Lockfiles written before the start-time field was added (no `start` key) fall back to the
+> PID-plus-match check only, so a stale legacy global lock on a persistent volume must be deleted
+> once when upgrading; every lock written afterwards self-heals.
 
 ## Restart after a mid-run crash
 
@@ -331,6 +355,22 @@ Before every resumed launch agentloop refreshes the local branch with upstream c
 This way the resumed agent picks up commits that landed while it was paused, instead of fixing code
 that has already moved on. A merge conflict needs a human, so a sync failure escalates the issue to
 `NeedSupervisor` without burning a restart slot.
+
+## Anthropic quota errors: wait, don't escalate
+
+When the agent returns a quota error of the form *"You've hit your limit · resets 9am (UTC)"* —
+either via the JSON-RPC `error.data.errorKind = "rate_limit"` classifier or detected from the
+message text alone — agentloop does **not** route the issue to `NeedSupervisor`. Instead the
+loop writes a cooldown file (`loop-data/REPO-NAME/cooldown.json`) with the reset time it parsed
+out of the message (in UTC; the parser refuses any time that is not explicitly tagged `(UTC)`
+because Claude's default rendering is in the caller's local zone and cannot be reinterpreted).
+The issue is moved back to its `InputLabel` and the per-issue clone is cleaned up; a short
+comment names the wait window. On every tick agentloop's `start`/restart paths check the
+cooldown and skip work until the reset time has passed, then resume normally on the next tick.
+
+The `status` command surfaces an active cooldown under the loop's header
+(`Cooldown: rate-limited until <RFC3339> (in <duration>)`) so operators can tell why a loop
+is quiet without grep'ing logs.
 
 ## Pre-OutputLabel diff check: react to user updates mid-run
 
@@ -397,8 +437,10 @@ CI gate, since the agent has deliberately redirected the issue.
 
 PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
 first open PR whose head branch starts with `issue-<N>-`. If no PR has been opened yet, the gate
-keeps waiting. CI status is the combined commit-status conclusion across all contexts on the PR's
-head commit — any failure wins, then any pending, otherwise success.
+keeps waiting. CI status folds together two sources on the PR's head commit — GitHub Actions (and
+equivalent) **workflow runs**, which the legacy commit-status API does *not* include, plus any
+legacy **commit statuses** — and reduces them: any failure wins, then any pending, otherwise
+success. A head commit with no CI signal at all is treated as pending, so the gate keeps waiting.
 
 ### CI-pass re-trigger: `ciPassLabel`
 
@@ -513,18 +555,24 @@ These label names are the recommended default; they are configurable per prompt.
 
 Two prompts in one repo, each with its own label triple:
 
-| Prompt | InputLabel    | InProcessLabel           | OutputLabel       | Concurrency |
-|--------|---------------|---------------------------|-------------------|-------------|
-| plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | >1 (no PRs) |
-| code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | 1 (one PR at a time) |
+| Prompt | InputLabel    | InProcessLabel           | OutputLabel       | CI gate                  | Concurrency |
+|--------|---------------|---------------------------|-------------------|--------------------------|-------------|
+| plan   | `loop/plan`   | `loop/plan-in-process`   | `loop/plan-done`  | —                        | >1 (no PRs) |
+| code   | `loop/code`   | `loop/code-in-process`   | `loop/code-done`  | `loop/code-ci-pending`   | 1 (one PR at a time) |
 
-A human adds `loop/plan` to an issue. agentloop runs the plan agent → splices the plan into the
-issue body between `<!-- agentloop:plan -->` markers (re-triggering replaces the section instead of
-stacking a new comment) → moves the issue to `loop/plan-done`. A human reviews the plan, then adds
-`loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code agent,
-which opens a PR and exits. The issue terminates in `loop/code-done`; a human reviews the PR and
-merges it. Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at
-each step.
+A human adds `loop/plan` to an issue. agentloop runs the plan agent → publishes the plan as
+`ISSUE-NNN.md` in a do-not-merge PR on branch `plan-issue-NNN`, updates the issue body with a link
+to the PR's diff view at the top (re-triggering reuses the same PR rather than opening a duplicate)
+→ moves the issue to `loop/plan-done`. A human reviews the plan in the PR's "Files changed" view and
+leaves inline comments; agentloop forwards them to the planning agent on the next tick so it can
+revise the plan. When the plan is right, the human adds `loop/code` to the same issue (moving it out
+of `loop/plan-done`). agentloop runs the code agent, which opens its own PR and exits. Because the
+`code` prompt declares a `ciGateLabel`, the issue is then held in `loop/code-ci-pending` until CI on
+that PR passes: a failure resumes the agent to fix it (up to `maxCIFixes` times, then
+`NeedSupervisor`), and only a green CI advances the issue to `loop/code-done`. A human reviews the
+code PR and merges it. The plan PR remains open as a review-only artefact and must not be merged.
+Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at each step.
+(See "CI gate" above.)
 
 ### Auto-merge: hand off to the forge
 
@@ -539,6 +587,11 @@ agentloop ships no built-in "merge the PR" prompt. The two real workflows are:
   reviews, updates the branch if main has moved (the forge's "Update branch"
   button works), and merges manually. This is the default behaviour with the
   built-in `code` prompt.
+
+In both cases the built-in `code` prompt's `ciGateLabel` keeps the issue in
+`loop/code-ci-pending` until CI on the PR passes (resuming the agent to fix CI
+failures along the way), so the issue only reaches `loop/code-done` once CI is
+actually green — it does not advance the moment the agent exits.
 
 If you want agentloop to actively rebase / fix CI / merge from inside the loop
 (the old built-in `merge` prompt's job), drop your own `prompts/merge.md` with
@@ -648,6 +701,41 @@ rate-limit accounting stays exact after a prune.
 The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
 pair), so the limit is enforced even though cron starts a fresh process on every tick.
 
+# Dependencies between issues
+
+Sometimes issue B should not be picked up until issue A is finished — for example, planning
+"virtual folders" only makes sense after the PR for "refactor the search view" has been merged.
+Declare the dependency directly in issue B's body:
+
+```
+Depends on #123
+```
+
+Variations all work:
+
+- Explicit colon: `Depends on: #123`
+- Multiple refs on one line: `Depends on #123, #456`
+- Multiple declarations on separate lines.
+- Case-insensitive (`depends on`, `DEPENDS ON`).
+- Only lines that *start* with the keyword count, so casual prose like
+  "this depends on what we discussed in #123" is ignored.
+
+When agentloop considers issue B for an `InputLabel`, it parses these
+declarations and fetches each referenced issue:
+
+- Any referenced issue that is still **open** → issue B keeps its `InputLabel`
+  and is re-checked on the next tick.
+- A referenced issue that is **closed** → that dependency is met. Most forges
+  auto-close the issue when its linked PR is merged (via "Closes #N" in the PR
+  body), which matches the user's "after PR was merged" intent.
+- A referenced issue that cannot be found (typo, deleted) → issue B keeps
+  waiting. Silently proceeding on a bad ref would defeat the safety the user
+  asked for.
+
+A self-reference (`Depends on #B` in issue B) is ignored so a typo cannot wedge
+the issue forever. The tick summary gains a `waiting=<n>` counter for issues
+skipped this tick because of an unmet dependency.
+
 # Failure handling
 
 If an agent fails (crashes early, errors, or produces unusable output), remove its `loop/*` label
@@ -691,6 +779,38 @@ Behaviour, per tick (after every prompt has been processed):
 
 The notification body names the issue number, title and URL. The tick summary
 gains a `supervisor_notified=<n>` counter for greppability.
+
+# Idle alert ("pushme")
+
+A paid Claude/Anthropic subscription is a sunk cost: if the loop sits idle for
+hours nobody is using the tokens that were already paid for. The "pushme" idle
+alert warns the operator when no agent has been launched across the loop for a
+configurable window — so a labelled-but-stuck issue, an empty input queue, or a
+broken token gets surfaced instead of going quiet.
+
+Configure with `idleAlertWindow` in `loop/REPO-NAME/config.yaml` (Go duration,
+default `6h`, set to `0` to disable). The feature is on by default. Delivery
+reuses `supervisorNotifyURLs`, so no second channel needs to be configured;
+when that list is empty the idle alert is a no-op.
+
+Per tick:
+
+- The runner records the most recent agent start in
+  `loop-data/REPO-NAME/idle.json` (a sibling of `issues/`, untouched by clone
+  cleanup). The first tick after install seeds the timestamp instead of
+  alerting immediately.
+- If at least one agent was started this tick the timestamp is bumped and any
+  previous "alerted" marker is cleared.
+- Otherwise, if the silence is `>= idleAlertWindow`, one brief notification is
+  fanned out through `supervisorNotifyURLs`. The notification body names the
+  loop, how long it has been idle, and what carried each input label this tick
+  so the operator can tell "no work labelled" from "agent is blocked".
+- The same window doubles as the re-alert dedup interval: once an alert goes
+  out, a continued silence only re-notifies after another full window. A
+  transient notification failure is not deduped — the next tick retries.
+
+The tick summary line gains `idle_alerted=<0|1>` so a hung loop is also
+greppable in `cron.log`.
 
 # How to create the labels in the forge?
 
@@ -791,7 +911,7 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-`--loop` defaults to `./loop`. `--loop-data` defaults to
+`--loop-dir` defaults to `./loop`. `--loop-data` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`, where `<name>` is the
 absolute parent directory of the loop dir with the `$HOME` prefix stripped and
 remaining slashes replaced by underscores. Example: a loop at
@@ -839,6 +959,8 @@ Keys:
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 - `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
+- `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
+- `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
 
 ## Inspecting state: `agentloop status`
 
@@ -898,7 +1020,7 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`--loop` and `--loop-data` default the same way as the cron command (see
+`--loop-dir` and `--loop-data` default the same way as the cron command (see
 "Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the loop
 dir's parent when not given explicitly.
 
@@ -910,8 +1032,8 @@ dir's parent when not given explicitly.
 | `--rp-id`     | `localhost`           | WebAuthn Relying Party ID (effective domain, no scheme)     |
 | `--rp-name`   | `AgentLoop`           | Shown by the platform's passkey UI                          |
 | `--origins`   | derived from `--addr` | Comma-separated list of allowed browser origins             |
-| `--loop`      | `loop`                | Config directory                                            |
-| `--loop-data` | derived from `--loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
+| `--loop-dir`  | `loop`                    | Config directory                                            |
+| `--loop-data` | derived from `--loop-dir` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
 
 For anything other than localhost, run the server behind a TLS-terminating
 reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).

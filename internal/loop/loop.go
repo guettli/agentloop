@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +33,11 @@ import (
 // SupervisorLabel is added to an issue that needs human attention. It is always
 // treated as a global exclusion label.
 const SupervisorLabel = config.SupervisorLabel
+
+// PlanPRLabel is added to every plan PR the loop opens. It signals
+// to humans and automation alike that the PR is a review-only artefact
+// of the plan flow and must never be merged into the base branch.
+const PlanPRLabel = "do-not-merge"
 
 const (
 	lockFile          = "agent.lock"
@@ -92,9 +96,48 @@ type Runner struct {
 	// CI-fix relaunch). nil means clone.SyncBranch — tests inject a no-op.
 	SyncBranch func(ctx context.Context, dir string) error
 
+	// Dispatcher launches the per-issue agent and reports whether previously
+	// launched instances are still alive. nil falls back to
+	// agent.LocalDispatcher{}, which keeps today's detached-subprocess
+	// behaviour. Set to a k8s.JobDispatcher under Kubernetes so each agent run
+	// lives in its own worker Pod.
+	Dispatcher agent.Dispatcher
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
+}
+
+// dispatcher returns r.Dispatcher or the default agent.LocalDispatcher so the
+// rest of the loop code does not need to nil-check.
+func (r *Runner) dispatcher() agent.Dispatcher {
+	if r.Dispatcher != nil {
+		return r.Dispatcher
+	}
+	return agent.LocalDispatcher{}
+}
+
+// dispatch starts an agent run via the configured dispatcher.
+func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.StartSpec) (lock.Info, error) {
+	return r.dispatcher().Start(ctx, issue, spec)
+}
+
+// live reports whether the lock owner identified by info is still alive,
+// going through the configured dispatcher so K8s mode can poll a Job's status
+// instead of /proc.
+func (r *Runner) live(info lock.Info) bool {
+	return r.dispatcher().Live(info)
+}
+
+// isHeldLive is the dispatcher-aware analogue of lock.IsHeldLive: read the
+// lockfile and ask the dispatcher whether its owner is alive. Returns the
+// Info, a liveness bool, and any I/O error.
+func (r *Runner) isHeldLive(path string) (lock.Info, bool, error) {
+	info, ok, err := lock.Read(path)
+	if err != nil || !ok {
+		return lock.Info{}, false, err
+	}
+	return info, r.live(info), nil
 }
 
 // syncBranch resolves the configured SyncBranch hook, defaulting to the real
@@ -186,12 +229,25 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
+	// Pushme: warn the operator when no agent has been launched for a
+	// configurable window. Runs last so r.stats.started already reflects
+	// every start in this tick.
+	if err := r.checkIdle(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("check idle: %w", err))
+	}
 	return errors.Join(errs...)
 }
 
 func (r *Runner) ensureLabels(ctx context.Context) error {
 	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
+	}
+	// PlanPRLabel marks plan PRs as review-only; only ensure it for loops that
+	// use the plan flow (any prompt with UpdateIssueBody=true).
+	if r.hasPlanPrompt() {
+		if err := r.Tracker.EnsureLabel(ctx, PlanPRLabel, planPRLabelDescription()); err != nil {
+			return err
+		}
 	}
 	for _, p := range r.Loop.Prompts {
 		builtin := r.Loop.Builtin[p.Name]
@@ -224,6 +280,23 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 // NeedSupervisor label.
 func supervisorDescription() string {
 	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
+}
+
+// planPRLabelDescription returns the description used for PlanPRLabel.
+func planPRLabelDescription() string {
+	return "Plan PR — review only, do not merge."
+}
+
+// hasPlanPrompt reports whether any prompt in this loop emits a plan PR
+// (i.e. has UpdateIssueBody set). The plan flow opens PRs labelled with
+// PlanPRLabel, so the label only needs to exist on loops that use it.
+func (r *Runner) hasPlanPrompt() bool {
+	for _, p := range r.Loop.Prompts {
+		if p.UpdateIssueBody {
+			return true
+		}
+	}
+	return false
 }
 
 // inputLabelDescription returns a short blurb explaining what adding the
@@ -595,13 +668,17 @@ func (r *Runner) promptByName(name string) (*config.Prompt, bool) {
 }
 
 // killOrphan sends SIGTERM to a still-live orphan agent. Failures are logged,
-// not fatal: the reconcile must proceed to flag the issue regardless.
+// not fatal: the reconcile must proceed to flag the issue regardless. PID 0
+// (no process to signal — e.g. a Job-dispatched run whose lock has no PID
+// recorded) is left to the dispatcher's own teardown.
 func (r *Runner) killOrphan(info lock.Info) {
-	if !lock.Live(info) {
+	if !r.live(info) {
 		return
 	}
-	if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
-		log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+	if info.PID > 0 {
+		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
+			log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+		}
 	}
 }
 
@@ -696,7 +773,7 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
-		_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+		_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			continue
@@ -750,12 +827,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
 	}
 	if !res.Success {
-		if res.ErrorKind == "rate_limit" {
-			resetTime := r.now().Add(time.Hour)
-			if parsed, ok := parseResetTime(res.ErrorMessage, r.now()); ok {
-				resetTime = parsed
-			}
-			if err := r.setCooldown(resetTime); err != nil {
+		if until, ok := rateLimitWait(res, r.now()); ok {
+			if err := r.setCooldown(until); err != nil {
 				return err
 			}
 			_ = lock.Release(r.lockPath(issue.Number))
@@ -763,6 +836,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.cleanup(issue.Number)
+			note := fmt.Sprintf(
+				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s)",
+				until.Format(time.RFC3339), res.ErrorMessage)
+			if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+				return err
+			}
+			r.stats.rateLimited++
 			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
 				_ = r.updateIssueSummary(ctx, refreshed)
 			}
@@ -925,7 +1005,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		return false, err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -937,8 +1019,6 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if err != nil {
 		return false, err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return false, err
 	}
@@ -1042,7 +1122,9 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		return false, err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1054,8 +1136,6 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err != nil {
 		return false, err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return false, err
 	}
@@ -1241,7 +1321,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
-	status, err := r.Tracker.GetCIStatus(ctx, pr.HeadSHA)
+	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
 	}
@@ -1349,7 +1429,9 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1361,8 +1443,6 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	if err != nil {
 		return err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1412,17 +1492,31 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 }
 
 // pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.
-// It finds the open PR by branch prefix, lists its comments, filters to
-// allowlisted authors and comments newer than the last forwarded ID, and
-// resumes the acpx session when new feedback is present.
+// It finds the open PR (plan PRs by recorded number, code PRs by branch
+// prefix), lists its comments, filters to allowlisted authors and comments
+// newer than the last forwarded ID, and resumes the acpx session when new
+// feedback is present.
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
-	// Find the open PR the agent opened for this issue.
-	prefix := fmt.Sprintf("issue-%d-", n)
-	pr, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
-	if err != nil {
-		return err
+	// Locate the PR this prompt opened for the issue.
+	// For the plan prompt, the loop creates the PR itself and records its
+	// number/URL in meta; FindPRByBranchPrefix would either miss it (the
+	// branch is "plan-issue-N", not "issue-N-...") or, worse, race with a
+	// concurrent code PR on the same issue. For other prompts, the agent
+	// names its branch "issue-N-<slug>" so the prefix lookup wins.
+	var pr *tracker.PR
+	if p.UpdateIssueBody {
+		if num, url, ok := readPlanPR(r.store(n)); ok {
+			pr = &tracker.PR{Number: num, HTMLURL: url, Head: planBranchName(n)}
+		}
+	} else {
+		prefix := fmt.Sprintf("issue-%d-", n)
+		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+		if err != nil {
+			return err
+		}
+		pr = found
 	}
 	if pr == nil {
 		return nil // no PR yet
@@ -1497,7 +1591,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	body := buildPRFeedbackBody(pr, newComments)
+	body := buildPRFeedbackBody(p, pr, newComments)
 	promptText := agent.RenderPrompt(body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
@@ -1513,7 +1607,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// The session name is deterministic, so we can resume it even after
 	// cleanup cleared the stored sessionKey.
 	session := r.sessionName(n)
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1525,8 +1621,6 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if err != nil {
 		return err
 	}
-
-	info := lock.Info{PID: pid, Match: promptPath}
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1563,14 +1657,25 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 }
 
 // buildPRFeedbackBody formats the new PR comments into a prompt body for
-// the resumed acpx session.
-func buildPRFeedbackBody(pr *tracker.PR, comments []forges.Comment) string {
+// the resumed acpx session. The wording differs between code prompts (the
+// agent is expected to push changes) and plan prompts (the agent re-emits
+// the plan text and the loop pushes the file update).
+func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, comments []forges.Comment) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb,
-		"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
-			"Please address each comment, push the necessary changes to the same branch (%s), "+
-			"and emit a brief summary of what you changed.\n\n",
-		pr.HTMLURL, pr.Head)
+	if p.UpdateIssueBody {
+		fmt.Fprintf(&sb,
+			"Your plan PR (%s) received the following new review comment(s) from the project maintainer. "+
+				"Revise the plan to incorporate the feedback, then emit only the revised plan as your "+
+				"final message — agentloop will update the plan file (ISSUE-NNN.md) and the PR for you. "+
+				"Do not push any commits yourself.\n\n",
+			pr.HTMLURL)
+	} else {
+		fmt.Fprintf(&sb,
+			"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
+				"Please address each comment, push the necessary changes to the same branch (%s), "+
+				"and emit a brief summary of what you changed.\n\n",
+			pr.HTMLURL, pr.Head)
+	}
 	for i, c := range comments {
 		fmt.Fprintf(&sb, "### Comment %d by @%s\n\n%s\n", i+1, c.Author.Login, c.Body)
 		if i < len(comments)-1 {
@@ -1605,22 +1710,38 @@ func readPRFeedbackCount(st *meta.Store) (int, error) {
 
 // postResult delivers a successful agent's final message back to the issue.
 // The default is a new comment (today's behaviour). When the prompt has
-// UpdateIssueBody set (the built-in plan prompt), the result is spliced into
-// the issue body between "<!-- agentloop:<name> -->" markers instead — a
-// re-run of the prompt replaces the previous content rather than stacking a
-// new comment under the old one.
+// UpdateIssueBody set (the built-in plan prompt), the result is published
+// as a do-not-merge PR containing ISSUE-NNN.md, and the issue body is
+// updated with a link to that PR's diff view at the top — a re-run of the
+// prompt updates the same PR rather than opening a duplicate.
+//
+// A short footer identifying the acpx agent type (and operator-supplied
+// account label when set) is appended to comment results so users running
+// multiple agent logins can tell at a glance which one produced the output.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+	body := text
+	if footer := runFooter(r.Acpx); footer != "" {
+		body = text + "\n\n" + footer
+	}
 	if !p.UpdateIssueBody {
-		return r.Tracker.CreateComment(ctx, issue.Number, text)
+		return r.Tracker.CreateComment(ctx, issue.Number, body)
 	}
-	// Refresh the body so concurrent edits between this tick's start and now
-	// are not clobbered.
-	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
-	if err != nil {
-		return fmt.Errorf("get issue for body update: %w", err)
+	return r.publishPlanPR(ctx, p, issue, text)
+}
+
+// runFooter renders the one-line "agent: X · account: Y" footer appended to
+// every successful agent output (see postResult). Returns "" when no agent
+// config is wired (test fakes) or no agent name is set, so callers can append
+// it unconditionally without producing stray blank lines.
+func runFooter(cfg *agent.Config) string {
+	if cfg == nil || cfg.Agent == "" {
+		return ""
 	}
-	body := spliceManagedSection(fresh.Body, planSectionMarker(p.Name), text)
-	return r.Tracker.UpdateIssueBody(ctx, issue.Number, body)
+	parts := []string{"agent: " + cfg.Agent}
+	if cfg.Account != "" {
+		parts = append(parts, "account: "+cfg.Account)
+	}
+	return "<sub>agentloop · " + strings.Join(parts, " · ") + "</sub>"
 }
 
 // planSectionMarker is the HTML-comment tag agentloop uses to delimit a
@@ -1749,6 +1870,15 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		if !ok {
 			continue
 		}
+		unmet, err := r.unmetDependencies(ctx, issue)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
+			continue
+		}
+		if len(unmet) > 0 {
+			r.stats.waiting++
+			continue
+		}
 		if err := r.startOne(ctx, p, issue); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
@@ -1771,7 +1901,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 	if r.now().Before(until) {
 		return false, nil
 	}
-	_, live, err := lock.IsHeldLive(r.lockPath(issue.Number))
+	_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 	if err != nil {
 		return false, err
 	}
@@ -1837,7 +1967,9 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 
 	session := r.sessionName(n)
-	pid, err := agent.Start(agent.StartSpec{
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
 		Bin:        r.Bin,
 		Config:     r.Acpx,
 		CloneDir:   r.cloneDir(n),
@@ -1851,10 +1983,10 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 	r.stats.started++
 
-	// The lock matches on the unique prompt path, which appears in the agent
-	// process's command line (acpx ... --file <promptPath>). This identifies
-	// exactly this run, so a recycled PID cannot look "still alive".
-	info := lock.Info{PID: pid, Match: promptPath}
+	// The local dispatcher fills the lock with PID + the unique prompt path
+	// (which appears in the agent's argv); the Kubernetes dispatcher fills it
+	// with the worker Job name. Either way, info uniquely identifies this run
+	// so a recycled identifier cannot later look "still alive".
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
@@ -1890,14 +2022,14 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 	deadline := time.Now().Add(r.crashWatch())
 	seenLive := false
 	for time.Now().Before(deadline) {
-		if lock.Live(info) {
+		if r.live(info) {
 			seenLive = true
 		} else if seenLive {
 			return r.finishOne(ctx, p, issue) // exited within the window
 		}
 		time.Sleep(r.crashPoll())
 	}
-	if !seenLive && !lock.Live(info) {
+	if !seenLive && !r.live(info) {
 		return r.finishOne(ctx, p, issue) // never came up
 	}
 	return nil
@@ -1905,30 +2037,25 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 
 // --- helpers ---
 
-func parseResetTime(msg string, now time.Time) (time.Time, bool) {
-	re := regexp.MustCompile(`resets\s+(\d+)(?::(\d+))?\s*(am|pm)?\s*\(UTC\)`)
-	matches := re.FindStringSubmatch(msg)
-	if matches == nil {
-		return time.Time{}, false
+// rateLimitWait classifies a failed agent result as an Anthropic quota error
+// and returns when the quota is expected to reset. It accepts both signals
+// acpx may surface: an explicit error.data.errorKind == "rate_limit", or a
+// message text containing the "resets <H>(:MM)? (am|pm) (UTC)" tail. Older
+// acpx builds (and bare-Claude-API code paths) only set the message text,
+// so detecting on text alone is required — otherwise the run would fall
+// through to fail() and the issue would be escalated to NeedSupervisor for
+// a transient quota event. See issue #126.
+func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
+	if t, ok := agent.RateLimitReset(res.ErrorMessage, now); ok {
+		return t, true
 	}
-	hour, _ := strconv.Atoi(matches[1])
-	min := 0
-	if matches[2] != "" {
-		min, _ = strconv.Atoi(matches[2])
+	if res.ErrorKind == "rate_limit" {
+		// Explicit classification but no parseable reset time: fall back to
+		// a conservative one-hour wait so the loop still pauses instead of
+		// escalating.
+		return now.Add(time.Hour), true
 	}
-	ampm := strings.ToLower(matches[3])
-	if ampm == "pm" && hour < 12 {
-		hour += 12
-	} else if ampm == "am" && hour == 12 {
-		hour = 0
-	}
-
-	nowUTC := now.UTC()
-	resetTime := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), hour, min, 0, 0, time.UTC)
-	if !resetTime.After(nowUTC) {
-		resetTime = resetTime.AddDate(0, 0, 1)
-	}
-	return resetTime, true
+	return time.Time{}, false
 }
 
 func (r *Runner) getCooldown() (time.Time, error) {

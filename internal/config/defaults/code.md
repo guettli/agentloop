@@ -2,6 +2,7 @@
 inputLabel: loop/code
 inProcessLabel: loop/code-in-process
 outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
 concurrency: 1
 ---
 You are a coding agent working inside a clean checkout of this repository.
@@ -25,6 +26,12 @@ When the work is done:
   short description of what changed and how you verified it.
 
 Your final message is posted back to the issue as a comment, so summarise what
-you did and link the pull request. A human reviews the PR and merges it; if you
-want the forge to merge it automatically once CI is green, enable forge-side
-auto-merge before exiting (for example `gh pr merge --auto` on GitHub).
+you did and link the pull request.
+
+After you exit, agentloop holds the issue in `loop/code-ci-pending` and waits
+for CI on your PR to pass before advancing it to `loop/code-done`. If CI fails,
+agentloop resumes this session with the failing logs so you can push a fix, so
+make sure CI is actually green before considering the work complete. A human
+reviews the PR and merges it; if you want the forge to merge it automatically
+once CI is green, enable forge-side auto-merge before exiting (for example
+`gh pr merge --auto` on GitHub).

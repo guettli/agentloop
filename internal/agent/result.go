@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Result is the outcome of an agent run, parsed from acpx --format json output
@@ -176,6 +178,54 @@ func ParseResult(data []byte) Result {
 	// resume — the loop runner must escalate instead of relaunching.
 	res.Crashed = sawJSON && !sawResult && res.ErrorMessage == ""
 	return res
+}
+
+// rateLimitResetRE matches the "resets <H>(:MM)? (am|pm) (UTC)" tail of an
+// Anthropic quota error like "Internal error: You've hit your limit · resets
+// 9am (UTC)" / "resets 10:30pm (UTC)". The "(UTC)" suffix is required: Claude
+// renders the reset time in the caller's local zone by default and only marks
+// it (UTC) when acpx asks for UTC, so without it we cannot trust the value.
+var rateLimitResetRE = regexp.MustCompile(`(?i)resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)`)
+
+// RateLimitReset returns the next UTC time named by an Anthropic quota error
+// like "You've hit your limit · resets 9am (UTC)" / "resets 10:30pm (UTC)".
+// ok=false when msg does not match. When the named clock time is at or before
+// now (in UTC), it rolls forward by 24h so the caller never schedules a wait
+// in the past.
+func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
+	m := rateLimitResetRE.FindStringSubmatch(msg)
+	if m == nil {
+		return time.Time{}, false
+	}
+	hour, err := strconv.Atoi(m[1])
+	if err != nil || hour < 1 || hour > 12 {
+		return time.Time{}, false
+	}
+	minute := 0
+	if m[2] != "" {
+		minute, err = strconv.Atoi(m[2])
+		if err != nil || minute < 0 || minute > 59 {
+			return time.Time{}, false
+		}
+	}
+	switch strings.ToLower(m[3]) {
+	case "am":
+		if hour == 12 {
+			hour = 0
+		}
+	case "pm":
+		if hour != 12 {
+			hour += 12
+		}
+	default:
+		return time.Time{}, false
+	}
+	nowUTC := now.UTC()
+	reset := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), hour, minute, 0, 0, time.UTC)
+	if !reset.After(nowUTC) {
+		reset = reset.Add(24 * time.Hour)
+	}
+	return reset, true
 }
 
 // ReadResult reads and parses runDir/OutputFile.

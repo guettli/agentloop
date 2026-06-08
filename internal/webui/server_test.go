@@ -212,6 +212,8 @@ func TestLogoutClearsSession(t *testing.T) {
 }
 
 // TestLoopPartial verifies the htmx partial endpoint that the loop page polls.
+// With no issues on disk, the partial must render a helpful empty state that
+// links to the README — see issue #148.
 func TestLoopPartial(t *testing.T) {
 	s, _ := newTestServer(t)
 	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
@@ -225,9 +227,187 @@ func TestLoopPartial(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("/loop/demo/issues: %d", w.Code)
 	}
-	// With no issues on disk, the partial says so. We just check that it ran.
 	if w.Header().Get("Content-Type") == "" {
 		t.Fatal("partial returned no Content-Type")
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No per-issue runtime data yet",
+		"InputLabel",
+		"https://github.com/guettli/agentloop#label-state-machine",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("empty-state partial missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestDashboardEmptyState verifies a fresh install with no loops shows
+// onboarding guidance pointing at the README — see issue #148.
+func TestDashboardEmptyState(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+	s, err := New(Config{
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(loopDir, dataDir),
+		Store:   store.New(storeDir),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No loops yet",
+		"agentloop init",
+		"https://github.com/guettli/agentloop#running",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard empty state missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssueEmptyStateNoRuns verifies the issue page shows onboarding guidance
+// when an issue meta directory exists but has no runs yet — see issue #148.
+func TestIssueEmptyStateNoRuns(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Create an empty meta directory so the issue page renders without runs.
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/loop/demo/issue/42: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"No runs recorded yet",
+		"InputLabel",
+		"https://github.com/guettli/agentloop#loop",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue empty state missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestPartialThenFullPage verifies that executing a partial template (which does not use layout)
+// does not prevent subsequent full page rendering from executing (the template clone bug).
+func TestPartialThenFullPage(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Call the partial endpoint (which executes the partial template)
+	req1 := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req1.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w1 := httptest.NewRecorder()
+	s.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("partial endpoint failed: status %d", w1.Code)
+	}
+
+	// 2. Call a full page endpoint that calls renderPage (which clones s.templates)
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w2 := httptest.NewRecorder()
+	s.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("full page endpoint failed after partial: status %d", w2.Code)
+	}
+
+	body := w2.Body.String()
+	if body == "" {
+		t.Fatal("full page endpoint returned empty body")
+	}
+	if !strings.Contains(body, "Dashboard") {
+		t.Fatalf("full page response does not contain 'Dashboard': %q", body)
+	}
+}
+
+// TestBuildFooterRendersOnEveryPage verifies the version/uptime footer is
+// emitted on both an unauthenticated page (login) and an authenticated page
+// (dashboard), so an operator can always read which build is running.
+func TestBuildFooterRendersOnEveryPage(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		path   string
+		cookie *http.Cookie
+	}{
+		{name: "login", path: "/login"},
+		{name: "register", path: "/register"},
+		{name: "dashboard", path: "/", cookie: &http.Cookie{Name: SessionCookie, Value: sess.Token}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, c.path, nil)
+			if c.cookie != nil {
+				req.AddCookie(c.cookie)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d", w.Code)
+			}
+			body := w.Body.String()
+			for _, want := range []string{`id="build-footer"`, "agentloop", "started", "up "} {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q in footer; body:\n%s", want, body)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildViewUptimeReflectsClock verifies the BuildView's uptime is derived
+// from Server.now so tests can pin it deterministically.
+func TestBuildViewUptimeReflectsClock(t *testing.T) {
+	s, _ := newTestServer(t)
+	bv := s.buildView()
+	if bv.Version == "" {
+		t.Error("Version must not be empty")
+	}
+	if bv.UptimeDisplay == "" {
+		t.Error("UptimeDisplay must not be empty")
+	}
+	if bv.Copy == "" {
+		t.Error("Copy must contain a copy-pasteable summary")
+	}
+	if !strings.Contains(bv.Copy, "agentloop") {
+		t.Errorf("Copy = %q, must mention agentloop", bv.Copy)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // successStream mirrors real acpx 0.10.0 / claude-agent-acp 0.36.1 output:
@@ -322,6 +323,109 @@ func TestParseResultRateLimitErrorWithAccount(t *testing.T) {
 	wantMsg := "Internal error: You've hit your limit · resets 9am (UTC) (account: test-user@googlemail.com)"
 	if r.ErrorMessage != wantMsg {
 		t.Errorf("ErrorMessage = %q, want %q", r.ErrorMessage, wantMsg)
+	}
+}
+
+// TestRateLimitReset covers the message-to-time mapping for Anthropic quota
+// errors: it must extract the UTC reset time, honour am/pm and optional
+// minutes, roll a past time to "tomorrow", and refuse anything without the
+// "(UTC)" marker (Claude's default rendering is local-time, which we cannot
+// safely interpret).
+func TestRateLimitReset(t *testing.T) {
+	noon := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		msg  string
+		now  time.Time
+		want time.Time
+		ok   bool
+	}{
+		{
+			name: "9am today (after now)",
+			msg:  "Internal error: You've hit your limit · resets 9am (UTC)",
+			now:  time.Date(2026, 6, 7, 4, 30, 0, 0, time.UTC),
+			want: time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "9am past — rolls to tomorrow",
+			msg:  "You've hit your limit · resets 9am (UTC)",
+			now:  noon,
+			want: time.Date(2026, 6, 8, 9, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "10:30pm same day",
+			msg:  "resets 10:30pm (UTC)",
+			now:  noon,
+			want: time.Date(2026, 6, 7, 22, 30, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "12am rolls to next midnight",
+			msg:  "resets 12am (UTC)",
+			now:  noon,
+			want: time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "12pm exactly now rolls forward",
+			msg:  "resets 12pm (UTC)",
+			now:  noon,
+			want: time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "case insensitive",
+			msg:  "RESETS 3PM (UTC)",
+			now:  noon,
+			want: time.Date(2026, 6, 7, 15, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			name: "non-UTC time is rejected",
+			msg:  "resets 9am (PST)",
+			now:  noon,
+			ok:   false,
+		},
+		{
+			name: "missing am/pm is rejected",
+			msg:  "resets 9 (UTC)",
+			now:  noon,
+			ok:   false,
+		},
+		{
+			name: "non-quota error",
+			msg:  "boom",
+			now:  noon,
+			ok:   false,
+		},
+		{
+			// 04:30 PST == 12:30 UTC, so 9am UTC is in the past and rolls
+			// to tomorrow — the local-zone input must not change that.
+			name: "input from a non-UTC now is normalised to UTC before comparison",
+			msg:  "resets 9am (UTC)",
+			now:  time.Date(2026, 6, 7, 4, 30, 0, 0, time.FixedZone("PST", -8*3600)),
+			want: time.Date(2026, 6, 8, 9, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := RateLimitReset(tc.msg, tc.now)
+			if ok != tc.ok {
+				t.Fatalf("ok = %v, want %v (got=%v)", ok, tc.ok, got)
+			}
+			if !ok {
+				return
+			}
+			if !got.Equal(tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+			if got.Location() != time.UTC {
+				t.Errorf("location = %v, want UTC", got.Location())
+			}
+		})
 	}
 }
 

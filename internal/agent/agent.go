@@ -13,6 +13,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -62,6 +63,14 @@ type Config struct {
 	// PromptArgs are agent-scoped flags placed after the agent name. Examples:
 	// --model, --max-turns, --append-system-prompt.
 	PromptArgs []string `yaml:"promptArgs"`
+
+	// Account is a free-text label (e.g. "personal", "work@acme") that
+	// disambiguates which agent login agentloop is invoking. Agent CLIs do not
+	// expose the signed-in account, so this label is the operator's only way to
+	// tell two accounts apart at a glance. agentloop appends it to every output
+	// it writes back to an issue (see internal/loop.postResult). Empty by
+	// default; no validation.
+	Account string `yaml:"account"`
 
 	// Timeout is the maximum number of seconds an acpx session may run before
 	// it is killed. Defaults to defaultTimeout when zero or unset.
@@ -159,6 +168,69 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
+func (s StartSpec) hasFlake() bool {
+	_, err := os.Stat(filepath.Join(s.CloneDir, "flake.nix"))
+	return err == nil
+}
+
+func (s StartSpec) wrapCommand(bin string, args []string) (string, []string) {
+	if s.hasFlake() {
+		var nixArgs []string
+		nixArgs = append(nixArgs, "develop", "--command", bin)
+		nixArgs = append(nixArgs, args...)
+		return "nix", nixArgs
+	}
+	return bin, args
+}
+
+// Run executes one acpx invocation in the foreground and blocks until it
+// finishes. It is the launch path used by the per-issue worker Pod under
+// Kubernetes (the worker process IS the agent's parent and exits when acpx
+// exits), as opposed to Start, which detaches acpx into its own session for
+// the local cron-tick model.
+//
+// The session-ensure step and stream wiring match Start so output.json is
+// produced the same way regardless of which dispatch mode launched the agent.
+func Run(ctx context.Context, spec StartSpec) error {
+	if spec.Config == nil {
+		return fmt.Errorf("agent: nil config")
+	}
+	if spec.Session == "" {
+		return fmt.Errorf("agent: empty session name")
+	}
+	bin := spec.Bin
+	if bin == "" {
+		bin = ExeName
+	}
+	if err := ensureSession(bin, spec); err != nil {
+		return err
+	}
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stdin.Close() }()
+	out, err := os.Create(spec.OutputPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+	errf, err := os.Create(spec.StderrPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = errf.Close() }()
+	runBin, runArgs := spec.wrapCommand(bin, spec.args())
+	cmd := exec.CommandContext(ctx, runBin, runArgs...)
+	cmd.Dir = spec.CloneDir
+	cmd.Stdin = stdin
+	cmd.Stdout = out
+	cmd.Stderr = errf
+	// No Setsid: the worker Pod's lifecycle is the agent's lifecycle, so the
+	// child should die with us on Pod shutdown rather than be reparented.
+	return cmd.Run()
+}
+
 // Start launches acpx detached and returns its PID. It does not wait for the
 // process: the caller records the PID in the per-issue lock and lets a later
 // cron tick detect completion.
@@ -176,6 +248,25 @@ func Start(spec StartSpec) (int, error) {
 	bin := spec.Bin
 	if bin == "" {
 		bin = ExeName
+	}
+
+	// Run workspace setup script if present
+	setupScript := "agentloop-setup.bash"
+	if _, err := os.Stat(filepath.Join(spec.CloneDir, setupScript)); err == nil {
+		var runBin string
+		var runArgs []string
+		if spec.hasFlake() {
+			runBin = "nix"
+			runArgs = []string{"develop", "--command", "bash", "./" + setupScript}
+		} else {
+			runBin = "bash"
+			runArgs = []string{"./" + setupScript}
+		}
+		cmd := exec.Command(runBin, runArgs...)
+		cmd.Dir = spec.CloneDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return 0, fmt.Errorf("workspace setup failed: %w: %s", err, out)
+		}
 	}
 
 	if err := ensureSession(bin, spec); err != nil {
@@ -200,7 +291,8 @@ func Start(spec StartSpec) (int, error) {
 	}
 	defer func() { _ = errf.Close() }()
 
-	cmd := exec.Command(bin, spec.args()...)
+	runBin, runArgs := spec.wrapCommand(bin, spec.args())
+	cmd := exec.Command(runBin, runArgs...)
 	cmd.Dir = spec.CloneDir
 	cmd.Stdin = stdin
 	cmd.Stdout = out
@@ -224,7 +316,8 @@ func Start(spec StartSpec) (int, error) {
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
 func ensureSession(bin string, spec StartSpec) error {
-	cmd := exec.Command(bin, spec.ensureSessionArgs()...)
+	runBin, runArgs := spec.wrapCommand(bin, spec.ensureSessionArgs())
+	cmd := exec.Command(runBin, runArgs...)
 	cmd.Dir = spec.CloneDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)

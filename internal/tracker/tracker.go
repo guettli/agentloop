@@ -86,11 +86,24 @@ type Tracker interface {
 	// where only the issue-N- part is known to the caller.
 	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
 
-	// GetCIStatus returns the combined CI conclusion for sha:
-	// CIStatusSuccess, CIStatusFailure or CIStatusPending. An empty status
-	// set (no CI configured, or no statuses posted yet) is reported as
-	// pending so the gate keeps waiting rather than passing prematurely.
-	GetCIStatus(ctx context.Context, sha string) (string, error)
+	// GetCIStatus returns the combined CI conclusion for the head commit sha
+	// on branch: CIStatusSuccess, CIStatusFailure or CIStatusPending. It folds
+	// together GitHub Actions (and equivalent) workflow runs — which the legacy
+	// commit-status API does NOT include — and any legacy commit statuses. An
+	// empty signal set (no CI configured, or nothing posted yet) is reported as
+	// pending so the gate keeps waiting rather than passing prematurely. The
+	// branch is needed because workflow runs are queried per branch; pass "" to
+	// consult commit statuses only.
+	GetCIStatus(ctx context.Context, branch, sha string) (string, error)
+
+	// CreatePR opens a pull request from opts.Head into opts.Base with the
+	// given title, body and labels and returns its number and HTML URL.
+	// The plan flow uses it to publish the plan as a do-not-merge PR.
+	CreatePR(ctx context.Context, opts CreatePROpts) (number int, htmlURL string, err error)
+
+	// UpdatePRBody replaces an existing PR's body. The plan flow uses it
+	// on a re-run to refresh the description without opening a duplicate PR.
+	UpdatePRBody(ctx context.Context, number int, body string) error
 
 	// ListPRComments returns every general (non-review-thread) comment on
 	// the pull request identified by prNumber, in chronological order.
@@ -104,6 +117,15 @@ type Tracker interface {
 	// CreateIssue opens a new issue with the given title, body and labels.
 	// Returns the created issue (with its assigned Number and HTMLURL).
 	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
+}
+
+// CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
+type CreatePROpts struct {
+	Head   string
+	Base   string
+	Title  string
+	Body   string
+	Labels []string
 }
 
 // builders is the canonical forge backend wiring (matches forge's own).
@@ -295,25 +317,73 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 	return "", fmt.Errorf("branch %q not found", name)
 }
 
-// GetCIStatus combines every commit status on sha into a single conclusion.
-// The reduction is: any failure/error wins, then any pending, otherwise
-// (every status success) success. An empty list means CI has not posted yet,
-// reported as pending so the gate keeps waiting.
+func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {
+	pr, err := c.f.PullRequests().Create(ctx, c.owner, c.repo, forges.CreatePROpts{
+		Title:  opts.Title,
+		Body:   opts.Body,
+		Head:   opts.Head,
+		Base:   opts.Base,
+		Labels: opts.Labels,
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	return pr.Number, pr.HTMLURL, nil
+}
+
+func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) error {
+	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+		Body: &body,
+	})
+	return err
+}
+
 func (c *Client) ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error) {
 	return c.f.PullRequests().ListComments(ctx, c.owner, c.repo, prNumber)
 }
 
-func (c *Client) GetCIStatus(ctx context.Context, sha string) (string, error) {
+// GetCIStatus folds together two independent CI signal sources on the PR's head
+// commit and reduces them to one conclusion:
+//
+//   - Workflow runs (GitHub Actions and equivalent). These are the modern CI
+//     mechanism and do NOT appear in the legacy commit-status API, so a gate
+//     that only read commit statuses would wait forever on an Actions-only
+//     repo. Queried per branch; only runs whose head SHA matches are counted
+//     (older commits on the same branch are ignored), and only the latest run
+//     per workflow (re-runs supersede earlier attempts).
+//   - Legacy commit statuses (external CI, status-API integrations). Kept so
+//     repos that still post statuses continue to gate correctly. Only the
+//     latest entry per context is counted.
+//
+// The reduction is: any failure wins, then any pending, otherwise success. No
+// signals at all is reported as pending so the gate keeps waiting.
+func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, error) {
+	var verdicts []string
+
+	if branch != "" {
+		runs, err := c.f.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
+		if err != nil && !errors.Is(err, forges.ErrNotFound) {
+			return "", fmt.Errorf("list workflow runs: %w", err)
+		}
+		// Runs come back newest-first, so the first run seen per workflow is the
+		// latest attempt for this commit.
+		seen := map[string]bool{}
+		for _, run := range runs {
+			if run.SHA != sha || seen[run.Title] {
+				continue
+			}
+			seen[run.Title] = true
+			verdicts = append(verdicts, workflowRunVerdict(run.Status, run.Conclusion))
+		}
+	}
+
 	statuses, err := c.f.CommitStatuses().List(ctx, c.owner, c.repo, sha)
 	if err != nil {
 		return "", fmt.Errorf("list commit statuses: %w", err)
 	}
-	if len(statuses) == 0 {
-		return CIStatusPending, nil
-	}
-	// Multiple contexts (e.g. "ci/build", "ci/test") may post separately:
-	// keep only the latest entry per context so an earlier "pending" no
-	// longer overrides the final "success".
+	// Multiple contexts (e.g. "ci/build", "ci/test") may post separately: keep
+	// only the latest entry per context so an earlier "pending" no longer
+	// overrides the final "success".
 	latest := map[string]forges.CommitStatus{}
 	for _, s := range statuses {
 		prev, ok := latest[s.Context]
@@ -321,19 +391,64 @@ func (c *Client) GetCIStatus(ctx context.Context, sha string) (string, error) {
 			latest[s.Context] = s
 		}
 	}
-	anyPending := false
 	for _, s := range latest {
-		switch s.State {
-		case "failure", "error":
-			return CIStatusFailure, nil
-		case "pending", "running", "queued", "":
+		verdicts = append(verdicts, commitStatusVerdict(s.State))
+	}
+
+	return combineCIVerdicts(verdicts), nil
+}
+
+// workflowRunVerdict maps one workflow/pipeline run to a CI status. A run that
+// has not completed is pending; a completed run is success only when it
+// concluded success/skipped/neutral, otherwise (failure, cancelled, timed_out,
+// action_required, startup_failure, stale, …) failure.
+func workflowRunVerdict(status, conclusion string) string {
+	if status != "completed" {
+		return CIStatusPending
+	}
+	switch conclusion {
+	case "success", "skipped", "neutral":
+		return CIStatusSuccess
+	case "":
+		return CIStatusPending
+	default:
+		return CIStatusFailure
+	}
+}
+
+// commitStatusVerdict maps one legacy commit-status state to a CI status.
+func commitStatusVerdict(state string) string {
+	switch state {
+	case "failure", "error":
+		return CIStatusFailure
+	case "success":
+		return CIStatusSuccess
+	default: // pending, running, queued, "", …
+		return CIStatusPending
+	}
+}
+
+// combineCIVerdicts reduces per-check verdicts to one: any failure wins, then
+// any pending, otherwise success. No verdicts at all (no CI configured, or
+// nothing posted yet) is reported as pending so the gate keeps waiting rather
+// than advancing prematurely.
+func combineCIVerdicts(verdicts []string) string {
+	if len(verdicts) == 0 {
+		return CIStatusPending
+	}
+	anyPending := false
+	for _, v := range verdicts {
+		switch v {
+		case CIStatusFailure:
+			return CIStatusFailure
+		case CIStatusPending:
 			anyPending = true
 		}
 	}
 	if anyPending {
-		return CIStatusPending, nil
+		return CIStatusPending
 	}
-	return CIStatusSuccess, nil
+	return CIStatusSuccess
 }
 
 func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {

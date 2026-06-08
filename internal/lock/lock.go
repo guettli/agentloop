@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -29,6 +30,14 @@ type Info struct {
 	PID int `json:"pid"`
 	// Match is a substring expected in the owner's /proc/<pid>/cmdline.
 	Match string `json:"match"`
+	// Start is the owner's process start time (field 22 of /proc/<pid>/stat,
+	// in clock ticks since boot). It disambiguates a recycled PID even when the
+	// recycling process has a matching command line — notably the daemon, which
+	// always runs as PID 1 named "agentloop", so a leftover pid:1 lock from a
+	// previous (killed) daemon must not look alive to its successor. Zero (e.g.
+	// from a lockfile written before this field existed, or a per-issue lock
+	// whose owner start time was not recorded) disables the check.
+	Start uint64 `json:"start,omitempty"`
 }
 
 // Self returns the Info for the current process, matching on its executable
@@ -38,7 +47,12 @@ func Self() (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	return Info{PID: os.Getpid(), Match: filepath.Base(exe)}, nil
+	pid := os.Getpid()
+	info := Info{PID: pid, Match: filepath.Base(exe)}
+	if start, ok := ProcStarttime(pid); ok {
+		info.Start = start
+	}
+	return info, nil
 }
 
 // Live reports whether the process described by info is currently running and
@@ -51,7 +65,49 @@ func Live(info Info) bool {
 	if !ok {
 		return false
 	}
-	return strings.Contains(cmdline, info.Match)
+	if !strings.Contains(cmdline, info.Match) {
+		return false
+	}
+	// When the lock records the owner's start time, require the PID currently
+	// in use to have the same start time. A mismatch means the PID was recycled
+	// (by an unrelated process or by a later same-named process such as a
+	// restarted daemon) and the lock is stale.
+	if info.Start != 0 {
+		start, ok := ProcStarttime(info.PID)
+		if !ok || start != info.Start {
+			return false
+		}
+	}
+	return true
+}
+
+// ProcStarttime returns field 22 (starttime) of /proc/<pid>/stat, or false if
+// the process does not exist or the field cannot be parsed. Exported so
+// dispatchers (see internal/agent.LocalDispatcher) can record it alongside the
+// PID they just launched without re-implementing the /proc parsing.
+func ProcStarttime(pid int) (uint64, bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	s := string(b)
+	// Field 2 (comm) is parenthesised and may itself contain spaces and
+	// parentheses, so the space-separated fields that follow it begin after the
+	// last ')'. fields[0] is then "state" (field 3); starttime is field 22.
+	rparen := strings.LastIndexByte(s, ')')
+	if rparen < 0 {
+		return 0, false
+	}
+	fields := strings.Fields(s[rparen+1:])
+	const starttimeIndex = 22 - 3 // 0-based index among fields after comm
+	if len(fields) <= starttimeIndex {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(fields[starttimeIndex], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // procCmdline returns the command line of a running process as a space-joined

@@ -33,9 +33,12 @@ overlapping ticks even when the inner loop fires faster than a tick takes.
 ## Building the image
 
 The repo ships a Dockerfile at [`docker/Dockerfile`](docker/Dockerfile), and
-CI publishes a multi-arch (amd64/arm64) image to `ghcr.io/guettli/agentloop`
-on every version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. Use
-the published image directly (as the manifests below do), or build your own:
+CI publishes an **amd64-only** image to `ghcr.io/guettli/agentloop` on every
+version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. amd64-only
+roughly halves the publish wall-clock and therefore the time until keel rolls
+the Deployment (see "Auto-deploy with keel" below). If you need arm64, build
+your own image from `docker/Dockerfile`. Use the published image directly (as
+the manifests below do), or build your own:
 
 ```bash
 docker build -f docker/Dockerfile -t agentloop:dev .
@@ -121,8 +124,12 @@ spec:
           args:
             - |
               set -e
+              # Wait for git-sync's initial clone before the first tick,
+              # otherwise the first cycle no-ops and real work waits one
+              # full sleep interval.
+              until [ -e /loop/current ]; do sleep 1; done
               while true; do
-                agentloop --loop /loop --loop-data /data/agentloop || true
+                agentloop --loop-dir /loop --loop-data /data/agentloop || true
                 sleep 300                # 5-minute tick
               done
           volumeMounts:
@@ -198,6 +205,78 @@ docker save agentloop:dev | sudo k3s ctr images import -
 
 You should see one tick-summary line per cycle (see README "Tick summary").
 
+## Highly available (multi-replica) mode
+
+The single-replica Deployment above is the simplest configuration: one Pod
+runs both the tick loop and every agent process. For HA — where you cannot
+afford the gap between a node failure and the next reconcile tick — use
+`agentloop scheduler` instead. It:
+
+1. Joins a Lease-based leader election with its peer replicas
+   (`coordination.k8s.io/v1.Lease`, named `agentloop` by default). Only the
+   leader ticks; followers idle until the leader's Pod is replaced.
+2. Dispatches each per-issue agent run as a `batch/v1.Job` ("worker Pod"),
+   instead of forking acpx into its own process tree. The worker Pod mounts
+   the same loop-data volume the leader does and writes
+   `run-XXXX/output.json` into it; the leader's next tick reads the result.
+3. Inherits the worker's `command:` and a few `AGENTLOOP_ISSUE_*` env vars
+   from the scheduler, but everything else (image, securityContext, envFrom,
+   volumes, imagePullSecrets, resource requests) comes verbatim from a
+   `ConfigMap` template you ship alongside the Deployment.
+
+A ready-to-apply manifest lives in
+[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). Adjust the image
+reference, the loop ConfigMap, the StorageClass on the PVC and the tokens in
+the Secret, then `kubectl apply -f`.
+
+### What you need that the single-replica setup did not
+
+| Object | Why |
+|---|---|
+| `Role` + `RoleBinding` | The scheduler talks to the API server (Leases, Jobs, ConfigMaps). |
+| `Lease` (created lazily) | Mutual exclusion across replicas; the leader holds the Lease. |
+| `agentloop-job-template` `ConfigMap` | PodSpec used for every worker Job. |
+| **RWX** `loop-data` PVC | Shared between scheduler replicas and every worker Job. RWO works only for the single-replica setup. |
+| `PodDisruptionBudget(minAvailable: 1)` | Keep at least one candidate during voluntary disruptions. |
+
+### Auth handover
+
+The leader does not pass tokens through Job env or args (anyone with
+`get jobs` would then read them). Instead both leader and worker pull from
+the same `Secret` via `envFrom`:
+
+* `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
+  referenced from the scheduler Deployment **and** from the worker PodSpec
+  template. Rotating is one `kubectl apply`.
+* Agent CLI credentials (Claude/Codex/Gemini config) — mount a Secret at
+  `/home/agentloop/.config/<agent>` in the worker PodSpec template the same
+  way; acpx picks them up at startup.
+
+The agentloop binary itself acts as the git credential helper (see README
+"Clone lifecycle"), so a worker Pod running the same image at the same path
+resolves push credentials transparently.
+
+### Operational notes for HA mode
+
+* **Replicas.** The recommended setup runs two replicas: a leader and a
+  warm standby. The Lease's `LeaseDuration` (30 s by default) bounds how
+  long the cluster can be without a leader after a node loss. Tune via
+  `--lease-name` if you run multiple agentloop instances in one namespace.
+* **Worker concurrency.** The leader still enforces every prompt's
+  `concurrency:` ceiling, just by counting Jobs labelled
+  `agentloop.io/loop=<name>` rather than by counting processes on a host.
+  A prompt with `concurrency: 1` therefore caps to one worker Pod across
+  the entire cluster.
+* **Worker timeouts.** A Job inherits the prompt's `timeout` (Go duration)
+  as its `activeDeadlineSeconds`, plus a 60 s margin so agentloop's own
+  watchdog fires first.
+* **Failed leader.** When the leader Pod dies mid-tick, the new leader
+  reconciles on its first tick: it lists every running Job and treats any
+  whose issue no longer carries the matching InProcessLabel as an orphan
+  (today's behaviour, just driven by Job listings rather than `/proc`).
+* **PVC backups.** Same as the single-replica setup — back up `loop-data/`
+  as you would any stateful volume.
+
 ## Other Kubernetes distributions
 
 The manifest above is plain Kubernetes. Only two things differ between
@@ -216,6 +295,40 @@ same `loop` and `loop-data` volumes, then put a `Service` and `Ingress` in
 front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
+
+## Auto-deploy with keel
+
+A merge to `main` triggers CI to publish a new `:latest` digest to
+`ghcr.io/guettli/agentloop`. To roll the Pod onto that digest without a manual
+`kubectl rollout restart`, install [keel](https://keel.sh/) in the cluster and
+add these annotations to the agentloop `Deployment`:
+
+```yaml
+metadata:
+  name: agentloop
+  namespace: agentloop
+  annotations:
+    keel.sh/policy: force            # roll when the :latest digest changes
+    keel.sh/trigger: poll
+    keel.sh/pollSchedule: "@every 1m"
+```
+
+keel polls GHCR from inside the cluster, so no CI credentials need to leave
+the cluster. It honours the Deployment's update strategy, so `Recreate`
+(required because `loop-data` is `ReadWriteOnce`) keeps the old Pod from
+holding the PVC while the new one starts.
+
+After CI finishes a version bump, watch the new Pod come up and confirm its
+running image digest matches the freshly built `:latest`:
+
+```bash
+kubectl -n agentloop get pod -l app=agentloop -w
+kubectl -n agentloop get pod -l app=agentloop \
+  -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="agentloop")].imageID}'
+```
+
+With `@every 1m` polling, keel typically rolls within a minute of the digest
+appearing in GHCR.
 
 ## Operational notes
 
