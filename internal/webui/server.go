@@ -229,24 +229,39 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	perLoop, total, err := s.cfg.Data.Summaries(s.now())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	username, _ := s.currentUser(r)
-	s.renderPage(w, "dashboard", dashboardPage{Title: "Dashboard", User: username, Loops: loops, Lock: lock})
+	s.renderPage(w, "dashboard", dashboardPage{
+		Title:   "Dashboard",
+		User:    username,
+		Loops:   loops,
+		Lock:    lock,
+		Summary: total,
+		PerLoop: perLoop,
+	})
 }
 
 type dashboardPage struct {
-	Title string
-	User  string
-	Flash string
-	Loops []LoopView
-	Lock  GlobalLockView
+	Title   string
+	User    string
+	Flash   string
+	Loops   []LoopView
+	Lock    GlobalLockView
+	Summary SummaryView
+	PerLoop map[string]SummaryView
 }
 
 type loopPage struct {
-	Title  string
-	User   string
-	Flash  string
-	Loop   *loopHeader
-	Issues []IssueView
+	Title   string
+	User    string
+	Flash   string
+	Loop    *loopHeader
+	Issues  []IssueView
+	Summary SummaryView
 }
 
 type loopHeader struct {
@@ -278,16 +293,19 @@ func (s *Server) handleLoop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	summary := summarize(issues, ciGateByPrompt(l.Prompts), s.now())
+	summary.Total = len(issues)
 	username, _ := s.currentUser(r)
 	hdr := &loopHeader{Name: l.Name}
 	hdr.Config.RepoURL = l.Config.RepoURL
-	s.renderPage(w, "loop", loopPage{Title: l.Name, User: username, Loop: hdr, Issues: issues})
+	s.renderPage(w, "loop", loopPage{Title: l.Name, User: username, Loop: hdr, Issues: issues, Summary: summary})
 }
 
 // handleLoopIssues serves the htmx partial that refreshes the issues table.
 func (s *Server) handleLoopIssues(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if _, err := s.cfg.Data.FindLoop(name); err != nil {
+	l, err := s.cfg.Data.FindLoop(name)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -296,6 +314,8 @@ func (s *Server) handleLoopIssues(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	summary := summarize(issues, ciGateByPrompt(l.Prompts), s.now())
+	summary.Total = len(issues)
 	hdr := &loopHeader{Name: name}
 	clone, err := s.templates.Clone()
 	if err != nil {
@@ -305,7 +325,7 @@ func (s *Server) handleLoopIssues(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := clone.ExecuteTemplate(w, "issues-table", loopPage{
-		Loop: hdr, Issues: issues,
+		Loop: hdr, Issues: issues, Summary: summary,
 	}); err != nil {
 		log.Printf("webui: render issues partial: %v", err)
 	}
