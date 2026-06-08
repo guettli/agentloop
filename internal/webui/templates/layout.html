@@ -53,7 +53,7 @@ pre { font-size: 0.85rem; }
       · {{.GoVersion}}
     </span>
     <span class="ms-auto">
-      started <time datetime="{{.StartTimeRFC}}" title="{{.StartTimeRFC}}">{{.StartTimeDisplay}}</time>
+      started {{template "ago" .StartTime}}
       · up {{.UptimeDisplay}}
     </span>
     <button type="button" class="btn btn-sm btn-outline-secondary"
@@ -66,6 +66,46 @@ pre { font-size: 0.85rem; }
   </div>
 </footer>
 {{end}}
+<script>
+// Refresh <time class="relative-time"> labels and append the viewer's local
+// time to the tooltip. The server renders the relative label (e.g. "5 min
+// ago") and the UTC timestamp; this script keeps the label fresh and adds
+// the timezone-specific line that the server cannot know.
+(function () {
+  function rel(ms) {
+    if (ms < 0) ms = -ms;
+    var s = Math.floor(ms / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) { var m = Math.floor(s / 60); return m + ' min ago'; }
+    if (s < 86400) { var h = Math.floor(s / 3600); return h + ' h ago'; }
+    if (s < 172800) return 'yesterday';
+    if (s < 604800) return Math.floor(s / 86400) + ' days ago';
+    if (s < 2592000) {
+      var w = Math.floor(s / 604800);
+      return w === 1 ? '1 week ago' : w + ' weeks ago';
+    }
+    return new Date(Date.now() - ms).toISOString().slice(0, 10);
+  }
+  function update() {
+    var now = Date.now();
+    document.querySelectorAll('time.relative-time').forEach(function (el) {
+      var dt = el.getAttribute('datetime');
+      if (!dt) return;
+      var t = Date.parse(dt);
+      if (isNaN(t)) return;
+      el.textContent = rel(now - t);
+      var utc = el.dataset.utc || '';
+      try {
+        var local = new Date(t).toLocaleString();
+        el.title = utc ? utc + '\nLocal: ' + local : local;
+      } catch (e) { /* leave server-rendered title */ }
+    });
+  }
+  document.addEventListener('DOMContentLoaded', update);
+  document.body.addEventListener('htmx:afterSwap', update);
+  setInterval(update, 30000);
+})();
+</script>
 </body>
 </html>
 {{end}}
