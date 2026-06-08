@@ -49,6 +49,12 @@ type IssueView struct {
 	RateLimitCount  int
 	RateLimitMax    int
 	RateLimitWindow time.Duration
+
+	// HasSession is true when the per-issue meta store still carries the acpx
+	// session key. The loop runner deletes it only on terminal cleanup, so a
+	// successful run with a lingering session is the signal that the issue is
+	// being held in a CI-gate or awaiting another async transition.
+	HasSession bool
 }
 
 // IssueDetail extends IssueView with the full list of runs (for the per-issue
@@ -71,6 +77,167 @@ type GlobalLockView struct {
 	Live  bool
 	PID   int
 	Match string
+}
+
+// IssuePhase is the bucket an issue falls into for the dashboard summary
+// strip. Each issue is classified into exactly one phase per tick.
+type IssuePhase int
+
+const (
+	// PhaseIdle covers issues with no runs, or whose last activity is older
+	// than the 24h reporting window with no current lock or session — they do
+	// not contribute to any visible counter on the summary strip.
+	PhaseIdle IssuePhase = iota
+	// PhaseRunning is set when a live agent owns the issue lock.
+	PhaseRunning
+	// PhaseStale is set when the lock file is present but its owner process
+	// is gone (the daemon will reconcile this on its next tick).
+	PhaseStale
+	// PhaseAwaitingCI is set when the latest run succeeded and the prompt
+	// declares a CIGateLabel and the acpx session is still present — i.e. the
+	// loop is waiting for the open PR's CI to land.
+	PhaseAwaitingCI
+	// PhaseFailed24h is set when the issue's latest run ended in a failure
+	// (error message, classified error or a truncated/crashed stream) within
+	// the last 24 hours.
+	PhaseFailed24h
+	// PhaseDone is set when the issue's latest run succeeded and no
+	// CI-gate hold is in effect.
+	PhaseDone
+)
+
+// summaryWindow is the lookback used for "failed in the last 24h". Kept as a
+// constant rather than a parameter because the dashboard strip is the only
+// caller and the issue description (#137) names the window explicitly.
+const summaryWindow = 24 * time.Hour
+
+// SummaryView is the per-loop (and aggregated) bucket counts shown in the
+// dashboard summary strip. Each issue contributes to Total plus exactly one of
+// the four visible counters (Running, AwaitingCI, Failed24h, Done) — or to
+// none of them if it is idle.
+type SummaryView struct {
+	Total      int
+	Running    int
+	StaleLocks int
+	AwaitingCI int
+	Failed24h  int
+	Done       int
+}
+
+// Health classifies the summary into a traffic-light state used to colour the
+// strip. Red wins over amber, amber wins over green so a single failure is
+// never hidden by a wall of successes. An empty summary (no issues) is green.
+func (s SummaryView) Health() string {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return "red"
+	}
+	if s.Running > 0 || s.AwaitingCI > 0 {
+		return "amber"
+	}
+	return "green"
+}
+
+// Summaries walks every loop's issues directory once and returns the per-loop
+// summary keyed by loop name plus the aggregated total. A loop that fails to
+// load is skipped silently so one bad config never blanks the dashboard — the
+// loops list, rendered alongside, already flags the broken loop.
+func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, error) {
+	loops, err := d.Loops()
+	if err != nil {
+		return nil, SummaryView{}, err
+	}
+	perLoop := make(map[string]SummaryView, len(loops))
+	var total SummaryView
+	for _, lv := range loops {
+		l, err := d.FindLoop(lv.Name)
+		if err != nil {
+			// A broken loop is shown in the loops list; the strip just
+			// reports zero for it so the dashboard stays readable.
+			perLoop[lv.Name] = SummaryView{}
+			continue
+		}
+		issues, err := d.Issues(lv.Name, now)
+		if err != nil {
+			return nil, SummaryView{}, err
+		}
+		s := summarize(issues, ciGateByPrompt(l.Prompts), now)
+		s.Total = len(issues)
+		perLoop[lv.Name] = s
+		total.Total += s.Total
+		total.Running += s.Running
+		total.StaleLocks += s.StaleLocks
+		total.AwaitingCI += s.AwaitingCI
+		total.Failed24h += s.Failed24h
+		total.Done += s.Done
+	}
+	return perLoop, total, nil
+}
+
+// summarize aggregates a slice of IssueView into one SummaryView. Total is not
+// set here so callers can pre-populate it (the caller already knows len(issues)
+// and the per-loop path treats issues that are skipped for classification as
+// still part of the total).
+func summarize(issues []IssueView, ciGates map[string]string, now time.Time) SummaryView {
+	var s SummaryView
+	for _, iv := range issues {
+		switch classify(iv, ciGates[iv.Prompt], now) {
+		case PhaseRunning:
+			s.Running++
+		case PhaseStale:
+			s.StaleLocks++
+		case PhaseAwaitingCI:
+			s.AwaitingCI++
+		case PhaseFailed24h:
+			s.Failed24h++
+		case PhaseDone:
+			s.Done++
+		}
+	}
+	return s
+}
+
+// classify buckets one issue into a single IssuePhase. ciGateLabel is the
+// CIGateLabel declared by the prompt that last ran this issue, or "" when the
+// prompt is unknown or the prompt does not gate on CI. The order of checks
+// mirrors the loop runner's own precedence: a live lock dominates everything,
+// a stale lock is the next most urgent signal, and only then are terminal run
+// outcomes considered.
+func classify(iv IssueView, ciGateLabel string, now time.Time) IssuePhase {
+	if iv.HasLock && iv.LockLive {
+		return PhaseRunning
+	}
+	if iv.HasLock && !iv.LockLive {
+		return PhaseStale
+	}
+	if iv.Result == nil {
+		return PhaseIdle
+	}
+	if iv.Result.Success {
+		// A successful run that still has a session and whose prompt holds
+		// the output in a CI gate is waiting for CI — the loop runner only
+		// clears the session key on terminal cleanup.
+		if ciGateLabel != "" && iv.HasSession {
+			return PhaseAwaitingCI
+		}
+		return PhaseDone
+	}
+	// Failures only count toward the 24h window: an old failure that has
+	// since been reclassified to NeedSupervisor is not actionable here and
+	// would otherwise drown out fresh signal.
+	if iv.HasLatestRun && now.Sub(iv.LatestRunStart) <= summaryWindow {
+		return PhaseFailed24h
+	}
+	return PhaseIdle
+}
+
+// ciGateByPrompt indexes a loop's prompts by name → CIGateLabel. Prompts that
+// do not declare a gate map to "" so the classifier can do a plain map lookup.
+func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
+	m := make(map[string]string, len(prompts))
+	for _, p := range prompts {
+		m[p.Name] = p.CIGateLabel
+	}
+	return m
 }
 
 // Data is the read-only view of a running agentloop installation.
@@ -238,6 +405,9 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	store := meta.New(metaDir)
 	if prompt, ok, err := store.Get("prompt"); err == nil && ok {
 		v.Prompt = strings.TrimSpace(prompt)
+	}
+	if _, ok, err := store.Get("session"); err == nil && ok {
+		v.HasSession = true
 	}
 	if runDir, ok, err := store.LatestRunDir(); err == nil && ok {
 		v.LatestRun = filepath.Base(runDir)
