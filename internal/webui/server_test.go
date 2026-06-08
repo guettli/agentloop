@@ -113,6 +113,9 @@ func TestDashboardAfterLoginShowsLoops(t *testing.T) {
 		// and the four named buckets are always present.
 		"summary-strip-green", "All loops",
 		"running", "awaiting CI", "failed (24h)", "done",
+		// per-loop status badge (issue #145): a loop with no issues at all
+		// has no runs so its Badge falls through to "stale".
+		`class="loop-badge loop-badge-stale"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/: missing %q in body:\n%s", want, body)
@@ -145,10 +148,47 @@ func TestDashboardSummaryRedOnFailure(t *testing.T) {
 		t.Fatalf("/: status %d", w.Code)
 	}
 	body := w.Body.String()
-	for _, want := range []string{"summary-strip-red", "1</span> failed (24h)"} {
+	for _, want := range []string{
+		"summary-strip-red", "1</span> failed (24h)",
+		// per-loop status badge (issue #145): a fresh failure flips the loop
+		// badge to "failing" with the failure count.
+		`class="loop-badge loop-badge-failing"`,
+	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/: missing %q in body:\n%s", want, body)
 		}
+	}
+}
+
+// TestDashboardLoopBadgeIdleAfterSuccess seeds a fresh successful run and
+// asserts the per-loop badge (#145) flips to "idle" rather than staying
+// "stale" or jumping to "failing".
+func TestDashboardLoopBadgeIdleAfterSuccess(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeIssue(t, dataDir, "demo", 11, issueFixture{
+		prompt:    "plan",
+		runStart:  s.now().Add(-30 * time.Minute),
+		runOutput: `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n",
+	})
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `class="loop-badge loop-badge-idle"`) {
+		t.Errorf("/: missing idle loop badge in body:\n%s", body)
+	}
+	if strings.Contains(body, `class="loop-badge loop-badge-stale"`) {
+		t.Errorf("/: did not expect a stale badge alongside a fresh idle run; body:\n%s", body)
 	}
 }
 

@@ -126,6 +126,11 @@ const (
 // caller and the issue description (#137) names the window explicitly.
 const summaryWindow = 24 * time.Hour
 
+// stalenessWindow is the "no activity for a long time" threshold for the
+// per-loop status badge (#145): a loop with its latest run older than this
+// (or with no runs at all) shows up as grey.
+const stalenessWindow = 7 * 24 * time.Hour
+
 // SummaryView is the per-loop (and aggregated) bucket counts shown in the
 // dashboard summary strip. Each issue contributes to Total plus exactly one of
 // the four visible counters (Running, AwaitingCI, Failed24h, Done) — or to
@@ -137,6 +142,12 @@ type SummaryView struct {
 	AwaitingCI int
 	Failed24h  int
 	Done       int
+
+	// LatestRunStart is the most recent run start across all issues in the
+	// loop (or the zero value when no runs exist). Powers the "stale" branch
+	// of Badge — a loop with no recent activity stands out in grey so the
+	// dashboard makes it easy to spot loops the cron has stopped feeding.
+	LatestRunStart time.Time
 }
 
 // Health classifies the summary into a traffic-light state used to colour the
@@ -150,6 +161,38 @@ func (s SummaryView) Health() string {
 		return "amber"
 	}
 	return "green"
+}
+
+// LoopBadge is the single-status badge shown next to a loop on the dashboard
+// (#145). It collapses the per-loop SummaryView into one of four colours so
+// the user can scan the dashboard and click only into loops that need
+// attention, instead of clicking into every loop to find out.
+type LoopBadge struct {
+	// Kind is one of "failing", "active", "idle", "stale". The template maps
+	// it to a CSS class (loop-badge-<kind>) and a human label.
+	Kind string
+
+	// Count is the headline number that drove the colour: failing issues for
+	// red, live agents for blue, healthy issues for green. Zero for stale.
+	Count int
+}
+
+// Badge picks the dominant per-loop status from the summary, with precedence
+// failing > active > idle > stale so the dashboard never hides a fresh
+// failure behind a running agent or a long history of success. "stale" means
+// no run in the last 7 days (or no runs at all) — those loops likely need a
+// human nudge.
+func (s SummaryView) Badge(now time.Time) LoopBadge {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return LoopBadge{Kind: "failing", Count: s.Failed24h + s.StaleLocks}
+	}
+	if s.Running > 0 {
+		return LoopBadge{Kind: "active", Count: s.Running}
+	}
+	if !s.LatestRunStart.IsZero() && now.Sub(s.LatestRunStart) <= stalenessWindow {
+		return LoopBadge{Kind: "idle", Count: s.AwaitingCI + s.Done}
+	}
+	return LoopBadge{Kind: "stale", Count: 0}
 }
 
 // Summaries walks every loop's issues directory once and returns the per-loop
@@ -184,6 +227,9 @@ func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, er
 		total.AwaitingCI += s.AwaitingCI
 		total.Failed24h += s.Failed24h
 		total.Done += s.Done
+		if s.LatestRunStart.After(total.LatestRunStart) {
+			total.LatestRunStart = s.LatestRunStart
+		}
 	}
 	return perLoop, total, nil
 }
@@ -206,6 +252,9 @@ func summarize(issues []IssueView, ciGates map[string]string, now time.Time) Sum
 			s.Failed24h++
 		case PhaseDone:
 			s.Done++
+		}
+		if iv.HasLatestRun && iv.LatestRunStart.After(s.LatestRunStart) {
+			s.LatestRunStart = iv.LatestRunStart
 		}
 	}
 	return s
