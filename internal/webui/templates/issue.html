@@ -34,50 +34,77 @@
   </div>
 {{else}}
 <div class="accordion" id="runs">
-  {{range $i, $run := .Detail.Runs}}
-  <div class="accordion-item">
-    <h2 class="accordion-header">
-      <button class="accordion-button {{if $i}}collapsed{{end}}" type="button"
-              data-bs-toggle="collapse" data-bs-target="#run-{{$i}}">
-        <span class="me-3">{{$run.Name}}</span>
-        <small class="text-muted me-3">{{template "ago" $run.Start}}</small>
-        {{if $run.Result}}
-          {{if $run.Result.Success}}
-            <span class="badge text-bg-success">success</span>
-          {{else}}
-            <span class="badge text-bg-danger">incomplete</span>
-          {{end}}
-        {{else}}<span class="badge text-bg-secondary">no output</span>{{end}}
-      </button>
-    </h2>
-    <div id="run-{{$i}}" class="accordion-collapse collapse {{if not $i}}show{{end}}">
-      <div class="accordion-body">
-        {{if $run.Result}}
-          <dl class="row mb-0">
-            <dt class="col-sm-3">Stop reason</dt>
-            <dd class="col-sm-9">{{or $run.Result.StopReason "—"}}</dd>
-
-            <dt class="col-sm-3">Route</dt>
-            <dd class="col-sm-9">{{or $run.Result.Route "—"}}</dd>
-
-            {{if $run.Result.ErrorMessage}}
-              <dt class="col-sm-3">Error</dt>
-              <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.ErrorMessage}}</pre></dd>
-            {{end}}
-
-            {{if $run.Result.Text}}
-              <dt class="col-sm-3">Final message</dt>
-              <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.Text}}</pre></dd>
-            {{end}}
-          </dl>
-        {{else}}
-          <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
-        {{end}}
-      </div>
-    </div>
-  </div>
+  {{range .Detail.Runs}}
+    {{template "run-item" .}}
   {{end}}
 </div>
+<div id="older-runs"></div>
+{{$shown := len .Detail.Runs}}
+{{if gt .Detail.TotalRuns $shown}}
+  <button id="show-older-runs" type="button" class="btn btn-outline-secondary mt-3"
+          hx-get="/loop/{{.LoopName}}/issue/{{.Detail.Number}}/runs?offset={{$shown}}"
+          hx-target="#older-runs" hx-swap="beforeend">
+    Show older runs ({{sub .Detail.TotalRuns $shown}} more)
+  </button>
+{{end}}
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+{{end}}
+{{end}}
+
+{{define "run-item"}}
+<div class="accordion-item">
+  <h2 class="accordion-header">
+    <button class="accordion-button {{if not .Expanded}}collapsed{{end}}" type="button"
+            data-bs-toggle="collapse" data-bs-target="#{{.ID}}">
+      <span class="me-3">{{.Name}}</span>
+      <small class="text-muted me-3">{{template "ago" .Start}}</small>
+      {{if .Result}}
+        {{if .Result.Success}}
+          <span class="badge text-bg-success">success</span>
+        {{else}}
+          <span class="badge text-bg-danger">incomplete</span>
+        {{end}}
+      {{else}}<span class="badge text-bg-secondary">no output</span>{{end}}
+    </button>
+  </h2>
+  <div id="{{.ID}}" class="accordion-collapse collapse {{if .Expanded}}show{{end}}">
+    <div class="accordion-body">
+      {{if .Result}}
+        <dl class="row mb-0">
+          <dt class="col-sm-3">Stop reason</dt>
+          <dd class="col-sm-9">{{or .Result.StopReason "—"}}</dd>
+
+          <dt class="col-sm-3">Route</dt>
+          <dd class="col-sm-9">{{or .Result.Route "—"}}</dd>
+
+          {{if .Result.ErrorMessage}}
+            <dt class="col-sm-3">Error</dt>
+            <dd class="col-sm-9"><pre class="bg-light p-2">{{.Result.ErrorMessage}}</pre></dd>
+          {{end}}
+
+          {{if .Result.Text}}
+            <dt class="col-sm-3">Final message</dt>
+            <dd class="col-sm-9"><pre class="bg-light p-2">{{.Result.Text}}</pre></dd>
+          {{end}}
+        </dl>
+      {{else}}
+        <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+      {{end}}
+    </div>
+  </div>
+</div>
+{{end}}
+
+{{define "runs-batch"}}
+{{range .Runs}}{{template "run-item" .}}{{end}}
+{{if gt .Remaining 0}}
+<button id="show-older-runs" type="button" class="btn btn-outline-secondary mt-3"
+        hx-swap-oob="true"
+        hx-get="/loop/{{.LoopName}}/issue/{{.Number}}/runs?offset={{.NextOffset}}"
+        hx-target="#older-runs" hx-swap="beforeend">
+  Show older runs ({{.Remaining}} more)
+</button>
+{{else}}
+<span id="show-older-runs" hx-swap-oob="true"></span>
 {{end}}
 {{end}}
