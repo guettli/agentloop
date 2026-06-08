@@ -75,7 +75,14 @@ func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content
 		{
 			"-c", "user.email=agentloop@invalid",
 			"-c", "user.name=agentloop",
-			"commit", "--allow-empty", "-m", message,
+			// --no-verify skips the target project's pre-commit hooks.
+			// The clone has the project's hooks installed (ActivatePreCommit)
+			// so the *agent's* code commits run the same checks a developer
+			// sees. This plan commit only writes the review-only ISSUE-N.md
+			// artifact, which has nothing to do with the project's code
+			// quality — running its hooks (e.g. a Dagger-based lint that can't
+			// start its engine in the pod) would wrongly block the plan flow.
+			"commit", "--no-verify", "--allow-empty", "-m", message,
 		},
 		{"push", "--force", "origin", branch},
 	}
