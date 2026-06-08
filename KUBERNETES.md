@@ -296,6 +296,16 @@ front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
 
+## Webhooks in scheduler mode
+
+Forge webhooks (README "Webhooks") wake the tick loop on the `daemon`
+sub-command, which owns the HTTP server. The `scheduler` sub-command used in
+this Kubernetes setup does *not* receive webhooks today — only the
+leader-elected Pod owns the on-disk state, so a Service routing webhooks to
+any replica is not currently safe. Until that is wired, drop the default
+`--interval=1h` back down to `--interval=5m` if you need the historical
+"tick every 5 minutes" responsiveness in-cluster.
+
 ## Auto-deploy with keel
 
 A merge to `main` triggers CI to publish a new `:latest` digest to
