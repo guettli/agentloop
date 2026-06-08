@@ -16,6 +16,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -97,10 +98,13 @@ func New(cfg Config) (*Server, error) {
 	// {{with build}}…{{end}} so every page shows the same info without each
 	// handler having to thread it through its page struct.
 	tmpl, err := template.New("").Funcs(template.FuncMap{
-		"build":    s.buildView,
-		"relTime":  s.relTime,
-		"utcStamp": utcStamp,
-		"isoStamp": isoStamp,
+		"build":        s.buildView,
+		"relTime":      s.relTime,
+		"utcStamp":     utcStamp,
+		"isoStamp":     isoStamp,
+		"entryBadge":   entryBadge,
+		"entryLabel":   entryLabel,
+		"entryPreview": entryPreview,
 	}).ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse templates: %w", err)
@@ -217,11 +221,84 @@ func isoStamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// entryBadge picks the Bootstrap badge colour for a transcript entry kind.
+func entryBadge(kind string) string {
+	switch kind {
+	case agent.EntryAgentMessage:
+		return "primary"
+	case agent.EntryAgentThought:
+		return "info"
+	case agent.EntryUserMessage:
+		return "secondary"
+	case agent.EntryToolCall:
+		return "dark"
+	case agent.EntryError:
+		return "danger"
+	case agent.EntryResult:
+		return "success"
+	}
+	return "secondary"
+}
+
+// entryLabel is the short human label shown inside the badge for each kind.
+func entryLabel(kind string) string {
+	switch kind {
+	case agent.EntryAgentMessage:
+		return "message"
+	case agent.EntryAgentThought:
+		return "thought"
+	case agent.EntryUserMessage:
+		return "user"
+	case agent.EntryToolCall:
+		return "tool"
+	case agent.EntryError:
+		return "error"
+	case agent.EntryResult:
+		return "result"
+	}
+	return kind
+}
+
+// entryPreview is the single-line summary shown in an entry's collapsed header
+// so a 200-entry transcript is still scannable without opening every row.
+func entryPreview(e agent.Entry) string {
+	if e.Title != "" {
+		return truncatePreview(e.Title)
+	}
+	if e.Text != "" {
+		return truncatePreview(firstLine(e.Text))
+	}
+	if e.Output != "" {
+		return truncatePreview(firstLine(e.Output))
+	}
+	if e.Input != "" {
+		return truncatePreview(firstLine(e.Input))
+	}
+	return ""
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func truncatePreview(s string) string {
+	const max = 120
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.requireAuth(s.handleDashboard))
 	s.mux.HandleFunc("GET /loop/{name}", s.requireAuth(s.handleLoop))
 	s.mux.HandleFunc("GET /loop/{name}/issues", s.requireAuth(s.handleLoopIssues))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}", s.requireAuth(s.handleIssue))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}", s.requireAuth(s.handleRun))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}/raw/{file}", s.requireAuth(s.handleRunRaw))
 
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)
 	s.mux.HandleFunc("GET /register", s.handleRegisterPage)
@@ -350,6 +427,15 @@ type issuePage struct {
 	Detail   *IssueDetail
 }
 
+type runPage struct {
+	Title    string
+	User     string
+	Flash    string
+	LoopName string
+	IssueNum int
+	Run      *RunDetail
+}
+
 func (s *Server) handleLoop(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	l, err := s.cfg.Data.FindLoop(name)
@@ -424,6 +510,54 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "issue", issuePage{
 		Title: fmt.Sprintf("Issue #%d", n), User: username, LoopName: name, Detail: detail,
 	})
+}
+
+func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	runName := r.PathValue("run")
+	rd, err := s.cfg.Data.Run(name, n, runName)
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	username, _ := s.currentUser(r)
+	s.renderPage(w, "run", runPage{
+		Title:    fmt.Sprintf("Run %s", rd.Name),
+		User:     username,
+		LoopName: name,
+		IssueNum: n,
+		Run:      rd,
+	})
+}
+
+func (s *Server) handleRunRaw(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := s.cfg.Data.RunFile(name, n, r.PathValue("run"), r.PathValue("file"))
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
