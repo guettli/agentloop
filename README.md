@@ -680,6 +680,41 @@ rate-limit accounting stays exact after a prune.
 The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
 pair), so the limit is enforced even though cron starts a fresh process on every tick.
 
+# Dependencies between issues
+
+Sometimes issue B should not be picked up until issue A is finished — for example, planning
+"virtual folders" only makes sense after the PR for "refactor the search view" has been merged.
+Declare the dependency directly in issue B's body:
+
+```
+Depends on #123
+```
+
+Variations all work:
+
+- Explicit colon: `Depends on: #123`
+- Multiple refs on one line: `Depends on #123, #456`
+- Multiple declarations on separate lines.
+- Case-insensitive (`depends on`, `DEPENDS ON`).
+- Only lines that *start* with the keyword count, so casual prose like
+  "this depends on what we discussed in #123" is ignored.
+
+When agentloop considers issue B for an `InputLabel`, it parses these
+declarations and fetches each referenced issue:
+
+- Any referenced issue that is still **open** → issue B keeps its `InputLabel`
+  and is re-checked on the next tick.
+- A referenced issue that is **closed** → that dependency is met. Most forges
+  auto-close the issue when its linked PR is merged (via "Closes #N" in the PR
+  body), which matches the user's "after PR was merged" intent.
+- A referenced issue that cannot be found (typo, deleted) → issue B keeps
+  waiting. Silently proceeding on a bad ref would defeat the safety the user
+  asked for.
+
+A self-reference (`Depends on #B` in issue B) is ignored so a typo cannot wedge
+the issue forever. The tick summary gains a `waiting=<n>` counter for issues
+skipped this tick because of an unmet dependency.
+
 # Failure handling
 
 If an agent fails (crashes early, errors, or produces unusable output), remove its `loop/*` label
@@ -902,6 +937,7 @@ Keys:
 - `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
+- `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
 - `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
 
 ## Inspecting state: `agentloop status`

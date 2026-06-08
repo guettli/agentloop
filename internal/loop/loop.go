@@ -1755,6 +1755,15 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		if !ok {
 			continue
 		}
+		unmet, err := r.unmetDependencies(ctx, issue)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
+			continue
+		}
+		if len(unmet) > 0 {
+			r.stats.waiting++
+			continue
+		}
 		if err := r.startOne(ctx, p, issue); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
