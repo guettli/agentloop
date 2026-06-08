@@ -49,7 +49,7 @@ func Self() (Info, error) {
 	}
 	pid := os.Getpid()
 	info := Info{PID: pid, Match: filepath.Base(exe)}
-	if start, ok := procStarttime(pid); ok {
+	if start, ok := ProcStarttime(pid); ok {
 		info.Start = start
 	}
 	return info, nil
@@ -73,7 +73,7 @@ func Live(info Info) bool {
 	// (by an unrelated process or by a later same-named process such as a
 	// restarted daemon) and the lock is stale.
 	if info.Start != 0 {
-		start, ok := procStarttime(info.PID)
+		start, ok := ProcStarttime(info.PID)
 		if !ok || start != info.Start {
 			return false
 		}
@@ -81,9 +81,11 @@ func Live(info Info) bool {
 	return true
 }
 
-// procStarttime returns field 22 (starttime) of /proc/<pid>/stat, or false if
-// the process does not exist or the field cannot be parsed.
-func procStarttime(pid int) (uint64, bool) {
+// ProcStarttime returns field 22 (starttime) of /proc/<pid>/stat, or false if
+// the process does not exist or the field cannot be parsed. Exported so
+// dispatchers (see internal/agent.LocalDispatcher) can record it alongside the
+// PID they just launched without re-implementing the /proc parsing.
+func ProcStarttime(pid int) (uint64, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return 0, false

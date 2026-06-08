@@ -13,10 +13,10 @@ import (
 	"github.com/guettli/agentloop/internal/auth"
 )
 
-// newCronCmd implements: agentloop cron [--loop dir] [--loop-data dir] [--log file]
+// newCronCmd implements: agentloop cron [--loop-dir dir] [--loop-data dir] [--log file]
 //
-// Unlike the other subcommands, cron's --loop defaults to the empty string so
-// runCron can fall back to <binary-dir>/loop — the path cron's stripped
+// Unlike the other subcommands, cron's --loop-dir defaults to the empty string
+// so runCron can fall back to <binary-dir>/loop — the path cron's stripped
 // environment knows nothing about.
 func newCronCmd() *cobra.Command {
 	var loopFlag, dataFlag, logFlag string
@@ -36,7 +36,7 @@ func newCronCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&loopFlag, "loop", "", "loop config dir (default: <binary-dir>/loop)")
+	cmd.Flags().StringVar(&loopFlag, "loop-dir", "", "loop config dir (default: <binary-dir>/loop)")
 	cmd.Flags().StringVar(&dataFlag, "loop-data", "", "loop data dir (default: "+dataDirFlagHelp+")")
 	cmd.Flags().StringVar(&logFlag, "log", "", "log file (default: $HOME/.sharedinbox-agent-logs/agentloop-cron.log)")
 	return cmd

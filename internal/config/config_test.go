@@ -228,6 +228,74 @@ supervisorNotifyURLs:
 	}
 }
 
+func TestIdleAlertWindowDefault(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.IdleAlertWindow != DefaultIdleAlertWindow {
+		t.Errorf("IdleAlertWindow = %s, want %s", c.IdleAlertWindow, DefaultIdleAlertWindow)
+	}
+}
+
+func TestIdleAlertWindowOverride(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+idleAlertWindow: 30m
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.IdleAlertWindow != 30*time.Minute {
+		t.Errorf("IdleAlertWindow = %s, want 30m", c.IdleAlertWindow)
+	}
+}
+
+func TestIdleAlertWindowZeroDisables(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+idleAlertWindow: 0s
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.IdleAlertWindow != 0 {
+		t.Errorf("IdleAlertWindow = %s, want 0 (disabled)", c.IdleAlertWindow)
+	}
+}
+
+func TestIdleAlertWindowNegativeFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+idleAlertWindow: -5m
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "idleAlertWindow") {
+		t.Fatalf("expected idleAlertWindow validation error, got: %v", err)
+	}
+}
+
+func TestIdleAlertWindowUnparseableFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+idleAlertWindow: not-a-duration
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "idleAlertWindow") {
+		t.Fatalf("expected idleAlertWindow parse error, got: %v", err)
+	}
+}
+
 func TestEmptyUsernameFails(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop

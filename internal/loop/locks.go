@@ -95,7 +95,7 @@ func (r *Runner) listLiveLocks() ([]liveLock, error) {
 		if !ok {
 			continue
 		}
-		info, live, err := lock.IsHeldLive(r.lockPath(n))
+		info, live, err := r.isHeldLive(r.lockPath(n))
 		if err != nil {
 			return nil, err
 		}

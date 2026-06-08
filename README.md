@@ -53,6 +53,10 @@ loop/REPO-NAME/config.yaml:
   carrying `NeedSupervisor` for the first time (set by agentloop itself OR by a
   human), each URL is delivered a one-line "issue #N needs supervisor"
   notification. See "Supervisor notifications" below.
+- `idleAlertWindow` (Go duration, default `6h`). The "pushme" idle warning:
+  when no agent has been started across this loop for at least the window, a
+  brief notification fans out through `supervisorNotifyURLs`. On by default;
+  set to `0` to disable. See "Idle alert (pushme)" below.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
@@ -755,6 +759,38 @@ Behaviour, per tick (after every prompt has been processed):
 The notification body names the issue number, title and URL. The tick summary
 gains a `supervisor_notified=<n>` counter for greppability.
 
+# Idle alert ("pushme")
+
+A paid Claude/Anthropic subscription is a sunk cost: if the loop sits idle for
+hours nobody is using the tokens that were already paid for. The "pushme" idle
+alert warns the operator when no agent has been launched across the loop for a
+configurable window — so a labelled-but-stuck issue, an empty input queue, or a
+broken token gets surfaced instead of going quiet.
+
+Configure with `idleAlertWindow` in `loop/REPO-NAME/config.yaml` (Go duration,
+default `6h`, set to `0` to disable). The feature is on by default. Delivery
+reuses `supervisorNotifyURLs`, so no second channel needs to be configured;
+when that list is empty the idle alert is a no-op.
+
+Per tick:
+
+- The runner records the most recent agent start in
+  `loop-data/REPO-NAME/idle.json` (a sibling of `issues/`, untouched by clone
+  cleanup). The first tick after install seeds the timestamp instead of
+  alerting immediately.
+- If at least one agent was started this tick the timestamp is bumped and any
+  previous "alerted" marker is cleared.
+- Otherwise, if the silence is `>= idleAlertWindow`, one brief notification is
+  fanned out through `supervisorNotifyURLs`. The notification body names the
+  loop, how long it has been idle, and what carried each input label this tick
+  so the operator can tell "no work labelled" from "agent is blocked".
+- The same window doubles as the re-alert dedup interval: once an alert goes
+  out, a continued silence only re-notifies after another full window. A
+  transient notification failure is not deduped — the next tick retries.
+
+The tick summary line gains `idle_alerted=<0|1>` so a hung loop is also
+greppable in `cron.log`.
+
 # How to create the labels in the forge?
 
 agentloop creates the required issue labels in the forge if they are missing: each prompt's
@@ -854,7 +890,7 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 * * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
 ```
 
-`--loop` defaults to `./loop`. `--loop-data` defaults to
+`--loop-dir` defaults to `./loop`. `--loop-data` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`, where `<name>` is the
 absolute parent directory of the loop dir with the `$HOME` prefix stripped and
 remaining slashes replaced by underscores. Example: a loop at
@@ -902,6 +938,7 @@ Keys:
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 - `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
+- `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
 
 ## Inspecting state: `agentloop status`
 
@@ -961,7 +998,7 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`--loop` and `--loop-data` default the same way as the cron command (see
+`--loop-dir` and `--loop-data` default the same way as the cron command (see
 "Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the loop
 dir's parent when not given explicitly.
 
@@ -973,8 +1010,8 @@ dir's parent when not given explicitly.
 | `--rp-id`     | `localhost`           | WebAuthn Relying Party ID (effective domain, no scheme)     |
 | `--rp-name`   | `AgentLoop`           | Shown by the platform's passkey UI                          |
 | `--origins`   | derived from `--addr` | Comma-separated list of allowed browser origins             |
-| `--loop`      | `loop`                | Config directory                                            |
-| `--loop-data` | derived from `--loop` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
+| `--loop-dir`  | `loop`                    | Config directory                                            |
+| `--loop-data` | derived from `--loop-dir` | Runtime data directory (`$XDG_CACHE_HOME/agentloop/<name>`) |
 
 For anything other than localhost, run the server behind a TLS-terminating
 reverse proxy: WebAuthn refuses non-HTTPS origins (other than `localhost`).

@@ -1,0 +1,208 @@
+// Package k8s provides the minimum Kubernetes API surface agentloop needs to
+// run highly available inside a cluster: in-pod detection, a Lease-based
+// leader election (so multiple replicas can run and only one ticks), and a
+// batch/v1.Job dispatcher (so each per-issue agent runs in its own worker pod
+// instead of as a detached subprocess of the leader).
+//
+// We talk to the API server directly over HTTPS to keep agentloop dependency-
+// light: the binary already vendors a forge SDK and a notification SDK, and
+// pulling in k8s.io/client-go would inflate the image and the dependency tree
+// considerably for the handful of REST calls we make. The two resources we
+// actually use (Lease, Job) are stable APIs with simple JSON shapes.
+//
+// Detection (InCluster) keys off KUBERNETES_SERVICE_HOST: the kubelet always
+// injects it into every Pod's environment. Outside a cluster every call returns
+// an explicit error so callers can fall back to the local-process behaviour.
+package k8s
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// serviceAccountPath is the directory the kubelet mounts the in-pod service
+// account token and CA certificate into. The paths inside it are documented in
+// the Kubernetes API access reference and are stable across cluster vendors.
+const serviceAccountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// httpTimeout bounds individual REST calls. The leader-election loop runs many
+// short requests in tight succession, so a long timeout would mask a wedged API
+// server for too long.
+const httpTimeout = 10 * time.Second
+
+// InCluster reports whether this process is running inside a Kubernetes Pod.
+// It checks KUBERNETES_SERVICE_HOST, which the kubelet always populates and
+// which is therefore the canonical "are we in a cluster" signal.
+func InCluster() bool {
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+}
+
+// Client is a tiny REST client for the Kubernetes API server. It is safe for
+// concurrent use.
+type Client struct {
+	// BaseURL is the API server, e.g. "https://kubernetes.default.svc:443".
+	BaseURL string
+	// Token is the bearer token sent on every request.
+	Token string
+	// Namespace is the namespace the in-cluster service account is bound to,
+	// used as the default for namespaced requests when the caller passes "".
+	Namespace string
+	// HTTPClient is the underlying HTTP client; tests may replace it.
+	HTTPClient *http.Client
+}
+
+// NewInClusterClient returns a Client configured from the in-pod service
+// account: the token and CA at serviceAccountPath, and the API server address
+// from the KUBERNETES_SERVICE_HOST / KUBERNETES_SERVICE_PORT env vars.
+func NewInClusterClient() (*Client, error) {
+	if !InCluster() {
+		return nil, errors.New("k8s: not running in a cluster (KUBERNETES_SERVICE_HOST unset)")
+	}
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	port := os.Getenv("KUBERNETES_SERVICE_PORT")
+	if port == "" {
+		port = "443"
+	}
+	token, err := os.ReadFile(serviceAccountPath + "/token")
+	if err != nil {
+		return nil, fmt.Errorf("k8s: read service account token: %w", err)
+	}
+	ns, err := os.ReadFile(serviceAccountPath + "/namespace")
+	if err != nil {
+		return nil, fmt.Errorf("k8s: read service account namespace: %w", err)
+	}
+	caPEM, err := os.ReadFile(serviceAccountPath + "/ca.crt")
+	if err != nil {
+		return nil, fmt.Errorf("k8s: read service account CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("k8s: service account CA contains no PEM-encoded certificate")
+	}
+	return &Client{
+		BaseURL:   fmt.Sprintf("https://%s:%s", joinHostPort(host), port),
+		Token:     strings.TrimSpace(string(token)),
+		Namespace: strings.TrimSpace(string(ns)),
+		HTTPClient: &http.Client{
+			Timeout: httpTimeout,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			},
+		},
+	}, nil
+}
+
+// joinHostPort wraps an IPv6 literal in brackets so it composes into a URL.
+// Plain hostnames and IPv4 addresses pass through unchanged.
+func joinHostPort(host string) string {
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+// APIError is the structured error returned by the API server. We surface
+// Code so callers can branch on 404 / 409 without re-parsing the body.
+type APIError struct {
+	Code    int    `json:"code"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Reason  string `json:"reason"`
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("k8s api %d %s: %s", e.Code, e.Reason, e.Message)
+}
+
+// IsNotFound reports whether err is a 404 from the API server.
+func IsNotFound(err error) bool {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.Code == http.StatusNotFound
+	}
+	return false
+}
+
+// IsConflict reports whether err is a 409 — the optimistic-concurrency signal
+// the API server returns when a resourceVersion check failed, which the leader
+// election loop interprets as "someone else updated the Lease first".
+func IsConflict(err error) bool {
+	var ae *APIError
+	if errors.As(err, &ae) {
+		return ae.Code == http.StatusConflict
+	}
+	return false
+}
+
+// Get is a thin wrapper around the package-private do that issues a GET to
+// the given absolute REST path and decodes the response into out. Exposed so
+// callers in main can probe ConfigMaps without re-implementing the auth and
+// TLS plumbing.
+func (c *Client) Get(ctx context.Context, path string, out any) error {
+	return c.do(ctx, http.MethodGet, path, nil, out)
+}
+
+// do issues a single REST call. body and out may be nil. Non-2xx responses are
+// decoded into an APIError so callers can switch on the HTTP code.
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	var reqBody io.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("k8s: marshal request body: %w", err)
+		}
+		reqBody = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reqBody)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	if reqBody != nil {
+		// Distinguish strategic-merge patches (used by Lease renewal) from
+		// regular JSON bodies: a "PATCH" with content-type application/json is
+		// rejected by the API server.
+		if method == http.MethodPatch {
+			req.Header.Set("Content-Type", "application/merge-patch+json")
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := &APIError{Code: resp.StatusCode, Status: resp.Status}
+		_ = json.Unmarshal(respBody, apiErr) // best-effort; fall back to defaults
+		if apiErr.Code == 0 {
+			apiErr.Code = resp.StatusCode
+		}
+		return apiErr
+	}
+	if out != nil && len(respBody) > 0 {
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return fmt.Errorf("k8s: decode %s %s: %w", method, path, err)
+		}
+	}
+	return nil
+}

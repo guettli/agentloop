@@ -72,7 +72,7 @@ func newRootCmd() *cobra.Command {
 			return runAll(cmd.Context(), loopDir, resolvedData)
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 
 	cmd.AddCommand(
@@ -84,6 +84,8 @@ func newRootCmd() *cobra.Command {
 		newGitCredentialCmd(),
 		newDaemonCmd(),
 		newVersionCmd(),
+		newSchedulerCmd(),
+		newRunIssueCmd(),
 	)
 	return cmd
 }

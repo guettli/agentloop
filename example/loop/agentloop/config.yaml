@@ -9,3 +9,7 @@ headBranch: main
 # supervisorNotifyURLs:
 #   - smtp://user:pass@smtp.example.com:587/?from=alerts@example.com&to=foo@example.com
 #   - telegram://<bot-token>@telegram?chats=@fooUser
+# Pushme: warn (through supervisorNotifyURLs) when no agent has been started
+# across this loop for at least the window. Default 6h, on by default. Set to
+# 0 to disable.
+# idleAlertWindow: 6h
