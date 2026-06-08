@@ -57,7 +57,8 @@
       </td>
       <td>
         {{if .HasLatestRun}}
-          <span title="{{.LatestRunStart}}">{{.LatestRun}}</span>
+          <div>{{template "ago" .LatestRunStart}}</div>
+          <small class="text-muted">{{.LatestRun}}</small>
         {{else}}<span class="text-muted">—</span>{{end}}
       </td>
       <td>

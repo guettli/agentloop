@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -477,6 +478,163 @@ func TestBuildViewUptimeReflectsClock(t *testing.T) {
 	}
 	if !strings.Contains(bv.Copy, "agentloop") {
 		t.Errorf("Copy = %q, must mention agentloop", bv.Copy)
+	}
+}
+
+// TestRelTimeBuckets covers each branch of the relative-time formatter so a
+// future change to the bucket boundaries shows up as a failing test rather
+// than a subtly wrong label in the UI.
+func TestRelTimeBuckets(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s, _ := newTestServer(t)
+	s.SetClock(func() time.Time { return now })
+
+	cases := []struct {
+		name string
+		t    time.Time
+		want string
+	}{
+		{"zero", time.Time{}, ""},
+		{"5s_ago", now.Add(-5 * time.Second), "just now"},
+		{"59s_ago", now.Add(-59 * time.Second), "just now"},
+		{"1m_ago", now.Add(-time.Minute), "1 min ago"},
+		{"5m_ago", now.Add(-5 * time.Minute), "5 min ago"},
+		{"59m_ago", now.Add(-59 * time.Minute), "59 min ago"},
+		{"1h_ago", now.Add(-time.Hour), "1 h ago"},
+		{"2h_ago", now.Add(-2 * time.Hour), "2 h ago"},
+		{"23h_ago", now.Add(-23 * time.Hour), "23 h ago"},
+		{"yesterday", now.Add(-30 * time.Hour), "yesterday"},
+		{"3_days_ago", now.Add(-3 * 24 * time.Hour), "3 days ago"},
+		{"1_week_ago", now.Add(-8 * 24 * time.Hour), "1 week ago"},
+		{"3_weeks_ago", now.Add(-22 * 24 * time.Hour), "3 weeks ago"},
+		{"old", now.Add(-60 * 24 * time.Hour), "2026-04-02"},
+		{"future_30s", now.Add(30 * time.Second), "just now"},
+		{"future_5m", now.Add(5 * time.Minute), "in 5 min"},
+		{"future_2h", now.Add(2 * time.Hour), "in 2 h"},
+		{"future_tomorrow", now.Add(30 * time.Hour), "tomorrow"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.relTime(tc.t); got != tc.want {
+				t.Errorf("relTime(%s) = %q, want %q", tc.t.Format(time.RFC3339), got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUtcAndIsoStamp verifies the two stamps used in the tooltip and the
+// <time datetime=…> attribute. Browsers parse the latter to derive the
+// viewer's local time, so the format must be RFC3339-with-Z.
+func TestUtcAndIsoStamp(t *testing.T) {
+	tm := time.Date(2026, 1, 15, 12, 34, 56, 0, time.UTC)
+	if got := utcStamp(tm); got != "2026-01-15 12:34:56 UTC" {
+		t.Errorf("utcStamp = %q", got)
+	}
+	if got := isoStamp(tm); got != "2026-01-15T12:34:56Z" {
+		t.Errorf("isoStamp = %q", got)
+	}
+	// A non-UTC input must be normalised to UTC.
+	loc := time.FixedZone("CET", 3600)
+	if got := utcStamp(time.Date(2026, 1, 15, 13, 34, 56, 0, loc)); got != "2026-01-15 12:34:56 UTC" {
+		t.Errorf("utcStamp(non-UTC) = %q", got)
+	}
+	if got := utcStamp(time.Time{}); got != "" {
+		t.Errorf("utcStamp(zero) = %q, want empty", got)
+	}
+	if got := isoStamp(time.Time{}); got != "" {
+		t.Errorf("isoStamp(zero) = %q, want empty", got)
+	}
+}
+
+// TestLoopPartialRendersRelativeTimestamp seeds one issue with a known
+// latest-run start and asserts the issues partial emits a <time> element
+// with the canonical relative label, RFC3339 datetime attribute, and
+// human-readable UTC tooltip — replacing the raw time.Time stringification
+// that used to show up as a tooltip.
+func TestLoopPartialRendersRelativeTimestamp(t *testing.T) {
+	s, _ := newTestServer(t)
+	now := s.now()
+	runStart := now.Add(-5 * time.Minute)
+
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := meta.New(metaDir).CreateRun(runStart); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issues", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`class="relative-time"`,
+		`datetime="` + runStart.UTC().Format(time.RFC3339) + `"`,
+		`title="` + runStart.UTC().Format("2006-01-02 15:04:05 UTC") + `"`,
+		`>5 min ago<`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("partial body missing %q. Body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssuePageRendersRelativeTimestamp verifies the per-issue accordion
+// header carries the relative-time element rather than the legacy
+// "2006-01-02 15:04:05 UTC" string.
+func TestIssuePageRendersRelativeTimestamp(t *testing.T) {
+	s, _ := newTestServer(t)
+	now := s.now()
+	runStart := now.Add(-2 * time.Hour)
+
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := meta.New(metaDir).CreateRun(runStart); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`class="relative-time"`,
+		`>2 h ago<`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue page missing %q. Body:\n%s", want, body)
+		}
+	}
+	// The legacy raw UTC string must no longer appear as plain text outside
+	// of the tooltip's title attribute.
+	legacy := runStart.UTC().Format("2006-01-02 15:04:05 UTC")
+	idx := strings.Index(body, legacy)
+	if idx == -1 {
+		t.Fatalf("expected %q to appear in tooltip, got nowhere", legacy)
+	}
+	// It should appear immediately after `title="` — i.e. inside the
+	// tooltip, not as the visible timestamp.
+	if !strings.Contains(body, `title="`+legacy+`"`) {
+		t.Errorf("expected %q to appear only inside title= attribute. Body:\n%s", legacy, body)
 	}
 }
 
