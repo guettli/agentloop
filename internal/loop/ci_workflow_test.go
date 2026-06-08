@@ -164,33 +164,42 @@ func TestCheckCIWorkflowsClosedDuplicateDoesNotDedup(t *testing.T) {
 	}
 }
 
-// TestCheckCIWorkflowsDoesNotInterfereWithStateMachine verifies that the
+// TestCheckCIWorkflowsMarkerSurvivesStateTransition verifies that the
 // CIFailureLabel marker, since it is outside the loop/ namespace, survives
-// a loop/* state transition. If the marker were stripped on the first
-// transition, the next tick would re-create a duplicate issue once CI
-// remained broken.
+// the full loop/code -> loop/code-in-process -> loop/code-done chain that
+// the code prompt walks the issue through. If the marker were stripped on
+// any of those transitions, the next failing tick would re-create a
+// duplicate issue once CI remained broken.
 func TestCheckCIWorkflowsMarkerSurvivesStateTransition(t *testing.T) {
 	f := newFake()
-	// The issue is already in-process on the code prompt and still carries
-	// the CIFailureLabel from its creation.
-	f.add(7, "guettli", "open", "loop/code-in-process", config.CIFailureLabel)
+	// The issue is freshly opened by checkCIWorkflows: it carries the
+	// code prompt's InputLabel plus the CIFailureLabel dedup marker.
+	f.add(7, "guettli", "open", "loop/code", config.CIFailureLabel)
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
-	// Simulate the finish path by calling SetLabels via the loop helper, the
-	// same call used by withLoopLabel-based transitions in production.
-	if err := r.Tracker.SetLabels(context.Background(), 7, withLoopLabel(*f.issues[7], "loop/code-done")); err != nil {
-		t.Fatalf("SetLabels: %v", err)
-	}
-	got := labelNames(*f.issues[7])
-	if !contains(got, config.CIFailureLabel) {
-		t.Fatalf("CIFailureLabel was stripped on state transition: %v", got)
-	}
-	if !contains(got, "loop/code-done") {
-		t.Fatalf("expected loop/code-done after transition, got %v", got)
-	}
-	if contains(got, "loop/code-in-process") {
-		t.Fatalf("expected loop/code-in-process to be removed, got %v", got)
+	// Walk every transition the code prompt would drive the issue through.
+	// Each step uses withLoopLabel, the same helper every production
+	// transition uses, so the test stays decoupled from prompt-loop wiring.
+	prev := "loop/code"
+	for _, target := range []string{"loop/code-in-process", "loop/code-done"} {
+		if err := r.Tracker.SetLabels(context.Background(), 7, withLoopLabel(*f.issues[7], target)); err != nil {
+			t.Fatalf("SetLabels %q: %v", target, err)
+		}
+		got := labelNames(*f.issues[7])
+		if !contains(got, config.CIFailureLabel) {
+			t.Fatalf("CIFailureLabel was stripped on transition to %q: %v", target, got)
+		}
+		if !contains(got, target) {
+			t.Fatalf("expected %q after transition, got %v", target, got)
+		}
+		if contains(got, prev) {
+			t.Fatalf("expected %q to be removed after transition to %q, got %v", prev, target, got)
+		}
+		if n := len(loopLabels(*f.issues[7])); n != 1 {
+			t.Fatalf("expected exactly one loop/* label after transition to %q, got %d (%v)", target, n, got)
+		}
+		prev = target
 	}
 }
 
