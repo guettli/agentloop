@@ -49,6 +49,21 @@ type PR struct {
 	HTMLURL string
 }
 
+// PRDetail carries the per-PR fields the auto-merge flow consults: state,
+// merge readiness and the PR's current label set. It is returned by
+// Tracker.GetPR and is intentionally a small wrapper around forges.PullRequest
+// so the loop logic is not coupled to the forge library's full type.
+type PRDetail struct {
+	Number    int
+	State     string // "open", "closed", or "merged"
+	Mergeable bool
+	Merged    bool
+	Head      string
+	Base      string
+	HTMLURL   string
+	Labels    []string
+}
+
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
 // the loop logic can be tested with a fake.
 type Tracker interface {
@@ -117,6 +132,24 @@ type Tracker interface {
 	// CreateIssue opens a new issue with the given title, body and labels.
 	// Returns the created issue (with its assigned Number and HTMLURL).
 	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
+
+	// GetPR returns the auto-merge view of one pull request by number. It
+	// exposes State, Mergeable, Merged and the PR's label set so the loop
+	// can decide whether to merge, conflict-fix or set
+	// waiting-for-review.
+	GetPR(ctx context.Context, number int) (*PRDetail, error)
+
+	// MergePR merges the named pull request using method ("squash",
+	// "merge" or "rebase"). Implementations forward to the forge's native
+	// merge so branch-protection rules, required checks and squash-commit
+	// conventions are honoured.
+	MergePR(ctx context.Context, number int, method string) error
+
+	// SetPRLabels replaces the PR's full label set with labels. PRs and
+	// issues share the same numbering on GitHub/Forgejo, so the
+	// underlying call is the issue-label API against the PR number. Pass
+	// a non-nil empty slice to clear every label.
+	SetPRLabels(ctx context.Context, number int, labels []string) error
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
@@ -449,6 +482,47 @@ func combineCIVerdicts(verdicts []string) string {
 		return CIStatusPending
 	}
 	return CIStatusSuccess
+}
+
+func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
+	pr, err := c.f.PullRequests().Get(ctx, c.owner, c.repo, number)
+	if err != nil {
+		return nil, err
+	}
+	labels := make([]string, 0, len(pr.Labels))
+	for _, l := range pr.Labels {
+		labels = append(labels, l.Name)
+	}
+	return &PRDetail{
+		Number:    pr.Number,
+		State:     pr.State,
+		Mergeable: pr.Mergeable,
+		Merged:    pr.Merged,
+		Head:      pr.Head,
+		Base:      pr.Base,
+		HTMLURL:   pr.HTMLURL,
+		Labels:    labels,
+	}, nil
+}
+
+func (c *Client) MergePR(ctx context.Context, number int, method string) error {
+	return c.f.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
+		Method: method,
+	})
+}
+
+// SetPRLabels replaces the PR's label set. Pull requests are issues on
+// GitHub/Forgejo, so the existing UpdateIssue path applies. Passing a non-nil
+// (possibly empty) slice clears or replaces the labels; nil would be treated
+// as "no change", so an empty input is normalised to a non-nil empty slice.
+func (c *Client) SetPRLabels(ctx context.Context, number int, labels []string) error {
+	if labels == nil {
+		labels = []string{}
+	}
+	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+		Labels: labels,
+	})
+	return err
 }
 
 func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {

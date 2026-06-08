@@ -32,6 +32,13 @@ const restartsKey = "restarts"
 // Reset by cleanup on terminal transitions.
 const ciFixAttemptsKey = "ci-fix-attempts"
 
+// conflictFixAttemptsKey is the per-issue meta key counting how many times
+// the acpx session has been resumed to merge the base branch into the PR
+// branch and resolve a conflict. Separate from ciFixAttemptsKey so each
+// failure mode has its own bounded budget. Intentionally NOT reset by
+// cleanup so the budget accumulates across OutputLabel re-entries.
+const conflictFixAttemptsKey = "conflict-fix-attempts"
+
 // issueUpdateAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed because the user updated the issue
 // (title/body/allowlisted comment) between the agent's start and its
