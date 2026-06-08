@@ -108,6 +108,17 @@ loop/REPO-NAME/prompts/some-name.md:
   (typically this prompt's own `InputLabel`). The per-issue clone and acpx session are preserved so
   the agent resumes with its prior context. Useful for a user-written "do one thing per invocation"
   prompt (e.g. rebase → wait for CI → merge); see "CI gate" below.
+- `autoMergeLabel` (front-matter, optional non-namespaced label) turns on the per-PR auto-merge
+  + self-healing flow on this prompt's `OutputLabel` issues. Empty (the default) disables the
+  feature. See "Auto-merge and `waiting-for-review`" below.
+- `waitingForReviewLabel` (front-matter, optional non-namespaced label, default `waiting-for-review`
+  when set) is the marker agentloop attaches to a code-flow PR that is CI-green, mergeable and
+  current with base but has NOT opted in to auto-merge. Only consulted when `autoMergeLabel` is set.
+- `mergeMethod` (front-matter, optional, default `squash`) is the forge merge method used when
+  auto-merge fires (`squash`, `merge` or `rebase`).
+- `maxConflictFixes` (front-matter, integer, default `3`) caps how many times the same acpx
+  session may be resumed to merge the base branch into the PR branch and resolve a conflict
+  before the issue is escalated to `NeedSupervisor`. Only consulted when `autoMergeLabel` is set.
 
 # Glossary
 
@@ -455,6 +466,47 @@ re-triggered to perform the actual PR merge. To exit the loop on the final actio
 an explicit route marker (e.g. `<!-- loop-route: done -->`) — the route bypasses the gate and the
 issue advances to `OutputLabel`. Coding prompts that only need to "wait for CI and then mark done"
 leave `ciPassLabel` empty (the default) and keep the straight-to-`OutputLabel` behaviour.
+
+## Auto-merge and `waiting-for-review`
+
+A coding prompt may declare `autoMergeLabel` (default empty) plus optional
+`waitingForReviewLabel`, `mergeMethod` and `maxConflictFixes` front-matter.
+When `autoMergeLabel` is set, agentloop walks every issue in the prompt's
+`OutputLabel` each tick and decides what to do with the open PR:
+
+- **PR already merged** → no-op; the "Closes #N" link in the PR description
+  closes the issue itself.
+- **CI failing** → the same acpx session is resumed with a CI-fix prompt
+  (bounded by `maxCIFixes`), so a `code-done` PR that later regressed is
+  healed instead of being left broken for the human.
+- **PR no longer mergeable (conflict with base)** → the same session is
+  resumed with a "merge base into your branch, resolve, push" instruction
+  (bounded by `maxConflictFixes`, default 3). agentloop deliberately does
+  NOT rebase — a rebase rewrites the PR's commits and would need a
+  force-push that could clobber other work. The default `squash` merge
+  method flattens the intermediate "merge base in" commits into one.
+- **CI green AND mergeable**:
+  - If the **`automerge`** marker (the non-namespaced `autoMergeLabel`) is
+    on the PR, agentloop merges via the forge API and the issue's terminal
+    state is reached.
+  - Otherwise — **review mode** — agentloop sets
+    `waitingForReviewLabel` (default `waiting-for-review`) on the PR
+    (idempotent) so a reviewer sees at a glance that this PR is ready
+    right now.
+
+Like `automerge`, the `waiting-for-review` marker lives on the **PR**
+(where the human is looking), not on the issue. It is cleared whenever
+agentloop re-engages to heal the PR (CI breaks, conflict appears) so the
+label always means "actually ready right now."
+
+The `autoMergeLabel` is intentionally **non-namespaced** (it lives outside
+`loop/`): a maintainer applies it once and it survives every loop/*
+state-machine transition until the PR is merged. The matching budget
+counter (`maxConflictFixes`) is tracked alongside `maxCIFixes` and
+`maxRestarts` — each failure mode has its own bounded retries and they do
+not deplete each other.
+
+Tick summary keys: `merged=`, `merge_conflict_fixes=`, `waiting_for_review=`.
 
 ## CI workflow failure tracking
 
@@ -1031,6 +1083,9 @@ Keys:
 - `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
 - `waiting`: issues skipped this tick because a declared "Depends on #N" dependency was still open or unreachable (see "Dependencies between issues").
 - `idle_alerted`: `1` when this tick emitted a "pushme" idle warning, `0` otherwise (see "Idle alert (pushme)").
+- `merged`: PRs merged by the auto-merge flow this tick (see "Auto-merge and `waiting-for-review`").
+- `merge_conflict_fixes`: acpx sessions resumed by the auto-merge flow this tick to merge base into a PR branch and resolve a conflict.
+- `waiting_for_review`: review-mode PRs flagged ready for review this tick (waiting-for-review label set).
 
 ## Inspecting state: `agentloop status`
 

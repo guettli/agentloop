@@ -1,0 +1,331 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/clone"
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/tracker"
+)
+
+// pollAutoMerge drives the per-PR "carry to merged" flow plus the
+// self-healing review-mode behaviour for the prompt's OutputLabel issues.
+//
+// On each tick for every issue carrying p.OutputLabel:
+//   - If the PR is already merged, the issue is treated as terminal (and any
+//     stale WaitingForReviewLabel is cleared from the PR).
+//   - CI failing on the open PR resumes the same acpx session to fix it
+//     (shared with the CI-gate relaunch path, bounded by MaxCIFixes).
+//   - !Mergeable (a conflict with base) resumes the session with a
+//     "merge base in, resolve, push" instruction (bounded by
+//     MaxConflictFixes, then escalates to NeedSupervisor).
+//   - CI green AND Mergeable AND the AutoMergeLabel marker is on the PR:
+//     the loop presses Merge via the forge API.
+//   - CI green AND Mergeable AND no AutoMergeLabel marker: the loop sets
+//     WaitingForReviewLabel on the PR (idempotent) and leaves the issue at
+//     OutputLabel for the human to review.
+//
+// Any time the loop re-engages (CI fix, conflict fix) the WaitingForReviewLabel
+// is cleared so it never claims a PR is ready while agentloop is still working
+// on it.
+func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.OutputLabel, false)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, issue := range issues {
+		if hasLabel(issue, SupervisorLabel) {
+			continue
+		}
+		if err := r.pollAutoMergeOne(ctx, p, issue); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	prefix := fmt.Sprintf("issue-%d-", issue.Number)
+	found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if found == nil {
+		return nil // PR not opened yet, or already merged-and-closed: nothing to do
+	}
+	detail, err := r.Tracker.GetPR(ctx, found.Number)
+	if err != nil {
+		return err
+	}
+	if detail.Merged || detail.State == "merged" {
+		// The "Closes #N" linkage closes the issue itself; we only need to
+		// clear any stale waiting-for-review marker on the PR.
+		return r.clearWaitingForReview(ctx, p, detail)
+	}
+
+	status, err := r.Tracker.GetCIStatus(ctx, found.Head, found.HeadSHA)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case tracker.CIStatusFailure:
+		r.stats.ciFailed++
+		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+			return err
+		}
+		until, err := r.getCooldown()
+		if err != nil {
+			return err
+		}
+		if r.now().Before(until) {
+			return nil
+		}
+		return r.relaunchSession(ctx, p, issue, found, sessionRelaunchSpec{
+			counterKey:  ciFixAttemptsKey,
+			budget:      p.MaxCIFixes,
+			budgetLabel: "CI-fix",
+			body: fmt.Sprintf(
+				"CI failed on the pull request you opened (%s, branch %s). "+
+					"Inspect the failing checks, fix the code on the same branch and push. "+
+					"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
+				found.HTMLURL, found.Head),
+			noteTemplate: fmt.Sprintf("agentloop: CI failed on PR #%d; resuming acpx session to fix",
+				found.Number),
+			statBumpRelaunched: func() { r.stats.ciRelaunched++ },
+		})
+	case tracker.CIStatusPending:
+		return nil // wait
+	case tracker.CIStatusSuccess:
+		// proceed below
+	default:
+		return fmt.Errorf("unknown CI status %q for PR #%d", status, found.Number)
+	}
+
+	if !detail.Mergeable {
+		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+			return err
+		}
+		until, err := r.getCooldown()
+		if err != nil {
+			return err
+		}
+		if r.now().Before(until) {
+			return nil
+		}
+		return r.relaunchSession(ctx, p, issue, found, sessionRelaunchSpec{
+			counterKey:  conflictFixAttemptsKey,
+			budget:      p.MaxConflictFixes,
+			budgetLabel: "conflict-fix",
+			body: fmt.Sprintf(
+				"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
+					"conflict with the base branch. Merge the base branch INTO your PR branch "+
+					"(do not rebase), resolve the conflicts, commit the merge and push to the same "+
+					"branch with a plain `git push` (no force). Exit when the push has landed.",
+				found.HTMLURL, found.Head, detail.Base),
+			noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict with base; resuming acpx session to resolve",
+				found.Number),
+			statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
+		})
+	}
+
+	// CI green + Mergeable. Decide between merging and flagging for review.
+	if p.AutoMergeLabel != "" && containsString(detail.Labels, p.AutoMergeLabel) {
+		if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
+			return fmt.Errorf("merge PR #%d: %w", detail.Number, err)
+		}
+		r.stats.merged++
+		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+			return err
+		}
+		note := fmt.Sprintf("agentloop: PR #%d merged via %s.", detail.Number, p.MergeMethod)
+		return r.Tracker.CreateComment(ctx, issue.Number, note)
+	}
+	return r.setWaitingForReview(ctx, p, detail)
+}
+
+// sessionRelaunchSpec parameterises the shared "resume same acpx session
+// with an injected fix instruction" path used by CI-fix and conflict-fix.
+type sessionRelaunchSpec struct {
+	counterKey         string
+	budget             int
+	budgetLabel        string
+	body               string
+	noteTemplate       string
+	statBumpRelaunched func()
+}
+
+// relaunchSession resumes the same acpx session with the spec's fix
+// instruction, moving the issue from p.OutputLabel back to p.InProcessLabel so
+// the normal finish path picks the resumed run up on the next tick. The
+// per-failure-mode budget is enforced via spec.counterKey + spec.budget; an
+// exhausted budget escalates the issue to NeedSupervisor.
+//
+// Called from pollAutoMerge: the issue is in p.OutputLabel, so the clone may
+// have been cleaned up — we re-seed it before resuming.
+func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR, spec sessionRelaunchSpec) error {
+	n := issue.Number
+	st := r.store(n)
+
+	count, err := readCounter(st, spec.counterKey)
+	if err != nil {
+		return err
+	}
+	if spec.budget <= 0 || count >= spec.budget {
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: %s on PR #%d; %s budget exhausted (%d/%d).",
+			spec.budgetLabel, pr.Number, spec.budgetLabel, count, spec.budget))
+	}
+	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: %s on PR #%d; per-issue start rate-limit exhausted.",
+			spec.budgetLabel, pr.Number))
+	}
+
+	// The clone may have been cleaned up by the OutputLabel transition;
+	// rebuild it from the shared cache before resuming.
+	if err := r.ensureClone(ctx, n); err != nil {
+		return err
+	}
+	if r.HelperCmd != "" {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+			return err
+		}
+	}
+	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
+		return err
+	}
+
+	// Refresh the local checkout before resuming so the agent picks up any
+	// commits that landed on base while the PR was being healed. A merge
+	// conflict here is expected on the conflict-fix path — the agent will
+	// handle it — so a sync failure does NOT short-circuit to NeedSupervisor.
+	_ = r.syncBranch(ctx, r.cloneDir(n))
+
+	runDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return err
+	}
+	promptText := agent.RenderPrompt(spec.body, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return err
+	}
+
+	// The session name is deterministic, so we can resume it even after
+	// cleanup cleared the stored sessionKey.
+	session := r.sessionName(n)
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
+		Bin:        r.Bin,
+		Config:     r.Acpx,
+		CloneDir:   r.cloneDir(n),
+		Session:    session,
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, agent.OutputFile),
+		StderrPath: filepath.Join(runDir, agent.StderrFile),
+	})
+	if err != nil {
+		return err
+	}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+	if err := st.Set(promptKey, p.Name); err != nil {
+		return err
+	}
+	if err := st.Set(sessionKey, session); err != nil {
+		return err
+	}
+	next := count + 1
+	if err := st.Set(spec.counterKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
+		return err
+	}
+	if spec.statBumpRelaunched != nil {
+		spec.statBumpRelaunched()
+	}
+	note := fmt.Sprintf("%s (attempt %d/%d).", spec.noteTemplate, next, spec.budget)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
+	return r.watchStartup(ctx, p, issue, info)
+}
+
+// setWaitingForReview adds p.WaitingForReviewLabel to the PR if it is
+// configured and not already present. Idempotent: a PR that already carries
+// the label is left alone (no stat bump, no API write).
+func (r *Runner) setWaitingForReview(ctx context.Context, p *config.Prompt, detail *tracker.PRDetail) error {
+	if p.WaitingForReviewLabel == "" {
+		return nil
+	}
+	if containsString(detail.Labels, p.WaitingForReviewLabel) {
+		return nil
+	}
+	next := append([]string(nil), detail.Labels...)
+	next = append(next, p.WaitingForReviewLabel)
+	if err := r.Tracker.SetPRLabels(ctx, detail.Number, next); err != nil {
+		return fmt.Errorf("set %q on PR #%d: %w", p.WaitingForReviewLabel, detail.Number, err)
+	}
+	r.stats.waitingForReview++
+	return nil
+}
+
+// clearWaitingForReview removes p.WaitingForReviewLabel from the PR if it is
+// currently present. Used whenever pollAutoMerge re-engages (CI fix, conflict
+// fix, merge) so the label never claims a PR is ready when agentloop is still
+// working on it.
+func (r *Runner) clearWaitingForReview(ctx context.Context, p *config.Prompt, detail *tracker.PRDetail) error {
+	if p.WaitingForReviewLabel == "" {
+		return nil
+	}
+	if !containsString(detail.Labels, p.WaitingForReviewLabel) {
+		return nil
+	}
+	next := make([]string, 0, len(detail.Labels))
+	for _, l := range detail.Labels {
+		if l == p.WaitingForReviewLabel {
+			continue
+		}
+		next = append(next, l)
+	}
+	if err := r.Tracker.SetPRLabels(ctx, detail.Number, next); err != nil {
+		return fmt.Errorf("clear %q on PR #%d: %w", p.WaitingForReviewLabel, detail.Number, err)
+	}
+	return nil
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}

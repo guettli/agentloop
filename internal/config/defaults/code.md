@@ -35,3 +35,8 @@ make sure CI is actually green before considering the work complete. A human
 reviews the PR and merges it; if you want the forge to merge it automatically
 once CI is green, enable forge-side auto-merge before exiting (for example
 `gh pr merge --auto` on GitHub).
+
+If agentloop resumes this session to resolve a merge conflict, merge the base
+branch INTO your PR branch (do not rebase), resolve the conflicts, commit the
+merge and push to the same branch with a plain `git push` (no force). Then
+exit.

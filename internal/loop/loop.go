@@ -222,6 +222,11 @@ func (r *Runner) Run(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("prompt %s poll-pr-feedback: %w", p.Name, err))
 			}
 		}
+		if p.AutoMergeLabel != "" {
+			if err := r.pollAutoMerge(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("prompt %s poll-auto-merge: %w", p.Name, err))
+			}
+		}
 	}
 	// Notify supervisors after every prompt has been processed so this tick's
 	// own escalations (fail, watchdog, multi-loop quarantine) are caught in the
@@ -266,6 +271,11 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 		}
 		if p.CIGateLabel != "" {
 			labels = append(labels, struct{ name, desc string }{p.CIGateLabel, ciGateLabelDescription(p)})
+		}
+		if p.AutoMergeLabel != "" && p.WaitingForReviewLabel != "" {
+			labels = append(labels, struct{ name, desc string }{
+				p.WaitingForReviewLabel, waitingForReviewLabelDescription(p),
+			})
 		}
 		for _, l := range labels {
 			if err := r.Tracker.EnsureLabel(ctx, l.name, l.desc); err != nil {
@@ -335,6 +345,16 @@ func outputLabelDescription(p *config.Prompt) string {
 // ciGateLabelDescription describes the CI-hold state on a CI-gated prompt.
 func ciGateLabelDescription(p *config.Prompt) string {
 	return fmt.Sprintf("Prompt %q finished; waiting for the PR's CI to pass before advancing.", p.Name)
+}
+
+// waitingForReviewLabelDescription describes the marker agentloop attaches to
+// a code-flow PR that is CI-green, mergeable and current with base but has
+// NOT opted in to auto-merge — i.e. the maintainer's review is the only thing
+// blocking merge.
+func waitingForReviewLabelDescription(p *config.Prompt) string {
+	return fmt.Sprintf(
+		"PR is CI-green, mergeable and current with base. Add %q to let agentloop merge it; otherwise review and merge by hand.",
+		p.AutoMergeLabel)
 }
 
 // ciFailureLabelDescription describes the marker label agentloop attaches to
