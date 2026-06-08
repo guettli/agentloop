@@ -494,6 +494,123 @@ body
 	}
 }
 
+func TestLoadPromptAutoMergeFields(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+autoMergeLabel: ship-it
+waitingForReviewLabel: needs-eyes
+mergeMethod: merge
+maxConflictFixes: 5
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.AutoMergeLabel != "ship-it" {
+		t.Errorf("AutoMergeLabel = %q", p.AutoMergeLabel)
+	}
+	if p.WaitingForReviewLabel != "needs-eyes" {
+		t.Errorf("WaitingForReviewLabel = %q", p.WaitingForReviewLabel)
+	}
+	if p.MergeMethod != "merge" {
+		t.Errorf("MergeMethod = %q", p.MergeMethod)
+	}
+	if p.MaxConflictFixes != 5 {
+		t.Errorf("MaxConflictFixes = %d", p.MaxConflictFixes)
+	}
+}
+
+func TestLoadPromptAutoMergeDefaults(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.AutoMergeLabel != "" {
+		t.Errorf("AutoMergeLabel should default to empty, got %q", p.AutoMergeLabel)
+	}
+	if p.WaitingForReviewLabel != "" {
+		t.Errorf("WaitingForReviewLabel should default to empty, got %q", p.WaitingForReviewLabel)
+	}
+	if p.MergeMethod != DefaultMergeMethod {
+		t.Errorf("MergeMethod = %q, want %q", p.MergeMethod, DefaultMergeMethod)
+	}
+	if p.MaxConflictFixes != DefaultMaxConflictFixes {
+		t.Errorf("MaxConflictFixes = %d, want %d", p.MaxConflictFixes, DefaultMaxConflictFixes)
+	}
+}
+
+func TestLoadPromptAutoMergeNamespaceRejected(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+autoMergeLabel: loop/automerge
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "autoMergeLabel") {
+		t.Fatalf("expected autoMergeLabel namespace error, got: %v", err)
+	}
+}
+
+func TestLoadPromptWaitingForReviewRequiresAutoMerge(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+waitingForReviewLabel: needs-eyes
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "waitingForReviewLabel") || !strings.Contains(err.Error(), "autoMergeLabel") {
+		t.Fatalf("expected waitingForReviewLabel-requires-autoMergeLabel error, got: %v", err)
+	}
+}
+
+func TestLoadPromptBadMergeMethod(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+mergeMethod: cherry-pick
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "mergeMethod") {
+		t.Fatalf("expected mergeMethod error, got: %v", err)
+	}
+}
+
+func TestLoadPromptBadMaxConflictFixes(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+maxConflictFixes: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxConflictFixes") {
+		t.Fatalf("expected maxConflictFixes error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadConcurrency(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
