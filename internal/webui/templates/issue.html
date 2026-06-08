@@ -61,7 +61,7 @@
       <button class="accordion-button {{if $i}}collapsed{{end}}" type="button"
               data-bs-toggle="collapse" data-bs-target="#run-{{$i}}">
         <span class="me-3">{{$run.Name}}</span>
-        <small class="text-muted me-3">{{$run.Start.UTC.Format "2006-01-02 15:04:05 UTC"}}</small>
+        <small class="text-muted me-3">{{template "ago" $run.Start}}</small>
         {{if $run.Result}}
           {{if $run.Result.Success}}
             <span class="badge text-bg-success">success</span>
@@ -90,9 +90,13 @@
               <dt class="col-sm-3">Final message</dt>
               <dd class="col-sm-9"><pre class="bg-light p-2">{{$run.Result.Text}}</pre></dd>
             {{end}}
+
+            <dt class="col-sm-3">Transcript</dt>
+            <dd class="col-sm-9"><a href="/loop/{{$.LoopName}}/issue/{{$.Detail.Number}}/run/{{$run.Name}}">View full transcript &rarr;</a></dd>
           </dl>
         {{else}}
-          <p class="text-muted mb-0">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+          <p class="text-muted mb-1">No parseable result. Run directory may still be in flight, or the agent never produced JSON output.</p>
+          <p class="mb-0"><a href="/loop/{{$.LoopName}}/issue/{{$.Detail.Number}}/run/{{$run.Name}}">View transcript &rarr;</a></p>
         {{end}}
       </div>
     </div>

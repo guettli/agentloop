@@ -16,6 +16,15 @@
 {{end}}
 
 {{define "issues-table"}}
+{{if .Issues}}
+<div class="card mb-3 summary-strip summary-strip-{{.Summary.Health}}" aria-label="Issue summary for this loop">
+  <div class="card-body py-2">
+    <div class="d-flex flex-wrap align-items-center gap-3">
+      {{template "summary-counts" .Summary}}
+    </div>
+  </div>
+</div>
+{{end}}
 {{if not .Issues}}
   <div class="alert alert-info" role="status">
     <p class="mb-1"><strong>No per-issue runtime data yet.</strong> The loop is configured, but agentloop has not yet observed an issue carrying one of its prompt labels.</p>
@@ -55,7 +64,8 @@
       </td>
       <td>
         {{if .HasLatestRun}}
-          <span title="{{.LatestRunStart}}">{{.LatestRun}}</span>
+          <div>{{template "ago" .LatestRunStart}}</div>
+          <small class="text-muted">{{.LatestRun}}</small>
         {{else}}<span class="text-muted">—</span>{{end}}
       </td>
       <td>

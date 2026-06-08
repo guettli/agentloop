@@ -1,0 +1,248 @@
+package agent
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestParseTranscriptHappyPath covers the typical session: agent thought,
+// tool call (pending) + update (rawInput, completed status, output), agent
+// message and the terminal result with usage. The tool_call / tool_call_update
+// pair must collapse into a single Entry.
+func TestParseTranscriptHappyPath(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{},"status":"pending","title":"Terminal","kind":"execute","content":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","rawInput":{"command":"ls"},"title":"ls"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","status":"completed","content":[{"type":"content","content":{"type":"text","text":"a\nb\nc"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":42,"outputTokens":17}}}
+`
+	got := ParseTranscript([]byte(stream))
+	if !got.Success {
+		t.Fatalf("Success=false, want true (%+v)", got)
+	}
+	if got.StopReason != "end_turn" {
+		t.Errorf("StopReason=%q", got.StopReason)
+	}
+	if got.InputTokens != 42 || got.OutputTokens != 17 {
+		t.Errorf("tokens = in=%d out=%d, want 42/17", got.InputTokens, got.OutputTokens)
+	}
+
+	// Expected sequence: thought, single tool call, final message, result.
+	wantKinds := []string{
+		EntryAgentThought, EntryToolCall, EntryAgentMessage, EntryResult,
+	}
+	if len(got.Entries) != len(wantKinds) {
+		t.Fatalf("got %d entries, want %d: %+v", len(got.Entries), len(wantKinds), got.Entries)
+	}
+	for i, k := range wantKinds {
+		if got.Entries[i].Kind != k {
+			t.Errorf("entry %d kind = %q, want %q", i, got.Entries[i].Kind, k)
+		}
+	}
+	tool := got.Entries[1]
+	if tool.Tool != "Bash" {
+		t.Errorf("tool name = %q, want Bash", tool.Tool)
+	}
+	if tool.Title != "ls" {
+		t.Errorf("merged title = %q, want %q", tool.Title, "ls")
+	}
+	if tool.Status != "completed" {
+		t.Errorf("merged status = %q, want completed", tool.Status)
+	}
+	if !strings.Contains(tool.Input, `"command": "ls"`) {
+		t.Errorf("input not merged: %q", tool.Input)
+	}
+	if tool.Output != "a\nb\nc" {
+		t.Errorf("output = %q, want a\\nb\\nc", tool.Output)
+	}
+	if got.Entries[2].Text != "Done." {
+		t.Errorf("final message = %q", got.Entries[2].Text)
+	}
+}
+
+// TestParseTranscriptError records a JSON-RPC error as an Entry and clears
+// Success.
+func TestParseTranscriptError(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"trying"}}}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"boom","data":{"errorKind":"rate_limit"}}}
+`
+	got := ParseTranscript([]byte(stream))
+	if got.Success {
+		t.Error("Success must be false on error")
+	}
+	if got.ErrorMessage != "boom" {
+		t.Errorf("ErrorMessage = %q", got.ErrorMessage)
+	}
+	if got.ErrorKind != "rate_limit" {
+		t.Errorf("ErrorKind = %q", got.ErrorKind)
+	}
+	lastKind := got.Entries[len(got.Entries)-1].Kind
+	if lastKind != EntryError {
+		t.Errorf("last entry kind = %q, want %q", lastKind, EntryError)
+	}
+}
+
+// TestParseTranscriptMessageChunksConcatenate ensures consecutive
+// agent_message_chunks fold into one entry (long final messages are one
+// readable block, not 50 single-line rows).
+func TestParseTranscriptMessageChunksConcatenate(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	got := ParseTranscript([]byte(stream))
+	if len(got.Entries) != 2 {
+		t.Fatalf("got %d entries, want 2 (message + result): %+v", len(got.Entries), got.Entries)
+	}
+	if got.Entries[0].Text != "Hello world" {
+		t.Errorf("concatenated text = %q", got.Entries[0].Text)
+	}
+}
+
+// TestParseTranscriptIgnoresUnknownUpdates: unknown sessionUpdate values
+// (usage_update, available_commands_update) must not crash the parser or
+// produce stray entries.
+func TestParseTranscriptIgnoresUnknownUpdates(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"x"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":24778,"size":200000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"something_new","foo":"bar"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"only thing kept"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	got := ParseTranscript([]byte(stream))
+	if len(got.Entries) != 2 {
+		t.Fatalf("got %d entries, want 2: %+v", len(got.Entries), got.Entries)
+	}
+	if got.Entries[0].Text != "only thing kept" {
+		t.Errorf("entry = %q", got.Entries[0].Text)
+	}
+}
+
+// TestParseTranscriptGarbledLineSkipped: a non-JSON line in the middle of the
+// stream is skipped, not fatal — matches ParseResult's behaviour.
+func TestParseTranscriptGarbledLineSkipped(t *testing.T) {
+	stream := `not json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	got := ParseTranscript([]byte(stream))
+	if len(got.Entries) != 2 {
+		t.Fatalf("got %d entries, want 2: %+v", len(got.Entries), got.Entries)
+	}
+	if !got.Success {
+		t.Error("Success should be true despite the garbled prefix")
+	}
+}
+
+// TestParseTranscriptEmpty: no bytes in, no entries out, no Success.
+func TestParseTranscriptEmpty(t *testing.T) {
+	got := ParseTranscript(nil)
+	if len(got.Entries) != 0 {
+		t.Errorf("entries = %v, want empty", got.Entries)
+	}
+	if got.Success {
+		t.Error("Success must be false for empty stream")
+	}
+}
+
+// TestParseTranscriptTruncation: feeding more than EntryCap entries flips
+// Truncated, but the terminal result is still captured (we keep walking the
+// stream past the cap).
+func TestParseTranscriptTruncation(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < EntryCap+10; i++ {
+		// Each tool_call is its own Entry — easiest way to overflow.
+		b.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"`)
+		b.WriteString("t" + strings.Repeat("x", 0))
+		// give each its own id by appending the counter
+		b.WriteString("id-")
+		b.WriteString(itoa(i))
+		b.WriteString(`","title":"x"}}}`)
+		b.WriteString("\n")
+	}
+	b.WriteString(`{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n")
+	got := ParseTranscript([]byte(b.String()))
+	if !got.Truncated {
+		t.Error("Truncated should be true when entries overflow EntryCap")
+	}
+	if len(got.Entries) != EntryCap {
+		t.Errorf("entries=%d, want EntryCap=%d", len(got.Entries), EntryCap)
+	}
+	if got.StopReason != "end_turn" {
+		t.Error("StopReason lost past the cap")
+	}
+}
+
+// TestParseTranscriptUpdateBeforeCall: a tool_call_update with no preceding
+// tool_call still produces an entry (defensive — the run could be truncated
+// at the boundary or use a future ACP shape).
+func TestParseTranscriptUpdateBeforeCall(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"orphan","status":"completed","content":[{"type":"content","content":{"type":"text","text":"out"}}]}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	got := ParseTranscript([]byte(stream))
+	if len(got.Entries) < 1 || got.Entries[0].Kind != EntryToolCall {
+		t.Fatalf("orphan update was dropped: %+v", got.Entries)
+	}
+	if got.Entries[0].Output != "out" {
+		t.Errorf("orphan output = %q", got.Entries[0].Output)
+	}
+}
+
+// TestReadTranscriptMissingFile is a non-error: an in-flight run can have
+// no output.json yet, and the page should still render.
+func TestReadTranscriptMissingFile(t *testing.T) {
+	tmp := t.TempDir()
+	got, err := ReadTranscript(tmp)
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(got.Entries) != 0 {
+		t.Errorf("entries = %+v, want empty", got.Entries)
+	}
+}
+
+// TestReadTranscriptReal parses a recorded output.json and checks that the
+// roundtrip produces something usable.
+func TestReadTranscriptReal(t *testing.T) {
+	tmp := t.TempDir()
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(tmp, OutputFile), []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadTranscript(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Success || got.BytesRead != len(stream) {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// itoa is a local minimal stand-in to avoid importing strconv just for tests.
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	neg := i < 0
+	if neg {
+		i = -i
+	}
+	var buf [20]byte
+	pos := len(buf)
+	for i > 0 {
+		pos--
+		buf[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	return string(buf[pos:])
+}

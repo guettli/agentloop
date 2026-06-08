@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,6 +66,12 @@ type IssueView struct {
 	// resolves the PR via Tracker.FindPRByBranchPrefix.
 	CodePRNumber int
 	CodePRURL    string
+
+	// HasSession is true when the per-issue meta store still carries the acpx
+	// session key. The loop runner deletes it only on terminal cleanup, so a
+	// successful run with a lingering session is the signal that the issue is
+	// being held in a CI-gate or awaiting another async transition.
+	HasSession bool
 }
 
 // IssueDetail extends IssueView with the full list of runs (for the per-issue
@@ -81,12 +88,236 @@ type RunView struct {
 	Result *agent.Result
 }
 
+// RunDetail is one run-XXXX/ directory with its parsed transcript and the
+// presence of the auxiliary files the UI can link to as raw downloads.
+type RunDetail struct {
+	LoopName   string
+	IssueNum   int
+	Name       string
+	Start      time.Time
+	Result     *agent.Result
+	Transcript agent.Transcript
+	HasOutput  bool
+	HasPrompt  bool
+	HasStderr  bool
+}
+
 // GlobalLockView is the state of the global agentloop.lock file.
 type GlobalLockView struct {
 	Held  bool
 	Live  bool
 	PID   int
 	Match string
+}
+
+// IssuePhase is the bucket an issue falls into for the dashboard summary
+// strip. Each issue is classified into exactly one phase per tick.
+type IssuePhase int
+
+const (
+	// PhaseIdle covers issues with no runs, or whose last activity is older
+	// than the 24h reporting window with no current lock or session — they do
+	// not contribute to any visible counter on the summary strip.
+	PhaseIdle IssuePhase = iota
+	// PhaseRunning is set when a live agent owns the issue lock.
+	PhaseRunning
+	// PhaseStale is set when the lock file is present but its owner process
+	// is gone (the daemon will reconcile this on its next tick).
+	PhaseStale
+	// PhaseAwaitingCI is set when the latest run succeeded and the prompt
+	// declares a CIGateLabel and the acpx session is still present — i.e. the
+	// loop is waiting for the open PR's CI to land.
+	PhaseAwaitingCI
+	// PhaseFailed24h is set when the issue's latest run ended in a failure
+	// (error message, classified error or a truncated/crashed stream) within
+	// the last 24 hours.
+	PhaseFailed24h
+	// PhaseDone is set when the issue's latest run succeeded and no
+	// CI-gate hold is in effect.
+	PhaseDone
+)
+
+// summaryWindow is the lookback used for "failed in the last 24h". Kept as a
+// constant rather than a parameter because the dashboard strip is the only
+// caller and the issue description (#137) names the window explicitly.
+const summaryWindow = 24 * time.Hour
+
+// stalenessWindow is the "no activity for a long time" threshold for the
+// per-loop status badge (#145): a loop with its latest run older than this
+// (or with no runs at all) shows up as grey.
+const stalenessWindow = 7 * 24 * time.Hour
+
+// SummaryView is the per-loop (and aggregated) bucket counts shown in the
+// dashboard summary strip. Each issue contributes to Total plus exactly one of
+// the four visible counters (Running, AwaitingCI, Failed24h, Done) — or to
+// none of them if it is idle.
+type SummaryView struct {
+	Total      int
+	Running    int
+	StaleLocks int
+	AwaitingCI int
+	Failed24h  int
+	Done       int
+
+	// LatestRunStart is the most recent run start across all issues in the
+	// loop (or the zero value when no runs exist). Powers the "stale" branch
+	// of Badge — a loop with no recent activity stands out in grey so the
+	// dashboard makes it easy to spot loops the cron has stopped feeding.
+	LatestRunStart time.Time
+}
+
+// Health classifies the summary into a traffic-light state used to colour the
+// strip. Red wins over amber, amber wins over green so a single failure is
+// never hidden by a wall of successes. An empty summary (no issues) is green.
+func (s SummaryView) Health() string {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return "red"
+	}
+	if s.Running > 0 || s.AwaitingCI > 0 {
+		return "amber"
+	}
+	return "green"
+}
+
+// LoopBadge is the single-status badge shown next to a loop on the dashboard
+// (#145). It collapses the per-loop SummaryView into one of four colours so
+// the user can scan the dashboard and click only into loops that need
+// attention, instead of clicking into every loop to find out.
+type LoopBadge struct {
+	// Kind is one of "failing", "active", "idle", "stale". The template maps
+	// it to a CSS class (loop-badge-<kind>) and a human label.
+	Kind string
+
+	// Count is the headline number that drove the colour: failing issues for
+	// red, live agents for blue, healthy issues for green. Zero for stale.
+	Count int
+}
+
+// Badge picks the dominant per-loop status from the summary, with precedence
+// failing > active > idle > stale so the dashboard never hides a fresh
+// failure behind a running agent or a long history of success. "stale" means
+// no run in the last 7 days (or no runs at all) — those loops likely need a
+// human nudge.
+func (s SummaryView) Badge(now time.Time) LoopBadge {
+	if s.Failed24h > 0 || s.StaleLocks > 0 {
+		return LoopBadge{Kind: "failing", Count: s.Failed24h + s.StaleLocks}
+	}
+	if s.Running > 0 {
+		return LoopBadge{Kind: "active", Count: s.Running}
+	}
+	if !s.LatestRunStart.IsZero() && now.Sub(s.LatestRunStart) <= stalenessWindow {
+		return LoopBadge{Kind: "idle", Count: s.AwaitingCI + s.Done}
+	}
+	return LoopBadge{Kind: "stale", Count: 0}
+}
+
+// Summaries walks every loop's issues directory once and returns the per-loop
+// summary keyed by loop name plus the aggregated total. A loop that fails to
+// load is skipped silently so one bad config never blanks the dashboard — the
+// loops list, rendered alongside, already flags the broken loop.
+func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, error) {
+	loops, err := d.Loops()
+	if err != nil {
+		return nil, SummaryView{}, err
+	}
+	perLoop := make(map[string]SummaryView, len(loops))
+	var total SummaryView
+	for _, lv := range loops {
+		l, err := d.FindLoop(lv.Name)
+		if err != nil {
+			// A broken loop is shown in the loops list; the strip just
+			// reports zero for it so the dashboard stays readable.
+			perLoop[lv.Name] = SummaryView{}
+			continue
+		}
+		issues, err := d.Issues(lv.Name, now)
+		if err != nil {
+			return nil, SummaryView{}, err
+		}
+		s := summarize(issues, ciGateByPrompt(l.Prompts), now)
+		s.Total = len(issues)
+		perLoop[lv.Name] = s
+		total.Total += s.Total
+		total.Running += s.Running
+		total.StaleLocks += s.StaleLocks
+		total.AwaitingCI += s.AwaitingCI
+		total.Failed24h += s.Failed24h
+		total.Done += s.Done
+		if s.LatestRunStart.After(total.LatestRunStart) {
+			total.LatestRunStart = s.LatestRunStart
+		}
+	}
+	return perLoop, total, nil
+}
+
+// summarize aggregates a slice of IssueView into one SummaryView. Total is not
+// set here so callers can pre-populate it (the caller already knows len(issues)
+// and the per-loop path treats issues that are skipped for classification as
+// still part of the total).
+func summarize(issues []IssueView, ciGates map[string]string, now time.Time) SummaryView {
+	var s SummaryView
+	for _, iv := range issues {
+		switch classify(iv, ciGates[iv.Prompt], now) {
+		case PhaseRunning:
+			s.Running++
+		case PhaseStale:
+			s.StaleLocks++
+		case PhaseAwaitingCI:
+			s.AwaitingCI++
+		case PhaseFailed24h:
+			s.Failed24h++
+		case PhaseDone:
+			s.Done++
+		}
+		if iv.HasLatestRun && iv.LatestRunStart.After(s.LatestRunStart) {
+			s.LatestRunStart = iv.LatestRunStart
+		}
+	}
+	return s
+}
+
+// classify buckets one issue into a single IssuePhase. ciGateLabel is the
+// CIGateLabel declared by the prompt that last ran this issue, or "" when the
+// prompt is unknown or the prompt does not gate on CI. The order of checks
+// mirrors the loop runner's own precedence: a live lock dominates everything,
+// a stale lock is the next most urgent signal, and only then are terminal run
+// outcomes considered.
+func classify(iv IssueView, ciGateLabel string, now time.Time) IssuePhase {
+	if iv.HasLock && iv.LockLive {
+		return PhaseRunning
+	}
+	if iv.HasLock && !iv.LockLive {
+		return PhaseStale
+	}
+	if iv.Result == nil {
+		return PhaseIdle
+	}
+	if iv.Result.Success {
+		// A successful run that still has a session and whose prompt holds
+		// the output in a CI gate is waiting for CI — the loop runner only
+		// clears the session key on terminal cleanup.
+		if ciGateLabel != "" && iv.HasSession {
+			return PhaseAwaitingCI
+		}
+		return PhaseDone
+	}
+	// Failures only count toward the 24h window: an old failure that has
+	// since been reclassified to NeedSupervisor is not actionable here and
+	// would otherwise drown out fresh signal.
+	if iv.HasLatestRun && now.Sub(iv.LatestRunStart) <= summaryWindow {
+		return PhaseFailed24h
+	}
+	return PhaseIdle
+}
+
+// ciGateByPrompt indexes a loop's prompts by name → CIGateLabel. Prompts that
+// do not declare a gate map to "" so the classifier can do a plain map lookup.
+func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
+	m := make(map[string]string, len(prompts))
+	for _, p := range prompts {
+		m[p.Name] = p.CIGateLabel
+	}
+	return m
 }
 
 // Data is the read-only view of a running agentloop installation.
@@ -260,6 +491,9 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	if prompt, ok, err := store.Get("prompt"); err == nil && ok {
 		v.Prompt = strings.TrimSpace(prompt)
 	}
+	if _, ok, err := store.Get("session"); err == nil && ok {
+		v.HasSession = true
+	}
 	if runDir, ok, err := store.LatestRunDir(); err == nil && ok {
 		v.LatestRun = filepath.Base(runDir)
 		if t, ok, err := store.LatestRunStart(); err == nil && ok {
@@ -308,6 +542,92 @@ func readPRMeta(store *meta.Store, numberKey, urlKey string) (int, string) {
 	}
 	url, _, _ := store.Get(urlKey)
 	return num, strings.TrimSpace(url)
+}
+
+// Run returns the parsed view of one run-XXXX directory for the per-run page.
+// runName is the on-disk basename (e.g. "run-20260607T180755.163788196Z");
+// validated against runNameRE so a crafted name cannot escape the meta dir.
+func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, error) {
+	if !validRunName(runName) {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	runDir := filepath.Join(metaDir, runName)
+	if _, err := os.Stat(runDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fs.ErrNotExist
+		}
+		return nil, err
+	}
+	rd := &RunDetail{LoopName: loopName, IssueNum: number, Name: runName}
+	if t, ok := runStartFromName(runName); ok {
+		rd.Start = t
+	}
+	if r, err := agent.ReadResult(runDir); err == nil {
+		rd.Result = &r
+	}
+	tr, err := agent.ReadTranscript(runDir)
+	if err != nil {
+		return nil, err
+	}
+	rd.Transcript = tr
+	rd.HasOutput = fileExists(filepath.Join(runDir, agent.OutputFile))
+	rd.HasPrompt = fileExists(filepath.Join(runDir, agent.PromptFile))
+	rd.HasStderr = fileExists(filepath.Join(runDir, agent.StderrFile))
+	return rd, nil
+}
+
+// rawFileAllowList is the explicit set of files the raw endpoint will serve.
+// Anything else (lock files, future per-run artifacts) is a 404 by default.
+var rawFileAllowList = map[string]bool{
+	agent.OutputFile: true,
+	agent.PromptFile: true,
+	agent.StderrFile: true,
+}
+
+// RunFile reads one whitelisted file from a run directory. file is matched
+// against rawFileAllowList exactly (no glob), and runName must pass
+// validRunName so a crafted path cannot escape the meta dir.
+func (d *Data) RunFile(loopName string, number int, runName string, file string) ([]byte, error) {
+	if !validRunName(runName) || !rawFileAllowList[file] {
+		return nil, fs.ErrNotExist
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix, runName, file)
+	return os.ReadFile(path)
+}
+
+// runNameRE matches "run-" + the timestamp layout used by meta.Store.CreateRun.
+// Anchored at both ends so no traversal sequences (".." or "/") can slip in.
+var runNameRE = regexp.MustCompile(`^run-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z$`)
+
+func validRunName(name string) bool { return runNameRE.MatchString(name) }
+
+// runStartFromName reverses runDirName so the per-run page can render the run's
+// start time without a second on-disk lookup.
+func runStartFromName(name string) (time.Time, bool) {
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, "run-"), "Z")
+	t, err := time.ParseInLocation("20060102T150405.000000000", ts, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // metaDirNumber extracts NNNN from a "NNNN.meta" directory name.

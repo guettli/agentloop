@@ -106,6 +106,14 @@ type Runner struct {
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
+
+	// cloneCacheReady (and cloneCacheErr) memoise the per-tick refresh of the
+	// shared clone cache so the forge is contacted at most once even when
+	// several per-issue clones are seeded from it. A fresh Runner is built per
+	// tick (see main.go / scheduler.go), so the memoisation naturally resets
+	// at tick boundaries.
+	cloneCacheReady bool
+	cloneCacheErr   error
 }
 
 // dispatcher returns r.Dispatcher or the default agent.LocalDispatcher so the
@@ -1577,7 +1585,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 
 	// Ensure the clone exists (it was removed by cleanup on the OutputLabel
 	// transition) so the agent has a workspace to push fixes from.
-	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n)); err != nil {
+	if err := r.ensureClone(ctx, n); err != nil {
 		return err
 	}
 	if r.HelperCmd != "" {
@@ -1922,7 +1930,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
-	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n)); err != nil {
+	if err := r.ensureClone(ctx, n); err != nil {
 		return err
 	}
 	// Make the clone push-capable: install a credential helper that resolves the
@@ -2125,6 +2133,37 @@ func (r *Runner) cloneDir(n int) string {
 
 func (r *Runner) metaDir(n int) string {
 	return filepath.Join(r.IssuesDir, strconv.Itoa(n)+metaSuffix)
+}
+
+// cloneCacheDir is the shared local clone of headBranch used as a seed for
+// per-issue clones, sibling of IssuesDir (so it survives clone cleanup and is
+// not mistaken for an issue directory).
+func (r *Runner) cloneCacheDir() string {
+	return filepath.Join(filepath.Dir(r.IssuesDir), "clone-cache")
+}
+
+// ensureClone makes the per-issue clone for issue n exist on headBranch. New
+// clones are seeded from the shared local cache via "git clone --local"
+// instead of re-pulling the full history from the forge for every issue
+// (issue #94). The cache itself is refreshed once per tick.
+func (r *Runner) ensureClone(ctx context.Context, n int) error {
+	if err := r.ensureCloneCache(ctx); err != nil {
+		return err
+	}
+	return clone.SeedFromCache(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n))
+}
+
+// ensureCloneCache refreshes (or creates) the per-loop shared clone of
+// headBranch. The result is memoised across the tick so the forge is
+// contacted at most once per tick regardless of how many per-issue clones
+// are seeded from it.
+func (r *Runner) ensureCloneCache(ctx context.Context) error {
+	if r.cloneCacheReady {
+		return r.cloneCacheErr
+	}
+	r.cloneCacheErr = clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir())
+	r.cloneCacheReady = true
+	return r.cloneCacheErr
 }
 
 func (r *Runner) store(n int) *meta.Store {

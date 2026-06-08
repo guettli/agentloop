@@ -44,12 +44,27 @@ func newDaemonCmd() *cobra.Command {
 				originList = []string{"http://" + addr}
 			}
 
+			// Tick channel: capacity 1 + non-blocking sends collapse a burst
+			// of webhooks (or a ticker collision with an in-flight tick) into
+			// at most one queued follow-up tick.
+			tickChan := make(chan struct{}, 1)
+			wake := func(loopName string) {
+				log.Printf("daemon: webhook for loop %s; queueing tick", loopName)
+				select {
+				case tickChan <- struct{}{}:
+				default:
+					// A tick is already queued; the in-flight one will
+					// reconcile any state this webhook reports.
+				}
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
 				Origins:       originList,
 				Data:          webui.NewData(loopDir, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
+				OnWebhook:     wake,
 			})
 			if err != nil {
 				return err
@@ -71,10 +86,11 @@ func newDaemonCmd() *cobra.Command {
 			errCh := make(chan error, 1)
 			go func() { errCh <- srv.Serve(ln) }()
 
-			// Channel to trigger agent loop ticks
-			tickChan := make(chan struct{}, 1)
-
-			// Ticker for periodic ticks
+			// Ticker for periodic ticks. With forge webhooks waking the loop
+			// on relevant events, the periodic tick is the long-interval
+			// safety net (covers cooldown expiry, idle-alert window, missed
+			// webhook deliveries and CI states from providers that do not
+			// deliver checks).
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 
@@ -134,6 +150,6 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
-	cmd.Flags().DurationVar(&interval, "interval", 300*time.Second, "interval between agent loop ticks")
+	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
 	return cmd
 }

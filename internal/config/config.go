@@ -73,6 +73,12 @@ type Config struct {
 	// dedupes the alert: once sent, a re-alert is only emitted after another
 	// full window of continued silence.
 	IdleAlertWindow time.Duration
+
+	// WebhookSecret authenticates POST /webhooks/<loop> on the daemon's Web
+	// UI. Empty disables webhook receipt (the endpoint then returns 401).
+	// Resolved at load time from webhookSecret (inline) or webhookSecretEnv
+	// (env-var name); the two are mutually exclusive.
+	WebhookSecret string
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
@@ -88,6 +94,8 @@ type configYAML struct {
 	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
 	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
 	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
+	WebhookSecret        string   `yaml:"webhookSecret"`
+	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -141,6 +149,18 @@ func Load(path string) (*Config, error) {
 		}
 		c.IdleAlertWindow = d
 	}
+	if y.WebhookSecret != "" && y.WebhookSecretEnv != "" {
+		return nil, fmt.Errorf("invalid %s: webhookSecret and webhookSecretEnv are mutually exclusive", path)
+	}
+	switch {
+	case y.WebhookSecret != "":
+		c.WebhookSecret = y.WebhookSecret
+	case y.WebhookSecretEnv != "":
+		c.WebhookSecret = os.Getenv(y.WebhookSecretEnv)
+		if c.WebhookSecret == "" {
+			return nil, fmt.Errorf("invalid %s: webhookSecretEnv %q is unset or empty", path, y.WebhookSecretEnv)
+		}
+	}
 
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
@@ -178,6 +198,9 @@ func (c *Config) validate() error {
 	}
 	if err := notify.Validate(c.SupervisorNotifyURLs); err != nil {
 		return err
+	}
+	if c.WebhookSecret != "" && len(c.WebhookSecret) < 16 {
+		return fmt.Errorf("webhookSecret must be at least 16 characters, got %d", len(c.WebhookSecret))
 	}
 	return nil
 }

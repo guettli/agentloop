@@ -28,6 +28,7 @@ loop/                                  # config (git-tracked)
 loop-data/                             # runtime state (not tracked)
   agentloop.lock                       # global lock
   REPO-NAME/
+    clone-cache/                       # shared local clone, seed for per-issue clones
     issues/
       NNNN/                            # git clone for solving issue NNNN
       NNNN.meta/                       # per-issue metadata (survives clone cleanup)
@@ -481,6 +482,15 @@ line counts it under `ci_workflow_issues_created=`.
 When (re)using a clone directory: remove unknown / untracked files and reset to the configured
 head-branch (default "main"), so every agent starts from a clean, known state.
 
+To avoid re-downloading the full repository history from the forge for every issue, agentloop
+keeps a shared local clone of the configured head-branch at `loop-data/REPO-NAME/clone-cache/`.
+At most once per tick it is refreshed (`git fetch origin` + reset to `origin/<head-branch>`), and
+a fresh per-issue clone is seeded from it via `git clone --local` (which hard-links pack files on
+the same filesystem). The per-issue clone's `origin` URL is then rewritten back to the forge so
+the agent's push and any later `git fetch` go upstream — not to the local cache. An existing
+per-issue clone is refreshed in place against the forge as before; the cache is only consulted
+when a per-issue clone has to be created from scratch.
+
 After cloning, agentloop installs a per-clone `credential.helper` that calls back into agentloop
 (`agentloop git-credential`) to look up the forge token at push time — using the same resolution as
 forge (`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEA_TOKEN` / `BITBUCKET_TOKEN`, then `FORGE_TOKEN`, then
@@ -930,6 +940,66 @@ Install it for a five-minute interval:
 ```
 */5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
 ```
+
+## Webhooks: skip the wait between ticks
+
+The long-running modes (`agentloop daemon`, `agentloop scheduler`) tick on
+their own interval *and* on forge webhook delivery. A webhook is just a
+"wake the tick loop" signal — agentloop still reconciles every issue against
+the forge on each tick, so a missed or duplicate delivery is harmless and
+the safety-net interval (default `1h`) covers any gap.
+
+The default scheduled interval was lowered from 5 minutes to 1 hour because
+webhooks now drive the responsive path: a labelled issue picks an agent
+within seconds of the label move, a CI status change advances a CI-gated PR
+right away, etc. Set `--interval=5m` to restore the historical cadence (for
+example in `scheduler` mode where webhook delivery is not yet wired — see
+[KUBERNETES.md](KUBERNETES.md)).
+
+To enable webhook receipt for a loop:
+
+1. Add a webhook secret to the loop's `config.yaml`:
+
+   ```yaml
+   webhookSecret: "<a long random string, ≥ 16 chars>"
+   # or, to keep the secret out of git:
+   # webhookSecretEnv: AGENTLOOP_AGENTLOOP_HOOK_SECRET
+   ```
+
+2. Run `agentloop webhook info <loop> --base-url https://your.host` to print
+   the URL, secret and event list to paste into the forge UI:
+
+   ```
+   $ agentloop webhook info agentloop --base-url https://agentloop.example.com
+   URL:          https://agentloop.example.com/webhooks/agentloop
+   Content type: application/json
+   Secret:       <secret>
+   Events to enable in the forge UI:
+     - Issues (labeled / unlabeled / edited)
+     - Issue comments
+     - Pull requests / Merge requests (opened, synced, labeled, closed, merged)
+     - Check runs / Statuses / Workflow runs (or Pipelines on GitLab)
+   ```
+
+3. Register the webhook in the forge:
+   - GitHub: *Settings → Webhooks → Add webhook*. Use the printed URL and
+     secret, pick "application/json", and tick the listed events.
+   - Gitea / Forgejo: *Settings → Webhooks → Add webhook → Gitea*. Same
+     URL, secret, content type, events.
+   - GitLab: *Settings → Webhooks*. Paste the secret into "Secret Token"
+     (GitLab uses a plain shared-token compare, not HMAC), enable Issue,
+     Note, Merge Request and Pipeline events.
+
+agentloop ignores `push` / `fork` / `watch` events and answers the forge's
+test "ping" delivery with HTTP 200 (no tick is queued) so the forge UI
+reports a green test. Deliveries for the wrong repository are rejected with
+HTTP 400. agentloop never installs webhooks itself — it would need
+repo-admin scope and an ownership model for deletion.
+
+`agentloop serve` (the read-only Web UI) is *not* a webhook receiver: its
+`/webhooks/*` endpoint returns HTTP 503 because there is no tick loop to
+wake. Point your forge at the URL of the `agentloop daemon` instance
+instead.
 
 ## Running in Kubernetes
 

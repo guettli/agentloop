@@ -1,6 +1,25 @@
 {{define "content"}}
 <h1 class="mb-4">Dashboard</h1>
 
+{{$pc := pendingCount}}
+{{if gt $pc 0}}
+<div class="alert alert-warning d-flex justify-content-between align-items-center" role="status">
+  <span><strong>{{$pc}} passkey registration(s) awaiting approval.</strong></span>
+  <a href="/admin/passkeys" class="btn btn-sm btn-warning">Review</a>
+</div>
+{{end}}
+
+{{if .Loops}}
+<div class="card mb-4 summary-strip summary-strip-{{.Summary.Health}}" aria-label="Issue summary across all loops">
+  <div class="card-body py-2">
+    <div class="d-flex flex-wrap align-items-center gap-3">
+      <strong class="me-2">All loops</strong>
+      {{template "summary-counts" .Summary}}
+    </div>
+  </div>
+</div>
+{{end}}
+
 <div class="card mb-4">
   <div class="card-header">Global lock</div>
   <div class="card-body">
@@ -25,15 +44,52 @@
 {{else}}
 <div class="list-group">
   {{range .Loops}}
-  <a href="/loop/{{.Name}}" class="list-group-item list-group-item-action">
-    <div class="d-flex w-100 justify-content-between">
-      <h5 class="mb-1">{{.Name}}</h5>
+  {{$s := index $.PerLoop .Name}}
+  {{$b := $s.Badge $.Now}}
+  <a href="/loop/{{.Name}}" class="list-group-item list-group-item-action summary-strip-{{$s.Health}}">
+    <div class="d-flex w-100 justify-content-between align-items-center">
+      <h5 class="mb-1 d-flex align-items-center gap-2">
+        <span class="loop-badge loop-badge-{{$b.Kind}}"
+              title="{{template "loop-badge-title" $b}}"
+              aria-label="{{template "loop-badge-title" $b}}">
+          {{template "loop-badge-text" $b}}
+        </span>
+        {{.Name}}
+      </h5>
       <small class="text-muted">{{len .Prompts}} prompt(s)</small>
     </div>
     <p class="mb-1"><code>{{.RepoURL}}</code></p>
+    <div class="d-flex flex-wrap align-items-center gap-3 mb-1">
+      {{template "summary-counts" $s}}
+    </div>
     <small class="text-muted">Prompts: {{range $i, $p := .Prompts}}{{if $i}}, {{end}}{{$p}}{{end}}</small>
   </a>
   {{end}}
 </div>
 {{end}}
+{{end}}
+
+{{define "loop-badge-text"}}{{if eq .Kind "stale"}}stale{{else}}{{.Count}} {{.Kind}}{{end}}{{end}}
+
+{{define "loop-badge-title"}}{{if eq .Kind "failing"}}{{.Count}} issue(s) need attention (recent failures or stale locks){{else if eq .Kind "active"}}{{.Count}} agent run(s) in progress{{else if eq .Kind "idle"}}{{.Count}} issue(s) healthy; no live runs right now{{else}}No activity in the last 7 days{{end}}{{end}}
+
+{{define "summary-counts"}}
+<span class="summary-count summary-count-running" title="Issues with a live agent right now">
+  <span class="summary-count-num">{{.Running}}</span> running
+</span>
+<span class="summary-count summary-count-awaiting-ci" title="Successful runs holding for CI to land">
+  <span class="summary-count-num">{{.AwaitingCI}}</span> awaiting CI
+</span>
+<span class="summary-count summary-count-failed" title="Issues whose latest run failed in the last 24 hours">
+  <span class="summary-count-num">{{.Failed24h}}</span> failed (24h)
+</span>
+<span class="summary-count summary-count-done" title="Issues whose latest run succeeded">
+  <span class="summary-count-num">{{.Done}}</span> done
+</span>
+{{if .StaleLocks}}
+<span class="summary-count summary-count-stale" title="Locks whose owner process is gone — agentloop will reconcile">
+  <span class="summary-count-num">{{.StaleLocks}}</span> stale locks
+</span>
+{{end}}
+<small class="text-muted ms-auto">{{.Total}} issue(s) total</small>
 {{end}}
