@@ -171,7 +171,7 @@ func podIdentity() string {
 // factory is nil and the loop uses the default LocalDispatcher; inside K8s
 // each loop gets its own JobDispatcher (because the dispatcher carries the
 // loop name in its Job-naming).
-type dispatcherFactory func(loopName string) agent.Dispatcher
+type dispatcherFactory func(l *config.Loop) agent.Dispatcher
 
 // schedulerDispatcherFactory builds a factory that yields a fresh
 // JobDispatcher per loop, configured against the operator's worker template.
@@ -207,10 +207,10 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	if _, ok := cm.Data["pod-spec.json"]; !ok {
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
 	}
-	return func(loopName string) agent.Dispatcher {
-		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, loopName, opts.JobTemplate, binary)
+	return func(l *config.Loop) agent.Dispatcher {
+		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, l.Name, opts.JobTemplate, binary, l.Config.WorkerImage)
 		if err != nil {
-			log.Printf("scheduler: build dispatcher for loop %s: %v", loopName, err)
+			log.Printf("scheduler: build dispatcher for loop %s: %v", l.Name, err)
 			return agent.LocalDispatcher{}
 		}
 		return d
@@ -306,7 +306,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		HelperCmd: helperCmd(),
 	}
 	if factory != nil {
-		r.Dispatcher = factory(l.Name)
+		r.Dispatcher = factory(l)
 	}
 	return r.Run(ctx)
 }

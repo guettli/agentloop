@@ -80,12 +80,15 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
-	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
+	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
 	containers, _ := out["containers"].([]any)
 	if len(containers) != 1 {
 		t.Fatalf("containers = %d, want 1", len(containers))
 	}
 	c0, _ := containers[0].(map[string]any)
+	if c0["image"] != "ghcr.io/example/agentloop:dev" {
+		t.Errorf("empty workerImage should keep template image, got %v", c0["image"])
+	}
 	cmd, _ := c0["command"].([]string)
 	if len(cmd) != 1 || cmd[0] != "/usr/local/bin/agentloop" {
 		t.Fatalf("command = %v, want [/usr/local/bin/agentloop]", cmd)
@@ -112,11 +115,34 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 	}
 }
 
+func TestOverlayWorkerCommandOverridesImage(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{"name": "worker", "image": "ghcr.io/guettli/default:latest"},
+		},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "ghcr.io/acme/repo-dev:latest", "",
+		agent.Issue{Number: 7}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		})
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	if c0["image"] != "ghcr.io/acme/repo-dev:latest" {
+		t.Errorf("workerImage override not applied, got %v", c0["image"])
+	}
+	// The source template must not be mutated by the override.
+	srcContainers, _ := template["containers"].([]any)
+	src, _ := srcContainers[0].(map[string]any)
+	if src["image"] != "ghcr.io/guettli/default:latest" {
+		t.Errorf("template image was mutated: %v", src["image"])
+	}
+}
+
 func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "a"}},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	})
 	// Mutating the output should not touch the source template.
