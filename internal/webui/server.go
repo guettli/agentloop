@@ -97,7 +97,10 @@ func New(cfg Config) (*Server, error) {
 	// {{with build}}…{{end}} so every page shows the same info without each
 	// handler having to thread it through its page struct.
 	tmpl, err := template.New("").Funcs(template.FuncMap{
-		"build": s.buildView,
+		"build":    s.buildView,
+		"relTime":  s.relTime,
+		"utcStamp": utcStamp,
+		"isoStamp": isoStamp,
 	}).ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse templates: %w", err)
@@ -118,6 +121,7 @@ type BuildView struct {
 	CommitShort      string
 	Date             string
 	GoVersion        string
+	StartTime        time.Time
 	StartTimeRFC     string
 	StartTimeDisplay string
 	UptimeDisplay    string
@@ -137,11 +141,80 @@ func (s *Server) buildView() BuildView {
 		CommitShort:      i.CommitShort,
 		Date:             i.Date,
 		GoVersion:        i.GoVersion,
+		StartTime:        i.StartTime,
 		StartTimeRFC:     i.StartTime.UTC().Format(time.RFC3339),
 		StartTimeDisplay: i.StartTime.UTC().Format("2006-01-02 15:04:05 UTC"),
 		UptimeDisplay:    up.String(),
 		Copy:             fmt.Sprintf("%s · started %s · up %s", i.String(), i.StartTime.UTC().Format(time.RFC3339), up),
 	}
+}
+
+// relTime returns a short relative-time label ("5 min ago", "yesterday")
+// suitable for inline display next to timestamps. The wall-clock for now
+// comes from s.now so tests can pin it. A zero time returns "".
+func (s *Server) relTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := s.now().Sub(t)
+	future := d < 0
+	if future {
+		d = -d
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return plural(int(d/time.Minute), "min", future)
+	case d < 24*time.Hour:
+		return plural(int(d/time.Hour), "h", future)
+	case d < 48*time.Hour:
+		if future {
+			return "tomorrow"
+		}
+		return "yesterday"
+	case d < 7*24*time.Hour:
+		return plural(int(d/(24*time.Hour)), "day", future)
+	case d < 30*24*time.Hour:
+		return plural(int(d/(7*24*time.Hour)), "week", future)
+	default:
+		return t.UTC().Format("2006-01-02")
+	}
+}
+
+// plural formats a relative-time bucket with English pluralisation and the
+// "ago"/"in" direction. unit is "min", "h", "day" or "week"; for "h"/"min"
+// no plural-s is appended (matches "5 h ago" / "5 min ago").
+func plural(n int, unit string, future bool) string {
+	switch unit {
+	case "h", "min":
+		// no -s
+	default:
+		if n != 1 {
+			unit += "s"
+		}
+	}
+	if future {
+		return fmt.Sprintf("in %d %s", n, unit)
+	}
+	return fmt.Sprintf("%d %s ago", n, unit)
+}
+
+// utcStamp is the canonical human-readable UTC form shown in tooltips.
+func utcStamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// isoStamp is the canonical machine-readable form used in <time datetime=…>.
+// Browsers parse it for the tooltip's local-time line.
+func isoStamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func (s *Server) routes() {

@@ -40,7 +40,7 @@
       <button class="accordion-button {{if $i}}collapsed{{end}}" type="button"
               data-bs-toggle="collapse" data-bs-target="#run-{{$i}}">
         <span class="me-3">{{$run.Name}}</span>
-        <small class="text-muted me-3">{{$run.Start.UTC.Format "2006-01-02 15:04:05 UTC"}}</small>
+        <small class="text-muted me-3">{{template "ago" $run.Start}}</small>
         {{if $run.Result}}
           {{if $run.Result.Success}}
             <span class="badge text-bg-success">success</span>
