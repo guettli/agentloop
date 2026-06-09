@@ -49,6 +49,13 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch"]
+  # Preflight (agentloop preflight, and the scheduler startup self-check)
+  # reads Secrets named by the worker template (envFrom/volume references,
+  # imagePullSecrets) to verify they exist before the first worker is
+  # dispatched. Only "get" is needed — preflight never reads Secret data.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
