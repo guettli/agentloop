@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -52,12 +53,17 @@ func newServeCmd() *cobra.Command {
 				originList = []string{"http://" + addr}
 			}
 
+			// `serve` does not run any ticks, so the registry stays empty —
+			// but wiring it lets /metrics still serve build_info and a
+			// well-formed (empty) body so a scraper does not 503 on a
+			// read-only deployment.
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
 				Origins:       originList,
 				Data:          webui.NewData(loopDir, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
+				Metrics:       metrics.NewRegistry(),
 			})
 			if err != nil {
 				return err

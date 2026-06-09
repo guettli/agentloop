@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/k8s"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -66,6 +67,11 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}
 
+			// One registry per process is shared between the tick worker and
+			// the Web UI handler, so /metrics and the dashboard health card
+			// observe the same numbers.
+			reg := metrics.NewRegistry()
+
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
@@ -73,6 +79,7 @@ func newDaemonCmd() *cobra.Command {
 				Data:          webui.NewData(loopDir, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:     wake,
+				Metrics:       reg,
 			})
 			if err != nil {
 				return err
@@ -131,6 +138,7 @@ func newDaemonCmd() *cobra.Command {
 				Interval:     interval,
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
+				Metrics:      reg,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
 			if err != nil {
