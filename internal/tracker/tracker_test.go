@@ -2,8 +2,12 @@ package tracker
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	forges "github.com/git-pkgs/forge"
 )
 
 func TestNewRejectsEmptyURL(t *testing.T) {
@@ -84,6 +88,57 @@ func TestCombineCIVerdicts(t *testing.T) {
 		if got := combineCIVerdicts(c.in); got != c.want {
 			t.Errorf("%s: combineCIVerdicts(%v) = %q, want %q", c.name, c.in, got, c.want)
 		}
+	}
+}
+
+// TestGithubMergeabilityTriState covers the GitHub PR-detail decode path that
+// distinguishes "not yet computed" (mergeable: null) from "definitely not
+// mergeable" (mergeable: false) — the bug behind issue #218. The forge
+// library's PullRequest.Mergeable bool collapses null to false, so we read
+// the raw API response ourselves to preserve the distinction.
+func TestGithubMergeabilityTriState(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code int
+		want Mergeability
+		ok   bool
+	}{
+		{"null is unknown", `{"mergeable": null}`, http.StatusOK, MergeableUnknown, true},
+		{"missing is unknown", `{}`, http.StatusOK, MergeableUnknown, true},
+		{"true is yes", `{"mergeable": true}`, http.StatusOK, MergeableYes, true},
+		{"false is no", `{"mergeable": false}`, http.StatusOK, MergeableNo, true},
+		{"non-200 falls back", `{}`, http.StatusInternalServerError, "", false},
+		{"bad json falls back", `not json`, http.StatusOK, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got, want := r.URL.Path, "/repos/o/r/pulls/7"; got != want {
+					t.Errorf("URL path = %q, want %q", got, want)
+				}
+				if got := r.Header.Get("Authorization"); got != "Bearer fake-token" {
+					t.Errorf("Authorization = %q, want %q", got, "Bearer fake-token")
+				}
+				w.WriteHeader(c.code)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			defer srv.Close()
+			cli := &Client{
+				owner:   "o",
+				repo:    "r",
+				token:   "fake-token",
+				ftype:   forges.GitHub,
+				apiBase: srv.URL,
+			}
+			got, ok := cli.githubMergeability(context.Background(), 7)
+			if ok != c.ok {
+				t.Fatalf("ok = %v, want %v", ok, c.ok)
+			}
+			if got != c.want {
+				t.Errorf("Mergeability = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
