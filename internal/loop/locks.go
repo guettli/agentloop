@@ -46,6 +46,14 @@ const infraNextAttemptKey = "infra-next-attempt"
 // Reset by cleanup on terminal transitions.
 const ciFixAttemptsKey = "ci-fix-attempts"
 
+// ciPendingSinceKey is the per-issue meta key recording when the current
+// "CI on the PR keeps reporting pending" streak began (RFC3339 timestamp).
+// Written on the first pending observation inside the CI gate, cleared as
+// soon as CI reports any non-pending status (success or failure), and
+// cleared by cleanup on terminal transitions. Drives the CI-pending
+// watchdog (see pollCIGateOne and prompt.CIPendingTimeout).
+const ciPendingSinceKey = "ci-pending-since"
+
 // conflictFixAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each

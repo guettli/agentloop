@@ -1870,17 +1870,18 @@ func TestRunRecordsMetricsRegistry(t *testing.T) {
 // before the issue advances to OutputLabel.
 func codeWithCIGatePrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:           "code",
-		InputLabel:     "loop/code",
-		InProcessLabel: "loop/code-in-process",
-		OutputLabel:    "loop/code-done",
-		CIGateLabel:    "loop/code-ci-pending",
-		MaxCIFixes:     config.DefaultMaxCIFixes,
-		OpenOnly:       true,
-		Concurrency:    1,
-		Timeout:        config.DefaultTimeout,
-		MaxRestarts:    config.DefaultMaxRestarts,
-		Body:           "do the code",
+		Name:             "code",
+		InputLabel:       "loop/code",
+		InProcessLabel:   "loop/code-in-process",
+		OutputLabel:      "loop/code-done",
+		CIGateLabel:      "loop/code-ci-pending",
+		MaxCIFixes:       config.DefaultMaxCIFixes,
+		CIPendingTimeout: config.DefaultCIPendingTimeout,
+		OpenOnly:         true,
+		Concurrency:      1,
+		Timeout:          config.DefaultTimeout,
+		MaxRestarts:      config.DefaultMaxRestarts,
+		Body:             "do the code",
 	}
 }
 
@@ -1975,7 +1976,9 @@ func TestCIGatePassAdvancesToOutput(t *testing.T) {
 }
 
 // TestCIGatePendingWaits: a pending CI run leaves the issue in CIGateLabel
-// for a later tick.
+// for a later tick. The watchdog records the start of the pending streak on
+// the first observation so a later tick can decide whether the timeout has
+// been exceeded.
 func TestCIGatePendingWaits(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
@@ -1989,6 +1992,166 @@ func TestCIGatePendingWaits(t *testing.T) {
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") {
 		t.Fatalf("pending CI should leave issue in gate: %v", got)
+	}
+	v, ok, err := r.store(1).Get(ciPendingSinceKey)
+	if err != nil {
+		t.Fatalf("read ciPendingSinceKey: %v", err)
+	}
+	if !ok || v == "" {
+		t.Fatal("first pending observation must record ciPendingSinceKey")
+	}
+}
+
+// TestCIGatePendingWatchdogWaitsUntilTimeout: once the watchdog timer is
+// set, ticks within the configured timeout window leave the issue in
+// CIGateLabel (no comment, no escalation, no double-write of the timer).
+func TestCIGatePendingWatchdogWaitsUntilTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer 10 minutes ago — under the default 30m timeout.
+	start := now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(ciPendingSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("within timeout the issue must stay in gate: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no comment expected within timeout, got %v", f.comments[1])
+	}
+	if v, _, _ := r.store(1).Get(ciPendingSinceKey); v != start {
+		t.Fatalf("ciPendingSinceKey should not be rewritten on follow-up pending ticks: got %q want %q", v, start)
+	}
+}
+
+// TestCIGatePendingWatchdogEscalates: when the recorded pending streak has
+// exceeded the prompt's CIPendingTimeout, pollCIGateOne escalates the issue
+// to NeedSupervisor with a comment that explains why.
+func TestCIGatePendingWatchdogEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer well past the default 30m timeout.
+	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(ciPendingSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("timed-out CI gate must escalate to NeedSupervisor: %v", got)
+	}
+	// The CIGateLabel is preserved alongside SupervisorLabel so the supervisor
+	// sees the state the issue was escalated from (matches fail() semantics).
+	if !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("loop/code-ci-pending should be preserved alongside NeedSupervisor: %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatal("expected a watchdog escalation comment")
+	}
+	if !strings.Contains(f.comments[1][0], "stayed pending") || !strings.Contains(f.comments[1][0], "PR #7") {
+		t.Fatalf("comment should explain the timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGatePendingWatchdogDisabled: CIPendingTimeout=0 preserves the
+// pre-watchdog "wait forever" behaviour — no timer is written and no
+// escalation happens regardless of how long CI has been pending.
+func TestCIGatePendingWatchdogDisabled(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 0
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("watchdog disabled: issue must stay in gate, got %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("watchdog disabled: ciPendingSinceKey must not be written")
+	}
+}
+
+// TestCIGatePendingTimerClearedOnSuccess: a CI success after a pending
+// streak clears the timer (and advances the issue out of the gate) so any
+// future re-entry to the gate starts with a fresh deadline.
+func TestCIGatePendingTimerClearedOnSuccess(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusSuccess
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("CI success should advance to OutputLabel: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("ciPendingSinceKey should be cleared after CI success")
+	}
+}
+
+// TestCIGatePendingTimerClearedOnFailure: a CI failure after a pending
+// streak clears the timer before relaunching the agent — a later pending
+// streak (post CI-fix push) must not inherit the old deadline.
+func TestCIGatePendingTimerClearedOnFailure(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("ciPendingSinceKey should be cleared after CI failure")
 	}
 }
 

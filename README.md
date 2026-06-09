@@ -465,7 +465,10 @@ set, a successful agent run that would otherwise transition to `OutputLabel` is 
 
 - **CI pass** → the issue advances to `OutputLabel` (or to the prompt's `ciPassLabel`, see below)
   and the run is fully cleaned up.
-- **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks.
+- **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks. If CI keeps
+  reporting pending for longer than `ciPendingTimeout` (per-prompt front-matter, default `30m`),
+  the watchdog escalates the issue to `NeedSupervisor` instead of waiting indefinitely. Set
+  `ciPendingTimeout: 0` to disable the watchdog and restore the legacy "wait forever" behaviour.
 - **CI failure** → the same acpx session is resumed with a CI-fix prompt and the issue moves back
   to `InProcessLabel` for the normal lifecycle to handle the resumed run. The clone directory and
   session name survive the hold, so the resumed agent has its prior context.
@@ -668,8 +671,10 @@ revise the plan. When the plan is right, the human adds `loop/code` to the same 
 of `loop/plan-done`). agentloop runs the code agent, which opens its own PR and exits. Because the
 `code` prompt declares a `ciGateLabel`, the issue is then held in `loop/code-ci-pending` until CI on
 that PR passes: a failure resumes the agent to fix it (up to `maxCIFixes` times, then
-`NeedSupervisor`), and only a green CI advances the issue to `loop/code-done`. A human reviews the
-code PR and merges it. The plan PR remains open as a review-only artefact and must not be merged.
+`NeedSupervisor`); CI that stays pending past `ciPendingTimeout` (default `30m`) also escalates to
+`NeedSupervisor` so a misconfigured workflow does not silently stall the loop; and only a green CI
+advances the issue to `loop/code-done`. A human reviews the code PR and merges it. The plan PR
+remains open as a review-only artefact and must not be merged.
 Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at each step.
 (See "CI gate" above.)
 

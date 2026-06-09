@@ -64,6 +64,10 @@ func TestDefaultCodePromptGatesOnCI(t *testing.T) {
 	if code.MaxCIFixes < 1 {
 		t.Errorf("code MaxCIFixes = %d, want >= 1 so CI failures are retried", code.MaxCIFixes)
 	}
+	if code.CIPendingTimeout != DefaultCIPendingTimeout {
+		t.Errorf("code CIPendingTimeout = %s, want %s so a stuck CI workflow eventually escalates",
+			code.CIPendingTimeout, DefaultCIPendingTimeout)
+	}
 }
 
 // A user file with `default: plan` adopts the built-in's body, concurrency,
