@@ -379,6 +379,11 @@ the cluster. It honours the Deployment's update strategy, so `Recreate`
 (required because `loop-data` is `ReadWriteOnce`) keeps the old Pod from
 holding the PVC while the new one starts.
 
+Docs-only pushes (changes confined to `*.md` / `LICENSE`) still get a
+monotonic `vX.Y.Z` tag, but the workflow retags the existing `:latest`
+digest instead of rebuilding. keel sees no digest change and does not roll
+the Pod, so leader ticks are not interrupted by README edits.
+
 After CI finishes a version bump, watch the new Pod come up and confirm its
 running image digest matches the freshly built `:latest`:
 
