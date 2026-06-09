@@ -1,8 +1,10 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -150,6 +152,11 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
+	logBuf := &bytes.Buffer{}
+	prevLog := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+
 	client := newTestClient(t, ts.URL)
 	d := &JobDispatcher{
 		Client:          client,
@@ -198,6 +205,19 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	labels := lastJob.Spec.Template.Metadata.Labels
 	if labels["agentloop.io/issue"] != "42" || labels["agentloop.io/loop"] != "acme" {
 		t.Errorf("labels missing or wrong: %v", labels)
+	}
+	// The dispatcher must log the worker Job name so an operator reading the
+	// leader log can run `kubectl logs job/<name>` without guessing.
+	logged := logBuf.String()
+	for _, want := range []string{
+		"dispatched worker",
+		"job=" + lastJob.Metadata.Name,
+		"loop=acme",
+		"issue=42",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("dispatch log missing %q in %q", want, logged)
+		}
 	}
 }
 

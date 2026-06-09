@@ -165,6 +165,10 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	if err := d.Client.CreateJob(ctx, d.Namespace, job); err != nil {
 		return lock.Info{}, err
 	}
+	// Surface the Job name so an operator reading the leader log can jump
+	// straight to `kubectl logs job/<name>` instead of guessing the SafeJobName
+	// hash.
+	log.Printf("k8s: dispatched worker job=%s loop=%s issue=%d", jobName, d.LoopName, issue.Number)
 	return lock.Info{Match: jobName}, nil
 }
 
