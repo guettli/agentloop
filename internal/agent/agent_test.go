@@ -1,11 +1,11 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func writeTemp(t *testing.T, name, content string) string {
@@ -116,10 +116,11 @@ func TestRenderPrompt(t *testing.T) {
 	}
 }
 
-// TestStartRunsDetachedStub launches a stub "acpx" that echoes its args and cwd
-// as JSON to stdout (for the prompt run) and exits 0 silently for the prior
-// `sessions ensure` invocation. It verifies output capture, cwd and arg passing.
-func TestStartRunsDetachedStub(t *testing.T) {
+// TestRunInvokesStub launches a stub "acpx" that echoes its args and cwd as
+// JSON to stdout (for the prompt run) and exits 0 silently for the prior
+// `sessions ensure` invocation. It verifies output capture, cwd and arg passing
+// through the foreground Run path used by the worker Pod.
+func TestRunInvokesStub(t *testing.T) {
 	dir := t.TempDir()
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
@@ -158,39 +159,24 @@ printf '{"args":"%s","pwd":"%s"}' "$*" "$PWD"
 		StderrPath: filepath.Join(runDir, StderrFile),
 	}
 
-	pid, err := Start(spec)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if pid <= 0 {
-		t.Fatalf("bad pid %d", pid)
+	if err := Run(context.Background(), spec); err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 
-	out := waitForFile(t, outPath)
+	out, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
 	wantArgs := "--format json claude -s agentloop-test-issue-1 --file " + promptPath
-	if !strings.Contains(out, wantArgs) {
+	if !strings.Contains(string(out), wantArgs) {
 		t.Errorf("output missing expected args %q: %s", wantArgs, out)
 	}
-	if !strings.Contains(out, `"pwd":"`+cloneDir) {
+	if !strings.Contains(string(out), `"pwd":"`+cloneDir) {
 		t.Errorf("agent did not run in clone dir: %s", out)
 	}
 }
 
-func waitForFile(t *testing.T, path string) string {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		b, err := os.ReadFile(path)
-		if err == nil && len(b) > 0 {
-			return string(b)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("file %s not written in time", path)
-	return ""
-}
-
-func TestStartRunsWorkspaceSetupScript(t *testing.T) {
+func TestRunInvokesWorkspaceSetupScript(t *testing.T) {
 	dir := t.TempDir()
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
@@ -229,8 +215,8 @@ echo "setup_ok" > ` + sentinel + `
 		StderrPath: filepath.Join(runDir, StderrFile),
 	}
 
-	if _, err := Start(spec); err != nil {
-		t.Fatalf("Start: %v", err)
+	if err := Run(context.Background(), spec); err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 
 	// Verify setup script ran
@@ -243,7 +229,7 @@ echo "setup_ok" > ` + sentinel + `
 	}
 }
 
-func TestStartRunsWorkspaceSetupScriptFailure(t *testing.T) {
+func TestRunReportsWorkspaceSetupFailure(t *testing.T) {
 	dir := t.TempDir()
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
@@ -281,9 +267,11 @@ exit 1
 		StderrPath: filepath.Join(runDir, StderrFile),
 	}
 
-	if _, err := Start(spec); err == nil {
+	err = Run(context.Background(), spec)
+	if err == nil {
 		t.Fatal("expected error from failed setup script, got nil")
-	} else if !strings.Contains(err.Error(), "workspace setup failed") {
+	}
+	if !strings.Contains(err.Error(), "workspace setup failed") {
 		t.Errorf("unexpected error: %v", err)
 	}
 }

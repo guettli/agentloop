@@ -1,24 +1,24 @@
 # Running agentloop in Kubernetes
 
-agentloop is a small Go binary that is invoked periodically (one "tick" per
-invocation — see README.md). Any Kubernetes distribution can host it: this
-guide uses [k3s](https://k3s.io/) as the example because it installs with one
-command on a single VM, but the same manifests work on GKE, AKS, EKS, Syself,
-OpenShift, k0s, kind/minikube — anything that speaks the Kubernetes API.
+agentloop is a Kubernetes-only Go binary: the long-running entrypoints
+(`agentloop daemon` and `agentloop scheduler`) refuse to start outside a Pod.
+Any Kubernetes distribution can host it: this guide uses
+[k3s](https://k3s.io/) as the example because it installs with one command on
+a single VM, but the same manifests work on GKE, AKS, EKS, Syself, OpenShift,
+k0s, kind/minikube — anything that speaks the Kubernetes API.
 
 ## Pick the right workload type: `Deployment`, not `CronJob`
 
-The obvious mapping ("agentloop runs from cron" → "use a `CronJob`") is
-**wrong**. A `CronJob` Pod terminates when its main process exits, and that
-kills every subprocess the Pod's PID 1 spawned — including the detached `acpx`
-agent processes agentloop relies on. The detached-agent design (see README
-"Loop" and "Locking and crash recovery") assumes the agent survives the tick
-that started it.
+agentloop runs as a long-lived process. The leader uses a Lease-based leader
+election so multiple replicas can run safely, and each "tick" dispatches the
+per-issue agents as their own short-lived `batch/v1.Jobs`. A `CronJob` is the
+wrong shape because the leader needs to stay up between ticks (it owns the
+Lease, serves webhooks, and holds the in-memory tick channel).
 
-Use a long-lived `Deployment` Pod with an internal scheduling loop instead:
-the Pod stays up between ticks, so a running agent is just another process
-inside it. agentloop's global lock (`<loop-data>/agentloop.lock`) prevents
-overlapping ticks even when the inner loop fires faster than a tick takes.
+Use a long-lived `Deployment` Pod instead: the Pod stays up between ticks, and
+the per-issue worker Pods (created by `agentloop`'s built-in
+`JobDispatcher`) inherit the right environment from the worker template
+ConfigMap.
 
 ## What you need
 
@@ -44,8 +44,8 @@ the manifests below do), or build your own:
 docker build -f docker/Dockerfile -t agentloop:dev .
 ```
 
-`tini` reaps zombie children, which matters because agentloop spawns detached
-`acpx` processes whose parent (agentloop) exits between ticks.
+`tini` is the image's PID 1 (signal forwarding and zombie reaping) — handy for
+both the leader Pod and the per-issue worker Pods.
 
 The agent CLI itself (Claude, Codex, Gemini, …) is launched by `acpx`; install
 whichever one your `acpx-config` selects in the same image, or mount its
@@ -297,8 +297,7 @@ resolves push credentials transparently.
   watchdog fires first.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
-  whose issue no longer carries the matching InProcessLabel as an orphan
-  (today's behaviour, just driven by Job listings rather than `/proc`).
+  whose issue no longer carries the matching InProcessLabel as an orphan.
 * **PVC backups.** Same as the single-replica setup — back up `loop-data/`
   as you would any stateful volume.
 
@@ -394,9 +393,9 @@ appearing in GHCR.
 
 ## Operational notes
 
-- **One replica only.** The global lock is a file on disk; running two
-  replicas means two agentloop processes racing on the same volume.
-  `replicas: 1` + `strategy: Recreate` is the only correct configuration.
+- **Replicas.** Each replica joins a Lease-based leader election, so it is
+  safe to scale beyond one. Only the leader runs ticks; non-leaders idle
+  waiting for the Lease.
 - **Forge token lifecycle.** Rotate the token by updating the `Secret`; the
   next tick picks it up. The per-clone git credential helper resolves the
   token at push time (see README "Clone lifecycle"), so no clone needs to be
@@ -405,6 +404,6 @@ appearing in GHCR.
   acpx session store. Back it up the same way you back up any other stateful
   PVC in your cluster.
 - **Resource requests.** A single tick is cheap (seconds of Go); the
-  detached agent is what consumes CPU/RAM. Size requests against the
-  agent, not agentloop itself — a Claude/Codex run can easily want a couple
-  of GB.
+  per-issue agent is what consumes CPU/RAM. Size the worker template's
+  requests against the agent — a Claude/Codex run can easily want a couple
+  of GB. The leader Pod itself can stay small.

@@ -20,7 +20,8 @@ import (
 // newDaemonCmd implements: agentloop daemon [flags]
 //
 // daemon runs both the read-only Web UI server and the periodic agent loop
-// ticks in a single Go process.
+// ticks in a single Go process. It is Kubernetes-only: each tick dispatches
+// per-issue agents as batch/v1.Jobs via internal/k8s.JobDispatcher.
 func newDaemonCmd() *cobra.Command {
 	var (
 		loopDir, dataDir string
@@ -38,6 +39,9 @@ func newDaemonCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := k8s.RequireInCluster(); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
 			resolvedData, err := resolveDataDir(loopDir, dataDir)
 			if err != nil {
 				return err
@@ -117,22 +121,20 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			var factory dispatcherFactory
-			if k8s.InCluster() {
-				client, err := k8s.NewInClusterClient()
-				if err != nil {
-					return fmt.Errorf("daemon: %w", err)
-				}
-				factory, err = schedulerDispatcherFactory(ctx, client, schedulerOpts{
-					LoopDir:      loopDir,
-					DataDir:      resolvedData,
-					Interval:     interval,
-					JobTemplate:  jobTemplate,
-					WorkerBinary: workerBinary,
-				})
-				if err != nil {
-					return err
-				}
+			client, err := k8s.NewInClusterClient()
+			if err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
+			schedOpts := schedulerOpts{
+				LoopDir:      loopDir,
+				DataDir:      resolvedData,
+				Interval:     interval,
+				JobTemplate:  jobTemplate,
+				WorkerBinary: workerBinary,
+			}
+			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
+			if err != nil {
+				return err
 			}
 
 			// Tick worker
@@ -143,19 +145,7 @@ func newDaemonCmd() *cobra.Command {
 						return
 					case <-tickChan:
 						log.Printf("daemon: starting agent loop tick")
-						var err error
-						if k8s.InCluster() {
-							err = tickOnce(ctx, schedulerOpts{
-								LoopDir:      loopDir,
-								DataDir:      resolvedData,
-								Interval:     interval,
-								JobTemplate:  jobTemplate,
-								WorkerBinary: workerBinary,
-							}, factory)
-						} else {
-							err = runAll(ctx, loopDir, resolvedData)
-						}
-						if err != nil {
+						if err := tickOnce(ctx, schedOpts, factory); err != nil {
 							log.Printf("daemon: agent loop tick error: %v", err)
 						} else {
 							log.Printf("daemon: agent loop tick completed successfully")
@@ -185,7 +175,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
-	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
+	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	return cmd
 }

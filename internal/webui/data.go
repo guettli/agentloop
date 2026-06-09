@@ -182,7 +182,7 @@ type SummaryView struct {
 	// LatestRunStart is the most recent run start across all issues in the
 	// loop (or the zero value when no runs exist). Powers the "stale" branch
 	// of Badge — a loop with no recent activity stands out in grey so the
-	// dashboard makes it easy to spot loops the cron has stopped feeding.
+	// dashboard makes it easy to spot loops the scheduler has stopped feeding.
 	LatestRunStart time.Time
 }
 

@@ -1,0 +1,138 @@
+package loop
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"syscall"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/lock"
+)
+
+// localTestDispatcher launches acpx as a detached child of the test process
+// and uses lock.Live (PID + cmdline + start time) for liveness. It exists so
+// the loop tests can keep exercising the crash-recovery / orphan-detection
+// machinery against real subprocesses; production code has only the
+// Kubernetes JobDispatcher.
+type localTestDispatcher struct{}
+
+func (localTestDispatcher) Start(_ context.Context, _ agent.Issue, spec agent.StartSpec) (lock.Info, error) {
+	pid, err := startDetached(spec)
+	if err != nil {
+		return lock.Info{}, err
+	}
+	info := lock.Info{PID: pid, Match: spec.PromptPath}
+	if start, ok := lock.ProcStarttime(pid); ok {
+		info.Start = start
+	}
+	return info, nil
+}
+
+func (localTestDispatcher) Live(info lock.Info) bool { return lock.Live(info) }
+
+// startDetached launches acpx via Setsid so it survives the parent test
+// goroutine and the per-issue lock's /proc-based liveness probing has a real
+// detached process to observe. It mirrors the runtime behaviour the deleted
+// agent.LocalDispatcher used to provide.
+func startDetached(spec agent.StartSpec) (int, error) {
+	if spec.Config == nil {
+		return 0, fmt.Errorf("agent: nil config")
+	}
+	if spec.Session == "" {
+		return 0, fmt.Errorf("agent: empty session name")
+	}
+	bin := spec.Bin
+	if bin == "" {
+		bin = agent.ExeName
+	}
+
+	if err := runEnsureSession(bin, spec); err != nil {
+		return 0, err
+	}
+
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = stdin.Close() }()
+	out, err := os.Create(spec.OutputPath)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = out.Close() }()
+	errf, err := os.Create(spec.StderrPath)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = errf.Close() }()
+
+	cmd := exec.Command(bin, dispatchArgs(spec)...)
+	cmd.Dir = spec.CloneDir
+	cmd.Stdin = stdin
+	cmd.Stdout = out
+	cmd.Stderr = errf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	sealInheritedFDs()
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("start %s: %w", bin, err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	return pid, nil
+}
+
+// runEnsureSession mirrors agent.ensureSession but is reachable from this
+// package's tests without exporting an internal API.
+func runEnsureSession(bin string, spec agent.StartSpec) error {
+	cmd := exec.Command(bin, ensureArgs(spec)...)
+	cmd.Dir = spec.CloneDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
+	}
+	return nil
+}
+
+// dispatchArgs returns the acpx prompt-launch argv, matching the order
+// agent.StartSpec.args() builds in production.
+func dispatchArgs(spec agent.StartSpec) []string {
+	var args []string
+	args = append(args, spec.Config.GlobalArgs...)
+	if spec.Config.Timeout > 0 {
+		args = append(args, "--timeout", strconv.Itoa(spec.Config.Timeout))
+	}
+	args = append(args, "--format", agent.OutputFormat)
+	args = append(args, spec.Config.Agent)
+	args = append(args, spec.Config.PromptArgs...)
+	args = append(args, "-s", spec.Session, "--file", spec.PromptPath)
+	return args
+}
+
+// ensureArgs returns the `sessions ensure` argv, matching
+// agent.StartSpec.ensureSessionArgs().
+func ensureArgs(spec agent.StartSpec) []string {
+	var args []string
+	args = append(args, spec.Config.GlobalArgs...)
+	args = append(args, spec.Config.Agent, "sessions", "ensure", "--name", spec.Session)
+	return args
+}
+
+// sealInheritedFDs marks all open file descriptors ≥ 3 as close-on-exec so
+// the detached child does not inherit fds (lockfiles, sockets, …) that leaked
+// in from the test binary.
+func sealInheritedFDs() {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		n, err := strconv.Atoi(e.Name())
+		if err != nil || n < 3 {
+			continue
+		}
+		syscall.CloseOnExec(n)
+	}
+}

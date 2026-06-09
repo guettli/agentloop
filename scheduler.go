@@ -38,21 +38,14 @@ const defaultLeaseName = "agentloop"
 // PodSpec from. It must live in the same namespace as the leader Pod.
 const defaultJobTemplateConfigMap = "agentloop-job-template"
 
-// newSchedulerCmd is the K8s-aware long-running entrypoint. It replaces the
-// shell `while true; do agentloop; sleep 300; done` wrapper:
-//
-//   - Inside a Kubernetes Pod (KUBERNETES_SERVICE_HOST set) it joins a Lease-
-//     based leader election with its peers, and only the leader actually runs
-//     ticks. Each tick dispatches per-issue agents as batch/v1.Jobs, so the
-//     agent process lives in a worker Pod instead of the leader's process
-//     tree.
-//   - Outside Kubernetes it simply ticks every --interval forever using the
-//     local dispatcher (today's detached-subprocess model). This means the
-//     same binary can replace the shell loop on plain Linux hosts too.
+// newSchedulerCmd is the long-running entrypoint. It joins a Lease-based
+// leader election with its peers, and only the leader actually runs ticks.
+// Each tick dispatches per-issue agents as batch/v1.Jobs, so the agent process
+// lives in a worker Pod instead of the leader's process tree.
 //
 // On SIGTERM or loss of leadership the scheduler stops scheduling new ticks
-// but does not interrupt an in-flight tick — that matches the cron model
-// (each tick is short and may be aborted at the next signal-check).
+// but does not interrupt an in-flight tick — each tick is short and may be
+// aborted at the next signal-check.
 func newSchedulerCmd() *cobra.Command {
 	var (
 		loopDir, dataDir string
@@ -63,7 +56,7 @@ func newSchedulerCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:           "scheduler",
-		Short:         "Run agentloop as a long-lived scheduler (Kubernetes-aware leader election)",
+		Short:         "Run agentloop as a long-lived scheduler (Kubernetes leader election)",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -85,8 +78,8 @@ func newSchedulerCmd() *cobra.Command {
 	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
-	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election (in-cluster only)")
-	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
+	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")
+	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	return cmd
 }
@@ -111,9 +104,8 @@ type schedulerOpts struct {
 // runScheduler is the scheduler's body, split out so tests can drive it
 // directly without a cobra command.
 func runScheduler(ctx context.Context, opts schedulerOpts) error {
-	if !k8s.InCluster() {
-		log.Printf("scheduler: running outside Kubernetes (KUBERNETES_SERVICE_HOST unset); ticking every %s", opts.Interval)
-		return tickForever(ctx, opts, nil)
+	if err := k8s.RequireInCluster(); err != nil {
+		return fmt.Errorf("scheduler: %w", err)
 	}
 	client, err := k8s.NewInClusterClient()
 	if err != nil {
@@ -155,8 +147,7 @@ func runScheduler(ctx context.Context, opts schedulerOpts) error {
 
 // podIdentity returns the lease identity to use for this Pod. POD_NAME is
 // expected to be wired via the downward API; we fall back to the hostname
-// when it's missing so the scheduler still has a stable identity on plain
-// Linux (where this function is reached only by tests).
+// when it's missing so the scheduler still has a stable identity in tests.
 func podIdentity() string {
 	if name := os.Getenv("POD_NAME"); name != "" {
 		return name
@@ -167,18 +158,15 @@ func podIdentity() string {
 	return fmt.Sprintf("pid-%d", os.Getpid())
 }
 
-// dispatcherFactory builds one agent.Dispatcher per loop. Outside K8s the
-// factory is nil and the loop uses the default LocalDispatcher; inside K8s
-// each loop gets its own JobDispatcher (because the dispatcher carries the
-// loop name in its Job-naming).
-type dispatcherFactory func(l *config.Loop) agent.Dispatcher
+// dispatcherFactory builds one agent.Dispatcher per loop. Each loop gets its
+// own JobDispatcher because the dispatcher carries the loop name in its
+// Job-naming.
+type dispatcherFactory func(l *config.Loop) (agent.Dispatcher, error)
 
 // schedulerDispatcherFactory builds a factory that yields a fresh
 // JobDispatcher per loop, configured against the operator's worker template.
-// Returns nil + nil error when the operator has not provided a worker
-// template (the scheduler then falls back to the local dispatcher; useful
-// for the "K8s but single-Pod" mode where the operator wants the leader Pod
-// itself to spawn agents).
+// A missing or malformed template is a hard config error — agentloop has no
+// fallback dispatcher.
 func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts schedulerOpts) (dispatcherFactory, error) {
 	binary := opts.WorkerBinary
 	if binary == "" {
@@ -198,28 +186,23 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	path := fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s", client.Namespace, opts.JobTemplate)
 	if err := client.Get(ctx, path, &cm); err != nil {
 		if k8s.IsNotFound(err) {
-			log.Printf("scheduler: no Job template ConfigMap %q in namespace %q; falling back to local dispatcher",
-				opts.JobTemplate, client.Namespace)
-			return nil, nil
+			return nil, fmt.Errorf("scheduler: job template ConfigMap %q not found in namespace %q", opts.JobTemplate, client.Namespace)
 		}
 		return nil, fmt.Errorf("scheduler: probe job template: %w", err)
 	}
 	if _, ok := cm.Data["pod-spec.json"]; !ok {
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
 	}
-	return func(l *config.Loop) agent.Dispatcher {
+	return func(l *config.Loop) (agent.Dispatcher, error) {
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, l.Name, opts.JobTemplate, binary, l.Config.WorkerImage, l.Config.Devcontainer)
 		if err != nil {
-			log.Printf("scheduler: build dispatcher for loop %s: %v", l.Name, err)
-			return agent.LocalDispatcher{}
+			return nil, fmt.Errorf("build dispatcher for loop %s: %w", l.Name, err)
 		}
-		return d
+		return d, nil
 	}, nil
 }
 
-// tickForever runs runAll on every interval until ctx is cancelled. The
-// factory parameter is the per-loop dispatcher factory; nil means "use the
-// default local dispatcher".
+// tickForever runs a tick on every interval until ctx is cancelled.
 func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
 	if err := tickOnce(ctx, opts, factory); err != nil {
 		log.Printf("scheduler: tick: %v", err)
@@ -238,19 +221,11 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 	}
 }
 
-// tickOnce is one scheduling round: run every loop concurrently, the same
-// way the existing cron/single-shot path does, but wiring in the per-loop
-// dispatcher when the scheduler is running under leader election.
+// tickOnce is one scheduling round: run every loop concurrently with its own
+// per-loop JobDispatcher. The Lease is the global lock; the on-disk lockfile
+// is not used (running it on a shared RWX volume risks "live" PIDs that
+// belong to a different Pod's namespace).
 func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
-	if !k8s.InCluster() {
-		// Outside K8s the scheduler uses the existing single-shot path so
-		// the global lock still serialises overlapping ticks (a long tick
-		// won't be re-triggered by a faster ticker).
-		return runAll(ctx, opts.LoopDir, opts.DataDir)
-	}
-	// Inside K8s the Lease is the global lock; the on-disk lockfile is
-	// skipped (running it on a shared RWX volume risks "live" PIDs that
-	// belong to a different Pod's namespace).
 	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
 	if err != nil {
 		return err
@@ -278,8 +253,8 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 	return errors.Join(errs...)
 }
 
-// runLoopWithDispatcher mirrors runLoop but wires in the supplied per-loop
-// dispatcher (nil falls back to the default local dispatcher).
+// runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
+// produced by the supplied factory.
 func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
@@ -297,16 +272,18 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return fmt.Errorf("notifier: %w", err)
 	}
-	r := &loop.Runner{
-		Loop:      l,
-		Acpx:      acpxCfg,
-		Tracker:   tr,
-		Notifier:  notifier,
-		IssuesDir: filepath.Join(dataDir, l.Name, "issues"),
-		HelperCmd: helperCmd(),
+	dispatcher, err := factory(l)
+	if err != nil {
+		return err
 	}
-	if factory != nil {
-		r.Dispatcher = factory(l)
+	r := &loop.Runner{
+		Loop:       l,
+		Acpx:       acpxCfg,
+		Tracker:    tr,
+		Notifier:   notifier,
+		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),
+		HelperCmd:  helperCmd(),
+		Dispatcher: dispatcher,
 	}
 	return r.Run(ctx)
 }

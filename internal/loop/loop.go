@@ -97,10 +97,12 @@ type Runner struct {
 	SyncBranch func(ctx context.Context, dir string) error
 
 	// Dispatcher launches the per-issue agent and reports whether previously
-	// launched instances are still alive. nil falls back to
-	// agent.LocalDispatcher{}, which keeps today's detached-subprocess
-	// behaviour. Set to a k8s.JobDispatcher under Kubernetes so each agent run
-	// lives in its own worker Pod.
+	// launched instances are still alive. It is a hard requirement: agentloop
+	// only ships the Kubernetes JobDispatcher, and callers must wire one in
+	// (production code does this in cmd/scheduler.go's dispatcherFactory; tests
+	// inject a stub). A nil Dispatcher causes startOne and live to panic so the
+	// misconfiguration surfaces immediately instead of as a confusing
+	// nil-method-set deref later in the loop.
 	Dispatcher agent.Dispatcher
 
 	// stats accumulates the counters emitted as a one-line structured summary
@@ -116,13 +118,14 @@ type Runner struct {
 	cloneCacheErr   error
 }
 
-// dispatcher returns r.Dispatcher or the default agent.LocalDispatcher so the
-// rest of the loop code does not need to nil-check.
+// dispatcher returns r.Dispatcher. It panics if no dispatcher was wired so
+// that a misconfigured caller fails immediately instead of through a confusing
+// nil-method deref further down.
 func (r *Runner) dispatcher() agent.Dispatcher {
-	if r.Dispatcher != nil {
-		return r.Dispatcher
+	if r.Dispatcher == nil {
+		panic("loop.Runner: Dispatcher is required (wire a k8s.JobDispatcher; agentloop has no local fallback)")
 	}
-	return agent.LocalDispatcher{}
+	return r.Dispatcher
 }
 
 // dispatch starts an agent run via the configured dispatcher.

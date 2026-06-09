@@ -122,7 +122,7 @@ func (r *Runner) idleBody(idle time.Duration) string {
 		for _, k := range keys {
 			fmt.Fprintf(&b, "  %s = %d\n", k, r.stats.inputs[k])
 		}
-		fmt.Fprintf(&b, "Agents are not starting despite labelled work — check rate-limit, concurrency, %s items, or the cron log.\n", SupervisorLabel)
+		fmt.Fprintf(&b, "Agents are not starting despite labelled work — check rate-limit, concurrency, %s items, or the leader Pod log.\n", SupervisorLabel)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
