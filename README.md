@@ -1116,7 +1116,7 @@ Keys:
 - `orphans`: issues moved to `NeedSupervisor` because their `InProcessLabel` was removed externally.
 - `hung`: issues moved to `NeedSupervisor` by the watchdog (run exceeded the prompt's `timeout`).
 - `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
-- `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
+- `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place. On GitHub the label timeline is consulted: an `OutputLabel` is only dropped when the live label was applied AFTER it. If the `OutputLabel` is the newer label (e.g. a freshly-finished plan run sitting next to a stale `loop/code`), the issue is `quarantined` instead so the fresh marker is not clobbered. Forges that do not expose per-label timestamps (Gitea / Forgejo / GitLab) fall back to the previous "always drop stale OutputLabels" behaviour.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 - `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
