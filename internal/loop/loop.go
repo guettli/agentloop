@@ -1068,6 +1068,9 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	st := r.store(issue.Number)
 	_ = st.Delete(promptKey)
 	_ = st.Delete(restartsKey)
+	// Release the merge-fix lane: the resumed healing run has finished and
+	// the issue is no longer occupying the InProcessLabel slot for it.
+	_ = st.Delete(mergeFixActiveKey)
 	if err := st.PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", issue.Number, err)
 	}
@@ -1550,6 +1553,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
+	_ = r.store(n).Delete(mergeFixActiveKey)
+	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
@@ -1722,6 +1727,19 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 			"agentloop: CI failed on PR #%d; CI-fix budget exhausted (%d/%d).",
 			pr.Number, count, p.MaxCIFixes))
 	}
+	// Gate against the merge-fix lane (issue #274): a CI-fix relaunch is a
+	// post-PR healing run and shares MergeFixConcurrency with conflict-fix
+	// relaunches in pollAutoMerge. Hold the relaunch when the lane is full
+	// so the next tick can retry once a slot frees.
+	if !r.isMergeFixActive(n) {
+		active, err := r.countMergeFixActive(ctx, p)
+		if err != nil {
+			return err
+		}
+		if active >= p.MergeFixConcurrency {
+			return nil
+		}
+	}
 	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
@@ -1784,6 +1802,13 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	}
 	next := count + 1
 	if err := st.Set(ciFixAttemptsKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	// Mark the relaunch as occupying the merge-fix lane (issue #274)
+	// BEFORE the label move so start() sees the marker as soon as the
+	// issue lands back in InProcessLabel and does not double-count it
+	// against the coding Concurrency budget.
+	if err := st.Set(mergeFixActiveKey, "1"); err != nil {
 		return err
 	}
 	// Move the issue back to InProcessLabel so the normal finish path picks
@@ -2173,9 +2198,18 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	// Count coding-lane occupants only — issues whose in-process run is a
+	// post-PR healing relaunch (mergeFixActiveKey set, see relaunchSession
+	// and relaunchForCIFix) belong to the merge-fix lane and must not
+	// consume the fresh-coding Concurrency budget. Without this split,
+	// behind-base PRs queued up for conflict resolution would freeze the
+	// loop's ability to start any new coding work at all (issue #274).
 	active := 0
 	for _, issue := range inProcess {
 		if issue.State == "closed" || hasAny(issue, r.excluded()) {
+			continue
+		}
+		if r.isMergeFixActive(issue.Number) {
 			continue
 		}
 		active++
@@ -2538,6 +2572,42 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 
 func (r *Runner) store(n int) *meta.Store {
 	return meta.New(r.metaDir(n))
+}
+
+// isMergeFixActive reports whether issue n carries the mergeFixActiveKey
+// marker. start() uses this to exclude post-PR healing relaunches from the
+// coding Concurrency count so the two lanes are accounted independently
+// (issue #274). A missing or unreadable marker means "not a merge-fix",
+// which is the safe default (coding lane).
+func (r *Runner) isMergeFixActive(n int) bool {
+	v, ok, err := r.store(n).Get(mergeFixActiveKey)
+	if err != nil {
+		return false
+	}
+	return ok && v != ""
+}
+
+// countMergeFixActive returns how many InProcessLabel issues currently
+// occupy the merge-fix lane for prompt p. Called by relaunchSession /
+// relaunchForCIFix before they move another OutputLabel/CIGateLabel issue
+// back to InProcessLabel: a relaunch is held off when the count has hit
+// p.MergeFixConcurrency so a thundering herd of rebase agents cannot all
+// touch the same base branch at once.
+func (r *Runner) countMergeFixActive(ctx context.Context, p *config.Prompt) (int, error) {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, issue := range issues {
+		if issue.State == "closed" || hasAny(issue, r.excluded()) {
+			continue
+		}
+		if r.isMergeFixActive(issue.Number) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (r *Runner) lockPath(n int) string {

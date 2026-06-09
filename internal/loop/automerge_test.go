@@ -5,8 +5,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -433,6 +435,304 @@ func TestAutoMergeCIPendingWaits(t *testing.T) {
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
 		t.Fatalf("pending CI should leave the issue at loop/code-done, got %v", got)
+	}
+}
+
+// TestUnknownMergeabilityCountsTowardNudge: repeated UNKNOWN ticks under
+// the configured cap leave the issue alone but bump the count meta, so a
+// later tick can decide whether the threshold has been crossed. Issue #274.
+func TestUnknownMergeabilityCountsTowardNudge(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableUnknown)
+
+	r := newRunner(t, f, "")
+	p := codeWithAutoMergePrompt()
+	p.MaxUnknownMergeabilityPolls = 3
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("first UNKNOWN tick must not relaunch: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); !ok || v != "1" {
+		t.Fatalf("unknown count = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); ok && v != "" && v != "0" {
+		t.Fatalf("conflict-fix budget must not be bumped on first UNKNOWN tick, got %q", v)
+	}
+	// A second tick bumps the counter again but still does not relaunch.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); !ok || v != "2" {
+		t.Fatalf("unknown count after second tick = (%q, %v), want (\"2\", true)", v, ok)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("second UNKNOWN tick under cap must not relaunch: %v", got)
+	}
+}
+
+// TestUnknownMergeabilityNudgeTriggersRelaunch: once the consecutive
+// UNKNOWN streak reaches MaxUnknownMergeabilityPolls, the loop nudges the
+// PR by treating it as MergeableNo and resuming the agent to merge base
+// into the PR branch (issue #274). The merge-base-in push also forces a
+// forge-side mergeability recompute.
+func TestUnknownMergeabilityNudgeTriggersRelaunch(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableUnknown)
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := codeWithAutoMergePrompt()
+	p.MaxUnknownMergeabilityPolls = 2
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	// Seed the count one short of the threshold so the next tick crosses it.
+	if err := r.store(1).Set(unknownMergeabilityCountKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("persistent UNKNOWN should relaunch into in-process: %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// The unknown counter is reset by the fallthrough into MergeableNo
+	// so the next UNKNOWN streak starts fresh after the nudge.
+	if v, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); ok && v != "" && v != "0" {
+		t.Fatalf("unknown count must be cleared after nudge, got %q", v)
+	}
+	found := false
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "merge conflict") || strings.Contains(c, "UNKNOWN") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected an UNKNOWN-nudge comment, got %v", f.comments[1])
+	}
+}
+
+// TestUnknownMergeabilityNudgeDisabledByZero: when MaxUnknownMergeabilityPolls
+// is zero the legacy "wait forever on UNKNOWN" behaviour is preserved —
+// the counter is bumped but the relaunch never fires.
+func TestUnknownMergeabilityNudgeDisabledByZero(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableUnknown)
+
+	r := newRunner(t, f, "")
+	p := codeWithAutoMergePrompt()
+	p.MaxUnknownMergeabilityPolls = 0
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	// Seed a count well above any plausible threshold.
+	if err := r.store(1).Set(unknownMergeabilityCountKey, "999"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") || contains(got, "loop/code-in-process") {
+		t.Fatalf("disabled nudge must not relaunch: %v", got)
+	}
+}
+
+// TestUnknownMergeabilityCountResetsOnResolved: as soon as mergeability
+// resolves to a definite Yes the consecutive-unknown counter is cleared
+// so a later UNKNOWN streak starts fresh.
+func TestUnknownMergeabilityCountResetsOnResolved(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.store(1).Set(unknownMergeabilityCountKey, "4"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); ok && v != "" && v != "0" {
+		t.Fatalf("unknown count must be cleared once mergeability resolves, got %q", v)
+	}
+}
+
+// TestMergeFixLaneRunsWhileCodingBudgetFull: a behind-base PR's conflict
+// resolution gets its turn on the dedicated merge-fix lane even when the
+// coding Concurrency budget is fully occupied by a fresh code run.
+// Issue #274 acceptance criterion 1.
+func TestMergeFixLaneRunsWhileCodingBudgetFull(t *testing.T) {
+	f := newFake()
+	// Issue #1 is a fresh code run holding the (Concurrency=1) coding slot.
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	// Issue #2 is a code-done PR with a merge conflict, queued for a fix.
+	f.add(2, "guettli", "open", "loop/code-done")
+	// Seed PR fixtures matching seedReadyPR but pointing at issue #2.
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 7, Head: "issue-2-foo", HeadSHA: "abc", HTMLURL: "https://fake.example/pr/7",
+	}
+	f.ciStatus["abc"] = tracker.CIStatusSuccess
+	f.prDetails[7] = &tracker.PRDetail{
+		Number:       7,
+		State:        "open",
+		Mergeability: tracker.MergeableNo,
+		Head:         "issue-2-foo",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/7",
+		Labels:       []string{},
+	}
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	// Hold a live agent on issue #1 so its coding slot stays occupied
+	// across the tick — finish() must not advance it.
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-in-process") {
+		t.Fatalf("conflict-fix must run on the merge-fix lane even with coding full: %v", got)
+	}
+	if v, ok, _ := r.store(2).Get(mergeFixActiveKey); !ok || v == "" {
+		t.Fatalf("relaunched issue must carry the mergeFixActiveKey marker, got (%q, %v)", v, ok)
+	}
+	if v, ok, _ := r.store(2).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+}
+
+// TestMergeFixLaneHoldsSecondConcurrentRelaunch: with MergeFixConcurrency=1
+// the second simultaneous conflict-fix is held off until the first frees
+// the lane. The held issue stays at OutputLabel (no relaunch, no comment).
+// Issue #274 acceptance criterion 1.
+func TestMergeFixLaneHoldsSecondConcurrentRelaunch(t *testing.T) {
+	f := newFake()
+	// Issue #1 is already in the merge-fix lane (carries the marker plus
+	// InProcessLabel — modelling a previous tick that started a conflict-fix).
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	// Issue #2 is a fresh OutputLabel PR with a conflict, ready to relaunch.
+	f.add(2, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-foo", HeadSHA: "def", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["def"] = tracker.CIStatusSuccess
+	f.prDetails[8] = &tracker.PRDetail{
+		Number:       8,
+		State:        "open",
+		Mergeability: tracker.MergeableNo,
+		Head:         "issue-2-foo",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/8",
+		Labels:       []string{},
+	}
+
+	r := newRunner(t, f, "")
+	p := codeWithAutoMergePrompt()
+	p.MergeFixConcurrency = 1
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	// Mark issue #1 as occupying the merge-fix lane and hold a live agent
+	// for it so finish() does not advance it during this tick.
+	if err := r.store(1).Set(mergeFixActiveKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-done") {
+		t.Fatalf("second conflict-fix must be held while lane is full, got %v", got)
+	}
+	if v, ok, _ := r.store(2).Get(conflictFixAttemptsKey); ok && v != "" && v != "0" {
+		t.Fatalf("held conflict-fix must not bump the budget, got %q", v)
+	}
+	if v, ok, _ := r.store(2).Get(mergeFixActiveKey); ok && v != "" {
+		t.Fatalf("held issue must not yet carry the lane marker, got %q", v)
+	}
+}
+
+// TestMergeFixActiveDoesNotCountAgainstCodingBudget: a single coding slot
+// with one merge-fix already running still admits a fresh InputLabel
+// issue, because the merge-fix occupies a separate lane. Issue #274.
+func TestMergeFixActiveDoesNotCountAgainstCodingBudget(t *testing.T) {
+	f := newFake()
+	// Issue #1 is a merge-fix relaunch occupying the merge-fix lane (and
+	// InProcessLabel). Issue #2 is a fresh InputLabel waiting to start.
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	f.add(2, "guettli", "open", "loop/code")
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := codeWithAutoMergePrompt()
+	p.Concurrency = 1
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.store(1).Set(mergeFixActiveKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-in-process") {
+		t.Fatalf("fresh InputLabel issue should start despite full coding slot if the occupant is on the merge-fix lane, got %v", got)
+	}
+}
+
+// TestNoCIChecksTimeoutEscalates: a PR with no CI checks reported leaves
+// GetCIStatus reporting pending forever; once the CIPendingTimeout
+// watchdog timer fires, pollCIGateOne escalates to NeedSupervisor so the
+// issue does not park at the gate forever. Issue #274 acceptance criterion 3.
+func TestNoCIChecksTimeoutEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// PR exists but no ciStatus entry → GetCIStatus returns pending; no
+	// checks have ever been posted on the head SHA.
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+
+	r := newRunner(t, f, "")
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 30 * time.Minute
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	// Seed the pending-since timer past the configured timeout — modelling
+	// a PR whose workflow was never queued and has been waiting hours.
+	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(ciPendingSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("no-CI watchdog must escalate after timeout: %v", got)
+	}
+	// The escalation comment names the "no required check has been queued"
+	// failure mode so a human reviewer can tell why the gate gave up.
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "no required check") {
+		t.Fatalf("expected a no-CI escalation comment, got %v", f.comments[1])
 	}
 }
 

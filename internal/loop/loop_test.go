@@ -1912,18 +1912,20 @@ func TestRunRecordsMetricsRegistry(t *testing.T) {
 // before the issue advances to OutputLabel.
 func codeWithCIGatePrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:             "code",
-		InputLabel:       "loop/code",
-		InProcessLabel:   "loop/code-in-process",
-		OutputLabel:      "loop/code-done",
-		CIGateLabel:      "loop/code-ci-pending",
-		MaxCIFixes:       config.DefaultMaxCIFixes,
-		CIPendingTimeout: config.DefaultCIPendingTimeout,
-		OpenOnly:         true,
-		Concurrency:      1,
-		Timeout:          config.DefaultTimeout,
-		MaxRestarts:      config.DefaultMaxRestarts,
-		Body:             "do the code",
+		Name:                        "code",
+		InputLabel:                  "loop/code",
+		InProcessLabel:              "loop/code-in-process",
+		OutputLabel:                 "loop/code-done",
+		CIGateLabel:                 "loop/code-ci-pending",
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		OpenOnly:                    true,
+		Concurrency:                 1,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Timeout:                     config.DefaultTimeout,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		Body:                        "do the code",
 	}
 }
 

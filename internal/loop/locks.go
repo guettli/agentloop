@@ -61,6 +61,24 @@ const ciPendingSinceKey = "ci-pending-since"
 // cleanup so the budget accumulates across OutputLabel re-entries.
 const conflictFixAttemptsKey = "conflict-fix-attempts"
 
+// mergeFixActiveKey is the per-issue meta marker recording that the
+// in-process agent run is a post-PR healing relaunch (CI-fix or
+// conflict-fix) rather than a fresh code run. Set by relaunchSession /
+// relaunchForCIFix before the issue is moved back to InProcessLabel and
+// cleared by cleanup / holdForCI on the next terminal transition. Lets
+// start() count the coding lane and the merge-fix lane independently so
+// MergeFixConcurrency does not cross-count with the coding Concurrency
+// budget (issue #274).
+const mergeFixActiveKey = "merge-fix-active"
+
+// unknownMergeabilityCountKey is the per-issue meta key counting how many
+// consecutive ticks pollAutoMerge has observed MergeableUnknown for the
+// PR. Reset to 0 as soon as mergeability resolves to Yes or No, and by
+// cleanup on terminal transitions. Drives the UNKNOWN-mergeability nudge
+// (see prompt.MaxUnknownMergeabilityPolls): a PR whose forge-side
+// recompute never resolves no longer waits forever.
+const unknownMergeabilityCountKey = "unknown-mergeability-count"
+
 // issueUpdateAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed because the user updated the issue
 // (title/body/allowlisted comment) between the agent's start and its
