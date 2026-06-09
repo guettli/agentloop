@@ -135,6 +135,29 @@ func TestAutoMergeMergesWhenIssueHasLabel(t *testing.T) {
 	}
 }
 
+// TestAutoMergeSyncsIssueLabelOntoPR: when the issue carries the "automerge"
+// marker but the PR does not, the loop copies it onto the PR so the marker is
+// visible and canonical there. Uses a CI-pending PR so the tick stops before
+// the merge decision, isolating the label sync from the merge.
+func TestAutoMergeSyncsIssueLabelOntoPR(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusPending, tracker.MergeableYes) // PR carries NO automerge label; CI pending
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("CI-pending PR must not be merged, got %+v", f.merged)
+	}
+	if !containsString(d.Labels, "automerge") {
+		t.Fatalf("expected the PR to gain the automerge label from the issue, got %v", d.Labels)
+	}
+}
+
 // TestAutoMergeReviewModeSetsWaitingForReview: a CI-green, mergeable PR with
 // no "automerge" marker stays at loop/code-done and gains the
 // waiting-for-review label so the human reviewer knows it is their turn.
