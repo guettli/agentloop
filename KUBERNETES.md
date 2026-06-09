@@ -26,7 +26,7 @@ ConfigMap.
 |---|---|
 | Container image         | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
 | `PersistentVolumeClaim` | Backs `<loop-data>/` so per-issue meta, locks and the rate-limit state survive restarts (see README "Loop"). |
-| `Secret`                | Holds `GITHUB_TOKEN` (or the equivalent forge token) and any agent credentials. |
+| `Secret`                | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
 | `git-sync` sidecar      | Pulls your deployment repo so the Pod sees the `loop/` config tree at a mounted path. `loop/` is meant to be git-tracked, so git-sync is the intended way to deliver it. |
 | `Deployment`            | One replica running the tick loop. **Do not scale beyond 1**: the global lock is filesystem-local, and `ReadWriteOnce` volumes can only mount to one Pod anyway. |
 
@@ -48,8 +48,10 @@ docker build -f docker/Dockerfile -t agentloop:dev .
 both the leader Pod and the per-issue worker Pods.
 
 The agent CLI itself (Claude, Codex, Gemini, …) is launched by `acpx`; install
-whichever one your `acpx-config` selects in the same image, or mount its
-credentials in via a `Secret`.
+whichever one your `acpx-config` selects in the same image. The agent CLI
+signs in with its own credentials, stored under `$HOME` on the PVC — see
+"Agent authentication" below for where they live, how to inspect the active
+account, and how to re-authenticate.
 
 ## Manifests (k3s example)
 
@@ -87,7 +89,9 @@ stringData:
   GITHUB_TOKEN: "ghp_replace_me"
   # For Codeberg / Forgejo repos:
   # GITEA_TOKEN: "your_codeberg_token"
-  # Add other forge tokens / agent credentials as needed.
+  # Add other forge tokens as needed. The agent CLI's own credentials are
+  # NOT stored here — they live on the loop-data PVC under $HOME
+  # (see "Agent authentication" below).
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -163,12 +167,15 @@ spec:
 Two things to know about this manifest:
 
 - **`HOME` and the acpx session store.** acpx keeps its persistent sessions
-  under `~/.acpx/sessions/` (see README "Session"). The example above puts
-  `HOME` on an `emptyDir`, which means sessions are lost when the Pod
-  restarts — fine for evaluation, **not** for production. For production,
-  back `home` with its own `PersistentVolumeClaim` (or carve a subPath out of
-  the `loop-data` PVC) so a crashed agent can be resumed from its real
-  session in the next tick.
+  under `~/.acpx/sessions/` (see README "Session"), and the agent CLI keeps
+  its login credentials under `~/.claude/` (or the equivalent for other
+  agents — see "Agent authentication" below). The example above puts `HOME`
+  on an `emptyDir`, which means **both sessions and the agent login are
+  lost** when the Pod restarts — fine for evaluation, **not** for production.
+  For production, back `home` with its own `PersistentVolumeClaim` (or carve
+  a `subPath` out of the `loop-data` PVC) so a crashed agent can be resumed
+  from its real session in the next tick and so the agent login persists
+  across rollouts.
 - **`loop/` from `git-sync`.** The `git-sync` sidecar pulls your deployment
   repo every minute; agentloop reads the rendered tree at `/loop`. `loop/` is
   meant to be git-tracked, so git-sync is the intended way to deliver it.
@@ -274,9 +281,13 @@ the same `Secret` via `envFrom`:
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
   referenced from the scheduler Deployment **and** from the worker PodSpec
   template. Rotating is one `kubectl apply`.
-* Agent CLI credentials (Claude/Codex/Gemini config) — mount a Secret at
-  `/home/agentloop/.config/<agent>` in the worker PodSpec template the same
-  way; acpx picks them up at startup.
+* Agent CLI credentials (Claude/Codex/Gemini config) — these live under
+  `$HOME` on the shared `loop-data` PVC, not in a `Secret`. The worker
+  PodSpec template mounts the same PVC and sets `HOME` to the same path the
+  leader does, so the worker sees the same login the leader uses. See
+  "Agent authentication" below for the full model — Claude in particular
+  uses an OAuth token that the CLI refreshes in place and that a static
+  `Secret` value cannot represent.
 
 The agentloop binary itself acts as the git credential helper (see README
 "Clone lifecycle"), so a worker Pod running the same image at the same path
@@ -389,7 +400,9 @@ three that bite most often:
   credentials, the agent starts cleanly but acts as an anonymous user. Make
   sure the worker PodSpec template sets `HOME` to the mount path of the
   volume that carries the agent config, the same way the single-replica
-  Deployment does (see "Auth handover" above).
+  Deployment does (see "Auth handover" above). The "Inspecting which account
+  is logged in" one-liner under "Agent authentication" below confirms which
+  account the leader (and therefore every worker) is using.
 
 ## Other Kubernetes distributions
 
@@ -458,6 +471,106 @@ kubectl -n agentloop get pod -l app=agentloop \
 
 With `@every 1m` polling, keel typically rolls within a minute of the digest
 appearing in GHCR.
+
+## Agent authentication
+
+agentloop and the agent CLI authenticate independently and store their
+credentials in different places. Mixing the two up is the most common source
+of confusion when an operator asks "which Claude account is this Pod
+actually using?".
+
+| Subject              | Credential                            | Where it lives                              |
+|---|---|---|
+| agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
+| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under `$HOME` on the `loop-data` PVC |
+
+The rest of this section focuses on the **agent** half. For the forge half,
+see README "Running" (agentloop reuses the forge CLI's own resolution).
+
+### Where the Claude credential lives, and why
+
+For Claude (the common case here), the CLI maintains an **OAuth token** at
+`$HOME/.claude/.credentials.json`, plus profile data at `$HOME/.claude.json`.
+It is **not** stored in the `agentloop-secrets` `Secret` — that Secret only
+holds the forge token.
+
+The credential lives on the PVC for one specific reason: it is an
+interactive Claude Max subscription login that the CLI **refreshes in place**
+via its embedded `refreshToken`. A static value pasted into a `Secret` could
+not self-refresh and would silently go stale once `expiresAt` passes.
+Keeping the file on the PVC lets the CLI rewrite it whenever a refresh
+happens, and the next agent run picks the rotated token up automatically.
+
+acpx's persistent session store (`$HOME/.acpx/sessions/`, see README
+"Session") sits under `$HOME` on the same PVC, so a re-auth and any
+in-flight agent sessions survive Pod restarts together.
+
+**This requires `$HOME` to be on persistent storage.** The example manifest
+above puts `home` on an `emptyDir` and is therefore evaluation-only — back
+`home` with its own PVC (or a `subPath` of `loop-data`) before relying on
+the deployment. The production deployment maintained by this repo's authors
+mounts `$HOME=/data/home` directly from the `loop-data` PVC. In scheduler
+mode the same path must be set on the worker PodSpec template so every
+worker Pod sees the same login (see "Auth handover" above).
+
+### Inspecting which account is logged in
+
+The agent CLIs do not surface the signed-in account on stdout, so the only
+way to confirm which Claude account a Pod is using is to read the
+credential files directly. From a workstation with `kubectl` access:
+
+```sh
+POD=$(kubectl -n agentloop get pod -l app=agentloop -o jsonpath='{.items[0].metadata.name}')
+kubectl -n agentloop exec "$POD" -c agentloop -- \
+  sh -c 'grep -oE "\"emailAddress\": *\"[^\"]*\"|\"subscriptionType\":\"[^\"]*\"" \
+         "$HOME/.claude.json" "$HOME/.claude/.credentials.json" 2>/dev/null'
+```
+
+The relevant fields:
+
+- `oauthAccount.emailAddress` in `.claude.json` — the email behind the
+  signed-in account.
+- `subscriptionType` (and the related `rateLimitTier`) in
+  `.credentials.json` — which plan is in effect (e.g. `max5x`, `pro`).
+
+Run this before you trust a deployment to do real work: every agent run is
+billed against the signed-in account, and the CLI itself does not surface
+which one is which. In scheduler mode the leader Pod and the worker Pods
+mount the same PVC, so the leader's credential file is the authoritative
+source — checking it on the leader Pod answers the question for every
+worker Job it will dispatch.
+
+### Re-authenticating when it breaks
+
+A valid token auto-refreshes from `refreshToken` whenever `expiresAt`
+passes; agentloop and acpx never touch it. A *broken* auth — usually a
+revoked refresh token, a corrupted file, or a `home` volume that was reset —
+needs a fresh interactive login. `exec` into the Pod with a TTY, start the
+agent CLI interactively, and run its login flow:
+
+```sh
+POD=$(kubectl -n agentloop get pod -l app=agentloop -o jsonpath='{.items[0].metadata.name}')
+kubectl -n agentloop exec -it "$POD" -c agentloop -- claude
+# inside the Claude session, run the slash command:
+#   /login
+```
+
+The login flow writes a fresh `.credentials.json` to `$HOME/.claude/`. As
+long as `$HOME` is on the PVC, the file survives the next Pod restart and
+the next agentloop tick (or the next worker Job in scheduler mode) picks
+the new credential up — no Deployment rollout required. (For non-Claude
+agents, substitute the equivalent login command from that CLI; the same
+"interactive login writes a file under `$HOME`" shape applies.)
+
+### Multi-account caveat: verify the *intended* account
+
+If the operator has more than one Claude login (e.g. a personal account
+and a work account), it is easy to leave the wrong subscription signed in
+on the Pod. The CLI gives no hint at runtime, so the wrong plan can be
+silently used or billed until someone reads the credential files. Before
+relying on a new deployment — and after any re-auth — run the inspection
+one-liner above and confirm the email and subscription tier match the
+account you mean to use.
 
 ## Operational notes
 
