@@ -68,9 +68,13 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	if detail.Merged || detail.State == "merged" {
-		// The "Closes #N" linkage closes the issue itself; we only need to
-		// clear any stale waiting-for-review marker on the PR.
-		return r.clearWaitingForReview(ctx, p, detail)
+		// The PR has merged (by agentloop on an earlier tick, or by a human).
+		// Clear any stale waiting-for-review marker and close the issue
+		// ourselves — see closeMergedIssue for why we don't rely on "Closes #N".
+		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+			return err
+		}
+		return r.closeMergedIssue(ctx, issue, detail)
 	}
 
 	status, err := r.Tracker.GetCIStatus(ctx, found.Head, found.HeadSHA)
@@ -152,10 +156,31 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
 			return err
 		}
-		note := fmt.Sprintf("agentloop: PR #%d merged via %s.", detail.Number, p.MergeMethod)
-		return r.Tracker.CreateComment(ctx, issue.Number, note)
+		return r.closeMergedIssue(ctx, issue, detail)
 	}
 	return r.setWaitingForReview(ctx, p, detail)
+}
+
+// closeMergedIssue closes the issue whose PR has merged and leaves a comment
+// linking the PR. agentloop owns this terminal transition rather than relying
+// on a "Closes #N" linkage in the PR body: the agent may omit it, and
+// Forgejo/Gitea (e.g. the Codeberg-hosted repos) do not reliably auto-close an
+// issue from a merge. Idempotent — an already-closed issue is skipped, so the
+// per-tick rescan of OutputLabel issues (which includes closed ones) neither
+// re-comments nor re-closes.
+func (r *Runner) closeMergedIssue(ctx context.Context, issue forges.Issue, detail *tracker.PRDetail) error {
+	if issue.State == "closed" {
+		return nil
+	}
+	link := fmt.Sprintf("PR #%d", detail.Number)
+	if detail.HTMLURL != "" {
+		link = detail.HTMLURL
+	}
+	note := fmt.Sprintf("agentloop: closing this issue — its pull request (%s) has been merged.", link)
+	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+		return err
+	}
+	return r.Tracker.CloseIssue(ctx, issue.Number)
 }
 
 // sessionRelaunchSpec parameterises the shared "resume same acpx session
