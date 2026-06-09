@@ -391,4 +391,3 @@ func equalBytes(a, b []byte) bool {
 	}
 	return true
 }
-
