@@ -24,7 +24,7 @@ const webuiStoreDirName = "webui"
 // newServeCmd implements: agentloop serve [flags]
 //
 // The server is read-only: it never moves labels, never spawns agents. It
-// reflects what is on disk so the operator can see what the cron tick is
+// reflects what is on disk so the operator can see what the scheduler is
 // doing.
 func newServeCmd() *cobra.Command {
 	var (

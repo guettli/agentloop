@@ -79,7 +79,7 @@ type noop struct{}
 func (noop) Notify(context.Context, string, string) error { return nil }
 
 // JoinForLog renders a notify error joined from per-channel failures as a
-// single line, so cron.log stays greppable.
+// single line, so the leader's log stays greppable.
 func JoinForLog(err error) string {
 	if err == nil {
 		return ""

@@ -1,15 +1,14 @@
 // Package agent runs an agent for one issue via the acpx CLI.
 //
-// acpx is started detached (its own session, like nohup) so it keeps running
-// after the short-lived cron process exits. Its JSON output is captured to
-// run-XXXX/output.json; a later cron tick detects completion when the per-issue
-// lock goes stale and then parses that file (README "Loop", for-each-2).
+// acpx is invoked synchronously by the per-issue worker Pod: the worker
+// process is acpx's parent and exits when acpx exits, so the Kubernetes Job's
+// status is the lock's liveness signal (README "Loop", for-each-2).
 //
 // Runs use acpx's persistent-session form (`<agent> -s <name>`), not the
-// one-shot `exec` form, so that a process that crashes mid-run can be relaunched
-// against the same session in a later tick. acpx itself transparently respawns
-// the agent and reconnects via session/resume or session/load (see README
-// "Locking and crash recovery").
+// one-shot `exec` form, so that a process that crashes mid-run can be
+// relaunched against the same session in a later tick. acpx itself
+// transparently respawns the agent and reconnects via session/resume or
+// session/load (see README "Locking and crash recovery").
 package agent
 
 import (
@@ -19,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -168,14 +166,21 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
+// workspaceSetupScript is the optional per-clone bootstrap script the worker
+// runs immediately before invoking acpx. It lets repositories install
+// dependencies or stage tools the agent needs without baking them into the
+// worker image.
+const workspaceSetupScript = "agentloop-setup.bash"
+
 // Run executes one acpx invocation in the foreground and blocks until it
 // finishes. It is the launch path used by the per-issue worker Pod under
 // Kubernetes (the worker process IS the agent's parent and exits when acpx
-// exits), as opposed to Start, which detaches acpx into its own session for
-// the local cron-tick model.
+// exits), so the Job's status is the lock's liveness signal.
 //
-// The session-ensure step and stream wiring match Start so output.json is
-// produced the same way regardless of which dispatch mode launched the agent.
+// Before launching the prompt, Run executes the workspace setup script (if
+// present) and then `acpx <Agent> sessions ensure` in spec.CloneDir so the
+// session record exists when the prompt is dispatched. Both pre-steps are
+// synchronous; a failure aborts the launch.
 func Run(ctx context.Context, spec StartSpec) error {
 	if spec.Config == nil {
 		return fmt.Errorf("agent: nil config")
@@ -186,6 +191,9 @@ func Run(ctx context.Context, spec StartSpec) error {
 	bin := spec.Bin
 	if bin == "" {
 		bin = ExeName
+	}
+	if err := runWorkspaceSetup(spec.CloneDir); err != nil {
+		return err
 	}
 	if err := ensureSession(bin, spec); err != nil {
 		return err
@@ -210,80 +218,21 @@ func Run(ctx context.Context, spec StartSpec) error {
 	cmd.Stdin = stdin
 	cmd.Stdout = out
 	cmd.Stderr = errf
-	// No Setsid: the worker Pod's lifecycle is the agent's lifecycle, so the
-	// child should die with us on Pod shutdown rather than be reparented.
 	return cmd.Run()
 }
 
-// Start launches acpx detached and returns its PID. It does not wait for the
-// process: the caller records the PID in the per-issue lock and lets a later
-// cron tick detect completion.
-//
-// Before launching the prompt, Start runs `acpx <Agent> sessions ensure` in the
-// same cwd so the session record exists when the prompt is dispatched. The
-// ensure call is synchronous; a failure aborts the launch.
-func Start(spec StartSpec) (int, error) {
-	if spec.Config == nil {
-		return 0, fmt.Errorf("agent: nil config")
+// runWorkspaceSetup runs ./agentloop-setup.bash in cloneDir if present. It is
+// a no-op when the script is missing.
+func runWorkspaceSetup(cloneDir string) error {
+	if _, err := os.Stat(filepath.Join(cloneDir, workspaceSetupScript)); err != nil {
+		return nil
 	}
-	if spec.Session == "" {
-		return 0, fmt.Errorf("agent: empty session name")
+	cmd := exec.Command("bash", "./"+workspaceSetupScript)
+	cmd.Dir = cloneDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("workspace setup failed: %w: %s", err, out)
 	}
-	bin := spec.Bin
-	if bin == "" {
-		bin = ExeName
-	}
-
-	// Run workspace setup script if present
-	setupScript := "agentloop-setup.bash"
-	if _, err := os.Stat(filepath.Join(spec.CloneDir, setupScript)); err == nil {
-		cmd := exec.Command("bash", "./"+setupScript)
-		cmd.Dir = spec.CloneDir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return 0, fmt.Errorf("workspace setup failed: %w: %s", err, out)
-		}
-	}
-
-	if err := ensureSession(bin, spec); err != nil {
-		return 0, err
-	}
-
-	stdin, err := os.Open(os.DevNull)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = stdin.Close() }()
-
-	out, err := os.Create(spec.OutputPath)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = out.Close() }()
-
-	errf, err := os.Create(spec.StderrPath)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = errf.Close() }()
-
-	cmd := exec.Command(bin, spec.args()...)
-	cmd.Dir = spec.CloneDir
-	cmd.Stdin = stdin
-	cmd.Stdout = out
-	cmd.Stderr = errf
-	// Setsid detaches the child into its own session so it survives the parent
-	// (the cron process) exiting.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-
-	sealInheritedFDs()
-	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("start %s: %w", bin, err)
-	}
-	pid := cmd.Process.Pid
-	// Release our handle so the kernel reparents the child to init on exit;
-	// we never Wait (we are about to exit too).
-	_ = cmd.Process.Release()
-	return pid, nil
+	return nil
 }
 
 // ensureSession runs `acpx <Agent> sessions ensure --name <Session>`
@@ -316,8 +265,8 @@ const AcpxConfigFile = "acpx-config"
 // The Kubernetes JobDispatcher stages the loop's acpx-config next to the
 // rendered prompt on the shared volume so the worker Pod can load it directly
 // with --acpx-config. The worker does not have the loop config tree mounted, so
-// it cannot re-derive the acpx-config path from --loop the way the local
-// (in-leader) dispatch can.
+// it cannot re-derive the acpx-config path from --loop the way the in-leader
+// dispatch can.
 func WriteConfig(runDir string, c *Config) (string, error) {
 	data, err := yaml.Marshal(c)
 	if err != nil {
@@ -328,22 +277,4 @@ func WriteConfig(runDir string, c *Config) (string, error) {
 		return "", err
 	}
 	return path, nil
-}
-
-// sealInheritedFDs marks all open file descriptors ≥ 3 (non-stdio) as
-// close-on-exec. This prevents the detached acpx child from inheriting lock
-// descriptors or other fds that leaked into this process from its parent (e.g.
-// a flock fd opened by a cron wrapper script).
-func sealInheritedFDs() {
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		n, err := strconv.Atoi(e.Name())
-		if err != nil || n < 3 {
-			continue
-		}
-		syscall.CloseOnExec(n)
-	}
 }

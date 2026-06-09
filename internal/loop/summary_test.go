@@ -53,6 +53,7 @@ func TestUpdateIssueSummary(t *testing.T) {
 		Now: func() time.Time {
 			return time.Date(2026, 6, 7, 10, 0, 0, 0, time.UTC)
 		},
+		Dispatcher: localTestDispatcher{},
 	}
 
 	// 1. Run 1: Completed successfully

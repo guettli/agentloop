@@ -1,9 +1,9 @@
 // Package meta persists per-issue state under loops/REPO-NAME/issues/NNNN.meta/.
 //
-// Each cron tick is a fresh process, so all state that must survive between
-// ticks lives here on disk: simple key-value files (one file per key), and one
-// sub-directory per agent run named by its start timestamp. The run
-// directories double as the rate-limit history (see RateLimitOK).
+// Each per-issue agent run is a fresh worker Pod, so all state that must
+// survive across ticks lives here on disk: simple key-value files (one file
+// per key), and one sub-directory per agent run named by its start timestamp.
+// The run directories double as the rate-limit history (see RateLimitOK).
 package meta
 
 import (

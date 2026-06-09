@@ -2,7 +2,7 @@
 // run highly available inside a cluster: in-pod detection, a Lease-based
 // leader election (so multiple replicas can run and only one ticks), and a
 // batch/v1.Job dispatcher (so each per-issue agent runs in its own worker pod
-// instead of as a detached subprocess of the leader).
+// instead of inside the leader's process tree).
 //
 // We talk to the API server directly over HTTPS to keep agentloop dependency-
 // light: the binary already vendors a forge SDK and a notification SDK, and
@@ -11,8 +11,9 @@
 // actually use (Lease, Job) are stable APIs with simple JSON shapes.
 //
 // Detection (InCluster) keys off KUBERNETES_SERVICE_HOST: the kubelet always
-// injects it into every Pod's environment. Outside a cluster every call returns
-// an explicit error so callers can fall back to the local-process behaviour.
+// injects it into every Pod's environment. agentloop is Kubernetes-only, so
+// the long-running entrypoints (`daemon`, `scheduler`) call RequireInCluster
+// to fail fast outside a Pod.
 package k8s
 
 import (
@@ -45,6 +46,17 @@ const httpTimeout = 10 * time.Second
 // which is therefore the canonical "are we in a cluster" signal.
 func InCluster() bool {
 	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+}
+
+// RequireInCluster returns nil if this process is running inside a Kubernetes
+// Pod and a descriptive error otherwise. agentloop is Kubernetes-only, so the
+// long-running entrypoints call this up-front to surface a clear "wrong
+// environment" message instead of failing later inside the API client.
+func RequireInCluster() error {
+	if InCluster() {
+		return nil
+	}
+	return errors.New("agentloop must run inside a Kubernetes Pod (KUBERNETES_SERVICE_HOST is unset)")
 }
 
 // Client is a tiny REST client for the Kubernetes API server. It is safe for

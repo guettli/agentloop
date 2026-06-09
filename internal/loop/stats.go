@@ -109,8 +109,8 @@ func newTickStats() *tickStats {
 }
 
 // log emits the one-line structured summary for one loop's tick. Keys are
-// stable so cron.log can be grepped for, e.g., `input.loop/plan=` to see how
-// many issues that prompt saw on each tick.
+// stable so the leader Pod's log can be grepped for, e.g., `input.loop/plan=`
+// to see how many issues that prompt saw on each tick.
 func (s *tickStats) log(loopName string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "tick loop=%s", loopName)

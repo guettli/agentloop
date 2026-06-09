@@ -3,20 +3,18 @@ package main
 import (
 	"context"
 	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/guettli/agentloop/internal/k8s"
 )
 
-// TestRunSchedulerOutsideClusterFallsBackToTickLoop asserts the K8s-detection
-// branch: with KUBERNETES_SERVICE_HOST unset, runScheduler does not try to
-// load an in-cluster client (which would fail) and instead ticks through
-// runAll. We cancel the context immediately so the ticker exits after the
-// first iteration.
-func TestRunSchedulerOutsideClusterFallsBackToTickLoop(t *testing.T) {
-	// Ensure no env leak from a previous test.
+// TestRunSchedulerOutsideClusterFailsFast asserts that with
+// KUBERNETES_SERVICE_HOST unset, runScheduler returns the explicit
+// "must run inside a Kubernetes Pod" error rather than silently falling
+// back to a local tick loop.
+func TestRunSchedulerOutsideClusterFailsFast(t *testing.T) {
 	if _, had := os.LookupEnv("KUBERNETES_SERVICE_HOST"); had {
 		t.Setenv("KUBERNETES_SERVICE_HOST", "")
 		_ = os.Unsetenv("KUBERNETES_SERVICE_HOST")
@@ -25,25 +23,18 @@ func TestRunSchedulerOutsideClusterFallsBackToTickLoop(t *testing.T) {
 		t.Skip("test only meaningful when not running inside a real cluster")
 	}
 
-	tmp := t.TempDir()
-	loopDir := filepath.Join(tmp, "loop")
-	dataDir := filepath.Join(tmp, "data")
-	if err := os.MkdirAll(loopDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	err := runScheduler(ctx, schedulerOpts{
-		LoopDir:  loopDir,
-		DataDir:  dataDir,
+		LoopDir:  t.TempDir(),
+		DataDir:  t.TempDir(),
 		Interval: 50 * time.Millisecond,
 	})
-	if err != context.DeadlineExceeded && err != context.Canceled {
-		t.Fatalf("runScheduler should return context error, got %v", err)
+	if err == nil {
+		t.Fatal("runScheduler must error outside Kubernetes, got nil")
+	}
+	if !strings.Contains(err.Error(), "KUBERNETES_SERVICE_HOST") {
+		t.Fatalf("error should mention KUBERNETES_SERVICE_HOST, got %v", err)
 	}
 }
 
