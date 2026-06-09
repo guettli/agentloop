@@ -359,15 +359,16 @@ func now() time.Time {
 
 func planPrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:           "plan",
-		InputLabel:     "loop/plan",
-		InProcessLabel: "loop/plan-in-process",
-		OutputLabel:    "loop/plan-done",
-		OpenOnly:       true,
-		Concurrency:    1,
-		Timeout:        config.DefaultTimeout,
-		MaxRestarts:    config.DefaultMaxRestarts,
-		Body:           "do the plan",
+		Name:            "plan",
+		InputLabel:      "loop/plan",
+		InProcessLabel:  "loop/plan-in-process",
+		OutputLabel:     "loop/plan-done",
+		OpenOnly:        true,
+		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
+		MaxRestarts:     config.DefaultMaxRestarts,
+		MaxInfraRetries: config.DefaultMaxInfraRetries,
+		Body:            "do the plan",
 	}
 }
 
@@ -3245,6 +3246,261 @@ func TestPRFeedbackOnlyNewComments(t *testing.T) {
 	// lastID should advance to the max comment ID seen (20).
 	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "20" {
 		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"20\", true)", v, ok)
+	}
+}
+
+// infraTestDispatcher is a stub Dispatcher used by the issue-216 infra-failure
+// tests. Live always reports the held instance as dead (so finish picks up the
+// "missing output" path), Classify returns a fixed StartFailure, and Start
+// is unused (these tests stage state directly). Compared to localTestDispatcher
+// (which spawns real processes) this dispatcher is purely declarative — there
+// are no subprocesses to clean up and the failure can be triggered without a
+// stub binary.
+type infraTestDispatcher struct {
+	sf    agent.StartFailure
+	infra bool
+}
+
+func (infraTestDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
+	return lock.Info{}, fmt.Errorf("infraTestDispatcher.Start should not be called")
+}
+
+func (infraTestDispatcher) Live(lock.Info) bool { return false }
+
+func (d infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+	return d.sf, d.infra, nil
+}
+
+// stageInfraFailure prepares the issue's per-issue state to mimic a worker
+// Pod that never produced output.json: a stale lock and a created run dir
+// with no output.json. The caller installs a stub dispatcher that will tell
+// finishOne the failure was infra-side or agent-side, depending on the test.
+func stageInfraFailure(t *testing.T, r *Runner, n int) {
+	t.Helper()
+	if err := os.MkdirAll(r.cloneDir(n), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(n), lock.Info{Match: "worker-job"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store(n).CreateRun(now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(n).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(n).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunInfraFailureRetriesWithBackoff: a worker Pod that never reached the
+// agent (e.g. ImagePullBackOff) is re-queued back to InputLabel with an
+// exponential backoff timestamp, the infra-retries counter is bumped, the
+// agent restart counter is NOT touched, and the issue is NOT escalated.
+func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off pulling image"},
+		infra: true,
+	}
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("infra failure with budget left must not escalate, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("infra failure must move issue back to InputLabel, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); !ok || v != "1" {
+		t.Fatalf("infra-retries counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(infraNextAttemptKey); !ok || v == "" {
+		t.Fatalf("infra-next-attempt timestamp not set: (%q, %v)", v, ok)
+	}
+	// The agent-restart counter must be untouched: an infra failure must not
+	// deplete the agent's separate retry budget.
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should be unset by an infra failure")
+	}
+	// The diagnostic comment must name the reason so the operator (and issue
+	// #208's surface) can act on it.
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no diagnostic comment posted")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"ImagePullBackOff", "Back-off pulling image", "Retrying after"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("comment missing %q in %q", want, c)
+		}
+	}
+	if r.stats.infraRetried != 1 {
+		t.Errorf("infraRetried = %d, want 1", r.stats.infraRetried)
+	}
+	if r.stats.infraEscalated != 0 {
+		t.Errorf("infraEscalated = %d, want 0", r.stats.infraEscalated)
+	}
+}
+
+// TestRunInfraFailureEscalatesAfterBudget: an infra failure with the budget
+// exhausted (counter already at MaxInfraRetries) escalates to NeedSupervisor
+// with a clear "infra failure" note rather than silently retrying forever.
+func TestRunInfraFailureEscalatesAfterBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "DeadlineExceeded", Message: "Job exceeded deadline"},
+		infra: true,
+	}
+	r.Loop.Prompts[0].MaxInfraRetries = 2
+	stageInfraFailure(t, r, 1)
+	if err := r.store(1).Set(infraRetriesKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("budget-exhausted infra failure should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "DeadlineExceeded") {
+		t.Fatalf("escalation comment missing reason: %v", f.comments[1])
+	}
+	if !strings.Contains(f.comments[1][0], "budget is exhausted") {
+		t.Fatalf("escalation comment missing budget-exhausted note: %v", f.comments[1])
+	}
+	if r.stats.infraEscalated != 1 {
+		t.Errorf("infraEscalated = %d, want 1", r.stats.infraEscalated)
+	}
+}
+
+// TestRunInfraFailureZeroBudgetEscalates: MaxInfraRetries=0 disables the
+// retry path entirely — a single infra failure escalates immediately
+// (legacy strict behaviour, opt-in).
+func TestRunInfraFailureZeroBudgetEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off"},
+		infra: true,
+	}
+	r.Loop.Prompts[0].MaxInfraRetries = 0
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("MaxInfraRetries=0 should escalate, labels = %v", got)
+	}
+}
+
+// TestRunInfraClassifierNoSignalFallsThrough: a missing-output run where the
+// classifier reports "no infra signal" falls through to the existing
+// agent-retry path (issue still relaunched, but using restartsKey budget).
+func TestRunInfraClassifierNoSignalFallsThrough(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	// Default dispatcher (localTestDispatcher) returns infra=false from
+	// Classify, so the existing retryOrFail path must still fire.
+	stageInfraFailure(t, r, 1)
+	// Replace the lock with a definitely-dead PID so localTestDispatcher's
+	// Live() reports false.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
+		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true) — non-infra classifier must use agent retry path", v, ok)
+	}
+	if _, ok, _ := r.store(1).Get(infraRetriesKey); ok {
+		t.Errorf("infra-retries must not be incremented when classifier reports no infra signal")
+	}
+}
+
+// TestEligibleSkipsIssueInInfraBackoff: an issue with an infra-next-attempt
+// timestamp in the future is skipped by start() so a flapping cluster does
+// not get hammered with re-dispatch attempts every tick.
+func TestEligibleSkipsIssueInInfraBackoff(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	if err := os.MkdirAll(r.metaDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Schedule the next attempt one minute in the future relative to r.now().
+	future := r.now().Add(time.Minute).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(infraNextAttemptKey, future); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue in infra backoff window should not be dispatched, labels = %v", got)
+	}
+}
+
+// TestEligibleDispatchesAfterInfraBackoffExpires: once the recorded backoff
+// timestamp is in the past, start() picks the issue up again.
+func TestEligibleDispatchesAfterInfraBackoffExpires(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	if err := os.MkdirAll(r.metaDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Backoff already elapsed.
+	past := r.now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(infraNextAttemptKey, past); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue past its infra backoff should be dispatched, labels = %v", got)
+	}
+}
+
+// TestInfraBackoffSchedule: spot-check the exponential ladder so a regression
+// in the schedule does not silently land. Values are exact powers of two
+// times the 30s base, capped at 30 minutes.
+func TestInfraBackoffSchedule(t *testing.T) {
+	cases := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, 30 * time.Second},
+		{2, time.Minute},
+		{3, 2 * time.Minute},
+		{4, 4 * time.Minute},
+		{5, 8 * time.Minute},
+		{6, 16 * time.Minute},
+		{7, 30 * time.Minute}, // capped
+		{20, 30 * time.Minute},
+	}
+	for _, c := range cases {
+		if got := infraBackoff(c.attempt); got != c.want {
+			t.Errorf("infraBackoff(%d) = %s, want %s", c.attempt, got, c.want)
+		}
 	}
 }
 

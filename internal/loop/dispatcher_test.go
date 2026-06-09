@@ -33,6 +33,14 @@ func (localTestDispatcher) Start(_ context.Context, _ agent.Issue, spec agent.St
 
 func (localTestDispatcher) Live(info lock.Info) bool { return lock.Live(info) }
 
+// Classify on the local test dispatcher always reports "no infra signal" — the
+// detached-subprocess model has no Pod-level startup failures to inspect, so
+// missing output is always treated as an agent-side failure in tests that use
+// this dispatcher.
+func (localTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+	return agent.StartFailure{}, false, nil
+}
+
 // startDetached launches acpx via Setsid so it survives the parent test
 // goroutine and the per-issue lock's /proc-based liveness probing has a real
 // detached process to observe. It mirrors the runtime behaviour the deleted

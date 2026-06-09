@@ -415,3 +415,201 @@ func TestJobDispatcherLiveTreatsNotFoundAsDead(t *testing.T) {
 		t.Fatal("a NotFound job must be reported as not Live")
 	}
 }
+
+// classifyHandler returns a mux that serves the Pod list at
+// /api/v1/namespaces/.../pods and the Job at /apis/batch/v1/namespaces/.../jobs.
+// pods is the fake list of Pods returned for the job-name selector; jobConds
+// is the JobStatus.Conditions returned when the dispatcher falls back to the
+// Job-level check (after the Pod check yields no infra signal).
+func classifyHandler(t *testing.T, pods []Pod, jobConds []JobCondition) http.Handler {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(podList{Items: pods})
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Job{
+			Metadata: ObjectMeta{Name: "j"},
+			Status:   JobStatus{Conditions: jobConds},
+		})
+	})
+	return mux
+}
+
+func TestJobDispatcherClassifyImagePullBackOff(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: "Back-off pulling image \"missing/img:1\"",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "ImagePullBackOff" {
+		t.Errorf("Reason = %q, want ImagePullBackOff", sf.Reason)
+	}
+	if sf.AgentStarted {
+		t.Errorf("AgentStarted = true, want false (container never ran)")
+	}
+	if !strings.Contains(sf.Message, "Back-off pulling") {
+		t.Errorf("Message = %q, expected the kubelet message", sf.Message)
+	}
+}
+
+func TestJobDispatcherClassifyContainerRanIsNotInfra(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error",
+				}},
+			}},
+		},
+	}}
+	// Even a Job condition that looks like an infra failure must NOT win
+	// over an observable agent run.
+	ts := httptest.NewServer(classifyHandler(t, pods,
+		[]JobCondition{{Type: "Failed", Status: "True", Reason: "BackoffLimitExceeded"}}))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	_, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if ok {
+		t.Errorf("Classify ok = true, want false (agent ran and exited non-zero)")
+	}
+}
+
+func TestJobDispatcherClassifyDeadlineExceededBeforeStart(t *testing.T) {
+	// No Pods reported (the Pod was GC'd or never recorded a containerStatus
+	// before the kubelet noticed the Job deadline). The Job condition is the
+	// strongest signal we still have.
+	ts := httptest.NewServer(classifyHandler(t, nil,
+		[]JobCondition{{Type: "Failed", Status: "True", Reason: "DeadlineExceeded",
+			Message: "Job was active longer than specified deadline"}}))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "DeadlineExceeded" {
+		t.Errorf("Reason = %q, want DeadlineExceeded", sf.Reason)
+	}
+	if sf.AgentStarted {
+		t.Errorf("AgentStarted = true, want false")
+	}
+}
+
+func TestJobDispatcherClassifyUnschedulable(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			Conditions: []PodCondition{{
+				Type:    "PodScheduled",
+				Status:  "False",
+				Reason:  "Unschedulable",
+				Message: "0/3 nodes are available: 3 Insufficient cpu.",
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "Unschedulable" {
+		t.Errorf("Reason = %q, want Unschedulable", sf.Reason)
+	}
+}
+
+func TestJobDispatcherClassifyEvicted(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase:   "Failed",
+			Reason:  "Evicted",
+			Message: "The node was low on resource: memory.",
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "Evicted" {
+		t.Errorf("Reason = %q, want Evicted", sf.Reason)
+	}
+}
+
+func TestJobDispatcherClassifyContainerRunning(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Running",
+			ContainerStatuses: []ContainerStatus{{
+				Name:  "worker",
+				State: ContainerState{Running: &ContainerStateRunning{StartedAt: "2026-01-01T00:00:00Z"}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	_, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if ok {
+		t.Errorf("Classify ok = true, want false (agent is still running)")
+	}
+}
+
+func TestJobDispatcherClassifyEmptyMatch(t *testing.T) {
+	d := &JobDispatcher{Namespace: "agentloop"}
+	_, ok, err := d.Classify(context.Background(), lock.Info{})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if ok {
+		t.Errorf("Classify ok = true for empty info, want false")
+	}
+}
+
+func TestJobDispatcherClassifyFailedMountInPodMessage(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase:   "Pending",
+			Message: "MountVolume.SetUp failed for volume \"loop-config\": configmap \"missing\" not found",
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "FailedMount" {
+		t.Errorf("Reason = %q, want FailedMount", sf.Reason)
+	}
+	if !strings.Contains(sf.Message, "MountVolume") {
+		t.Errorf("Message = %q, expected MountVolume diagnostic", sf.Message)
+	}
+}

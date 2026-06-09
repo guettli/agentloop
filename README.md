@@ -105,6 +105,14 @@ loop/REPO-NAME/prompts/some-name.md:
   relaunched against the same acpx session before the issue is escalated to `NeedSupervisor`.
   Defaults to `3`; set to `0` to disable restart entirely (a crash escalates immediately). See
   "Locking and crash recovery" below for what counts as a crash.
+- `maxInfraRetries` (front-matter, integer) caps how many times the worker may be re-dispatched
+  after an **infrastructure-side** failure: a Pod that never reached the agent (`ImagePullBackOff`,
+  `FailedMount`, Job `DeadlineExceeded` before the container started, `Evicted`, `Unschedulable`).
+  Defaults to `5`; set to `0` to escalate to `NeedSupervisor` on the first infra failure. The
+  budget is separate from `maxRestarts` so a flapping cluster cannot burn the agent retry budget.
+  Each retry is delayed with exponential backoff (30s, 1m, 2m, …, capped at 30m). The diagnostic
+  reason (e.g. `ImagePullBackOff: Back-off pulling image …`) is posted on the issue so the operator
+  can see why the Pod never started.
 - `ciGateLabel` (front-matter, optional `loop/*` label) holds a successful agent run pending CI on
   the PR it opened instead of advancing it to `OutputLabel`. See "CI gate" below.
 - `maxCIFixes` (front-matter, integer) caps how many times the same acpx session may be resumed
@@ -427,8 +435,27 @@ path's CI-pass transition runs in `pollCIGateOne` and currently bypasses this ch
 prompts get the snapshot capture and cleanup but not the diff resume.
 
 The update-attempt counter (`issueUpdateAttemptsKey` in the per-issue meta) is independent of
-the process-crash budget (`maxRestarts`) and the CI-fix budget (`maxCIFixes`) — the three
-failure modes count different things and do not deplete each other.
+the process-crash budget (`maxRestarts`), the CI-fix budget (`maxCIFixes`) and the
+infrastructure-failure budget (`maxInfraRetries`) — the failure modes count different things and
+do not deplete each other.
+
+## Infrastructure failures vs agent failures
+
+When the worker Pod fails *before* the agent process can start — for example `ImagePullBackOff`,
+`FailedMount`, Job `DeadlineExceeded` before the container ran, an `Evicted` or `Unschedulable` Pod
+— `output.json` is never written. agentloop classifies the failure by reading the Pod and Job
+status: a container that ever reached `Running` or `Terminated` is treated as an *agent* failure
+(the existing `maxRestarts` retry path); a container stuck in `Waiting` (with a known infra-side
+reason) or a Job that hit its deadline with no running Pod is treated as an *infrastructure*
+failure.
+
+Infrastructure failures are retried separately, against `maxInfraRetries` (default `5`), with
+exponential backoff (30s, 1m, 2m, …, capped at 30m). The issue is moved back to its `InputLabel`,
+a diagnostic comment is posted naming the reason, and `eligible()` skips the issue until the
+backoff timestamp elapses. Only once the infra budget is exhausted does the issue escalate to
+`NeedSupervisor`. The infra-retry counter (`infraRetriesKey`) and the agent restart counter
+(`restartsKey`) are independent: a flapping cluster cannot consume the agent's separate retry
+budget.
 
 ## CI gate: hold a successful run until CI passes
 

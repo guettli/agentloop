@@ -102,6 +102,20 @@ type tickStats struct {
 	// that pollAutoMerge flagged as ready for human review this tick by
 	// setting WaitingForReviewLabel.
 	waitingForReview int
+
+	// infraRetried counts agent runs whose worker Pod failed before the
+	// agent could run (ImagePullBackOff, FailedMount, DeadlineExceeded
+	// before start, Evicted, Unschedulable) and that the loop runner
+	// re-queued for another dispatch with backoff instead of escalating
+	// to NeedSupervisor (issue #216).
+	infraRetried int
+
+	// infraEscalated counts agent runs whose infra retry budget was
+	// exhausted and that the loop runner therefore escalated to
+	// NeedSupervisor. Distinct from finishedFail so an operator can
+	// distinguish cluster-side failures from agent-side ones in the
+	// per-tick summary.
+	infraEscalated int
 }
 
 func newTickStats() *tickStats {
@@ -128,11 +142,13 @@ func (s *tickStats) log(loopName string) {
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d idle_alerted=%d"+
-			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d",
+			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
+			" infra_retried=%d infra_escalated=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.idleAlerted,
-		s.merged, s.mergeConflictFixes, s.waitingForReview)
+		s.merged, s.mergeConflictFixes, s.waitingForReview,
+		s.infraRetried, s.infraEscalated)
 
 	log.Println(b.String())
 }

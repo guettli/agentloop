@@ -19,4 +19,33 @@ type Dispatcher interface {
 	Start(ctx context.Context, issue Issue, spec StartSpec) (lock.Info, error)
 	// Live reports whether the instance recorded in info is still alive.
 	Live(info lock.Info) bool
+	// Classify inspects a finished run that produced no usable output and
+	// reports whether the failure was infrastructure-side (the worker Pod
+	// never reached the agent, e.g. ImagePullBackOff / FailedMount / Job
+	// DeadlineExceeded before the container started). ok=true means an
+	// infrastructure failure was identified; ok=false means the classifier
+	// has no infra signal and the caller should treat the failure as a
+	// regular agent failure. The loop runner uses this to keep cluster-side
+	// breakage from burning the issue's escalation budget (issue #216).
+	Classify(ctx context.Context, info lock.Info) (sf StartFailure, ok bool, err error)
+}
+
+// StartFailure summarises an infrastructure-side run failure detected by
+// Dispatcher.Classify. The loop runner uses Reason+Message to write a
+// diagnostic comment on the issue (issue #208) and AgentStarted to decide
+// whether the agent ever ran — only !AgentStarted is retried as infra.
+type StartFailure struct {
+	// Reason is a short token (e.g. "ImagePullBackOff", "FailedMount",
+	// "DeadlineExceeded", "BackoffLimitExceeded", "Evicted",
+	// "Unschedulable"). Empty when the classifier could not name one.
+	Reason string
+	// Message is the human-readable diagnostic message. Suitable for
+	// posting on the issue.
+	Message string
+	// AgentStarted is true if the worker container reached Running or
+	// Terminated at any point — i.e. the agent did start. The loop runner
+	// treats only AgentStarted=false as an infra failure to retry; an
+	// AgentStarted=true result falls through to the existing agent-failure
+	// retry path.
+	AgentStarted bool
 }
