@@ -302,6 +302,32 @@ resolves push credentials transparently.
 * **PVC backups.** Same as the single-replica setup — back up `loop-data/`
   as you would any stateful volume.
 
+### Self-check: `agentloop preflight`
+
+The scheduler runs a startup self-check that validates the worker `Job`
+template against the live cluster before the leader-election goroutine starts,
+so the same class of breakage that hid behind a quiet scheduler in #203
+(a referenced ConfigMap that did not exist) now aborts startup with a clear
+error instead of dispatching workers that can never start. The same checks are
+available on demand:
+
+```bash
+kubectl -n agentloop exec deploy/agentloop -- agentloop preflight
+```
+
+For each loop's worker template, preflight verifies that every referenced
+`ConfigMap`/`Secret` (volumes, projected sources, `envFrom`, `valueFrom`)
+exists in the namespace; that each container image is on a known public
+registry or that the template declares an existing `imagePullSecrets[]`
+entry of a docker-config type; that the `inject-agentloop` init-container (if
+used) and the worker container mount the same volume at the parent of
+`--worker-binary`; and that `HOME` resolves to a mount that can plausibly hold
+agent credentials (Secret, PVC, projected, or an `emptyDir` seeded by an init
+container).
+
+Pass `--preflight=warn` on the scheduler/daemon to log the report and start
+anyway, or `--preflight=off` to skip it entirely (not recommended).
+
 ### Troubleshooting workers
 
 The worker Pods that the scheduler dispatches are short-lived Jobs, so their

@@ -87,6 +87,7 @@ func newRootCmd() *cobra.Command {
 		newSchedulerCmd(),
 		newRunIssueCmd(),
 		newWebhookCmd(),
+		newPreflightCmd(),
 	)
 	return cmd
 }

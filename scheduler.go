@@ -60,6 +60,7 @@ func newSchedulerCmd() *cobra.Command {
 		leaseName        string
 		jobTemplate      string
 		workerBinary     string
+		preflightFlag    string
 	)
 	cmd := &cobra.Command{
 		Use:           "scheduler",
@@ -72,13 +73,18 @@ func newSchedulerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			mode, err := preflightModeFromFlag(preflightFlag)
+			if err != nil {
+				return err
+			}
 			return runScheduler(cmd.Context(), schedulerOpts{
-				LoopDir:      loopDir,
-				DataDir:      resolvedData,
-				Interval:     interval,
-				LeaseName:    leaseName,
-				JobTemplate:  jobTemplate,
-				WorkerBinary: workerBinary,
+				LoopDir:       loopDir,
+				DataDir:       resolvedData,
+				Interval:      interval,
+				LeaseName:     leaseName,
+				JobTemplate:   jobTemplate,
+				WorkerBinary:  workerBinary,
+				PreflightMode: mode,
 			})
 		},
 	}
@@ -88,6 +94,7 @@ func newSchedulerCmd() *cobra.Command {
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election (in-cluster only)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
+	cmd.Flags().StringVar(&preflightFlag, "preflight", string(preflightModeFail), "how to react to worker-template preflight findings at startup: fail | warn | off")
 	return cmd
 }
 
@@ -106,6 +113,12 @@ type schedulerOpts struct {
 	// /agentloop-bin/agentloop) so the injected binary is used regardless of the
 	// worker image — the whole point of injecting it.
 	WorkerBinary string
+
+	// PreflightMode controls the startup self-check that validates worker Job
+	// templates against the live cluster. "fail" (default) aborts startup on
+	// any failing check; "warn" logs the report but starts anyway; "off"
+	// skips the check entirely. See preflight.go and issue #215.
+	PreflightMode preflightMode
 }
 
 // runScheduler is the scheduler's body, split out so tests can drive it
@@ -121,6 +134,10 @@ func runScheduler(ctx context.Context, opts schedulerOpts) error {
 	}
 	identity := podIdentity()
 	log.Printf("scheduler: joining leader election as %q in namespace %q", identity, client.Namespace)
+
+	if err := runStartupPreflight(ctx, opts, opts.PreflightMode, preflightDefaultErrWriter()); err != nil {
+		return fmt.Errorf("scheduler: %w", err)
+	}
 
 	dispatcherFactory, err := schedulerDispatcherFactory(ctx, client, opts)
 	if err != nil {

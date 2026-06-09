@@ -30,6 +30,7 @@ func newDaemonCmd() *cobra.Command {
 		interval         time.Duration
 		jobTemplate      string
 		workerBinary     string
+		preflightFlag    string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -123,6 +124,18 @@ func newDaemonCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("daemon: %w", err)
 				}
+				mode, err := preflightModeFromFlag(preflightFlag)
+				if err != nil {
+					return err
+				}
+				if err := runStartupPreflight(ctx, schedulerOpts{
+					LoopDir:      loopDir,
+					DataDir:      resolvedData,
+					JobTemplate:  jobTemplate,
+					WorkerBinary: workerBinary,
+				}, mode, preflightDefaultErrWriter()); err != nil {
+					return fmt.Errorf("daemon: %w", err)
+				}
 				factory, err = schedulerDispatcherFactory(ctx, client, schedulerOpts{
 					LoopDir:      loopDir,
 					DataDir:      resolvedData,
@@ -187,5 +200,6 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
+	cmd.Flags().StringVar(&preflightFlag, "preflight", string(preflightModeFail), "how to react to worker-template preflight findings at startup: fail | warn | off")
 	return cmd
 }
