@@ -1,77 +1,61 @@
 version: "3"
 
 tasks:
-  _nix-check:
-    internal: true
-    run: once
-    preconditions:
-      - sh: test "${DIRENV_DIR#-}" = "{{.TASKFILE_DIR}}"
-        msg: "Not in nix dev shell. Run via: ./run task"
-
   _precommit-check:
     internal: true
     run: once
     preconditions:
       - sh: test -f {{.TASKFILE_DIR}}/.git/hooks/pre-commit
-        msg: "pre-commit hook not installed. Run: ./run task setup"
+        msg: "pre-commit hook not installed. Run: task setup"
 
   setup:
     desc: Install the git pre-commit hook
-    deps: [_nix-check]
     cmds:
       - pre-commit install
 
   install-acpx:
     desc: Install acpx (and its deps) from pnpm-lock.yaml into ./node_modules
-    deps: [_nix-check]
     cmds:
       - pnpm install --frozen-lockfile
 
   pre-commit:
     desc: Run all pre-commit hooks against all files
-    deps: [_nix-check]
     cmds:
       - pre-commit run --all-files
 
   tidy:
     desc: Tidy go.mod / go.sum
-    deps: [_nix-check]
     cmds:
       - go mod tidy
 
   fmt:
     desc: Format Go code
-    deps: [_nix-check]
     cmds:
       - gofmt -w .
 
   vet:
     desc: Run go vet
-    deps: [_nix-check]
     cmds:
       - go vet ./...
 
   lint:
     desc: Run golangci-lint
-    deps: [_nix-check]
     cmds:
       - golangci-lint run ./...
 
   build:
     desc: Build all packages
-    deps: [_nix-check]
     cmds:
       - go build ./...
 
   test:
     desc: Run tests
-    deps: [_nix-check]
     cmds:
       - go test ./...
 
   check:
     desc: Format, vet and test
-    deps: [_nix-check, _precommit-check]
+    deps: [_precommit-check]
     cmds:
       - task: fmt
       - task: vet

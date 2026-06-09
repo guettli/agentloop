@@ -558,7 +558,7 @@ credential helper is then dormant.
 If the clone contains a `.pre-commit-config.yaml`, agentloop runs `pre-commit install` in it so the
 configured hooks fire on commits the agent makes — the agent runs the same checks a developer would
 see locally. The step is skipped when the file is missing; `pre-commit` must be on PATH when it is
-present (the nix dev shell includes it).
+present (`pip install pre-commit`, or your distro's package).
 
 Cleanup (to bound disk usage) runs when an issue reaches a terminal state for a tick — a successful
 finish (move to the `OutputLabel`) or a failure (move to `NeedSupervisor`):
@@ -905,15 +905,23 @@ filters by author server-side; GitHub and Gitea ignore it.
 
 # Running
 
-Development uses a nix flake dev shell and [Task](https://taskfile.dev):
+Development uses [Task](https://taskfile.dev). Install the tools the loop needs directly:
+
+- Go — from the version pinned in `go.mod` (https://go.dev/dl/).
+- `golangci-lint` — matching the version in `.github/workflows/ci.yml`
+  (https://golangci-lint.run/usage/install/).
+- Node + `pnpm` — for the pinned `acpx` (`pnpm` via https://pnpm.io/installation).
+- `task` — https://taskfile.dev/installation/ (or `go install github.com/go-task/task/v3/cmd/task@latest`).
 
 ```
-./run task check          # gofmt + go vet + golangci-lint + go test
-./run task build          # build ./...
-./run task install-acpx   # pnpm install --frozen-lockfile (materializes node_modules/.bin/acpx)
+task check          # gofmt + go vet + golangci-lint + go test
+task build          # build ./...
+task install-acpx   # pnpm install --frozen-lockfile (materializes node_modules/.bin/acpx)
 ```
 
-(`./run` loads the flake via direnv; inside the shell you can call `task` directly.)
+`./run task ...` is the same thing wrapped in `direnv exec`, which loads `.env`
+and prepends `node_modules/.bin` to PATH. Inside a direnv-loaded shell you can
+call `task` directly.
 
 acpx is pinned in `package.json` and `pnpm-lock.yaml`. `task install-acpx` (or
 `pnpm install --frozen-lockfile`) materializes it at `node_modules/.bin/acpx`,
@@ -989,9 +997,9 @@ Pass `--loop-data` explicitly to override. The global lock at
 `<loop-data>/agentloop.lock` ensures overlapping invocations exit immediately,
 so a short cron interval is safe.
 
-When agentloop runs from a nix flake dev shell (as here), cron's minimal environment lacks the
-flake tools and direnv. [contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made
-wrapper that reconstructs PATH, loads the flake and `.env` via `./run`, runs
+Cron's minimal environment lacks direnv and may miss `go`, `pnpm`, etc.
+[contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made wrapper
+that reconstructs PATH, loads `.env` via `./run`, runs
 `pnpm install --frozen-lockfile` so acpx matches the lockfile, prepends
 `./node_modules/.bin` to PATH, and logs each tick to `loop-data/cron.log`.
 Install it for a five-minute interval:

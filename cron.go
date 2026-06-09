@@ -67,7 +67,7 @@ func runCronTick(cmd *cobra.Command, loopFlag, dataFlag, logFlag string) error {
 	// Replace PATH with a known-good set; cron strips the environment.
 	_ = os.Setenv("PATH", strings.Join([]string{
 		filepath.Join(home, ".npm-global", "bin"),
-		filepath.Join(home, ".nix-profile", "bin"),
+		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, "go", "bin"),
 		"/usr/local/bin",
 		"/usr/bin",
