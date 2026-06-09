@@ -208,7 +208,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
 	}
 	return func(l *config.Loop) agent.Dispatcher {
-		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, l.Name, opts.JobTemplate, binary, l.Config.WorkerImage)
+		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, l.Name, opts.JobTemplate, binary, l.Config.WorkerImage, l.Config.Devcontainer)
 		if err != nil {
 			log.Printf("scheduler: build dispatcher for loop %s: %v", l.Name, err)
 			return agent.LocalDispatcher{}

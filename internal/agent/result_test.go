@@ -445,3 +445,37 @@ func TestParseResultSuccessWithUsage(t *testing.T) {
 		t.Errorf("OutputTokens = %d, want 567", r.OutputTokens)
 	}
 }
+
+func TestTransientError(t *testing.T) {
+	transient := []string{
+		"Internal error: API Error: Stream idle timeout - partial response received",
+		"agent needs reconnect",
+		"Overloaded",
+		"connection reset by peer",
+		"i/o timeout",
+		"upstream request timeout",
+		"503 Service Unavailable",
+		"502 Bad Gateway",
+		"Error 529: overloaded_error",
+		"context deadline exceeded",
+		"unexpected EOF",
+	}
+	for _, msg := range transient {
+		if !TransientError(msg) {
+			t.Errorf("TransientError(%q) = false, want true", msg)
+		}
+	}
+
+	genuine := []string{
+		"",
+		"boom",
+		"tool execution failed: file not found",
+		"the model refused to answer",
+		"invalid request: missing field",
+	}
+	for _, msg := range genuine {
+		if TransientError(msg) {
+			t.Errorf("TransientError(%q) = true, want false", msg)
+		}
+	}
+}

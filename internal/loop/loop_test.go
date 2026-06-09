@@ -874,6 +874,110 @@ func TestRunCrashedMaxRestartsZeroDisabled(t *testing.T) {
 	}
 }
 
+// TestRunRetriesMissingOutput: a run that left no output.json (the worker
+// process died before writing any result) is a transient infra failure and is
+// relaunched against the same acpx session rather than escalated.
+func TestRunRetriesMissingOutput(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	// CreateRun but deliberately write no output.json: ReadResult will fail.
+	if _, err := r.store(1).CreateRun(now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("missing-output run with a session should restart, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
+		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+}
+
+// TestRunRetriesTransientError: a run that failed with a transient API error
+// (a stream idle timeout) is relaunched against the same acpx session rather
+// than escalated — a fresh attempt usually succeeds.
+func TestRunRetriesTransientError(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"Internal error: API Error: Stream idle timeout - partial response received"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("transient-error run with a session should restart, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
+		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+}
+
+// TestRunMissingOutputWithoutSessionFails: a missing-output run with no
+// session to resume cannot be retried and escalates to NeedSupervisor.
+func TestRunMissingOutputWithoutSessionFails(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store(1).CreateRun(now()); err != nil {
+		t.Fatal(err)
+	}
+	// No sessionKey: legacy run, cannot resume.
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("missing-output run without a session should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "could not read the agent output") {
+		t.Fatalf("expected a missing-output escalation comment, got %v", f.comments[1])
+	}
+}
+
 // TestRunFailureNotRestartedOnErrorMessage: a clean failure (error.message
 // set) is NOT a crash and must go straight to NeedSupervisor — relaunching
 // would just hit the same error.

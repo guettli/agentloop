@@ -17,6 +17,15 @@ import (
 	"github.com/guettli/agentloop/internal/lock"
 )
 
+// DefaultEnvbuilderImage is the pinned coder/envbuilder image used for
+// devcontainer worker mode when the dispatcher's EnvbuilderImage is empty.
+const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
+
+// devcontainerBuildMarginSecs is added to a devcontainer-mode Job's
+// activeDeadlineSeconds to cover the in-Pod image build before the agent runs,
+// so build time is not charged against the agent's own timeout budget.
+const devcontainerBuildMarginSecs = 600
+
 // JobDispatcher launches each agent run as its own batch/v1.Job and reports
 // liveness by polling the Job's status. It is the K8s analogue of
 // agent.LocalDispatcher (which forks acpx as a detached subprocess of the
@@ -54,7 +63,20 @@ type JobDispatcher struct {
 	// template's image" (the cluster-wide default). This is how a loop runs in
 	// its own per-repo environment without every loop sharing one hardcoded
 	// image in the Job-template ConfigMap.
+	//
+	// In devcontainer mode (Devcontainer == true) this value is reused as the
+	// envbuilder fallback image instead of the worker image itself.
 	WorkerImage string
+
+	// Devcontainer turns on devcontainer worker mode: container[0] is replaced
+	// with coder/envbuilder, which builds the repo's .devcontainer/devcontainer.json
+	// in-cluster and runs the agentloop worker inside the result. See
+	// overlayDevcontainerWorker.
+	Devcontainer bool
+
+	// EnvbuilderImage is the coder/envbuilder image used in devcontainer mode.
+	// Empty falls back to DefaultEnvbuilderImage.
+	EnvbuilderImage string
 
 	// PollInterval bounds how often Live polls the API server. The default
 	// (3s) keeps watchStartup snappy without hammering the API.
@@ -72,7 +94,7 @@ type JobDispatcher struct {
 // NewJobDispatcher wires a JobDispatcher with the operator-supplied template.
 // The template is fetched once at scheduler startup so a misconfigured
 // ConfigMap fails fast rather than on first dispatch.
-func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary, workerImage string) (*JobDispatcher, error) {
+func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary, workerImage string, devcontainer bool) (*JobDispatcher, error) {
 	tmpl, err := loadJobTemplate(ctx, client, namespace, templateConfigMap)
 	if err != nil {
 		return nil, fmt.Errorf("k8s: load job template %s/%s: %w", namespace, templateConfigMap, err)
@@ -84,6 +106,7 @@ func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, 
 		Template:        tmpl,
 		AgentloopBinary: agentloopBinary,
 		WorkerImage:     workerImage,
+		Devcontainer:    devcontainer,
 		PollInterval:    3 * time.Second,
 		liveCache:       newLiveCache(),
 	}, nil
@@ -139,7 +162,12 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, fmt.Errorf("k8s: stage acpx-config for worker: %w", err)
 	}
 
-	podSpec := overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
+	var podSpec PodSpec
+	if d.Devcontainer {
+		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, acpxConfigPath, issue, spec)
+	} else {
+		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
+	}
 	timeoutSecs := int64(spec.Config.Timeout)
 	if timeoutSecs <= 0 {
 		timeoutSecs = 1800
@@ -148,6 +176,12 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// not the routine outcome — agentloop's own Timeout watchdog should
 	// catch the issue first.
 	timeoutSecs += 60
+	// Devcontainer mode builds the image inside the Pod before the agent even
+	// starts; that build time would otherwise eat into the agent's run budget,
+	// so give the Job a larger margin to cover the first-run build.
+	if d.Devcontainer {
+		timeoutSecs += devcontainerBuildMarginSecs
+	}
 	ttl := int32(3600)
 	backoff := int32(0)
 	job := &Job{
@@ -256,6 +290,92 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 		c0["image"] = workerImage
 	}
 	c0["command"] = []string{binary}
+	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath)
+	envs, _ := c0["env"].([]any)
+	c0["env"] = append(envs, issueEnv(issue)...)
+	containers[0] = c0
+	clone["containers"] = containers
+	return clone
+}
+
+// overlayDevcontainerWorker is the devcontainer-mode counterpart of
+// overlayWorkerCommand. Instead of running the agentloop binary directly, it
+// turns container[0] into coder/envbuilder: envbuilder reads
+// <CloneDir>/.devcontainer/devcontainer.json, builds it in-cluster (daemonless,
+// kaniko-style) into the container's own root filesystem, then execs the
+// agentloop worker inside the built environment. The agentloop binary, mounted
+// from a shared emptyDir by the init-container, survives the build (mounted
+// volumes are not part of the built rootfs) and runs as before.
+//
+// Two envbuilder facts drive the wiring (both verified on a live cluster):
+//   - envbuilder must run as root to lay the built image down over "/", so the
+//     worker container's securityContext is forced to runAsUser 0.
+//   - envbuilder overrides HOME to the build user's home (e.g. /root), so the
+//     init script re-exports the operator's HOME (read from the template) before
+//     exec'ing the worker — agent auth (claude/acpx) depends on it. All other
+//     env vars (XDG_CACHE_HOME, Secret envFrom, …) pass through unchanged.
+//
+// fallbackImage, when set, becomes ENVBUILDER_FALLBACK_IMAGE so a repo with no
+// .devcontainer/ still produces a usable worker.
+func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
+	clone, err := deepCopyPodSpec(base)
+	if err != nil {
+		clone = base
+	}
+	containers, _ := clone["containers"].([]any)
+	if len(containers) == 0 {
+		return clone
+	}
+	c0, _ := containers[0].(map[string]any)
+	if c0 == nil {
+		return clone
+	}
+
+	home := envValue(c0["env"], "HOME")
+	c0["image"] = envbuilderImage
+	// envbuilder is the image entrypoint; a command/args overlay would replace
+	// it and skip the build, so make sure neither is set.
+	delete(c0, "command")
+	delete(c0, "args")
+	// The build writes the rootfs over "/", which requires root.
+	c0["securityContext"] = map[string]any{"runAsUser": int64(0)}
+
+	// The init script runs as `/bin/sh -c <script>` inside the built image.
+	var script strings.Builder
+	if home != "" {
+		script.WriteString("export HOME=" + shellQuote(home) + "; ")
+	}
+	script.WriteString("exec " + shellJoin(append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath)...)))
+
+	envs, _ := c0["env"].([]any)
+	envs = append(envs, issueEnv(issue)...)
+	envs = append(envs,
+		envVar("ENVBUILDER_WORKSPACE_FOLDER", spec.CloneDir),
+		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
+		envVar("ENVBUILDER_INIT_SCRIPT", script.String()),
+	)
+	if fallbackImage != "" {
+		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
+	}
+	c0["env"] = envs
+	containers[0] = c0
+	clone["containers"] = containers
+	return clone
+}
+
+// envbuilderImage returns the configured envbuilder image or the pinned default.
+func (d *JobDispatcher) envbuilderImage() string {
+	if d.EnvbuilderImage != "" {
+		return d.EnvbuilderImage
+	}
+	return DefaultEnvbuilderImage
+}
+
+// runIssueArgs is the shared "run-issue" argument vector for both worker modes.
+// When acpxConfigPath is non-empty it appends --acpx-config so the worker can
+// load the loop's acpx-config staged on the shared volume (the worker Pod has
+// no loop config tree mounted, so the --loop fallback only works in the leader).
+func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string) []string {
 	args := []string{
 		"run-issue",
 		"--issue", strconv.Itoa(issue.Number),
@@ -268,17 +388,48 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 	if acpxConfigPath != "" {
 		args = append(args, "--acpx-config", acpxConfigPath)
 	}
-	c0["args"] = args
-	envs, _ := c0["env"].([]any)
-	envs = append(envs,
-		map[string]any{"name": "AGENTLOOP_ISSUE_NUMBER", "value": strconv.Itoa(issue.Number)},
-		map[string]any{"name": "AGENTLOOP_ISSUE_TITLE", "value": issue.Title},
-		map[string]any{"name": "AGENTLOOP_ISSUE_URL", "value": issue.URL},
-	)
-	c0["env"] = envs
-	containers[0] = c0
-	clone["containers"] = containers
-	return clone
+	return args
+}
+
+// issueEnv is the per-issue env every worker gets, in PodSpec map form.
+func issueEnv(issue agent.Issue) []any {
+	return []any{
+		envVar("AGENTLOOP_ISSUE_NUMBER", strconv.Itoa(issue.Number)),
+		envVar("AGENTLOOP_ISSUE_TITLE", issue.Title),
+		envVar("AGENTLOOP_ISSUE_URL", issue.URL),
+	}
+}
+
+func envVar(name, value string) map[string]any {
+	return map[string]any{"name": name, "value": value}
+}
+
+// envValue returns the value of the named entry in a PodSpec env list ([]any of
+// {name,value} maps), or "" if absent.
+func envValue(env any, name string) string {
+	list, _ := env.([]any)
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		if m["name"] == name {
+			v, _ := m["value"].(string)
+			return v
+		}
+	}
+	return ""
+}
+
+// shellQuote single-quotes s for safe inclusion in a /bin/sh command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellJoin shell-quotes each argument and joins them with spaces.
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
 }
 
 // deepCopyPodSpec round-trips the map through JSON so the dispatcher gets a
