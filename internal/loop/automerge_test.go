@@ -69,6 +69,26 @@ func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 	}
 }
 
+// TestAutoMergeMergesWhenIssueHasLabel: the "automerge" marker on the ISSUE
+// (not the PR) plus CI-green + mergeable also triggers the merge, so an operator
+// can opt an issue in once, up front, and have it carry through the loop/* state
+// machine to the eventual code PR.
+func TestAutoMergeMergesWhenIssueHasLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true) // PR carries NO automerge label
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 1 || f.merged[0].Number != 7 {
+		t.Fatalf("expected MergePR on #7 from issue-level automerge, got %+v", f.merged)
+	}
+}
+
 // TestAutoMergeReviewModeSetsWaitingForReview: a CI-green, mergeable PR with
 // no "automerge" marker stays at loop/code-done and gains the
 // waiting-for-review label so the human reviewer knows it is their turn.
