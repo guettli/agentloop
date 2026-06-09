@@ -295,6 +295,33 @@ resolves push credentials transparently.
 * **PVC backups.** Same as the single-replica setup — back up `loop-data/`
   as you would any stateful volume.
 
+### Troubleshooting workers
+
+The worker Pods that the scheduler dispatches are short-lived Jobs, so their
+failure modes are easy to miss — the Pod is gone by the time you look. The
+three that bite most often:
+
+* **Worker Pod stuck in `Init` / `FailedMount`.** A volume referenced by the
+  `agentloop-job-template` PodSpec points at a ConfigMap or Secret that does
+  not exist (typo, wrong namespace, not applied yet). `kubectl -n agentloop
+  describe pod <worker>` shows the missing object in the events; cross-check
+  every `configMap:` and `secret:` name in the template against
+  `kubectl -n agentloop get configmap,secret`.
+* **Job `DeadlineExceeded` with no agent output.** Either the Pod never
+  reached the agent (image pull failure, volume mount failure, init container
+  crash) or the agent started and hung. `kubectl -n agentloop describe pod
+  <worker>` distinguishes the two: pull/mount failures show up in events,
+  while a hung agent leaves the Pod `Running` until the deadline fires. In
+  the latter case `kubectl -n agentloop logs <worker>` is where the agent's
+  last output lives.
+* **Agent runs but is unauthenticated.** The agent CLI reads its credentials
+  from `$HOME` (e.g. `/data/home/.claude` for Claude). If the worker's `HOME`
+  resolves to an empty `emptyDir` instead of the volume holding those
+  credentials, the agent starts cleanly but acts as an anonymous user. Make
+  sure the worker PodSpec template sets `HOME` to the mount path of the
+  volume that carries the agent config, the same way the single-replica
+  Deployment does (see "Auth handover" above).
+
 ## Other Kubernetes distributions
 
 The manifest above is plain Kubernetes. Only two things differ between
