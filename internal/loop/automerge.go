@@ -139,7 +139,12 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	}
 
 	// CI green + Mergeable. Decide between merging and flagging for review.
-	if p.AutoMergeLabel != "" && containsString(detail.Labels, p.AutoMergeLabel) {
+	// The opt-in marker may live on the PR (the agentloop-native flow, where a
+	// human or the agent labels the PR) OR on the issue, so an operator can mark
+	// an issue "auto-merge" once, up front, and have it carry through the loop/*
+	// state machine to the eventual code PR.
+	optedIn := containsString(detail.Labels, p.AutoMergeLabel) || hasLabel(issue, p.AutoMergeLabel)
+	if p.AutoMergeLabel != "" && optedIn {
 		if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
 			return fmt.Errorf("merge PR #%d: %w", detail.Number, err)
 		}

@@ -113,6 +113,7 @@ func New(cfg Config) (*Server, error) {
 		"entryLabel":   entryLabel,
 		"entryPreview": entryPreview,
 		"pendingCount": s.pendingCount,
+		"sub":          func(a, b int) int { return a - b },
 	}).ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse templates: %w", err)
@@ -305,6 +306,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /loop/{name}", s.requireAuth(s.handleLoop))
 	s.mux.HandleFunc("GET /loop/{name}/issues", s.requireAuth(s.handleLoopIssues))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}", s.requireAuth(s.handleIssue))
+	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/runs", s.requireAuth(s.handleIssueRuns))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}", s.requireAuth(s.handleRun))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/run/{run}/raw/{file}", s.requireAuth(s.handleRunRaw))
 	s.mux.HandleFunc("GET /loop/{name}/issue/{number}/tail", s.requireAuth(s.handleIssueTail))
@@ -460,6 +462,18 @@ type issuePage struct {
 	Detail   *IssueDetail
 }
 
+// runsBatchPage is the payload for the lazily-loaded "show older runs"
+// partial. NextOffset is where the next batch would start, and Remaining is
+// how many runs are left to load after this batch — when zero the template
+// emits an out-of-band marker that removes the "show older runs" button.
+type runsBatchPage struct {
+	LoopName   string
+	Number     int
+	Runs       []RunView
+	NextOffset int
+	Remaining  int
+}
+
 type runPage struct {
 	Title    string
 	User     string
@@ -543,6 +557,58 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	s.renderPage(w, "issue", issuePage{
 		Title: fmt.Sprintf("Issue #%d", n), User: username, LoopName: name, Detail: detail,
 	})
+}
+
+// handleIssueRuns serves the htmx partial that appends an older batch of
+// runs to the issue detail page. The response is the "runs-batch" template:
+// a sequence of accordion items plus an OOB marker that either updates or
+// removes the "show older runs" button. See #141.
+func (s *Server) handleIssueRuns(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = MaxRunPageSize
+	}
+	runs, total, err := s.cfg.Data.IssueRuns(name, n, offset, limit)
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	nextOffset := offset + len(runs)
+	remaining := total - nextOffset
+	if remaining < 0 {
+		remaining = 0
+	}
+	clone, err := s.templates.Clone()
+	if err != nil {
+		log.Printf("webui: clone templates for runs partial: %v", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := clone.ExecuteTemplate(w, "runs-batch", runsBatchPage{
+		LoopName:   name,
+		Number:     n,
+		Runs:       runs,
+		NextOffset: nextOffset,
+		Remaining:  remaining,
+	}); err != nil {
+		log.Printf("webui: render runs partial: %v", err)
+	}
 }
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
@@ -692,7 +758,6 @@ func (s *Server) handleAdminPasskeyReject(w http.ResponseWriter, r *http.Request
 	}
 	s.renderPendingPartial(w, self)
 }
-
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	username, _ := s.currentUser(r)
 	s.renderPage(w, "login", pageData{Title: "Sign in", User: username})

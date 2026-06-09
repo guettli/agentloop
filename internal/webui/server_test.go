@@ -1,10 +1,12 @@
 package webui
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -639,6 +641,63 @@ func TestIssuePageRendersRelativeTimestamp(t *testing.T) {
 	}
 }
 
+// seedRuns creates n run directories under loop/issue, each with a distinct
+// minute-offset start time so RunStarts returns them in chronological order.
+// The returned slice carries the start times, oldest first; the newest run
+// matches starts[n-1].
+func seedRuns(t *testing.T, s *Server, loopName string, issueNumber, n int) []time.Time {
+	t.Helper()
+	metaDir := filepath.Join(s.cfg.Data.DataDir, loopName, "issues", strconv.Itoa(issueNumber)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	starts := make([]time.Time, n)
+	for i := 0; i < n; i++ {
+		// One minute apart starting two hours ago so the newest is still safely
+		// in the past relative to s.now (avoids "in 5 min" relative labels).
+		starts[i] = s.now().Add(-2*time.Hour + time.Duration(i)*time.Minute)
+		if _, err := meta.New(metaDir).CreateRun(starts[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return starts
+}
+
+// TestIssuePageBoundsRuns verifies the issue detail page only renders the
+// first DefaultRunPageSize runs and offers a "Show older runs" button for
+// the remainder — see #141.
+func TestIssuePageBoundsRuns(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedRuns(t, s, "demo", 42, 12)
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	if got, want := strings.Count(body, `class="accordion-item"`), DefaultRunPageSize; got != want {
+		t.Errorf("accordion items = %d, want %d. Body:\n%s", got, want, body)
+	}
+	wantRemaining := 12 - DefaultRunPageSize
+	want := fmt.Sprintf("Show older runs (%d more)", wantRemaining)
+	if !strings.Contains(body, want) {
+		t.Errorf("missing %q. Body:\n%s", want, body)
+	}
+	if !strings.Contains(body, `id="show-older-runs"`) {
+		t.Errorf("missing show-older-runs button. Body:\n%s", body)
+	}
+	if !strings.Contains(body, `hx-get="/loop/demo/issue/42/runs?offset=5"`) {
+		t.Errorf("show-older-runs button missing hx-get. Body:\n%s", body)
+	}
+}
+
 // TestRunPageRendersTranscript writes one run with a realistic ACP stream
 // (thought, tool call + update, agent message, terminal result) and asserts
 // the run page renders each entry kind, the raw-file links, and the result
@@ -700,6 +759,126 @@ func TestRunPageRendersTranscript(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("run page missing %q; body:\n%s", want, body)
 		}
+	}
+}
+
+// TestIssuePageNoButtonWhenSmall verifies the button is absent when the issue
+// has at most DefaultRunPageSize runs.
+func TestIssuePageNoButtonWhenSmall(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedRuns(t, s, "demo", 42, 3)
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	if got, want := strings.Count(body, `class="accordion-item"`), 3; got != want {
+		t.Errorf("accordion items = %d, want %d", got, want)
+	}
+	if strings.Contains(body, `id="show-older-runs"`) {
+		t.Errorf("did not expect show-older-runs button. Body:\n%s", body)
+	}
+}
+
+// TestIssueRunsPartial calls the lazy-load endpoint after a hypothetical
+// click on "Show older runs". It should return only the remaining runs and
+// emit an OOB-swapped empty replacement that removes the button.
+func TestIssueRunsPartial(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedRuns(t, s, "demo", 42, 12)
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/runs?offset=5", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	// 7 remaining accordion items, none expanded.
+	if got, want := strings.Count(body, `class="accordion-item"`), 7; got != want {
+		t.Errorf("accordion items = %d, want %d. Body:\n%s", got, want, body)
+	}
+	// None of the lazily-loaded items should render with the accordion body
+	// pre-expanded — that "first item expanded" behavior is reserved for the
+	// latest run on the initial page render.
+	if strings.Contains(body, "collapse show") {
+		t.Errorf("lazily-loaded items must not be auto-expanded. Body:\n%s", body)
+	}
+	// The OOB marker must remove the button — empty span with the same id.
+	if !strings.Contains(body, `<span id="show-older-runs" hx-swap-oob="true"></span>`) {
+		t.Errorf("expected OOB marker removing the button. Body:\n%s", body)
+	}
+}
+
+// TestIssueRunsPartialMidRange verifies a request with a limit smaller than
+// the remaining runs returns the requested slice and a refreshed "Show older
+// runs" button with the updated offset and count.
+func TestIssueRunsPartialMidRange(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedRuns(t, s, "demo", 42, 20)
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/runs?offset=5&limit=10", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	if got, want := strings.Count(body, `class="accordion-item"`), 10; got != want {
+		t.Errorf("accordion items = %d, want %d", got, want)
+	}
+	// 20 total - 5 already shown - 10 in this batch = 5 left after this batch.
+	for _, want := range []string{
+		"Show older runs (5 more)",
+		`hx-get="/loop/demo/issue/42/runs?offset=15"`,
+		`hx-swap-oob="true"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q. Body:\n%s", want, body)
+		}
+	}
+}
+
+// TestIssueRunsPartialClampsLimit verifies a hand-crafted limit cannot make
+// the server read more runs than MaxRunPageSize per request.
+func TestIssueRunsPartialClampsLimit(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Seed MaxRunPageSize+10 runs so the clamp is observable.
+	total := MaxRunPageSize + 10
+	seedRuns(t, s, "demo", 42, total)
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/42/runs?offset=5&limit=999", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	if got := strings.Count(body, `class="accordion-item"`); got != MaxRunPageSize {
+		t.Errorf("accordion items = %d, want %d (clamped)", got, MaxRunPageSize)
 	}
 }
 
@@ -816,6 +995,271 @@ func TestIssuePageLinksToRun(t *testing.T) {
 	want := "/loop/demo/issue/42/run/" + runName
 	if !strings.Contains(body, want) {
 		t.Errorf("issue page missing transcript link %q; body:\n%s", want, body)
+	}
+}
+
+// TestIssueRunsPartialMissingIssue verifies the partial 404s for an issue
+// that has no meta directory, mirroring the full-page handler.
+func TestIssueRunsPartialMissingIssue(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/loop/demo/issue/999/runs?offset=0", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", w.Code)
+	}
+}
+
+// seedPending writes a pending registration with the given username and a
+// canned remote address into the store. Tests use it instead of going through
+// the full WebAuthn ceremony (which needs a real browser).
+func seedPending(t *testing.T, s *Server, name string) {
+	t.Helper()
+	id, err := store.NewUserHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &store.Pending{
+		User:       store.User{ID: id, Name: name, DisplayName: name, CreatedAt: s.now()},
+		CreatedAt:  s.now(),
+		RemoteAddr: "203.0.113.5:54321",
+	}
+	if err := s.cfg.Store.SavePending(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdminPasskeysRequiresAuth verifies the admin page is behind the same
+// auth gate as the dashboard.
+func TestAdminPasskeysRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("Location: %q, want /login", loc)
+	}
+}
+
+// TestAdminPasskeysListsPending seeds two pending registrations and asserts
+// the admin page renders their usernames, display names, and remote address.
+func TestAdminPasskeysListsPending(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+	// Also seed one approved user so the "Approved users" section is exercised.
+	if id, err := store.NewUserHandle(); err == nil {
+		_ = s.cfg.Store.SaveUser(&store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()})
+	}
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/passkeys", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Pending registrations",
+		"Approved users",
+		">bob<", ">carol<", ">alice<",
+		"203.0.113.5:54321",
+		`hx-post="/admin/passkeys/approve"`,
+		`hx-post="/admin/passkeys/reject"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("admin page missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestAdminPasskeyApprovePromotes verifies POST approve moves a pending entry
+// into the approved set and returns the updated pending-table partial.
+func TestAdminPasskeyApprovePromotes(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if u, ok, err := s.cfg.Store.GetUser("bob"); err != nil || !ok || u == nil {
+		t.Fatalf("GetUser(bob) ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after approve")
+	}
+	// The partial body should reflect the new empty state.
+	if !strings.Contains(w.Body.String(), "No pending registrations") {
+		t.Errorf("approve response missing empty-state partial:\n%s", w.Body.String())
+	}
+}
+
+// TestAdminPasskeyRejectRemoves verifies POST reject deletes the pending entry
+// without promoting it to an approved user.
+func TestAdminPasskeyRejectRemoves(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Fatal("pending entry not removed after reject")
+	}
+	if _, ok, _ := s.cfg.Store.GetUser("bob"); ok {
+		t.Fatal("reject must not promote to approved user")
+	}
+}
+
+// TestAdminPasskeyApprove404OnMissing verifies the handlers return 404 when
+// the username does not name a pending entry.
+func TestAdminPasskeyApprove404OnMissing(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/admin/passkeys/approve", "/admin/passkeys/reject"} {
+		req := httptest.NewRequest(http.MethodPost, path,
+			strings.NewReader("username=ghost"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s on missing entry: status %d, want 404", path, w.Code)
+		}
+	}
+}
+
+// TestAdminPasskeyRejectSelfBlocked verifies an operator cannot reject a
+// pending second-device registration filed under their own username — both
+// the per-row button is hidden and the server enforces it.
+func TestAdminPasskeyRejectSelfBlocked(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Approve "alice" first (otherwise SavePending refuses the duplicate).
+	// We can't do both, so we test the server guard directly by signing in as
+	// "bob" and trying to reject a pending "bob".
+	seedPending(t, s, "bob")
+
+	sess, err := s.cfg.Store.NewSession("bob", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/reject",
+		strings.NewReader("username=bob"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("self-reject status %d, want 400", w.Code)
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); !ok {
+		t.Fatal("self-reject must not delete the pending entry")
+	}
+}
+
+// TestAdminPasskeyValidatesUsername verifies obviously malformed usernames
+// (e.g. with a slash) are rejected before they reach the store.
+func TestAdminPasskeyValidatesUsername(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/passkeys/approve",
+		strings.NewReader("username=../etc/passwd"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", w.Code)
+	}
+}
+
+// TestDashboardShowsPendingAlert verifies the dashboard surfaces a callout
+// and the navbar shows a badge when pending registrations exist.
+func TestDashboardShowsPendingAlert(t *testing.T) {
+	s, _ := newTestServer(t)
+	seedPending(t, s, "bob")
+	seedPending(t, s, "carol")
+
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"2 passkey registration(s) awaiting approval",
+		`href="/admin/passkeys"`,
+		`title="2 pending registration(s) awaiting approval"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q; body:\n%s", want, body)
+		}
+	}
+}
+
+// TestRegisterPageMentionsUIApproval verifies the register page documents the
+// UI approval path alongside the CLI one.
+func TestRegisterPageMentionsUIApproval(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/register", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Passkeys</a> admin page",
+		"agentloop passkey approve",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("register page missing %q; body:\n%s", want, body)
+		}
 	}
 }
 
