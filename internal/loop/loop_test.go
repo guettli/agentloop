@@ -143,6 +143,11 @@ type fakeTracker struct {
 	// model a forge without label timing, or any other error to model
 	// a transient API failure.
 	labelEventsErr map[int]error
+
+	// bodyUpdates counts UpdateIssueBody calls per issue number. Tests
+	// assert this to prove the waiting-section flow does not churn the
+	// body when nothing changed across ticks.
+	bodyUpdates map[int]int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -183,6 +188,7 @@ func newFake() *fakeTracker {
 		nextPRNumber:     1000,
 		labelEvents:      map[int][]tracker.LabelEvent{},
 		labelEventsErr:   map[int]error{},
+		bodyUpdates:      map[int]int{},
 	}
 }
 
@@ -252,6 +258,9 @@ func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string
 		return forges.ErrNotFound
 	}
 	is.Body = body
+	if f.bodyUpdates != nil {
+		f.bodyUpdates[number]++
+	}
 	return nil
 }
 
@@ -3244,6 +3253,74 @@ func TestPrependManagedSection(t *testing.T) {
 		want := openTag + "\nlink\n" + closeTag + "\n"
 		if got != want {
 			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+}
+
+// TestAppendManagedSection mirrors TestPrependManagedSection for the
+// bottom-insert variant the waiting flow uses: marker absent => appended
+// at the END of the body; marker present => replaced in place; empty
+// body => just the section.
+func TestAppendManagedSection(t *testing.T) {
+	const marker = "agentloop:waiting"
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	t.Run("marker absent goes to bottom", func(t *testing.T) {
+		body := "Original request from the maintainer.\n"
+		got := appendManagedSection(body, marker, "note")
+		want := "Original request from the maintainer." + "\n\n" + openTag + "\nnote\n" + closeTag + "\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("marker present is replaced in place", func(t *testing.T) {
+		body := "Original.\n\n" + openTag + "\nold\n" + closeTag + "\nTrailing.\n"
+		got := appendManagedSection(body, marker, "new")
+		want := "Original.\n\n" + openTag + "\nnew\n" + closeTag + "\nTrailing.\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("empty body becomes one section", func(t *testing.T) {
+		got := appendManagedSection("", marker, "note")
+		want := openTag + "\nnote\n" + closeTag + "\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+}
+
+// TestStripManagedSection: the strip helper removes the marker block plus
+// its separating blank line, leaves untouched bodies alone, and returns
+// "" for a body that contained only the block.
+func TestStripManagedSection(t *testing.T) {
+	const marker = "agentloop:waiting"
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	t.Run("noop when marker absent", func(t *testing.T) {
+		body := "Plain body.\n"
+		if got := stripManagedSection(body, marker); got != body {
+			t.Errorf("got:\n%q\nwant unchanged:\n%q", got, body)
+		}
+	})
+
+	t.Run("removes block appended at bottom", func(t *testing.T) {
+		body := "Feature.\n\n" + openTag + "\nold\n" + closeTag + "\n"
+		got := stripManagedSection(body, marker)
+		want := "Feature.\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("body of just the block becomes empty", func(t *testing.T) {
+		body := openTag + "\nonly\n" + closeTag + "\n"
+		if got := stripManagedSection(body, marker); got != "" {
+			t.Errorf("got %q, want \"\"", got)
 		}
 	})
 }

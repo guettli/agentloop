@@ -2219,6 +2219,13 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
 			continue
 		}
+		// Sync the agentloop:waiting section before deciding what to do with
+		// the issue: writes the block when there are unmet deps, strips it
+		// the tick the last dep closes. Failure to update the body is per-issue
+		// noise — collect it but do not let it gate startOne.
+		if err := r.syncWaitingSection(ctx, issue, unmet); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: waiting section: %w", issue.Number, err))
+		}
 		if len(unmet) > 0 {
 			r.stats.waiting++
 			continue
