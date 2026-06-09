@@ -1468,6 +1468,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(infraRetriesKey)
 	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
+	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
@@ -1502,7 +1503,8 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 
 // pollCIGateOne resolves one CI-pending issue:
 //   - no PR yet -> wait until next tick (the agent may still be opening it);
-//   - CI pending -> wait;
+//   - CI pending -> wait, or escalate to NeedSupervisor when the continuous
+//     pending streak has exceeded p.CIPendingTimeout (watchdog);
 //   - CI success -> advance to OutputLabel and full cleanup;
 //   - CI failure -> resume the same acpx session with a CI-fix prompt
 //     (relaunchForCIFix), or escalate to NeedSupervisor when the budget is
@@ -1523,13 +1525,16 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err != nil {
 		return err
 	}
+	st := r.store(issue.Number)
 	switch status {
 	case tracker.CIStatusPending:
-		return nil
+		return r.handleCIPendingTick(ctx, p, issue, pr)
 	case tracker.CIStatusSuccess:
+		_ = st.Delete(ciPendingSinceKey)
 		r.stats.ciPassed++
 		return r.handleCIPass(ctx, p, issue)
 	case tracker.CIStatusFailure:
+		_ = st.Delete(ciPendingSinceKey)
 		r.stats.ciFailed++
 		until, err := r.getCooldown()
 		if err != nil {
@@ -1542,6 +1547,54 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
 	}
+}
+
+// handleCIPendingTick advances the CI-pending watchdog for one issue parked
+// in CIGateLabel: it records (on the first pending observation) when the
+// current pending streak began, then escalates to NeedSupervisor once that
+// streak exceeds p.CIPendingTimeout. A zero p.CIPendingTimeout disables the
+// watchdog entirely and preserves the "wait forever" behaviour from before
+// this gate existed.
+func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) error {
+	if p.CIPendingTimeout <= 0 {
+		return nil
+	}
+	st := r.store(issue.Number)
+	since, ok, err := readCIPendingSince(st)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return st.Set(ciPendingSinceKey, r.now().UTC().Format(time.RFC3339))
+	}
+	elapsed := r.now().Sub(since)
+	if elapsed < p.CIPendingTimeout {
+		return nil
+	}
+	r.stats.ciPendingTimedOut++
+	return r.fail(ctx, issue, fmt.Sprintf(
+		"agentloop: CI on PR #%d has stayed pending for %s (ciPendingTimeout %s). "+
+			"The workflow may be misconfigured, the runner stuck, or no required check has been queued. Escalating.",
+		pr.Number, elapsed.Truncate(time.Second), p.CIPendingTimeout))
+}
+
+// readCIPendingSince parses the persisted CI-pending streak start timestamp.
+// Returns (zero, false, nil) when the key is missing; treats an unparseable
+// value as "missing" so a corrupt write does not lock the issue out of the
+// watchdog (the next tick rewrites it).
+func readCIPendingSince(st *meta.Store) (time.Time, bool, error) {
+	v, ok, err := st.Get(ciPendingSinceKey)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !ok || v == "" {
+		return time.Time{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return time.Time{}, false, nil
+	}
+	return t, true, nil
 }
 
 // handleCIPass routes a CI-passing issue out of the CI gate.

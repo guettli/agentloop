@@ -56,6 +56,11 @@ type tickStats struct {
 	ciFailed     int
 	ciRelaunched int
 
+	// ciPendingTimedOut counts issues escalated to NeedSupervisor by the
+	// CI-pending watchdog this tick (CI on the PR kept reporting pending
+	// for longer than the prompt's CIPendingTimeout).
+	ciPendingTimedOut int
+
 	// supervisorNotified counts NeedSupervisor issues for which a notification
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
@@ -151,12 +156,12 @@ func (s *tickStats) log(loopName string) {
 
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
-			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
+			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
 			" infra_retried=%d infra_escalated=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
-		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
+		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
 		s.infraRetried, s.infraEscalated)
@@ -184,6 +189,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CIPassed:                s.ciPassed,
 		CIFailed:                s.ciFailed,
 		CIRelaunched:            s.ciRelaunched,
+		CIPendingTimedOut:       s.ciPendingTimedOut,
 		SupervisorNotified:      s.supervisorNotified,
 		IssueUpdated:            s.issueUpdated,
 		PRFeedbackRelaunched:    s.prFeedbackRelaunched,

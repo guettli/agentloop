@@ -31,10 +31,13 @@ you did and link the pull request.
 After you exit, agentloop holds the issue in `loop/code-ci-pending` and waits
 for CI on your PR to pass before advancing it to `loop/code-done`. If CI fails,
 agentloop resumes this session with the failing logs so you can push a fix, so
-make sure CI is actually green before considering the work complete. A human
-reviews the PR and merges it; if you want the forge to merge it automatically
-once CI is green, enable forge-side auto-merge before exiting (for example
-`gh pr merge --auto` on GitHub).
+make sure CI is actually green before considering the work complete. If CI
+never reports a conclusion within `ciPendingTimeout` (default 30 minutes),
+agentloop escalates the issue to a supervisor instead of waiting forever — so
+make sure the workflows actually trigger on the PR. A human reviews the PR and
+merges it; if you want the forge to merge it automatically once CI is green,
+enable forge-side auto-merge before exiting (for example `gh pr merge --auto`
+on GitHub).
 
 If agentloop resumes this session to resolve a merge conflict, merge the base
 branch INTO your PR branch (do not rebase), resolve the conflicts, commit the
