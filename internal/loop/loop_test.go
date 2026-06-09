@@ -20,6 +20,7 @@ import (
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -1830,6 +1831,37 @@ func TestRunEmitsTickSummary(t *testing.T) {
 	// Exactly one summary line per Run.
 	if got := strings.Count(out, "tick loop="); got != 1 {
 		t.Errorf("summary lines = %d, want 1\nfull log:\n%s", got, out)
+	}
+}
+
+// TestRunRecordsMetricsRegistry verifies that wiring a metrics.Registry into
+// the Runner causes the per-tick snapshot to be recorded after Run completes
+// (issue #220).
+func TestRunRecordsMetricsRegistry(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	reg := metrics.NewRegistry()
+	r := newRunner(t, f, stub(t, "true"))
+	r.Metrics = reg
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	snaps := reg.Snapshot()
+	if len(snaps) != 1 {
+		t.Fatalf("registry recorded %d loops, want 1", len(snaps))
+	}
+	if snaps[0].Loop != "r" {
+		t.Errorf("loop name: got %q, want %q", snaps[0].Loop, "r")
+	}
+	if snaps[0].Ticks != 1 {
+		t.Errorf("ticks: got %d, want 1", snaps[0].Ticks)
+	}
+	if snaps[0].Counters["agentloop_tick_started_total"] != 1 {
+		t.Errorf("started_total: got %d, want 1", snaps[0].Counters["agentloop_tick_started_total"])
+	}
+	if snaps[0].Inputs["loop/plan"] != 1 {
+		t.Errorf("inputs[loop/plan]: got %d, want 1", snaps[0].Inputs["loop/plan"])
 	}
 }
 

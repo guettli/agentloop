@@ -5,6 +5,8 @@ import (
 	"log"
 	"sort"
 	"strings"
+
+	"github.com/guettli/agentloop/internal/metrics"
 )
 
 // tickStats accumulates the counters emitted as a single structured summary
@@ -151,4 +153,40 @@ func (s *tickStats) log(loopName string) {
 		s.infraRetried, s.infraEscalated)
 
 	log.Println(b.String())
+}
+
+// snapshot returns the counters in the package-public metrics.Snapshot shape so
+// the runner can hand them to a metrics.Registry without exporting tickStats'
+// unexported fields. The returned Inputs map is a fresh copy.
+func (s *tickStats) snapshot() metrics.Snapshot {
+	inputs := make(map[string]int, len(s.inputs))
+	for k, v := range s.inputs {
+		inputs[k] = v
+	}
+	return metrics.Snapshot{
+		Started:                 s.started,
+		FinishedOK:              s.finishedOK,
+		FinishedFail:            s.finishedFail,
+		Orphans:                 s.orphans,
+		Hung:                    s.hung,
+		Quarantined:             s.quarantined,
+		AutoCleaned:             s.autoCleaned,
+		CIHeld:                  s.ciHeld,
+		CIPassed:                s.ciPassed,
+		CIFailed:                s.ciFailed,
+		CIRelaunched:            s.ciRelaunched,
+		SupervisorNotified:      s.supervisorNotified,
+		IssueUpdated:            s.issueUpdated,
+		PRFeedbackRelaunched:    s.prFeedbackRelaunched,
+		CIWorkflowIssuesCreated: s.ciWorkflowIssuesCreated,
+		RateLimited:             s.rateLimited,
+		Waiting:                 s.waiting,
+		IdleAlerted:             s.idleAlerted,
+		Merged:                  s.merged,
+		MergeConflictFixes:      s.mergeConflictFixes,
+		WaitingForReview:        s.waitingForReview,
+		InfraRetried:            s.infraRetried,
+		InfraEscalated:          s.infraEscalated,
+		Inputs:                  inputs,
+	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/tracker"
 )
@@ -99,6 +100,12 @@ type schedulerOpts struct {
 	// /agentloop-bin/agentloop) so the injected binary is used regardless of the
 	// worker image — the whole point of injecting it.
 	WorkerBinary string
+
+	// Metrics is the shared in-memory metrics registry, threaded into each
+	// Runner so /metrics observes every loop's counters. nil disables
+	// recording — the `agentloop scheduler` mode leaves this unset because it
+	// does not serve HTTP.
+	Metrics *metrics.Registry
 }
 
 // runScheduler is the scheduler's body, split out so tests can drive it
@@ -240,7 +247,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		wg.Add(1)
 		go func(configDir string) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
@@ -254,8 +261,9 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 }
 
 // runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
-// produced by the supplied factory.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory) error {
+// produced by the supplied factory. The shared metrics registry (nil-tolerant)
+// receives the loop's per-tick counters so /metrics can expose them.
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -284,6 +292,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),
 		HelperCmd:  helperCmd(),
 		Dispatcher: dispatcher,
+		Metrics:    reg,
 	}
 	return r.Run(ctx)
 }

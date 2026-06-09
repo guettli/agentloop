@@ -15,6 +15,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -1579,5 +1580,136 @@ func TestLoopPartialIssueLinkWithoutPRs(t *testing.T) {
 	// No PRs recorded -> Links cell renders the placeholder dash.
 	if strings.Contains(body, "plan PR #") || strings.Contains(body, "pull/") {
 		t.Errorf("loop partial unexpectedly contains PR link in body:\n%s", body)
+	}
+}
+
+// newTestServerWithMetrics builds a test server with a registry pre-seeded
+// with one tick so the /metrics endpoint and the dashboard Loop-health card
+// have content to render.
+func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
+	t.Helper()
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := metrics.NewRegistry()
+	s, err := New(Config{
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(loopDir, dataDir),
+		Store:   store.New(storeDir),
+		Metrics: reg,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+	return s, reg
+}
+
+func TestMetricsEndpointDisabledReturns503(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/metrics without registry: status %d, want 503", w.Code)
+	}
+}
+
+func TestMetricsEndpointRendersPrometheusText(t *testing.T) {
+	s, reg := newTestServerWithMetrics(t)
+	reg.RecordTick("demo", metrics.Snapshot{
+		Started:    2,
+		FinishedOK: 1,
+		Inputs:     map[string]int{"loop/plan": 3},
+	}, 250*time.Millisecond, time.Unix(1700000000, 0), nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/metrics: status %d", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") || !strings.Contains(ct, "version=0.0.4") {
+		t.Errorf("/metrics Content-Type: %q", ct)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`# TYPE agentloop_tick_started_total counter`,
+		`agentloop_tick_started_total{loop="demo"} 2`,
+		`agentloop_tick_finished_ok_total{loop="demo"} 1`,
+		`# TYPE agentloop_tick_input_total counter`,
+		`agentloop_tick_input_total{loop="demo",label="loop/plan"} 3`,
+		`# TYPE agentloop_build_info gauge`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing %q in body:\n%s", want, body)
+		}
+	}
+}
+
+// TestDashboardShowsLoopHealthPanel — wiring a registry exposes a per-loop
+// health row on the dashboard.
+func TestDashboardShowsLoopHealthPanel(t *testing.T) {
+	s, reg := newTestServerWithMetrics(t)
+	reg.RecordTick("demo", metrics.Snapshot{
+		Started:      4,
+		FinishedOK:   3,
+		FinishedFail: 1,
+		Merged:       2,
+	}, 500*time.Millisecond, s.now().Add(-time.Minute), nil)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"Loop health",
+		`href="/metrics"`,
+		`href="/loop/demo"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q in body", want)
+		}
+	}
+}
+
+// TestDashboardHidesHealthPanelWithoutMetrics — without a registry the panel
+// is not rendered, so a `serve` instance without metrics looks the same as
+// before this change.
+func TestDashboardHidesHealthPanelWithoutMetrics(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/: status %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "Loop health") {
+		t.Errorf("dashboard unexpectedly contains Loop health panel without metrics wired")
 	}
 }

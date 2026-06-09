@@ -1118,6 +1118,55 @@ Keys:
 - `merge_conflict_fixes`: acpx sessions resumed by the auto-merge flow this tick to merge base into a PR branch and resolve a conflict.
 - `waiting_for_review`: review-mode PRs flagged ready for review this tick (waiting-for-review label set).
 
+## Metrics: `/metrics` and the Loop-health panel
+
+Every tick already emits a structured log line (see "Tick summary"). Beyond
+the log line, the long-running modes also expose the counters as Prometheus
+metrics and on the Web UI:
+
+- **`/metrics`** is served by `agentloop daemon` and `agentloop serve` at the
+  same address as the Web UI. The endpoint speaks Prometheus text exposition
+  format (`text/plain; version=0.0.4`). It is intentionally unauthenticated —
+  scrapers do not carry session cookies — so bind the listener to localhost or
+  front it with a TLS/auth proxy, the same way you would the rest of the UI.
+- **Loop health card** — the dashboard renders a per-loop row with the same
+  numbers (ticks, errors, started, OK, fail, merged, rate-limited, idle alerts,
+  last tick + duration) so the question "is agentloop ticking?" is answerable
+  at a glance without scraping.
+
+Counters reset to zero on process restart. Prometheus handles that
+transparently via `rate()` / `increase()`. The short-lived `cron`-style
+one-shot invocation does not expose metrics because there is no HTTP listener
+to scrape; use `daemon` (or `serve` if you only need the Web UI).
+
+Metric names exposed (all `agentloop_*`):
+
+- `agentloop_tick_started_total{loop}` and matching `_total` counters for
+  every field of the tick summary (`finished_ok`, `finished_fail`, `orphans`,
+  `hung`, `quarantined`, `auto_cleaned`, `ci_held`, `ci_passed`, `ci_failed`,
+  `ci_relaunched`, `supervisor_notified`, `issue_updated`, `pr_feedback`,
+  `ci_workflow_issues_created`, `rate_limited`, `waiting`, `idle_alerted`,
+  `merged`, `merge_conflict_fixes`, `waiting_for_review`, `infra_retried`,
+  `infra_escalated`).
+- `agentloop_tick_input_total{loop,label}` — per-prompt InputLabel counts.
+- `agentloop_tick_runs_total{loop}` / `agentloop_tick_errors_total{loop}` —
+  count of ticks and of ticks that returned an error.
+- `agentloop_tick_duration_seconds{loop}` (gauge) — last tick wall time.
+- `agentloop_tick_last_finish_timestamp_seconds{loop}` (gauge) — Unix time of
+  the most recent tick completion. Alert on `time() - this > <budget>` to
+  catch a stalled loop.
+- `agentloop_build_info{version,commit,go_version}` — value `1`.
+
+Example alerts:
+
+```promql
+# More than zero failures over the last 15 minutes.
+rate(agentloop_tick_finished_fail_total[15m]) > 0
+
+# No tick completed in the last 30 minutes.
+time() - agentloop_tick_last_finish_timestamp_seconds > 1800
+```
+
 ## Inspecting state: `agentloop status`
 
 `agentloop status` prints a read-only snapshot of every loop, derived entirely
