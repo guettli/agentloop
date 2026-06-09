@@ -72,8 +72,8 @@ loop-data/REPO-NAME/issues:
 
 loop-data/REPO-NAME/issues/NNNN.meta/:
 - Sibling metadata directory for issue NNNN (NOT inside the clone, so it survives clone cleanup).
-- One file per key-value pair. Used to persist state across cron ticks (each tick is a fresh
-  process), for example the rate-limit start timestamps and the per-issue agent lock.
+- One file per key-value pair. Used to persist state across ticks (each per-issue agent run is its
+  own short-lived process), for example the rate-limit start timestamps and the per-issue agent lock.
 
 loop-data/REPO-NAME/issues/NNNN.meta/run-XXXX/:
 - One sub-directory per agent run. XXXX is a timestamp (the run start time), so runs sort
@@ -133,14 +133,14 @@ The rest of the README assumes the vocabulary in this section. Capitalised terms
 (InputLabel, NeedSupervisor, …) are defined where they appear in the relevant
 deep-dive section and only cross-referenced here.
 
-- **AgentLoop** — this project. A small Go binary, run periodically from cron,
-  that picks up labelled issues from an issue tracker and launches an agent for
-  each one.
-- **Tick** — one invocation of the `agentloop` binary by cron. Each tick
-  acquires the global lock, runs every loop's reconcile + for-each pass once,
-  and exits. State that needs to outlive a tick lives in
-  `loop-data/REPO-NAME/issues/NNNN.meta/`. The tick summary line (see "Tick
-  summary") is one log line per loop per tick.
+- **AgentLoop** — this project. A Go binary run as a long-lived Kubernetes
+  Deployment (`agentloop daemon` / `agentloop scheduler`) that picks up
+  labelled issues from an issue tracker and launches an agent for each one.
+- **Tick** — one scheduling round inside the long-running scheduler/daemon.
+  Each tick runs every loop's reconcile + for-each pass once and dispatches
+  per-issue agents as their own Kubernetes Jobs. State that needs to outlive
+  a tick lives in `loop-data/REPO-NAME/issues/NNNN.meta/`. The tick summary
+  line (see "Tick summary") is one log line per loop per tick.
 - **Loop** — the config + runtime state for one repository. On disk: one
   `loop/REPO-NAME/config.yaml` and the matching `loop-data/REPO-NAME/`. Each
   loop is processed concurrently within a tick.
@@ -238,12 +238,12 @@ deep-dive section and only cross-referenced here.
 
 # Loop
 
-Every N minutes a Cron Job (`crontab -e` on Linux) runs one agentloop tick. Use a prebuilt
-`./agentloop` binary, not `go run` — see "Running" for why.
+agentloop runs as a long-lived Kubernetes Deployment (`agentloop daemon` or
+`agentloop scheduler`). The leader Pod ticks on its configured cadence
+(`--interval`, default 1h) and on inbound forge webhooks; the Lease-based
+leader election makes it safe to run multiple replicas.
 
-It checks if there is still one agentloop running (global lock in ./loop-data). If yes, then terminates.
-
-for every loop/*/config.yaml file it starts a goroutine.
+For every loop/*/config.yaml file it starts a goroutine.
 
 For each config:
 
@@ -264,8 +264,10 @@ for-each-1: Check if there are matching (open) issues (carrying the prompt's Inp
 then check that the prompt's concurrency limit is not reached and that no agent is active for that
 issue (should not happen in the happy-path). then ensure clone in loop-data/REPO-NAME/issues/NNNN exists
 and is on the configured head-branch. The directory might already exist. Move the issue to the
-InProcessLabel (remove the InputLabel, add the InProcessLabel). Start `acpx` detached in its own
-session (like `nohup`, so the agent keeps running after the loop process exits):
+InProcessLabel (remove the InputLabel, add the InProcessLabel). Dispatch a per-issue
+worker Pod (Kubernetes `batch/v1.Job`) that runs `acpx` in the foreground —
+the Job's status is the lock's liveness signal, so a Pod crash surfaces on
+the next tick without any /proc plumbing:
 
 - The agent and its flags come from the per-repo acpx-config file. Because the agent runs
   non-interactively (no TTY), the acpx-config **must** auto-approve tool calls
@@ -320,25 +322,19 @@ trust boundary at the issue author: a non-allowlisted user cannot inject instruc
 
 # Locking and crash recovery
 
-There are two kinds of lock, both implemented the same way: a lockfile that stores the **PID** of
-the owning process, a **match string** expected in that process's command line
-(`/proc/<pid>/cmdline`), and the owner's process **start time** (field 22 of `/proc/<pid>/stat`).
+The per-issue agent lock lives at
+`loop-data/REPO-NAME/issues/NNNN.meta/agent.lock`. It stores enough
+information for the next tick to tell whether a previously dispatched run is
+still in flight: under Kubernetes that question is answered by polling the
+worker Pod's `batch/v1.Job` status, which is the authoritative liveness
+signal — when the Job is gone or terminal, the lock is stale and may be
+reclaimed.
 
-- Global lock (in ./loop-data): ensures only one agentloop runs at a time. Match = the agentloop
-  executable name; start time = the agentloop process's own start time.
-- Per-issue agent lock (in loop-data/REPO-NAME/issues/NNNN.meta/): the "is an agent active for this
-  issue" check. Match = the unique run prompt path, which appears in the agent's argv
-  (`acpx … --file <promptPath>`).
-
-A lock is considered **stale** (and may be reclaimed) when no process with that PID exists, the
-process with that PID has a command line that no longer contains the match string, or (when the
-lock records a start time) the PID is in use but its start time differs from the recorded one. A
-command-line match is used instead of the executable name because acpx is an interpreted CLI — the
-process is `node`, not `acpx` — and because the unique prompt path rules out a false "still alive"
-after PID recycling. The start time additionally guards against PID reuse by a *same-named*
-process: the `daemon` always runs as **PID 1** named `agentloop`, so without it a leftover `pid:1`
-global lock from a previous (killed) daemon would look perpetually alive to its successor and wedge
-the loop. This way a `kill -9` or crash does not block future ticks forever.
+The lockfile format also records the owner PID, a match string expected in
+that process's command line (`/proc/<pid>/cmdline`), and the owner's process
+start time (field 22 of `/proc/<pid>/stat`). Those fields are used by tests
+and by tooling such as `agentloop status`; under Kubernetes the
+`JobDispatcher` is authoritative and the PID/cmdline fields are advisory.
 
 > Lockfiles written before the start-time field was added (no `start` key) fall back to the
 > PID-plus-match check only, so a stale legacy global lock on a persistent volume must be deleted
@@ -556,7 +552,7 @@ forge (`GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEA_TOKEN` / `BITBUCKET_TOKEN`, then
 `~/.config/forge/config`). This makes `git push` work non-interactively so a coding agent can open a
 PR. The literal token is never written to disk — only the helper invocation is stored in
 `.git/config` — so rotating the token needs no rewrite of any clone. If no token is found the helper
-emits nothing and the push fails fast rather than prompting (cron is non-interactive).
+emits nothing and the push fails fast rather than prompting (the worker Pod is non-interactive).
 
 SSH override: operators who prefer SSH can set a global rewrite, e.g.
 `git config --global url."git@github.com:".insteadOf https://github.com/`, and provide a key; the
@@ -775,7 +771,7 @@ cleanup (see "Clone lifecycle") prunes with a margin larger than the configured 
 rate-limit accounting stays exact after a prune.
 
 The start timestamps are persisted in loop-data/REPO-NAME/issues/NNNN.meta/ (one file per key-value
-pair), so the limit is enforced even though cron starts a fresh process on every tick.
+pair), so the limit is enforced across leader restarts and across worker Pods.
 
 # Dependencies between issues
 
@@ -886,7 +882,7 @@ Per tick:
   transient notification failure is not deduped — the next tick retries.
 
 The tick summary line gains `idle_alerted=<0|1>` so a hung loop is also
-greppable in `cron.log`.
+greppable in the leader Pod's logs.
 
 # How to create the labels in the forge?
 
@@ -978,21 +974,20 @@ token additionally needs push scope (`repo` / `write_repository` / equivalent); 
 enough for prompts that only plan or comment. A user-written merge-style prompt that rebases and
 force-pushes the PR branch needs the same push scope.
 
-The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
-the agent CLI under the invoking user's HOME (the exact path depends on the agent). agentloop does
-not manage these — log the agent in once as the agentloop user before the first cron tick, so its
-config exists in `$HOME` when cron fires. The [cron wrapper](contrib/agentloop-cron.sh) preserves
-HOME, so the detached agent finds the same credentials it would in an interactive shell. If you
-install your own crontab line instead of using the wrapper, make sure HOME is set to the agentloop
-user's home directory; cron's default environment does not guarantee it.
+The **agent** (the one named in `acpx-config`) authenticates with its own credentials, mounted
+into the worker Pod as a `Secret` (see [KUBERNETES.md](KUBERNETES.md)). agentloop does not manage
+these — log the agent in once and capture the resulting credentials file into a Secret so every
+worker Pod inherits the same login.
 
-Run it periodically from cron; each invocation processes one tick and exits. Use a **prebuilt
-binary**, not `go run`: a coding agent is launched detached and calls back into
-`agentloop git-credential` to authenticate its push after the tick has exited, so the binary must
-persist at a fixed path (a `go run` temp binary is deleted on exit).
+Run agentloop as a long-lived process inside the cluster: `agentloop daemon` for the
+webhook-receiving HTTP server + tick loop, or `agentloop scheduler` for a pure leader-election
+scheduler without the Web UI.
 
 ```
-* * * * * GITHUB_TOKEN=... cd /home/agentloop && ./agentloop   # build once: go build -o agentloop .
+agentloop daemon \
+    --loop-dir /repo/loop --loop-data /data \
+    --addr :8080 --interval 1h \
+    --job-template agentloop-job-template
 ```
 
 `--loop-dir` defaults to `./loop`. `--loop-data` defaults to
@@ -1000,20 +995,7 @@ persist at a fixed path (a `go run` temp binary is deleted on exit).
 absolute parent directory of the loop dir with the `$HOME` prefix stripped and
 remaining slashes replaced by underscores. Example: a loop at
 `/home/u/foo/loop` defaults its data dir to `/home/u/.cache/agentloop/foo`.
-Pass `--loop-data` explicitly to override. The global lock at
-`<loop-data>/agentloop.lock` ensures overlapping invocations exit immediately,
-so a short cron interval is safe.
-
-Cron's minimal environment lacks direnv and may miss `go`, `pnpm`, etc.
-[contrib/agentloop-cron.sh](contrib/agentloop-cron.sh) is a ready-made wrapper
-that reconstructs PATH, loads `.env` via `./run`, runs
-`pnpm install --frozen-lockfile` so acpx matches the lockfile, prepends
-`./node_modules/.bin` to PATH, and logs each tick to `loop-data/cron.log`.
-Install it for a five-minute interval:
-
-```
-*/5 * * * * /path/to/agentloop/contrib/agentloop-cron.sh
-```
+Pass `--loop-data` explicitly to override.
 
 ## Webhooks: skip the wait between ticks
 
@@ -1078,13 +1060,13 @@ instead.
 ## Running in Kubernetes
 
 See [KUBERNETES.md](KUBERNETES.md) for how to run agentloop on a Kubernetes
-cluster (k3s, GKE, AKS, EKS, Syself, …). The detached-agent design needs a
-long-lived `Deployment` Pod rather than a `CronJob`.
+cluster (k3s, GKE, AKS, EKS, Syself, …). agentloop is Kubernetes-only: the
+long-running entrypoints fail fast outside a Pod.
 
 ## Tick summary
 
 Each loop emits a one-line structured summary at the end of every tick — a
-heartbeat that makes `cron.log` greppable:
+heartbeat that makes the leader Pod's logs greppable:
 
 ```
 tick loop=agentloop input.loop/plan=2 input.loop/code=0 started=1 finished_ok=1 finished_fail=0 orphans=0 hung=0 quarantined=0 auto_cleaned=0 supervisor_notified=0
@@ -1128,7 +1110,7 @@ The global lock state is reported once at the top.
 
 `agentloop serve` runs a small HTTP server that renders the same view the
 `status` command prints, plus per-issue run details. It is independent of the
-cron tick: it only reads `loop/` and `loop-data/`, never moves labels.
+scheduler tick loop: it only reads `loop/` and `loop-data/`, never moves labels.
 
 ```
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
@@ -1167,9 +1149,9 @@ Sub-commands:
 | `agentloop passkey reject <name>`  | Discard a pending registration                      |
 | `agentloop passkey delete <name>`  | Remove an approved user (rotate credentials)        |
 
-`--loop-dir` and `--loop-data` default the same way as the cron command (see
-"Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the loop
-dir's parent when not given explicitly.
+`--loop-dir` and `--loop-data` default the same way as `agentloop daemon`
+(see "Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the
+loop dir's parent when not given explicitly.
 
 ### Flags
 

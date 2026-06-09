@@ -34,7 +34,7 @@ func Install(ctx context.Context, dir, helperCmd string) error {
 // (get/store/erase). It reads key=value lines from in until a blank line. For
 // "get" it resolves the token for the requested host and, if found, writes
 // username/password to out. With no token it writes nothing and returns nil, so
-// git fails the push fast instead of prompting (cron is non-interactive).
+// git fails the push fast instead of prompting (the worker Pod is non-interactive).
 // store/erase are no-ops (the token is not cached).
 func Run(op string, in io.Reader, out io.Writer) error {
 	fields, err := parseRequest(in)

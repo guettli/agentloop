@@ -27,9 +27,8 @@ const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 const devcontainerBuildMarginSecs = 600
 
 // JobDispatcher launches each agent run as its own batch/v1.Job and reports
-// liveness by polling the Job's status. It is the K8s analogue of
-// agent.LocalDispatcher (which forks acpx as a detached subprocess of the
-// leader). Using one Job per run gives us per-run resource accounting,
+// liveness by polling the Job's status. It is agentloop's only dispatcher
+// implementation: one Job per run gives us per-run resource accounting,
 // per-run logs (kubectl logs job/<name>), and a clean kill signal (just
 // delete the Job).
 type JobDispatcher struct {

@@ -82,9 +82,9 @@ func Live(info Info) bool {
 }
 
 // ProcStarttime returns field 22 (starttime) of /proc/<pid>/stat, or false if
-// the process does not exist or the field cannot be parsed. Exported so
-// dispatchers (see internal/agent.LocalDispatcher) can record it alongside the
-// PID they just launched without re-implementing the /proc parsing.
+// the process does not exist or the field cannot be parsed. Exported so test
+// helpers and other callers can record it alongside a PID they just launched
+// without re-implementing the /proc parsing.
 func ProcStarttime(pid int) (uint64, bool) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
@@ -178,8 +178,8 @@ func IsHeldLive(path string) (Info, bool, error) {
 // silent reclaim.
 //
 // There is a small time-of-check/time-of-use window between reading and
-// writing; for agentloop's single-host, minutes-apart cron model this is
-// acceptable.
+// writing; the per-issue agent lock is acquired once per dispatch and not
+// raced against itself, so this is acceptable.
 func TryAcquire(path string, self Info) (bool, error) {
 	info, ok, err := Read(path)
 	if err != nil {

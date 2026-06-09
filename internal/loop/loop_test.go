@@ -393,11 +393,15 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 		// machinery without spinning up a real git/forge interaction. Tests
 		// that care about sync behaviour set this explicitly.
 		SyncBranch: func(context.Context, string) error { return nil },
+		// Wire the detached-subprocess test dispatcher so the tests can
+		// exercise the lock/crash-recovery machinery against real PIDs.
+		// Production code only ever uses k8s.JobDispatcher.
+		Dispatcher: localTestDispatcher{},
 	}
 }
 
 // stub writes a small acpx-like binary that runs body and returns its path.
-// The synchronous `sessions ensure` pre-call agent.Start now performs is
+// The synchronous `sessions ensure` pre-call the dispatcher performs is
 // intercepted and exits 0 silently so the per-test body only ever sees the
 // prompt invocation.
 func stub(t *testing.T, body string) string {

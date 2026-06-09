@@ -1,43 +1,38 @@
-// Command agentloop runs agents on issues.
+// Command agentloop runs agents on issues inside a Kubernetes cluster.
 //
-// It is meant to be invoked periodically (e.g. from cron). On each invocation
-// it acquires a global lock, then for every loop/*/config.yaml it runs the
-// reconcile and for-each steps described in README.md ("Loop").
-//
-// Configuration lives in the git-tracked loop/ directory; runtime state (clones
-// and per-issue metadata) lives in loop-data/.
+// agentloop is invoked as a long-lived process (`daemon` or `scheduler`
+// subcommands) running inside a Pod. Configuration lives in the git-tracked
+// loop/ directory; runtime state (clones and per-issue metadata) lives in
+// loop-data/.
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
-	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
-	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/gitcred"
-	"github.com/guettli/agentloop/internal/lock"
-	"github.com/guettli/agentloop/internal/loop"
-	"github.com/guettli/agentloop/internal/notify"
-	"github.com/guettli/agentloop/internal/tracker"
 )
-
-// globalLockFile is the lock ensuring only one agentloop runs at a time.
-const globalLockFile = "agentloop.lock"
 
 // dataDirFlagHelp is the trailing default-clause shown in --loop-data flag help.
 // Kept short so flag usage lines stay readable.
 const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the loop dir's parent)"
+
+// globalLockFile is the basename of the historical single-tick lockfile
+// under loop-data/. The K8s deployment uses a Lease for cross-replica
+// exclusion, so nothing in this binary creates the file any more — but
+// `agentloop status` still surfaces a stale one if it is present in the data
+// directory (e.g. left over from a previous local run). Cleaning the global
+// lock entirely is tracked as a follow-up to this issue.
+const globalLockFile = "agentloop.lock"
 
 func main() {
 	log.SetFlags(0)
@@ -50,36 +45,25 @@ func main() {
 	}
 }
 
-// newRootCmd returns the top-level "agentloop" command. With no subcommand it
-// runs one tick (the same behaviour the cron job uses), so existing scheduled
-// invocations keep working unchanged.
+// newRootCmd returns the top-level "agentloop" command. It requires a
+// subcommand: the runtime model is Kubernetes-only, so there is no bare-tick
+// mode — operators run `agentloop daemon` or `agentloop scheduler`.
 func newRootCmd() *cobra.Command {
-	var loopDir, dataDir string
 	cmd := &cobra.Command{
 		Use:   "agentloop",
-		Short: "Run agents on issues",
+		Short: "Run agents on issues (Kubernetes only)",
 		// Cobra would otherwise print the usage block and a duplicate "Error:"
 		// line for every RunE failure. main()'s log.Fatalf already reports the
 		// error, and most failures are not usage errors.
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
-			if err != nil {
-				return err
-			}
-			return runAll(cmd.Context(), loopDir, resolvedData)
-		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 
 	cmd.AddCommand(
 		newInitCmd(),
 		newStatusCmd(),
 		newServeCmd(),
-		newCronCmd(),
 		newPasskeyCmd(),
 		newGitCredentialCmd(),
 		newDaemonCmd(),
@@ -175,84 +159,4 @@ func defaultDataDir(loopDir string) (string, error) {
 		cache = filepath.Join(home, ".cache")
 	}
 	return filepath.Join(cache, "agentloop", name), nil
-}
-
-// runAll acquires the global lock and runs every loop concurrently. It returns
-// nil (and does nothing) when another agentloop already holds the lock.
-func runAll(ctx context.Context, loopDir, dataDir string) error {
-	self, err := lock.Self()
-	if err != nil {
-		return err
-	}
-	globalLock := filepath.Join(dataDir, globalLockFile)
-	acquired, err := lock.TryAcquire(globalLock, self)
-	if err != nil {
-		return err
-	}
-	if !acquired {
-		log.Println("another agentloop is running; exiting")
-		return nil
-	}
-	defer func() { _ = lock.Release(globalLock) }()
-
-	configs, err := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
-	if err != nil {
-		return err
-	}
-
-	// Run every loop, even if some fail: one repo's error must not prevent the
-	// others from being processed. Collect the errors, log each as it happens,
-	// and return them joined so the command exits non-zero (cron surfaces the
-	// failure) without skipping any repo.
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
-	)
-	for _, cfgPath := range configs {
-		configDir := filepath.Dir(cfgPath)
-		wg.Add(1)
-		go func(configDir string) {
-			defer wg.Done()
-			if err := runLoop(ctx, configDir, dataDir); err != nil {
-				name := filepath.Base(configDir)
-				log.Printf("loop %s: %v", name, err)
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
-				mu.Unlock()
-			}
-		}(configDir)
-	}
-	wg.Wait()
-	return errors.Join(errs...)
-}
-
-// runLoop loads the config from loop/REPO-NAME and runs it, with runtime state
-// under loop-data/REPO-NAME.
-func runLoop(ctx context.Context, configDir, dataDir string) error {
-	l, err := config.LoadLoop(configDir)
-	if err != nil {
-		return err
-	}
-	acpxCfg, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
-	if err != nil {
-		return err
-	}
-	tr, err := tracker.New(ctx, l.Config.RepoURL)
-	if err != nil {
-		return err
-	}
-	notifier, err := notify.New(l.Config.SupervisorNotifyURLs)
-	if err != nil {
-		return fmt.Errorf("notifier: %w", err)
-	}
-	r := &loop.Runner{
-		Loop:      l,
-		Acpx:      acpxCfg,
-		Tracker:   tr,
-		Notifier:  notifier,
-		IssuesDir: filepath.Join(dataDir, l.Name, "issues"),
-		HelperCmd: helperCmd(),
-	}
-	return r.Run(ctx)
 }
