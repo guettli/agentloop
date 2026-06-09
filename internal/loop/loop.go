@@ -827,33 +827,15 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	res, err := agent.ReadResult(runDir)
 	if err != nil {
-		r.stats.finishedFail++
+		// No output.json at all: the worker process died before writing any
+		// result (Job DeadlineExceeded, Pod failed to start, OOM). That is a
+		// transient infrastructure failure, so retry against the same acpx
+		// session before escalating — the same as a crashed run.
 		writeRunStats(runDir, agent.Result{}, false, r.now())
-		return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not read the agent output: %v", err)+stderrTail(runDir))
+		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
+		return r.retryOrFail(ctx, p, issue, base)
 	}
 	writeRunStats(runDir, res, res.Success, r.now())
-	if res.Crashed {
-		until, err := r.getCooldown()
-		if err != nil {
-			return err
-		}
-		if r.now().Before(until) {
-			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-				_ = r.updateIssueSummary(ctx, refreshed)
-			}
-			return nil // wait, in cooldown
-		}
-		restarted, err := r.maybeRestart(ctx, p, issue)
-		if err != nil {
-			return err
-		}
-		if restarted {
-			return nil
-		}
-		// Restart was declined (cap reached, rate-limit, legacy lock, ...):
-		// escalate with a note explaining why.
-		return r.fail(ctx, issue, r.crashFailNote(issue.Number, p, res))
-	}
 	if !res.Success {
 		if until, ok := rateLimitWait(res, r.now()); ok {
 			if err := r.setCooldown(until); err != nil {
@@ -875,6 +857,15 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				_ = r.updateIssueSummary(ctx, refreshed)
 			}
 			return nil
+		}
+		// Retry transient failures against the same acpx session before
+		// escalating: a crashed/truncated stream, a result-less stream (no
+		// output produced — ErrorMessage is empty), or a transient API error
+		// (stream idle timeout, reconnect, overload, 5xx). A clean failure
+		// with a substantive error message is NOT transient — relaunching
+		// would just hit the same error — so it escalates immediately.
+		if res.ErrorMessage == "" || agent.TransientError(res.ErrorMessage) {
+			return r.retryOrFail(ctx, p, issue, failNote(res)+stderrTail(runDir))
 		}
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir))
@@ -1019,8 +1010,8 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if err != nil {
 		return false, err
 	}
-	resumeBody := "Your previous run was interrupted (the agent process exited unexpectedly). " +
-		"Continue from where you left off — your prior context is still loaded in this session."
+	resumeBody := "Your previous run did not complete (it was interrupted or hit a transient error). " +
+		"Continue from where you left off — any prior context is still loaded in this session."
 	promptText := agent.RenderPrompt(resumeBody, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
@@ -1055,7 +1046,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		return false, err
 	}
 	note := fmt.Sprintf(
-		"agentloop: previous agent process exited unexpectedly; resuming acpx session (restart %d/%d).",
+		"agentloop: previous agent run did not complete; resuming acpx session (restart %d/%d).",
 		next, p.MaxRestarts)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
@@ -1227,28 +1218,59 @@ func readCounter(st *meta.Store, key string) (int, error) {
 	return n, nil
 }
 
-// crashFailNote explains why a crashed run was escalated instead of restarted.
-// It examines the same per-issue state maybeRestart consulted, so the note
-// names the actual reason (cap reached, rate-limit, legacy lock, or no
-// restart configured).
-func (r *Runner) crashFailNote(n int, p *config.Prompt, res agent.Result) string {
+// retryOrFail relaunches a transient run failure against the same acpx session
+// (a crashed/truncated stream, a result-less stream, a missing output.json, or
+// a transient API error such as a stream idle timeout) and escalates to
+// NeedSupervisor only when a retry cannot happen. base describes the failure
+// itself; retryDeclinedNote appends the reason the retry was declined.
+//
+// Retry is declined — and the issue escalated — when the loop is in Anthropic
+// cooldown (in that case it just waits for the next tick), no acpx session was
+// recorded (a legacy run), the restart budget is exhausted, restart is disabled
+// for the prompt, or the per-issue start rate-limit window is full.
+func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges.Issue, base string) error {
+	until, err := r.getCooldown()
+	if err != nil {
+		return err
+	}
+	if r.now().Before(until) {
+		if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
+			_ = r.updateIssueSummary(ctx, refreshed)
+		}
+		return nil // wait, in cooldown
+	}
+	restarted, err := r.maybeRestart(ctx, p, issue)
+	if err != nil {
+		return err
+	}
+	if restarted {
+		return nil
+	}
+	r.stats.finishedFail++
+	return r.fail(ctx, issue, r.retryDeclinedNote(issue.Number, p, base))
+}
+
+// retryDeclinedNote appends to base the reason maybeRestart declined to relaunch
+// the run. It examines the same per-issue state maybeRestart consulted, so the
+// note names the actual reason (legacy run with no session, restart disabled,
+// restart cap reached, or the per-issue start rate-limit is exhausted). When
+// none of those gates fired, base is returned unchanged.
+func (r *Runner) retryDeclinedNote(n int, p *config.Prompt, base string) string {
 	st := r.store(n)
 	if _, ok, _ := st.Get(sessionKey); !ok {
-		return "agentloop: the agent process exited unexpectedly mid-run and the legacy run has no acpx session to resume."
+		return base + "\n\nThis legacy run has no acpx session to resume, so it was not retried automatically."
 	}
 	if p.MaxRestarts <= 0 {
-		return "agentloop: the agent process exited unexpectedly mid-run; restart is disabled for this prompt (maxRestarts = 0)."
+		return base + "\n\nAutomatic restart is disabled for this prompt (maxRestarts = 0)."
 	}
 	count, _ := readRestartCount(st)
 	if count >= p.MaxRestarts {
-		return fmt.Sprintf(
-			"agentloop: the agent process exited unexpectedly mid-run; restart cap reached (%d/%d).",
-			count, p.MaxRestarts)
+		return base + fmt.Sprintf("\n\nAutomatic restart cap reached (%d/%d).", count, p.MaxRestarts)
 	}
 	if ok, _ := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now()); !ok {
-		return "agentloop: the agent process exited unexpectedly mid-run; per-issue start rate-limit exhausted."
+		return base + "\n\nThe per-issue start rate-limit is exhausted, so it was not retried."
 	}
-	return failNote(res)
+	return base
 }
 
 // routeTarget picks the next label after a successful run. Empty route ->

@@ -79,6 +79,14 @@ type Config struct {
 	// Resolved at load time from webhookSecret (inline) or webhookSecretEnv
 	// (env-var name); the two are mutually exclusive.
 	WebhookSecret string
+
+	// WorkerImage overrides the container image of the per-issue worker Pod
+	// under the Kubernetes JobDispatcher. Empty means "use the image from the
+	// operator's Job template ConfigMap" (the cluster-wide default). Setting it
+	// per loop lets each repo run in its own environment without every loop
+	// sharing one hardcoded image. Ignored outside Kubernetes (the local
+	// dispatcher forks acpx in the leader process).
+	WorkerImage string
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
@@ -96,6 +104,7 @@ type configYAML struct {
 	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
 	WebhookSecret        string   `yaml:"webhookSecret"`
 	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
+	WorkerImage          string   `yaml:"workerImage"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -125,6 +134,7 @@ func Load(path string) (*Config, error) {
 		DefaultPrompts:       true,
 		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
 		IdleAlertWindow:      DefaultIdleAlertWindow,
+		WorkerImage:          y.WorkerImage,
 	}
 	if y.DefaultPrompts != nil {
 		c.DefaultPrompts = *y.DefaultPrompts

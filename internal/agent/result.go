@@ -228,6 +228,27 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 	return reset, true
 }
 
+// transientErrorRE matches agent error messages that signal a transient
+// infrastructure / API hiccup rather than a genuine, repeatable failure:
+// idle-stream timeouts, dropped connections, upstream overload, and the
+// 5xx-family gateway errors. A run that fails this way is worth relaunching
+// against the same acpx session — a fresh attempt usually succeeds — whereas a
+// clean error with a substantive message (e.g. a tool error) would just hit
+// the same wall on retry and must escalate to a human. Rate-limit / quota
+// errors are matched separately (see RateLimitReset) and are not included here.
+var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|needs? reconnect|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b`)
+
+// TransientError reports whether msg looks like a transient infrastructure or
+// API error that is worth retrying (vs. a genuine failure that should escalate).
+// An empty message is not transient — callers classify a result-less stream
+// (a crash) separately via Result.Crashed.
+func TransientError(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	return transientErrorRE.MatchString(msg)
+}
+
 // ReadResult reads and parses runDir/OutputFile.
 func ReadResult(runDir string) (Result, error) {
 	data, err := os.ReadFile(filepath.Join(runDir, OutputFile))

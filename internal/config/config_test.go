@@ -46,6 +46,35 @@ headBranch: develop
 	}
 }
 
+func TestWorkerImageParsed(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+workerImage: ghcr.io/guettli/agentloop-dev:latest
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.WorkerImage != "ghcr.io/guettli/agentloop-dev:latest" {
+		t.Errorf("WorkerImage = %q", c.WorkerImage)
+	}
+}
+
+func TestWorkerImageDefaultsEmpty(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.WorkerImage != "" {
+		t.Errorf("WorkerImage should default empty (use template image), got %q", c.WorkerImage)
+	}
+}
+
 func TestHeadBranchDefault(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop
