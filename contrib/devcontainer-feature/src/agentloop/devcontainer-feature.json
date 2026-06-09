@@ -1,0 +1,24 @@
+{
+  "id": "agentloop",
+  "version": "0.1.0",
+  "name": "agentloop agent toolchain",
+  "description": "Installs the acpx CLI (which launches Claude/Codex/Gemini) plus git and optional pre-commit, so a devcontainer can run agentloop agents. Pair with devcontainer: true in the loop config; the agentloop binary itself is injected into the worker Pod by agentloop and is not installed here.",
+  "documentationURL": "https://github.com/guettli/agentloop/tree/main/contrib/devcontainer-feature/src/agentloop",
+  "options": {
+    "acpxVersion": {
+      "type": "string",
+      "default": "0.10.0",
+      "description": "Version of the acpx npm package to install globally. Keep in sync with the agentloop release you run."
+    },
+    "installPreCommit": {
+      "type": "boolean",
+      "default": true,
+      "description": "Also install pre-commit (via pip) so agents can run the project's git hooks."
+    }
+  },
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils",
+    "ghcr.io/devcontainers/features/node",
+    "ghcr.io/devcontainers/features/git"
+  ]
+}
