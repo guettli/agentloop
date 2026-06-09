@@ -307,6 +307,29 @@ func WritePrompt(runDir, content string) (string, error) {
 	return path, nil
 }
 
+// AcpxConfigFile is the acpx-config filename staged in a run directory for the
+// Kubernetes worker Pod to load via --acpx-config.
+const AcpxConfigFile = "acpx-config"
+
+// WriteConfig marshals c to runDir/AcpxConfigFile and returns its path.
+//
+// The Kubernetes JobDispatcher stages the loop's acpx-config next to the
+// rendered prompt on the shared volume so the worker Pod can load it directly
+// with --acpx-config. The worker does not have the loop config tree mounted, so
+// it cannot re-derive the acpx-config path from --loop the way the local
+// (in-leader) dispatch can.
+func WriteConfig(runDir string, c *Config) (string, error) {
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(runDir, AcpxConfigFile)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // sealInheritedFDs marks all open file descriptors ≥ 3 (non-stdio) as
 // close-on-exec. This prevents the detached acpx child from inheriting lock
 // descriptors or other fds that leaked into this process from its parent (e.g.
