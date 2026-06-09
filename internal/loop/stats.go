@@ -90,6 +90,15 @@ type tickStats struct {
 	// body) is still open or unreachable.
 	waiting int
 
+	// skipped counts InputLabel issues that start() declined to dispatch this
+	// tick because they failed an eligibility check (author not in the
+	// usernames allowlist, an excluded label, loop cooldown, per-issue
+	// infra-retry backoff, an already-live lock, or the per-issue rate limit).
+	// Without it a loop that is deliberately skipping every input issue is
+	// indistinguishable from a hung loop in the tick summary. Distinct from
+	// waiting, which is reserved for the dependency case.
+	skipped int
+
 	// idleAlerted counts "pushme" idle warnings emitted this tick (see
 	// checkIdle). Bounded at 1 by the dedup in checkIdle, but logged as an
 	// int so the counter stays consistent with the rest of tickStats.
@@ -148,12 +157,12 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d idle_alerted=%d"+
+			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
 			" infra_retried=%d infra_escalated=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.idleAlerted,
+		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
 		s.infraRetried, s.infraEscalated)
 
@@ -187,6 +196,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CIWorkflowIssuesCreated: s.ciWorkflowIssuesCreated,
 		RateLimited:             s.rateLimited,
 		Waiting:                 s.waiting,
+		Skipped:                 s.skipped,
 		IdleAlerted:             s.idleAlerted,
 		Merged:                  s.merged,
 		MergeConflictFixes:      s.mergeConflictFixes,

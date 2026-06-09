@@ -33,12 +33,13 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		CIWorkflowIssuesCreated: 16,
 		RateLimited:             17,
 		Waiting:                 18,
-		IdleAlerted:             19,
-		Merged:                  20,
-		MergeConflictFixes:      21,
-		WaitingForReview:        22,
-		InfraRetried:            23,
-		InfraEscalated:          24,
+		Skipped:                 19,
+		IdleAlerted:             20,
+		Merged:                  21,
+		MergeConflictFixes:      22,
+		WaitingForReview:        23,
+		InfraRetried:            24,
+		InfraEscalated:          25,
 	}
 	r := NewRegistry()
 	r.RecordTick("alpha", snap, 500*time.Millisecond, time.Unix(1700000000, 0), nil)
@@ -66,12 +67,13 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		"agentloop_tick_ci_workflow_issues_created_total": 16,
 		"agentloop_tick_rate_limited_total":               17,
 		"agentloop_tick_waiting_total":                    18,
-		"agentloop_tick_idle_alerted_total":               19,
-		"agentloop_tick_merged_total":                     20,
-		"agentloop_tick_merge_conflict_fixes_total":       21,
-		"agentloop_tick_waiting_for_review_total":         22,
-		"agentloop_tick_infra_retried_total":              23,
-		"agentloop_tick_infra_escalated_total":            24,
+		"agentloop_tick_skipped_total":                    19,
+		"agentloop_tick_idle_alerted_total":               20,
+		"agentloop_tick_merged_total":                     21,
+		"agentloop_tick_merge_conflict_fixes_total":       22,
+		"agentloop_tick_waiting_for_review_total":         23,
+		"agentloop_tick_infra_retried_total":              24,
+		"agentloop_tick_infra_escalated_total":            25,
 	}
 	if len(want) != len(counters) {
 		t.Fatalf("registry has %d counters but test maps %d — keep them in sync", len(counters), len(want))

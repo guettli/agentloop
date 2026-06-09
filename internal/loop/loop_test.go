@@ -480,6 +480,18 @@ func TestRunSkipsDisallowedAuthor(t *testing.T) {
 	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
 		t.Fatalf("disallowed author should not be started: %v", got)
 	}
+	// The skip must be observable: a silently-skipped input issue is what
+	// makes a loop "look like it is hanging". It is counted as skipped, not
+	// started, and not (mis)counted as a dependency wait.
+	if r.stats.skipped != 1 {
+		t.Fatalf("skipped = %d, want 1", r.stats.skipped)
+	}
+	if r.stats.started != 0 {
+		t.Fatalf("started = %d, want 0", r.stats.started)
+	}
+	if r.stats.waiting != 0 {
+		t.Fatalf("waiting = %d, want 0", r.stats.waiting)
+	}
 }
 
 func TestRunRespectsConcurrency(t *testing.T) {

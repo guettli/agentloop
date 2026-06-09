@@ -47,6 +47,7 @@ type Snapshot struct {
 	CIWorkflowIssuesCreated int
 	RateLimited             int
 	Waiting                 int
+	Skipped                 int
 	IdleAlerted             int
 	Merged                  int
 	MergeConflictFixes      int
@@ -87,6 +88,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_ci_workflow_issues_created_total", "Total number of CI-failure tracking issues opened.", func(s Snapshot) int { return s.CIWorkflowIssuesCreated }},
 	{"agentloop_tick_rate_limited_total", "Total number of agent runs that hit the Anthropic quota and parked the loop in cooldown.", func(s Snapshot) int { return s.RateLimited }},
 	{"agentloop_tick_waiting_total", "Total number of input issues skipped because at least one dependency was still open.", func(s Snapshot) int { return s.Waiting }},
+	{"agentloop_tick_skipped_total", "Total number of input issues skipped because they failed an eligibility check (author not allowlisted, excluded label, cooldown, infra-retry backoff, live lock, or per-issue rate limit).", func(s Snapshot) int { return s.Skipped }},
 	{"agentloop_tick_idle_alerted_total", "Total number of pushme idle warnings emitted.", func(s Snapshot) int { return s.IdleAlerted }},
 	{"agentloop_tick_merged_total", "Total number of PRs merged by pollAutoMerge.", func(s Snapshot) int { return s.Merged }},
 	{"agentloop_tick_merge_conflict_fixes_total", "Total number of agent sessions resumed to resolve a PR merge conflict.", func(s Snapshot) int { return s.MergeConflictFixes }},
