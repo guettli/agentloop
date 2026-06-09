@@ -26,6 +26,12 @@ kind: ServiceAccount
 metadata:
   name: agentloop
   namespace: agentloop
+# Uncomment to make every Pod created under this ServiceAccount (scheduler
+# replicas + worker Jobs) pull from a private registry. The Secret is created
+# separately with `kubectl create secret docker-registry` — see
+# KUBERNETES.md "Private worker images" for the one-liner.
+# imagePullSecrets:
+#   - name: ghcr-pull
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -114,6 +120,14 @@ metadata:
   name: agentloop-job-template
   namespace: agentloop
 data:
+  # To pull a private worker image add the imagePullSecrets field inside the
+  # PodSpec JSON below (or, for cluster-wide scope, on the ServiceAccount
+  # above):
+  #
+  #     "imagePullSecrets": [{ "name": "ghcr-pull" }],
+  #
+  # then create the secret with one `kubectl create secret docker-registry` —
+  # see KUBERNETES.md "Private worker images" for the full one-liner.
   pod-spec.json: |
     {
       "restartPolicy": "Never",
