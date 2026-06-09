@@ -145,6 +145,12 @@ type Tracker interface {
 	// conventions are honoured.
 	MergePR(ctx context.Context, number int, method string) error
 
+	// CloseIssue closes the issue. The auto-merge flow calls it to terminate
+	// an issue once its PR has merged, so closing is owned by agentloop rather
+	// than relying on a "Closes #N" linkage in the PR body (which the agent may
+	// omit, and which Forgejo/Gitea do not reliably honour).
+	CloseIssue(ctx context.Context, number int) error
+
 	// SetPRLabels replaces the PR's full label set with labels. PRs and
 	// issues share the same numbering on GitHub/Forgejo, so the
 	// underlying call is the issue-label API against the PR number. Pass
@@ -509,6 +515,10 @@ func (c *Client) MergePR(ctx context.Context, number int, method string) error {
 	return c.f.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
 		Method: method,
 	})
+}
+
+func (c *Client) CloseIssue(ctx context.Context, number int) error {
+	return c.f.Issues().Close(ctx, c.owner, c.repo, number)
 }
 
 // SetPRLabels replaces the PR's label set. Pull requests are issues on

@@ -67,6 +67,52 @@ func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 	if f.merged[0].Method != config.DefaultMergeMethod {
 		t.Errorf("merge method = %q, want %q", f.merged[0].Method, config.DefaultMergeMethod)
 	}
+	// agentloop closes the issue itself once the PR merged, and the closing
+	// comment links the PR (it does not rely on a "Closes #N" linkage).
+	if len(f.closed) != 1 || f.closed[0] != 1 {
+		t.Fatalf("expected issue #1 to be closed, got %+v", f.closed)
+	}
+	if got := f.comments[1]; len(got) == 0 || !strings.Contains(got[len(got)-1], "https://fake.example/pr/7") {
+		t.Errorf("closing comment should link the PR, got %v", got)
+	}
+}
+
+// TestAutoMergeClosesAlreadyMergedIssue: a PR merged out-of-band (e.g. by a
+// human) whose issue is still open gets closed by agentloop on the next tick,
+// with a PR-linking comment — no "Closes #N" linkage required.
+func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true)
+	d.Merged = true
+	d.State = "merged"
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Errorf("already-merged PR must not be merged again, got %+v", f.merged)
+	}
+	if len(f.closed) != 1 || f.closed[0] != 1 {
+		t.Fatalf("expected issue #1 to be closed, got %+v", f.closed)
+	}
+	if got := f.comments[1]; len(got) == 0 || !strings.Contains(got[len(got)-1], "https://fake.example/pr/7") {
+		t.Errorf("closing comment should link the PR, got %v", got)
+	}
+	// Idempotent: a second tick (issue now closed) neither re-closes nor re-comments.
+	commentsAfterFirst := len(f.comments[1])
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if len(f.closed) != 1 {
+		t.Errorf("issue should not be closed twice, got %+v", f.closed)
+	}
+	if len(f.comments[1]) != commentsAfterFirst {
+		t.Errorf("closed issue should not be re-commented, got %v", f.comments[1])
+	}
 }
 
 // TestAutoMergeMergesWhenIssueHasLabel: the "automerge" marker on the ISSUE

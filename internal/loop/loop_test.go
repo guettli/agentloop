@@ -109,6 +109,11 @@ type fakeTracker struct {
 	// the right method.
 	merged []mergeCall
 
+	// closed records every issue number passed to CloseIssue, in call order,
+	// so tests can assert the auto-merge flow closes the issue once its PR has
+	// merged. CloseIssue also flips the issue's stored State to "closed".
+	closed []int
+
 	// workflowRuns is what ListWorkflowRuns returns; nil means "no
 	// workflows configured" (the typical case for tests that do not
 	// exercise the CI workflow check).
@@ -308,6 +313,14 @@ func (f *fakeTracker) MergePR(_ context.Context, number int, method string) erro
 	if d, ok := f.prDetails[number]; ok {
 		d.Merged = true
 		d.State = "merged"
+	}
+	return nil
+}
+
+func (f *fakeTracker) CloseIssue(_ context.Context, number int) error {
+	f.closed = append(f.closed, number)
+	if is, ok := f.issues[number]; ok {
+		is.State = "closed"
 	}
 	return nil
 }
