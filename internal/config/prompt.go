@@ -51,6 +51,16 @@ const DefaultTimeout = 30 * time.Minute
 // the issue to NeedSupervisor. Zero disables restart entirely.
 const DefaultMaxRestarts = 3
 
+// DefaultMaxInfraRetries caps how many times the loop runner may re-dispatch
+// a worker after an infrastructure-side failure (Pod never reached the agent
+// — ImagePullBackOff, FailedMount, Job DeadlineExceeded before the container
+// started, Evicted, Unschedulable). Independent from DefaultMaxRestarts so a
+// flapping cluster cannot burn an issue's agent-retry budget. Set higher
+// because infra failures are typically transient. Zero disables infra retry
+// entirely — a single infra failure goes straight to NeedSupervisor (legacy
+// strict behaviour).
+const DefaultMaxInfraRetries = 5
+
 // DefaultMaxCIFixes caps how many times the loop runner may resume the same
 // acpx session to fix a CI failure on the PR before escalating to
 // NeedSupervisor. Only consulted when CIGateLabel is set. Zero disables CI-fix
@@ -129,6 +139,15 @@ type Prompt struct {
 	// relaunched against the same session before the issue is escalated to
 	// NeedSupervisor. Defaults to DefaultMaxRestarts. Zero disables restart.
 	MaxRestarts int
+
+	// MaxInfraRetries caps how many times the loop runner may re-dispatch a
+	// worker after an infrastructure-side failure (Pod never reached the
+	// agent: ImagePullBackOff, FailedMount, Job DeadlineExceeded before the
+	// container started, Evicted, Unschedulable). Defaults to
+	// DefaultMaxInfraRetries. Separate from MaxRestarts so a flaking cluster
+	// does not consume the agent retry budget. Zero disables infra retry —
+	// a single infra failure escalates to NeedSupervisor immediately.
+	MaxInfraRetries int
 
 	// CIGateLabel is the holding label set on success when the prompt's
 	// output is a PR whose CI must pass before the issue advances to
@@ -222,6 +241,7 @@ type frontMatter struct {
 	Concurrency           *int              `yaml:"concurrency"`
 	Timeout               *string           `yaml:"timeout"`
 	MaxRestarts           *int              `yaml:"maxRestarts"`
+	MaxInfraRetries       *int              `yaml:"maxInfraRetries"`
 	CIGateLabel           string            `yaml:"ciGateLabel"`
 	MaxCIFixes            *int              `yaml:"maxCIFixes"`
 	MaxIssueUpdates       *int              `yaml:"maxIssueUpdates"`
@@ -272,6 +292,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		Concurrency:           DefaultConcurrency,
 		Timeout:               DefaultTimeout,
 		MaxRestarts:           DefaultMaxRestarts,
+		MaxInfraRetries:       DefaultMaxInfraRetries,
 		CIGateLabel:           fm.CIGateLabel,
 		MaxCIFixes:            DefaultMaxCIFixes,
 		MaxIssueUpdates:       DefaultMaxIssueUpdates,
@@ -308,6 +329,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.MaxRestarts != nil {
 		p.MaxRestarts = *fm.MaxRestarts
+	}
+	if fm.MaxInfraRetries != nil {
+		p.MaxInfraRetries = *fm.MaxInfraRetries
 	}
 	if fm.MaxCIFixes != nil {
 		p.MaxCIFixes = *fm.MaxCIFixes
@@ -353,6 +377,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxRestarts < 0 {
 		return fmt.Errorf("maxRestarts must be >= 0, got %d", p.MaxRestarts)
+	}
+	if p.MaxInfraRetries < 0 {
+		return fmt.Errorf("maxInfraRetries must be >= 0, got %d", p.MaxInfraRetries)
 	}
 	if p.MaxCIFixes < 0 {
 		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)

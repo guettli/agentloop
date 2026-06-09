@@ -305,6 +305,56 @@ body
 	}
 }
 
+func TestLoadPromptDefaultMaxInfraRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxInfraRetries != DefaultMaxInfraRetries {
+		t.Errorf("MaxInfraRetries = %d, want %d", p.MaxInfraRetries, DefaultMaxInfraRetries)
+	}
+}
+
+func TestLoadPromptExplicitMaxInfraRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxInfraRetries: 0
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxInfraRetries != 0 {
+		t.Errorf("MaxInfraRetries = %d, want 0", p.MaxInfraRetries)
+	}
+}
+
+func TestLoadPromptBadMaxInfraRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxInfraRetries: -2
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxInfraRetries") {
+		t.Fatalf("expected maxInfraRetries error, got: %v", err)
+	}
+}
+
 func TestLoadPromptCIGate(t *testing.T) {
 	path := writePrompt(t, "code.md", `---
 inputLabel: loop/code
