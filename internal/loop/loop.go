@@ -2056,12 +2056,20 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		if active >= p.Concurrency {
 			break
 		}
-		ok, err := r.eligible(issue)
+		ok, reason, err := r.eligible(issue)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			continue
 		}
 		if !ok {
+			// An input-labelled issue we declined to start. Without this the
+			// tick summary shows input.<label>=N started=0 with every other
+			// counter zero, which is indistinguishable from a hung loop: the
+			// operator cannot tell that work is being deliberately skipped (and
+			// why). Count it and log the reason so a stuck input issue is
+			// diagnosable (e.g. an author outside the usernames allowlist).
+			r.stats.skipped++
+			log.Printf("loop %s: issue %d (%s): skipped: %s", r.Loop.Name, issue.Number, p.InputLabel, reason)
 			continue
 		}
 		unmet, err := r.unmetDependencies(ctx, issue)
@@ -2081,36 +2089,47 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	return errors.Join(errs...)
 }
 
-func (r *Runner) eligible(issue forges.Issue) (bool, error) {
+// eligible reports whether an input issue may be started this tick. When it
+// returns false without an error, the second return value is a short
+// human-readable reason (logged by start() so a skipped issue is observable);
+// it is empty when ok is true.
+func (r *Runner) eligible(issue forges.Issue) (bool, string, error) {
 	if !r.authorAllowed(issue) {
-		return false, nil
+		return false, fmt.Sprintf("author %q is not in the configured usernames allowlist", issue.Author.Login), nil
 	}
 	if hasAny(issue, r.excluded()) {
-		return false, nil
+		return false, "carries an excluded label", nil
 	}
 	until, err := r.getCooldown()
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if r.now().Before(until) {
-		return false, nil
+		return false, fmt.Sprintf("loop is in cooldown until %s", until.Format(time.RFC3339)), nil
 	}
 	// Honour the per-issue infra-retry backoff window: an issue that just hit
 	// an infrastructure failure must wait until infraNextAttemptKey before
 	// start() re-dispatches it (issue #216).
 	if next, ok, err := r.infraNextAttempt(issue.Number); err != nil {
-		return false, err
+		return false, "", err
 	} else if ok && r.now().Before(next) {
-		return false, nil
+		return false, fmt.Sprintf("infra-retry backoff until %s", next.Format(time.RFC3339)), nil
 	}
 	_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if live {
-		return false, nil // an agent is already active for this issue
+		return false, "an agent is already active for this issue", nil
 	}
-	return r.store(issue.Number).RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := r.store(issue.Number).RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, "per-issue rate limit reached", nil
+	}
+	return true, "", nil
 }
 
 // infraNextAttempt returns the persisted "earliest next retry" timestamp for
