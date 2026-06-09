@@ -185,6 +185,16 @@ type Tracker interface {
 	// underlying call is the issue-label API against the PR number. Pass
 	// a non-nil empty slice to clear every label.
 	SetPRLabels(ctx context.Context, number int, labels []string) error
+
+	// ListIssueLabelEvents returns the chronological list of
+	// labeled/unlabeled events recorded by the forge for the issue.
+	// resolveMultiLoop consults this timeline to decide whether an
+	// OutputLabel on a multi-labelled issue is truly stale (the live
+	// label was set after it) or a freshly-applied marker that must be
+	// preserved. Backends that do not expose per-label timestamps return
+	// ErrLabelTimingUnsupported and a nil slice; callers must treat that
+	// as "ordering data unavailable" and fall back to a safe default.
+	ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.

@@ -131,6 +131,18 @@ type fakeTracker struct {
 	prsByNumber map[int]*fakePR
 	// nextPRNumber is the next PR number CreatePR will assign.
 	nextPRNumber int
+
+	// labelEvents records the canned label timeline ListIssueLabelEvents
+	// should return for each issue. Tests that exercise the ordering guard
+	// in resolveMultiLoop populate this; an absent entry means
+	// "issue not in map".
+	labelEvents map[int][]tracker.LabelEvent
+
+	// labelEventsErr maps issue numbers to a canned error from
+	// ListIssueLabelEvents. Use tracker.ErrLabelTimingUnsupported to
+	// model a forge without label timing, or any other error to model
+	// a transient API failure.
+	labelEventsErr map[int]error
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -169,6 +181,8 @@ func newFake() *fakeTracker {
 		nextIssueNumber:  1000,
 		prsByNumber:      map[int]*fakePR{},
 		nextPRNumber:     1000,
+		labelEvents:      map[int][]tracker.LabelEvent{},
+		labelEventsErr:   map[int]error{},
 	}
 }
 
@@ -333,6 +347,13 @@ func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string
 	}
 	d.Labels = append([]string(nil), labels...)
 	return nil
+}
+
+func (f *fakeTracker) ListIssueLabelEvents(_ context.Context, number int) ([]tracker.LabelEvent, error) {
+	if err, ok := f.labelEventsErr[number]; ok {
+		return nil, err
+	}
+	return append([]tracker.LabelEvent(nil), f.labelEvents[number]...), nil
 }
 
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
