@@ -25,7 +25,7 @@ func codeWithAutoMergePrompt() *config.Prompt {
 // seedReadyPR registers a PR-detail fixture on the fake tracker for an
 // OutputLabel issue: CI green, mergeable, no waiting-for-review yet.
 // Tests then mutate detail.Labels (e.g. add "automerge") to drive the flow.
-func seedReadyPR(f *fakeTracker, prNumber, headSHA, ciStatus string, mergeable bool, labels ...string) *tracker.PRDetail {
+func seedReadyPR(f *fakeTracker, prNumber, headSHA, ciStatus string, mergeability tracker.Mergeability, labels ...string) *tracker.PRDetail {
 	if labels == nil {
 		labels = []string{}
 	}
@@ -34,13 +34,13 @@ func seedReadyPR(f *fakeTracker, prNumber, headSHA, ciStatus string, mergeable b
 	}
 	f.ciStatus[headSHA] = ciStatus
 	d := &tracker.PRDetail{
-		Number:    7,
-		State:     "open",
-		Mergeable: mergeable,
-		Head:      "issue-1-foo",
-		Base:      "main",
-		HTMLURL:   "https://fake.example/pr/7",
-		Labels:    append([]string(nil), labels...),
+		Number:       7,
+		State:        "open",
+		Mergeability: mergeability,
+		Head:         "issue-1-foo",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/7",
+		Labels:       append([]string(nil), labels...),
 	}
 	f.prDetails[7] = d
 	_ = prNumber // kept for future fixtures with non-default PR numbers
@@ -53,7 +53,7 @@ func seedReadyPR(f *fakeTracker, prNumber, headSHA, ciStatus string, mergeable b
 func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true, "automerge")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -83,7 +83,7 @@ func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true)
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
 	d.Merged = true
 	d.State = "merged"
 
@@ -122,7 +122,7 @@ func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
 func TestAutoMergeMergesWhenIssueHasLabel(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done", "automerge")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true) // PR carries NO automerge label
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes) // PR carries NO automerge label
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -141,7 +141,7 @@ func TestAutoMergeMergesWhenIssueHasLabel(t *testing.T) {
 func TestAutoMergeReviewModeSetsWaitingForReview(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true)
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -166,7 +166,7 @@ func TestAutoMergeReviewModeSetsWaitingForReview(t *testing.T) {
 func TestAutoMergeReviewModeClearsWaitingWhenCIBreaks(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	d := seedReadyPR(f, "7", "abc", tracker.CIStatusFailure, true, config.DefaultWaitingForReviewLabel)
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusFailure, tracker.MergeableYes, config.DefaultWaitingForReviewLabel)
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -185,13 +185,48 @@ func TestAutoMergeReviewModeClearsWaitingWhenCIBreaks(t *testing.T) {
 	}
 }
 
-// TestAutoMergeReviewModeHealsConflict: a !Mergeable PR (conflict with base)
+// TestAutoMergeReviewModeWaitsOnUnknownMergeability: a CI-green PR whose
+// mergeability the forge has not yet computed (GitHub returns null/UNKNOWN
+// while it runs the calculation in the background) is left alone — no
+// session relaunch, no waiting-for-review write, no conflict-fix attempt.
+// The loop re-polls on the next tick.
+func TestAutoMergeReviewModeWaitsOnUnknownMergeability(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableUnknown)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("unknown mergeability must not merge, got %+v", f.merged)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("issue should remain at loop/code-done while waiting for mergeability, got %v", got)
+	}
+	if contains(d.Labels, config.DefaultWaitingForReviewLabel) {
+		t.Fatalf("waiting-for-review must not be set on unknown mergeability, got %v", d.Labels)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); ok && v != "" && v != "0" {
+		t.Fatalf("conflictFixAttempts must not be bumped on unknown mergeability, got %q", v)
+	}
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "merge conflict") || strings.Contains(c, "conflict-fix") {
+			t.Fatalf("no conflict-fix comment should be posted on unknown mergeability, got %q", c)
+		}
+	}
+}
+
+// TestAutoMergeReviewModeHealsConflict: a MergeableNo PR (conflict with base)
 // in review mode relaunches the agent under the conflict-fix budget and
 // re-engages into InProcessLabel.
 func TestAutoMergeReviewModeHealsConflict(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, false)
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableNo)
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -232,7 +267,7 @@ func TestAutoMergeReviewModeHealsConflict(t *testing.T) {
 func TestAutoMergeConflictBudgetEscalates(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, false)
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableNo)
 
 	r := newRunner(t, f, "")
 	p := codeWithAutoMergePrompt()
@@ -260,7 +295,7 @@ func TestAutoMergeConflictBudgetEscalates(t *testing.T) {
 func TestAutoMergeMergedPRIsTerminal(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true, config.DefaultWaitingForReviewLabel)
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, config.DefaultWaitingForReviewLabel)
 	d.Merged = true
 	d.State = "merged"
 
@@ -284,7 +319,7 @@ func TestAutoMergeMergedPRIsTerminal(t *testing.T) {
 func TestAutoMergeDisabledWhenLabelUnset(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true, "automerge")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 
 	r := newRunner(t, f, "")
 	// Use codeWithCIGatePrompt() — AutoMergeLabel is intentionally NOT set.
@@ -326,7 +361,7 @@ func TestAutoMergeNoPRYet(t *testing.T) {
 func TestAutoMergeWaitingForReviewIdempotent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true, config.DefaultWaitingForReviewLabel)
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, config.DefaultWaitingForReviewLabel)
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -362,7 +397,7 @@ func TestAutoMergeCIPendingWaits(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
 	// No ciStatus entry → pending.
-	seedReadyPR(f, "7", "abc", tracker.CIStatusPending, true)
+	seedReadyPR(f, "7", "abc", tracker.CIStatusPending, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
@@ -385,7 +420,7 @@ func TestAutoMergeCIPendingWaits(t *testing.T) {
 func TestAutoMergeIgnoresFsCleanupForReadyPR(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
-	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, true, "automerge")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}

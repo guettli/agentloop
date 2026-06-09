@@ -9,9 +9,11 @@ package tracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	forges "github.com/git-pkgs/forge"
@@ -39,6 +41,26 @@ const (
 	CIStatusPending = "pending"
 )
 
+// Mergeability is the tri-state result of asking the forge whether a PR can be
+// merged into its base. GitHub computes mergeability asynchronously after a PR
+// is opened or updated and reports `mergeable: null` until the background
+// calculation finishes — that null result is MergeableUnknown, distinct from a
+// definite MergeableNo. Callers must treat Unknown as "wait and re-poll", not
+// as a conflict, so the loop does not resume an agent session to fix a
+// non-existent merge conflict.
+type Mergeability string
+
+const (
+	// MergeableUnknown means the forge has not yet computed mergeability (e.g.
+	// GitHub returned `mergeable: null`). Callers should re-poll on a later
+	// tick instead of acting on this state.
+	MergeableUnknown Mergeability = "unknown"
+	// MergeableYes means the PR can be merged into its base without conflicts.
+	MergeableYes Mergeability = "yes"
+	// MergeableNo means the PR is definitely in conflict with its base.
+	MergeableNo Mergeability = "no"
+)
+
 // PR is the small slice of a pull request agentloop's CI gate cares about: the
 // PR's number, head branch and head commit SHA (already resolved). The SHA is
 // what callers feed into GetCIStatus.
@@ -53,15 +75,21 @@ type PR struct {
 // merge readiness and the PR's current label set. It is returned by
 // Tracker.GetPR and is intentionally a small wrapper around forges.PullRequest
 // so the loop logic is not coupled to the forge library's full type.
+//
+// Mergeability is a tri-state (Unknown / Yes / No) so callers can distinguish
+// "the forge has not yet computed this" from "the PR is in conflict". The
+// forge library's PullRequest.Mergeable is a plain bool that collapses
+// GitHub's nullable mergeable field to false, which is why GetPR populates
+// this field via a forge-specific path.
 type PRDetail struct {
-	Number    int
-	State     string // "open", "closed", or "merged"
-	Mergeable bool
-	Merged    bool
-	Head      string
-	Base      string
-	HTMLURL   string
-	Labels    []string
+	Number       int
+	State        string // "open", "closed", or "merged"
+	Mergeability Mergeability
+	Merged       bool
+	Head         string
+	Base         string
+	HTMLURL      string
+	Labels       []string
 }
 
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
@@ -134,9 +162,10 @@ type Tracker interface {
 	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
 
 	// GetPR returns the auto-merge view of one pull request by number. It
-	// exposes State, Mergeable, Merged and the PR's label set so the loop
-	// can decide whether to merge, conflict-fix or set
-	// waiting-for-review.
+	// exposes State, Mergeability (tri-state: unknown/yes/no), Merged and
+	// the PR's label set so the loop can decide whether to merge,
+	// conflict-fix, set waiting-for-review or wait for mergeability to be
+	// computed.
 	GetPR(ctx context.Context, number int) (*PRDetail, error)
 
 	// MergePR merges the named pull request using method ("squash",
@@ -196,6 +225,15 @@ type Client struct {
 	repo   string
 	domain string
 	token  string
+	// ftype is the detected forge type, cached so GetPR can decide whether
+	// to drop below the forge abstraction to read a nullable mergeable
+	// field. forges.Unknown is treated as "do not try the GitHub-specific
+	// path"; the bool-collapse fallback still works for the merge decision.
+	ftype forges.ForgeType
+	// apiBase, when non-empty, overrides the computed base URL for the
+	// GitHub raw API call in githubMergeability. Used by tests to point
+	// the call at an httptest server.
+	apiBase string
 }
 
 var _ Tracker = (*Client)(nil)
@@ -219,7 +257,12 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{f: f, owner: owner, repo: repo, domain: domain, token: token}, nil
+	// Detect the forge type so GetPR knows whether to read GitHub's
+	// nullable mergeable field directly. Errors here are non-fatal: if
+	// detection fails GetPR falls back to the forge bool, which loses the
+	// unknown/no distinction but preserves the legacy behaviour.
+	ftype, _ := forges.DetectForgeType(ctx, domain)
+	return &Client{f: f, owner: owner, repo: repo, domain: domain, token: token, ftype: ftype}, nil
 }
 
 // Repo returns the bound owner and repository name.
@@ -499,16 +542,84 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 	for _, l := range pr.Labels {
 		labels = append(labels, l.Name)
 	}
+	mergeability := c.resolveMergeability(ctx, pr, number)
 	return &PRDetail{
-		Number:    pr.Number,
-		State:     pr.State,
-		Mergeable: pr.Mergeable,
-		Merged:    pr.Merged,
-		Head:      pr.Head,
-		Base:      pr.Base,
-		HTMLURL:   pr.HTMLURL,
-		Labels:    labels,
+		Number:       pr.Number,
+		State:        pr.State,
+		Mergeability: mergeability,
+		Merged:       pr.Merged,
+		Head:         pr.Head,
+		Base:         pr.Base,
+		HTMLURL:      pr.HTMLURL,
+		Labels:       labels,
 	}, nil
+}
+
+// resolveMergeability returns the tri-state mergeability for pr. For GitHub
+// forges the forge library's PullRequest.Mergeable bool collapses GitHub's
+// nullable mergeable field to false, which makes "not yet computed" look
+// identical to "definitely in conflict". GitHub's REST API for a single PR
+// reports it as `*bool` (null until the background mergeability calculation
+// finishes), so we issue a small direct API call to read it without
+// collapsing. For other forges we map the forge bool: GitLab/Gitea/Forgejo
+// do not report mergeability as null in the same async way, so the bool is
+// authoritative there.
+func (c *Client) resolveMergeability(ctx context.Context, pr *forges.PullRequest, number int) Mergeability {
+	if c.ftype == forges.GitHub {
+		if m, ok := c.githubMergeability(ctx, number); ok {
+			return m
+		}
+	}
+	if pr.Mergeable {
+		return MergeableYes
+	}
+	return MergeableNo
+}
+
+// githubMergeability fetches the nullable mergeable field for one PR via the
+// GitHub REST API. It returns (Mergeability, true) on success; (_, false) on
+// any failure (network error, non-2xx, decode error) so callers can fall
+// back to the forge bool. The endpoint is /repos/{owner}/{repo}/pulls/{n}
+// on api.github.com for github.com or /api/v3 on GitHub Enterprise.
+func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeability, bool) {
+	base := c.apiBase
+	if base == "" {
+		base = "https://api.github.com"
+		if c.domain != "github.com" {
+			base = "https://" + c.domain + "/api/v3"
+		}
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		base, url.PathEscape(c.owner), url.PathEscape(c.repo), number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var v struct {
+		Mergeable *bool `json:"mergeable"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", false
+	}
+	if v.Mergeable == nil {
+		return MergeableUnknown, true
+	}
+	if *v.Mergeable {
+		return MergeableYes, true
+	}
+	return MergeableNo, true
 }
 
 func (c *Client) MergePR(ctx context.Context, number int, method string) error {

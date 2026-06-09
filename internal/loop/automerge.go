@@ -25,14 +25,19 @@ import (
 //     stale WaitingForReviewLabel is cleared from the PR).
 //   - CI failing on the open PR resumes the same acpx session to fix it
 //     (shared with the CI-gate relaunch path, bounded by MaxCIFixes).
-//   - !Mergeable (a conflict with base) resumes the session with a
-//     "merge base in, resolve, push" instruction (bounded by
-//     MaxConflictFixes, then escalates to NeedSupervisor).
-//   - CI green AND Mergeable AND the AutoMergeLabel marker is on the PR:
-//     the loop presses Merge via the forge API.
-//   - CI green AND Mergeable AND no AutoMergeLabel marker: the loop sets
-//     WaitingForReviewLabel on the PR (idempotent) and leaves the issue at
-//     OutputLabel for the human to review.
+//   - Mergeability == MergeableNo (a definite conflict with base) resumes
+//     the session with a "merge base in, resolve, push" instruction
+//     (bounded by MaxConflictFixes, then escalates to NeedSupervisor).
+//   - Mergeability == MergeableUnknown (the forge has not yet computed
+//     mergeability — GitHub returns null while it runs the calculation in
+//     the background) is a no-op: the next tick re-polls and we act on the
+//     resolved value then. Treating UNKNOWN as "not mergeable" would burn a
+//     conflict-fix attempt on a phantom conflict.
+//   - CI green AND Mergeability == MergeableYes AND the AutoMergeLabel
+//     marker is on the PR: the loop presses Merge via the forge API.
+//   - CI green AND Mergeability == MergeableYes AND no AutoMergeLabel
+//     marker: the loop sets WaitingForReviewLabel on the PR (idempotent)
+//     and leaves the issue at OutputLabel for the human to review.
 //
 // Any time the loop re-engages (CI fix, conflict fix) the WaitingForReviewLabel
 // is cleared so it never claims a PR is ready while agentloop is still working
@@ -115,7 +120,14 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, found.Number)
 	}
 
-	if !detail.Mergeable {
+	switch detail.Mergeability {
+	case tracker.MergeableUnknown:
+		// GitHub computes mergeability asynchronously and reports null
+		// while the calculation runs. Treating that as "in conflict"
+		// would resume the agent to fix a phantom conflict, so we wait
+		// for the next tick when the resolved value should be available.
+		return nil
+	case tracker.MergeableNo:
 		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
 			return err
 		}
@@ -140,9 +152,13 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 				found.Number),
 			statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
 		})
+	case tracker.MergeableYes:
+		// fall through to the merge / set-waiting-for-review decision
+	default:
+		return fmt.Errorf("unknown mergeability %q for PR #%d", detail.Mergeability, found.Number)
 	}
 
-	// CI green + Mergeable. Decide between merging and flagging for review.
+	// CI green + MergeableYes. Decide between merging and flagging for review.
 	// The opt-in marker may live on the PR (the agentloop-native flow, where a
 	// human or the agent labels the PR) OR on the issue, so an operator can mark
 	// an issue "auto-merge" once, up front, and have it carry through the loop/*
