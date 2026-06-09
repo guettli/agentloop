@@ -704,6 +704,29 @@ body
 	}
 }
 
+func TestLoadPromptWaitingForReviewDefaultsWhenAutoMergeSet(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+autoMergeLabel: automerge
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.AutoMergeLabel != "automerge" {
+		t.Errorf("AutoMergeLabel = %q, want %q", p.AutoMergeLabel, "automerge")
+	}
+	if p.WaitingForReviewLabel != DefaultWaitingForReviewLabel {
+		t.Errorf("WaitingForReviewLabel = %q, want %q (the built-in default)",
+			p.WaitingForReviewLabel, DefaultWaitingForReviewLabel)
+	}
+}
+
 func TestLoadPromptAutoMergeNamespaceRejected(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
