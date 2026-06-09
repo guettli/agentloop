@@ -38,7 +38,7 @@ plan, not yet implemented; the "Decisions" section is what we intend to build.
   the PR. agentloop only ever moves labels and posts the agent's final message
   as a comment (README "Loop", for-each-2).
 
-- `forge` (the CLI bundled in the dev shell, see [flake.nix](flake.nix)) supports
+- `forge` (the CLI installed alongside the other dev tools) supports
   `forge pr create --title --body --base --head --label …` across
   GitHub/GitLab/Gitea/Forgejo/Bitbucket, and authenticates from the same tokens
   agentloop uses. So a single `forge pr create` works regardless of forge type.

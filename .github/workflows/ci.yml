@@ -41,8 +41,9 @@ jobs:
         run: go vet ./...
 
       # v9 installs golangci-lint v2, matching the `version: "2"` .golangci.yaml.
-      # The pinned version must be built with Go >= the go.mod toolchain, so it
-      # is kept in lockstep with the local nix-pinned golangci-lint (v2.12.2).
+      # The pinned version must be built with Go >= the go.mod toolchain; keep
+      # local installs (https://golangci-lint.run/usage/install/) in lockstep
+      # with v2.12.2.
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12.2
