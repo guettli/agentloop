@@ -29,6 +29,7 @@ func newDaemonCmd() *cobra.Command {
 		origins          string
 		interval         time.Duration
 		jobTemplate      string
+		workerBinary     string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -123,10 +124,11 @@ func newDaemonCmd() *cobra.Command {
 					return fmt.Errorf("daemon: %w", err)
 				}
 				factory, err = schedulerDispatcherFactory(ctx, client, schedulerOpts{
-					LoopDir:     loopDir,
-					DataDir:     resolvedData,
-					Interval:    interval,
-					JobTemplate: jobTemplate,
+					LoopDir:      loopDir,
+					DataDir:      resolvedData,
+					Interval:     interval,
+					JobTemplate:  jobTemplate,
+					WorkerBinary: workerBinary,
 				})
 				if err != nil {
 					return err
@@ -144,10 +146,11 @@ func newDaemonCmd() *cobra.Command {
 						var err error
 						if k8s.InCluster() {
 							err = tickOnce(ctx, schedulerOpts{
-								LoopDir:     loopDir,
-								DataDir:     resolvedData,
-								Interval:    interval,
-								JobTemplate: jobTemplate,
+								LoopDir:      loopDir,
+								DataDir:      resolvedData,
+								Interval:     interval,
+								JobTemplate:  jobTemplate,
+								WorkerBinary: workerBinary,
 							}, factory)
 						} else {
 							err = runAll(ctx, loopDir, resolvedData)
@@ -183,5 +186,6 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
+	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	return cmd
 }
