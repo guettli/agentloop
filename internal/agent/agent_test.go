@@ -28,6 +28,35 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+// WriteConfig is what the Kubernetes JobDispatcher uses to stage the loop's
+// acpx-config for the worker Pod; it must round-trip through LoadConfig so the
+// worker loads exactly what the leader resolved.
+func TestWriteConfigRoundTrips(t *testing.T) {
+	runDir := t.TempDir()
+	in := &Config{
+		Agent:      "claude",
+		GlobalArgs: []string{"--approve-all"},
+		PromptArgs: []string{"--model", "sonnet"},
+		Account:    "personal",
+		Timeout:    1800,
+	}
+	path, err := WriteConfig(runDir, in)
+	if err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	if filepath.Base(path) != AcpxConfigFile {
+		t.Errorf("path = %q, want basename %q", path, AcpxConfigFile)
+	}
+	out, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig of staged file: %v", err)
+	}
+	if out.Agent != in.Agent || len(out.GlobalArgs) != 1 || out.GlobalArgs[0] != "--approve-all" ||
+		len(out.PromptArgs) != 2 || out.Account != "personal" || out.Timeout != 1800 {
+		t.Errorf("round-trip mismatch: %+v", out)
+	}
+}
+
 func TestLoadConfigAccount(t *testing.T) {
 	path := writeTemp(t, "acpx-config", "agent: claude\naccount: personal\n")
 	c, err := LoadConfig(path)
