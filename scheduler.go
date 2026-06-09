@@ -59,6 +59,7 @@ func newSchedulerCmd() *cobra.Command {
 		interval         time.Duration
 		leaseName        string
 		jobTemplate      string
+		workerBinary     string
 	)
 	cmd := &cobra.Command{
 		Use:           "scheduler",
@@ -72,11 +73,12 @@ func newSchedulerCmd() *cobra.Command {
 				return err
 			}
 			return runScheduler(cmd.Context(), schedulerOpts{
-				LoopDir:     loopDir,
-				DataDir:     resolvedData,
-				Interval:    interval,
-				LeaseName:   leaseName,
-				JobTemplate: jobTemplate,
+				LoopDir:      loopDir,
+				DataDir:      resolvedData,
+				Interval:     interval,
+				LeaseName:    leaseName,
+				JobTemplate:  jobTemplate,
+				WorkerBinary: workerBinary,
 			})
 		},
 	}
@@ -85,6 +87,7 @@ func newSchedulerCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election (in-cluster only)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
+	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	return cmd
 }
 
@@ -95,6 +98,14 @@ type schedulerOpts struct {
 	Interval    time.Duration
 	LeaseName   string
 	JobTemplate string
+
+	// WorkerBinary is the path the worker Pod runs as argv[0] (agentloop
+	// run-issue …). Empty falls back to the leader's own os.Executable() path,
+	// which only works when the worker image carries the binary at the same
+	// path. Set it to the path the inject-agentloop init-container writes (e.g.
+	// /agentloop-bin/agentloop) so the injected binary is used regardless of the
+	// worker image — the whole point of injecting it.
+	WorkerBinary string
 }
 
 // runScheduler is the scheduler's body, split out so tests can drive it
@@ -169,9 +180,15 @@ type dispatcherFactory func(loopName string) agent.Dispatcher
 // for the "K8s but single-Pod" mode where the operator wants the leader Pod
 // itself to spawn agents).
 func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts schedulerOpts) (dispatcherFactory, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, fmt.Errorf("scheduler: resolve agentloop binary path: %w", err)
+	binary := opts.WorkerBinary
+	if binary == "" {
+		// Back-compat: no explicit path → assume the worker image carries the
+		// binary at the same path the leader runs from.
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("scheduler: resolve agentloop binary path: %w", err)
+		}
+		binary = exe
 	}
 	// Probe the ConfigMap once at startup: a fail-fast missing-template
 	// error here is much easier to diagnose than a per-loop start failure.
@@ -191,7 +208,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
 	}
 	return func(loopName string) agent.Dispatcher {
-		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, loopName, opts.JobTemplate, exe)
+		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, loopName, opts.JobTemplate, binary)
 		if err != nil {
 			log.Printf("scheduler: build dispatcher for loop %s: %v", loopName, err)
 			return agent.LocalDispatcher{}

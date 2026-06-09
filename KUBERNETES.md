@@ -249,13 +249,20 @@ need to be on its `PATH`.
 
 The `agentloop` binary itself does **not** need to be baked into the worker
 image. The PodSpec template ships an `inject-agentloop` init-container that
-copies `agentloop` out of the scheduler image into a shared `emptyDir`; the
-worker container mounts that volume at `/usr/local/bin/agentloop` (the path
-the scheduler passes to the worker as `command[0]`). A custom `workerImage`
-— to pin a specific `acpx` version, add tooling or shrink the image —
-therefore only needs to provide the CLIs. The published
-`ghcr.io/guettli/agentloop:latest` image carries both, which is why the
-default manifest works as-is even with the init-container left in place.
+copies `agentloop` out of the scheduler image into a shared `emptyDir` mounted
+in the worker container at `/agentloop-bin`. To make the worker actually run
+that **injected** binary (rather than one baked into its own image), point the
+scheduler at it with `--worker-binary /agentloop-bin/agentloop`; the dispatcher
+then sets the worker's `command[0]` to that path. With the flag set, a custom
+`workerImage` — to pin a specific `acpx` version, add tooling or shrink the
+image — only needs to provide the CLIs.
+
+If `--worker-binary` is left empty, the worker runs `agentloop` from the same
+path the **leader** runs from (`os.Executable()`, e.g. `/usr/local/bin/agentloop`),
+which only works when the worker image carries the binary at that path — as the
+default `ghcr.io/guettli/agentloop:latest` image does. Custom worker images
+should set `--worker-binary /agentloop-bin/agentloop` so the injected binary is
+used regardless of the image.
 
 ### Auth handover
 
@@ -294,6 +301,33 @@ resolves push credentials transparently.
   (today's behaviour, just driven by Job listings rather than `/proc`).
 * **PVC backups.** Same as the single-replica setup — back up `loop-data/`
   as you would any stateful volume.
+
+### Troubleshooting workers
+
+The worker Pods that the scheduler dispatches are short-lived Jobs, so their
+failure modes are easy to miss — the Pod is gone by the time you look. The
+three that bite most often:
+
+* **Worker Pod stuck in `Init` / `FailedMount`.** A volume referenced by the
+  `agentloop-job-template` PodSpec points at a ConfigMap or Secret that does
+  not exist (typo, wrong namespace, not applied yet). `kubectl -n agentloop
+  describe pod <worker>` shows the missing object in the events; cross-check
+  every `configMap:` and `secret:` name in the template against
+  `kubectl -n agentloop get configmap,secret`.
+* **Job `DeadlineExceeded` with no agent output.** Either the Pod never
+  reached the agent (image pull failure, volume mount failure, init container
+  crash) or the agent started and hung. `kubectl -n agentloop describe pod
+  <worker>` distinguishes the two: pull/mount failures show up in events,
+  while a hung agent leaves the Pod `Running` until the deadline fires. In
+  the latter case `kubectl -n agentloop logs <worker>` is where the agent's
+  last output lives.
+* **Agent runs but is unauthenticated.** The agent CLI reads its credentials
+  from `$HOME` (e.g. `/data/home/.claude` for Claude). If the worker's `HOME`
+  resolves to an empty `emptyDir` instead of the volume holding those
+  credentials, the agent starts cleanly but acts as an anonymous user. Make
+  sure the worker PodSpec template sets `HOME` to the mount path of the
+  volume that carries the agent config, the same way the single-replica
+  Deployment does (see "Auth handover" above).
 
 ## Other Kubernetes distributions
 
