@@ -249,13 +249,20 @@ need to be on its `PATH`.
 
 The `agentloop` binary itself does **not** need to be baked into the worker
 image. The PodSpec template ships an `inject-agentloop` init-container that
-copies `agentloop` out of the scheduler image into a shared `emptyDir`; the
-worker container mounts that volume at `/usr/local/bin/agentloop` (the path
-the scheduler passes to the worker as `command[0]`). A custom `workerImage`
-— to pin a specific `acpx` version, add tooling or shrink the image —
-therefore only needs to provide the CLIs. The published
-`ghcr.io/guettli/agentloop:latest` image carries both, which is why the
-default manifest works as-is even with the init-container left in place.
+copies `agentloop` out of the scheduler image into a shared `emptyDir` mounted
+in the worker container at `/agentloop-bin`. To make the worker actually run
+that **injected** binary (rather than one baked into its own image), point the
+scheduler at it with `--worker-binary /agentloop-bin/agentloop`; the dispatcher
+then sets the worker's `command[0]` to that path. With the flag set, a custom
+`workerImage` — to pin a specific `acpx` version, add tooling or shrink the
+image — only needs to provide the CLIs.
+
+If `--worker-binary` is left empty, the worker runs `agentloop` from the same
+path the **leader** runs from (`os.Executable()`, e.g. `/usr/local/bin/agentloop`),
+which only works when the worker image carries the binary at that path — as the
+default `ghcr.io/guettli/agentloop:latest` image does. Custom worker images
+should set `--worker-binary /agentloop-bin/agentloop` so the injected binary is
+used regardless of the image.
 
 ### Auth handover
 
