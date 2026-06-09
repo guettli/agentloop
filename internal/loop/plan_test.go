@@ -170,7 +170,12 @@ func TestReconcilePlanPRsKeepsActivePlanPROpen(t *testing.T) {
 			f.add(1, "guettli", "open", stageLabel)
 			seedPlanPR(f, 1)
 
-			r := newRunner(t, f, "")
+			// stub stands in for acpx: the "loop/plan" sub-case
+			// matches the plan prompt's InputLabel and the runner
+			// would otherwise exec the real binary, which is absent
+			// in CI. The other sub-cases never reach dispatch, but
+			// passing a stub for all of them keeps the setup uniform.
+			r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 			r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
 
 			if err := r.Run(context.Background()); err != nil {
