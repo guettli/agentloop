@@ -183,23 +183,24 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	}
 	ttl := int32(3600)
 	backoff := int32(0)
+	// The same labels go on the Job itself (so Adopt's labelSelector List can
+	// find them after a leader rollover) and on the Pod template (so a kubectl
+	// "-l app.kubernetes.io/name=agentloop-worker" selects worker Pods directly).
+	labels := map[string]string{
+		"app.kubernetes.io/name":       "agentloop-worker",
+		"app.kubernetes.io/managed-by": "agentloop",
+		"agentloop.io/loop":            d.LoopName,
+		"agentloop.io/issue":           strconv.Itoa(issue.Number),
+	}
 	job := &Job{
-		Metadata: ObjectMeta{Name: jobName, Namespace: d.Namespace},
+		Metadata: ObjectMeta{Name: jobName, Namespace: d.Namespace, Labels: labels},
 		Spec: JobSpec{
 			BackoffLimit:            &backoff,
 			ActiveDeadlineSeconds:   &timeoutSecs,
 			TTLSecondsAfterFinished: &ttl,
 			Template: PodTemplateSpec{
-				Metadata: ObjectMetaLabels{
-					ObjectMeta: ObjectMeta{Name: jobName},
-					Labels: map[string]string{
-						"app.kubernetes.io/name":       "agentloop-worker",
-						"app.kubernetes.io/managed-by": "agentloop",
-						"agentloop.io/loop":            d.LoopName,
-						"agentloop.io/issue":           strconv.Itoa(issue.Number),
-					},
-				},
-				Spec: podSpec,
+				Metadata: ObjectMeta{Name: jobName, Labels: labels},
+				Spec:     podSpec,
 			},
 		},
 	}
@@ -244,6 +245,44 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 	// writing it.
 	d.cacheLive(info.Match, live)
 	return live
+}
+
+// Adopt enumerates the live worker Jobs this dispatcher's loop owns and
+// returns the lock.Info handle for each one, keyed by issue number. The
+// loop runner calls it at the start of every tick so a freshly-elected
+// leader Pod that inherits the loop-data PVC (which holds per-issue
+// lockfiles, see KUBERNETES.md) can rewrite a missing or stale lockfile to
+// point at the live Job — without this, the existing finish() pass would
+// treat the Job as a dead lock and escalate the issue to NeedSupervisor
+// while the worker is in fact still running (issue #222).
+//
+// Only live Jobs are returned (Active or pending). Terminated Jobs
+// (Complete or Failed) are left to finish()'s existing isHeldLive →
+// finishOne flow, which already reads output.json or classifies a startup
+// failure correctly once the lockfile is consistent. A Job whose
+// agentloop.io/issue label is missing or unparseable is logged and skipped
+// — better to leave an oddly-labelled Job in place than to mis-attribute it
+// to the wrong issue.
+func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
+	selector := "agentloop.io/loop=" + d.LoopName
+	jobs, err := d.Client.ListJobs(ctx, d.Namespace, selector)
+	if err != nil {
+		return nil, fmt.Errorf("k8s: list worker jobs: %w", err)
+	}
+	out := map[int]lock.Info{}
+	for _, j := range jobs {
+		if j.Status.Done() || j.Status.Failed > 0 {
+			continue
+		}
+		nStr := j.Metadata.Labels["agentloop.io/issue"]
+		n, err := strconv.Atoi(nStr)
+		if err != nil || n <= 0 {
+			log.Printf("k8s: adopt: skipping job %s with bad issue label %q", j.Metadata.Name, nStr)
+			continue
+		}
+		out[n] = lock.Info{Match: j.Metadata.Name}
+	}
+	return out, nil
 }
 
 // Classify inspects the worker Job + its Pod to decide whether a finished run

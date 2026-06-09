@@ -21,10 +21,15 @@ type Lease struct {
 // optimistic-concurrency token: PUT/PATCH requests carrying a stale value are
 // rejected with 409 Conflict, which the election loop maps to "someone else
 // updated the Lease, try again".
+//
+// Labels is decoded from list responses so the JobDispatcher's Adopt loop can
+// route a worker Job back to its issue via the agentloop.io/issue label. It is
+// omitempty so Lease writes (which never carry labels) stay compact.
 type ObjectMeta struct {
-	Name            string `json:"name,omitempty"`
-	Namespace       string `json:"namespace,omitempty"`
-	ResourceVersion string `json:"resourceVersion,omitempty"`
+	Name            string            `json:"name,omitempty"`
+	Namespace       string            `json:"namespace,omitempty"`
+	ResourceVersion string            `json:"resourceVersion,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty"`
 }
 
 // LeaseSpec follows the upstream v1.LeaseSpec. RFC3339Nano timestamps and an

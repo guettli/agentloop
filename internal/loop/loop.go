@@ -201,6 +201,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
+	// Re-attach to worker Jobs the previous leader (or this Pod before a
+	// crash) started but whose per-issue lockfile is missing or stale. Runs
+	// before resolveMultiLoop / reconcile / finish so the rest of the tick
+	// sees an accurate picture of which agents are still alive. A failure
+	// here is non-fatal: a transient API hiccup must not block scheduling
+	// (issue #222).
+	if err := r.adoptWorkers(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("adopt workers: %w", err))
+	}
 	// Enforce loop/* label uniqueness before any prompt-level work. An issue
 	// carrying more than one loop/* label is usually ambiguous (trackers have
 	// no mutually-exclusive label groups), so quarantine it to NeedSupervisor.
