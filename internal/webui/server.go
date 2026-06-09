@@ -18,6 +18,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -62,6 +63,11 @@ type Config struct {
 	// before responding 202, so the callback must not block (it is meant to
 	// be a non-blocking "wake the tick loop" channel send).
 	OnWebhook func(loopName string)
+
+	// Metrics is the shared in-memory metrics registry the daemon's tick
+	// worker feeds. nil disables /metrics (the endpoint returns 503) and the
+	// dashboard's Loop health panel.
+	Metrics *metrics.Registry
 }
 
 // Server is the Web UI HTTP handler.
@@ -325,6 +331,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /auth/login/finish", s.handleLoginFinish)
 
 	s.mux.HandleFunc("POST /webhooks/{loop}", s.handleWebhook)
+
+	// /metrics is intentionally unauthenticated: Prometheus scrapers do not
+	// carry session cookies. The operator binds the listener to localhost or
+	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+}
+
+// handleMetrics serves the Prometheus text-format exposition. Returns 503 when
+// the daemon did not wire a registry — that happens with `agentloop serve`
+// pointing at a data dir whose daemon was not built with metrics enabled.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Metrics == nil {
+		http.Error(w, "metrics are not enabled on this server", http.StatusServiceUnavailable)
+		return
+	}
+	s.cfg.Metrics.Handler().ServeHTTP(w, r)
 }
 
 // ServeHTTP implements http.Handler.
@@ -423,7 +445,63 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Summary: total,
 		PerLoop: perLoop,
 		Now:     s.now(),
+		Health:  s.loopHealth(),
 	})
+}
+
+// loopHealth returns a per-loop view of the cumulative-since-start counters
+// used by the dashboard Loop-health panel. Empty when no registry is wired
+// (the template hides the panel in that case).
+func (s *Server) loopHealth() []LoopHealthView {
+	if s.cfg.Metrics == nil {
+		return nil
+	}
+	snaps := s.cfg.Metrics.Snapshot()
+	out := make([]LoopHealthView, 0, len(snaps))
+	for _, snap := range snaps {
+		out = append(out, LoopHealthView{
+			Loop:             snap.Loop,
+			Ticks:            snap.Ticks,
+			Errors:           snap.Errors,
+			Started:          snap.Counters["agentloop_tick_started_total"],
+			FinishedOK:       snap.Counters["agentloop_tick_finished_ok_total"],
+			FinishedFail:     snap.Counters["agentloop_tick_finished_fail_total"],
+			Merged:           snap.Counters["agentloop_tick_merged_total"],
+			RateLimited:      snap.Counters["agentloop_tick_rate_limited_total"],
+			IdleAlerted:      snap.Counters["agentloop_tick_idle_alerted_total"],
+			LastTickEnd:      snap.LastTickEnd,
+			LastTickDuration: snap.LastTickDuration,
+		})
+	}
+	return out
+}
+
+// LoopHealthView is one row in the dashboard Loop-health card. Numbers are
+// cumulative since the daemon started so the dashboard answers "is anything
+// happening at all?" without needing the operator to wire a Prometheus scraper.
+type LoopHealthView struct {
+	Loop             string
+	Ticks            uint64
+	Errors           uint64
+	Started          uint64
+	FinishedOK       uint64
+	FinishedFail     uint64
+	Merged           uint64
+	RateLimited      uint64
+	IdleAlerted      uint64
+	LastTickEnd      time.Time
+	LastTickDuration time.Duration
+}
+
+// DurationDisplay formats the last-tick duration for the dashboard cell.
+func (v LoopHealthView) DurationDisplay() string {
+	if v.LastTickDuration <= 0 {
+		return "—"
+	}
+	if v.LastTickDuration < time.Second {
+		return v.LastTickDuration.Round(time.Millisecond).String()
+	}
+	return v.LastTickDuration.Round(10 * time.Millisecond).String()
 }
 
 type dashboardPage struct {
@@ -437,7 +515,8 @@ type dashboardPage struct {
 	// Now is the wall clock at request time; the dashboard template passes it
 	// into SummaryView.Badge so "stale" is computed against the same instant
 	// the rest of the page sees.
-	Now time.Time
+	Now    time.Time
+	Health []LoopHealthView
 }
 
 type loopPage struct {

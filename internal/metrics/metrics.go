@@ -1,0 +1,312 @@
+// Package metrics exposes agentloop's per-tick counters in Prometheus text
+// exposition format and as an in-memory snapshot the Web UI dashboard renders.
+//
+// The registry is process-local: counters accumulate from the first tick after
+// start and reset to zero on restart. Prometheus scrapers handle the reset
+// transparently via rate() / increase(); persistence would add complexity for
+// no operational gain.
+//
+// Counters mirror the fields of internal/loop's tickStats (every per-tick
+// counter, plus per-prompt input-label counts). The package keeps the field
+// list in one place — the `counters` slice — so adding a new counter is a
+// one-line change here plus the matching field on Snapshot.
+package metrics
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/guettli/agentloop/internal/buildinfo"
+)
+
+// Snapshot is the per-tick delta the loop hands to the registry at the end of
+// each Runner.Run. It mirrors the unexported tickStats fields one-for-one so
+// the metrics package never depends on internal/loop.
+type Snapshot struct {
+	Started                 int
+	FinishedOK              int
+	FinishedFail            int
+	Orphans                 int
+	Hung                    int
+	Quarantined             int
+	AutoCleaned             int
+	CIHeld                  int
+	CIPassed                int
+	CIFailed                int
+	CIRelaunched            int
+	SupervisorNotified      int
+	IssueUpdated            int
+	PRFeedbackRelaunched    int
+	CIWorkflowIssuesCreated int
+	RateLimited             int
+	Waiting                 int
+	IdleAlerted             int
+	Merged                  int
+	MergeConflictFixes      int
+	WaitingForReview        int
+	InfraRetried            int
+	InfraEscalated          int
+
+	// Inputs maps each prompt's InputLabel to the number of issues that were
+	// observed carrying it during the tick.
+	Inputs map[string]int
+}
+
+// counterSpec describes one Prometheus counter exposed by the registry. Keeping
+// the field list in one slice means adding a new counter is one line here plus
+// the matching field on Snapshot.
+type counterSpec struct {
+	name string
+	help string
+	get  func(s Snapshot) int
+}
+
+var counters = []counterSpec{
+	{"agentloop_tick_started_total", "Total number of agent runs started.", func(s Snapshot) int { return s.Started }},
+	{"agentloop_tick_finished_ok_total", "Total number of agent runs that completed successfully.", func(s Snapshot) int { return s.FinishedOK }},
+	{"agentloop_tick_finished_fail_total", "Total number of agent runs that completed with a failure.", func(s Snapshot) int { return s.FinishedFail }},
+	{"agentloop_tick_orphans_total", "Total number of orphan agents detected by reconcile.", func(s Snapshot) int { return s.Orphans }},
+	{"agentloop_tick_hung_total", "Total number of hung agent runs killed by the watchdog.", func(s Snapshot) int { return s.Hung }},
+	{"agentloop_tick_quarantined_total", "Total number of multi-loop-label issues quarantined to NeedSupervisor.", func(s Snapshot) int { return s.Quarantined }},
+	{"agentloop_tick_auto_cleaned_total", "Total number of multi-loop-label issues auto-cleaned in place.", func(s Snapshot) int { return s.AutoCleaned }},
+	{"agentloop_tick_ci_held_total", "Total number of successful runs moved to a prompt's CIGateLabel.", func(s Snapshot) int { return s.CIHeld }},
+	{"agentloop_tick_ci_passed_total", "Total number of CI-gate passes.", func(s Snapshot) int { return s.CIPassed }},
+	{"agentloop_tick_ci_failed_total", "Total number of CI-gate failures.", func(s Snapshot) int { return s.CIFailed }},
+	{"agentloop_tick_ci_relaunched_total", "Total number of agent sessions relaunched after CI-gate failure.", func(s Snapshot) int { return s.CIRelaunched }},
+	{"agentloop_tick_supervisor_notified_total", "Total number of supervisor notifications sent.", func(s Snapshot) int { return s.SupervisorNotified }},
+	{"agentloop_tick_issue_updated_total", "Total number of agent runs resumed because the user updated the issue.", func(s Snapshot) int { return s.IssueUpdated }},
+	{"agentloop_tick_pr_feedback_total", "Total number of agent sessions resumed to address new PR review feedback.", func(s Snapshot) int { return s.PRFeedbackRelaunched }},
+	{"agentloop_tick_ci_workflow_issues_created_total", "Total number of CI-failure tracking issues opened.", func(s Snapshot) int { return s.CIWorkflowIssuesCreated }},
+	{"agentloop_tick_rate_limited_total", "Total number of agent runs that hit the Anthropic quota and parked the loop in cooldown.", func(s Snapshot) int { return s.RateLimited }},
+	{"agentloop_tick_waiting_total", "Total number of input issues skipped because at least one dependency was still open.", func(s Snapshot) int { return s.Waiting }},
+	{"agentloop_tick_idle_alerted_total", "Total number of pushme idle warnings emitted.", func(s Snapshot) int { return s.IdleAlerted }},
+	{"agentloop_tick_merged_total", "Total number of PRs merged by pollAutoMerge.", func(s Snapshot) int { return s.Merged }},
+	{"agentloop_tick_merge_conflict_fixes_total", "Total number of agent sessions resumed to resolve a PR merge conflict.", func(s Snapshot) int { return s.MergeConflictFixes }},
+	{"agentloop_tick_waiting_for_review_total", "Total number of review-mode PRs flagged as ready for human review.", func(s Snapshot) int { return s.WaitingForReview }},
+	{"agentloop_tick_infra_retried_total", "Total number of agent runs re-queued for another dispatch after an infrastructure failure.", func(s Snapshot) int { return s.InfraRetried }},
+	{"agentloop_tick_infra_escalated_total", "Total number of agent runs escalated to NeedSupervisor after the infra retry budget was exhausted.", func(s Snapshot) int { return s.InfraEscalated }},
+}
+
+// loopState carries the cumulative counters for one loop plus the
+// process-level tick stats (count, errors, last finish time and duration).
+type loopState struct {
+	totals   map[string]uint64
+	inputs   map[string]uint64
+	ticks    uint64
+	errors   uint64
+	lastEnd  time.Time
+	lastTook time.Duration
+}
+
+func newLoopState() *loopState {
+	return &loopState{
+		totals: make(map[string]uint64, len(counters)),
+		inputs: make(map[string]uint64),
+	}
+}
+
+// Registry is the in-memory metrics store. It is safe for concurrent use.
+type Registry struct {
+	mu    sync.Mutex
+	loops map[string]*loopState
+}
+
+// NewRegistry returns a fresh Registry.
+func NewRegistry() *Registry {
+	return &Registry{loops: make(map[string]*loopState)}
+}
+
+// RecordTick adds one tick's deltas to the cumulative counters for loopName.
+// finishedAt is the wall-clock time the tick completed; duration is its
+// elapsed time; runErr is the error returned by Runner.Run (nil means the
+// tick succeeded).
+func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Duration, finishedAt time.Time, runErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.loops[loopName]
+	if !ok {
+		st = newLoopState()
+		r.loops[loopName] = st
+	}
+	for _, c := range counters {
+		v := c.get(snap)
+		if v > 0 {
+			st.totals[c.name] += uint64(v)
+		}
+	}
+	for label, v := range snap.Inputs {
+		if v > 0 {
+			st.inputs[label] += uint64(v)
+		}
+	}
+	st.ticks++
+	if runErr != nil {
+		st.errors++
+	}
+	st.lastEnd = finishedAt
+	st.lastTook = duration
+}
+
+// LoopSnapshot is the read-only view of one loop's accumulated metrics. The
+// Web UI's health panel consumes this so it never has to reach into the
+// registry's internals.
+type LoopSnapshot struct {
+	Loop             string
+	Counters         map[string]uint64
+	Inputs           map[string]uint64
+	Ticks            uint64
+	Errors           uint64
+	LastTickEnd      time.Time
+	LastTickDuration time.Duration
+}
+
+// Snapshot returns a stable, sorted slice of per-loop metric snapshots. The
+// maps inside each LoopSnapshot are fresh copies so callers cannot mutate the
+// registry's state.
+func (r *Registry) Snapshot() []LoopSnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	names := make([]string, 0, len(r.loops))
+	for k := range r.loops {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]LoopSnapshot, 0, len(names))
+	for _, name := range names {
+		st := r.loops[name]
+		ls := LoopSnapshot{
+			Loop:             name,
+			Counters:         make(map[string]uint64, len(st.totals)),
+			Inputs:           make(map[string]uint64, len(st.inputs)),
+			Ticks:            st.ticks,
+			Errors:           st.errors,
+			LastTickEnd:      st.lastEnd,
+			LastTickDuration: st.lastTook,
+		}
+		for k, v := range st.totals {
+			ls.Counters[k] = v
+		}
+		for k, v := range st.inputs {
+			ls.Inputs[k] = v
+		}
+		out = append(out, ls)
+	}
+	return out
+}
+
+// Render writes the cumulative metrics in Prometheus text exposition format.
+// The output is stable: counter names are emitted in declaration order, and
+// per-loop label values are sorted alphabetically. The build_info gauge is
+// emitted last so a scraper sees the runtime version of the binary serving
+// the metrics.
+//
+// Render buffers into a strings.Builder so the single write at the end is the
+// only place a writer error can surface — callers can ignore the return when
+// streaming to an http.ResponseWriter (it's already best-effort) or pipe it
+// to an io.Discard-style writer.
+func (r *Registry) Render(w io.Writer) error {
+	snaps := r.Snapshot()
+	var b strings.Builder
+
+	for _, c := range counters {
+		fmt.Fprintf(&b, "# HELP %s %s\n", c.name, c.help)
+		fmt.Fprintf(&b, "# TYPE %s counter\n", c.name)
+		for _, s := range snaps {
+			v := s.Counters[c.name]
+			fmt.Fprintf(&b, "%s{loop=%s} %d\n", c.name, quoteLabel(s.Loop), v)
+		}
+	}
+
+	// Per-prompt input-label counter. One series per (loop, label).
+	b.WriteString("# HELP agentloop_tick_input_total Total number of issues observed carrying a prompt's InputLabel.\n")
+	b.WriteString("# TYPE agentloop_tick_input_total counter\n")
+	for _, s := range snaps {
+		labels := make([]string, 0, len(s.Inputs))
+		for k := range s.Inputs {
+			labels = append(labels, k)
+		}
+		sort.Strings(labels)
+		for _, label := range labels {
+			fmt.Fprintf(&b, "agentloop_tick_input_total{loop=%s,label=%s} %d\n",
+				quoteLabel(s.Loop), quoteLabel(label), s.Inputs[label])
+		}
+	}
+
+	b.WriteString("# HELP agentloop_tick_runs_total Total number of ticks the loop has completed.\n")
+	b.WriteString("# TYPE agentloop_tick_runs_total counter\n")
+	for _, s := range snaps {
+		fmt.Fprintf(&b, "agentloop_tick_runs_total{loop=%s} %d\n", quoteLabel(s.Loop), s.Ticks)
+	}
+
+	b.WriteString("# HELP agentloop_tick_errors_total Total number of ticks that returned a non-nil error.\n")
+	b.WriteString("# TYPE agentloop_tick_errors_total counter\n")
+	for _, s := range snaps {
+		fmt.Fprintf(&b, "agentloop_tick_errors_total{loop=%s} %d\n", quoteLabel(s.Loop), s.Errors)
+	}
+
+	b.WriteString("# HELP agentloop_tick_duration_seconds Wall-clock duration of the most recent tick, in seconds.\n")
+	b.WriteString("# TYPE agentloop_tick_duration_seconds gauge\n")
+	for _, s := range snaps {
+		fmt.Fprintf(&b, "agentloop_tick_duration_seconds{loop=%s} %s\n",
+			quoteLabel(s.Loop), strconv.FormatFloat(s.LastTickDuration.Seconds(), 'f', -1, 64))
+	}
+
+	b.WriteString("# HELP agentloop_tick_last_finish_timestamp_seconds Unix time of the most recent tick completion. Use time() - this to alert on stalled loops.\n")
+	b.WriteString("# TYPE agentloop_tick_last_finish_timestamp_seconds gauge\n")
+	for _, s := range snaps {
+		ts := int64(0)
+		if !s.LastTickEnd.IsZero() {
+			ts = s.LastTickEnd.Unix()
+		}
+		fmt.Fprintf(&b, "agentloop_tick_last_finish_timestamp_seconds{loop=%s} %d\n", quoteLabel(s.Loop), ts)
+	}
+
+	bi := buildinfo.Get()
+	b.WriteString("# HELP agentloop_build_info Build metadata of the running agentloop binary.\n")
+	b.WriteString("# TYPE agentloop_build_info gauge\n")
+	fmt.Fprintf(&b, "agentloop_build_info{version=%s,commit=%s,go_version=%s} 1\n",
+		quoteLabel(bi.Version), quoteLabel(bi.CommitShort), quoteLabel(bi.GoVersion))
+
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// Handler returns an http.Handler that renders the Prometheus exposition.
+// The handler sets the canonical text/plain content type with the exposition
+// format version so scrapers parse it correctly. A write error to the
+// ResponseWriter is intentionally ignored: there is no useful recovery
+// action, and the standard pattern is for the client to retry the scrape.
+func (r *Registry) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_ = r.Render(w)
+	})
+}
+
+// quoteLabel renders a Prometheus label value: enclosed in double quotes with
+// backslash, double-quote and newline escaped.
+func quoteLabel(v string) string {
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}

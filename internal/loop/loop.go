@@ -26,6 +26,7 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/tracker"
 )
@@ -105,6 +106,12 @@ type Runner struct {
 	// nil-method-set deref later in the loop.
 	Dispatcher agent.Dispatcher
 
+	// Metrics receives the per-tick counters at the end of each Run. nil
+	// disables recording — the cron entrypoint and most tests leave it unset.
+	// The daemon shares one Registry across every loop so /metrics serves a
+	// single coherent snapshot.
+	Metrics *metrics.Registry
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
@@ -169,7 +176,7 @@ func (r *Runner) syncBranch(ctx context.Context, dir string) error {
 // otherwise a single unresolvable error would block the whole loop forever. All
 // collected errors are joined and returned, so the caller still learns that
 // something failed (and the overall command exits non-zero).
-func (r *Runner) Run(ctx context.Context) error {
+func (r *Runner) Run(ctx context.Context) (runErr error) {
 	r.stats = newTickStats()
 	// Pre-seed every prompt's InputLabel so the summary line has a stable
 	// shape: it always lists every configured prompt, even when start() never
@@ -178,6 +185,16 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.stats.inputs[p.InputLabel] = 0
 	}
 	defer r.stats.log(r.Loop.Name)
+	// Record per-tick metrics. The named return runErr is bound after the
+	// errors.Join below, so the deferred call sees the tick's final outcome.
+	tickStart := r.now()
+	defer func() {
+		if r.Metrics == nil {
+			return
+		}
+		end := r.now()
+		r.Metrics.RecordTick(r.Loop.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
+	}()
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {

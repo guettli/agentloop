@@ -35,6 +35,51 @@
   </div>
 </div>
 
+{{if .Health}}
+<div class="card mb-4" aria-label="Loop health since process start">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span>Loop health <small class="text-muted">(since process start)</small></span>
+    <a class="small text-muted" href="/metrics" title="Prometheus metrics endpoint">/metrics</a>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-sm mb-0 align-middle">
+      <thead>
+        <tr>
+          <th scope="col">Loop</th>
+          <th scope="col" class="text-end">Ticks</th>
+          <th scope="col" class="text-end">Errors</th>
+          <th scope="col" class="text-end">Started</th>
+          <th scope="col" class="text-end">OK</th>
+          <th scope="col" class="text-end">Fail</th>
+          <th scope="col" class="text-end">Merged</th>
+          <th scope="col" class="text-end">Rate-limited</th>
+          <th scope="col" class="text-end">Idle alerts</th>
+          <th scope="col" class="text-end">Last tick</th>
+          <th scope="col" class="text-end">Took</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Health}}
+        <tr>
+          <td><a href="/loop/{{.Loop}}">{{.Loop}}</a></td>
+          <td class="text-end">{{.Ticks}}</td>
+          <td class="text-end{{if gt .Errors 0}} text-danger{{end}}">{{.Errors}}</td>
+          <td class="text-end">{{.Started}}</td>
+          <td class="text-end">{{.FinishedOK}}</td>
+          <td class="text-end{{if gt .FinishedFail 0}} text-danger{{end}}">{{.FinishedFail}}</td>
+          <td class="text-end">{{.Merged}}</td>
+          <td class="text-end{{if gt .RateLimited 0}} text-warning{{end}}">{{.RateLimited}}</td>
+          <td class="text-end{{if gt .IdleAlerted 0}} text-warning{{end}}">{{.IdleAlerted}}</td>
+          <td class="text-end"><span title="{{utcStamp .LastTickEnd}}">{{relTime .LastTickEnd}}</span></td>
+          <td class="text-end"><span class="text-muted">{{.DurationDisplay}}</span></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+{{end}}
+
 <h2 class="h4">Loops</h2>
 {{if not .Loops}}
   <div class="alert alert-info" role="status">
