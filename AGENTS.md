@@ -4,7 +4,6 @@
 - I prefer explicit code. Avoid fallbacks. Fail if something is missing
 - Use Taskfile
 - Avoid "else", use "return/continue early"
-- Use nix Flake to install needed tools
 - Use package manager of the correspoding language: go.mod, pnpm, ...
 - Commit style: many small commits, one per feature.
 - State must survive a fresh process on every cron tick — persist it under `loops/REPO/issues/NNNN.meta/`, never only in memory.
