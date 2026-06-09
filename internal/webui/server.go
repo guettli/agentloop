@@ -468,6 +468,7 @@ func (s *Server) loopHealth() []LoopHealthView {
 			FinishedFail:     snap.Counters["agentloop_tick_finished_fail_total"],
 			Merged:           snap.Counters["agentloop_tick_merged_total"],
 			RateLimited:      snap.Counters["agentloop_tick_rate_limited_total"],
+			Skipped:          snap.Counters["agentloop_tick_skipped_total"],
 			IdleAlerted:      snap.Counters["agentloop_tick_idle_alerted_total"],
 			LastTickEnd:      snap.LastTickEnd,
 			LastTickDuration: snap.LastTickDuration,
@@ -488,6 +489,7 @@ type LoopHealthView struct {
 	FinishedFail     uint64
 	Merged           uint64
 	RateLimited      uint64
+	Skipped          uint64
 	IdleAlerted      uint64
 	LastTickEnd      time.Time
 	LastTickDuration time.Duration
