@@ -101,6 +101,13 @@ spec:
 # AGENTLOOP_ISSUE_* env vars; the rest (image, securityContext, volumes,
 # envFrom, resources) is passed through verbatim. This is how the leader hands
 # auth to the worker: by referencing the same Secret you give the leader.
+#
+# The `inject-agentloop` init-container copies the `agentloop` binary out of
+# the scheduler image into a shared `emptyDir` the worker container mounts at
+# the same path the scheduler runs from. This means the worker image only
+# needs to carry the agent CLIs it launches (`acpx` and whichever agent CLI
+# `acpx` runs) — a custom `workerImage` does not need to bake `agentloop` in.
+# See KUBERNETES.md "Worker image" for the full requirements.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -115,6 +122,16 @@ data:
         "runAsUser": 1000,
         "fsGroup": 1000
       },
+      "initContainers": [
+        {
+          "name": "inject-agentloop",
+          "image": "ghcr.io/guettli/agentloop:latest",
+          "command": ["sh", "-c", "cp /usr/local/bin/agentloop /agentloop-bin/agentloop"],
+          "volumeMounts": [
+            { "name": "agentloop-bin", "mountPath": "/agentloop-bin" }
+          ]
+        }
+      ],
       "containers": [
         {
           "name": "worker",
@@ -127,16 +144,18 @@ data:
             { "name": "XDG_CACHE_HOME", "value": "/data" }
           ],
           "volumeMounts": [
-            { "name": "loop",      "mountPath": "/loop",            "readOnly": true },
-            { "name": "data",      "mountPath": "/data" },
-            { "name": "home",      "mountPath": "/home/agentloop" }
+            { "name": "loop",          "mountPath": "/loop",                  "readOnly": true },
+            { "name": "data",          "mountPath": "/data" },
+            { "name": "home",          "mountPath": "/home/agentloop" },
+            { "name": "agentloop-bin", "mountPath": "/usr/local/bin/agentloop", "subPath": "agentloop" }
           ]
         }
       ],
       "volumes": [
-        { "name": "loop", "configMap": { "name": "agentloop-loop" } },
-        { "name": "data", "persistentVolumeClaim": { "claimName": "loop-data" } },
-        { "name": "home", "emptyDir": {} }
+        { "name": "loop",          "configMap": { "name": "agentloop-loop" } },
+        { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
+        { "name": "home",          "emptyDir": {} },
+        { "name": "agentloop-bin", "emptyDir": {} }
       ]
     }
 ---

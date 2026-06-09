@@ -239,6 +239,24 @@ the Secret, then `kubectl apply -f`.
 | **RWX** `loop-data` PVC | Shared between scheduler replicas and every worker Job. RWO works only for the single-replica setup. |
 | `PodDisruptionBudget(minAvailable: 1)` | Keep at least one candidate during voluntary disruptions. |
 
+### Worker image
+
+The worker image (`containers[0].image` in the `agentloop-job-template`
+ConfigMap) must already contain the agent CLIs the run launches: `acpx`
+(pinned by `pnpm-lock.yaml`) and whichever agent CLI `acpx` runs (Claude,
+Codex, Gemini, …). The scheduler forks them inside the worker Pod, so they
+need to be on its `PATH`.
+
+The `agentloop` binary itself does **not** need to be baked into the worker
+image. The PodSpec template ships an `inject-agentloop` init-container that
+copies `agentloop` out of the scheduler image into a shared `emptyDir`; the
+worker container mounts that volume at `/usr/local/bin/agentloop` (the path
+the scheduler passes to the worker as `command[0]`). A custom `workerImage`
+— to pin a specific `acpx` version, add tooling or shrink the image —
+therefore only needs to provide the CLIs. The published
+`ghcr.io/guettli/agentloop:latest` image carries both, which is why the
+default manifest works as-is even with the init-container left in place.
+
 ### Auth handover
 
 The leader does not pass tokens through Job env or args (anyone with
