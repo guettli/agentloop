@@ -3303,6 +3303,8 @@ func (d infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFa
 	return d.sf, d.infra, nil
 }
 
+func (infraTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+
 // stageInfraFailure prepares the issue's per-issue state to mimic a worker
 // Pod that never produced output.json: a stale lock and a created run dir
 // with no output.json. The caller installs a stub dispatcher that will tell

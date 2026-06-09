@@ -28,6 +28,14 @@ type Dispatcher interface {
 	// regular agent failure. The loop runner uses this to keep cluster-side
 	// breakage from burning the issue's escalation budget (issue #216).
 	Classify(ctx context.Context, info lock.Info) (sf StartFailure, ok bool, err error)
+	// Adopt enumerates the live agent runs the dispatcher knows about,
+	// keyed by issue number. The loop runner calls it at the start of every
+	// tick so a freshly-elected leader Pod can re-attach to worker Jobs the
+	// previous leader started — by rewriting any missing or stale per-issue
+	// lockfile to point at the live worker — instead of treating them as
+	// dead and escalating the issue to NeedSupervisor (issue #222). An empty
+	// map (or a nil one) means the dispatcher has no live runs to adopt.
+	Adopt(ctx context.Context) (map[int]lock.Info, error)
 }
 
 // StartFailure summarises an infrastructure-side run failure detected by
