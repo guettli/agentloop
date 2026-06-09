@@ -1001,10 +1001,13 @@ token additionally needs push scope (`repo` / `write_repository` / equivalent); 
 enough for prompts that only plan or comment. A user-written merge-style prompt that rebases and
 force-pushes the PR branch needs the same push scope.
 
-The **agent** (the one named in `acpx-config`) authenticates with its own credentials, mounted
-into the worker Pod as a `Secret` (see [KUBERNETES.md](KUBERNETES.md)). agentloop does not manage
-these — log the agent in once and capture the resulting credentials file into a Secret so every
-worker Pod inherits the same login.
+The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
+the agent CLI under the invoking user's `$HOME` (the exact path depends on the agent — Claude keeps
+an OAuth token at `$HOME/.claude/.credentials.json` that it refreshes in place). agentloop does not
+manage these. In the Kubernetes setup `$HOME` lives on the `loop-data` PVC so the credential
+persists across Pod restarts and is shared with every worker Pod; see
+[KUBERNETES.md § Agent authentication](KUBERNETES.md#agent-authentication) for which account is in
+use, how to re-authenticate, and the personal-vs-work-account caveat.
 
 Run agentloop as a long-lived process inside the cluster: `agentloop daemon` for the
 webhook-receiving HTTP server + tick loop, or `agentloop scheduler` for a pure leader-election
