@@ -67,10 +67,14 @@ type JobStatus struct {
 
 // JobCondition is one entry from JobStatus.Conditions. The two upstream Types
 // we care about are "Complete" (Succeeded) and "Failed" — either signals the
-// Job is done.
+// Job is done. Reason and Message are populated on Failed conditions
+// (e.g. reason="DeadlineExceeded") and let the dispatcher classify an infra
+// failure (Pod never ran) vs an agent failure (Pod ran and exited non-zero).
 type JobCondition struct {
-	Type   string `json:"type"`
-	Status string `json:"status"`
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // Done reports whether the Job has finished (succeeded or failed). A Job that
@@ -142,6 +146,95 @@ func (c *Client) DeleteJob(ctx context.Context, namespace, name string) error {
 		return err
 	}
 	return nil
+}
+
+// Pod is the (small) subset of v1.Pod the dispatcher reads to classify a
+// finished Job's worker as an infra failure or an agent failure. We only
+// need the status — name and reason at the Pod level plus the per-container
+// state — so we don't model the full PodSpec here.
+type Pod struct {
+	Metadata ObjectMeta `json:"metadata"`
+	Status   PodStatus  `json:"status,omitempty"`
+}
+
+// PodStatus is the (small) subset of v1.PodStatus we read.
+type PodStatus struct {
+	Phase                 string            `json:"phase,omitempty"`
+	Reason                string            `json:"reason,omitempty"`
+	Message               string            `json:"message,omitempty"`
+	Conditions            []PodCondition    `json:"conditions,omitempty"`
+	ContainerStatuses     []ContainerStatus `json:"containerStatuses,omitempty"`
+	InitContainerStatuses []ContainerStatus `json:"initContainerStatuses,omitempty"`
+}
+
+// PodCondition is one entry from PodStatus.Conditions. The two we care about
+// are PodScheduled (status=False, reason=Unschedulable) and Initialized
+// (status=False), both signals of a Pod that never reached the agent.
+type PodCondition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// ContainerStatus is the (small) subset of v1.ContainerStatus we read: the
+// state discriminator tells us whether the container ever reached Running or
+// Terminated (the agent ran) or is stuck in Waiting (infra failure).
+type ContainerStatus struct {
+	Name  string         `json:"name,omitempty"`
+	State ContainerState `json:"state,omitempty"`
+	Ready bool           `json:"ready,omitempty"`
+}
+
+// ContainerState mirrors the upstream discriminated union: at most one of
+// Waiting/Running/Terminated is set.
+type ContainerState struct {
+	Waiting    *ContainerStateWaiting    `json:"waiting,omitempty"`
+	Running    *ContainerStateRunning    `json:"running,omitempty"`
+	Terminated *ContainerStateTerminated `json:"terminated,omitempty"`
+}
+
+// ContainerStateWaiting carries the reason a container is stuck before its
+// first run — e.g. ImagePullBackOff, ErrImagePull, CreateContainerConfigError.
+type ContainerStateWaiting struct {
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// ContainerStateRunning is present once the container's main process has
+// started. The dispatcher treats this as "the agent ran".
+type ContainerStateRunning struct {
+	StartedAt string `json:"startedAt,omitempty"`
+}
+
+// ContainerStateTerminated is present once the container's main process has
+// exited. The dispatcher treats this as "the agent ran" regardless of the
+// exit code.
+type ContainerStateTerminated struct {
+	ExitCode int    `json:"exitCode"`
+	Reason   string `json:"reason,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+// podList is the (small) subset of v1.PodList we decode.
+type podList struct {
+	Items []Pod `json:"items"`
+}
+
+// ListPodsForJob returns the Pods labelled with job-name=<jobName> in the
+// namespace. The leader uses this to inspect a finished worker Pod's
+// container state and classify the failure mode (infra vs agent).
+func (c *Client) ListPodsForJob(ctx context.Context, namespace, jobName string) ([]Pod, error) {
+	if namespace == "" {
+		namespace = c.Namespace
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=job-name=%s",
+		namespace, jobName)
+	var out podList
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Items, nil
 }
 
 // SafeJobName builds a Kubernetes-conformant name from a prefix and one or

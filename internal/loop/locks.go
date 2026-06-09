@@ -26,6 +26,20 @@ const sessionKey = "session"
 // cleanup on terminal transitions.
 const restartsKey = "restarts"
 
+// infraRetriesKey is the per-issue meta key counting how many times the loop
+// runner has re-dispatched the worker after an infrastructure-side failure
+// (the Pod never reached the agent — ImagePullBackOff, FailedMount, Job
+// DeadlineExceeded before the container started, Evicted, Unschedulable).
+// Separate from restartsKey so a flapping cluster does not consume the
+// agent-retry budget (issue #216). Reset by cleanup on terminal transitions.
+const infraRetriesKey = "infra-retries"
+
+// infraNextAttemptKey is the per-issue meta key storing the RFC3339 timestamp
+// of the earliest time the next infra retry may be dispatched (exponential
+// backoff). start() skips InputLabel issues whose timestamp is in the future.
+// Reset by cleanup on terminal transitions.
+const infraNextAttemptKey = "infra-next-attempt"
+
 // ciFixAttemptsKey is the per-issue meta key counting how many times the
 // acpx session has been resumed to fix a CI failure on the open PR. Separate
 // from restartsKey (process crashes) so the two budgets do not interfere.

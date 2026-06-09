@@ -246,6 +246,170 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 	return live
 }
 
+// Classify inspects the worker Job + its Pod to decide whether a finished run
+// that produced no output failed before the agent could run (infra failure) or
+// after (agent failure). Only the first case is reported as an infra failure;
+// the second falls through to the existing agent-retry path. Returning
+// (StartFailure{}, false, nil) is a safe "I don't know" — the caller treats it
+// as an agent failure.
+//
+// The signals we look at, in order, are:
+//
+//  1. The Pod's first container[0] state — Running or Terminated means the
+//     agent started (whether or not it succeeded), so this is NOT an infra
+//     failure.
+//  2. container[0].state.Waiting.Reason ∈ {ImagePullBackOff, ErrImagePull,
+//     CreateContainerConfigError, CreateContainerError, RegistryUnavailable}
+//     — the container never started for a workload-config reason. Infra.
+//  3. PodScheduled=False, reason=Unschedulable — the scheduler could not place
+//     the Pod (out of resources, taint mismatch). Infra.
+//  4. Phase=Failed, reason=Evicted — the kubelet evicted the Pod before/while
+//     it ran. Infra (and re-creating the Job is likely to land on another
+//     node).
+//  5. The Pod has any InitContainer status with state.Waiting set to a known
+//     mount-error reason — historically Kubernetes does not name the init
+//     container Waiting; FailedMount surfaces only as Pod-level Events. We
+//     check the Pod message for "FailedMount"/"MountVolume" as a fallback.
+//  6. The Job is Failed with reason="DeadlineExceeded" AND no Pod ever had a
+//     container reach Running/Terminated — the deadline expired while the
+//     Pod was still pending. Infra. A DeadlineExceeded with a container that
+//     did reach Running is the agent running too long, which is NOT infra.
+//  7. Otherwise the Job's Pod was deleted or torn down before we could read
+//     it (TTL too low, or the operator cleaned up) — we cannot classify, so
+//     return (_,false,nil).
+func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.StartFailure, bool, error) {
+	if info.Match == "" {
+		return agent.StartFailure{}, false, nil
+	}
+	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, info.Match)
+	if err != nil && !IsNotFound(err) {
+		return agent.StartFailure{}, false, err
+	}
+
+	// Pick the Pod with the most recent state we can read. There is at most
+	// one because backoffLimit=0, but be defensive and accept any.
+	var pod *Pod
+	if len(pods) > 0 {
+		pod = &pods[0]
+	}
+
+	if pod != nil {
+		// Container[0] is the worker. If it ever reached Running or
+		// Terminated, the agent started — not an infra failure.
+		if started, sf := classifyContainerState(pod); started {
+			return sf, false, nil
+		} else if sf.Reason != "" {
+			return sf, true, nil
+		}
+
+		// Pod-level conditions: Unschedulable (PodScheduled=False).
+		for _, c := range pod.Status.Conditions {
+			if c.Type == "PodScheduled" && c.Status == "False" {
+				return agent.StartFailure{
+					Reason:  firstNonEmpty(c.Reason, "Unschedulable"),
+					Message: firstNonEmpty(c.Message, "Pod could not be scheduled."),
+				}, true, nil
+			}
+		}
+
+		// Pod-level Failed/Evicted.
+		if strings.EqualFold(pod.Status.Phase, "Failed") {
+			reason := pod.Status.Reason
+			if reason == "" {
+				reason = "PodFailed"
+			}
+			return agent.StartFailure{
+				Reason:  reason,
+				Message: firstNonEmpty(pod.Status.Message, "Pod failed before the agent could run."),
+			}, true, nil
+		}
+
+		// Init-container or volume-mount failures often surface in the
+		// Pod-level message (the kubelet records "MountVolume.SetUp failed
+		// for volume ...").
+		if msg := pod.Status.Message; msg != "" {
+			if strings.Contains(msg, "MountVolume") || strings.Contains(msg, "FailedMount") {
+				return agent.StartFailure{Reason: "FailedMount", Message: msg}, true, nil
+			}
+		}
+	}
+
+	// No (usable) Pod, fall back to Job-level conditions. The Pod may have
+	// been GC'd between Job completion and our query; the Job condition is
+	// the strongest signal we still have.
+	job, err := d.Client.GetJob(ctx, d.Namespace, info.Match)
+	if err != nil {
+		if IsNotFound(err) {
+			return agent.StartFailure{}, false, nil
+		}
+		return agent.StartFailure{}, false, err
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Type != "Failed" || c.Status != "True" {
+			continue
+		}
+		switch c.Reason {
+		case "DeadlineExceeded":
+			// If a Pod is still around and its container reached Running or
+			// Terminated, classifyContainerState above would have returned
+			// agentStarted=true. We only get here when no such Pod was
+			// observed, so the deadline expired before the agent ran.
+			return agent.StartFailure{
+				Reason:  "DeadlineExceeded",
+				Message: firstNonEmpty(c.Message, "Job exceeded its activeDeadlineSeconds before the worker started."),
+			}, true, nil
+		case "BackoffLimitExceeded":
+			// backoffLimit=0 in our Jobs, so this fires on the very first
+			// Pod failure. With no Pod available we cannot tell whether
+			// the container ran — be conservative and treat as infra so
+			// the issue is retried rather than escalated.
+			return agent.StartFailure{
+				Reason:  "BackoffLimitExceeded",
+				Message: firstNonEmpty(c.Message, "Worker Pod failed and the Job's backoff limit was exceeded."),
+			}, true, nil
+		}
+	}
+	return agent.StartFailure{}, false, nil
+}
+
+// classifyContainerState inspects pod.Status.ContainerStatuses[0] and reports
+// whether the worker container ever reached Running/Terminated (agentStarted)
+// and, when it has not, what waiting-reason we should surface as the infra
+// failure. The returned StartFailure has Reason="" when no infra signal is
+// detected; the caller then falls back to Pod- and Job-level checks.
+func classifyContainerState(pod *Pod) (agentStarted bool, sf agent.StartFailure) {
+	if pod == nil || len(pod.Status.ContainerStatuses) == 0 {
+		return false, agent.StartFailure{}
+	}
+	c := pod.Status.ContainerStatuses[0]
+	if c.State.Running != nil || c.State.Terminated != nil {
+		return true, agent.StartFailure{}
+	}
+	if c.State.Waiting == nil {
+		return false, agent.StartFailure{}
+	}
+	switch c.State.Waiting.Reason {
+	case "ImagePullBackOff", "ErrImagePull", "RegistryUnavailable":
+		return false, agent.StartFailure{
+			Reason:  c.State.Waiting.Reason,
+			Message: firstNonEmpty(c.State.Waiting.Message, "Worker container image could not be pulled."),
+		}
+	case "CreateContainerConfigError", "CreateContainerError", "InvalidImageName":
+		return false, agent.StartFailure{
+			Reason:  c.State.Waiting.Reason,
+			Message: firstNonEmpty(c.State.Waiting.Message, "Worker container could not be created."),
+		}
+	}
+	return false, agent.StartFailure{}
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
 func (d *JobDispatcher) now() time.Time {
 	if d.Now != nil {
 		return d.Now()

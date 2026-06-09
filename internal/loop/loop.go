@@ -830,11 +830,20 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	res, err := agent.ReadResult(runDir)
 	if err != nil {
-		// No output.json at all: the worker process died before writing any
-		// result (Job DeadlineExceeded, Pod failed to start, OOM). That is a
-		// transient infrastructure failure, so retry against the same acpx
-		// session before escalating — the same as a crashed run.
+		// No output.json at all: the worker died before writing any result.
+		// Classify the failure: if the worker Pod never reached the agent
+		// (Job DeadlineExceeded before start, ImagePullBackOff, FailedMount,
+		// Evicted, Unschedulable) the loop runner re-dispatches with backoff
+		// against its own infra-retry budget instead of consuming the agent
+		// restart budget and escalating to NeedSupervisor (issue #216).
+		// Otherwise — agent ran and died, or classifier had no signal — fall
+		// through to the existing transient-retry path.
 		writeRunStats(runDir, agent.Result{}, false, r.now())
+		if sf, infra, classifyErr := r.classifyStartFailure(ctx, issue); classifyErr != nil {
+			log.Printf("issue %d: classify start failure: %v", issue.Number, classifyErr)
+		} else if infra {
+			return r.handleInfraFailure(ctx, p, issue, sf)
+		}
 		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
 		return r.retryOrFail(ctx, p, issue, base)
 	}
@@ -1253,6 +1262,111 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	return r.fail(ctx, issue, r.retryDeclinedNote(issue.Number, p, base))
 }
 
+// classifyStartFailure asks the dispatcher whether the missing-output failure
+// on issue.Number was infrastructure-side (worker Pod never reached the agent).
+// Returns (sf, true, nil) on an infra failure; (_, false, nil) when the
+// dispatcher has no infra signal (e.g. agent ran and died, or a lockless tick).
+// A classifier error is returned to the caller, which logs it and falls
+// through to the existing agent-retry path — better to occasionally treat an
+// infra failure as agent-side than to silently loop on a buggy classifier.
+func (r *Runner) classifyStartFailure(ctx context.Context, issue forges.Issue) (agent.StartFailure, bool, error) {
+	info, ok, err := lock.Read(r.lockPath(issue.Number))
+	if err != nil || !ok {
+		return agent.StartFailure{}, false, err
+	}
+	sf, infra, err := r.dispatcher().Classify(ctx, info)
+	if err != nil {
+		return agent.StartFailure{}, false, err
+	}
+	if !infra || sf.AgentStarted {
+		return agent.StartFailure{}, false, nil
+	}
+	return sf, true, nil
+}
+
+// handleInfraFailure routes one infrastructure-side run failure: bump the
+// per-issue infra counter, schedule an exponential backoff, and either move
+// the issue back to InputLabel for re-dispatch on a later tick, or — when the
+// infra-retry budget is exhausted — escalate to NeedSupervisor with a clear
+// "infra failure" diagnostic note (issue #216). The agent-restart counter is
+// NOT touched; an infra failure must not deplete the agent's retry budget.
+func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure) error {
+	n := issue.Number
+	st := r.store(n)
+	count, _ := readCounter(st, infraRetriesKey)
+
+	// Release the lock unconditionally: the worker Pod is gone (or never ran),
+	// so the held lock would otherwise wedge eligibility on this issue.
+	_ = lock.Release(r.lockPath(n))
+
+	if p.MaxInfraRetries <= 0 || count >= p.MaxInfraRetries {
+		r.stats.infraEscalated++
+		note := fmt.Sprintf(
+			"agentloop: worker Pod failed to start (%s): %s\n\n"+
+				"This is an infrastructure failure (the agent never ran). The infra retry "+
+				"budget is exhausted (%d/%d) so the issue is being escalated.",
+			sf.Reason, sf.Message, count, p.MaxInfraRetries)
+		return r.fail(ctx, issue, note)
+	}
+
+	next := count + 1
+	delay := infraBackoff(next)
+	resumeAt := r.now().Add(delay)
+	if err := st.Set(infraRetriesKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	if err := st.Set(infraNextAttemptKey, resumeAt.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	// The agent never ran, so any session/prompt bookkeeping from this attempt
+	// is now stale — clear it so the next tick re-dispatches fresh. The
+	// per-issue clone is left in place: ensureClone is idempotent and we'd
+	// re-create it on the next start anyway. The agent restart counter is NOT
+	// reset — its budget belongs to agent-side failures only.
+	_ = st.Delete(promptKey)
+	_ = st.Delete(sessionKey)
+
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: worker Pod failed to start (%s): %s\n\n"+
+			"This is an infrastructure failure (the agent never ran). "+
+			"Retrying after %s (attempt %d/%d).",
+		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	r.stats.infraRetried++
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
+	return nil
+}
+
+// infraBackoff returns the delay before the n-th infra retry attempt:
+// exponential with a 30s base, capped at 30 minutes. The cap keeps a
+// chronically flaky cluster from sitting on an issue indefinitely while
+// still spacing retries far enough apart that a transient ImagePullBackOff
+// has time to resolve.
+func infraBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	base := 30 * time.Second
+	max := 30 * time.Minute
+	// attempt-1 because the first retry should wait the base interval.
+	shift := uint(attempt - 1)
+	if shift > 30 { // guard against overflow on absurd attempt counts
+		return max
+	}
+	d := base << shift
+	if d <= 0 || d > max {
+		return max
+	}
+	return d
+}
+
 // retryDeclinedNote appends to base the reason maybeRestart declined to relaunch
 // the run. It examines the same per-issue state maybeRestart consulted, so the
 // note names the actual reason (legacy run with no session, restart disabled,
@@ -1325,6 +1439,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(promptKey)
 	_ = r.store(n).Delete(sessionKey)
 	_ = r.store(n).Delete(restartsKey)
+	_ = r.store(n).Delete(infraRetriesKey)
+	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = deleteSnapshot(r.metaDir(n))
@@ -1962,6 +2078,14 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 	if r.now().Before(until) {
 		return false, nil
 	}
+	// Honour the per-issue infra-retry backoff window: an issue that just hit
+	// an infrastructure failure must wait until infraNextAttemptKey before
+	// start() re-dispatches it (issue #216).
+	if next, ok, err := r.infraNextAttempt(issue.Number); err != nil {
+		return false, err
+	} else if ok && r.now().Before(next) {
+		return false, nil
+	}
 	_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 	if err != nil {
 		return false, err
@@ -1970,6 +2094,22 @@ func (r *Runner) eligible(issue forges.Issue) (bool, error) {
 		return false, nil // an agent is already active for this issue
 	}
 	return r.store(issue.Number).RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+}
+
+// infraNextAttempt returns the persisted "earliest next retry" timestamp for
+// the issue, if one is recorded. ok=false when no backoff is in effect (the
+// key is absent or unparseable). A corrupt timestamp is treated as "no
+// backoff" so a bad meta file cannot wedge an issue forever.
+func (r *Runner) infraNextAttempt(n int) (time.Time, bool, error) {
+	v, ok, err := r.store(n).Get(infraNextAttemptKey)
+	if err != nil || !ok || v == "" {
+		return time.Time{}, false, err
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return time.Time{}, false, nil
+	}
+	return t, true, nil
 }
 
 func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
