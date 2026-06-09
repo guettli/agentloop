@@ -247,6 +247,30 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	}
 }
 
+func TestOverlayWorkerCommandPreservesImagePullSecrets(t *testing.T) {
+	// imagePullSecrets is the operator's way to make a private worker image
+	// pullable (issue #219). The dispatcher must not strip the field during
+	// its command/env overlay.
+	template := PodSpec{
+		"serviceAccountName": "agentloop",
+		"imagePullSecrets":   []any{map[string]any{"name": "ghcr-pull"}},
+		"containers": []any{
+			map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"},
+		},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+	})
+	refs, ok := out["imagePullSecrets"].([]any)
+	if !ok || len(refs) != 1 {
+		t.Fatalf("imagePullSecrets dropped by overlay: %v", out["imagePullSecrets"])
+	}
+	first, _ := refs[0].(map[string]any)
+	if first["name"] != "ghcr-pull" {
+		t.Errorf("imagePullSecrets entry mangled: %v", first)
+	}
+}
+
 func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "a"}},

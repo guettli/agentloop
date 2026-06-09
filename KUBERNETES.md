@@ -238,6 +238,7 @@ the Secret, then `kubectl apply -f`.
 | `agentloop-job-template` `ConfigMap` | PodSpec used for every worker Job. |
 | **RWX** `loop-data` PVC | Shared between scheduler replicas and every worker Job. RWO works only for the single-replica setup. |
 | `PodDisruptionBudget(minAvailable: 1)` | Keep at least one candidate during voluntary disruptions. |
+| `Secret` (`kubernetes.io/dockerconfigjson`), optional | Required only when the worker image is on a private registry — see "Private worker images" below. |
 
 ### Worker image
 
@@ -281,6 +282,63 @@ The agentloop binary itself acts as the git credential helper (see README
 "Clone lifecycle"), so a worker Pod running the same image at the same path
 resolves push credentials transparently.
 
+### Private worker images
+
+The default worker image (`ghcr.io/guettli/agentloop:latest`) is public, so a
+plain `kubectl apply` works without registry credentials. A per-repo worker
+image — set via `workerImage:` in `loop/<name>/config.yaml` or by replacing
+`containers[0].image` in the `agentloop-job-template` ConfigMap — is often
+private, in which case the kubelet returns `ImagePullBackOff` until a matching
+pull secret is reachable from the worker Pod.
+
+Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
+or the registry's equivalent read-only role:
+
+```bash
+kubectl -n agentloop create secret docker-registry ghcr-pull \
+  --docker-server=ghcr.io \
+  --docker-username="$GHCR_USERNAME" \
+  --docker-password="$GHCR_TOKEN"
+```
+
+Then attach it at one of two scopes:
+
+* **Worker PodSpec only** (recommended). Add `imagePullSecrets` inside the
+  PodSpec JSON in the `agentloop-job-template` ConfigMap so it covers only the
+  worker Pods — the scheduler image stays unaffected:
+
+  ```jsonc
+  "serviceAccountName": "agentloop",
+  "imagePullSecrets": [{ "name": "ghcr-pull" }],
+  "containers": [ /* ... */ ]
+  ```
+
+  The dispatcher passes the PodSpec through verbatim (see
+  `internal/k8s/dispatcher.go`), so the field is forwarded onto every Job it
+  creates without further code changes.
+
+* **ServiceAccount** (cluster-wide). Add `imagePullSecrets` to the `agentloop`
+  ServiceAccount instead. Kubernetes then propagates the field onto every Pod
+  the SA backs, which covers both the scheduler Deployment and the worker
+  Jobs:
+
+  ```yaml
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: agentloop
+    namespace: agentloop
+  imagePullSecrets:
+    - name: ghcr-pull
+  ```
+
+  Pick this scope when the scheduler image is also private — otherwise the
+  PodSpec scope keeps the credential surface smaller.
+
+The ready-to-apply manifest at
+[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) carries both
+attach points as commented-out fields; uncomment the one you want.
+
 ### Operational notes for HA mode
 
 * **Replicas.** The recommended setup runs two replicas: a leader and a
@@ -313,6 +371,11 @@ three that bite most often:
   describe pod <worker>` shows the missing object in the events; cross-check
   every `configMap:` and `secret:` name in the template against
   `kubectl -n agentloop get configmap,secret`.
+* **Worker Pod stuck in `ImagePullBackOff`.** The worker image is on a
+  private registry but no matching pull secret is attached to the worker
+  PodSpec or the `agentloop` ServiceAccount. See "Private worker images"
+  above for the `kubectl create secret docker-registry` + `imagePullSecrets`
+  wiring.
 * **Job `DeadlineExceeded` with no agent output.** Either the Pod never
   reached the agent (image pull failure, volume mount failure, init container
   crash) or the agent started and hung. `kubectl -n agentloop describe pod
