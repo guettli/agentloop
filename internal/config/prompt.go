@@ -67,6 +67,14 @@ const DefaultMaxInfraRetries = 5
 // retry entirely (a single failure goes straight to NeedSupervisor).
 const DefaultMaxCIFixes = 3
 
+// DefaultCIPendingTimeout bounds how long the CI gate may keep an issue in
+// CIGateLabel while CI on the PR keeps reporting pending (workflow
+// misconfigured, runner stuck, required check never queued). When exceeded,
+// pollCIGateOne escalates the issue to NeedSupervisor instead of waiting
+// indefinitely. Only consulted when CIGateLabel is set. Zero disables the
+// watchdog (today's "wait forever" behaviour).
+const DefaultCIPendingTimeout = 30 * time.Minute
+
 // DefaultMaxIssueUpdates caps how many times the loop runner may resume the
 // same acpx session to react to an issue update (title/body/allowlisted
 // comment changed between the agent's start and its finish). Zero disables
@@ -164,6 +172,16 @@ type Prompt struct {
 	// DefaultMaxCIFixes. Zero disables CI-fix retry entirely.
 	MaxCIFixes int
 
+	// CIPendingTimeout bounds how long the CI gate may keep an issue parked
+	// in CIGateLabel while CI on the PR keeps reporting pending. When the
+	// continuous pending streak exceeds this duration, pollCIGateOne
+	// escalates the issue to NeedSupervisor so a misconfigured workflow or
+	// a never-queued required check stops silently stalling the loop. Only
+	// consulted when CIGateLabel is set. Defaults to
+	// DefaultCIPendingTimeout. Zero disables the watchdog — the loop then
+	// waits indefinitely for CI to report.
+	CIPendingTimeout time.Duration
+
 	// MaxIssueUpdates caps how many times the loop runner may resume the
 	// same acpx session to react to a user updating the issue
 	// (title/body/allowlisted comment changed between the agent's start
@@ -244,6 +262,7 @@ type frontMatter struct {
 	MaxInfraRetries       *int              `yaml:"maxInfraRetries"`
 	CIGateLabel           string            `yaml:"ciGateLabel"`
 	MaxCIFixes            *int              `yaml:"maxCIFixes"`
+	CIPendingTimeout      *string           `yaml:"ciPendingTimeout"`
 	MaxIssueUpdates       *int              `yaml:"maxIssueUpdates"`
 	MaxPRFeedback         *int              `yaml:"maxPRFeedback"`
 	CIPassLabel           string            `yaml:"ciPassLabel"`
@@ -295,6 +314,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		MaxInfraRetries:       DefaultMaxInfraRetries,
 		CIGateLabel:           fm.CIGateLabel,
 		MaxCIFixes:            DefaultMaxCIFixes,
+		CIPendingTimeout:      DefaultCIPendingTimeout,
 		MaxIssueUpdates:       DefaultMaxIssueUpdates,
 		MaxPRFeedback:         DefaultMaxPRFeedback,
 		CIPassLabel:           fm.CIPassLabel,
@@ -335,6 +355,16 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.MaxCIFixes != nil {
 		p.MaxCIFixes = *fm.MaxCIFixes
+	}
+	if fm.CIPendingTimeout != nil {
+		d, err := time.ParseDuration(*fm.CIPendingTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s ciPendingTimeout: %w", pathLabel, err)
+		}
+		if d > 0 && p.CIGateLabel == "" {
+			return nil, fmt.Errorf("invalid %s: ciPendingTimeout %s requires ciGateLabel to be set", pathLabel, d)
+		}
+		p.CIPendingTimeout = d
 	}
 	if fm.MaxIssueUpdates != nil {
 		p.MaxIssueUpdates = *fm.MaxIssueUpdates
@@ -383,6 +413,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxCIFixes < 0 {
 		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)
+	}
+	if p.CIPendingTimeout < 0 {
+		return fmt.Errorf("ciPendingTimeout must be >= 0, got %s", p.CIPendingTimeout)
 	}
 	if p.MaxIssueUpdates < 0 {
 		return fmt.Errorf("maxIssueUpdates must be >= 0, got %d", p.MaxIssueUpdates)
