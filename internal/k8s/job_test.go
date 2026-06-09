@@ -138,6 +138,115 @@ func TestOverlayWorkerCommandOverridesImage(t *testing.T) {
 	}
 }
 
+func TestOverlayDevcontainerWorker(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name":  "worker",
+				"image": "ghcr.io/guettli/sharedinbox-dev:latest",
+				"env": []any{
+					map[string]any{"name": "HOME", "value": "/home/agentloop"},
+					map[string]any{"name": "XDG_CACHE_HOME", "value": "/data"},
+				},
+			},
+		},
+	}
+	issue := agent.Issue{Number: 42, Title: "boom", URL: "https://x/issues/42"}
+	spec := agent.StartSpec{
+		Session:    "agentloop-acme-issue-42",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: "/data/agentloop/acme/issues/42.meta/run-1/prompt.md",
+		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
+		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
+	}
+	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest",
+		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+
+	if c0["image"] != "ghcr.io/coder/envbuilder:1.3.0" {
+		t.Errorf("image = %v, want envbuilder", c0["image"])
+	}
+	// envbuilder is the entrypoint: command/args must be cleared.
+	if _, ok := c0["command"]; ok {
+		t.Errorf("command should be unset in devcontainer mode, got %v", c0["command"])
+	}
+	if _, ok := c0["args"]; ok {
+		t.Errorf("args should be unset in devcontainer mode, got %v", c0["args"])
+	}
+	// Build needs root.
+	sc, _ := c0["securityContext"].(map[string]any)
+	if sc["runAsUser"] != int64(0) {
+		t.Errorf("worker should run as root for the build, got %v", sc["runAsUser"])
+	}
+
+	env := map[string]string{}
+	for _, e := range c0["env"].([]any) {
+		m := e.(map[string]any)
+		env[m["name"].(string)] = m["value"].(string)
+	}
+	if env["ENVBUILDER_WORKSPACE_FOLDER"] != spec.CloneDir {
+		t.Errorf("ENVBUILDER_WORKSPACE_FOLDER = %q, want %q", env["ENVBUILDER_WORKSPACE_FOLDER"], spec.CloneDir)
+	}
+	if env["ENVBUILDER_INIT_COMMAND"] != "/bin/sh" {
+		t.Errorf("ENVBUILDER_INIT_COMMAND = %q", env["ENVBUILDER_INIT_COMMAND"])
+	}
+	if env["ENVBUILDER_FALLBACK_IMAGE"] != "ghcr.io/guettli/sharedinbox-dev:latest" {
+		t.Errorf("ENVBUILDER_FALLBACK_IMAGE = %q", env["ENVBUILDER_FALLBACK_IMAGE"])
+	}
+	// HOME must be restored (envbuilder overrides it) and the worker exec'd.
+	script := env["ENVBUILDER_INIT_SCRIPT"]
+	for _, want := range []string{
+		"export HOME='/home/agentloop';",
+		"exec '/agentloop-bin/agentloop' 'run-issue' '--issue' '42'",
+		"'--session' 'agentloop-acme-issue-42'",
+		"'--clone-dir' '/data/agentloop/acme/issues/42'",
+		"'--acpx-config' '/data/agentloop/acme/issues/42.meta/run-1/acpx-config'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("init script missing %q in:\n%s", want, script)
+		}
+	}
+	// Operator env (XDG) must be preserved.
+	if env["XDG_CACHE_HOME"] != "/data" {
+		t.Errorf("XDG_CACHE_HOME should be preserved, got %q", env["XDG_CACHE_HOME"])
+	}
+	// The per-issue env vars are still added.
+	if env["AGENTLOOP_ISSUE_NUMBER"] != "42" {
+		t.Errorf("AGENTLOOP_ISSUE_NUMBER = %q", env["AGENTLOOP_ISSUE_NUMBER"])
+	}
+}
+
+func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker"}},
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		})
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	for _, e := range c0["env"].([]any) {
+		m := e.(map[string]any)
+		if m["name"] == "ENVBUILDER_FALLBACK_IMAGE" {
+			t.Errorf("no fallback image set, ENVBUILDER_FALLBACK_IMAGE should be absent")
+		}
+	}
+	// No HOME in template → init script must not export an empty HOME.
+	var script string
+	for _, e := range c0["env"].([]any) {
+		m := e.(map[string]any)
+		if m["name"] == "ENVBUILDER_INIT_SCRIPT" {
+			script = m["value"].(string)
+		}
+	}
+	if strings.Contains(script, "export HOME") {
+		t.Errorf("init script should not export HOME when template has none: %s", script)
+	}
+}
+
 func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "a"}},

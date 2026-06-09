@@ -86,7 +86,18 @@ type Config struct {
 	// per loop lets each repo run in its own environment without every loop
 	// sharing one hardcoded image. Ignored outside Kubernetes (the local
 	// dispatcher forks acpx in the leader process).
+	//
+	// When Devcontainer is true, WorkerImage instead becomes the envbuilder
+	// fallback image (used when the repo has no .devcontainer/devcontainer.json).
 	WorkerImage string
+
+	// Devcontainer turns on devcontainer worker mode: the per-issue worker Pod
+	// is built from the repo's .devcontainer/devcontainer.json by coder/envbuilder
+	// (in-cluster, daemonless) instead of running a fixed image. The agentloop
+	// binary is still injected via the init-container, and the agent CLIs come
+	// from the repo's chosen base image or an agentloop devcontainer Feature.
+	// Ignored outside Kubernetes.
+	Devcontainer bool
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
@@ -105,6 +116,7 @@ type configYAML struct {
 	WebhookSecret        string   `yaml:"webhookSecret"`
 	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
 	WorkerImage          string   `yaml:"workerImage"`
+	Devcontainer         *bool    `yaml:"devcontainer"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -135,6 +147,9 @@ func Load(path string) (*Config, error) {
 		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
 		IdleAlertWindow:      DefaultIdleAlertWindow,
 		WorkerImage:          y.WorkerImage,
+	}
+	if y.Devcontainer != nil {
+		c.Devcontainer = *y.Devcontainer
 	}
 	if y.DefaultPrompts != nil {
 		c.DefaultPrompts = *y.DefaultPrompts

@@ -75,6 +75,35 @@ usernames: [guettli]
 	}
 }
 
+func TestDevcontainerParsed(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+devcontainer: true
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.Devcontainer {
+		t.Errorf("Devcontainer = false, want true")
+	}
+}
+
+func TestDevcontainerDefaultsFalse(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Devcontainer {
+		t.Errorf("Devcontainer should default false")
+	}
+}
+
 func TestHeadBranchDefault(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop
