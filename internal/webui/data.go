@@ -28,6 +28,16 @@ import (
 // MetaSuffix mirrors internal/loop's NNNN.meta naming.
 const MetaSuffix = ".meta"
 
+// DefaultRunPageSize is how many runs the issue detail page renders on first
+// paint. Issues that have been retried many times produce a long scroll
+// otherwise (see #141), so older runs are kept one click away.
+const DefaultRunPageSize = 5
+
+// MaxRunPageSize bounds how many runs a single /runs partial request may
+// return, so a hand-crafted URL cannot make the server read an unbounded
+// number of run directories.
+const MaxRunPageSize = 50
+
 // LoopView is one loops/REPO-NAME directory as the UI sees it.
 type LoopView struct {
 	Name    string
@@ -74,18 +84,28 @@ type IssueView struct {
 	HasSession bool
 }
 
-// IssueDetail extends IssueView with the full list of runs (for the per-issue
-// page).
+// IssueDetail extends IssueView with a windowed list of runs (for the
+// per-issue page). Runs is bounded by DefaultRunPageSize so the first paint
+// stays fast even for issues with dozens of retries; TotalRuns carries the
+// unbounded count so the template can offer a "show older runs" button.
 type IssueDetail struct {
 	IssueView
-	Runs []RunView
+	Runs      []RunView
+	TotalRuns int
 }
 
 // RunView is one run-XXXX/ directory.
 type RunView struct {
-	Name   string
-	Start  time.Time
-	Result *agent.Result
+	Name     string
+	ID       string // CSS-safe variant of Name, used as the accordion collapse id
+	Start    time.Time
+	Result   *agent.Result
+	LoopName string
+	IssueNum int
+	// Expanded is set on the run that should render with its accordion body
+	// already open. The server only sets this on the latest run of the initial
+	// page render; lazily-loaded older batches all stay collapsed.
+	Expanded bool
 }
 
 // RunDetail is one run-XXXX/ directory with its parsed transcript and the
@@ -449,7 +469,10 @@ func (d *Data) IssueNumbers(loopName string) ([]int, error) {
 	return nums, nil
 }
 
-// Issue returns the detailed view of one issue including every run.
+// Issue returns the detailed view of one issue. Only the first
+// DefaultRunPageSize most recent runs are materialised — the rest are
+// reachable via IssueRuns through the "show older runs" affordance — so the
+// page paints quickly even when an issue has been retried many times.
 func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, error) {
 	l, err := d.FindLoop(loopName)
 	if err != nil {
@@ -466,22 +489,88 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 	if err != nil {
 		return nil, err
 	}
-	store := meta.New(metaDir)
-	starts, err := store.RunStarts()
+	runs, total, err := d.runsWindow(loopName, number, metaDir, 0, DefaultRunPageSize)
 	if err != nil {
 		return nil, err
 	}
+	if len(runs) > 0 {
+		runs[0].Expanded = true
+	}
+	return &IssueDetail{IssueView: base, Runs: runs, TotalRuns: total}, nil
+}
+
+// IssueRuns returns the slice of runs starting at offset (newest-first),
+// bounded by limit. The total count is returned alongside so callers know
+// whether more runs remain after this batch. limit is clamped to
+// MaxRunPageSize so a hand-crafted URL cannot force an unbounded read.
+func (d *Data) IssueRuns(loopName string, number, offset, limit int) ([]RunView, int, error) {
+	if _, err := d.FindLoop(loopName); err != nil {
+		return nil, 0, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, 0, fs.ErrNotExist
+		}
+		return nil, 0, err
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = DefaultRunPageSize
+	}
+	if limit > MaxRunPageSize {
+		limit = MaxRunPageSize
+	}
+	return d.runsWindow(loopName, number, metaDir, offset, limit)
+}
+
+// runsWindow lists every run directory under metaDir, sorts the start times
+// newest-first, then materialises only the runs at [offset, offset+limit).
+// The total count is the unbounded length of the underlying list. Listing run
+// dir names is one ReadDir; the per-run agent.ReadResult is only paid for the
+// runs that will actually render.
+func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset, limit int) ([]RunView, int, error) {
+	store := meta.New(metaDir)
+	starts, err := store.RunStarts()
+	if err != nil {
+		return nil, 0, err
+	}
 	sort.Slice(starts, func(i, j int) bool { return starts[i].After(starts[j]) })
-	runs := make([]RunView, 0, len(starts))
-	for _, t := range starts {
+	total := len(starts)
+	if offset >= total {
+		return nil, total, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	runs := make([]RunView, 0, end-offset)
+	for _, t := range starts[offset:end] {
 		runDir := filepath.Join(metaDir, runDirName(t))
 		var res *agent.Result
 		if r, err := agent.ReadResult(runDir); err == nil {
 			res = &r
 		}
-		runs = append(runs, RunView{Name: filepath.Base(runDir), Start: t, Result: res})
+		name := filepath.Base(runDir)
+		runs = append(runs, RunView{
+			Name:     name,
+			ID:       runDirID(name),
+			Start:    t,
+			Result:   res,
+			LoopName: loopName,
+			IssueNum: issueNum,
+		})
 	}
-	return &IssueDetail{IssueView: base, Runs: runs}, nil
+	return runs, total, nil
+}
+
+// runDirID returns a CSS-safe id derived from a run directory name. The raw
+// name carries a dot (the fractional-seconds separator) which Bootstrap's
+// collapse data-bs-target cannot select reliably, so we strip it.
+func runDirID(name string) string {
+	return strings.ReplaceAll(name, ".", "")
 }
 
 func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Time) (IssueView, error) {

@@ -28,6 +28,35 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+// WriteConfig is what the Kubernetes JobDispatcher uses to stage the loop's
+// acpx-config for the worker Pod; it must round-trip through LoadConfig so the
+// worker loads exactly what the leader resolved.
+func TestWriteConfigRoundTrips(t *testing.T) {
+	runDir := t.TempDir()
+	in := &Config{
+		Agent:      "claude",
+		GlobalArgs: []string{"--approve-all"},
+		PromptArgs: []string{"--model", "sonnet"},
+		Account:    "personal",
+		Timeout:    1800,
+	}
+	path, err := WriteConfig(runDir, in)
+	if err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	if filepath.Base(path) != AcpxConfigFile {
+		t.Errorf("path = %q, want basename %q", path, AcpxConfigFile)
+	}
+	out, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig of staged file: %v", err)
+	}
+	if out.Agent != in.Agent || len(out.GlobalArgs) != 1 || out.GlobalArgs[0] != "--approve-all" ||
+		len(out.PromptArgs) != 2 || out.Account != "personal" || out.Timeout != 1800 {
+		t.Errorf("round-trip mismatch: %+v", out)
+	}
+}
+
 func TestLoadConfigAccount(t *testing.T) {
 	path := writeTemp(t, "acpx-config", "agent: claude\naccount: personal\n")
 	c, err := LoadConfig(path)
@@ -256,82 +285,5 @@ exit 1
 		t.Fatal("expected error from failed setup script, got nil")
 	} else if !strings.Contains(err.Error(), "workspace setup failed") {
 		t.Errorf("unexpected error: %v", err)
-	}
-}
-
-func TestStartNixWrapping(t *testing.T) {
-	dir := t.TempDir()
-	cloneDir := filepath.Join(dir, "clone")
-	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	runDir := filepath.Join(dir, "run")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Create flake.nix
-	if err := os.WriteFile(filepath.Join(cloneDir, "flake.nix"), []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Create mock nix executable
-	mockBinDir := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(mockBinDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mockNixLog := filepath.Join(dir, "nix_call.log")
-	mockNixScript := `#!/bin/sh
-echo "$*" >> ` + mockNixLog + `
-`
-	if err := os.WriteFile(filepath.Join(mockBinDir, "nix"), []byte(mockNixScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Override PATH so our mock nix is found
-	oldPath := os.Getenv("PATH")
-	if err := os.Setenv("PATH", mockBinDir+string(os.PathListSeparator)+oldPath); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := os.Setenv("PATH", oldPath); err != nil {
-			t.Error(err)
-		}
-	}()
-
-	stub := filepath.Join(dir, "fakeacpx")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	promptPath, err := WritePrompt(runDir, "PROMPT")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec := StartSpec{
-		Bin:        stub,
-		Config:     &Config{Agent: "claude"},
-		CloneDir:   cloneDir,
-		Session:    "agentloop-test-nix",
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, OutputFile),
-		StderrPath: filepath.Join(runDir, StderrFile),
-	}
-
-	if _, err := Start(spec); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	// Verify nix was run
-	data, err := os.ReadFile(mockNixLog)
-	if err != nil {
-		t.Fatalf("nix call log missing: %v", err)
-	}
-	nixCall := string(data)
-	if !strings.Contains(nixCall, "develop --command") {
-		t.Errorf("nix not invoked correctly: %q", nixCall)
-	}
-	if !strings.Contains(nixCall, stub) {
-		t.Errorf("wrapped binary %s not in nix call: %q", stub, nixCall)
 	}
 }

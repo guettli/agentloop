@@ -26,26 +26,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -m 0755 /nix && chown node:node /nix
 RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
 
 # Enable corepack as root first
 RUN corepack enable
 
-# Configure Nix globally (disabled sandbox filtering for QEMU + enabled flakes)
-RUN mkdir -p /etc/nix && ( \
-    echo "filter-syscalls = false" && \
-    echo "experimental-features = nix-command flakes" \
-    ) > /etc/nix/nix.conf
-
 USER node
 ENV USER=node
-RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
 
 WORKDIR /agentloop
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY --from=build /out/agentloop /usr/local/bin/agentloop
-ENV PATH=/home/node/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/agentloop/node_modules/.bin:$PATH
+ENV PATH=/agentloop/node_modules/.bin:$PATH
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["agentloop"]

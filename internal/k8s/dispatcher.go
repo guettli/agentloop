@@ -120,7 +120,18 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		fmt.Sprintf("issue-%d", issue.Number),
 		filepath.Base(filepath.Dir(spec.PromptPath)))
 
-	podSpec := overlayWorkerCommand(d.Template, d.AgentloopBinary, issue, spec)
+	// Stage the loop's acpx-config next to the rendered prompt on the shared
+	// volume so the worker can load it with --acpx-config. The worker Pod does
+	// not have the loop config tree mounted, so without this it cannot locate
+	// the acpx-config (the --loop fallback only works in the leader). See
+	// run-issue: "the worker reads the acpx-config that the leader copied
+	// alongside the prompt".
+	acpxConfigPath, err := agent.WriteConfig(filepath.Dir(spec.PromptPath), spec.Config)
+	if err != nil {
+		return lock.Info{}, fmt.Errorf("k8s: stage acpx-config for worker: %w", err)
+	}
+
+	podSpec := overlayWorkerCommand(d.Template, d.AgentloopBinary, acpxConfigPath, issue, spec)
 	timeoutSecs := int64(spec.Config.Timeout)
 	if timeoutSecs <= 0 {
 		timeoutSecs = 1800
@@ -209,7 +220,7 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 // Everything else (image, volumes, securityContext, resources, env_from,
 // imagePullSecrets, …) is left untouched so the operator's PodSpec is the
 // source of truth.
-func overlayWorkerCommand(base PodSpec, binary string, issue agent.Issue, spec agent.StartSpec) PodSpec {
+func overlayWorkerCommand(base PodSpec, binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -229,7 +240,7 @@ func overlayWorkerCommand(base PodSpec, binary string, issue agent.Issue, spec a
 		return clone
 	}
 	c0["command"] = []string{binary}
-	c0["args"] = []string{
+	args := []string{
 		"run-issue",
 		"--issue", strconv.Itoa(issue.Number),
 		"--session", spec.Session,
@@ -238,6 +249,10 @@ func overlayWorkerCommand(base PodSpec, binary string, issue agent.Issue, spec a
 		"--output", spec.OutputPath,
 		"--stderr", spec.StderrPath,
 	}
+	if acpxConfigPath != "" {
+		args = append(args, "--acpx-config", acpxConfigPath)
+	}
+	c0["args"] = args
 	envs, _ := c0["env"].([]any)
 	envs = append(envs,
 		map[string]any{"name": "AGENTLOOP_ISSUE_NUMBER", "value": strconv.Itoa(issue.Number)},
