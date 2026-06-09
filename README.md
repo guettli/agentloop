@@ -58,6 +58,13 @@ loop/REPO-NAME/config.yaml:
   when no agent has been started across this loop for at least the window, a
   brief notification fans out through `supervisorNotifyURLs`. On by default;
   set to `0` to disable. See "Idle alert (pushme)" below.
+- `workerImage` (string, optional, Kubernetes only). Overrides the per-issue
+  worker Pod image for this loop instead of the cluster-wide job-template image.
+  See "Per-repo worker environments" in `KUBERNETES.md`.
+- `devcontainer` (bool, default `false`, Kubernetes only). Builds the worker Pod
+  from the repo's `.devcontainer/devcontainer.json` via `coder/envbuilder`.
+  When set, `workerImage` becomes the envbuilder fallback image. See
+  "Per-repo worker environments" in `KUBERNETES.md`.
 
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
