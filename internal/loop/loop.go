@@ -481,9 +481,15 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 }
 
 // resolveMultiLoopOne decides what to do with a single multi-labelled issue.
-// If after dropping OutputLabels at most one loop/* label remains, the
-// conflict is auto-resolved (the OutputLabels were stale leftovers). Otherwise
-// the issue is quarantined to NeedSupervisor.
+// If after dropping OutputLabels at most one loop/* label remains the conflict
+// is normally auto-resolved (the OutputLabels were stale leftovers). When the
+// forge exposes a label timeline (Tracker.ListIssueLabelEvents) we additionally
+// confirm the live label is newer than the OutputLabel before dropping it:
+// otherwise the OutputLabel is the freshly-set marker and the issue is
+// quarantined to NeedSupervisor instead, so a fresh OutputLabel is never
+// clobbered by a stale InputLabel sitting alongside it. Forges that do not
+// expose timing (ErrLabelTimingUnsupported) fall back to the established
+// drop-stale-OutputLabels behaviour.
 func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, outputs map[string]bool) error {
 	var keep, stale []string
 	for _, l := range loopLabels(issue) {
@@ -497,8 +503,82 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		r.stats.quarantined++
 		return r.quarantineOne(ctx, issue)
 	}
+	stale, err := r.filterFreshlySetOutputs(ctx, issue, keep, stale)
+	if err != nil {
+		return err
+	}
+	if stale == nil {
+		// All putative stale labels are actually fresh markers (newer than
+		// the live label): quarantine instead of clobbering them.
+		r.stats.quarantined++
+		return r.quarantineOne(ctx, issue)
+	}
 	r.stats.autoCleaned++
 	return r.dropStaleOutputs(ctx, issue, stale)
+}
+
+// filterFreshlySetOutputs consults the label timeline and decides which
+// putative-stale OutputLabels are actually safe to drop. Returns:
+//   - the original stale slice when no timeline data is needed (no stale
+//     labels, or no single live label to compare against) or the forge does
+//     not expose per-label timestamps (ErrLabelTimingUnsupported);
+//   - the original stale slice when the timeline confirms every stale label
+//     was applied strictly before the surviving live label — the normal
+//     "stale OutputLabel" case;
+//   - nil when the timeline shows at least one OutputLabel was applied
+//     at-or-after the live label — the "freshly-set OutputLabel" case that
+//     must NOT be clobbered (caller quarantines instead);
+//   - the underlying error for any other timeline failure, so the tick
+//     surfaces the problem and retries on the next iteration rather than
+//     silently dropping a fresh marker.
+func (r *Runner) filterFreshlySetOutputs(ctx context.Context, issue forges.Issue, keep, stale []string) ([]string, error) {
+	if len(stale) == 0 || len(keep) != 1 {
+		return stale, nil
+	}
+	events, err := r.Tracker.ListIssueLabelEvents(ctx, issue.Number)
+	if err != nil {
+		if errors.Is(err, tracker.ErrLabelTimingUnsupported) {
+			return stale, nil
+		}
+		return nil, fmt.Errorf("list label events for issue %d: %w", issue.Number, err)
+	}
+	keepAt, ok := latestLabeledAt(events, keep[0])
+	if !ok {
+		// No labeled event recorded for the live label — without an anchor
+		// we cannot prove anything, so fall back to the pre-timing behaviour.
+		return stale, nil
+	}
+	for _, s := range stale {
+		staleAt, ok := latestLabeledAt(events, s)
+		if !ok {
+			continue
+		}
+		if !staleAt.Before(keepAt) {
+			return nil, nil
+		}
+	}
+	return stale, nil
+}
+
+// latestLabeledAt returns the timestamp of the most recent "labeled" event for
+// name. Returns (_, false) when no such event exists in events. "unlabeled"
+// events are ignored: the issue presently carries the label, so what matters
+// is when it was most recently re-applied.
+func latestLabeledAt(events []tracker.LabelEvent, name string) (time.Time, bool) {
+	var (
+		latest time.Time
+		ok     bool
+	)
+	for _, e := range events {
+		if e.Action != tracker.LabelActionLabeled || e.Name != name {
+			continue
+		}
+		if !ok || e.CreatedAt.After(latest) {
+			latest = e.CreatedAt
+			ok = true
+		}
+	}
+	return latest, ok
 }
 
 // dropStaleOutputs rewrites the issue's labels to remove the named stale
