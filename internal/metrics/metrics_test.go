@@ -38,6 +38,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		WaitingForReview:        21,
 		InfraRetried:            22,
 		InfraEscalated:          23,
+		Skipped:                 24,
 	}
 	r := NewRegistry()
 	r.RecordTick("alpha", snap, 500*time.Millisecond, time.Unix(1700000000, 0), nil)
@@ -70,6 +71,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		"agentloop_tick_waiting_for_review_total":         21,
 		"agentloop_tick_infra_retried_total":              22,
 		"agentloop_tick_infra_escalated_total":            23,
+		"agentloop_tick_skipped_total":                    24,
 	}
 	if len(want) != len(counters) {
 		t.Fatalf("registry has %d counters but test maps %d — keep them in sync", len(counters), len(want))
