@@ -82,6 +82,14 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return r.closeMergedIssue(ctx, issue, detail)
 	}
 
+	// Mirror the issue's auto-merge opt-in onto the open PR so the marker is
+	// visible and canonical on the PR itself, not only inferred from the issue
+	// at merge time. Runs for every open PR (even while CI is pending) and is
+	// idempotent.
+	if err := r.syncAutoMergeLabel(ctx, p, issue, detail); err != nil {
+		return err
+	}
+
 	status, err := r.Tracker.GetCIStatus(ctx, found.Head, found.HeadSHA)
 	if err != nil {
 		return err
@@ -364,6 +372,30 @@ func (r *Runner) clearWaitingForReview(ctx context.Context, p *config.Prompt, de
 	if err := r.Tracker.SetPRLabels(ctx, detail.Number, next); err != nil {
 		return fmt.Errorf("clear %q on PR #%d: %w", p.WaitingForReviewLabel, detail.Number, err)
 	}
+	return nil
+}
+
+// syncAutoMergeLabel mirrors the issue's AutoMergeLabel onto its PR so the
+// opt-in marker becomes visible and canonical on the PR itself, rather than
+// only being inferred from the originating issue at merge time. An operator who
+// labels the issue "automerge" once, up front, gets that label carried onto the
+// eventual code PR — which is also what a human sees in the PR list. Idempotent:
+// a PR that already carries the label, or an issue that does not, is left alone
+// with no API write. detail.Labels is updated in place so the rest of this
+// tick's merge decision sees the freshly-synced label.
+func (r *Runner) syncAutoMergeLabel(ctx context.Context, p *config.Prompt, issue forges.Issue, detail *tracker.PRDetail) error {
+	if p.AutoMergeLabel == "" || !hasLabel(issue, p.AutoMergeLabel) {
+		return nil
+	}
+	if containsString(detail.Labels, p.AutoMergeLabel) {
+		return nil
+	}
+	next := append([]string(nil), detail.Labels...)
+	next = append(next, p.AutoMergeLabel)
+	if err := r.Tracker.SetPRLabels(ctx, detail.Number, next); err != nil {
+		return fmt.Errorf("sync %q onto PR #%d: %w", p.AutoMergeLabel, detail.Number, err)
+	}
+	detail.Labels = next
 	return nil
 }
 
