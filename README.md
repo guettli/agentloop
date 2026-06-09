@@ -611,6 +611,13 @@ is not picked up again. This is the terminal state.
 Re-run: to run an issue again, an allowlisted user moves it back to the InputLabel (`loop/plan`).
 That is the only intended re-trigger.
 
+**Expect a few minutes of lag before the agent starts.** agentloop discovers labelled issues
+through the forge's labelled-issue search (on GitHub, the Search API), whose index updates with a
+delay — a fresh `loop/*` label has been observed to take ~10–12 minutes to become visible. This is
+normal; watch for the InProcessLabel (e.g. `loop/<prompt>-in-process`) to appear on the issue once
+the agent starts. Wiring up webhooks (see "Webhooks: skip the wait between ticks") avoids the lag,
+because the `labeled` event wakes the tick directly instead of waiting for the search index.
+
 These label names are the recommended default; they are configurable per prompt.
 
 ## Example: `plan` and `code` prompts

@@ -168,21 +168,6 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
-func (s StartSpec) hasFlake() bool {
-	_, err := os.Stat(filepath.Join(s.CloneDir, "flake.nix"))
-	return err == nil
-}
-
-func (s StartSpec) wrapCommand(bin string, args []string) (string, []string) {
-	if s.hasFlake() {
-		var nixArgs []string
-		nixArgs = append(nixArgs, "develop", "--command", bin)
-		nixArgs = append(nixArgs, args...)
-		return "nix", nixArgs
-	}
-	return bin, args
-}
-
 // Run executes one acpx invocation in the foreground and blocks until it
 // finishes. It is the launch path used by the per-issue worker Pod under
 // Kubernetes (the worker process IS the agent's parent and exits when acpx
@@ -220,8 +205,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		return err
 	}
 	defer func() { _ = errf.Close() }()
-	runBin, runArgs := spec.wrapCommand(bin, spec.args())
-	cmd := exec.CommandContext(ctx, runBin, runArgs...)
+	cmd := exec.CommandContext(ctx, bin, spec.args()...)
 	cmd.Dir = spec.CloneDir
 	cmd.Stdin = stdin
 	cmd.Stdout = out
@@ -253,16 +237,7 @@ func Start(spec StartSpec) (int, error) {
 	// Run workspace setup script if present
 	setupScript := "agentloop-setup.bash"
 	if _, err := os.Stat(filepath.Join(spec.CloneDir, setupScript)); err == nil {
-		var runBin string
-		var runArgs []string
-		if spec.hasFlake() {
-			runBin = "nix"
-			runArgs = []string{"develop", "--command", "bash", "./" + setupScript}
-		} else {
-			runBin = "bash"
-			runArgs = []string{"./" + setupScript}
-		}
-		cmd := exec.Command(runBin, runArgs...)
+		cmd := exec.Command("bash", "./"+setupScript)
 		cmd.Dir = spec.CloneDir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return 0, fmt.Errorf("workspace setup failed: %w: %s", err, out)
@@ -291,8 +266,7 @@ func Start(spec StartSpec) (int, error) {
 	}
 	defer func() { _ = errf.Close() }()
 
-	runBin, runArgs := spec.wrapCommand(bin, spec.args())
-	cmd := exec.Command(runBin, runArgs...)
+	cmd := exec.Command(bin, spec.args()...)
 	cmd.Dir = spec.CloneDir
 	cmd.Stdin = stdin
 	cmd.Stdout = out
@@ -316,8 +290,7 @@ func Start(spec StartSpec) (int, error) {
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
 func ensureSession(bin string, spec StartSpec) error {
-	runBin, runArgs := spec.wrapCommand(bin, spec.ensureSessionArgs())
-	cmd := exec.Command(runBin, runArgs...)
+	cmd := exec.Command(bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
@@ -329,6 +302,29 @@ func ensureSession(bin string, spec StartSpec) error {
 func WritePrompt(runDir, content string) (string, error) {
 	path := filepath.Join(runDir, PromptFile)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// AcpxConfigFile is the acpx-config filename staged in a run directory for the
+// Kubernetes worker Pod to load via --acpx-config.
+const AcpxConfigFile = "acpx-config"
+
+// WriteConfig marshals c to runDir/AcpxConfigFile and returns its path.
+//
+// The Kubernetes JobDispatcher stages the loop's acpx-config next to the
+// rendered prompt on the shared volume so the worker Pod can load it directly
+// with --acpx-config. The worker does not have the loop config tree mounted, so
+// it cannot re-derive the acpx-config path from --loop the way the local
+// (in-leader) dispatch can.
+func WriteConfig(runDir string, c *Config) (string, error) {
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(runDir, AcpxConfigFile)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return "", err
 	}
 	return path, nil

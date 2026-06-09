@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +78,7 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
-	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", issue, spec)
+	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
 	containers, _ := out["containers"].([]any)
 	if len(containers) != 1 {
 		t.Fatalf("containers = %d, want 1", len(containers))
@@ -88,7 +90,11 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 	}
 	args, _ := c0["args"].([]string)
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"run-issue", "--issue 42", "--session agentloop-acme-issue-42", "--prompt " + spec.PromptPath} {
+	for _, want := range []string{
+		"run-issue", "--issue 42", "--session agentloop-acme-issue-42",
+		"--prompt " + spec.PromptPath,
+		"--acpx-config /data/agentloop/acme/issues/42.meta/run-1/acpx-config",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("args missing %q in %q", want, joined)
 		}
@@ -108,7 +114,7 @@ func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "a"}},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	})
 	// Mutating the output should not touch the source template.
@@ -157,13 +163,14 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 		PollInterval: time.Second,
 		liveCache:    newLiveCache(),
 	}
+	runDir := t.TempDir()
 	spec := agent.StartSpec{
 		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
 		Session:    "agentloop-acme-issue-42",
 		CloneDir:   "/data/agentloop/acme/issues/42",
-		PromptPath: "/data/agentloop/acme/issues/42.meta/run-1/prompt.md",
-		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
-		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
 	}
 	info, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec)
 	if err != nil {
@@ -171,6 +178,13 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	}
 	if createCount != 1 {
 		t.Fatalf("expected 1 CreateJob call, got %d", createCount)
+	}
+	// Start must stage the acpx-config next to the prompt for the worker.
+	staged := filepath.Join(runDir, "acpx-config")
+	if data, err := os.ReadFile(staged); err != nil {
+		t.Errorf("acpx-config not staged for worker: %v", err)
+	} else if !strings.Contains(string(data), "agent: claude") {
+		t.Errorf("staged acpx-config missing agent field: %s", data)
 	}
 	if info.Match == "" {
 		t.Fatal("Start returned an info with empty Match")

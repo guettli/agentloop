@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -26,6 +28,7 @@ func newDaemonCmd() *cobra.Command {
 		rpID, rpName     string
 		origins          string
 		interval         time.Duration
+		jobTemplate      string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -113,6 +116,23 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
+			var factory dispatcherFactory
+			if k8s.InCluster() {
+				client, err := k8s.NewInClusterClient()
+				if err != nil {
+					return fmt.Errorf("daemon: %w", err)
+				}
+				factory, err = schedulerDispatcherFactory(ctx, client, schedulerOpts{
+					LoopDir:     loopDir,
+					DataDir:     resolvedData,
+					Interval:    interval,
+					JobTemplate: jobTemplate,
+				})
+				if err != nil {
+					return err
+				}
+			}
+
 			// Tick worker
 			go func() {
 				for {
@@ -121,7 +141,18 @@ func newDaemonCmd() *cobra.Command {
 						return
 					case <-tickChan:
 						log.Printf("daemon: starting agent loop tick")
-						if err := runAll(ctx, loopDir, resolvedData); err != nil {
+						var err error
+						if k8s.InCluster() {
+							err = tickOnce(ctx, schedulerOpts{
+								LoopDir:     loopDir,
+								DataDir:     resolvedData,
+								Interval:    interval,
+								JobTemplate: jobTemplate,
+							}, factory)
+						} else {
+							err = runAll(ctx, loopDir, resolvedData)
+						}
+						if err != nil {
 							log.Printf("daemon: agent loop tick error: %v", err)
 						} else {
 							log.Printf("daemon: agent loop tick completed successfully")
@@ -151,5 +182,6 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
+	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template (in-cluster only)")
 	return cmd
 }
