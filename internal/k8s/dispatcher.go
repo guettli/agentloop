@@ -49,6 +49,13 @@ type JobDispatcher struct {
 	// runs.
 	AgentloopBinary string
 
+	// WorkerImage, when non-empty, overrides container[0].image in the
+	// operator's template for this loop's worker Pods. Empty means "keep the
+	// template's image" (the cluster-wide default). This is how a loop runs in
+	// its own per-repo environment without every loop sharing one hardcoded
+	// image in the Job-template ConfigMap.
+	WorkerImage string
+
 	// PollInterval bounds how often Live polls the API server. The default
 	// (3s) keeps watchStartup snappy without hammering the API.
 	PollInterval time.Duration
@@ -65,7 +72,7 @@ type JobDispatcher struct {
 // NewJobDispatcher wires a JobDispatcher with the operator-supplied template.
 // The template is fetched once at scheduler startup so a misconfigured
 // ConfigMap fails fast rather than on first dispatch.
-func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary string) (*JobDispatcher, error) {
+func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, templateConfigMap, agentloopBinary, workerImage string) (*JobDispatcher, error) {
 	tmpl, err := loadJobTemplate(ctx, client, namespace, templateConfigMap)
 	if err != nil {
 		return nil, fmt.Errorf("k8s: load job template %s/%s: %w", namespace, templateConfigMap, err)
@@ -76,6 +83,7 @@ func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, 
 		LoopName:        loopName,
 		Template:        tmpl,
 		AgentloopBinary: agentloopBinary,
+		WorkerImage:     workerImage,
 		PollInterval:    3 * time.Second,
 		liveCache:       newLiveCache(),
 	}, nil
@@ -131,7 +139,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, fmt.Errorf("k8s: stage acpx-config for worker: %w", err)
 	}
 
-	podSpec := overlayWorkerCommand(d.Template, d.AgentloopBinary, acpxConfigPath, issue, spec)
+	podSpec := overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
 	timeoutSecs := int64(spec.Config.Timeout)
 	if timeoutSecs <= 0 {
 		timeoutSecs = 1800
@@ -221,10 +229,11 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 
 // overlayWorkerCommand returns a copy of base with the first container's
 // command + args set to "agentloop run-issue …" and the per-issue env added.
-// Everything else (image, volumes, securityContext, resources, env_from,
-// imagePullSecrets, …) is left untouched so the operator's PodSpec is the
-// source of truth.
-func overlayWorkerCommand(base PodSpec, binary, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
+// When workerImage is non-empty it also replaces container[0].image (the
+// per-loop override); otherwise the template's image is kept. Everything else
+// (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
+// untouched so the operator's PodSpec is the source of truth.
+func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -242,6 +251,9 @@ func overlayWorkerCommand(base PodSpec, binary, acpxConfigPath string, issue age
 	c0, _ := containers[0].(map[string]any)
 	if c0 == nil {
 		return clone
+	}
+	if workerImage != "" {
+		c0["image"] = workerImage
 	}
 	c0["command"] = []string{binary}
 	args := []string{
