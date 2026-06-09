@@ -572,6 +572,49 @@ relying on a new deployment — and after any re-auth — run the inspection
 one-liner above and confirm the email and subscription tier match the
 account you mean to use.
 
+### Routing through OpenRouter
+
+The interactive Claude Max login described above is one auth path; an
+API-key path is the alternative. [OpenRouter](https://openrouter.ai)
+exposes an Anthropic-compatible and an OpenAI-compatible endpoint, so the
+existing `claude` and `codex` agents work against it unchanged — only the
+environment changes. The key lives in a `Secret`, not on the PVC, because
+an API key is static (no refresh-in-place semantics like a Claude Max
+OAuth token).
+
+Create the Secret on the cluster:
+
+```sh
+kubectl -n agentloop create secret generic openrouter \
+  --from-literal=ANTHROPIC_AUTH_TOKEN=sk-or-v1-...
+# or, for the codex agent path:
+kubectl -n agentloop create secret generic openrouter \
+  --from-literal=OPENAI_API_KEY=sk-or-v1-...
+```
+
+Reference it on the **worker** Pod template (the per-issue Job that runs
+`acpx`, not the leader Pod), adding the base URL as a plain env entry:
+
+```yaml
+env:
+  - { name: ANTHROPIC_BASE_URL, value: "https://openrouter.ai/api/v1" }
+envFrom:
+  - secretRef: { name: openrouter }
+```
+
+The dispatcher preserves the template's `env` and `envFrom` lists
+(`internal/k8s/dispatcher.go`), so no agentloop change is required. Pick
+the OpenRouter model slug via `promptArgs: [--model, <slug>]` in the
+loop's `acpx-config`; see [README § Routing through OpenRouter](README.md#routing-through-openrouter)
+for the agent-specific recipes and the slug-family caveat. Set
+`account: openrouter` in `acpx-config` so the per-comment footer makes
+the routing visible without grepping logs.
+
+The `home` PVC is still useful when the OpenRouter path coexists with a
+Claude Max login (e.g. one loop on each), but it is not required by the
+OpenRouter path on its own — the agent CLI reads the API key from env on
+every run and never writes credential state to disk.
+
 ## Operational notes
 
 - **Replicas.** Each replica joins a Lease-based leader election, so it is
