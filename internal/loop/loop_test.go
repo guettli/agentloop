@@ -115,6 +115,13 @@ type fakeTracker struct {
 	// merged. CloseIssue also flips the issue's stored State to "closed".
 	closed []int
 
+	// closedPRs records every PR number passed to ClosePR, in call order,
+	// so tests can assert reconcilePlanPRs retires stale plan PRs.
+	// ClosePR also drops the PR from prsByNumber and prsByPrefix so a
+	// subsequent ListPRsByLabel / FindPRByBranchPrefix no longer sees it
+	// (mirroring the forge: only open PRs are listed).
+	closedPRs []int
+
 	// workflowRuns is what ListWorkflowRuns returns; nil means "no
 	// workflows configured" (the typical case for tests that do not
 	// exercise the CI workflow check).
@@ -324,6 +331,40 @@ func (f *fakeTracker) CloseIssue(_ context.Context, number int) error {
 		is.State = "closed"
 	}
 	return nil
+}
+
+func (f *fakeTracker) ClosePR(_ context.Context, number int) error {
+	f.closedPRs = append(f.closedPRs, number)
+	if pr, ok := f.prsByNumber[number]; ok {
+		// Forget the PR so subsequent List/Find calls reflect the closed
+		// state — the production tracker only returns open PRs for the
+		// queries the loop uses.
+		delete(f.prsByNumber, number)
+		delete(f.prsByPrefix, pr.Head)
+	}
+	return nil
+}
+
+func (f *fakeTracker) ListPRsByLabel(_ context.Context, label string) ([]tracker.PR, error) {
+	// Iterate prsByNumber in number order so test assertions are stable.
+	nums := make([]int, 0, len(f.prsByNumber))
+	for n := range f.prsByNumber {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	var out []tracker.PR
+	for _, n := range nums {
+		pr := f.prsByNumber[n]
+		if !contains(pr.Labels, label) {
+			continue
+		}
+		out = append(out, tracker.PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			HTMLURL: pr.HTMLURL,
+		})
+	}
+	return out, nil
 }
 
 func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string) error {

@@ -271,6 +271,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
+	// Close plan PRs whose issue has left the plan stage. Runs after the
+	// prompts so a plan PR opened in this same tick (issue still in
+	// loop/plan*) is left alone, and runs after checkCIWorkflows so a
+	// freshly-opened CI-failure issue is never mistaken for one.
+	if r.hasPlanPrompt() {
+		if err := r.reconcilePlanPRs(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
+		}
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.

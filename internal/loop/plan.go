@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -271,4 +272,112 @@ type storeGetter interface {
 type codePRWriter interface {
 	storeGetter
 	Set(key, value string) error
+}
+
+// planStageLabels is the set of labels that mean "this issue is still in the
+// plan stage": the input, in-process and output labels of every prompt that
+// emits a plan PR (UpdateIssueBody=true). An issue carrying none of these has
+// either advanced past planning (e.g. to loop/code) or been quarantined to
+// NeedSupervisor — either way the plan PR has served its purpose.
+func (r *Runner) planStageLabels() map[string]bool {
+	set := map[string]bool{}
+	for _, p := range r.Loop.Prompts {
+		if !p.UpdateIssueBody {
+			continue
+		}
+		set[p.InputLabel] = true
+		set[p.InProcessLabel] = true
+		set[p.OutputLabel] = true
+	}
+	return set
+}
+
+// planPRClosedComment is the short note left on a plan PR when reconcilePlanPRs
+// closes it. The wording matches the issue description in #246.
+const planPRClosedComment = "agentloop: planning complete or issue closed — closing this plan PR."
+
+// reconcilePlanPRs closes plan PRs that no longer need review. A plan PR is
+// stale when its issue is closed (the plan is moot) or no longer carries any
+// loop/plan* label (it has advanced past planning, typically to loop/code*).
+// The plan PR itself is identified by carrying PlanPRLabel and by its
+// "plan-issue-<N>" head branch.
+//
+// Idempotent: ListPRsByLabel only returns open PRs, so a previously-closed
+// plan PR is naturally filtered out — a per-tick rescan neither re-closes nor
+// re-comments. A do-not-merge PR with an unrecognised head branch (e.g. a
+// human-applied label on an unrelated PR) is left untouched.
+//
+// Backlog reaping: the scan covers every open do-not-merge PR, not just those
+// whose meta still references them, so plan PRs whose per-issue clone has
+// already been torn down are reaped on subsequent ticks too.
+func (r *Runner) reconcilePlanPRs(ctx context.Context) error {
+	stage := r.planStageLabels()
+	if len(stage) == 0 {
+		return nil
+	}
+	prs, err := r.Tracker.ListPRsByLabel(ctx, PlanPRLabel)
+	if err != nil {
+		return fmt.Errorf("list plan PRs: %w", err)
+	}
+	var errs []error
+	for _, pr := range prs {
+		issueNum, ok := issueFromPlanBranch(pr.Head)
+		if !ok {
+			continue
+		}
+		if err := r.maybeClosePlanPR(ctx, pr, issueNum, stage); err != nil {
+			errs = append(errs, fmt.Errorf("plan PR #%d: %w", pr.Number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// maybeClosePlanPR closes one plan PR if its issue has clearly left the plan
+// stage (issue closed, issue deleted, or no plan-stage label remaining).
+func (r *Runner) maybeClosePlanPR(ctx context.Context, pr tracker.PR, issueNum int, stage map[string]bool) error {
+	issue, err := r.Tracker.GetIssue(ctx, issueNum)
+	if errors.Is(err, forges.ErrNotFound) {
+		// Issue was deleted — the plan PR has nothing to review anyway.
+		return r.closePlanPR(ctx, pr)
+	}
+	if err != nil {
+		return err
+	}
+	if issue.State != "closed" {
+		for _, l := range labelNames(issue) {
+			if stage[l] {
+				return nil // still in planning
+			}
+		}
+	}
+	return r.closePlanPR(ctx, pr)
+}
+
+// closePlanPR leaves a short comment on the plan PR and then closes it. The
+// comment is best-effort — a tracker that rejects it is logged via the error
+// but does not block the close, so a flaky CreateComment cannot keep stale
+// plan PRs open forever. The stats counter is bumped on a successful close.
+func (r *Runner) closePlanPR(ctx context.Context, pr tracker.PR) error {
+	if err := r.Tracker.CreateComment(ctx, pr.Number, planPRClosedComment); err != nil {
+		return fmt.Errorf("comment: %w", err)
+	}
+	if err := r.Tracker.ClosePR(ctx, pr.Number); err != nil {
+		return fmt.Errorf("close: %w", err)
+	}
+	r.stats.planPRsClosed++
+	return nil
+}
+
+// issueFromPlanBranch parses the issue number out of a "plan-issue-<N>"
+// branch name. Returns (0, false) for any other shape.
+func issueFromPlanBranch(branch string) (int, bool) {
+	const prefix = "plan-issue-"
+	if !strings.HasPrefix(branch, prefix) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(branch[len(prefix):])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
