@@ -377,6 +377,17 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		return nil, err
 	}
 
+	// A prompt that opts in to auto-merge but did not name its
+	// waiting-for-review label gets the built-in name, so every CI-green
+	// PR that is NOT opted in to auto-merge is still surfaced for review
+	// instead of sitting silently at OutputLabel. Gated on AutoMergeLabel
+	// so prompts with neither label (e.g. the built-in plan prompt) stay
+	// untouched and the "waitingForReviewLabel requires autoMergeLabel"
+	// validation below still trips for misconfigurations.
+	if p.WaitingForReviewLabel == "" && p.AutoMergeLabel != "" {
+		p.WaitingForReviewLabel = DefaultWaitingForReviewLabel
+	}
+
 	if err := p.validate(); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", pathLabel, err)
 	}
