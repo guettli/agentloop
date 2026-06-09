@@ -363,7 +363,14 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	}
 	labels := lastJob.Spec.Template.Metadata.Labels
 	if labels["agentloop.io/issue"] != "42" || labels["agentloop.io/loop"] != "acme" {
-		t.Errorf("labels missing or wrong: %v", labels)
+		t.Errorf("template labels missing or wrong: %v", labels)
+	}
+	// Adopt's labelSelector List matches on the Job's own labels, not the Pod
+	// template's, so a leader rollover can only re-attach to live workers
+	// when both label sets are populated (issue #222).
+	jobLabels := lastJob.Metadata.Labels
+	if jobLabels["agentloop.io/issue"] != "42" || jobLabels["agentloop.io/loop"] != "acme" {
+		t.Errorf("Job metadata labels missing or wrong: %v", jobLabels)
 	}
 	// The dispatcher must log the worker Job name so an operator reading the
 	// leader log can run `kubectl logs job/<name>` without guessing.
@@ -437,6 +444,128 @@ func TestJobDispatcherLiveTreatsNotFoundAsDead(t *testing.T) {
 	}
 	if d.Live(lock.Info{Match: "missing-job"}) {
 		t.Fatal("a NotFound job must be reported as not Live")
+	}
+}
+
+func TestClientListJobsSendsLabelSelector(t *testing.T) {
+	var gotPath string
+	var items = []Job{{Metadata: ObjectMeta{Name: "a"}}, {Metadata: ObjectMeta{Name: "b"}}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RequestURI()
+		_ = json.NewEncoder(w).Encode(JobList{Items: items})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	client := newTestClient(t, ts.URL)
+	jobs, err := client.ListJobs(context.Background(), "agentloop", "agentloop.io/loop=acme")
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if len(jobs) != 2 || jobs[0].Metadata.Name != "a" {
+		t.Fatalf("decoded jobs = %+v, want 2 items starting with a", jobs)
+	}
+	// The selector must be URL-encoded so an "=" inside it does not break the
+	// API server's query parser.
+	if !strings.Contains(gotPath, "labelSelector=agentloop.io%2Floop%3Dacme") {
+		t.Errorf("path %q does not carry the URL-encoded labelSelector", gotPath)
+	}
+}
+
+func TestJobDispatcherAdoptReturnsLiveOnly(t *testing.T) {
+	// Three workers: one is live (Active=1), one finished cleanly (Complete),
+	// one failed. Adopt must return only the live one and parse its issue
+	// number from the agentloop.io/issue label.
+	items := []Job{
+		{
+			Metadata: ObjectMeta{Name: "live", Labels: map[string]string{"agentloop.io/issue": "42"}},
+			Status:   JobStatus{Active: 1},
+		},
+		{
+			Metadata: ObjectMeta{Name: "done", Labels: map[string]string{"agentloop.io/issue": "11"}},
+			Status:   JobStatus{Conditions: []JobCondition{{Type: "Complete", Status: "True"}}},
+		},
+		{
+			Metadata: ObjectMeta{Name: "failed", Labels: map[string]string{"agentloop.io/issue": "12"}},
+			Status:   JobStatus{Failed: 1, Conditions: []JobCondition{{Type: "Failed", Status: "True"}}},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(JobList{Items: items})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:    newTestClient(t, ts.URL),
+		Namespace: "agentloop",
+		LoopName:  "acme",
+	}
+	got, err := d.Adopt(context.Background())
+	if err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("Adopt returned %d entries, want 1: %+v", len(got), got)
+	}
+	info, ok := got[42]
+	if !ok {
+		t.Fatalf("Adopt missing the live worker; got %+v", got)
+	}
+	if info.Match != "live" {
+		t.Errorf("adopted Match = %q, want %q", info.Match, "live")
+	}
+}
+
+func TestJobDispatcherAdoptSkipsUnparseableIssueLabel(t *testing.T) {
+	// Labels can be missing, empty, non-numeric or zero — none of those map
+	// back to an issue, so Adopt must skip them rather than mis-attribute a
+	// running worker.
+	items := []Job{
+		{Metadata: ObjectMeta{Name: "no-label"}, Status: JobStatus{Active: 1}},
+		{Metadata: ObjectMeta{Name: "empty", Labels: map[string]string{"agentloop.io/issue": ""}}, Status: JobStatus{Active: 1}},
+		{Metadata: ObjectMeta{Name: "non-numeric", Labels: map[string]string{"agentloop.io/issue": "not-a-number"}}, Status: JobStatus{Active: 1}},
+		{Metadata: ObjectMeta{Name: "zero", Labels: map[string]string{"agentloop.io/issue": "0"}}, Status: JobStatus{Active: 1}},
+		{Metadata: ObjectMeta{Name: "good", Labels: map[string]string{"agentloop.io/issue": "7"}}, Status: JobStatus{Active: 1}},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(JobList{Items: items})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:    newTestClient(t, ts.URL),
+		Namespace: "agentloop",
+		LoopName:  "acme",
+	}
+	got, err := d.Adopt(context.Background())
+	if err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if len(got) != 1 || got[7].Match != "good" {
+		t.Fatalf("Adopt should keep only the well-labelled live worker; got %+v", got)
+	}
+}
+
+func TestJobDispatcherAdoptListErrorPropagates(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		writeAPIError(w, http.StatusInternalServerError, "ServerError", "kaput")
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:    newTestClient(t, ts.URL),
+		Namespace: "agentloop",
+		LoopName:  "acme",
+	}
+	if _, err := d.Adopt(context.Background()); err == nil {
+		t.Fatal("Adopt should propagate a List error so the runner can log it")
 	}
 }
 

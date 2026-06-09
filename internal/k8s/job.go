@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -24,13 +25,6 @@ type Job struct {
 	Status     JobStatus  `json:"status,omitempty"`
 }
 
-// ObjectMetaLabels is ObjectMeta extended with labels. Kept separate so the
-// Lease type (which has no labels) does not carry the field unused.
-type ObjectMetaLabels struct {
-	ObjectMeta
-	Labels map[string]string `json:"labels,omitempty"`
-}
-
 // JobSpec is the (small) subset of batch/v1 JobSpec agentloop sets. The pod
 // template is supplied verbatim from the operator-edited ConfigMap so we don't
 // have to model SecurityContext, NodeSelector, ImagePullSecrets, etc.
@@ -44,8 +38,15 @@ type JobSpec struct {
 // PodTemplateSpec is the metadata + spec wrapper Kubernetes uses inside Job /
 // Deployment specs. We pass through whatever PodSpec the operator supplied.
 type PodTemplateSpec struct {
-	Metadata ObjectMetaLabels `json:"metadata"`
-	Spec     PodSpec          `json:"spec"`
+	Metadata ObjectMeta `json:"metadata"`
+	Spec     PodSpec    `json:"spec"`
+}
+
+// JobList is the (small) subset of v1.JobList we decode. The leader's adopt
+// pass uses ListJobs to enumerate worker Jobs by label so it can resume
+// waiting on still-live workers after a leader rollover.
+type JobList struct {
+	Items []Job `json:"items"`
 }
 
 // PodSpec is intentionally typed as json.RawMessage so the operator can
@@ -129,6 +130,27 @@ func (c *Client) GetJob(ctx context.Context, namespace, name string) (*Job, erro
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ListJobs returns every Job in namespace matching labelSelector (an
+// API-server-side selector expression such as "agentloop.io/loop=acme").
+// An empty selector lists every Job in the namespace. The leader's adopt
+// pass calls this once per loop on every tick so a fresh leader Pod can
+// rebuild its in-memory state from the live worker Jobs the previous leader
+// left behind.
+func (c *Client) ListJobs(ctx context.Context, namespace, labelSelector string) ([]Job, error) {
+	if namespace == "" {
+		namespace = c.Namespace
+	}
+	path := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", namespace)
+	if labelSelector != "" {
+		path += "?labelSelector=" + url.QueryEscape(labelSelector)
+	}
+	var out JobList
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Items, nil
 }
 
 // DeleteJob removes a Job and its Pods (propagationPolicy=Background). A

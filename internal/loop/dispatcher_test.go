@@ -41,6 +41,12 @@ func (localTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFail
 	return agent.StartFailure{}, false, nil
 }
 
+// Adopt on the local test dispatcher returns nothing: the detached-subprocess
+// model has no out-of-process state to re-discover after a restart, so the
+// runner's adoptWorkers pass is effectively a no-op in tests that use this
+// dispatcher.
+func (localTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+
 // startDetached launches acpx via Setsid so it survives the parent test
 // goroutine and the per-issue lock's /proc-based liveness probing has a real
 // detached process to observe. It mirrors the runtime behaviour the deleted
