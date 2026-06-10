@@ -1,0 +1,145 @@
+package tracker
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"testing"
+	"time"
+
+	gogithub "github.com/google/go-github/v82/github"
+)
+
+func TestIsRateLimitNilAndPlain(t *testing.T) {
+	if ok, _ := IsRateLimit(nil); ok {
+		t.Fatal("nil error should not be classified as rate-limited")
+	}
+	if ok, _ := IsRateLimit(errors.New("boom: 500 internal server error")); ok {
+		t.Fatal("unrelated error should not be classified as rate-limited")
+	}
+}
+
+func TestIsRateLimitGoGitHubTypedError(t *testing.T) {
+	reset := time.Now().Add(27 * time.Second).Round(time.Second)
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/o/r/branches", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	rle := &gogithub.RateLimitError{
+		Rate:    gogithub.Rate{Limit: 5000, Remaining: 0, Reset: gogithub.Timestamp{Time: reset}},
+		Message: "API rate limit exceeded for user ID 1",
+		Response: &http.Response{
+			Request:    req,
+			StatusCode: http.StatusForbidden,
+		},
+	}
+	// Wrap to make sure errors.As is used (not direct comparison).
+	wrapped := fmt.Errorf("list branches: %w", rle)
+	ok, at := IsRateLimit(wrapped)
+	if !ok {
+		t.Fatalf("expected rate-limited; err = %v", wrapped)
+	}
+	if !at.Equal(reset) {
+		t.Errorf("reset time = %v, want %v", at, reset)
+	}
+}
+
+func TestIsRateLimitGoGitHubAbuseError(t *testing.T) {
+	d := 30 * time.Second
+	u, _ := url.Parse("https://api.github.com/repos/o/r/issues")
+	arle := &gogithub.AbuseRateLimitError{
+		Message:    "You have exceeded a secondary rate limit",
+		RetryAfter: &d,
+		Response: &http.Response{
+			Request:    &http.Request{Method: http.MethodGet, URL: u},
+			StatusCode: http.StatusForbidden,
+		},
+	}
+	before := time.Now().Add(d - time.Second)
+	ok, at := IsRateLimit(arle)
+	if !ok {
+		t.Fatalf("expected rate-limited; err = %v", arle)
+	}
+	if at.Before(before) {
+		t.Errorf("reset time = %v, want >= %v", at, before)
+	}
+}
+
+func TestIsRateLimitAbuseWithoutRetryAfter(t *testing.T) {
+	u, _ := url.Parse("https://api.github.com/repos/o/r/issues")
+	arle := &gogithub.AbuseRateLimitError{
+		Message: "secondary rate limit",
+		Response: &http.Response{
+			Request:    &http.Request{Method: http.MethodGet, URL: u},
+			StatusCode: http.StatusForbidden,
+		},
+	}
+	ok, at := IsRateLimit(arle)
+	if !ok {
+		t.Fatalf("expected rate-limited; err = %v", arle)
+	}
+	if !at.IsZero() {
+		t.Errorf("reset time = %v, want zero (no Retry-After)", at)
+	}
+}
+
+func TestIsRateLimitStringFallback(t *testing.T) {
+	// Mirrors what a Gitea/Forgejo/GitLab backend can surface — typed
+	// errors are unavailable, only the message string is.
+	cases := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{"primary message", "list branches: 403 API rate limit exceeded", true},
+		{"secondary message", "GET /issues: secondary rate limit hit", true},
+		{"429 status", "GET /repos/o/r/pulls: 429 Too Many Requests", true},
+		{"ratelimited single word", "ratelimited by upstream", true},
+		{"unrelated 500", "GET /repos/o/r: 500 internal server error", false},
+		{"unrelated 403", "GET /repos/o/r: 403 forbidden (token lacks scope)", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, _ := IsRateLimit(errors.New(tc.msg))
+			if ok != tc.want {
+				t.Errorf("IsRateLimit(%q) = %v, want %v", tc.msg, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsRateLimitParsesResetIn(t *testing.T) {
+	before := time.Now().Add(25 * time.Second)
+	err := errors.New("GET /branches: 403 API rate limit exceeded [rate reset in 27s]")
+	ok, at := IsRateLimit(err)
+	if !ok {
+		t.Fatalf("expected rate-limited; err = %v", err)
+	}
+	if at.Before(before) {
+		t.Errorf("reset time = %v, want >= %v", at, before)
+	}
+}
+
+func TestIsRateLimitParseMinutesAndHours(t *testing.T) {
+	cases := []struct {
+		msg string
+		min time.Duration
+		max time.Duration
+	}{
+		{"hit a rate limit [rate reset in 2m]", 110 * time.Second, 130 * time.Second},
+		{"hit a rate limit [rate reset in 1h]", 59 * time.Minute, 61 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.msg, func(t *testing.T) {
+			ok, at := IsRateLimit(errors.New(tc.msg))
+			if !ok {
+				t.Fatalf("expected rate-limited")
+			}
+			d := time.Until(at)
+			if d < tc.min || d > tc.max {
+				t.Errorf("reset in %v, want between %v and %v", d, tc.min, tc.max)
+			}
+		})
+	}
+}
