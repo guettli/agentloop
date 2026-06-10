@@ -88,7 +88,10 @@ func newDaemonCmd() *cobra.Command {
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
 			// scheduler and marked dirty by the webhook handler. See issue #329.
-			mirrors := newMirrorRegistry(ctx, resolvedData, reg)
+			if webhookSecret == "" {
+				log.Printf("daemon: AGENTLOOP_WEBHOOK_SECRET unset; webhook auto-install disabled (deliveries will 401)")
+			}
+			mirrors := newMirrorRegistry(ctx, resolvedData, reg, webhookBaseURL, webhookSecret)
 			defer mirrors.Close()
 
 			// Hourly lost-hint backstop: re-list each loop's watched labels so a
@@ -125,15 +128,6 @@ func newDaemonCmd() *cobra.Command {
 			})
 			if err != nil {
 				return err
-			}
-
-			// Auto-install forge webhooks pointing at this daemon, once at
-			// startup, in the background (non-fatal). Without a secret there is
-			// nothing to sign deliveries with, so skip with a clear log.
-			if webhookSecret == "" {
-				log.Printf("daemon: AGENTLOOP_WEBHOOK_SECRET unset; skipping webhook auto-install (deliveries will 401)")
-			} else {
-				go installWebhooks(ctx, loopDir, webhookBaseURL, webhookSecret)
 			}
 
 			srv := &http.Server{
