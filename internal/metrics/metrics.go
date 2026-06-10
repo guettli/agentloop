@@ -40,6 +40,7 @@ type Snapshot struct {
 	CIPassed                int
 	CIFailed                int
 	CIRelaunched            int
+	CIPendingTimedOut       int
 	SupervisorNotified      int
 	IssueUpdated            int
 	PRFeedbackRelaunched    int
@@ -53,6 +54,7 @@ type Snapshot struct {
 	WaitingForReview        int
 	InfraRetried            int
 	InfraEscalated          int
+	PlanPRsClosed           int
 
 	// Inputs maps each prompt's InputLabel to the number of issues that were
 	// observed carrying it during the tick.
@@ -80,6 +82,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_ci_passed_total", "Total number of CI-gate passes.", func(s Snapshot) int { return s.CIPassed }},
 	{"agentloop_tick_ci_failed_total", "Total number of CI-gate failures.", func(s Snapshot) int { return s.CIFailed }},
 	{"agentloop_tick_ci_relaunched_total", "Total number of agent sessions relaunched after CI-gate failure.", func(s Snapshot) int { return s.CIRelaunched }},
+	{"agentloop_tick_ci_pending_timed_out_total", "Total number of issues escalated to NeedSupervisor because CI on the PR stayed pending past ciPendingTimeout.", func(s Snapshot) int { return s.CIPendingTimedOut }},
 	{"agentloop_tick_supervisor_notified_total", "Total number of supervisor notifications sent.", func(s Snapshot) int { return s.SupervisorNotified }},
 	{"agentloop_tick_issue_updated_total", "Total number of agent runs resumed because the user updated the issue.", func(s Snapshot) int { return s.IssueUpdated }},
 	{"agentloop_tick_pr_feedback_total", "Total number of agent sessions resumed to address new PR review feedback.", func(s Snapshot) int { return s.PRFeedbackRelaunched }},
@@ -93,6 +96,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_waiting_for_review_total", "Total number of review-mode PRs flagged as ready for human review.", func(s Snapshot) int { return s.WaitingForReview }},
 	{"agentloop_tick_infra_retried_total", "Total number of agent runs re-queued for another dispatch after an infrastructure failure.", func(s Snapshot) int { return s.InfraRetried }},
 	{"agentloop_tick_infra_escalated_total", "Total number of agent runs escalated to NeedSupervisor after the infra retry budget was exhausted.", func(s Snapshot) int { return s.InfraEscalated }},
+	{"agentloop_tick_plan_prs_closed_total", "Total number of stale do-not-merge plan PRs closed by the reconciler.", func(s Snapshot) int { return s.PlanPRsClosed }},
 }
 
 // loopState carries the cumulative counters for one loop plus the

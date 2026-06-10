@@ -46,12 +46,38 @@ const infraNextAttemptKey = "infra-next-attempt"
 // Reset by cleanup on terminal transitions.
 const ciFixAttemptsKey = "ci-fix-attempts"
 
+// ciPendingSinceKey is the per-issue meta key recording when the current
+// "CI on the PR keeps reporting pending" streak began (RFC3339 timestamp).
+// Written on the first pending observation inside the CI gate, cleared as
+// soon as CI reports any non-pending status (success or failure), and
+// cleared by cleanup on terminal transitions. Drives the CI-pending
+// watchdog (see pollCIGateOne and prompt.CIPendingTimeout).
+const ciPendingSinceKey = "ci-pending-since"
+
 // conflictFixAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each
 // failure mode has its own bounded budget. Intentionally NOT reset by
 // cleanup so the budget accumulates across OutputLabel re-entries.
 const conflictFixAttemptsKey = "conflict-fix-attempts"
+
+// mergeFixActiveKey is the per-issue meta marker recording that the
+// in-process agent run is a post-PR healing relaunch (CI-fix or
+// conflict-fix) rather than a fresh code run. Set by relaunchSession /
+// relaunchForCIFix before the issue is moved back to InProcessLabel and
+// cleared by cleanup / holdForCI on the next terminal transition. Lets
+// start() count the coding lane and the merge-fix lane independently so
+// MergeFixConcurrency does not cross-count with the coding Concurrency
+// budget (issue #274).
+const mergeFixActiveKey = "merge-fix-active"
+
+// unknownMergeabilityCountKey is the per-issue meta key counting how many
+// consecutive ticks pollAutoMerge has observed MergeableUnknown for the
+// PR. Reset to 0 as soon as mergeability resolves to Yes or No, and by
+// cleanup on terminal transitions. Drives the UNKNOWN-mergeability nudge
+// (see prompt.MaxUnknownMergeabilityPolls): a PR whose forge-side
+// recompute never resolves no longer waits forever.
+const unknownMergeabilityCountKey = "unknown-mergeability-count"
 
 // issueUpdateAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed because the user updated the issue

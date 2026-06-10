@@ -67,6 +67,14 @@ const DefaultMaxInfraRetries = 5
 // retry entirely (a single failure goes straight to NeedSupervisor).
 const DefaultMaxCIFixes = 3
 
+// DefaultCIPendingTimeout bounds how long the CI gate may keep an issue in
+// CIGateLabel while CI on the PR keeps reporting pending (workflow
+// misconfigured, runner stuck, required check never queued). When exceeded,
+// pollCIGateOne escalates the issue to NeedSupervisor instead of waiting
+// indefinitely. Only consulted when CIGateLabel is set. Zero disables the
+// watchdog (today's "wait forever" behaviour).
+const DefaultCIPendingTimeout = 30 * time.Minute
+
 // DefaultMaxIssueUpdates caps how many times the loop runner may resume the
 // same acpx session to react to an issue update (title/body/allowlisted
 // comment changed between the agent's start and its finish). Zero disables
@@ -86,6 +94,23 @@ const DefaultMaxPRFeedback = 3
 // when AutoMergeLabel is set. Zero disables conflict-fix retry entirely
 // (a single observed conflict goes straight to NeedSupervisor).
 const DefaultMaxConflictFixes = 3
+
+// DefaultMergeFixConcurrency caps how many post-PR healing relaunches
+// (conflict-fix and CI-fix resumes that move an OutputLabel/CIGateLabel
+// issue back to InProcessLabel) may run concurrently. Counted independently
+// from Concurrency so a single coding slot cannot starve behind-base PRs
+// out of their turn to be healed. Default 1 prevents a thundering herd of
+// rebase agents all touching the same base branch at once.
+const DefaultMergeFixConcurrency = 1
+
+// DefaultMaxUnknownMergeabilityPolls bounds how many consecutive
+// MergeableUnknown observations pollAutoMerge will tolerate before treating
+// the PR as if it were in conflict and resuming the agent to merge base
+// into the PR branch. GitHub computes mergeability asynchronously and may
+// stay UNKNOWN for a fast-moving base — without this nudge the PR would
+// wait forever for a recompute. Zero disables the nudge (the legacy
+// "wait forever on UNKNOWN" behaviour).
+const DefaultMaxUnknownMergeabilityPolls = 5
 
 // DefaultMergeMethod is the forge merge method used when the AutoMergeLabel
 // marker is present on a PR that is ready to merge. Squash flattens the
@@ -164,6 +189,16 @@ type Prompt struct {
 	// DefaultMaxCIFixes. Zero disables CI-fix retry entirely.
 	MaxCIFixes int
 
+	// CIPendingTimeout bounds how long the CI gate may keep an issue parked
+	// in CIGateLabel while CI on the PR keeps reporting pending. When the
+	// continuous pending streak exceeds this duration, pollCIGateOne
+	// escalates the issue to NeedSupervisor so a misconfigured workflow or
+	// a never-queued required check stops silently stalling the loop. Only
+	// consulted when CIGateLabel is set. Defaults to
+	// DefaultCIPendingTimeout. Zero disables the watchdog — the loop then
+	// waits indefinitely for CI to report.
+	CIPendingTimeout time.Duration
+
 	// MaxIssueUpdates caps how many times the loop runner may resume the
 	// same acpx session to react to a user updating the issue
 	// (title/body/allowlisted comment changed between the agent's start
@@ -214,6 +249,25 @@ type Prompt struct {
 	// DefaultMaxConflictFixes. Zero disables conflict-fix retry entirely.
 	MaxConflictFixes int
 
+	// MergeFixConcurrency caps how many post-PR healing relaunches
+	// (conflict-fix and CI-fix resumes that move an OutputLabel/
+	// CIGateLabel issue back to InProcessLabel) may run concurrently.
+	// Counted independently from Concurrency so a single coding slot
+	// cannot starve behind-base PRs out of their turn to be healed.
+	// Defaults to DefaultMergeFixConcurrency. Must be >= 1.
+	MergeFixConcurrency int
+
+	// MaxUnknownMergeabilityPolls bounds how many consecutive
+	// MergeableUnknown observations pollAutoMerge will tolerate before
+	// treating the PR as if it were in conflict and resuming the agent to
+	// merge base into the PR branch. GitHub computes mergeability
+	// asynchronously and may stay UNKNOWN for a fast-moving base —
+	// without this nudge the PR would wait forever for a recompute.
+	// Defaults to DefaultMaxUnknownMergeabilityPolls. Only consulted
+	// when AutoMergeLabel is set. Zero disables the nudge (the legacy
+	// "wait forever on UNKNOWN" behaviour).
+	MaxUnknownMergeabilityPolls int
+
 	// Routes is a map from a token the agent emits (in a trailing
 	// "<!-- loop-route: <token> -->" marker) to the label the issue should
 	// move to instead of OutputLabel. Empty means "no routing, always go to
@@ -234,26 +288,29 @@ type Prompt struct {
 
 // frontMatter is the strict schema of a prompt's YAML header.
 type frontMatter struct {
-	InputLabel            string            `yaml:"inputLabel"`
-	InProcessLabel        string            `yaml:"inProcessLabel"`
-	OutputLabel           string            `yaml:"outputLabel"`
-	OpenOnly              *bool             `yaml:"openOnly"`
-	Concurrency           *int              `yaml:"concurrency"`
-	Timeout               *string           `yaml:"timeout"`
-	MaxRestarts           *int              `yaml:"maxRestarts"`
-	MaxInfraRetries       *int              `yaml:"maxInfraRetries"`
-	CIGateLabel           string            `yaml:"ciGateLabel"`
-	MaxCIFixes            *int              `yaml:"maxCIFixes"`
-	MaxIssueUpdates       *int              `yaml:"maxIssueUpdates"`
-	MaxPRFeedback         *int              `yaml:"maxPRFeedback"`
-	CIPassLabel           string            `yaml:"ciPassLabel"`
-	AutoMergeLabel        string            `yaml:"autoMergeLabel"`
-	WaitingForReviewLabel string            `yaml:"waitingForReviewLabel"`
-	MergeMethod           string            `yaml:"mergeMethod"`
-	MaxConflictFixes      *int              `yaml:"maxConflictFixes"`
-	Routes                map[string]string `yaml:"routes"`
-	UpdateIssueBody       *bool             `yaml:"updateIssueBody"`
-	Default               string            `yaml:"default"`
+	InputLabel                  string            `yaml:"inputLabel"`
+	InProcessLabel              string            `yaml:"inProcessLabel"`
+	OutputLabel                 string            `yaml:"outputLabel"`
+	OpenOnly                    *bool             `yaml:"openOnly"`
+	Concurrency                 *int              `yaml:"concurrency"`
+	Timeout                     *string           `yaml:"timeout"`
+	MaxRestarts                 *int              `yaml:"maxRestarts"`
+	MaxInfraRetries             *int              `yaml:"maxInfraRetries"`
+	CIGateLabel                 string            `yaml:"ciGateLabel"`
+	MaxCIFixes                  *int              `yaml:"maxCIFixes"`
+	CIPendingTimeout            *string           `yaml:"ciPendingTimeout"`
+	MaxIssueUpdates             *int              `yaml:"maxIssueUpdates"`
+	MaxPRFeedback               *int              `yaml:"maxPRFeedback"`
+	CIPassLabel                 string            `yaml:"ciPassLabel"`
+	AutoMergeLabel              string            `yaml:"autoMergeLabel"`
+	WaitingForReviewLabel       string            `yaml:"waitingForReviewLabel"`
+	MergeMethod                 string            `yaml:"mergeMethod"`
+	MaxConflictFixes            *int              `yaml:"maxConflictFixes"`
+	MergeFixConcurrency         *int              `yaml:"mergeFixConcurrency"`
+	MaxUnknownMergeabilityPolls *int              `yaml:"maxUnknownMergeabilityPolls"`
+	Routes                      map[string]string `yaml:"routes"`
+	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
+	Default                     string            `yaml:"default"`
 }
 
 // LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
@@ -283,33 +340,42 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 
 	p := &Prompt{
-		Name:                  name,
-		Path:                  pathLabel,
-		InputLabel:            fm.InputLabel,
-		InProcessLabel:        fm.InProcessLabel,
-		OutputLabel:           fm.OutputLabel,
-		OpenOnly:              true,
-		Concurrency:           DefaultConcurrency,
-		Timeout:               DefaultTimeout,
-		MaxRestarts:           DefaultMaxRestarts,
-		MaxInfraRetries:       DefaultMaxInfraRetries,
-		CIGateLabel:           fm.CIGateLabel,
-		MaxCIFixes:            DefaultMaxCIFixes,
-		MaxIssueUpdates:       DefaultMaxIssueUpdates,
-		MaxPRFeedback:         DefaultMaxPRFeedback,
-		CIPassLabel:           fm.CIPassLabel,
-		AutoMergeLabel:        fm.AutoMergeLabel,
-		WaitingForReviewLabel: fm.WaitingForReviewLabel,
-		MergeMethod:           DefaultMergeMethod,
-		MaxConflictFixes:      DefaultMaxConflictFixes,
-		Routes:                fm.Routes,
-		Body:                  strings.TrimSpace(string(body)),
+		Name:                        name,
+		Path:                        pathLabel,
+		InputLabel:                  fm.InputLabel,
+		InProcessLabel:              fm.InProcessLabel,
+		OutputLabel:                 fm.OutputLabel,
+		OpenOnly:                    true,
+		Concurrency:                 DefaultConcurrency,
+		Timeout:                     DefaultTimeout,
+		MaxRestarts:                 DefaultMaxRestarts,
+		MaxInfraRetries:             DefaultMaxInfraRetries,
+		CIGateLabel:                 fm.CIGateLabel,
+		MaxCIFixes:                  DefaultMaxCIFixes,
+		CIPendingTimeout:            DefaultCIPendingTimeout,
+		MaxIssueUpdates:             DefaultMaxIssueUpdates,
+		MaxPRFeedback:               DefaultMaxPRFeedback,
+		CIPassLabel:                 fm.CIPassLabel,
+		AutoMergeLabel:              fm.AutoMergeLabel,
+		WaitingForReviewLabel:       fm.WaitingForReviewLabel,
+		MergeMethod:                 DefaultMergeMethod,
+		MaxConflictFixes:            DefaultMaxConflictFixes,
+		MergeFixConcurrency:         DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: DefaultMaxUnknownMergeabilityPolls,
+		Routes:                      fm.Routes,
+		Body:                        strings.TrimSpace(string(body)),
 	}
 	if fm.MergeMethod != "" {
 		p.MergeMethod = fm.MergeMethod
 	}
 	if fm.MaxConflictFixes != nil {
 		p.MaxConflictFixes = *fm.MaxConflictFixes
+	}
+	if fm.MergeFixConcurrency != nil {
+		p.MergeFixConcurrency = *fm.MergeFixConcurrency
+	}
+	if fm.MaxUnknownMergeabilityPolls != nil {
+		p.MaxUnknownMergeabilityPolls = *fm.MaxUnknownMergeabilityPolls
 	}
 	if fm.UpdateIssueBody != nil {
 		p.UpdateIssueBody = *fm.UpdateIssueBody
@@ -336,6 +402,16 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	if fm.MaxCIFixes != nil {
 		p.MaxCIFixes = *fm.MaxCIFixes
 	}
+	if fm.CIPendingTimeout != nil {
+		d, err := time.ParseDuration(*fm.CIPendingTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s ciPendingTimeout: %w", pathLabel, err)
+		}
+		if d > 0 && p.CIGateLabel == "" {
+			return nil, fmt.Errorf("invalid %s: ciPendingTimeout %s requires ciGateLabel to be set", pathLabel, d)
+		}
+		p.CIPendingTimeout = d
+	}
 	if fm.MaxIssueUpdates != nil {
 		p.MaxIssueUpdates = *fm.MaxIssueUpdates
 	}
@@ -345,6 +421,17 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 
 	if err := applyDefault(p, &fm, pathLabel); err != nil {
 		return nil, err
+	}
+
+	// A prompt that opts in to auto-merge but did not name its
+	// waiting-for-review label gets the built-in name, so every CI-green
+	// PR that is NOT opted in to auto-merge is still surfaced for review
+	// instead of sitting silently at OutputLabel. Gated on AutoMergeLabel
+	// so prompts with neither label (e.g. the built-in plan prompt) stay
+	// untouched and the "waitingForReviewLabel requires autoMergeLabel"
+	// validation below still trips for misconfigurations.
+	if p.WaitingForReviewLabel == "" && p.AutoMergeLabel != "" {
+		p.WaitingForReviewLabel = DefaultWaitingForReviewLabel
 	}
 
 	if err := p.validate(); err != nil {
@@ -383,6 +470,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxCIFixes < 0 {
 		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)
+	}
+	if p.CIPendingTimeout < 0 {
+		return fmt.Errorf("ciPendingTimeout must be >= 0, got %s", p.CIPendingTimeout)
 	}
 	if p.MaxIssueUpdates < 0 {
 		return fmt.Errorf("maxIssueUpdates must be >= 0, got %d", p.MaxIssueUpdates)
@@ -428,6 +518,12 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxConflictFixes < 0 {
 		return fmt.Errorf("maxConflictFixes must be >= 0, got %d", p.MaxConflictFixes)
+	}
+	if p.MergeFixConcurrency < 1 {
+		return fmt.Errorf("mergeFixConcurrency must be >= 1, got %d", p.MergeFixConcurrency)
+	}
+	if p.MaxUnknownMergeabilityPolls < 0 {
+		return fmt.Errorf("maxUnknownMergeabilityPolls must be >= 0, got %d", p.MaxUnknownMergeabilityPolls)
 	}
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")

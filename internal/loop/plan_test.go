@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/tracker"
 )
 
 // TestWritePlanCommitBypassesPreCommitHooks guards the plan flow against the
@@ -70,5 +72,226 @@ func TestRecordCodePR(t *testing.T) {
 	}
 	if got, _, _ := st.Get(codePRURLKey); got != "https://example.com/x/y/pull/333" {
 		t.Errorf("codePRURLKey after update = %q, want updated URL", got)
+	}
+}
+
+// planPromptForReconcile mirrors a plan prompt that emits do-not-merge plan
+// PRs (UpdateIssueBody=true). The reconcile only fires on loops that
+// contain at least one such prompt.
+func planPromptForReconcile() *config.Prompt {
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	return p
+}
+
+// seedPlanPR registers a plan PR on the fake at the canonical "plan-issue-N"
+// head branch and label, mirroring publishPlanPR's bookkeeping. Returns the
+// PR's assigned number for assertion.
+func seedPlanPR(f *fakeTracker, issueNum int) int {
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	pr := &fakePR{
+		Number:  num,
+		Head:    planBranchName(issueNum),
+		Base:    "main",
+		Title:   "Plan: ...",
+		Labels:  []string{PlanPRLabel},
+		HTMLURL: "http://pr/" + planBranchName(issueNum),
+	}
+	f.prsByNumber[num] = pr
+	f.prsByPrefix[pr.Head] = &tracker.PR{
+		Number:  num,
+		Head:    pr.Head,
+		HTMLURL: pr.HTMLURL,
+	}
+	return num
+}
+
+// TestReconcilePlanPRsClosesWhenIssueClosed: a do-not-merge plan PR whose
+// issue has been closed (e.g. via the close-on-merge path from #244) is no
+// longer needed for review and must be closed, with a short comment
+// explaining why.
+func TestReconcilePlanPRsClosesWhenIssueClosed(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed", "loop/plan-done")
+	prNum := seedPlanPR(f, 1)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	got := f.comments[prNum]
+	if len(got) != 1 || got[0] != planPRClosedComment {
+		t.Errorf("plan PR comment = %v, want exactly %q", got, planPRClosedComment)
+	}
+}
+
+// TestReconcilePlanPRsClosesWhenAdvancedToCode: an issue that has left the
+// plan stage (carries loop/code* but no loop/plan*) means the plan was
+// accepted/consumed, so its plan PR must be closed.
+func TestReconcilePlanPRsClosesWhenAdvancedToCode(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code")
+	prNum := seedPlanPR(f, 1)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	if got := f.comments[prNum]; len(got) != 1 || got[0] != planPRClosedComment {
+		t.Errorf("plan PR comment = %v, want exactly %q", got, planPRClosedComment)
+	}
+}
+
+// TestReconcilePlanPRsKeepsActivePlanPROpen: while the issue is still in
+// the plan stage (carries loop/plan, loop/plan-in-process, or loop/plan-done
+// without any further advancement), the plan PR is in use for review and
+// must NOT be closed.
+func TestReconcilePlanPRsKeepsActivePlanPROpen(t *testing.T) {
+	for _, stageLabel := range []string{
+		"loop/plan",
+		"loop/plan-in-process",
+		"loop/plan-done",
+	} {
+		t.Run(stageLabel, func(t *testing.T) {
+			f := newFake()
+			f.add(1, "guettli", "open", stageLabel)
+			seedPlanPR(f, 1)
+
+			// stub stands in for acpx: the "loop/plan" sub-case
+			// matches the plan prompt's InputLabel and the runner
+			// would otherwise exec the real binary, which is absent
+			// in CI. The other sub-cases never reach dispatch, but
+			// passing a stub for all of them keeps the setup uniform.
+			r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+			r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+			if err := r.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			if len(f.closedPRs) != 0 {
+				t.Errorf("active plan PR must not be closed, closedPRs=%v", f.closedPRs)
+			}
+		})
+	}
+}
+
+// TestReconcilePlanPRsIdempotent: a second tick on the same fixture must
+// be a no-op — the previous tick already closed the PR, so the rescan must
+// not re-comment or error out (matches the "ListPRsByLabel only returns
+// open PRs" semantics).
+func TestReconcilePlanPRsIdempotent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed", "loop/plan-done")
+	prNum := seedPlanPR(f, 1)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #1: %v", err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #2: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs after two ticks = %v, want one entry %d", f.closedPRs, prNum)
+	}
+	if got := f.comments[prNum]; len(got) != 1 {
+		t.Errorf("plan PR comment count = %d, want 1 (no duplicates on rescan): %v", len(got), got)
+	}
+}
+
+// TestReconcilePlanPRsIgnoresUnrelatedDoNotMergePRs: an open PR carrying
+// the do-not-merge label but on a non-plan branch (e.g. a human-applied
+// label on an unrelated PR) is not ours to close. The reconcile must skip
+// it without erroring.
+func TestReconcilePlanPRsIgnoresUnrelatedDoNotMergePRs(t *testing.T) {
+	f := newFake()
+	// A do-not-merge PR on an unrelated branch — agentloop did not open this.
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	f.prsByNumber[num] = &fakePR{
+		Number:  num,
+		Head:    "human/wip",
+		Base:    "main",
+		Labels:  []string{PlanPRLabel},
+		HTMLURL: "http://pr/human-wip",
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Errorf("unrelated do-not-merge PR must not be closed: %v", f.closedPRs)
+	}
+}
+
+// TestReconcilePlanPRsHandlesDeletedIssue: when the plan PR's issue has
+// been deleted from the tracker (rare but possible), the PR has no
+// reviewable context left — close it.
+func TestReconcilePlanPRsHandlesDeletedIssue(t *testing.T) {
+	f := newFake()
+	// No issue added — GetIssue will return forges.ErrNotFound.
+	prNum := seedPlanPR(f, 1)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+}
+
+// TestIssueFromPlanBranch exercises the small parser that recovers the
+// issue number from a plan branch name. It is the only piece of identity
+// information the reconcile gets out of forges.PullRequest, so a regression
+// here would silently stop reaping plan PRs.
+func TestIssueFromPlanBranch(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantNum  int
+		wantOk   bool
+		describe string
+	}{
+		{"plan-issue-1", 1, true, "canonical"},
+		{"plan-issue-12345", 12345, true, "multi-digit"},
+		{"plan-issue-0", 0, false, "zero rejected"},
+		{"plan-issue-", 0, false, "missing number"},
+		{"plan-issue-abc", 0, false, "non-numeric"},
+		{"issue-1-foo", 0, false, "code branch shape"},
+		{"main", 0, false, "unrelated"},
+		{"", 0, false, "empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.describe, func(t *testing.T) {
+			gotNum, gotOk := issueFromPlanBranch(tc.in)
+			if gotNum != tc.wantNum || gotOk != tc.wantOk {
+				t.Errorf("issueFromPlanBranch(%q) = (%d, %v), want (%d, %v)",
+					tc.in, gotNum, gotOk, tc.wantNum, tc.wantOk)
+			}
+		})
 	}
 }

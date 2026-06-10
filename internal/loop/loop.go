@@ -271,6 +271,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
+	// Close plan PRs whose issue has left the plan stage. Runs after the
+	// prompts so a plan PR opened in this same tick (issue still in
+	// loop/plan*) is left alone, and runs after checkCIWorkflows so a
+	// freshly-opened CI-failure issue is never mistaken for one.
+	if r.hasPlanPrompt() {
+		if err := r.reconcilePlanPRs(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
+		}
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.
@@ -481,9 +490,15 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 }
 
 // resolveMultiLoopOne decides what to do with a single multi-labelled issue.
-// If after dropping OutputLabels at most one loop/* label remains, the
-// conflict is auto-resolved (the OutputLabels were stale leftovers). Otherwise
-// the issue is quarantined to NeedSupervisor.
+// If after dropping OutputLabels at most one loop/* label remains the conflict
+// is normally auto-resolved (the OutputLabels were stale leftovers). When the
+// forge exposes a label timeline (Tracker.ListIssueLabelEvents) we additionally
+// confirm the live label is newer than the OutputLabel before dropping it:
+// otherwise the OutputLabel is the freshly-set marker and the issue is
+// quarantined to NeedSupervisor instead, so a fresh OutputLabel is never
+// clobbered by a stale InputLabel sitting alongside it. Forges that do not
+// expose timing (ErrLabelTimingUnsupported) fall back to the established
+// drop-stale-OutputLabels behaviour.
 func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, outputs map[string]bool) error {
 	var keep, stale []string
 	for _, l := range loopLabels(issue) {
@@ -497,8 +512,82 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		r.stats.quarantined++
 		return r.quarantineOne(ctx, issue)
 	}
+	stale, err := r.filterFreshlySetOutputs(ctx, issue, keep, stale)
+	if err != nil {
+		return err
+	}
+	if stale == nil {
+		// All putative stale labels are actually fresh markers (newer than
+		// the live label): quarantine instead of clobbering them.
+		r.stats.quarantined++
+		return r.quarantineOne(ctx, issue)
+	}
 	r.stats.autoCleaned++
 	return r.dropStaleOutputs(ctx, issue, stale)
+}
+
+// filterFreshlySetOutputs consults the label timeline and decides which
+// putative-stale OutputLabels are actually safe to drop. Returns:
+//   - the original stale slice when no timeline data is needed (no stale
+//     labels, or no single live label to compare against) or the forge does
+//     not expose per-label timestamps (ErrLabelTimingUnsupported);
+//   - the original stale slice when the timeline confirms every stale label
+//     was applied strictly before the surviving live label — the normal
+//     "stale OutputLabel" case;
+//   - nil when the timeline shows at least one OutputLabel was applied
+//     at-or-after the live label — the "freshly-set OutputLabel" case that
+//     must NOT be clobbered (caller quarantines instead);
+//   - the underlying error for any other timeline failure, so the tick
+//     surfaces the problem and retries on the next iteration rather than
+//     silently dropping a fresh marker.
+func (r *Runner) filterFreshlySetOutputs(ctx context.Context, issue forges.Issue, keep, stale []string) ([]string, error) {
+	if len(stale) == 0 || len(keep) != 1 {
+		return stale, nil
+	}
+	events, err := r.Tracker.ListIssueLabelEvents(ctx, issue.Number)
+	if err != nil {
+		if errors.Is(err, tracker.ErrLabelTimingUnsupported) {
+			return stale, nil
+		}
+		return nil, fmt.Errorf("list label events for issue %d: %w", issue.Number, err)
+	}
+	keepAt, ok := latestLabeledAt(events, keep[0])
+	if !ok {
+		// No labeled event recorded for the live label — without an anchor
+		// we cannot prove anything, so fall back to the pre-timing behaviour.
+		return stale, nil
+	}
+	for _, s := range stale {
+		staleAt, ok := latestLabeledAt(events, s)
+		if !ok {
+			continue
+		}
+		if !staleAt.Before(keepAt) {
+			return nil, nil
+		}
+	}
+	return stale, nil
+}
+
+// latestLabeledAt returns the timestamp of the most recent "labeled" event for
+// name. Returns (_, false) when no such event exists in events. "unlabeled"
+// events are ignored: the issue presently carries the label, so what matters
+// is when it was most recently re-applied.
+func latestLabeledAt(events []tracker.LabelEvent, name string) (time.Time, bool) {
+	var (
+		latest time.Time
+		ok     bool
+	)
+	for _, e := range events {
+		if e.Action != tracker.LabelActionLabeled || e.Name != name {
+			continue
+		}
+		if !ok || e.CreatedAt.After(latest) {
+			latest = e.CreatedAt
+			ok = true
+		}
+	}
+	return latest, ok
 }
 
 // dropStaleOutputs rewrites the issue's labels to remove the named stale
@@ -988,6 +1077,9 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	st := r.store(issue.Number)
 	_ = st.Delete(promptKey)
 	_ = st.Delete(restartsKey)
+	// Release the merge-fix lane: the resumed healing run has finished and
+	// the issue is no longer occupying the InProcessLabel slot for it.
+	_ = st.Delete(mergeFixActiveKey)
 	if err := st.PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", issue.Number, err)
 	}
@@ -1468,7 +1560,10 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(infraRetriesKey)
 	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
+	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
+	_ = r.store(n).Delete(mergeFixActiveKey)
+	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
@@ -1502,7 +1597,8 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 
 // pollCIGateOne resolves one CI-pending issue:
 //   - no PR yet -> wait until next tick (the agent may still be opening it);
-//   - CI pending -> wait;
+//   - CI pending -> wait, or escalate to NeedSupervisor when the continuous
+//     pending streak has exceeded p.CIPendingTimeout (watchdog);
 //   - CI success -> advance to OutputLabel and full cleanup;
 //   - CI failure -> resume the same acpx session with a CI-fix prompt
 //     (relaunchForCIFix), or escalate to NeedSupervisor when the budget is
@@ -1523,13 +1619,16 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err != nil {
 		return err
 	}
+	st := r.store(issue.Number)
 	switch status {
 	case tracker.CIStatusPending:
-		return nil
+		return r.handleCIPendingTick(ctx, p, issue, pr)
 	case tracker.CIStatusSuccess:
+		_ = st.Delete(ciPendingSinceKey)
 		r.stats.ciPassed++
 		return r.handleCIPass(ctx, p, issue)
 	case tracker.CIStatusFailure:
+		_ = st.Delete(ciPendingSinceKey)
 		r.stats.ciFailed++
 		until, err := r.getCooldown()
 		if err != nil {
@@ -1542,6 +1641,54 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
 	}
+}
+
+// handleCIPendingTick advances the CI-pending watchdog for one issue parked
+// in CIGateLabel: it records (on the first pending observation) when the
+// current pending streak began, then escalates to NeedSupervisor once that
+// streak exceeds p.CIPendingTimeout. A zero p.CIPendingTimeout disables the
+// watchdog entirely and preserves the "wait forever" behaviour from before
+// this gate existed.
+func (r *Runner) handleCIPendingTick(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) error {
+	if p.CIPendingTimeout <= 0 {
+		return nil
+	}
+	st := r.store(issue.Number)
+	since, ok, err := readCIPendingSince(st)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return st.Set(ciPendingSinceKey, r.now().UTC().Format(time.RFC3339))
+	}
+	elapsed := r.now().Sub(since)
+	if elapsed < p.CIPendingTimeout {
+		return nil
+	}
+	r.stats.ciPendingTimedOut++
+	return r.fail(ctx, issue, fmt.Sprintf(
+		"agentloop: CI on PR #%d has stayed pending for %s (ciPendingTimeout %s). "+
+			"The workflow may be misconfigured, the runner stuck, or no required check has been queued. Escalating.",
+		pr.Number, elapsed.Truncate(time.Second), p.CIPendingTimeout))
+}
+
+// readCIPendingSince parses the persisted CI-pending streak start timestamp.
+// Returns (zero, false, nil) when the key is missing; treats an unparseable
+// value as "missing" so a corrupt write does not lock the issue out of the
+// watchdog (the next tick rewrites it).
+func readCIPendingSince(st *meta.Store) (time.Time, bool, error) {
+	v, ok, err := st.Get(ciPendingSinceKey)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !ok || v == "" {
+		return time.Time{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return time.Time{}, false, nil
+	}
+	return t, true, nil
 }
 
 // handleCIPass routes a CI-passing issue out of the CI gate.
@@ -1588,6 +1735,19 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: CI failed on PR #%d; CI-fix budget exhausted (%d/%d).",
 			pr.Number, count, p.MaxCIFixes))
+	}
+	// Gate against the merge-fix lane (issue #274): a CI-fix relaunch is a
+	// post-PR healing run and shares MergeFixConcurrency with conflict-fix
+	// relaunches in pollAutoMerge. Hold the relaunch when the lane is full
+	// so the next tick can retry once a slot frees.
+	if !r.isMergeFixActive(n) {
+		active, err := r.countMergeFixActive(ctx, p)
+		if err != nil {
+			return err
+		}
+		if active >= p.MergeFixConcurrency {
+			return nil
+		}
 	}
 	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 	if err != nil {
@@ -1651,6 +1811,13 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	}
 	next := count + 1
 	if err := st.Set(ciFixAttemptsKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	// Mark the relaunch as occupying the merge-fix lane (issue #274)
+	// BEFORE the label move so start() sees the marker as soon as the
+	// issue lands back in InProcessLabel and does not double-count it
+	// against the coding Concurrency budget.
+	if err := st.Set(mergeFixActiveKey, "1"); err != nil {
 		return err
 	}
 	// Move the issue back to InProcessLabel so the normal finish path picks
@@ -2040,9 +2207,18 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	// Count coding-lane occupants only — issues whose in-process run is a
+	// post-PR healing relaunch (mergeFixActiveKey set, see relaunchSession
+	// and relaunchForCIFix) belong to the merge-fix lane and must not
+	// consume the fresh-coding Concurrency budget. Without this split,
+	// behind-base PRs queued up for conflict resolution would freeze the
+	// loop's ability to start any new coding work at all (issue #274).
 	active := 0
 	for _, issue := range inProcess {
 		if issue.State == "closed" || hasAny(issue, r.excluded()) {
+			continue
+		}
+		if r.isMergeFixActive(issue.Number) {
 			continue
 		}
 		active++
@@ -2095,6 +2271,13 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
 			continue
+		}
+		// Sync the agentloop:waiting section before deciding what to do with
+		// the issue: writes the block when there are unmet deps, strips it
+		// the tick the last dep closes. Failure to update the body is per-issue
+		// noise — collect it but do not let it gate startOne.
+		if err := r.syncWaitingSection(ctx, issue, unmet); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: waiting section: %w", issue.Number, err))
 		}
 		if len(unmet) > 0 {
 			r.stats.waiting++
@@ -2436,6 +2619,42 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 
 func (r *Runner) store(n int) *meta.Store {
 	return meta.New(r.metaDir(n))
+}
+
+// isMergeFixActive reports whether issue n carries the mergeFixActiveKey
+// marker. start() uses this to exclude post-PR healing relaunches from the
+// coding Concurrency count so the two lanes are accounted independently
+// (issue #274). A missing or unreadable marker means "not a merge-fix",
+// which is the safe default (coding lane).
+func (r *Runner) isMergeFixActive(n int) bool {
+	v, ok, err := r.store(n).Get(mergeFixActiveKey)
+	if err != nil {
+		return false
+	}
+	return ok && v != ""
+}
+
+// countMergeFixActive returns how many InProcessLabel issues currently
+// occupy the merge-fix lane for prompt p. Called by relaunchSession /
+// relaunchForCIFix before they move another OutputLabel/CIGateLabel issue
+// back to InProcessLabel: a relaunch is held off when the count has hit
+// p.MergeFixConcurrency so a thundering herd of rebase agents cannot all
+// touch the same base branch at once.
+func (r *Runner) countMergeFixActive(ctx context.Context, p *config.Prompt) (int, error) {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, issue := range issues {
+		if issue.State == "closed" || hasAny(issue, r.excluded()) {
+			continue
+		}
+		if r.isMergeFixActive(issue.Number) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (r *Runner) lockPath(n int) string {

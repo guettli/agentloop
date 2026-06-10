@@ -397,6 +397,109 @@ body
 	}
 }
 
+func TestLoadPromptCIPendingTimeoutDefault(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIPendingTimeout != DefaultCIPendingTimeout {
+		t.Errorf("CIPendingTimeout = %s, want %s", p.CIPendingTimeout, DefaultCIPendingTimeout)
+	}
+}
+
+func TestLoadPromptCIPendingTimeoutExplicit(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+ciPendingTimeout: 1h15m
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIPendingTimeout != 75*time.Minute {
+		t.Errorf("CIPendingTimeout = %s, want 1h15m", p.CIPendingTimeout)
+	}
+}
+
+func TestLoadPromptCIPendingTimeoutDisabled(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+ciPendingTimeout: 0s
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.CIPendingTimeout != 0 {
+		t.Errorf("CIPendingTimeout = %s, want 0", p.CIPendingTimeout)
+	}
+}
+
+func TestLoadPromptCIPendingTimeoutBadDuration(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+ciPendingTimeout: not-a-duration
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciPendingTimeout") {
+		t.Fatalf("expected ciPendingTimeout parse error, got: %v", err)
+	}
+}
+
+func TestLoadPromptCIPendingTimeoutNegative(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+ciPendingTimeout: -5m
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciPendingTimeout") {
+		t.Fatalf("expected ciPendingTimeout >=0 error, got: %v", err)
+	}
+}
+
+func TestLoadPromptCIPendingTimeoutRequiresCIGate(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+ciPendingTimeout: 10m
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "ciPendingTimeout") || !strings.Contains(err.Error(), "ciGateLabel") {
+		t.Fatalf("expected ciPendingTimeout-requires-ciGateLabel error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadCIGateNamespace(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
@@ -601,6 +704,29 @@ body
 	}
 }
 
+func TestLoadPromptWaitingForReviewDefaultsWhenAutoMergeSet(t *testing.T) {
+	path := writePrompt(t, "code.md", `---
+inputLabel: loop/code
+inProcessLabel: loop/code-in-process
+outputLabel: loop/code-done
+ciGateLabel: loop/code-ci-pending
+autoMergeLabel: automerge
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.AutoMergeLabel != "automerge" {
+		t.Errorf("AutoMergeLabel = %q, want %q", p.AutoMergeLabel, "automerge")
+	}
+	if p.WaitingForReviewLabel != DefaultWaitingForReviewLabel {
+		t.Errorf("WaitingForReviewLabel = %q, want %q (the built-in default)",
+			p.WaitingForReviewLabel, DefaultWaitingForReviewLabel)
+	}
+}
+
 func TestLoadPromptAutoMergeNamespaceRejected(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
@@ -673,5 +799,77 @@ body
 	_, err := LoadPrompt(path)
 	if err == nil || !strings.Contains(err.Error(), "concurrency") {
 		t.Fatalf("expected concurrency error, got: %v", err)
+	}
+}
+
+func TestLoadPromptMergeFixConcurrencyOverride(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+mergeFixConcurrency: 2
+maxUnknownMergeabilityPolls: 7
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MergeFixConcurrency != 2 {
+		t.Errorf("MergeFixConcurrency = %d, want 2", p.MergeFixConcurrency)
+	}
+	if p.MaxUnknownMergeabilityPolls != 7 {
+		t.Errorf("MaxUnknownMergeabilityPolls = %d, want 7", p.MaxUnknownMergeabilityPolls)
+	}
+}
+
+func TestLoadPromptMergeFixConcurrencyDefault(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MergeFixConcurrency != DefaultMergeFixConcurrency {
+		t.Errorf("MergeFixConcurrency = %d, want %d", p.MergeFixConcurrency, DefaultMergeFixConcurrency)
+	}
+	if p.MaxUnknownMergeabilityPolls != DefaultMaxUnknownMergeabilityPolls {
+		t.Errorf("MaxUnknownMergeabilityPolls = %d, want %d", p.MaxUnknownMergeabilityPolls, DefaultMaxUnknownMergeabilityPolls)
+	}
+}
+
+func TestLoadPromptBadMergeFixConcurrency(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+mergeFixConcurrency: 0
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "mergeFixConcurrency") {
+		t.Fatalf("expected mergeFixConcurrency error, got: %v", err)
+	}
+}
+
+func TestLoadPromptBadMaxUnknownMergeabilityPolls(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+maxUnknownMergeabilityPolls: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxUnknownMergeabilityPolls") {
+		t.Fatalf("expected maxUnknownMergeabilityPolls error, got: %v", err)
 	}
 }

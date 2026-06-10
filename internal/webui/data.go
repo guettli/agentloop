@@ -342,8 +342,8 @@ func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
 
 // Data is the read-only view of a running agentloop installation.
 //
-// All methods recompute from disk on each call so the UI always reflects the
-// latest tick. With htmx polling this stays cheap (a few stat calls per page).
+// All methods recompute from disk on each call so callers always see the
+// latest tick; each call is only a handful of stat reads.
 type Data struct {
 	LoopDir string
 	DataDir string

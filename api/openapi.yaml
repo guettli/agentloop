@@ -1,0 +1,873 @@
+openapi: 3.1.0
+info:
+  title: AgentLoop Web UI v1
+  version: 1.0.0
+  summary: Spec-first contract for the AgentLoop Web UI HTTP+JSON API.
+  description: |
+    The v1 surface that the Web-UI SPA (and any other client) consumes.
+
+    Versioning is path-based: every operation lives under `/api/v1`. Once
+    published, `v1` is frozen — any breaking change ships as `/api/v2`.
+
+    The contract is the source of truth: Go server types and the TypeScript
+    client are regenerated from this file via `oapi-codegen` and
+    `openapi-typescript`. CI fails if regenerated output diverges from what
+    is committed.
+
+    Two authentication schemes are interchangeable on every authenticated
+    operation. The browser SPA sends `agentloop_session` as an HTTP-only
+    cookie; programmatic clients (CLI, automation) send a `Bearer` token via
+    `Authorization`. The audience is internal-only (see issue #254). Public
+    endpoints — webhook receipt, Prometheus `/metrics`, login/registration —
+    sit outside `/api/v1` and are out of scope here.
+servers:
+  - url: /
+    description: Same-origin, the URL the Web UI is served from.
+
+tags:
+  - name: dashboard
+    description: Aggregated view that powers the landing page.
+  - name: loops
+    description: Configured loops and their issues.
+  - name: issues
+    description: One issue's on-disk meta directory, including its runs.
+  - name: runs
+    description: One run-XXXX directory under an issue.
+  - name: lock
+    description: Global agentloop.lock state.
+  - name: passkeys
+    description: Passkey registration approval queue and approved-user list.
+  - name: events
+    description: SSE event payload schemas (the stream itself is defined elsewhere).
+
+paths:
+  /api/v1/dashboard:
+    get:
+      operationId: getDashboard
+      tags: [dashboard]
+      summary: Per-loop summary counts plus the aggregated total.
+      description: |
+        Returns the summary strip data: one `SummaryView` per loop keyed by
+        loop name, plus a `total` aggregating all loops. Each issue
+        contributes to exactly one of `running` / `awaitingCI` / `failed24h`
+        / `done`, or to none of them if idle.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Summary view.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/loops:
+    get:
+      operationId: listLoops
+      tags: [loops]
+      summary: List every configured loop.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Loops list.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LoopView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/loops/{loop}/issues:
+    get:
+      operationId: listLoopIssues
+      tags: [loops, issues]
+      summary: List every issue (NNNN.meta directory) for the loop.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+      responses:
+        "200":
+          description: Issues for the loop, sorted by issue number ascending.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/IssueView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/loops/{loop}/issues/{number}:
+    get:
+      operationId: getIssue
+      tags: [issues]
+      summary: One issue's detail, including the most recent runs.
+      description: |
+        Includes the first `DefaultRunPageSize` most recent runs inline. Use
+        `GET /api/v1/loops/{loop}/issues/{number}/runs` to page further back.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "200":
+          description: Issue detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/loops/{loop}/issues/{number}/runs:
+    get:
+      operationId: listIssueRuns
+      tags: [issues, runs]
+      summary: Page through an issue's runs newest-first.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+        - name: offset
+          in: query
+          description: Number of newest runs to skip. Negative values are clamped to 0.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          description: Maximum number of runs to return. Clamped to `MaxRunPageSize`.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            default: 5
+      responses:
+        "200":
+          description: Window of runs plus the unbounded total.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunsPage"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/loops/{loop}/issues/{number}/runs/{run}:
+    get:
+      operationId: getRun
+      tags: [runs]
+      summary: One run's parsed transcript plus its file presence flags.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+        - $ref: "#/components/parameters/RunName"
+      responses:
+        "200":
+          description: Run detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/loops/{loop}/issues/{number}/runs/{run}/files/{file}:
+    get:
+      operationId: getRunFile
+      tags: [runs]
+      summary: Download one whitelisted raw file from a run.
+      description: |
+        `file` is matched against an exact allow-list (`output.json`,
+        `prompt.txt`, `stderr.log`). Anything else returns 404.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+        - $ref: "#/components/parameters/RunName"
+        - name: file
+          in: path
+          required: true
+          description: Allow-listed filename.
+          schema:
+            type: string
+            enum: [output.json, prompt.txt, stderr.log]
+      responses:
+        "200":
+          description: Raw bytes from the file.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/lock:
+    get:
+      operationId: getGlobalLock
+      tags: [lock]
+      summary: State of the global `agentloop.lock` file.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Lock state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GlobalLockView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/passkeys/pending:
+    get:
+      operationId: listPendingPasskeys
+      tags: [passkeys]
+      summary: List passkey registrations awaiting operator approval.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Pending registrations, sorted by username.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PendingPasskey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/passkeys:
+    get:
+      operationId: listApprovedPasskeys
+      tags: [passkeys]
+      summary: List approved Web UI users.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Approved users, sorted by username.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ApprovedPasskey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/passkeys/pending/{username}/approve:
+    post:
+      operationId: approvePendingPasskey
+      tags: [passkeys]
+      summary: Approve a pending passkey registration.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Username"
+      responses:
+        "200":
+          description: The freshly approved user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovedPasskey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: An approved user with this name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/passkeys/pending/{username}/reject:
+    post:
+      operationId: rejectPendingPasskey
+      tags: [passkeys]
+      summary: Reject (delete) a pending passkey registration.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Username"
+      responses:
+        "204":
+          description: Pending registration removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  parameters:
+    LoopName:
+      name: loop
+      in: path
+      required: true
+      description: Loop directory name (matches `loops/<loop>/config.yaml`).
+      schema:
+        type: string
+        minLength: 1
+    IssueNumber:
+      name: number
+      in: path
+      required: true
+      description: Forge-side issue number.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+    RunName:
+      name: run
+      in: path
+      required: true
+      description: Run directory basename (e.g. `run-20260607T180755.163788196Z`).
+      schema:
+        type: string
+        pattern: "^run-[0-9]{8}T[0-9]{6}\\.[0-9]{9}Z$"
+    Username:
+      name: username
+      in: path
+      required: true
+      description: Web UI username.
+      schema:
+        type: string
+        pattern: "^[a-zA-Z0-9._-]{1,64}$"
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid session cookie / bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: The requested loop, issue, run or file does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: agentloop_session
+      description: |
+        HTTP-only session cookie minted by `POST /auth/login/finish` after a
+        successful WebAuthn ceremony. Default lifetime 24 h.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Programmatic-client bearer token. The audience is internal-only —
+        the operator mints these tokens locally; there is no /token endpoint.
+
+  schemas:
+    Error:
+      type: object
+      description: Plain-text error wrapped as JSON for machine clients.
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    LoopView:
+      type: object
+      description: One `loops/<loop>` directory as the UI sees it.
+      additionalProperties: false
+      required: [name, repoURL, prompts]
+      properties:
+        name:
+          type: string
+        repoURL:
+          type: string
+          description: |
+            Forge HTML root for the loop's repository (e.g.
+            `https://github.com/<owner>/<repo>`). The string `(invalid config)`
+            is reported in place of the URL when the loop's `config.yaml`
+            failed to parse.
+        prompts:
+          type: array
+          items:
+            type: string
+          description: Names of the prompts declared under the loop.
+
+    IssueView:
+      type: object
+      description: |
+        On-disk state of one issue's `NNNN.meta` directory. Mirrors
+        `internal/webui.IssueView` (the existing data layer types) so the
+        Web UI does not have to translate.
+      additionalProperties: false
+      required:
+        - number
+        - prompt
+        - hasLock
+        - lockLive
+        - lockPID
+        - lockMatch
+        - latestRun
+        - latestRunStart
+        - hasLatestRun
+        - rateLimitCount
+        - rateLimitMax
+        - rateLimitWindowSeconds
+        - issueURL
+        - planPRNumber
+        - planPRURL
+        - codePRNumber
+        - codePRURL
+        - hasSession
+      properties:
+        number:
+          type: integer
+          format: int32
+        prompt:
+          type: string
+        hasLock:
+          type: boolean
+        lockLive:
+          type: boolean
+        lockPID:
+          type: integer
+          format: int32
+        lockMatch:
+          type: string
+        latestRun:
+          type: string
+          description: Basename of the latest run directory, or empty if none.
+        latestRunStart:
+          type: string
+          format: date-time
+        hasLatestRun:
+          type: boolean
+        result:
+          $ref: "#/components/schemas/RunResult"
+        rateLimitCount:
+          type: integer
+          format: int32
+        rateLimitMax:
+          type: integer
+          format: int32
+        rateLimitWindowSeconds:
+          type: integer
+          format: int64
+          description: |
+            Sliding-window size for `rateLimitCount`, in seconds. Encoded as
+            seconds rather than a duration string so generated TS clients get
+            a plain `number`.
+        issueURL:
+          type: string
+        planPRNumber:
+          type: integer
+          format: int32
+        planPRURL:
+          type: string
+        codePRNumber:
+          type: integer
+          format: int32
+        codePRURL:
+          type: string
+        hasSession:
+          type: boolean
+
+    IssueDetail:
+      type: object
+      description: |
+        `IssueView` plus a windowed list of runs (the first paint of the
+        per-issue page). `totalRuns` reports the unbounded count so the SPA
+        can decide whether to offer a "show older runs" button.
+      additionalProperties: false
+      required: [issue, runs, totalRuns]
+      properties:
+        issue:
+          $ref: "#/components/schemas/IssueView"
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunView"
+        totalRuns:
+          type: integer
+          format: int32
+
+    RunsPage:
+      type: object
+      description: Pagination envelope for `GET .../runs`.
+      additionalProperties: false
+      required: [runs, totalRuns]
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunView"
+        totalRuns:
+          type: integer
+          format: int32
+
+    RunResult:
+      type: object
+      description: |
+        Terminal outcome of one agent run, parsed from `output.json`. Mirrors
+        `internal/agent.Result` — all fields are required so generated clients
+        can rely on a stable shape (booleans default to false, strings to "").
+      additionalProperties: false
+      required:
+        - success
+        - stopReason
+        - errorMessage
+        - errorKind
+        - text
+        - route
+        - crashed
+        - inputTokens
+        - outputTokens
+      properties:
+        success:
+          type: boolean
+        stopReason:
+          type: string
+        errorMessage:
+          type: string
+        errorKind:
+          type: string
+        text:
+          type: string
+        route:
+          type: string
+        crashed:
+          type: boolean
+        inputTokens:
+          type: integer
+          format: int32
+        outputTokens:
+          type: integer
+          format: int32
+
+    RunView:
+      type: object
+      description: One `run-XXXX/` directory as the UI sees it.
+      additionalProperties: false
+      required: [name, id, start, loopName, issueNum, expanded]
+      properties:
+        name:
+          type: string
+        id:
+          type: string
+          description: CSS-safe variant of `name` (dots stripped).
+        start:
+          type: string
+          format: date-time
+        result:
+          $ref: "#/components/schemas/RunResult"
+        loopName:
+          type: string
+        issueNum:
+          type: integer
+          format: int32
+        expanded:
+          type: boolean
+          description: |
+            True on the run whose accordion body the SPA should pre-open
+            (only set on the latest run of the first page).
+
+    RunDetail:
+      type: object
+      description: One run's parsed transcript plus the presence of raw files.
+      additionalProperties: false
+      required:
+        - loopName
+        - issueNum
+        - name
+        - start
+        - transcript
+        - hasOutput
+        - hasPrompt
+        - hasStderr
+      properties:
+        loopName:
+          type: string
+        issueNum:
+          type: integer
+          format: int32
+        name:
+          type: string
+        start:
+          type: string
+          format: date-time
+        result:
+          $ref: "#/components/schemas/RunResult"
+        transcript:
+          $ref: "#/components/schemas/Transcript"
+        hasOutput:
+          type: boolean
+        hasPrompt:
+          type: boolean
+        hasStderr:
+          type: boolean
+
+    Transcript:
+      type: object
+      description: Full ordered timeline of one run's `output.json`.
+      additionalProperties: false
+      required:
+        - entries
+        - inputTokens
+        - outputTokens
+        - stopReason
+        - errorMessage
+        - errorKind
+        - success
+        - truncated
+        - bytesRead
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/TranscriptEntry"
+        inputTokens:
+          type: integer
+          format: int32
+        outputTokens:
+          type: integer
+          format: int32
+        stopReason:
+          type: string
+        errorMessage:
+          type: string
+        errorKind:
+          type: string
+        success:
+          type: boolean
+        truncated:
+          type: boolean
+        bytesRead:
+          type: integer
+          format: int64
+
+    TranscriptEntry:
+      type: object
+      description: One element on the transcript timeline.
+      additionalProperties: false
+      required: [kind, text, tool, status, toolID, title, input, output]
+      properties:
+        kind:
+          type: string
+          enum:
+            - agent_message
+            - agent_thought
+            - user_message
+            - tool_call
+            - error
+            - result
+        text:
+          type: string
+        tool:
+          type: string
+        status:
+          type: string
+        toolID:
+          type: string
+        title:
+          type: string
+        input:
+          type: string
+        output:
+          type: string
+
+    GlobalLockView:
+      type: object
+      description: State of the global `agentloop.lock` file.
+      additionalProperties: false
+      required: [held, live, pid, match]
+      properties:
+        held:
+          type: boolean
+        live:
+          type: boolean
+        pid:
+          type: integer
+          format: int32
+        match:
+          type: string
+
+    SummaryView:
+      type: object
+      description: |
+        Per-loop (and aggregated) bucket counts shown on the dashboard. Each
+        issue contributes to `total` plus exactly one of the visible counters,
+        or to none of them if it is idle.
+      additionalProperties: false
+      required:
+        - total
+        - running
+        - staleLocks
+        - awaitingCI
+        - failed24h
+        - done
+        - latestRunStart
+        - health
+        - badge
+      properties:
+        total:
+          type: integer
+          format: int32
+        running:
+          type: integer
+          format: int32
+        staleLocks:
+          type: integer
+          format: int32
+        awaitingCI:
+          type: integer
+          format: int32
+        failed24h:
+          type: integer
+          format: int32
+        done:
+          type: integer
+          format: int32
+        latestRunStart:
+          type: string
+          format: date-time
+        health:
+          type: string
+          enum: [red, amber, green]
+          description: |
+            Single-colour roll-up. Red beats amber beats green so a single
+            failure is never hidden by a wall of successes.
+        badge:
+          $ref: "#/components/schemas/LoopBadge"
+
+    LoopBadge:
+      type: object
+      description: |
+        Single-status badge shown next to a loop on the dashboard.
+        Precedence: `failing` > `active` > `idle` > `stale`.
+      additionalProperties: false
+      required: [kind, count]
+      properties:
+        kind:
+          type: string
+          enum: [failing, active, idle, stale]
+        count:
+          type: integer
+          format: int32
+
+    DashboardView:
+      type: object
+      description: |
+        Top-level payload for `GET /api/v1/dashboard`. `perLoop` is keyed by
+        loop name; `total` is the aggregated view across every loop.
+      additionalProperties: false
+      required: [perLoop, total]
+      properties:
+        perLoop:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/SummaryView"
+        total:
+          $ref: "#/components/schemas/SummaryView"
+
+    PendingPasskey:
+      type: object
+      description: A passkey registration awaiting operator approval.
+      additionalProperties: false
+      required: [username, displayName, createdAt, remoteAddr]
+      properties:
+        username:
+          type: string
+        displayName:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        remoteAddr:
+          type: string
+          description: Client IP that completed the WebAuthn ceremony.
+
+    ApprovedPasskey:
+      type: object
+      description: A Web UI user (approved registration).
+      additionalProperties: false
+      required: [username, displayName, createdAt, credentialCount]
+      properties:
+        username:
+          type: string
+        displayName:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        credentialCount:
+          type: integer
+          format: int32
+          description: Number of registered WebAuthn credentials for the user.
+
+    SSEEvent:
+      type: object
+      description: |
+        Envelope for one server-sent event on the future
+        `GET /api/v1/events` stream. The stream itself ships in a separate
+        issue; the payload schemas are defined here so the contract stays in
+        one place and both the Go server and TS client can generate types
+        for the events as soon as they land.
+      additionalProperties: false
+      required: [event, data]
+      properties:
+        event:
+          type: string
+          enum:
+            - dashboard
+            - issue
+            - run
+            - lock
+          description: Discriminator matching the SSE `event:` field.
+        data:
+          oneOf:
+            - $ref: "#/components/schemas/DashboardView"
+            - $ref: "#/components/schemas/IssueView"
+            - $ref: "#/components/schemas/RunView"
+            - $ref: "#/components/schemas/GlobalLockView"

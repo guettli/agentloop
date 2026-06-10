@@ -115,6 +115,13 @@ type fakeTracker struct {
 	// merged. CloseIssue also flips the issue's stored State to "closed".
 	closed []int
 
+	// closedPRs records every PR number passed to ClosePR, in call order,
+	// so tests can assert reconcilePlanPRs retires stale plan PRs.
+	// ClosePR also drops the PR from prsByNumber and prsByPrefix so a
+	// subsequent ListPRsByLabel / FindPRByBranchPrefix no longer sees it
+	// (mirroring the forge: only open PRs are listed).
+	closedPRs []int
+
 	// workflowRuns is what ListWorkflowRuns returns; nil means "no
 	// workflows configured" (the typical case for tests that do not
 	// exercise the CI workflow check).
@@ -131,6 +138,23 @@ type fakeTracker struct {
 	prsByNumber map[int]*fakePR
 	// nextPRNumber is the next PR number CreatePR will assign.
 	nextPRNumber int
+
+	// labelEvents records the canned label timeline ListIssueLabelEvents
+	// should return for each issue. Tests that exercise the ordering guard
+	// in resolveMultiLoop populate this; an absent entry means
+	// "issue not in map".
+	labelEvents map[int][]tracker.LabelEvent
+
+	// labelEventsErr maps issue numbers to a canned error from
+	// ListIssueLabelEvents. Use tracker.ErrLabelTimingUnsupported to
+	// model a forge without label timing, or any other error to model
+	// a transient API failure.
+	labelEventsErr map[int]error
+
+	// bodyUpdates counts UpdateIssueBody calls per issue number. Tests
+	// assert this to prove the waiting-section flow does not churn the
+	// body when nothing changed across ticks.
+	bodyUpdates map[int]int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -169,6 +193,9 @@ func newFake() *fakeTracker {
 		nextIssueNumber:  1000,
 		prsByNumber:      map[int]*fakePR{},
 		nextPRNumber:     1000,
+		labelEvents:      map[int][]tracker.LabelEvent{},
+		labelEventsErr:   map[int]error{},
+		bodyUpdates:      map[int]int{},
 	}
 }
 
@@ -238,6 +265,9 @@ func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string
 		return forges.ErrNotFound
 	}
 	is.Body = body
+	if f.bodyUpdates != nil {
+		f.bodyUpdates[number]++
+	}
 	return nil
 }
 
@@ -326,6 +356,40 @@ func (f *fakeTracker) CloseIssue(_ context.Context, number int) error {
 	return nil
 }
 
+func (f *fakeTracker) ClosePR(_ context.Context, number int) error {
+	f.closedPRs = append(f.closedPRs, number)
+	if pr, ok := f.prsByNumber[number]; ok {
+		// Forget the PR so subsequent List/Find calls reflect the closed
+		// state — the production tracker only returns open PRs for the
+		// queries the loop uses.
+		delete(f.prsByNumber, number)
+		delete(f.prsByPrefix, pr.Head)
+	}
+	return nil
+}
+
+func (f *fakeTracker) ListPRsByLabel(_ context.Context, label string) ([]tracker.PR, error) {
+	// Iterate prsByNumber in number order so test assertions are stable.
+	nums := make([]int, 0, len(f.prsByNumber))
+	for n := range f.prsByNumber {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	var out []tracker.PR
+	for _, n := range nums {
+		pr := f.prsByNumber[n]
+		if !contains(pr.Labels, label) {
+			continue
+		}
+		out = append(out, tracker.PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			HTMLURL: pr.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
 func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string) error {
 	d, ok := f.prDetails[number]
 	if !ok {
@@ -333,6 +397,13 @@ func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string
 	}
 	d.Labels = append([]string(nil), labels...)
 	return nil
+}
+
+func (f *fakeTracker) ListIssueLabelEvents(_ context.Context, number int) ([]tracker.LabelEvent, error) {
+	if err, ok := f.labelEventsErr[number]; ok {
+		return nil, err
+	}
+	return append([]tracker.LabelEvent(nil), f.labelEvents[number]...), nil
 }
 
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
@@ -1898,17 +1969,20 @@ func TestRunRecordsMetricsRegistry(t *testing.T) {
 // before the issue advances to OutputLabel.
 func codeWithCIGatePrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:           "code",
-		InputLabel:     "loop/code",
-		InProcessLabel: "loop/code-in-process",
-		OutputLabel:    "loop/code-done",
-		CIGateLabel:    "loop/code-ci-pending",
-		MaxCIFixes:     config.DefaultMaxCIFixes,
-		OpenOnly:       true,
-		Concurrency:    1,
-		Timeout:        config.DefaultTimeout,
-		MaxRestarts:    config.DefaultMaxRestarts,
-		Body:           "do the code",
+		Name:                        "code",
+		InputLabel:                  "loop/code",
+		InProcessLabel:              "loop/code-in-process",
+		OutputLabel:                 "loop/code-done",
+		CIGateLabel:                 "loop/code-ci-pending",
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		OpenOnly:                    true,
+		Concurrency:                 1,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Timeout:                     config.DefaultTimeout,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		Body:                        "do the code",
 	}
 }
 
@@ -2003,7 +2077,9 @@ func TestCIGatePassAdvancesToOutput(t *testing.T) {
 }
 
 // TestCIGatePendingWaits: a pending CI run leaves the issue in CIGateLabel
-// for a later tick.
+// for a later tick. The watchdog records the start of the pending streak on
+// the first observation so a later tick can decide whether the timeout has
+// been exceeded.
 func TestCIGatePendingWaits(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
@@ -2017,6 +2093,166 @@ func TestCIGatePendingWaits(t *testing.T) {
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") {
 		t.Fatalf("pending CI should leave issue in gate: %v", got)
+	}
+	v, ok, err := r.store(1).Get(ciPendingSinceKey)
+	if err != nil {
+		t.Fatalf("read ciPendingSinceKey: %v", err)
+	}
+	if !ok || v == "" {
+		t.Fatal("first pending observation must record ciPendingSinceKey")
+	}
+}
+
+// TestCIGatePendingWatchdogWaitsUntilTimeout: once the watchdog timer is
+// set, ticks within the configured timeout window leave the issue in
+// CIGateLabel (no comment, no escalation, no double-write of the timer).
+func TestCIGatePendingWatchdogWaitsUntilTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer 10 minutes ago — under the default 30m timeout.
+	start := now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(ciPendingSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("within timeout the issue must stay in gate: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no comment expected within timeout, got %v", f.comments[1])
+	}
+	if v, _, _ := r.store(1).Get(ciPendingSinceKey); v != start {
+		t.Fatalf("ciPendingSinceKey should not be rewritten on follow-up pending ticks: got %q want %q", v, start)
+	}
+}
+
+// TestCIGatePendingWatchdogEscalates: when the recorded pending streak has
+// exceeded the prompt's CIPendingTimeout, pollCIGateOne escalates the issue
+// to NeedSupervisor with a comment that explains why.
+func TestCIGatePendingWatchdogEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer well past the default 30m timeout.
+	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(ciPendingSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("timed-out CI gate must escalate to NeedSupervisor: %v", got)
+	}
+	// The CIGateLabel is preserved alongside SupervisorLabel so the supervisor
+	// sees the state the issue was escalated from (matches fail() semantics).
+	if !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("loop/code-ci-pending should be preserved alongside NeedSupervisor: %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatal("expected a watchdog escalation comment")
+	}
+	if !strings.Contains(f.comments[1][0], "stayed pending") || !strings.Contains(f.comments[1][0], "PR #7") {
+		t.Fatalf("comment should explain the timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGatePendingWatchdogDisabled: CIPendingTimeout=0 preserves the
+// pre-watchdog "wait forever" behaviour — no timer is written and no
+// escalation happens regardless of how long CI has been pending.
+func TestCIGatePendingWatchdogDisabled(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	// No ciStatus entry == pending.
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 0
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("watchdog disabled: issue must stay in gate, got %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("watchdog disabled: ciPendingSinceKey must not be written")
+	}
+}
+
+// TestCIGatePendingTimerClearedOnSuccess: a CI success after a pending
+// streak clears the timer (and advances the issue out of the gate) so any
+// future re-entry to the gate starts with a fresh deadline.
+func TestCIGatePendingTimerClearedOnSuccess(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusSuccess
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("CI success should advance to OutputLabel: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("ciPendingSinceKey should be cleared after CI success")
+	}
+}
+
+// TestCIGatePendingTimerClearedOnFailure: a CI failure after a pending
+// streak clears the timer before relaunching the agent — a later pending
+// streak (post CI-fix push) must not inherit the old deadline.
+func TestCIGatePendingTimerClearedOnFailure(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("ciPendingSinceKey should be cleared after CI failure")
 	}
 }
 
@@ -3080,37 +3316,70 @@ func TestPrependManagedSection(t *testing.T) {
 	})
 }
 
-// TestAppendManagedSection covers the bottom-placement primitive used for the
-// author-skip block: marker absent => appended at the BOTTOM; marker present
-// => section replaced in place.
+// TestAppendManagedSection mirrors TestPrependManagedSection for the
+// bottom-insert variant the waiting flow uses: marker absent => appended
+// at the END of the body; marker present => replaced in place; empty
+// body => just the section.
 func TestAppendManagedSection(t *testing.T) {
-	const marker = "agentloop-skipped"
+	const marker = "agentloop:waiting"
 	openTag := "<!-- " + marker + " -->"
 	closeTag := "<!-- /" + marker + " -->"
 
 	t.Run("marker absent goes to bottom", func(t *testing.T) {
 		body := "Original request from the maintainer.\n"
-		got := appendManagedSection(body, marker, "why")
-		want := "Original request from the maintainer." + "\n\n" + openTag + "\nwhy\n" + closeTag
+		got := appendManagedSection(body, marker, "note")
+		want := "Original request from the maintainer." + "\n\n" + openTag + "\nnote\n" + closeTag + "\n"
 		if got != want {
 			t.Errorf("got:\n%q\nwant:\n%q", got, want)
 		}
 	})
 
 	t.Run("marker present is replaced in place", func(t *testing.T) {
-		body := "Top.\n\n" + openTag + "\nold\n" + closeTag + "\n\nTail.\n"
+		body := "Original.\n\n" + openTag + "\nold\n" + closeTag + "\nTrailing.\n"
 		got := appendManagedSection(body, marker, "new")
-		want := "Top.\n\n" + openTag + "\nnew\n" + closeTag + "\n\nTail.\n"
+		want := "Original.\n\n" + openTag + "\nnew\n" + closeTag + "\nTrailing.\n"
 		if got != want {
 			t.Errorf("got:\n%q\nwant:\n%q", got, want)
 		}
 	})
 
 	t.Run("empty body becomes one section", func(t *testing.T) {
-		got := appendManagedSection("", marker, "why")
-		want := openTag + "\nwhy\n" + closeTag + "\n"
+		got := appendManagedSection("", marker, "note")
+		want := openTag + "\nnote\n" + closeTag + "\n"
 		if got != want {
 			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+}
+
+// TestStripManagedSection: the strip helper removes the marker block plus
+// its separating blank line, leaves untouched bodies alone, and returns
+// "" for a body that contained only the block.
+func TestStripManagedSection(t *testing.T) {
+	const marker = "agentloop:waiting"
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	t.Run("noop when marker absent", func(t *testing.T) {
+		body := "Plain body.\n"
+		if got := stripManagedSection(body, marker); got != body {
+			t.Errorf("got:\n%q\nwant unchanged:\n%q", got, body)
+		}
+	})
+
+	t.Run("removes block appended at bottom", func(t *testing.T) {
+		body := "Feature.\n\n" + openTag + "\nold\n" + closeTag + "\n"
+		got := stripManagedSection(body, marker)
+		want := "Feature.\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("body of just the block becomes empty", func(t *testing.T) {
+		body := openTag + "\nonly\n" + closeTag + "\n"
+		if got := stripManagedSection(body, marker); got != "" {
+			t.Errorf("got %q, want \"\"", got)
 		}
 	})
 }

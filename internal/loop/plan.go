@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -209,30 +210,6 @@ func prependManagedSection(body, marker, content string) string {
 	return body[:start] + section + body[end:]
 }
 
-// appendManagedSection rewrites the section delimited by
-// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the markers
-// exist, the section is replaced in place (preserving its current
-// position). If they are absent, the section is appended at the BOTTOM of
-// body — mirroring prependManagedSection but for blocks that belong at the
-// end of the issue (like the agentloop-summary runs table).
-func appendManagedSection(body, marker, content string) string {
-	openTag := "<!-- " + marker + " -->"
-	closeTag := "<!-- /" + marker + " -->"
-	section := openTag + "\n" + content + "\n" + closeTag
-
-	if start := strings.Index(body, openTag); start >= 0 {
-		if rel := strings.Index(body[start+len(openTag):], closeTag); rel >= 0 {
-			end := start + len(openTag) + rel + len(closeTag)
-			return body[:start] + section + body[end:]
-		}
-	}
-	trimmed := strings.TrimRight(body, "\n")
-	if trimmed == "" {
-		return section + "\n"
-	}
-	return trimmed + "\n\n" + section
-}
-
 // prependBody inserts section above body, separated by a blank line. An
 // empty body becomes just the section. Leading newlines in body are
 // trimmed so the section always appears at line 0.
@@ -242,6 +219,78 @@ func prependBody(body, section string) string {
 		return section + "\n"
 	}
 	return section + "\n\n" + body
+}
+
+// appendManagedSection rewrites the section delimited by
+// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the markers
+// exist, the section is replaced in place (preserving its current
+// position — so a user who moved the block elsewhere keeps it there). If
+// they are absent, the section is appended at the BOTTOM of body — used by
+// the waiting-on-dependencies flow so the note appears below the issue's
+// own description, matching the convention shown in #248.
+func appendManagedSection(body, marker, content string) string {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+	section := openTag + "\n" + content + "\n" + closeTag
+
+	start := strings.Index(body, openTag)
+	if start < 0 {
+		return appendBody(body, section)
+	}
+	rel := strings.Index(body[start+len(openTag):], closeTag)
+	if rel < 0 {
+		return appendBody(body, section)
+	}
+	end := start + len(openTag) + rel + len(closeTag)
+	return body[:start] + section + body[end:]
+}
+
+// appendBody inserts section below body, separated by a blank line. An
+// empty body becomes just the section. Trailing newlines in body are
+// trimmed so the section always sits flush against the issue text.
+func appendBody(body, section string) string {
+	body = strings.TrimRight(body, "\n")
+	if body == "" {
+		return section + "\n"
+	}
+	return body + "\n\n" + section + "\n"
+}
+
+// stripManagedSection removes the "<!-- <marker> -->" / "<!-- /<marker> -->"
+// block from body if present, along with the blank line that separated it
+// from the surrounding text. Returns body unchanged when the markers are
+// absent (or malformed — open tag without close tag).
+func stripManagedSection(body, marker string) string {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	start := strings.Index(body, openTag)
+	if start < 0 {
+		return body
+	}
+	rel := strings.Index(body[start+len(openTag):], closeTag)
+	if rel < 0 {
+		return body
+	}
+	end := start + len(openTag) + rel + len(closeTag)
+	// Eat one immediately-following newline so a section originally
+	// inserted with a trailing "\n" does not leave a blank line behind.
+	if end < len(body) && body[end] == '\n' {
+		end++
+	}
+	// If the block started after a blank-line separator, eat the leading
+	// "\n\n" that appendBody/prependBody inserted to space it from the
+	// surrounding text, so removing the block leaves the body tidy.
+	trimStart := start
+	for trimStart > 0 && body[trimStart-1] == '\n' {
+		trimStart--
+	}
+	// Preserve at most one trailing newline of whatever came before, so
+	// the issue body keeps its usual paragraph break.
+	if trimStart < start {
+		trimStart++
+	}
+	return body[:trimStart] + body[end:]
 }
 
 // readPlanPR returns the plan PR number and URL persisted in meta, or (0,
@@ -295,4 +344,112 @@ type storeGetter interface {
 type codePRWriter interface {
 	storeGetter
 	Set(key, value string) error
+}
+
+// planStageLabels is the set of labels that mean "this issue is still in the
+// plan stage": the input, in-process and output labels of every prompt that
+// emits a plan PR (UpdateIssueBody=true). An issue carrying none of these has
+// either advanced past planning (e.g. to loop/code) or been quarantined to
+// NeedSupervisor — either way the plan PR has served its purpose.
+func (r *Runner) planStageLabels() map[string]bool {
+	set := map[string]bool{}
+	for _, p := range r.Loop.Prompts {
+		if !p.UpdateIssueBody {
+			continue
+		}
+		set[p.InputLabel] = true
+		set[p.InProcessLabel] = true
+		set[p.OutputLabel] = true
+	}
+	return set
+}
+
+// planPRClosedComment is the short note left on a plan PR when reconcilePlanPRs
+// closes it. The wording matches the issue description in #246.
+const planPRClosedComment = "agentloop: planning complete or issue closed — closing this plan PR."
+
+// reconcilePlanPRs closes plan PRs that no longer need review. A plan PR is
+// stale when its issue is closed (the plan is moot) or no longer carries any
+// loop/plan* label (it has advanced past planning, typically to loop/code*).
+// The plan PR itself is identified by carrying PlanPRLabel and by its
+// "plan-issue-<N>" head branch.
+//
+// Idempotent: ListPRsByLabel only returns open PRs, so a previously-closed
+// plan PR is naturally filtered out — a per-tick rescan neither re-closes nor
+// re-comments. A do-not-merge PR with an unrecognised head branch (e.g. a
+// human-applied label on an unrelated PR) is left untouched.
+//
+// Backlog reaping: the scan covers every open do-not-merge PR, not just those
+// whose meta still references them, so plan PRs whose per-issue clone has
+// already been torn down are reaped on subsequent ticks too.
+func (r *Runner) reconcilePlanPRs(ctx context.Context) error {
+	stage := r.planStageLabels()
+	if len(stage) == 0 {
+		return nil
+	}
+	prs, err := r.Tracker.ListPRsByLabel(ctx, PlanPRLabel)
+	if err != nil {
+		return fmt.Errorf("list plan PRs: %w", err)
+	}
+	var errs []error
+	for _, pr := range prs {
+		issueNum, ok := issueFromPlanBranch(pr.Head)
+		if !ok {
+			continue
+		}
+		if err := r.maybeClosePlanPR(ctx, pr, issueNum, stage); err != nil {
+			errs = append(errs, fmt.Errorf("plan PR #%d: %w", pr.Number, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// maybeClosePlanPR closes one plan PR if its issue has clearly left the plan
+// stage (issue closed, issue deleted, or no plan-stage label remaining).
+func (r *Runner) maybeClosePlanPR(ctx context.Context, pr tracker.PR, issueNum int, stage map[string]bool) error {
+	issue, err := r.Tracker.GetIssue(ctx, issueNum)
+	if errors.Is(err, forges.ErrNotFound) {
+		// Issue was deleted — the plan PR has nothing to review anyway.
+		return r.closePlanPR(ctx, pr)
+	}
+	if err != nil {
+		return err
+	}
+	if issue.State != "closed" {
+		for _, l := range labelNames(issue) {
+			if stage[l] {
+				return nil // still in planning
+			}
+		}
+	}
+	return r.closePlanPR(ctx, pr)
+}
+
+// closePlanPR leaves a short comment on the plan PR and then closes it. The
+// comment is best-effort — a tracker that rejects it is logged via the error
+// but does not block the close, so a flaky CreateComment cannot keep stale
+// plan PRs open forever. The stats counter is bumped on a successful close.
+func (r *Runner) closePlanPR(ctx context.Context, pr tracker.PR) error {
+	if err := r.Tracker.CreateComment(ctx, pr.Number, planPRClosedComment); err != nil {
+		return fmt.Errorf("comment: %w", err)
+	}
+	if err := r.Tracker.ClosePR(ctx, pr.Number); err != nil {
+		return fmt.Errorf("close: %w", err)
+	}
+	r.stats.planPRsClosed++
+	return nil
+}
+
+// issueFromPlanBranch parses the issue number out of a "plan-issue-<N>"
+// branch name. Returns (0, false) for any other shape.
+func issueFromPlanBranch(branch string) (int, bool) {
+	const prefix = "plan-issue-"
+	if !strings.HasPrefix(branch, prefix) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(branch[len(prefix):])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }

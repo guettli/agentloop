@@ -134,6 +134,18 @@ loop/REPO-NAME/prompts/some-name.md:
 - `maxConflictFixes` (front-matter, integer, default `3`) caps how many times the same acpx
   session may be resumed to merge the base branch into the PR branch and resolve a conflict
   before the issue is escalated to `NeedSupervisor`. Only consulted when `autoMergeLabel` is set.
+- `mergeFixConcurrency` (front-matter, integer, default `1`) caps how many post-PR healing
+  relaunches (conflict-fix and CI-fix resumes that move an `OutputLabel`/`CIGateLabel` issue
+  back to `InProcessLabel`) may run concurrently. Counted independently from `concurrency`
+  so a single coding slot cannot starve behind-base PRs out of their turn to be healed; at
+  the same time the cap prevents a thundering herd of rebase agents all touching the same
+  base branch at once.
+- `maxUnknownMergeabilityPolls` (front-matter, integer, default `5`) bounds how many
+  consecutive `MergeableUnknown` observations `pollAutoMerge` will tolerate before treating
+  the PR as if it were in conflict and resuming the agent to merge base into the PR branch.
+  The merge-base-in push doubles as the forge-side mergeability recompute that GitHub may
+  otherwise never trigger for a fast-moving base. Only consulted when `autoMergeLabel` is set.
+  Zero disables the nudge (the legacy "wait forever on UNKNOWN" behaviour).
 
 # Glossary
 
@@ -465,7 +477,10 @@ set, a successful agent run that would otherwise transition to `OutputLabel` is 
 
 - **CI pass** → the issue advances to `OutputLabel` (or to the prompt's `ciPassLabel`, see below)
   and the run is fully cleaned up.
-- **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks.
+- **CI pending** → the issue stays in `ciGateLabel`; the next tick re-checks. If CI keeps
+  reporting pending for longer than `ciPendingTimeout` (per-prompt front-matter, default `30m`),
+  the watchdog escalates the issue to `NeedSupervisor` instead of waiting indefinitely. Set
+  `ciPendingTimeout: 0` to disable the watchdog and restore the legacy "wait forever" behaviour.
 - **CI failure** → the same acpx session is resumed with a CI-fix prompt and the issue moves back
   to `InProcessLabel` for the normal lifecycle to handle the resumed run. The clone directory and
   session name survive the hold, so the resumed agent has its prior context.
@@ -515,6 +530,14 @@ When `autoMergeLabel` is set, agentloop walks every issue in the prompt's
   NOT rebase — a rebase rewrites the PR's commits and would need a
   force-push that could clobber other work. The default `squash` merge
   method flattens the intermediate "merge base in" commits into one.
+- **PR mergeability stuck at UNKNOWN** → GitHub computes mergeability
+  asynchronously and reports `null` while the calculation runs, but a PR
+  behind a fast-moving base may never get its recompute scheduled. The
+  default is to wait and re-poll, but after `maxUnknownMergeabilityPolls`
+  consecutive UNKNOWN ticks (default 5) agentloop nudges the PR using the
+  same merge-base-in path as a definite conflict — the resulting push
+  forces a forge-side recompute, and on a real conflict the agent resolves
+  it as it would otherwise.
 - **CI green AND mergeable**:
   - If the **`automerge`** marker (the non-namespaced `autoMergeLabel`) is
     on the PR, agentloop merges via the forge API and the issue's terminal
@@ -535,6 +558,14 @@ state-machine transition until the PR is merged. The matching budget
 counter (`maxConflictFixes`) is tracked alongside `maxCIFixes` and
 `maxRestarts` — each failure mode has its own bounded retries and they do
 not deplete each other.
+
+Post-PR healing relaunches run on a **dedicated merge-fix lane** capped by
+`mergeFixConcurrency` (default 1), counted independently from the coding
+`concurrency` budget. Without this split, a single coding slot occupied by
+a fresh issue would starve every behind-base PR out of its turn to be
+rebased — so a busy loop with many open PRs could never catch up. Capping
+the lane at 1 by default also prevents a thundering herd of rebase agents
+all touching the same base branch at once.
 
 Tick summary keys: `merged=`, `merge_conflict_fixes=`, `waiting_for_review=`.
 
@@ -668,8 +699,10 @@ revise the plan. When the plan is right, the human adds `loop/code` to the same 
 of `loop/plan-done`). agentloop runs the code agent, which opens its own PR and exits. Because the
 `code` prompt declares a `ciGateLabel`, the issue is then held in `loop/code-ci-pending` until CI on
 that PR passes: a failure resumes the agent to fix it (up to `maxCIFixes` times, then
-`NeedSupervisor`), and only a green CI advances the issue to `loop/code-done`. A human reviews the
-code PR and merges it. The plan PR remains open as a review-only artefact and must not be merged.
+`NeedSupervisor`); CI that stays pending past `ciPendingTimeout` (default `30m`) also escalates to
+`NeedSupervisor` so a misconfigured workflow does not silently stall the loop; and only a green CI
+advances the issue to `loop/code-done`. A human reviews the code PR and merges it. The plan PR
+remains open as a review-only artefact and must not be merged.
 Because each prompt's InputLabel is distinct, the issue maps to exactly one prompt at each step.
 (See "CI gate" above.)
 
@@ -1027,6 +1060,57 @@ remaining slashes replaced by underscores. Example: a loop at
 `/home/u/foo/loop` defaults its data dir to `/home/u/.cache/agentloop/foo`.
 Pass `--loop-data` explicitly to override.
 
+## Routing through OpenRouter
+
+agentloop has no built-in OpenRouter knob — it does not call any LLM API
+itself, it shells out to `acpx`, which shells out to the agent CLI named in
+`acpx-config` (Claude Code, Codex, …). Each of those CLIs already lets you
+redirect its requests at an alternative provider via two environment
+variables, and [OpenRouter](https://openrouter.ai) exposes both an
+Anthropic-compatible and an OpenAI-compatible endpoint, so switching is
+configuration, not code.
+
+Pick the route that matches the agent in `acpx-config`:
+
+- **`agent: claude`** (Claude Code → OpenRouter, Anthropic-compatible path):
+  ```sh
+  export ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1
+  export ANTHROPIC_AUTH_TOKEN=<your-openrouter-key>   # NOT ANTHROPIC_API_KEY
+  ```
+- **`agent: codex`** (Codex → OpenRouter, OpenAI-compatible path):
+  ```sh
+  export OPENAI_BASE_URL=https://openrouter.ai/api/v1
+  export OPENAI_API_KEY=<your-openrouter-key>
+  ```
+
+Choose the model via the agent's own `--model` flag in `promptArgs`:
+
+```yaml
+agent: claude
+globalArgs: [--approve-all]
+promptArgs: [--model, anthropic/claude-3.7-sonnet]   # any OpenRouter slug
+```
+
+The full slug catalogue lives at https://openrouter.ai/models. The slug
+family must match the route: `anthropic/...` slugs for the `claude` agent's
+Anthropic path, `openai/...` / `meta-llama/...` / etc. for the `codex`
+agent's OpenAI path. Model fidelity for tool use varies — Claude Code's
+edit/bash/diff tools assume Anthropic-style tool-use semantics, so models
+that approximate them loosely can break a run. Stick to first-party
+Anthropic and OpenAI slugs unless the loop is read-only (e.g. a planning
+prompt that only emits markdown).
+
+For local runs (`./run agentloop daemon`) the variables are inherited from
+the launching shell. For Kubernetes deployments the variables go on the
+worker Pod template — see [KUBERNETES.md § Routing through OpenRouter](KUBERNETES.md#routing-through-openrouter)
+for the `Secret` + `envFrom` snippet. Either way, agentloop does not need to
+be rebuilt or reconfigured: the same Job dispatch path that forwards the
+worker template's existing environment (`internal/k8s/dispatcher.go`)
+carries the OpenRouter variables through unchanged.
+
+Set `account: openrouter` in `acpx-config` so the per-comment footer makes
+the routing visible without grepping logs.
+
 ## Webhooks: skip the wait between ticks
 
 The long-running modes (`agentloop daemon`, `agentloop scheduler`) tick on
@@ -1111,7 +1195,7 @@ Keys:
 - `orphans`: issues moved to `NeedSupervisor` because their `InProcessLabel` was removed externally.
 - `hung`: issues moved to `NeedSupervisor` by the watchdog (run exceeded the prompt's `timeout`).
 - `quarantined`: multi-`loop/*`-label issues moved to `NeedSupervisor` (genuinely ambiguous state).
-- `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place.
+- `auto_cleaned`: multi-`loop/*`-label issues whose only ambiguity was a stale `OutputLabel`, fixed in place. On GitHub the label timeline is consulted: an `OutputLabel` is only dropped when the live label was applied AFTER it. If the `OutputLabel` is the newer label (e.g. a freshly-finished plan run sitting next to a stale `loop/code`), the issue is `quarantined` instead so the fresh marker is not clobbered. Forges that do not expose per-label timestamps (Gitea / Forgejo / GitLab) fall back to the previous "always drop stale OutputLabels" behaviour.
 - `supervisor_notified`: NeedSupervisor issues for which a notification was sent this tick (see "Supervisor notifications").
 - `issue_updated`: successful runs that were resumed because the user updated the issue between start and finish (see "Pre-OutputLabel diff check").
 - `ci_workflow_issues_created`: issues agentloop opened this tick to report a failing CI workflow (see "CI workflow failure tracking").
@@ -1187,18 +1271,15 @@ The global lock state is reported once at the top.
 
 ## Web UI: `agentloop serve` + `agentloop passkey`
 
-`agentloop serve` runs a small HTTP server that renders the same view the
-`status` command prints, plus per-issue run details. It is independent of the
-scheduler tick loop: it only reads `loop/` and `loop-data/`, never moves labels.
+`agentloop serve` runs a small HTTP server. As of #255 the server-rendered
+HTML UI has been removed; what remains are the JSON `/auth/*` endpoints used
+by the WebAuthn flow, the `/webhooks/<loop>` receiver, and the `/metrics`
+exposition. A new single-page UI is being built on top of these endpoints
+under #254.
 
 ```
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
 ```
-
-Pages use [Bootstrap](https://getbootstrap.com/) and
-[htmx](https://htmx.org/) loaded from public CDNs (no JS build step). The
-loop view auto-refreshes its issues table every 15 seconds via an htmx
-partial.
 
 ### Authentication: passkeys, approved out-of-band
 
@@ -1206,9 +1287,12 @@ Sign-in uses WebAuthn passkeys (FIDO2). Registration is split across two
 steps to keep an attacker from creating an account just because they can
 reach the server:
 
-1. The user opens `/register`, picks a username, and creates a passkey in
-   their browser. The server stores it under
-   `loop-data/webui/pending/<username>.json` — it cannot log in yet.
+1. The user runs the WebAuthn registration ceremony against
+   `POST /auth/register/begin` and `POST /auth/register/finish`, picks a
+   username and creates a passkey in their browser. The server stores it
+   under `loop-data/webui/pending/<username>.json` — the passkey cannot log
+   in yet. (Until the SPA from #254 lands, this ceremony has no built-in
+   UI; the JSON endpoints can be exercised directly.)
 2. The operator approves the registration on the same machine:
 
    ```
@@ -1217,7 +1301,9 @@ reach the server:
    ```
 
    That moves the record to `loop-data/webui/users/<username>.json`.
-3. The user opens `/login` and signs in with the passkey.
+3. The user signs in via `POST /auth/login/begin` and
+   `POST /auth/login/finish`; the server then sets the
+   `agentloop_session` cookie.
 
 Sub-commands:
 
