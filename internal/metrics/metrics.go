@@ -55,6 +55,7 @@ type Snapshot struct {
 	InfraRetried            int
 	InfraEscalated          int
 	PlanPRsClosed           int
+	StackRetargeted         int
 
 	// Inputs maps each prompt's InputLabel to the number of issues that were
 	// observed carrying it during the tick.
@@ -97,6 +98,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_infra_retried_total", "Total number of agent runs re-queued for another dispatch after an infrastructure failure.", func(s Snapshot) int { return s.InfraRetried }},
 	{"agentloop_tick_infra_escalated_total", "Total number of agent runs escalated to NeedSupervisor after the infra retry budget was exhausted.", func(s Snapshot) int { return s.InfraEscalated }},
 	{"agentloop_tick_plan_prs_closed_total", "Total number of stale do-not-merge plan PRs closed by the reconciler.", func(s Snapshot) int { return s.PlanPRsClosed }},
+	{"agentloop_tick_stack_retargeted_total", "Total number of stacked PRs retargeted back to the configured base branch after their parent merged or closed.", func(s Snapshot) int { return s.StackRetargeted }},
 }
 
 // loopState carries the cumulative counters for one loop plus the

@@ -62,11 +62,14 @@ const (
 )
 
 // PR is the small slice of a pull request agentloop's CI gate cares about: the
-// PR's number, head branch and head commit SHA (already resolved). The SHA is
-// what callers feed into GetCIStatus.
+// PR's number, head and base branches, head commit SHA (already resolved). The
+// SHA is what callers feed into GetCIStatus. Base lets the auto-merge flow
+// recognise a stacked PR (one whose base is another open PR's head branch)
+// without a second GetPR round-trip.
 type PR struct {
 	Number  int
 	Head    string
+	Base    string
 	HeadSHA string
 	HTMLURL string
 }
@@ -147,6 +150,14 @@ type Tracker interface {
 	// UpdatePRBody replaces an existing PR's body. The plan flow uses it
 	// on a re-run to refresh the description without opening a duplicate PR.
 	UpdatePRBody(ctx context.Context, number int, body string) error
+
+	// UpdatePRBase rewrites the PR's base branch. The stacked-PR flow calls
+	// it after a parent PR merges so the child is retargeted from the
+	// parent's (now-deleted) head branch back to the configured base
+	// branch (issue #293). The forge library accepts an UpdatePROpts.Base
+	// pointer; all four backends (GitHub/GitLab/Gitea/Forgejo) honour it
+	// for an open PR.
+	UpdatePRBase(ctx context.Context, number int, base string) error
 
 	// ListPRComments returns every general (non-review-thread) comment on
 	// the pull request identified by prNumber, in chronological order.
@@ -397,6 +408,7 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 		return &PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
+			Base:    pr.Base,
 			HeadSHA: sha,
 			HTMLURL: pr.HTMLURL,
 		}, nil
@@ -437,6 +449,13 @@ func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, 
 func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) error {
 	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
 		Body: &body,
+	})
+	return err
+}
+
+func (c *Client) UpdatePRBase(ctx context.Context, number int, base string) error {
+	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+		Base: &base,
 	})
 	return err
 }
@@ -673,6 +692,7 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 		out = append(out, PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
+			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
 		})
 	}

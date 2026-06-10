@@ -1,0 +1,714 @@
+package webui
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+// authedAPI sends an authenticated request against the v1 API and returns the
+// response recorder. The signed-in user is "alice" unless overridden.
+func authedAPI(t *testing.T, s *Server, method, target string, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return authedAPIAs(t, s, "alice", method, target, body)
+}
+
+func authedAPIAs(t *testing.T, s *Server, user, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	sess, err := s.cfg.Store.NewSession(user, time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, target, nil)
+	} else {
+		r = httptest.NewRequest(method, target, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+	}
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+// decode is a tiny helper that fails the test if the JSON body cannot be
+// unmarshalled into v.
+func decode(t *testing.T, w *httptest.ResponseRecorder, v any) {
+	t.Helper()
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type %q, want application/json — body=%s", ct, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), v); err != nil {
+		t.Fatalf("decode: %v — body=%s", err, w.Body.String())
+	}
+}
+
+// TestAPIv1ListLoops walks the /api/v1/loops endpoint end-to-end and asserts
+// the response shape (sorted by name, prompts inlined, repoURL preserved).
+func TestAPIv1ListLoops(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got []apiv1.LoopView
+	decode(t, w, &got)
+	if len(got) != 1 {
+		t.Fatalf("len(loops) = %d, want 1; got=%v", len(got), got)
+	}
+	if got[0].Name != "demo" || got[0].RepoURL != "https://example.com/x/y" {
+		t.Errorf("got=%+v", got[0])
+	}
+	// The test loop ships only plan.md but does not opt out of the built-in
+	// default prompts — assert that "plan" is among the names rather than
+	// pinning the full list to defaults the test does not own.
+	var seenPlan bool
+	for _, p := range got[0].Prompts {
+		if p == "plan" {
+			seenPlan = true
+		}
+	}
+	if !seenPlan {
+		t.Errorf("plan missing from prompts=%v", got[0].Prompts)
+	}
+}
+
+func TestAPIv1Unauthenticated(t *testing.T) {
+	s, _ := newTestServer(t)
+	endpoints := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/api/v1/dashboard"},
+		{http.MethodGet, "/api/v1/loops"},
+		{http.MethodGet, "/api/v1/loops/demo/issues"},
+		{http.MethodGet, "/api/v1/loops/demo/issues/1"},
+		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs"},
+		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z"},
+		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z/files/output.json"},
+		{http.MethodGet, "/api/v1/lock"},
+		{http.MethodGet, "/api/v1/events"},
+		{http.MethodGet, "/api/v1/passkeys"},
+		{http.MethodGet, "/api/v1/passkeys/pending"},
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/approve"},
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/reject"},
+		{http.MethodGet, "/api/v1/tokens"},
+		{http.MethodPost, "/api/v1/tokens"},
+		{http.MethodDelete, "/api/v1/tokens/abc"},
+	}
+	for _, e := range endpoints {
+		t.Run(e.method+" "+e.path, func(t *testing.T) {
+			req := httptest.NewRequest(e.method, e.path, nil)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Errorf("status %d, want 401 — body=%s", w.Code, w.Body.String())
+			}
+			var e apiv1.Error
+			decode(t, w, &e)
+			if e.Error == "" {
+				t.Errorf("Error field empty, want a message")
+			}
+		})
+	}
+}
+
+// TestAPIv1BearerTokenIsAccepted mirrors TestAPIv1ListLoops but proves the
+// cookieAuth / bearerAuth interchangeability declared in the spec — a CLI
+// client sending Authorization: Bearer <token> works without a cookie jar.
+func TestAPIv1BearerTokenIsAccepted(t *testing.T) {
+	s, _ := newTestServer(t)
+	_, plain, err := s.cfg.Store.NewToken("alice", "ci",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+	req.Header.Set("Authorization", "Bearer "+plain)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1BearerTokenInvalid covers the revoked / expired / unknown cases —
+// all three look identical from the client's perspective: a JSON 401.
+func TestAPIv1BearerTokenInvalid(t *testing.T) {
+	s, _ := newTestServer(t)
+	tok, plain, err := s.cfg.Store.NewToken("alice", "ci",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, bearer string
+	}{
+		{"unknown", "agl_neverexisted"},
+		{"empty", ""},
+		{"garbage", "not-a-token"},
+	}
+	// Revoke the live token; its plaintext should now also fail.
+	if err := s.cfg.Store.DeleteToken(tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct{ name, bearer string }{"revoked", plain})
+	// Expired token.
+	_, expiredPlain, err := s.cfg.Store.NewToken("alice", "short",
+		[]string{store.TokenScopeRead}, s.now().Add(time.Minute), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := s.now
+	s.SetClock(func() time.Time { return prev().Add(2 * time.Minute) })
+	defer s.SetClock(prev)
+	cases = append(cases, struct{ name, bearer string }{"expired", expiredPlain})
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+			if c.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+c.bearer)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status %d, want 401 — body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestAPIv1ReadTokenForbiddenOnActionEndpoint nails down the scope rule: a
+// read-only token can call any GET but must be rejected with 403 on the
+// mutating endpoints — anything POST/DELETE under /api/v1.
+func TestAPIv1ReadTokenForbiddenOnActionEndpoint(t *testing.T) {
+	s, _ := newTestServer(t)
+	_, plain, err := s.cfg.Store.NewToken("alice", "ro",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	actEndpoints := []struct {
+		method, path string
+	}{
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/approve"},
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/reject"},
+		{http.MethodGet, "/api/v1/tokens"},
+		{http.MethodPost, "/api/v1/tokens"},
+		{http.MethodDelete, "/api/v1/tokens/abc"},
+	}
+	for _, e := range actEndpoints {
+		t.Run(e.method+" "+e.path, func(t *testing.T) {
+			req := httptest.NewRequest(e.method, e.path, nil)
+			req.Header.Set("Authorization", "Bearer "+plain)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status %d, want 403 — body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestAPIv1ActTokenCanCallActionEndpoint is the positive counterpart: a token
+// that explicitly carries `act` can drive the mutating endpoints.
+func TestAPIv1ActTokenCanCallActionEndpoint(t *testing.T) {
+	s, _ := newTestServer(t)
+	_, plain, err := s.cfg.Store.NewToken("alice", "rw",
+		[]string{store.TokenScopeAct}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/passkeys/pending/bob/approve", nil)
+	req.Header.Set("Authorization", "Bearer "+plain)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIv1GetGlobalLock(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/lock", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	var gl apiv1.GlobalLockView
+	decode(t, w, &gl)
+	// No lock file written → Held should be false. The other fields are zero.
+	if gl.Held {
+		t.Errorf("Held=true, want false")
+	}
+}
+
+// TestAPIv1ListLoopIssuesNotFound asserts a 404 with a JSON error body when
+// the loop name is unknown. The same shape powers the other not-found paths.
+func TestAPIv1ListLoopIssuesNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/ghost/issues", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if !strings.Contains(e.Error, "ghost") {
+		t.Errorf("error=%q, want it to name the loop", e.Error)
+	}
+}
+
+func TestAPIv1ListLoopIssues(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Seed one issue under the loop.
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var issues []apiv1.IssueView
+	decode(t, w, &issues)
+	if len(issues) != 1 || issues[0].Number != 7 {
+		t.Fatalf("issues=%+v", issues)
+	}
+	if issues[0].Prompt != "plan" {
+		t.Errorf("Prompt=%q, want plan", issues[0].Prompt)
+	}
+	if issues[0].IssueURL != "https://example.com/x/y/issues/7" {
+		t.Errorf("IssueURL=%q", issues[0].IssueURL)
+	}
+}
+
+func TestAPIv1GetIssue(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	runStart := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var detail apiv1.IssueDetail
+	decode(t, w, &detail)
+	if detail.Issue.Number != 7 {
+		t.Errorf("Number=%d, want 7", detail.Issue.Number)
+	}
+	if detail.TotalRuns != 1 {
+		t.Errorf("TotalRuns=%d, want 1", detail.TotalRuns)
+	}
+	if len(detail.Runs) != 1 {
+		t.Fatalf("Runs=%v", detail.Runs)
+	}
+	if !detail.Runs[0].Expanded {
+		t.Errorf("first run on the first page must have Expanded=true")
+	}
+	if detail.Runs[0].LoopName != "demo" || detail.Runs[0].IssueNum != 7 {
+		t.Errorf("Run LoopName/IssueNum mismatch: %+v", detail.Runs[0])
+	}
+}
+
+func TestAPIv1ListIssueRunsPagination(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", base)
+	// Append two more runs so the issue has three in total.
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	st := meta.New(metaDir)
+	for _, off := range []time.Duration{time.Hour, 2 * time.Hour} {
+		if _, err := st.CreateRun(base.Add(off)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/runs?offset=1&limit=1", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.RunsPage
+	decode(t, w, &page)
+	if page.TotalRuns != 3 {
+		t.Errorf("TotalRuns=%d, want 3", page.TotalRuns)
+	}
+	if len(page.Runs) != 1 {
+		t.Fatalf("Runs len=%d, want 1", len(page.Runs))
+	}
+}
+
+func TestAPIv1GetRun(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	runStart := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
+
+	// Locate the run directory name.
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	starts, err := meta.New(metaDir).RunStarts()
+	if err != nil || len(starts) != 1 {
+		t.Fatalf("RunStarts: starts=%v err=%v", starts, err)
+	}
+	runName := runDirName(starts[0])
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/runs/"+runName, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var rd apiv1.RunDetail
+	decode(t, w, &rd)
+	if rd.LoopName != "demo" || rd.IssueNum != 7 || rd.Name != runName {
+		t.Errorf("RunDetail mismatch: %+v", rd)
+	}
+	if !rd.HasOutput {
+		t.Errorf("HasOutput=false, want true (writeAPITestIssue writes output.json)")
+	}
+}
+
+func TestAPIv1GetRunNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	// Spec-conformant run name that does not exist on disk.
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/loops/demo/issues/7/runs/run-20300101T000000.000000000Z", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIv1GetRunFile(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	runStart := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
+
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	starts, _ := meta.New(metaDir).RunStarts()
+	runName := runDirName(starts[0])
+
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/loops/demo/issues/7/runs/"+runName+"/files/output.json", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Errorf("Content-Type=%q, want application/octet-stream", ct)
+	}
+	if !strings.Contains(w.Body.String(), `"stopReason"`) {
+		t.Errorf("body did not include the seeded stopReason; got %q", w.Body.String())
+	}
+}
+
+func TestAPIv1GetDashboard(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/dashboard", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var dv apiv1.DashboardView
+	decode(t, w, &dv)
+	if _, ok := dv.PerLoop["demo"]; !ok {
+		t.Fatalf("PerLoop missing demo: %+v", dv)
+	}
+	// One issue with a successful plan run → Done=1; no CI gate on plan.
+	if dv.PerLoop["demo"].Total != 1 || dv.PerLoop["demo"].Done != 1 {
+		t.Errorf("PerLoop[demo]=%+v, want Total=1 Done=1", dv.PerLoop["demo"])
+	}
+	if dv.Total.Total != 1 {
+		t.Errorf("Total.Total=%d, want 1", dv.Total.Total)
+	}
+	if string(dv.Total.Health) == "" || string(dv.Total.Badge.Kind) == "" {
+		t.Errorf("Health/Badge missing on aggregated total: %+v", dv.Total)
+	}
+}
+
+func TestAPIv1ListPasskeys(t *testing.T) {
+	s, _ := newTestServer(t)
+	// alice — approved user (the signed-in operator), bob — pending registration.
+	idA, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SaveUser(&store.User{
+		ID: idA, Name: "alice", DisplayName: "Alice", CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idB, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:       store.User{ID: idB, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt:  s.now(),
+		RemoteAddr: "10.0.0.5:60000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wp := authedAPI(t, s, http.MethodGet, "/api/v1/passkeys/pending", "")
+	if wp.Code != http.StatusOK {
+		t.Fatalf("status %d", wp.Code)
+	}
+	var pending []apiv1.PendingPasskey
+	decode(t, wp, &pending)
+	if len(pending) != 1 || pending[0].Username != "bob" || pending[0].RemoteAddr != "10.0.0.5:60000" {
+		t.Errorf("pending=%+v", pending)
+	}
+
+	wa := authedAPI(t, s, http.MethodGet, "/api/v1/passkeys", "")
+	if wa.Code != http.StatusOK {
+		t.Fatalf("status %d", wa.Code)
+	}
+	var approved []apiv1.ApprovedPasskey
+	decode(t, wa, &approved)
+	if len(approved) != 1 || approved[0].Username != "alice" {
+		t.Errorf("approved=%+v", approved)
+	}
+}
+
+func TestAPIv1ApprovePendingPasskey(t *testing.T) {
+	s, _ := newTestServer(t)
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/bob/approve", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var ap apiv1.ApprovedPasskey
+	decode(t, w, &ap)
+	if ap.Username != "bob" || ap.DisplayName != "Bob" {
+		t.Errorf("approved=%+v", ap)
+	}
+	// Pending must now be gone, approved must exist.
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Errorf("pending file still present after approve")
+	}
+	if _, ok, _ := s.cfg.Store.GetUser("bob"); !ok {
+		t.Errorf("approved user file missing after approve")
+	}
+}
+
+func TestAPIv1ApprovePendingPasskeyNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/ghost/approve", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if !strings.Contains(e.Error, "ghost") {
+		t.Errorf("error=%q", e.Error)
+	}
+}
+
+func TestAPIv1ApprovePendingPasskeyConflict(t *testing.T) {
+	s, _ := newTestServer(t)
+	// An approved bob already exists.
+	idA, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SaveUser(&store.User{
+		ID: idA, Name: "bob", DisplayName: "Bob", CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Hand-craft a pending file on disk under the same name. SavePending
+	// itself refuses (matches the CLI behaviour), so write directly.
+	pendingPath := filepath.Join(s.cfg.Store.Dir(), "pending", "bob.json")
+	if err := os.MkdirAll(filepath.Dir(pendingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	idB, _ := store.NewUserHandle()
+	p := store.Pending{User: store.User{ID: idB, Name: "bob", DisplayName: "Bob v2", CreatedAt: s.now()}, CreatedAt: s.now()}
+	b, _ := json.Marshal(p)
+	if err := os.WriteFile(pendingPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/bob/approve", "")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIv1RejectPendingPasskey(t *testing.T) {
+	s, _ := newTestServer(t)
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/bob/reject", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if _, ok, _ := s.cfg.Store.GetPending("bob"); ok {
+		t.Errorf("pending file still present after reject")
+	}
+}
+
+// TestAPIv1RejectPendingPasskeyForbidsSelf guards the rule that an operator
+// cannot delete their own pending second-device registration. Locking
+// themselves out would be unrecoverable from the UI.
+func TestAPIv1RejectPendingPasskeyForbidsSelf(t *testing.T) {
+	s, _ := newTestServer(t)
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/passkeys/pending/alice/reject", "")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if !strings.Contains(e.Error, "your own") {
+		t.Errorf("error=%q, want it to mention 'your own'", e.Error)
+	}
+	// Self-pending file is preserved when reject is refused.
+	if _, ok, _ := s.cfg.Store.GetPending("alice"); !ok {
+		t.Errorf("self-rejection should not have deleted the pending file")
+	}
+}
+
+func TestAPIv1RejectPendingPasskeyNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/ghost/reject", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateAndListTokens drives the token management endpoints over the
+// real HTTP surface — the operator's cookie session creates a token, lists it,
+// then revokes it. The plaintext must be present on creation and never echoed
+// again.
+func TestAPIv1CreateAndListTokens(t *testing.T) {
+	s, _ := newTestServer(t)
+	body := `{"name":"ci ingest","scopes":["read"]}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/tokens", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var created apiv1.TokenCreated
+	decode(t, w, &created)
+	if !strings.HasPrefix(created.Plaintext, "agl_") {
+		t.Errorf("plaintext=%q, want agl_ prefix", created.Plaintext)
+	}
+	if created.Token.Id == "" || created.Token.Username != "alice" {
+		t.Errorf("Token=%+v", created.Token)
+	}
+
+	// List must show the token; the plaintext must not be re-served.
+	wl := authedAPI(t, s, http.MethodGet, "/api/v1/tokens", "")
+	if wl.Code != http.StatusOK {
+		t.Fatalf("list status %d", wl.Code)
+	}
+	if strings.Contains(wl.Body.String(), created.Plaintext) {
+		t.Errorf("ListTokens leaked the plaintext: %s", wl.Body.String())
+	}
+	var list []apiv1.TokenView
+	decode(t, wl, &list)
+	if len(list) != 1 || list[0].Id != created.Token.Id {
+		t.Fatalf("list=%+v", list)
+	}
+
+	// Bearer-authenticated GET works with the freshly minted plaintext.
+	greq := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+	greq.Header.Set("Authorization", "Bearer "+created.Plaintext)
+	gw := httptest.NewRecorder()
+	s.ServeHTTP(gw, greq)
+	if gw.Code != http.StatusOK {
+		t.Fatalf("bearer-GET status %d, body=%s", gw.Code, gw.Body.String())
+	}
+
+	// Revoke; the same plaintext must now 401 on subsequent requests.
+	rw := authedAPI(t, s, http.MethodDelete, "/api/v1/tokens/"+created.Token.Id, "")
+	if rw.Code != http.StatusNoContent {
+		t.Fatalf("revoke status %d, body=%s", rw.Code, rw.Body.String())
+	}
+	greq = httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+	greq.Header.Set("Authorization", "Bearer "+created.Plaintext)
+	gw = httptest.NewRecorder()
+	s.ServeHTTP(gw, greq)
+	if gw.Code != http.StatusUnauthorized {
+		t.Errorf("post-revoke status %d, want 401", gw.Code)
+	}
+}
+
+// TestAPIv1RevokeTokenNotFound is the 404 path on revoke.
+func TestAPIv1RevokeTokenNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/tokens/no-such-token", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateTokenRejectsEmptyName is the 400 path on create.
+func TestAPIv1CreateTokenRejectsEmptyName(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/tokens", `{"name":""}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// writeAPITestIssue seeds one issue NNNN.meta directory with a single
+// successful run. Mirrors data_test.go's writeIssue but keeps the API tests
+// self-contained.
+func writeAPITestIssue(t *testing.T, dataDir, loopName string, n int, prompt string, runStart time.Time) {
+	t.Helper()
+	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := meta.New(metaDir)
+	if err := st.Set("prompt", prompt); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := st.CreateRun(runStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(output), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

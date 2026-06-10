@@ -43,3 +43,10 @@ If agentloop resumes this session to resolve a merge conflict, merge the base
 branch INTO your PR branch (do not rebase), resolve the conflicts, commit the
 merge and push to the same branch with a plain `git push` (no force). Then
 exit.
+
+If the prompt includes a `## agentloop: stacked PR` section, the issue depends
+on another issue whose code PR is still open. Follow those instructions:
+branch off the parent's head branch (not the repository's base branch) and
+open your PR with `--base <parent-branch>`. agentloop will retarget your PR
+to the configured base branch automatically once the parent merges, so do
+not rebase or force-push to keep your branch on top of the parent.
