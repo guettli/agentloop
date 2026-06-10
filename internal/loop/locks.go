@@ -40,6 +40,16 @@ const infraRetriesKey = "infra-retries"
 // Reset by cleanup on terminal transitions.
 const infraNextAttemptKey = "infra-next-attempt"
 
+// timeoutsKey is the per-issue meta key counting how many times the acpx
+// session has been resumed after a mid-flight Job timeout (the worker
+// container ran but was killed by activeDeadlineSeconds). Separate from
+// restartsKey (process crashes) and infraRetriesKey (worker never started)
+// so the three failure-mode budgets do not interfere — a long-but-finite
+// task should not deplete the agent-crash budget, and a flapping cluster
+// should not deplete this one. Reset by cleanup on terminal transitions.
+// See issue #298.
+const timeoutsKey = "timeouts"
+
 // ciFixAttemptsKey is the per-issue meta key counting how many times the
 // acpx session has been resumed to fix a CI failure on the open PR. Separate
 // from restartsKey (process crashes) so the two budgets do not interfere.

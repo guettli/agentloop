@@ -500,6 +500,7 @@ func planPrompt() *config.Prompt {
 		Timeout:         config.DefaultTimeout,
 		MaxRestarts:     config.DefaultMaxRestarts,
 		MaxInfraRetries: config.DefaultMaxInfraRetries,
+		MaxTimeouts:     config.DefaultMaxTimeouts,
 		Body:            "do the plan",
 	}
 }
@@ -4247,5 +4248,284 @@ func TestCleanupRemovesSnapshot(t *testing.T) {
 	}
 	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); ok {
 		t.Errorf("issueUpdateAttempts should be cleared, got %q", v)
+	}
+}
+
+// --- mid-flight timeout (issue #298) ---
+
+// timeoutTestDispatcher is a stub Dispatcher used by the mid-flight timeout
+// tests. Start returns a fixed lock.Info that Live() reports as live, so a
+// resumed run survives watchStartup without finishOne recursing. Classify
+// returns the configured StartFailure so the test can drive handleTimeout
+// through the resume / escalate branches.
+type timeoutTestDispatcher struct {
+	sf         agent.StartFailure
+	ok         bool
+	startCount int
+}
+
+func (d *timeoutTestDispatcher) Start(_ context.Context, _ agent.Issue, _ agent.StartSpec) (lock.Info, error) {
+	d.startCount++
+	return lock.Info{Match: "resumed-worker"}, nil
+}
+
+// Live: the resumed run is alive; the killed worker (Match="worker-job"
+// staged by stageTimeoutMissingOutput) is dead.
+func (*timeoutTestDispatcher) Live(info lock.Info) bool { return info.Match == "resumed-worker" }
+
+func (d *timeoutTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+	return d.sf, d.ok, nil
+}
+
+func (*timeoutTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+
+// stageTimeoutMissingOutput is the missing-output variant of the mid-flight
+// timeout signature: the worker was killed before output.json could be
+// written. finishOne hits the ReadResult error branch, which classifies the
+// failure as a timeout via the dispatcher.
+func stageTimeoutMissingOutput(t *testing.T, r *Runner, n int) {
+	t.Helper()
+	if err := os.MkdirAll(r.cloneDir(n), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(n), lock.Info{Match: "worker-job"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.store(n).CreateRun(now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(n).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(n).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stageTimeoutCrashedOutput is the non-empty-output variant of the
+// mid-flight timeout signature: output.json contains JSON-RPC messages (the
+// agent did substantive work) but no terminal `result` was written before
+// SIGTERM. ParseResult returns Crashed=true with zero tokens; finishOne
+// runs the dispatcher classifier and routes the timeout through
+// handleTimeout. See issue #298.
+func stageTimeoutCrashedOutput(t *testing.T, r *Runner, n int) {
+	t.Helper()
+	stageTimeoutMissingOutput(t, r, n)
+	runDir, ok, err := r.store(n).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v / ok=%v", err, ok)
+	}
+	// One JSON-RPC line, but no terminal `result` and no error — the
+	// signature of a stream cut short mid-flight (sawJSON, !sawResult,
+	// no ErrorMessage). InputTokens / OutputTokens stay 0.
+	body := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working..."}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunMidFlightTimeoutResumesSession: a mid-flight worker timeout (the
+// container ran but was killed by activeDeadlineSeconds) is routed to
+// handleTimeout, which bumps the timeouts counter, leaves the agent restart
+// counter untouched, resumes the same acpx session and leaves the issue in
+// InProcessLabel. The diagnostic comment names the timeout instead of a
+// generic "agent failed" reason.
+func TestRunMidFlightTimeoutResumesSession(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	stageTimeoutMissingOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("mid-flight timeout with budget left must not escalate, labels = %v", got)
+	}
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("resumed run should stay in InProcessLabel, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
+		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// The agent-restart and infra-retries counters must be untouched: a
+	// mid-flight timeout has its own budget.
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should not be incremented by a mid-flight timeout")
+	}
+	if _, ok, _ := r.store(1).Get(infraRetriesKey); ok {
+		t.Errorf("infra-retries counter should not be incremented by a mid-flight timeout")
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no diagnostic comment posted")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"timeout", "resuming", "DeadlineExceeded"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("comment missing %q in %q", want, c)
+		}
+	}
+	if r.stats.timedOut != 1 {
+		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
+	}
+	// The dispatcher's Start must have been called for the resume.
+	d := r.Dispatcher.(*timeoutTestDispatcher)
+	if d.startCount != 1 {
+		t.Errorf("startCount = %d, want 1 (handleTimeout dispatches the resume)", d.startCount)
+	}
+}
+
+// TestRunMidFlightTimeoutCrashedOutputResumesSession exercises the second
+// timeout entry point: output.json IS present but contains a crashed stream
+// (JSON parsed, no terminal result, 0 tokens). finishOne reads the result,
+// detects the signature and asks the dispatcher to classify — the same
+// resume-on-timeout path runs. See issue #298 "success:false, 0-token,
+// non-empty output.json signature".
+func TestRunMidFlightTimeoutCrashedOutputResumesSession(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	stageTimeoutCrashedOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
+		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should not be incremented for a mid-flight timeout")
+	}
+	if r.stats.timedOut != 1 {
+		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
+	}
+}
+
+// TestRunRepeatedTimeoutsEscalate: when the per-issue timeouts counter has
+// already hit MaxTimeouts, one more mid-flight timeout escalates to
+// NeedSupervisor with a "repeatedly timed out" message (not a misleading
+// "agent failed"). See issue #298 acceptance criteria.
+func TestRunRepeatedTimeoutsEscalate(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	r.Loop.Prompts[0].MaxTimeouts = 2
+	stageTimeoutMissingOutput(t, r, 1)
+	if err := r.store(1).Set(timeoutsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("budget-exhausted timeout should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no escalation comment posted")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"repeatedly timed out", "escalating"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("escalation comment missing %q in %q", want, c)
+		}
+	}
+	if strings.Contains(c, "agent failed") {
+		t.Errorf("escalation should not be labelled 'agent failed': %q", c)
+	}
+	if r.stats.timedOut != 1 {
+		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
+	}
+}
+
+// TestRunMidFlightTimeoutZeroBudgetEscalates: MaxTimeouts=0 disables resume
+// entirely — a single mid-flight timeout escalates immediately.
+func TestRunMidFlightTimeoutZeroBudgetEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	r.Loop.Prompts[0].MaxTimeouts = 0
+	stageTimeoutMissingOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("MaxTimeouts=0 should escalate, labels = %v", got)
+	}
+	if r.stats.timedOut != 1 {
+		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
+	}
+}
+
+// TestRunInfraStartFailureNotMisroutedAsTimeout: an infra start-failure
+// (worker never reached the agent) keeps going through handleInfraFailure;
+// the new timeout code path must not poach AgentStarted=false signals.
+func TestRunInfraStartFailureNotMisroutedAsTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "ImagePullBackOff",
+			Message:      "Back-off pulling image",
+			AgentStarted: false,
+			Timeout:      false,
+		},
+		ok: true,
+	}
+	stageTimeoutMissingOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); !ok || v != "1" {
+		t.Fatalf("infra-retries counter = (%q, %v), want (\"1\", true) — infra path must own AgentStarted=false", v, ok)
+	}
+	if _, ok, _ := r.store(1).Get(timeoutsKey); ok {
+		t.Errorf("timeouts counter should not be incremented by an infra start-failure")
+	}
+	if r.stats.timedOut != 0 {
+		t.Errorf("timedOut = %d, want 0 (infra start-failure must not count as a timeout)", r.stats.timedOut)
 	}
 }

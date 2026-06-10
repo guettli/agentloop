@@ -113,6 +113,14 @@ loop/REPO-NAME/prompts/some-name.md:
   Each retry is delayed with exponential backoff (30s, 1m, 2m, …, capped at 30m). The diagnostic
   reason (e.g. `ImagePullBackOff: Back-off pulling image …`) is posted on the issue so the operator
   can see why the Pod never started.
+- `maxTimeouts` (front-matter, integer) caps how many times the same acpx session may be resumed
+  after a **mid-flight Job timeout** (the worker container ran but was killed by
+  `activeDeadlineSeconds` — Kubernetes `SIGTERM` after the deadline). Defaults to `3`; set to `0`
+  to escalate to `NeedSupervisor` on the first mid-flight timeout. The budget is separate from
+  `maxRestarts` so a long-but-finite task does not deplete the agent-crash budget; once exhausted
+  the diagnostic comment names "repeatedly timed out" instead of a generic "agent failed". The
+  per-prompt `timeout` value also flows into the worker Job's `activeDeadlineSeconds`, so raising
+  `timeout` on a heavy prompt actually buys the agent more wall-clock time. See issue #298.
 - `ciGateLabel` (front-matter, optional `loop/*` label) holds a successful agent run pending CI on
   the PR it opened instead of advancing it to `OutputLabel`. See "CI gate" below.
 - `maxCIFixes` (front-matter, integer) caps how many times the same acpx session may be resumed

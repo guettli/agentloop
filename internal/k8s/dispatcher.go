@@ -167,7 +167,13 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	} else {
 		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
 	}
-	timeoutSecs := int64(spec.Config.Timeout)
+	// Prefer the per-prompt budget (StartSpec.TimeoutSecs) when set so the
+	// Job's activeDeadlineSeconds matches what the prompt asked for; fall back
+	// to the loop-wide acpx-config default otherwise.
+	timeoutSecs := int64(spec.TimeoutSecs)
+	if timeoutSecs <= 0 {
+		timeoutSecs = int64(spec.Config.Timeout)
+	}
 	if timeoutSecs <= 0 {
 		timeoutSecs = 1800
 	}
@@ -286,17 +292,20 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 }
 
 // Classify inspects the worker Job + its Pod to decide whether a finished run
-// that produced no output failed before the agent could run (infra failure) or
-// after (agent failure). Only the first case is reported as an infra failure;
-// the second falls through to the existing agent-retry path. Returning
-// (StartFailure{}, false, nil) is a safe "I don't know" — the caller treats it
-// as an agent failure.
+// that produced no output failed before the agent could run (infra failure),
+// was killed mid-run by the Job's activeDeadlineSeconds (mid-flight timeout),
+// or failed after the agent ran (agent failure). The first two are reported
+// with ok=true so the caller can route them through their own retry budgets;
+// the third returns (StartFailure{}, false, nil) so the caller treats it as
+// an agent failure.
 //
 // The signals we look at, in order, are:
 //
 //  1. The Pod's first container[0] state — Running or Terminated means the
-//     agent started (whether or not it succeeded), so this is NOT an infra
-//     failure.
+//     agent started. If a matching Job Failed/DeadlineExceeded condition is
+//     also present, the run was killed mid-flight (StartFailure.Timeout=true,
+//     AgentStarted=true, issue #298). Otherwise this is NOT an infra failure
+//     and the caller falls through to the existing agent-retry path.
 //  2. container[0].state.Waiting.Reason ∈ {ImagePullBackOff, ErrImagePull,
 //     CreateContainerConfigError, CreateContainerError, RegistryUnavailable}
 //     — the container never started for a workload-config reason. Infra.
@@ -311,8 +320,7 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 //     check the Pod message for "FailedMount"/"MountVolume" as a fallback.
 //  6. The Job is Failed with reason="DeadlineExceeded" AND no Pod ever had a
 //     container reach Running/Terminated — the deadline expired while the
-//     Pod was still pending. Infra. A DeadlineExceeded with a container that
-//     did reach Running is the agent running too long, which is NOT infra.
+//     Pod was still pending. Infra (Timeout=false, AgentStarted=false).
 //  7. Otherwise the Job's Pod was deleted or torn down before we could read
 //     it (TTL too low, or the operator cleaned up) — we cannot classify, so
 //     return (_,false,nil).
@@ -334,8 +342,15 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 
 	if pod != nil {
 		// Container[0] is the worker. If it ever reached Running or
-		// Terminated, the agent started — not an infra failure.
+		// Terminated, the agent started — not an infra start-failure. But
+		// the Job may have killed it mid-run by activeDeadlineSeconds: look
+		// at the Job condition before falling through.
 		if started, sf := classifyContainerState(pod); started {
+			if tf, ok, err := d.deadlineAfterStart(ctx, info.Match); err != nil {
+				return agent.StartFailure{}, false, err
+			} else if ok {
+				return tf, true, nil
+			}
 			return sf, false, nil
 		} else if sf.Reason != "" {
 			return sf, true, nil
@@ -405,6 +420,36 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 			return agent.StartFailure{
 				Reason:  "BackoffLimitExceeded",
 				Message: firstNonEmpty(c.Message, "Worker Pod failed and the Job's backoff limit was exceeded."),
+			}, true, nil
+		}
+	}
+	return agent.StartFailure{}, false, nil
+}
+
+// deadlineAfterStart returns a Timeout-shaped StartFailure when the Job named
+// jobName carries a Failed/DeadlineExceeded condition. The caller has already
+// confirmed via the Pod that the container reached Running/Terminated, so a
+// matching Job condition means the agent was killed mid-flight by the Job's
+// activeDeadlineSeconds (SIGTERM after the deadline elapsed). Returns
+// (_, false, nil) when no such condition is present.
+func (d *JobDispatcher) deadlineAfterStart(ctx context.Context, jobName string) (agent.StartFailure, bool, error) {
+	job, err := d.Client.GetJob(ctx, d.Namespace, jobName)
+	if err != nil {
+		if IsNotFound(err) {
+			return agent.StartFailure{}, false, nil
+		}
+		return agent.StartFailure{}, false, err
+	}
+	for _, c := range job.Status.Conditions {
+		if c.Type != "Failed" || c.Status != "True" {
+			continue
+		}
+		if c.Reason == "DeadlineExceeded" {
+			return agent.StartFailure{
+				Reason:       "DeadlineExceeded",
+				Message:      firstNonEmpty(c.Message, "Worker exceeded the Job's activeDeadlineSeconds and was terminated mid-run."),
+				AgentStarted: true,
+				Timeout:      true,
 			}, true, nil
 		}
 	}
