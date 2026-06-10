@@ -1,0 +1,49 @@
+package forgemirror
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// SetETag records the conditional-request ETag and last-refresh time for a
+// resource key. It is the generic per-resource last-refresh ledger (re-used
+// beyond ETags) the Reconciler maintains.
+func (m *Mirror) SetETag(key ResourceKey, etag string, fetchedAt time.Time) error {
+	_, err := m.db.Exec(`
+		INSERT INTO forge_etags (resource_key, etag, fetched_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(resource_key) DO UPDATE SET etag=excluded.etag, fetched_at=excluded.fetched_at`,
+		key.String(), etag, rfc3339(fetchedAt))
+	if err != nil {
+		return fmt.Errorf("forgemirror: set etag %s: %w", key, err)
+	}
+	return nil
+}
+
+// GetETag returns the stored ETag and last-refresh time for a key. ok is false
+// when the key has never been recorded.
+func (m *Mirror) GetETag(key ResourceKey) (etag string, fetchedAt time.Time, ok bool, err error) {
+	var ts string
+	err = m.db.QueryRow(`SELECT etag, fetched_at FROM forge_etags WHERE resource_key=?`, key.String()).Scan(&etag, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, false, nil
+	}
+	if err != nil {
+		return "", time.Time{}, false, fmt.Errorf("forgemirror: get etag %s: %w", key, err)
+	}
+	return etag, parseTime(ts), true, nil
+}
+
+// TouchFetchedAt advances only the last-refresh time for a key, leaving the
+// ETag unchanged. The Reconciler calls it on a 304 Not Modified (once
+// conditional requests are wired) so an unchanged resource is still recorded as
+// freshly checked.
+func (m *Mirror) TouchFetchedAt(key ResourceKey, at time.Time) error {
+	_, err := m.db.Exec(`UPDATE forge_etags SET fetched_at=? WHERE resource_key=?`, rfc3339(at), key.String())
+	if err != nil {
+		return fmt.Errorf("forgemirror: touch fetched_at %s: %w", key, err)
+	}
+	return nil
+}

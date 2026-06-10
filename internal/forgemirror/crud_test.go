@@ -1,0 +1,234 @@
+package forgemirror
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// tmpDB returns a path to a fresh mirror file in a temp dir.
+func tmpDB(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "forge.db")
+}
+
+// liveMirror opens a fresh mirror with the real wall clock, for tests that run
+// the Reconciler (whose debounce/due logic needs an advancing clock).
+func liveMirror(t *testing.T) *Mirror {
+	t.Helper()
+	m, err := Open(tmpDB(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+// testMirror opens a fresh mirror with a controllable clock.
+func testMirror(t *testing.T) (*Mirror, *time.Time) {
+	t.Helper()
+	m, err := Open(filepath.Join(t.TempDir(), "forge.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	clock := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	now := &clock
+	m.now = func() time.Time { return *now }
+	return m, now
+}
+
+func TestUpsertGetIssue(t *testing.T) {
+	m, _ := testMirror(t)
+	in := IssueRow{
+		Number: 142, Title: "hello", Body: "world", State: "open",
+		Author: "alice", HTMLURL: "http://x/142",
+		Labels: []string{"loop/code", "urgent"}, UpdatedAt: time.Unix(1000, 0).UTC(),
+	}
+	if _, err := m.UpsertIssue(in); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+	got, err := m.GetIssue(142)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if got.Title != "hello" || got.State != "open" || got.Author != "alice" {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	if len(got.Labels) != 2 || got.Labels[0] != "loop/code" {
+		t.Fatalf("labels mismatch: %v", got.Labels)
+	}
+	if got.FetchedAt.IsZero() {
+		t.Fatal("fetched_at not stamped")
+	}
+}
+
+func TestGetIssueNotFound(t *testing.T) {
+	m, _ := testMirror(t)
+	if _, err := m.GetIssue(999); err != ErrNotFound {
+		t.Fatalf("GetIssue missing: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestUpsertIssueUpdatedAtGuard(t *testing.T) {
+	m, _ := testMirror(t)
+	newer := IssueRow{Number: 1, Title: "new", State: "open", UpdatedAt: time.Unix(2000, 0).UTC()}
+	if _, err := m.UpsertIssue(newer); err != nil {
+		t.Fatalf("upsert newer: %v", err)
+	}
+	// An older snapshot must not regress the row.
+	older := IssueRow{Number: 1, Title: "old", State: "closed", UpdatedAt: time.Unix(1000, 0).UTC()}
+	written, err := m.UpsertIssue(older)
+	if err != nil {
+		t.Fatalf("upsert older: %v", err)
+	}
+	if written {
+		t.Fatal("older snapshot was written; updated_at guard failed")
+	}
+	got, _ := m.GetIssue(1)
+	if got.Title != "new" || got.State != "open" {
+		t.Fatalf("row regressed to stale snapshot: %+v", got)
+	}
+	// An equal-or-newer snapshot is allowed (>=).
+	equal := IssueRow{Number: 1, Title: "equal", State: "open", UpdatedAt: time.Unix(2000, 0).UTC()}
+	written, _ = m.UpsertIssue(equal)
+	if !written {
+		t.Fatal("equal-timestamp snapshot was rejected; want >= to write")
+	}
+}
+
+func TestListIssuesByLabel(t *testing.T) {
+	m, _ := testMirror(t)
+	_, _ = m.UpsertIssue(IssueRow{Number: 1, State: "open", Labels: []string{"loop/code"}, UpdatedAt: time.Unix(1, 0)})
+	_, _ = m.UpsertIssue(IssueRow{Number: 2, State: "closed", Labels: []string{"loop/code"}, UpdatedAt: time.Unix(1, 0)})
+	_, _ = m.UpsertIssue(IssueRow{Number: 3, State: "open", Labels: []string{"other"}, UpdatedAt: time.Unix(1, 0)})
+
+	all, err := m.ListIssuesByLabel("loop/code", false)
+	if err != nil {
+		t.Fatalf("ListIssuesByLabel: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("want 2 issues with loop/code, got %d", len(all))
+	}
+	open, _ := m.ListIssuesByLabel("loop/code", true)
+	if len(open) != 1 || open[0].Number != 1 {
+		t.Fatalf("openOnly filter wrong: %+v", open)
+	}
+}
+
+func TestUpsertGetPRAndFind(t *testing.T) {
+	m, _ := testMirror(t)
+	in := PRRow{
+		Number: 77, State: "open", Mergeability: "unknown", HeadBranch: "issue-77-fix",
+		HeadSHA: "deadbeef", BaseBranch: "main", Labels: []string{"plan"}, UpdatedAt: time.Unix(1, 0),
+	}
+	if _, err := m.UpsertPR(in); err != nil {
+		t.Fatalf("UpsertPR: %v", err)
+	}
+	got, err := m.GetPR(77)
+	if err != nil {
+		t.Fatalf("GetPR: %v", err)
+	}
+	if got.HeadSHA != "deadbeef" || got.Mergeability != "unknown" || got.HeadBranch != "issue-77-fix" {
+		t.Fatalf("pr round-trip mismatch: %+v", got)
+	}
+	found, err := m.FindPRByBranchPrefix("issue-77-")
+	if err != nil {
+		t.Fatalf("FindPRByBranchPrefix: %v", err)
+	}
+	if found.Number != 77 {
+		t.Fatalf("prefix find wrong: %+v", found)
+	}
+	if _, err := m.FindPRByBranchPrefix("issue-99-"); err != ErrNotFound {
+		t.Fatalf("missing prefix: err = %v, want ErrNotFound", err)
+	}
+	byLabel, _ := m.ListPRsByLabel("plan")
+	if len(byLabel) != 1 {
+		t.Fatalf("ListPRsByLabel: want 1, got %d", len(byLabel))
+	}
+}
+
+func TestReplaceComments(t *testing.T) {
+	m, _ := testMirror(t)
+	first := []CommentRow{
+		{ID: 1, Author: "a", Body: "one", CreatedAt: time.Unix(10, 0)},
+		{ID: 2, Author: "b", Body: "two", CreatedAt: time.Unix(20, 0)},
+	}
+	if err := m.ReplaceComments("issue", 5, first); err != nil {
+		t.Fatalf("ReplaceComments: %v", err)
+	}
+	got, _ := m.ListIssueComments(5)
+	if len(got) != 2 || got[0].Body != "one" {
+		t.Fatalf("comments mismatch: %+v", got)
+	}
+	// Replacing with a shorter set must drop the old rows.
+	if err := m.ReplaceComments("issue", 5, first[:1]); err != nil {
+		t.Fatalf("ReplaceComments shrink: %v", err)
+	}
+	got, _ = m.ListIssueComments(5)
+	if len(got) != 1 {
+		t.Fatalf("want 1 after shrink, got %d", len(got))
+	}
+	// Distinguish "unpopulated" from "zero comments".
+	c, _ := m.CommentCount("issue", 5)
+	if c != 1 {
+		t.Fatalf("CommentCount = %d, want 1", c)
+	}
+	if c, _ := m.CommentCount("issue", 999); c != 0 {
+		t.Fatalf("CommentCount unpopulated = %d, want 0", c)
+	}
+}
+
+func TestAppendLabelEventsIdempotent(t *testing.T) {
+	m, _ := testMirror(t)
+	ev := []LabelEventRow{
+		{Name: "loop/code", Action: "labeled", CreatedAt: time.Unix(100, 0).UTC()},
+		{Name: "loop/code", Action: "unlabeled", CreatedAt: time.Unix(200, 0).UTC()},
+	}
+	if err := m.AppendLabelEvents(7, ev); err != nil {
+		t.Fatalf("AppendLabelEvents: %v", err)
+	}
+	// Re-appending the same events must not duplicate.
+	if err := m.AppendLabelEvents(7, ev); err != nil {
+		t.Fatalf("AppendLabelEvents again: %v", err)
+	}
+	got, _ := m.ListIssueLabelEvents(7)
+	if len(got) != 2 {
+		t.Fatalf("want 2 label events after idempotent re-append, got %d", len(got))
+	}
+	if got[0].CreatedAt.After(got[1].CreatedAt) {
+		t.Fatal("label events not chronological")
+	}
+	if n, _ := m.CountLabelEvents(7); n != 2 {
+		t.Fatalf("CountLabelEvents = %d, want 2", n)
+	}
+}
+
+func TestWorkflowRuns(t *testing.T) {
+	m, _ := testMirror(t)
+	if err := m.UpsertWorkflowRun(WorkflowRunRow{WorkflowID: 1, WorkflowName: "ci", HeadSHA: "abc", RunID: 10, Status: "in_progress"}); err != nil {
+		t.Fatalf("UpsertWorkflowRun: %v", err)
+	}
+	// Same (workflow_id, head_sha) updates in place.
+	if err := m.UpsertWorkflowRun(WorkflowRunRow{WorkflowID: 1, WorkflowName: "ci", HeadSHA: "abc", RunID: 11, Status: "completed", Conclusion: "success"}); err != nil {
+		t.Fatalf("UpsertWorkflowRun update: %v", err)
+	}
+	runs, _ := m.ListWorkflowRuns("abc")
+	if len(runs) != 1 || runs[0].Status != "completed" || runs[0].RunID != 11 {
+		t.Fatalf("workflow run not updated in place: %+v", runs)
+	}
+	if n, _ := m.CountWorkflowRuns("abc"); n != 1 {
+		t.Fatalf("CountWorkflowRuns = %d, want 1", n)
+	}
+	// ReplaceWorkflowRuns swaps the whole set for a SHA.
+	if err := m.ReplaceWorkflowRuns("abc", []WorkflowRunRow{
+		{WorkflowID: 1, WorkflowName: "ci", RunID: 12, Status: "completed", Conclusion: "failure"},
+		{WorkflowID: 2, WorkflowName: "lint", RunID: 13, Status: "completed", Conclusion: "success"},
+	}); err != nil {
+		t.Fatalf("ReplaceWorkflowRuns: %v", err)
+	}
+	runs, _ = m.ListWorkflowRuns("abc")
+	if len(runs) != 2 {
+		t.Fatalf("want 2 runs after replace, got %d", len(runs))
+	}
+}

@@ -48,7 +48,13 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if l.Config.WebhookSecret == "" {
+	// Effective secret: the loop's own webhookSecret, else the daemon-wide
+	// default (what auto-installed hooks are signed with).
+	secret := l.Config.WebhookSecret
+	if secret == "" {
+		secret = s.cfg.DefaultWebhookSecret
+	}
+	if secret == "" {
 		// Refuse to fire on an unauthenticated POST. The operator must set a
 		// webhookSecret before the endpoint becomes useful.
 		http.Error(w, "webhookSecret is not configured for this loop", http.StatusUnauthorized)
@@ -71,7 +77,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := webhook.Verify(ev.Provider, l.Config.WebhookSecret, body, r); err != nil {
+	if err := webhook.Verify(ev.Provider, secret, body, r); err != nil {
 		// Log just the cause; never echo the signature header back to the
 		// caller. Both ErrNoSignature and ErrBadSignature surface as 401.
 		log.Printf("webui: webhook signature for loop %s: %v", name, err)
@@ -100,6 +106,13 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("payload repo %q does not match loop %q (%s)", repo, name, want), http.StatusBadRequest)
 			return
 		}
+	}
+
+	// Mark the affected mirror resource(s) dirty before waking the tick. The
+	// handler passes the verified envelope back out; the daemon decodes it and
+	// calls MarkDirty (webui itself stays free of forgemirror).
+	if s.cfg.OnWebhookDirty != nil {
+		s.cfg.OnWebhookDirty(name, ev, body)
 	}
 
 	s.cfg.OnWebhook(name)
