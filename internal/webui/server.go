@@ -116,6 +116,9 @@ func (s *Server) routes() {
 	// carry session cookies. The operator binds the listener to localhost or
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+
+	// /api/v1/* — the generated handler surface backed by Data and Store.
+	s.mountAPIv1()
 }
 
 // handleMetrics serves the Prometheus text-format exposition. Returns 503 when
