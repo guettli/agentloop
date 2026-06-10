@@ -28,7 +28,7 @@ func (m *Mirror) UpsertIssue(row IssueRow) (written bool, err error) {
 			author=excluded.author, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
-		WHERE excluded.updated_at >= issues.updated_at`,
+		WHERE excluded.updated_at > issues.updated_at`,
 		row.Number, row.Title, row.Body, row.State, row.Author, row.HTMLURL,
 		marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {

@@ -82,7 +82,9 @@ func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, 
 func (c *CachedClient) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 	row, err := c.mirror.GetPR(number)
 	if err == nil {
-		if row.Mergeability == string(MergeableUnknown) {
+		// "" (seeded, never computed) and "unknown" are both pending → nudge a
+		// reconcile so the merge gate gets a real verdict instead of erroring.
+		if row.Mergeability == "" || row.Mergeability == string(MergeableUnknown) {
 			_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
 		}
 		return prDetailFromRow(row), nil
@@ -140,7 +142,8 @@ func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) 
 		return pr, ferr
 	}
 	_, _ = c.mirror.UpsertPR(forgemirror.PRRow{
-		Number: pr.Number, State: "open", HeadBranch: pr.Head, HeadSHA: pr.HeadSHA, HTMLURL: pr.HTMLURL,
+		Number: pr.Number, State: "open", Mergeability: string(MergeableUnknown),
+		HeadBranch: pr.Head, HeadSHA: pr.HeadSHA, HTMLURL: pr.HTMLURL,
 	})
 	return pr, nil
 }
@@ -376,7 +379,8 @@ func (c *CachedClient) FetchPRsByLabel(ctx context.Context, label string) ([]for
 	out := make([]forgemirror.PRRow, 0, len(prs))
 	for _, p := range prs {
 		out = append(out, forgemirror.PRRow{
-			Number: p.Number, State: "open", HeadBranch: p.Head, HeadSHA: p.HeadSHA, HTMLURL: p.HTMLURL,
+			Number: p.Number, State: "open", Mergeability: string(MergeableUnknown),
+			HeadBranch: p.Head, HeadSHA: p.HeadSHA, HTMLURL: p.HTMLURL,
 		})
 	}
 	return out, nil

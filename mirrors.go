@@ -70,18 +70,26 @@ func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registr
 // before the first read. On any mirror-open error it logs and returns the bare
 // live client (passthrough degraded mode).
 func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracker.Tracker, error) {
-	under, err := tracker.New(ctx, l.Config.RepoURL)
-	if err != nil {
-		return nil, err
-	}
-
+	// Fast path: the loop's mirror is already built — avoid tracker.New (which
+	// does network forge-type detection) on every tick.
 	r.mu.Lock()
 	lm, ok := r.loops[l.Name]
-	if !ok {
-		lm = r.build(l, under)
-		r.loops[l.Name] = lm
-	}
 	r.mu.Unlock()
+
+	if !ok {
+		under, err := tracker.New(ctx, l.Config.RepoURL)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		// Re-check under the lock: another loop goroutine may have built it
+		// while we were constructing `under`.
+		if lm, ok = r.loops[l.Name]; !ok {
+			lm = r.build(l, under)
+			r.loops[l.Name] = lm
+		}
+		r.mu.Unlock()
+	}
 
 	// ColdSync once, outside the lock (it makes network calls). A failure is
 	// non-fatal: the mirror fills in on the first reconcile / next hourly resync.

@@ -252,6 +252,30 @@ func TestClearDirtySeqGuard(t *testing.T) {
 	}
 }
 
+// TestMarkDirtyPullsBackBackoff verifies a fresh re-mark resets a backed-off
+// (future) dirty_at to now, so a new webhook isn't buried behind a failed GET's
+// backoff window — while a normal burst keeps its debounce anchor.
+func TestMarkDirtyPullsBackBackoff(t *testing.T) {
+	m, clock := testMirror(t)
+	key := IssueKey(1)
+	if err := m.MarkDirty(key); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+	due, _ := m.dueKeys(0, true)
+	// Simulate a failed GET pushing dirty_at 5 minutes into the future.
+	if err := m.failDirty(due[0].key, due[0].attempts, errors.New("boom"), 5*time.Minute); err != nil {
+		t.Fatalf("failDirty: %v", err)
+	}
+	// A fresh webhook re-mark must pull dirty_at back to now.
+	if err := m.MarkDirty(key); err != nil {
+		t.Fatalf("re-MarkDirty: %v", err)
+	}
+	*clock = (*clock).Add(time.Second) // let the (now-anchored) debounce elapse
+	if d, _ := m.dueKeys(time.Millisecond, false); len(d) != 1 {
+		t.Fatalf("re-mark did not pull dirty_at back from the backoff window; due=%d, want 1", len(d))
+	}
+}
+
 func TestReconcilerLabelEventsUnsupported(t *testing.T) {
 	m := liveMirror(t)
 	f := &fakeFetcher{labelUnsupp: true}

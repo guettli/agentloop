@@ -89,11 +89,18 @@ func TestUpsertIssueUpdatedAtGuard(t *testing.T) {
 	if got.Title != "new" || got.State != "open" {
 		t.Fatalf("row regressed to stale snapshot: %+v", got)
 	}
-	// An equal-or-newer snapshot is allowed (>=).
+	// An equal-timestamp snapshot must NOT overwrite (guard is strict `>`): a
+	// reconcile that fetched a pre-mutation snapshot (same updated_at) must not
+	// clobber a write-through change carrying that same updated_at.
 	equal := IssueRow{Number: 1, Title: "equal", State: "open", UpdatedAt: time.Unix(2000, 0).UTC()}
 	written, _ = m.UpsertIssue(equal)
-	if !written {
-		t.Fatal("equal-timestamp snapshot was rejected; want >= to write")
+	if written {
+		t.Fatal("equal-timestamp snapshot was written; want strict `>` so write-throughs are not regressed")
+	}
+	// A strictly-newer snapshot does write.
+	newer2 := IssueRow{Number: 1, Title: "newest", State: "open", UpdatedAt: time.Unix(3000, 0).UTC()}
+	if written, _ = m.UpsertIssue(newer2); !written {
+		t.Fatal("strictly-newer snapshot was rejected")
 	}
 }
 

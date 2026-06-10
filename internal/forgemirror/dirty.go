@@ -14,14 +14,19 @@ import (
 // CachedClient read path).
 func (m *Mirror) MarkDirty(key ResourceKey) error {
 	now := rfc3339(m.now())
-	// dirty_at stays the debounce anchor (DO NOTHING would lose a re-mark that
-	// lands while the Reconciler is mid-GET), so on conflict we bump seq instead
-	// of touching dirty_at. clearDirty only deletes when seq is unchanged, so a
-	// re-mark during a fetch keeps the key queued.
+	// On conflict, bump seq (so a re-mark landing while the Reconciler is mid-GET
+	// is not lost — clearDirty only deletes when seq is unchanged) and pull
+	// dirty_at back to min(existing, now). For a normal burst the existing
+	// dirty_at is already in the past, so min keeps it (debounce anchor
+	// preserved); but if a prior GET failure pushed dirty_at into the future
+	// (backoff), a genuinely new event resets it to now so the fresh change is
+	// not buried behind the backoff window.
 	_, err := m.db.Exec(`
 		INSERT INTO dirty_queue (resource_key, dirty_at, attempts, seq)
 		VALUES (?, ?, 0, 0)
-		ON CONFLICT(resource_key) DO UPDATE SET seq = seq + 1`, key.String(), now)
+		ON CONFLICT(resource_key) DO UPDATE SET
+			seq = seq + 1,
+			dirty_at = MIN(dirty_queue.dirty_at, excluded.dirty_at)`, key.String(), now)
 	if err != nil {
 		return fmt.Errorf("forgemirror: mark dirty %s: %w", key, err)
 	}
