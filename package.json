@@ -10,6 +10,9 @@
     "openapi-typescript": "7.13.0"
   },
   "scripts": {
-    "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts"
+    "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts",
+    "webui:build": "pnpm --filter agentloop-webui run build",
+    "webui:check": "pnpm --filter agentloop-webui run check",
+    "webui:dev": "pnpm --filter agentloop-webui run dev"
   }
 }

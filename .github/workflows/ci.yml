@@ -45,13 +45,15 @@ jobs:
       - name: openapi lint
         run: pnpm dlx --package=@redocly/cli redocly lint --config api/redocly.yaml api/openapi.yaml
 
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
       # Drift guard: regenerate the v1 API code from api/openapi.yaml and fail
       # if the committed Go + TS sources differ from what `task generate`
       # would produce. The contract has to stay the single source of truth.
       - name: api codegen drift
         run: |
           go generate ./...
-          pnpm install --frozen-lockfile
           pnpm run generate:api-ts
           if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts; then
             echo "::error::generated API code is out of date; run 'task generate' and commit the result"
@@ -59,6 +61,17 @@ jobs:
             git --no-pager diff -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts
             exit 1
           fi
+
+      # Type-check the Svelte SPA before building it: svelte-check catches
+      # type mismatches between the generated v1 client and the SPA's
+      # consumers that `vite build` would otherwise paper over.
+      - name: webui typecheck
+        run: pnpm run webui:check
+
+      # Build the SPA so the subsequent `go build` has the dist/ directory
+      # the //go:embed directive in internal/webui needs.
+      - name: webui build
+        run: pnpm run webui:build
 
       - name: gofmt
         run: |
