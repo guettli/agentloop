@@ -110,6 +110,15 @@ type fakeTracker struct {
 	// the right method.
 	merged []mergeCall
 
+	// baseUpdates records every UpdatePRBase invocation, in call order,
+	// so the stacked-PR tests can assert child PRs are retargeted to the
+	// configured base branch after their parent merges (issue #293).
+	baseUpdates []baseUpdate
+
+	// failBaseUpdate[n] makes UpdatePRBase for PR n return an error so
+	// tests can exercise the retarget-budget escalation path.
+	failBaseUpdate map[int]bool
+
 	// closed records every issue number passed to CloseIssue, in call order,
 	// so tests can assert the auto-merge flow closes the issue once its PR has
 	// merged. CloseIssue also flips the issue's stored State to "closed".
@@ -178,6 +187,14 @@ type mergeCall struct {
 	Method string
 }
 
+// baseUpdate captures one UpdatePRBase invocation: which PR was retargeted and
+// what the new base branch is. Tests inspect fakeTracker.baseUpdates to assert
+// the stacked-PR flow retargets children after their parent merges.
+type baseUpdate struct {
+	Number int
+	Base   string
+}
+
 func newFake() *fakeTracker {
 	return &fakeTracker{
 		issues:           map[int]*forges.Issue{},
@@ -196,6 +213,7 @@ func newFake() *fakeTracker {
 		labelEvents:      map[int][]tracker.LabelEvent{},
 		labelEventsErr:   map[int]error{},
 		bodyUpdates:      map[int]int{},
+		failBaseUpdate:   map[int]bool{},
 	}
 }
 
@@ -313,6 +331,20 @@ func (f *fakeTracker) UpdatePRBody(_ context.Context, number int, body string) e
 		return forges.ErrNotFound
 	}
 	pr.Body = body
+	return nil
+}
+
+func (f *fakeTracker) UpdatePRBase(_ context.Context, number int, base string) error {
+	if f.failBaseUpdate[number] {
+		return fmt.Errorf("simulated UpdatePRBase failure for PR %d", number)
+	}
+	if pr, ok := f.prsByNumber[number]; ok {
+		pr.Base = base
+	}
+	if d, ok := f.prDetails[number]; ok {
+		d.Base = base
+	}
+	f.baseUpdates = append(f.baseUpdates, baseUpdate{Number: number, Base: base})
 	return nil
 }
 

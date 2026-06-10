@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strconv"
 
@@ -80,6 +81,23 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 			return err
 		}
 		return r.closeMergedIssue(ctx, issue, detail)
+	}
+
+	// Stacked-PR retarget (issue #293): if detail.Base names a branch that no
+	// longer corresponds to an open PR, the parent has merged into the base
+	// branch (or been closed without merging) and the dependent is stranded
+	// against a stale base. Move the base back to the configured head branch
+	// and let the next tick handle the forward-merge through the existing
+	// UNKNOWN-mergeability / conflict-fix path. A successful retarget (or a
+	// budget-exhausted escalation) signals "handled this tick" via the bool
+	// so we short-circuit before touching syncAutoMergeLabel or the merge
+	// decision — the next tick re-polls against the fresh state.
+	handled, err := r.retargetStaleStackedPR(ctx, p, issue, detail)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
 	}
 
 	// Mirror the issue's auto-merge opt-in onto the open PR so the marker is
@@ -193,6 +211,21 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return fmt.Errorf("unknown mergeability %q for PR #%d", detail.Mergeability, found.Number)
 	}
 
+	// Merge-order gate (issue #293): a stacked PR must never be merged before
+	// its parent. detail.Base differs from the configured head branch only
+	// when this PR was opened against another open PR's branch; if such a
+	// parent is still open, defer this decision to a later tick. The
+	// retargetStaleStackedPR call above has already moved the base back to
+	// HeadBranch if the parent merged, so reaching this point with a
+	// non-default base means the parent is genuinely still open.
+	parentOpen, err := r.stackedPRParentIsOpen(ctx, detail)
+	if err != nil {
+		return err
+	}
+	if parentOpen {
+		return nil
+	}
+
 	// CI green + MergeableYes. Decide between merging and flagging for review.
 	// The opt-in marker may live on the PR (the agentloop-native flow, where a
 	// human or the agent labels the PR) OR on the issue, so an operator can mark
@@ -210,6 +243,99 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return r.closeMergedIssue(ctx, issue, detail)
 	}
 	return r.setWaitingForReview(ctx, p, detail)
+}
+
+// stackedPRParentIsOpen reports whether detail belongs to a stacked PR whose
+// parent — the PR whose head branch is detail.Base — is still open. The
+// auto-merge gate uses this to defer merging a child until its parent has
+// landed. Returns false (with no error) for non-stacked PRs (those whose
+// base matches the configured head branch) and for stacked PRs whose parent
+// is already gone (those should already have been retargeted by
+// retargetStaleStackedPR earlier in the same tick).
+func (r *Runner) stackedPRParentIsOpen(ctx context.Context, detail *tracker.PRDetail) (bool, error) {
+	base := r.Loop.Config.HeadBranch
+	if detail.Base == "" || detail.Base == base {
+		return false, nil
+	}
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	if err != nil {
+		return false, err
+	}
+	// The prefix lookup may collide with a longer branch name that happens
+	// to start with the same prefix. Verify the head matches exactly so a
+	// "issue-12-foo" sibling does not get mistaken for "issue-12".
+	return candidate != nil && candidate.Head == detail.Base, nil
+}
+
+// retargetStaleStackedPR detects a stacked PR whose parent branch is no
+// longer attached to an open PR and rewrites detail.Base to the configured
+// head branch. The first return value is "handled": true means the caller
+// must skip the rest of this tick's pollAutoMergeOne work for this issue —
+// either the retarget actually succeeded (the forge will recompute
+// mergeability from scratch, so the next tick re-polls against fresh state)
+// or the retarget budget was exhausted and the issue has been escalated to
+// NeedSupervisor. After a successful retarget the forward-merge happens
+// through the existing UNKNOWN-mergeability / conflict-fix path on
+// subsequent ticks.
+//
+// A failed UpdatePRBase bumps the retarget budget so a forge that keeps
+// rejecting the edit (e.g. branch protection forbids the new base) escalates
+// to NeedSupervisor instead of thrashing every tick.
+func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, issue forges.Issue, detail *tracker.PRDetail) (bool, error) {
+	base := r.Loop.Config.HeadBranch
+	if detail.Base == "" || detail.Base == base {
+		return false, nil
+	}
+	candidate, err := r.Tracker.FindPRByBranchPrefix(ctx, detail.Base)
+	if err != nil {
+		return false, err
+	}
+	if candidate != nil && candidate.Head == detail.Base {
+		// Parent PR still open: not stale, leave alone.
+		return false, nil
+	}
+	// Parent PR is not among open PRs: it merged into base or was closed
+	// without merging. Either way, the dependent's base is stale.
+	oldBase := detail.Base
+	st := r.store(issue.Number)
+	attempts, err := readCounter(st, retargetAttemptsKey)
+	if err != nil {
+		return false, err
+	}
+	if attempts >= maxRetargetAttempts {
+		// "Handled" via escalation: SupervisorLabel is now set on the
+		// issue. Return true so pollAutoMergeOne stops here on this tick.
+		return true, r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: PR #%d retarget budget exhausted (%d/%d) — base branch %q is gone but the forge will not accept a retarget back to %q.",
+			detail.Number, attempts, maxRetargetAttempts, oldBase, base))
+	}
+	if err := r.Tracker.UpdatePRBase(ctx, detail.Number, base); err != nil {
+		// Record the attempt and let the next tick try again. Returning
+		// the forge error would surface a per-issue failure in the tick
+		// summary, which is too noisy for a retry-this-tick situation.
+		log.Printf("loop %s: issue %d: UpdatePRBase(#%d, %q): %v", r.Loop.Name, issue.Number, detail.Number, base, err)
+		if storeErr := st.Set(retargetAttemptsKey, strconv.Itoa(attempts+1)); storeErr != nil {
+			return false, storeErr
+		}
+		return false, nil
+	}
+	// Reflect the new base locally so the rest of pollAutoMergeOne (if the
+	// caller chose to continue) sees the post-retarget state without an
+	// extra GetPR round-trip.
+	detail.Base = base
+	_ = st.Delete(retargetAttemptsKey)
+	_ = st.Delete(stackParentKey)
+	if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+		return false, err
+	}
+	note := fmt.Sprintf(
+		"agentloop: parent branch `%s` for PR #%d is no longer open; retargeting the PR base to `%s`. agentloop will forward-merge the new base on subsequent ticks.",
+		oldBase, detail.Number, base)
+	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+		return false, err
+	}
+	r.stats.stackRetargeted++
+	return true, nil
 }
 
 // closeMergedIssue closes the issue whose PR has merged and leaves a comment

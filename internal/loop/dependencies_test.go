@@ -2,9 +2,14 @@ package loop
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/tracker"
 )
 
 func TestParseDependencies(t *testing.T) {
@@ -390,5 +395,156 @@ func TestRunWaitingSectionNoCallWhenNoDeps(t *testing.T) {
 	}
 	if strings.Contains(f.issues[1].Body, "<!-- agentloop:waiting -->") {
 		t.Fatalf("issue with no deps should never get a waiting block, body:\n%s", f.issues[1].Body)
+	}
+}
+
+// TestRunStartsStackedWhenDependencyHasOpenPR: with the dependent (#2)
+// declaring `Depends on #1` and #1's code PR still open, agentloop relaxes
+// the start-gate and launches #2 stacked on #1's branch (issue #293). The
+// rendered prompt receives the stack advisory and meta records the parent.
+func TestRunStartsStackedWhenDependencyHasOpenPR(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open") // parent: still open, has an open PR
+	f.prsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 7, Head: "issue-1-add-foo", HeadSHA: "abc",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	f.add(2, "guettli", "open", "loop/plan")
+	f.issues[2].Body = "Feature\n\nDepends on #1"
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 2)
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
+		t.Fatalf("issue 2 should have started stacked on #1: %v", got)
+	}
+	// The parent issue number is persisted in meta so the auto-merge path can
+	// recognise the stacked relationship later.
+	if v, ok, _ := r.store(2).Get(stackParentKey); !ok || v != "1" {
+		t.Fatalf("stackParentKey = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// The rendered prompt instructs the agent to base its branch on the
+	// parent's head and to target it when opening the PR.
+	runDir, ok, _ := r.store(2).LatestRunDir()
+	if !ok {
+		t.Fatal("no run dir created")
+	}
+	promptBody, err := os.ReadFile(filepath.Join(runDir, agent.PromptFile))
+	if err != nil {
+		t.Fatalf("read prompt: %v", err)
+	}
+	body := string(promptBody)
+	if !strings.Contains(body, "stacked PR") {
+		t.Errorf("prompt missing stack-advisory header:\n%s", body)
+	}
+	if !strings.Contains(body, "issue-1-add-foo") {
+		t.Errorf("prompt missing parent branch name:\n%s", body)
+	}
+	if !strings.Contains(body, "PR #7") {
+		t.Errorf("prompt missing parent PR number:\n%s", body)
+	}
+}
+
+// TestRunBlocksWhenMultipleDirectParentsHaveOpenPRs: with two open parent
+// PRs, the dependent's base branch is ambiguous so the loop falls back to
+// the original start-gate semantics — wait for all but one to close.
+func TestRunBlocksWhenMultipleDirectParentsHaveOpenPRs(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open")
+	f.add(2, "guettli", "open")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 7, Head: "issue-1-foo", HeadSHA: "a",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-bar", HeadSHA: "b",
+		HTMLURL: "https://fake.example/pr/8",
+	}
+	f.add(3, "guettli", "open", "loop/plan")
+	f.issues[3].Body = "Depends on #1, #2"
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 3)
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue 3 should wait when multiple parents have open PRs: %v", got)
+	}
+	body := f.issues[3].Body
+	if !strings.Contains(body, "- #1 (open)") || !strings.Contains(body, "- #2 (open)") {
+		t.Fatalf("waiting section should list both ambiguous parents, body:\n%s", body)
+	}
+	if v, ok, _ := r.store(3).Get(stackParentKey); ok && v != "" {
+		t.Fatalf("ambiguous parents must not record a stack parent, got %q", v)
+	}
+}
+
+// TestRunFallsBackToBaseBranchOnCycle: A↔B (direct cycle) — neither side
+// stacks; both fall back to the configured base branch even though one of
+// them has an open PR.
+func TestRunFallsBackToBaseBranchOnCycle(t *testing.T) {
+	f := newFake()
+	// #1 says it depends on #2 (which also depends on #1 — a cycle).
+	f.add(1, "guettli", "open")
+	f.issues[1].Body = "Depends on #2"
+	// #2 says it depends on #1 and has an open PR (its plan ran first).
+	f.add(2, "guettli", "open")
+	f.issues[2].Body = "Depends on #1"
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 7, Head: "issue-2-foo", HeadSHA: "a",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	// #3 declares it depends on #2 and is the issue under test.
+	f.add(3, "guettli", "open", "loop/plan")
+	f.issues[3].Body = "Depends on #2"
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// #3 is the cycle-free dependent and should still start stacked on #2's
+	// PR. The cycle in #1↔#2 must not poison the unrelated dependent.
+	got := labelsOf(f, 3)
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("issue 3 should start (it has a clean parent): %v", got)
+	}
+	if v, ok, _ := r.store(3).Get(stackParentKey); !ok || v != "2" {
+		t.Fatalf("issue 3 stackParentKey = (%q, %v), want (\"2\", true)", v, ok)
+	}
+}
+
+// TestRunDoesNotStackWhenCycleReachesSelf: B → A → B forms a 1-hop cycle.
+// dependencyState must detect it and refuse to stack B on A, falling back
+// to the original "wait for A to close" gate semantics.
+func TestRunDoesNotStackWhenCycleReachesSelf(t *testing.T) {
+	f := newFake()
+	// #1 (A) declares it depends on #2 (B): A → B.
+	f.add(1, "guettli", "open")
+	f.issues[1].Body = "Depends on #2"
+	f.prsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 7, Head: "issue-1-foo", HeadSHA: "a",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	// #2 (B) declares it depends on #1 (A): B → A. Together with A → B this
+	// is a direct cycle.
+	f.add(2, "guettli", "open", "loop/plan")
+	f.issues[2].Body = "Depends on #1"
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Even though #1 has an open PR, dependencyState refuses to stack #2 on
+	// it because following the chain reaches #2 itself. The dependent
+	// therefore starts (no Unmet dep — the parent's issue is open, but its
+	// PR exists so it is not classified as Unmet either) without a
+	// stackParent recorded.
+	if v, ok, _ := r.store(2).Get(stackParentKey); ok && v != "" {
+		t.Fatalf("cycle must not record a stack parent, got %q", v)
 	}
 }
