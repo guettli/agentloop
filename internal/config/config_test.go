@@ -423,6 +423,76 @@ webhookSecret: "short"
 	}
 }
 
+func TestBotUsernamesParsed(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+botUsernames:
+  - forgejo-actions
+  - github-actions[bot]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(c.BotUsernames) != 2 || c.BotUsernames[0] != "forgejo-actions" || c.BotUsernames[1] != "github-actions[bot]" {
+		t.Errorf("BotUsernames = %v", c.BotUsernames)
+	}
+	got := c.AllowedAuthors()
+	want := []string{"guettli", "forgejo-actions", "github-actions[bot]"}
+	if len(got) != len(want) {
+		t.Fatalf("AllowedAuthors = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("AllowedAuthors[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestBotUsernamesDefaultsEmpty(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(c.BotUsernames) != 0 {
+		t.Errorf("BotUsernames should default empty, got %v", c.BotUsernames)
+	}
+}
+
+func TestBotUsernamesEmptyEntryFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+botUsernames:
+  - forgejo-actions
+  - ""
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "botUsernames[1]") {
+		t.Fatalf("expected empty-botUsername error, got: %v", err)
+	}
+}
+
+func TestBotUsernamesOverlapWithUsernamesFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames:
+  - guettli
+  - forgejo-actions
+botUsernames:
+  - forgejo-actions
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "forgejo-actions") {
+		t.Fatalf("expected overlap rejection, got: %v", err)
+	}
+}
+
 func TestEmptyUsernameFails(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop

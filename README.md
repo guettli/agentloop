@@ -255,6 +255,16 @@ deep-dive section and only cross-referenced here.
   prompt — this is the trust boundary that stops a random tracker user from
   instructing an agent. The allowlist is enforced client-side because most
   forges do not filter by author server-side.
+- **Trusted automation account** — an entry in the optional
+  `botUsernames:` list, used to allowlist forge CI bots (e.g.
+  `forgejo-actions`, `github-actions[bot]`, `gitea-actions`) that file
+  actionable issues on their own. Once listed, a bot is treated exactly like
+  a human in `usernames:` — its issues are picked up and its PR comments
+  retrigger agents the same way. Kept separate from `usernames:` so the
+  human trust boundary stays readable. **Security tradeoff:** anyone who
+  can push to a workflow that runs as one of these identities can task the
+  loop, so restrict who can land workflow changes on the default branch and
+  keep input-label sets minimal.
 
 # Loop
 
@@ -1049,7 +1059,7 @@ Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-track
 ```
 loop/                        # commit this in your deployment repo
   agentloop/
-    config.yaml              # repoURL, usernames, exclusionLabels, headBranch, defaultPrompts
+    config.yaml              # repoURL, usernames, botUsernames, exclusionLabels, headBranch, defaultPrompts
     acpx-config              # agent + globalArgs: [--approve-all] (required)
     prompts/                 # empty by default; drop *.md here to override built-ins
 loop-data/                   # runtime: per-issue clones + NNNN.meta/, global lock
