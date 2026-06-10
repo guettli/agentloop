@@ -220,7 +220,7 @@ Freshness rules per read (initial values, tuned via constants in `cached.go`):
 | Method | Mirror serve-from-cache condition |
 |---|---|
 | `GetIssue` | row exists AND `fetched_at` within `maxRowAge`; otherwise refresh |
-| `ListIssuesByLabel` | always refresh — list shape is hard to invalidate from webhooks reliably; mirror is only a cache for the per-row reads it implies |
+| `ListIssuesByLabel` | mirror serves the list when the label snapshot is present and `fetched_at` is within `maxRowAge`; otherwise refresh and repopulate the label snapshot |
 | `GetPR` | row exists AND `mergeability != "unknown"` AND `fetched_at` within `maxRowAge`; otherwise refresh (matches today's "re-poll on unknown" behaviour) |
 | `ListIssueComments` | snapshot of (issue,N) exists, `issues/N/comments` is **not** in `dirty_queue`, and was fetched within last 60s; otherwise refresh |
 | `ListPRComments` | analogous |
@@ -232,10 +232,10 @@ Freshness rules per read (initial values, tuned via constants in `cached.go`):
 `issues`/`pull_request` delivery would otherwise leave a cached row stale until the next restart's
 `ColdSync`. Every per-row serve-from-cache condition therefore also requires `fetched_at` within
 `maxRowAge` (30min). A row past that age is treated as a miss and refreshed even with no webhook
-activity, so the mirror is self-correcting against dropped hints. `ListIssuesByLabel` already
-always-refreshes, so set *membership* is never at risk; `maxRowAge` covers per-row field drift. The
-shorter per-method windows (60s comments, 30s CI) still apply on top — `maxRowAge` is only the outer
-bound.
+activity, so the mirror is self-correcting against dropped hints. `ListIssuesByLabel` is treated the
+same way: it comes from the mirror when the cached label snapshot is fresh, and falls back to a GET
+when it is stale. The shorter per-method windows (60s comments, 30s CI) still apply on top —
+`maxRowAge` is only the outer bound.
 
 Invalidation is otherwise uniform: a key present in `dirty_queue` means "the Reconciler will refresh
 this within a debounce window," so a cache read for a dirty key falls through to a direct refresh
@@ -391,9 +391,9 @@ safety valve.
 - Per-loop DB vs one process-wide DB? Picked per-loop here to match the existing per-loop data dir
   partitioning; flag if you'd prefer one DB and `loop_name` columns.
 - 90-day retention threshold for closed-issue comments — too aggressive? Too lenient?
-- Should `ListIssuesByLabel` ever be served from the mirror? Today the plan is "always refresh"; a
-  fast path keyed on a per-label "last full list time" would be cheap to add but risks subtle
-  staleness.
+- Should `ListIssuesByLabel` keep using the mirror for label snapshots, or should it always fall
+  back to a forge GET once the cache ages past `maxRowAge`? The current plan is mirror-first with
+  `maxRowAge` as the safety bound.
 - Debounce window (≈250ms) and Reconciler ticker (≈100ms): right balance of dashboard freshness vs.
   GET coalescing? These are single constants in `reconcile.go`, easy to tune from the
   `forgemirror_reconcile_total` rate once it runs on a busy repo.
