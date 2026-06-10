@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -33,6 +34,7 @@ func newDaemonCmd() *cobra.Command {
 		interval         time.Duration
 		jobTemplate      string
 		workerBinary     string
+		webhookBaseURL   string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -52,6 +54,14 @@ func newDaemonCmd() *cobra.Command {
 			originList := splitOrigins(origins)
 			if len(originList) == 0 {
 				originList = []string{"http://" + addr}
+			}
+
+			// Webhook auto-install + verification share one daemon-wide secret
+			// (agentloop-secrets -> AGENTLOOP_WEBHOOK_SECRET). The public base
+			// URL defaults to the first configured origin.
+			webhookSecret := os.Getenv("AGENTLOOP_WEBHOOK_SECRET")
+			if webhookBaseURL == "" && len(originList) > 0 {
+				webhookBaseURL = originList[0]
 			}
 
 			// Tick channel: capacity 1 + non-blocking sends collapse a burst
@@ -103,17 +113,27 @@ func newDaemonCmd() *cobra.Command {
 			}
 
 			s, err := webui.New(webui.Config{
-				RPID:           rpID,
-				RPDisplayName:  rpName,
-				Origins:        originList,
-				Data:           webui.NewData(loopDir, resolvedData),
-				Store:          store.New(filepath.Join(resolvedData, webuiStoreDirName)),
-				OnWebhook:      wake,
-				OnWebhookDirty: markDirty,
-				Metrics:        reg,
+				RPID:                 rpID,
+				RPDisplayName:        rpName,
+				Origins:              originList,
+				Data:                 webui.NewData(loopDir, resolvedData),
+				Store:                store.New(filepath.Join(resolvedData, webuiStoreDirName)),
+				OnWebhook:            wake,
+				OnWebhookDirty:       markDirty,
+				DefaultWebhookSecret: webhookSecret,
+				Metrics:              reg,
 			})
 			if err != nil {
 				return err
+			}
+
+			// Auto-install forge webhooks pointing at this daemon, once at
+			// startup, in the background (non-fatal). Without a secret there is
+			// nothing to sign deliveries with, so skip with a clear log.
+			if webhookSecret == "" {
+				log.Printf("daemon: AGENTLOOP_WEBHOOK_SECRET unset; skipping webhook auto-install (deliveries will 401)")
+			} else {
+				go installWebhooks(ctx, loopDir, webhookBaseURL, webhookSecret)
 			}
 
 			srv := &http.Server{
@@ -221,5 +241,6 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
+	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	return cmd
 }

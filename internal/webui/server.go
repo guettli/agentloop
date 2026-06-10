@@ -62,6 +62,12 @@ type Config struct {
 	// not block.
 	OnWebhookDirty func(loopName string, ev webhook.Event, body []byte)
 
+	// DefaultWebhookSecret is the daemon-wide webhook secret used to verify a
+	// delivery when a loop's config does not set its own webhookSecret. It is
+	// the secret auto-installed hooks are registered with. Empty leaves loops
+	// without their own secret unable to receive webhooks (HTTP 401).
+	DefaultWebhookSecret string
+
 	// Metrics is the shared in-memory metrics registry the daemon's tick
 	// worker feeds. nil disables /metrics (the endpoint returns 503).
 	Metrics *metrics.Registry

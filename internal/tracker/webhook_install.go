@@ -1,0 +1,179 @@
+package tracker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/auth"
+)
+
+// webhookEventsGitHub is the GitHub event set agentloop's webhook receiver
+// classifies (see internal/webhook.relevantEvents). check_run/check_suite/
+// workflow_run are GitHub-only.
+var webhookEventsGitHub = []string{
+	"issues", "issue_comment", "pull_request", "check_run", "check_suite", "status", "workflow_run",
+}
+
+// webhookEventsGitea is the Gitea/Forgejo event set. The CI-specific GitHub
+// events do not exist there; "status" carries commit-status changes.
+var webhookEventsGitea = []string{
+	"issues", "issue_comment", "pull_request", "pull_request_sync", "status",
+}
+
+// EnsureWebhook makes the forge for repoURL deliver webhooks to deliveryURL,
+// signed with secret. It is idempotent: an existing hook with the same delivery
+// URL is updated (events + secret) rather than duplicated. Supported on GitHub
+// (incl. Enterprise) and Gitea/Forgejo; GitLab and unknown forges return a
+// non-nil error the caller can log without aborting startup.
+//
+// It re-resolves the API token the same way tracker.New does, so the daemon can
+// call it without holding a *Client.
+func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) error {
+	if secret == "" {
+		return fmt.Errorf("ensure webhook: empty secret (set the webhook secret before installing)")
+	}
+	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
+	if err != nil {
+		return fmt.Errorf("ensure webhook: parse %q: %w", repoURL, err)
+	}
+	token := auth.TokenForDomain(domain)
+	if token == "" {
+		return fmt.Errorf("ensure webhook: no forge token for %s", domain)
+	}
+	ftype, _ := forges.DetectForgeType(ctx, domain)
+
+	switch ftype {
+	case forges.GitHub:
+		return ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsGitHub, "web")
+	case forges.Gitea:
+		return ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsGitea, "gitea")
+	default:
+		return fmt.Errorf("ensure webhook: forge type %v (%s) not supported for auto-install; configure the hook manually", ftype, domain)
+	}
+}
+
+func githubAPIBase(domain string) string {
+	if domain == "github.com" {
+		return "https://api.github.com"
+	}
+	return "https://" + domain + "/api/v3"
+}
+
+// hook is the slice of a forge hook object we read/write. GitHub and
+// Gitea/Forgejo share this shape; only the "type"/"name" field and event names
+// differ (handled by the caller).
+type hook struct {
+	ID     int64    `json:"id,omitempty"`
+	Type   string   `json:"type,omitempty"` // Gitea/Forgejo
+	Name   string   `json:"name,omitempty"` // GitHub ("web")
+	Active bool     `json:"active"`
+	Events []string `json:"events"`
+	Config struct {
+		URL         string `json:"url"`
+		ContentType string `json:"content_type"`
+		Secret      string `json:"secret,omitempty"`
+	} `json:"config"`
+}
+
+// ensureWebhookGitHubLike implements the create-or-update flow against the
+// GitHub-compatible hooks API used by GitHub and Gitea/Forgejo. kind is the
+// hook-type field: "web" for GitHub (sent as name), "gitea" for Gitea/Forgejo
+// (sent as type).
+func ensureWebhookGitHubLike(ctx context.Context, apiBase, authz, owner, repo, deliveryURL, secret string, events []string, kind string) error {
+	base := fmt.Sprintf("%s/repos/%s/%s/hooks", apiBase, url.PathEscape(owner), url.PathEscape(repo))
+
+	existing, err := listHooks(ctx, base, authz)
+	if err != nil {
+		return err
+	}
+
+	var h hook
+	if kind == "web" {
+		h.Name = "web"
+	} else {
+		h.Type = kind
+	}
+	h.Active = true
+	h.Events = events
+	h.Config.URL = deliveryURL
+	h.Config.ContentType = "json"
+	h.Config.Secret = secret
+
+	for _, e := range existing {
+		if e.Config.URL == deliveryURL {
+			return patchHook(ctx, fmt.Sprintf("%s/%d", base, e.ID), authz, h)
+		}
+	}
+	return createHook(ctx, base, authz, h)
+}
+
+func listHooks(ctx context.Context, base, authz string) ([]hook, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"?limit=100&per_page=100", nil)
+	if err != nil {
+		return nil, err
+	}
+	body, _, err := doHookReq(req, authz, nil)
+	if err != nil {
+		return nil, err
+	}
+	var hooks []hook
+	if err := json.Unmarshal(body, &hooks); err != nil {
+		return nil, fmt.Errorf("ensure webhook: decode hook list: %w", err)
+	}
+	return hooks, nil
+}
+
+func createHook(ctx context.Context, base, authz string, h hook) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base, nil)
+	if err != nil {
+		return err
+	}
+	if _, _, err := doHookReq(req, authz, h); err != nil {
+		return fmt.Errorf("ensure webhook: create: %w", err)
+	}
+	return nil
+}
+
+func patchHook(ctx context.Context, hookURL, authz string, h hook) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, hookURL, nil)
+	if err != nil {
+		return err
+	}
+	if _, _, err := doHookReq(req, authz, h); err != nil {
+		return fmt.Errorf("ensure webhook: update: %w", err)
+	}
+	return nil
+}
+
+// doHookReq sends req with the auth header and optional JSON body, returning
+// the response body. A non-2xx status is an error (with the body for context).
+func doHookReq(req *http.Request, authz string, jsonBody any) ([]byte, int, error) {
+	if jsonBody != nil {
+		buf, err := json.Marshal(jsonBody)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(buf))
+		req.ContentLength = int64(len(buf))
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", authz)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	return body, resp.StatusCode, nil
+}
