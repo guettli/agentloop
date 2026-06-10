@@ -209,6 +209,30 @@ func prependManagedSection(body, marker, content string) string {
 	return body[:start] + section + body[end:]
 }
 
+// appendManagedSection rewrites the section delimited by
+// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the markers
+// exist, the section is replaced in place (preserving its current
+// position). If they are absent, the section is appended at the BOTTOM of
+// body — mirroring prependManagedSection but for blocks that belong at the
+// end of the issue (like the agentloop-summary runs table).
+func appendManagedSection(body, marker, content string) string {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+	section := openTag + "\n" + content + "\n" + closeTag
+
+	if start := strings.Index(body, openTag); start >= 0 {
+		if rel := strings.Index(body[start+len(openTag):], closeTag); rel >= 0 {
+			end := start + len(openTag) + rel + len(closeTag)
+			return body[:start] + section + body[end:]
+		}
+	}
+	trimmed := strings.TrimRight(body, "\n")
+	if trimmed == "" {
+		return section + "\n"
+	}
+	return trimmed + "\n\n" + section
+}
+
 // prependBody inserts section above body, separated by a blank line. An
 // empty body becomes just the section. Leading newlines in body are
 // trimmed so the section always appears at line 0.

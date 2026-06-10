@@ -2079,6 +2079,16 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// diagnosable (e.g. an author outside the usernames allowlist).
 			r.stats.skipped++
 			log.Printf("loop %s: issue %d (%s): skipped: %s", r.Loop.Name, issue.Number, p.InputLabel, reason)
+			// The author-allowlist skip is permanent (it never clears on its
+			// own, unlike cooldown / rate-limit / infra-backoff), so the issue
+			// silently never progresses. Annotate the issue body with a visible
+			// block — like the runs-summary block a processed issue gets — so
+			// whoever filed or watches it sees why nothing happened.
+			if !r.authorAllowed(issue) {
+				if err := r.annotateAuthorSkip(ctx, issue); err != nil {
+					errs = append(errs, fmt.Errorf("issue %d: annotate author skip: %w", issue.Number, err))
+				}
+			}
 			continue
 		}
 		unmet, err := r.unmetDependencies(ctx, issue)
@@ -2139,6 +2149,34 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, error) {
 		return false, "per-issue rate limit reached", nil
 	}
 	return true, "", nil
+}
+
+// authorSkipMarker delimits the managed block agentloop appends to an issue it
+// declined to start because the author is not in the configured usernames
+// allowlist. The marker makes the block idempotent: a later tick replaces it in
+// place instead of appending a duplicate.
+const authorSkipMarker = "agentloop-skipped"
+
+// annotateAuthorSkip appends (or refreshes) a visible block at the bottom of
+// the issue body explaining that agentloop will not act on it because its
+// author is not allowlisted. The issue already carries a managed input label
+// (start() only reaches here for InputLabel issues), so the annotation is
+// bounded to issues that explicitly requested processing — it is not written to
+// arbitrary unrelated issues. The write is idempotent: if the rendered body
+// matches what is already there, no forge call is made.
+func (r *Runner) annotateAuthorSkip(ctx context.Context, issue forges.Issue) error {
+	content := fmt.Sprintf(
+		"⚠️ **agentloop skipped this issue.**\n\n"+
+			"Its author `%s` is not in this loop's configured `usernames` allowlist, so "+
+			"agentloop will not start an agent on it even though it carries a managed input "+
+			"label. Add `%s` to the loop's `usernames` (or have an allowlisted user re-file "+
+			"the issue) to let it run.",
+		issue.Author.Login, issue.Author.Login)
+	newBody := appendManagedSection(issue.Body, authorSkipMarker, content)
+	if newBody == issue.Body {
+		return nil
+	}
+	return r.Tracker.UpdateIssueBody(ctx, issue.Number, newBody)
 }
 
 // infraNextAttempt returns the persisted "earliest next retry" timestamp for

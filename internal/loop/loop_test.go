@@ -492,6 +492,22 @@ func TestRunSkipsDisallowedAuthor(t *testing.T) {
 	if r.stats.waiting != 0 {
 		t.Fatalf("waiting = %d, want 0", r.stats.waiting)
 	}
+	// The author-allowlist skip is permanent, so the issue body gets a visible
+	// managed block explaining why nothing happened.
+	body := f.issues[1].Body
+	if !strings.Contains(body, "<!-- "+authorSkipMarker+" -->") ||
+		!strings.Contains(body, "not in this loop's configured `usernames` allowlist") ||
+		!strings.Contains(body, "stranger") {
+		t.Fatalf("issue body missing author-skip block: %q", body)
+	}
+	// A second tick must be idempotent: the block is refreshed in place, not
+	// duplicated.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (2nd): %v", err)
+	}
+	if got := strings.Count(f.issues[1].Body, "<!-- "+authorSkipMarker+" -->"); got != 1 {
+		t.Fatalf("author-skip block appears %d times, want 1", got)
+	}
 }
 
 func TestRunRespectsConcurrency(t *testing.T) {
@@ -3058,6 +3074,41 @@ func TestPrependManagedSection(t *testing.T) {
 	t.Run("empty body becomes one section", func(t *testing.T) {
 		got := prependManagedSection("", marker, "link")
 		want := openTag + "\nlink\n" + closeTag + "\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+}
+
+// TestAppendManagedSection covers the bottom-placement primitive used for the
+// author-skip block: marker absent => appended at the BOTTOM; marker present
+// => section replaced in place.
+func TestAppendManagedSection(t *testing.T) {
+	const marker = "agentloop-skipped"
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+
+	t.Run("marker absent goes to bottom", func(t *testing.T) {
+		body := "Original request from the maintainer.\n"
+		got := appendManagedSection(body, marker, "why")
+		want := "Original request from the maintainer." + "\n\n" + openTag + "\nwhy\n" + closeTag
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("marker present is replaced in place", func(t *testing.T) {
+		body := "Top.\n\n" + openTag + "\nold\n" + closeTag + "\n\nTail.\n"
+		got := appendManagedSection(body, marker, "new")
+		want := "Top.\n\n" + openTag + "\nnew\n" + closeTag + "\n\nTail.\n"
+		if got != want {
+			t.Errorf("got:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("empty body becomes one section", func(t *testing.T) {
+		got := appendManagedSection("", marker, "why")
+		want := openTag + "\nwhy\n" + closeTag + "\n"
 		if got != want {
 			t.Errorf("got:\n%q\nwant:\n%q", got, want)
 		}
