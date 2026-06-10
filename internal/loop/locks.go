@@ -125,6 +125,27 @@ const codePRNumberKey = "code-pr-number"
 // saved alongside codePRNumberKey for the same reason.
 const codePRURLKey = "code-pr-url"
 
+// stackParentKey is the per-issue meta key recording the parent issue this
+// issue's code PR is stacked on (issue #293). Set by startOne when the
+// dependency resolver finds exactly one direct dep with an open PR, used by
+// pollAutoMergeOne to recognise a stacked PR without re-parsing the body.
+// Intentionally NOT reset by cleanup: the stack relationship survives the
+// OutputLabel transition so the merge-order gate and the retarget-on-parent-merge
+// path can still find the parent on subsequent ticks.
+const stackParentKey = "stack-parent"
+
+// retargetAttemptsKey is the per-issue meta key counting how many times the
+// loop has tried (and failed) to UpdatePRBase a stacked PR back to the
+// configured base branch after its parent merged. Bounded so a forge that
+// keeps rejecting the edit cannot thrash forever — at the cap the issue is
+// escalated to NeedSupervisor.
+const retargetAttemptsKey = "retarget-attempts"
+
+// maxRetargetAttempts caps the retarget budget. Three tries is enough to ride
+// out a transient forge error but small enough that a permanent rejection
+// (e.g. branch protection forbidding the new base) escalates promptly.
+const maxRetargetAttempts = 3
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
