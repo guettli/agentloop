@@ -134,6 +134,18 @@ loop/REPO-NAME/prompts/some-name.md:
 - `maxConflictFixes` (front-matter, integer, default `3`) caps how many times the same acpx
   session may be resumed to merge the base branch into the PR branch and resolve a conflict
   before the issue is escalated to `NeedSupervisor`. Only consulted when `autoMergeLabel` is set.
+- `mergeFixConcurrency` (front-matter, integer, default `1`) caps how many post-PR healing
+  relaunches (conflict-fix and CI-fix resumes that move an `OutputLabel`/`CIGateLabel` issue
+  back to `InProcessLabel`) may run concurrently. Counted independently from `concurrency`
+  so a single coding slot cannot starve behind-base PRs out of their turn to be healed; at
+  the same time the cap prevents a thundering herd of rebase agents all touching the same
+  base branch at once.
+- `maxUnknownMergeabilityPolls` (front-matter, integer, default `5`) bounds how many
+  consecutive `MergeableUnknown` observations `pollAutoMerge` will tolerate before treating
+  the PR as if it were in conflict and resuming the agent to merge base into the PR branch.
+  The merge-base-in push doubles as the forge-side mergeability recompute that GitHub may
+  otherwise never trigger for a fast-moving base. Only consulted when `autoMergeLabel` is set.
+  Zero disables the nudge (the legacy "wait forever on UNKNOWN" behaviour).
 
 # Glossary
 
@@ -518,6 +530,14 @@ When `autoMergeLabel` is set, agentloop walks every issue in the prompt's
   NOT rebase — a rebase rewrites the PR's commits and would need a
   force-push that could clobber other work. The default `squash` merge
   method flattens the intermediate "merge base in" commits into one.
+- **PR mergeability stuck at UNKNOWN** → GitHub computes mergeability
+  asynchronously and reports `null` while the calculation runs, but a PR
+  behind a fast-moving base may never get its recompute scheduled. The
+  default is to wait and re-poll, but after `maxUnknownMergeabilityPolls`
+  consecutive UNKNOWN ticks (default 5) agentloop nudges the PR using the
+  same merge-base-in path as a definite conflict — the resulting push
+  forces a forge-side recompute, and on a real conflict the agent resolves
+  it as it would otherwise.
 - **CI green AND mergeable**:
   - If the **`automerge`** marker (the non-namespaced `autoMergeLabel`) is
     on the PR, agentloop merges via the forge API and the issue's terminal
@@ -538,6 +558,14 @@ state-machine transition until the PR is merged. The matching budget
 counter (`maxConflictFixes`) is tracked alongside `maxCIFixes` and
 `maxRestarts` — each failure mode has its own bounded retries and they do
 not deplete each other.
+
+Post-PR healing relaunches run on a **dedicated merge-fix lane** capped by
+`mergeFixConcurrency` (default 1), counted independently from the coding
+`concurrency` budget. Without this split, a single coding slot occupied by
+a fresh issue would starve every behind-base PR out of its turn to be
+rebased — so a busy loop with many open PRs could never catch up. Capping
+the lane at 1 by default also prevents a thundering herd of rebase agents
+all touching the same base branch at once.
 
 Tick summary keys: `merged=`, `merge_conflict_fixes=`, `waiting_for_review=`.
 
