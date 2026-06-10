@@ -613,6 +613,56 @@ func TestRunSkipsDisallowedAuthor(t *testing.T) {
 	}
 }
 
+// A trusted automation account (e.g. forgejo-actions) listed under
+// botUsernames is treated like a human in usernames: an input issue it
+// authors is picked up the normal way. Issue #297.
+func TestRunStartsAgentForBotAuthor(t *testing.T) {
+	f := newFake()
+	f.add(1, "forgejo-actions", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Config.BotUsernames = []string{"forgejo-actions"}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
+		t.Fatalf("labels after start = %v", got)
+	}
+	if _, live, err := lock.IsHeldLive(r.lockPath(1)); err != nil || !live {
+		t.Fatalf("lock live = (%v, %v)", live, err)
+	}
+}
+
+// A forge CI account that is NOT in botUsernames is still rejected, with the
+// same observable signal (skipped counter + annotated body) as any other
+// disallowed author. Issue #297.
+func TestRunSkipsBotAuthorWhenNotConfigured(t *testing.T) {
+	f := newFake()
+	f.add(1, "forgejo-actions", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("unconfigured bot author should not be started: %v", got)
+	}
+	if r.stats.skipped != 1 {
+		t.Fatalf("skipped = %d, want 1", r.stats.skipped)
+	}
+	if r.stats.started != 0 {
+		t.Fatalf("started = %d, want 0", r.stats.started)
+	}
+	body := f.issues[1].Body
+	if !strings.Contains(body, "<!-- "+authorSkipMarker+" -->") ||
+		!strings.Contains(body, "botUsernames") ||
+		!strings.Contains(body, "forgejo-actions") {
+		t.Fatalf("issue body missing bot-aware skip block: %q", body)
+	}
+}
+
 func TestRunRespectsConcurrency(t *testing.T) {
 	f := newFake()
 	// One issue already in-process (fills concurrency 1), one waiting.

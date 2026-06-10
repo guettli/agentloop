@@ -1239,7 +1239,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		return false, nil // legacy run: no snapshot to diff against
 	}
 
-	curr, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.Usernames)
+	curr, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.AllowedAuthors())
 	if err != nil {
 		return false, fmt.Errorf("capture snapshot for diff: %w", err)
 	}
@@ -2452,7 +2452,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 // it is empty when ok is true.
 func (r *Runner) eligible(issue forges.Issue) (bool, string, error) {
 	if !r.authorAllowed(issue) {
-		return false, fmt.Sprintf("author %q is not in the configured usernames allowlist", issue.Author.Login), nil
+		return false, fmt.Sprintf("author %q is not in the configured usernames or botUsernames allowlist", issue.Author.Login), nil
 	}
 	if hasAny(issue, r.excluded()) {
 		return false, "carries an excluded label", nil
@@ -2507,8 +2507,9 @@ func (r *Runner) annotateAuthorSkip(ctx context.Context, issue forges.Issue) err
 		"⚠️ **agentloop skipped this issue.**\n\n"+
 			"Its author `%s` is not in this loop's configured `usernames` allowlist, so "+
 			"agentloop will not start an agent on it even though it carries a managed input "+
-			"label. Add `%s` to the loop's `usernames` (or have an allowlisted user re-file "+
-			"the issue) to let it run.",
+			"label. Add `%s` to the loop's `usernames` (or to `botUsernames` if it is a "+
+			"trusted CI/automation account such as `forgejo-actions` or `github-actions[bot]`) "+
+			"to let it run, or have an allowlisted user re-file the issue.",
 		issue.Author.Login, issue.Author.Login)
 	newBody := appendManagedSection(issue.Body, authorSkipMarker, content)
 	if newBody == issue.Body {
@@ -2565,7 +2566,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// Snapshot the issue's current state so finishOne can detect updates
 	// the user posts while the agent is working (issue #83). Failure is
 	// non-fatal: a missing snapshot just skips the diff check on finish.
-	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.Usernames); err == nil {
+	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.AllowedAuthors()); err == nil {
 		if err := writeSnapshot(r.metaDir(n), snap); err != nil {
 			log.Printf("issue %d: write snapshot: %v", n, err)
 		}
@@ -2830,6 +2831,11 @@ func (r *Runner) lockPath(n int) string {
 
 func (r *Runner) loginAllowed(login string) bool {
 	for _, u := range r.Loop.Config.Usernames {
+		if login == u {
+			return true
+		}
+	}
+	for _, u := range r.Loop.Config.BotUsernames {
 		if login == u {
 			return true
 		}

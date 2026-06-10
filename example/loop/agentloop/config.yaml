@@ -1,6 +1,16 @@
 repoURL: https://github.com/guettli/agentloop
 usernames:
   - guettli
+# Optional second allowlist for trusted forge automation accounts (e.g. CI
+# bots that file actionable issues). Treated exactly like `usernames` once
+# listed, so an issue filed by one of these accounts is picked up the normal
+# way. Security tradeoff: anyone who can push to a workflow that runs as one
+# of these identities can task the loop -- restrict who can land workflow
+# changes on the default branch, and keep input-label sets minimal.
+# botUsernames:
+#   - forgejo-actions
+#   - github-actions[bot]
+#   - gitea-actions
 exclusionLabels:
   - NeedSupervisor
 headBranch: main

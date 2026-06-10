@@ -54,6 +54,31 @@ func TestFilterCommentsByAuthorDropsAgentloopOwnComments(t *testing.T) {
 	}
 }
 
+// A bot allowlist entry (Config.BotUsernames, surfaced via AllowedAuthors)
+// must propagate into the snapshot filter so that comments authored by a
+// trusted CI account count as real updates rather than being dropped as
+// "strangers". Issue #297.
+func TestFilterCommentsByAuthorIncludesBotAllowlist(t *testing.T) {
+	cs := []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "human update"},
+		{Author: forges.User{Login: "forgejo-actions"}, Body: "CI noticed a new failure"},
+		{Author: forges.User{Login: "stranger"}, Body: "drop me"},
+	}
+	got := filterCommentsByAuthor(cs, []string{"guettli", "forgejo-actions"})
+	want := []snapshotComment{
+		{Author: "guettli", Body: "human update"},
+		{Author: "forgejo-actions", Body: "CI noticed a new failure"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("filtered length = %d, want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
 func TestDiffSnapshotEmptyWhenUnchanged(t *testing.T) {
 	s := issueSnapshot{
 		Title: "T", Body: "B",
