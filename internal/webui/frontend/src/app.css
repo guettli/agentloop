@@ -1,0 +1,114 @@
+/* Bootstrap is bundled into the SPA so the build stays self-contained — no
+   CDN fetch on first paint. The previous htmx UI loaded the same version
+   from cdn.jsdelivr.net. The custom rules below port the dashboard /
+   summary-strip / loop-badge styling that the old layout.html declared
+   inline; the SPA reuses the same classes so screen-reader and screenshot
+   parity holds. */
+@import "bootstrap/dist/css/bootstrap.min.css";
+
+body {
+  padding-top: 4.5rem;
+  padding-bottom: 4.5rem;
+}
+
+.lock-live {
+  color: #b02a37;
+  font-weight: 600;
+}
+.lock-stale {
+  color: #6c757d;
+}
+.run-success {
+  color: #198754;
+}
+.run-failure {
+  color: #dc3545;
+}
+pre {
+  font-size: 0.85rem;
+}
+.build-footer {
+  font-size: 0.8rem;
+  color: #6c757d;
+}
+.build-footer code {
+  color: inherit;
+}
+
+.summary-strip {
+  border-left-width: 0.4rem;
+  border-left-style: solid;
+}
+.summary-strip-green {
+  border-left-color: #198754;
+  background-color: #f0f9f4;
+}
+.summary-strip-amber {
+  border-left-color: #f59f00;
+  background-color: #fff8e1;
+}
+.summary-strip-red {
+  border-left-color: #dc3545;
+  background-color: #fdecee;
+}
+.summary-count {
+  font-size: 0.95rem;
+  color: #495057;
+  white-space: nowrap;
+}
+.summary-count-num {
+  font-weight: 600;
+  color: #212529;
+}
+.summary-count-running .summary-count-num {
+  color: #0d6efd;
+}
+.summary-count-awaiting-ci .summary-count-num {
+  color: #b8860b;
+}
+.summary-count-failed .summary-count-num {
+  color: #dc3545;
+}
+.summary-count-done .summary-count-num {
+  color: #198754;
+}
+.summary-count-stale .summary-count-num {
+  color: #b02a37;
+}
+
+.loop-badge {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1;
+  border-radius: 0.375rem;
+  color: #fff;
+  white-space: nowrap;
+}
+.loop-badge-failing {
+  background-color: #dc3545;
+}
+.loop-badge-active {
+  background-color: #0d6efd;
+}
+.loop-badge-idle {
+  background-color: #198754;
+}
+.loop-badge-stale {
+  background-color: #6c757d;
+}
+
+/* The live-update pulse the issue page applies after an SSE event swaps a
+   row in place. Bootstrap doesn't ship a "row blink" so define our own. */
+@keyframes agentloop-pulse {
+  0% {
+    background-color: #fff8c4;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.live-pulse {
+  animation: agentloop-pulse 1.2s ease-out 1;
+}

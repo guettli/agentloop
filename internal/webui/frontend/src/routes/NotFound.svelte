@@ -1,10 +1,9 @@
 <script lang="ts">
-  // Catch-all route. svelte-spa-router renders this when no other route
-  // matches; the Go SPA fallback ensures direct URL hits also reach here.
+  import Layout from "../lib/Layout.svelte";
 </script>
 
-<section>
+<Layout title="Not found">
   <h1>Not found</h1>
   <p>No SPA route matches this URL.</p>
-  <p><a href="#/">&laquo; back to dashboard</a></p>
-</section>
+  <p><a href="#/">← back to dashboard</a></p>
+</Layout>
