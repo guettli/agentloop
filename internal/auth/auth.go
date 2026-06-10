@@ -22,6 +22,48 @@ func TokenForDomain(domain string) string {
 	return configToken(domain)
 }
 
+// AdminTokenForDomain returns the elevated ("project admin") forge token for
+// domain — used for privileged operations the day-to-day loop token is not
+// scoped for, currently auto-installing webhooks (admin:repo_hook on GitHub,
+// repo-admin on Gitea/Forgejo). See issue #313.
+//
+// Clear per-domain mapping (the env vars belong in the agentloop-secrets
+// Secret):
+//
+//	github.com   -> GITHUB_ADMIN_TOKEN
+//	codeberg.org -> GITEA_ADMIN_TOKEN
+//	gitlab.com   -> GITLAB_ADMIN_TOKEN
+//	(any)        -> FORGE_ADMIN_TOKEN
+//
+// When no admin token is configured it falls back to the regular
+// TokenForDomain, so a deployment without an admin token still attempts the
+// operation (and fails with a clear permission error) rather than silently
+// skipping it.
+func AdminTokenForDomain(domain string) string {
+	if t := adminEnvToken(domain); t != "" {
+		return t
+	}
+	return TokenForDomain(domain)
+}
+
+func adminEnvToken(domain string) string {
+	switch domain {
+	case "github.com":
+		if t := os.Getenv("GITHUB_ADMIN_TOKEN"); t != "" {
+			return t
+		}
+	case "codeberg.org":
+		if t := os.Getenv("GITEA_ADMIN_TOKEN"); t != "" {
+			return t
+		}
+	case "gitlab.com":
+		if t := os.Getenv("GITLAB_ADMIN_TOKEN"); t != "" {
+			return t
+		}
+	}
+	return os.Getenv("FORGE_ADMIN_TOKEN")
+}
+
 func envToken(domain string) string {
 	switch domain {
 	case "github.com":

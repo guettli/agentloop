@@ -45,3 +45,31 @@ func TestConfigFileToken(t *testing.T) {
 		t.Fatalf("unconfigured domain = %q, want empty", got)
 	}
 }
+
+func TestAdminTokenForDomain(t *testing.T) {
+	// Per-domain admin env wins.
+	t.Setenv("GITHUB_ADMIN_TOKEN", "gh-admin")
+	t.Setenv("GITHUB_TOKEN", "gh-regular")
+	if got := AdminTokenForDomain("github.com"); got != "gh-admin" {
+		t.Fatalf("github admin token = %q, want gh-admin", got)
+	}
+
+	// Codeberg maps to GITEA_ADMIN_TOKEN.
+	t.Setenv("GITEA_ADMIN_TOKEN", "gitea-admin")
+	if got := AdminTokenForDomain("codeberg.org"); got != "gitea-admin" {
+		t.Fatalf("codeberg admin token = %q, want gitea-admin", got)
+	}
+
+	// Falls back to the regular token when no admin token is set.
+	t.Setenv("GITHUB_ADMIN_TOKEN", "")
+	t.Setenv("FORGE_ADMIN_TOKEN", "")
+	if got := AdminTokenForDomain("github.com"); got != "gh-regular" {
+		t.Fatalf("fallback admin token = %q, want gh-regular (regular token)", got)
+	}
+
+	// FORGE_ADMIN_TOKEN is the cross-domain admin fallback.
+	t.Setenv("FORGE_ADMIN_TOKEN", "forge-admin")
+	if got := AdminTokenForDomain("example.com"); got != "forge-admin" {
+		t.Fatalf("unknown-domain admin token = %q, want forge-admin", got)
+	}
+}
