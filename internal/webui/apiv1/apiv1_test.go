@@ -1,0 +1,55 @@
+package apiv1_test
+
+import (
+	"net/http"
+	"reflect"
+	"testing"
+
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// TestGeneratedBoundaryCompiles asserts that the generated `zz_generated.go`
+// surface still compiles AND still presents the entry points everything else
+// in the SPA rewrite will lean on:
+//
+//   - `ServerInterface` (the handler contract the future server implements)
+//   - `HandlerFromMux` (wires that contract into a `*http.ServeMux`)
+//   - `GetSwagger` (the embedded spec, used in future runtime validation)
+//
+// Failing the test means the spec changed in a way that dropped these
+// guarantees — which would be a breaking change to the v1 contract.
+func TestGeneratedBoundaryCompiles(t *testing.T) {
+	var _ apiv1.ServerInterface = (*stubServer)(nil)
+	if reflect.TypeOf(apiv1.HandlerFromMux).Kind() != reflect.Func {
+		t.Fatalf("HandlerFromMux is not a func")
+	}
+	if _, err := apiv1.GetSwagger(); err != nil {
+		t.Fatalf("GetSwagger: %v", err)
+	}
+}
+
+// stubServer is a do-nothing implementation kept locally — it exists only to
+// prove that `ServerInterface` is implementable in its current shape. When
+// the real server lands in a follow-up issue, the assertion above migrates
+// onto it and this stub goes away.
+type stubServer struct{}
+
+func (stubServer) GetDashboard(http.ResponseWriter, *http.Request) {}
+func (stubServer) ListLoops(http.ResponseWriter, *http.Request)    {}
+func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string) {
+}
+func (stubServer) GetIssue(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) ListIssueRuns(http.ResponseWriter, *http.Request, string, int32, apiv1.ListIssueRunsParams) {
+}
+func (stubServer) GetRun(http.ResponseWriter, *http.Request, string, int32, string) {
+}
+func (stubServer) GetRunFile(http.ResponseWriter, *http.Request, string, int32, string, apiv1.GetRunFileParamsFile) {
+}
+func (stubServer) GetGlobalLock(http.ResponseWriter, *http.Request)        {}
+func (stubServer) ListPendingPasskeys(http.ResponseWriter, *http.Request)  {}
+func (stubServer) ListApprovedPasskeys(http.ResponseWriter, *http.Request) {}
+func (stubServer) ApprovePendingPasskey(http.ResponseWriter, *http.Request, string) {
+}
+func (stubServer) RejectPendingPasskey(http.ResponseWriter, *http.Request, string) {
+}
