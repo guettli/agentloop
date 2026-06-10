@@ -390,14 +390,21 @@ safety valve.
 
 - Per-loop DB vs one process-wide DB? Picked per-loop here to match the existing per-loop data dir
   partitioning; flag if you'd prefer one DB and `loop_name` columns.
+  A: Yes, one DB per loop (connected forge repo)
 - 90-day retention threshold for closed-issue comments — too aggressive? Too lenient?
+  A: Yes, good.
 - Should `ListIssuesByLabel` keep using the mirror for label snapshots, or should it always fall
   back to a forge GET once the cache ages past `maxRowAge`? The current plan is mirror-first with
   `maxRowAge` as the safety bound.
+  A: yes, sounds good.
 - Debounce window (≈250ms) and Reconciler ticker (≈100ms): right balance of dashboard freshness vs.
   GET coalescing? These are single constants in `reconcile.go`, easy to tune from the
   `forgemirror_reconcile_total` rate once it runs on a busy repo.
+  A: sounds good.
 - For GitLab/Gitea: with payloads no longer decoded into rows, label-event timestamps now always
   come from the forge GET. Is the existing `tracker.ErrLabelTimingUnsupported` fallback enough, or
   do we still want webhook-arrival times synthesized to unlock the `resolveMultiLoop` ordering path
   on non-GitHub forges?
+  A: The fallback is enough. Keep `ErrLabelTimingUnsupported` as the non-GitHub path and do not
+  synthesize webhook-arrival timestamps; the mirror should stay GET-authoritative, and the existing
+  pre-timing `resolveMultiLoop` behavior is the safe default when timing data is unavailable.
