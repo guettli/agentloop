@@ -18,6 +18,10 @@ concurrency:
 
 jobs:
   check:
+    # Plan PRs carry the do-not-merge label and only contain the plan markdown
+    # (ISSUE-N.md). They are review-only and never merged, so running the full
+    # Go check suite for them is wasted CI minutes. See #273.
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     name: check
     runs-on: ubuntu-latest
     steps:
