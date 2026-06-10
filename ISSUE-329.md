@@ -3,9 +3,11 @@
 ## Goal
 
 Add a SQLite-backed mirror of the read-only forge state the loop, webhook receiver and Web UI
-already fetch from GitHub on every tick. The mirror is the new source of truth for read-paths; forge
-calls become "refresh-on-miss / refresh-on-webhook" instead of "fetch every tick". Mirror lives on
-the daemon Pod's persistent volume so a restart re-uses cached state.
+already fetch from GitHub on every tick. The mirror is the new source of truth for read-paths: **the
+read path never issues a forge GET** — every read is served from the mirror. All forge GETs are owned
+by the Reconciler (driven by webhook hints and by loop-emitted hints for pending state) and by
+`ColdSync` at startup. Mirror lives on the daemon Pod's persistent volume so a restart re-uses cached
+state.
 
 A webhook is treated as a pure **cache-invalidation hint**: it marks the affected resource dirty and
 a single reconciler re-fetches it through the forge. Webhook payload bodies are never decoded into
@@ -31,7 +33,7 @@ internal/forgemirror/
   label_events.go    // AppendLabelEvent, ListIssueLabelEvents
   workflow_runs.go   // UpsertWorkflowRun, ListWorkflowRuns, LatestRunPerWorkflow
   etag.go            // GetETag(resourceKey), SetETag(resourceKey, etag, fetchedAt)
-  sync.go            // ResyncIssue(ctx, tracker, n), ResyncPR(...), ColdSync(...)
+  sync.go            // ResyncIssue(ctx, tracker, n), ResyncPR(...), ResyncLists(...), ColdSync(...)
   keys.go            // type ResourceKey + constructors: IssueKey(n), PRKey(n), PRCIKey(n), CommentsKey(kind,n)
   dirty.go           // MarkDirty(key), dirty_queue CRUD, due() selection
   reconcile.go       // Reconciler goroutine: drain dirty_queue, GET -> UpsertX, fan SSE keys
@@ -154,8 +156,9 @@ of the DB and turns dirty keys into `GET → UpsertX`. This collapses the old tw
 there are no longer two sources of different ages racing to write the same row, so the elaborate
 `updated_at` merge is no longer the load-bearing mechanism — it survives only as cheap insurance.
 
-- **One writer.** All mutations — Reconciler refreshes, `CachedClient` miss-fills, the loop's own
-  post-mutation refresh, `ColdSync` — funnel through the Reconciler's inbox channel. Writes are
+- **One writer.** All mutations — Reconciler refreshes (webhook- and loop-driven), the loop's own
+  post-mutation write-through (`UpsertX` from the mutation response), `ColdSync` — funnel through the
+  Reconciler's inbox channel. Reads never write. Writes are
   serialized by construction: no write-lock contention, no `BEGIN IMMEDIATE` ceremony for
   write-vs-write. Multi-row updates (`ReplaceComments`) still run in a single transaction so
   concurrent **readers** (WebUI, decision-path reads) never observe a torn snapshot. WAL keeps those
@@ -206,51 +209,63 @@ drifting, `keys.go` defines a `ResourceKey` type with constructors (`IssueKey`, 
 The mirror sits **behind** `tracker.Tracker`, not in front of it. Two changes:
 
 1. Introduce `tracker.CachedClient` (new file `internal/tracker/cached.go`) that wraps a
-   `*tracker.Client` plus a `*forgemirror.Mirror` and implements the same `Tracker` interface. Read
-   methods consult the mirror first; on miss / expired row they call through to the underlying
-   client and `UpsertX` the result. Write methods (`SetLabels`, `CreateComment`, `UpdateIssueBody`,
-   `MergePR`, `CloseIssue`, `ClosePR`, `SetPRLabels`, `EnsureLabel`, `CreatePR`, `CreateIssue`,
-   `UpdatePRBody`) forward to the underlying client and then wait up to **3000ms** for the expected
-   webhook refresh before falling back to a direct GET + `UpsertX`, so the loop's own mutation is
-   observable on the next read without paying an unnecessary GET when the webhook lands promptly.
+   `*tracker.Client` plus a `*forgemirror.Mirror` and implements the same `Tracker` interface.
+   **Reads never issue a forge GET** — every read method is served purely from the mirror. The mirror
+   is filled only by the Reconciler (dirty-driven) and `ColdSync`; the read path is a pure consumer.
+   The consistency model is therefore **eventual**: a read observes whatever the most recent
+   reconcile wrote, which may lag the forge by one debounce + reconcile cycle. Write methods
+   (`SetLabels`, `CreateComment`, `UpdateIssueBody`, `MergePR`, `CloseIssue`, `ClosePR`,
+   `SetPRLabels`, `EnsureLabel`, `CreatePR`, `CreateIssue`, `UpdatePRBody`) forward to the underlying
+   client; the forge's mutation response **is** authoritative state, so the write path `UpsertX`es
+   straight from that response (still single-writer — the write owns its own GET-free populate),
+   making the loop's own mutation observable on the very next read with no extra fetch and no wait on
+   a webhook. Processing of one issue is sequential, so read-your-own-writes holds within a tick.
 2. `daemon.go` builds one `CachedClient` per loop and passes it where `tracker.New` is used today.
 
-Freshness rules per read (initial values, tuned via constants in `cached.go`):
+There is **no per-read freshness gate and no `maxRowAge`**: a read returns the current mirror row
+unconditionally (or empty if the Reconciler/ColdSync hasn't populated it yet). Freshness is entirely
+the Reconciler's job, driven by two hint sources:
 
-| Method | Mirror serve-from-cache condition |
-|---|---|
-| `GetIssue` | row exists AND `fetched_at` within `maxRowAge`; otherwise refresh |
-| `ListIssuesByLabel` | mirror serves the list when the label snapshot is present and `fetched_at` is within `maxRowAge`; otherwise refresh and repopulate the label snapshot |
-| `GetPR` | row exists AND `mergeability != "unknown"` AND `fetched_at` within `maxRowAge`; otherwise refresh (matches today's "re-poll on unknown" behaviour) |
-| `ListIssueComments` | snapshot of (issue,N) exists, `issues/N/comments` is **not** in `dirty_queue`, and was fetched within last 60s; otherwise refresh |
-| `ListPRComments` | analogous |
-| `GetCIStatus` | rows for `head_sha` exist, `pulls/N/ci` is **not** dirty, AND any incomplete run was re-fetched within 30s; otherwise refresh |
-| `ListIssueLabelEvents` | row count for issue ≥ 1 AND `issues/N` is **not** dirty; otherwise refresh |
-| `FindPRByBranchPrefix` | scan `prs` table — authoritative once the Reconciler has populated it; fall back to forge list when no row matches |
+- **Webhooks** mark the affected key dirty (steady-state path).
+- **The loop itself** marks a key dirty when it is actively *polling a pending transition* it did not
+  write — see "Loop-driven reconciles" below.
 
-**Lost-webhook backstop (`maxRowAge` = 30min).** Webhooks are at-most-once: a dropped
-`issues`/`pull_request` delivery would otherwise leave a cached row stale until the next restart's
-`ColdSync`. Every per-row serve-from-cache condition therefore also requires `fetched_at` within
-`maxRowAge` (30min). A row past that age is treated as a miss and refreshed even with no webhook
-activity, so the mirror is self-correcting against dropped hints. `ListIssuesByLabel` is treated the
-same way: it comes from the mirror when the cached label snapshot is fresh, and falls back to a GET
-when it is stale. The shorter per-method windows (60s comments, 30s CI) still apply on top —
-`maxRowAge` is only the outer bound.
+**Why eventual consistency is safe here.** The reads that lead to terminal decisions (a label move,
+a merge) are either reading the loop's own just-written state (covered by write-through `UpsertX`
+above) or polling for an external transition, where being one reconcile-cycle behind only delays the
+decision by a tick, never corrupts it. We explicitly accept that a decision may act on data up to one
+reconcile cycle old.
 
-Invalidation is otherwise uniform: a key present in `dirty_queue` means "the Reconciler will refresh
-this within a debounce window," so a cache read for a dirty key falls through to a direct refresh
-instead of waiting. The "snapshot fetched_at" gate is stored per resource in `forge_etags` (re-used
-as a generic last-refresh ledger, not just ETags). When the forge supports conditional requests
-(GitHub: `If-None-Match` + ETag), the GET sends it; a 304 promotes `fetched_at` without re-decoding
-the body.
+### Loop-driven reconciles (replacing read-time GETs for pending state)
 
-Post-write freshness window: after a write, the mirror waits up to 3000ms for the webhook-driven
-refresh to arrive before forcing the GET itself. The write path still remains correct if the webhook
-never shows up; the wait only avoids duplicate work when the webhook is on time.
+Some state the loop waits on changes on the forge side with no write of our own to anchor a wait:
+CI completion and PR mergeability. Two forge realities make webhooks alone insufficient here: a
+`check_run`/`workflow_run`/`status` delivery can drop (leaving CI stuck at `in_progress`), and
+GitHub frequently sends **no event at all** for mergeability transitioning `unknown → known`.
 
-Decision-path reads (`GetPR` on unknown mergeability, `GetCIStatus` while runs are pending, the
-snapshot-diff `ListIssueComments`) never wait on the debounce: they call the Reconciler
-synchronously for an immediate GET so a label move or merge is never gated on an eventual reconcile.
+So the active poll loops drive their own reconciles instead of trusting a webhook: on each poll
+iteration where it is still waiting, `pollCIGates` calls `MarkDirty(PRCIKey(n))` and the
+`GetPR`-on-unknown-mergeability path calls `MarkDirty(PRKey(n))`. The Reconciler then GETs on its
+normal tick and the next poll reads the fresh row. This keeps the "reads never GET" invariant (the
+GET is the Reconciler's, dirty-driven) while making pending-state polling self-healing against a
+dropped webhook — the loop keeps nudging until it observes the transition.
+
+`FindPRByBranchPrefix` scans the `prs` table and is authoritative once ColdSync/Reconciler have
+populated it; it returns no match (not a forge fallback) when no row matches.
+
+**Lost-webhook backstop: startup `ColdSync` + hourly resync.** Webhooks are at-most-once. With no
+read-time refresh, a dropped hint for a resource the loop is *not* actively polling would otherwise
+leave its row stale until the next daemon restart. The one case that matters in practice is
+**discovery of newly labeled work**: if the `issues` webhook that adds an InputLabel drops, `start()`
+will not see the issue from the dirty path. This is the highest-frequency external event on the
+weakest delivery guarantee, so it is backstopped by the **hourly `ResyncLists`** that re-lists the
+watched labels (see *Cold-start sync and periodic resync*), bounding worst-case discovery latency to
+≤1h. Pending transitions the loop is already polling are healed sooner by loop-driven reconciles.
+
+Invalidation detail: a key present in `dirty_queue` means "the Reconciler will refresh this within a
+debounce window." When the forge supports conditional requests (GitHub: `If-None-Match` + ETag), the
+Reconciler's GET sends it and a 304 just promotes `fetched_at` without re-decoding the body —
+`forge_etags` is the per-resource last-refresh + ETag ledger.
 
 ## Wiring into the webhook receiver
 
@@ -278,23 +293,61 @@ log and still wake the loop": there is no half-applied row to corrupt, and the n
 `webhook_apply_gitlab.go` field-mapping surface and its golden-payload test corpus — the heaviest,
 most forge-coupled part of the original plan.
 
-## Cold-start sync
+## Cold-start sync and periodic resync
 
-`Mirror.ColdSync(ctx, t tracker.Tracker, allowlistLabels []string)` is called once at daemon start
-per loop. It:
+The list-level refresh is one reusable core, `Mirror.ResyncLists(ctx, t tracker.Tracker,
+allowlistLabels []string)`, run from two triggers: once at daemon start (`ColdSync`) and on an hourly
+ticker thereafter (the lost-hint backstop — see below). It:
 
 1. `ListIssuesByLabel` for each label the loop cares about (input + output labels from
    `config.Loop.Prompts`, plus `SupervisorLabel`, plus the plan-PR label) and `UpsertIssue` for
    each.
 2. `ListPRsByLabel(PlanPRLabel)` + open PRs from the input branch prefix list, `UpsertPR` each.
-3. No backfill of comments / label events / workflow runs — those load lazily on first read. The
-   cold-sync goal is "any list-by-label query post-restart returns the same set as before"; per-row
-   history can wait for the first read.
+3. No backfill of comments / label events / workflow runs. Because reads never GET, these cannot
+   "load lazily on first read" the way the earlier draft assumed. Instead the **first read of an
+   unpopulated comments/label-events/workflow-runs key emits a loop-driven `MarkDirty`** for that key
+   and returns empty for the current tick; the Reconciler populates it and the next tick reads it.
+   The cold-sync goal stays "any list-by-label query post-restart returns the same issue/PR set as
+   before" — per-row history converges over the first reconcile cycle after it is first needed.
 
-ColdSync runs serially before `Runner.Process` is allowed to start its first tick. A failure logs
-and the daemon still starts (mirror just stays empty and behaves like a passthrough on the first
-read of each row); a hard fail-closed would tie daemon liveness to a forge availability spike, which
-the loop is otherwise designed to tolerate.
+   Caveat to validate during implementation: the comment snapshot-diff in
+   `internal/loop/snapshot.go` must treat "key not yet populated" as "unknown, skip this tick", not
+   as "zero comments" — otherwise a first post-restart read could misclassify existing comments as
+   absent. The diff already persists its baseline on the meta dir, so the empty-then-populate tick is
+   a no-op as long as it distinguishes unpopulated from empty.
+
+`ColdSync` (the startup trigger) runs `ResyncLists` serially before `Runner.Process` is allowed to
+start its first tick. A failure logs and the daemon still starts (issue/PR rows just stay absent
+until the first webhook- or loop-driven reconcile, or the next hourly resync, fills them); a hard
+fail-closed would tie daemon liveness to a forge availability spike, which the loop is otherwise
+designed to tolerate.
+
+**Hourly resync (lost-hint backstop).** Webhooks are at-most-once, and the read path never GETs, so a
+dropped `issues`/`pull_request` delivery would otherwise hide a change until the next restart — most
+importantly the *discovery* of newly-labeled work (the highest-frequency external event on the
+weakest delivery guarantee). The same `ResyncLists` core therefore also runs on an hourly per-loop
+ticker, bounding worst-case staleness — including discovery latency — to ≤1h instead of "until next
+restart". This is cheap and unconditional-safe to run hourly because:
+
+- It re-runs the **list** queries, so it heals discovery: an issue that entered a watched label set
+  while a webhook was dropped reappears in the list and is upserted, even though no row existed to
+  refresh. (A per-row staleness sweep could not do this — it has nothing to scan for an unseen
+  issue.)
+- It funnels its `UpsertX`es through the **same Reconciler inbox** as every other write, so the
+  single-writer invariant is untouched — this is the existing write path on a timer, not a second
+  writer.
+- `UpsertIssue`/`UpsertPR` are idempotent and keep the `incoming.updated_at >= existing.updated_at`
+  guard, so re-listing an unchanged repo writes nothing and cannot regress a row — no diffing needed.
+- Each list GET sends `If-None-Match` from `forge_etags`; on a quiet repo nearly all return **304**
+  (no body decode, and on GitHub a 304 doesn't count against the rate limit). A typical loop is
+  ~5–15 conditional GETs/hour, almost all 304s.
+
+The hourly resync rides the existing per-loop cleanup tick in `internal/loop/cleanup` (which already
+runs `Mirror.Compact`), so no new goroutine lifecycle is introduced. It carries **per-loop jitter**
+(an offset derived from a hash of the loop name) so a multi-loop daemon does not fire every loop's
+resync at the top of the hour and stampede the forge. It does **not** touch comments / label events /
+workflow runs (those stay lazy via loop-driven `MarkDirty`), and does not affect the GitHub-only
+label-event *timing* path used by `resolveMultiLoop` — it refreshes label *membership* only.
 
 ## Web UI read path
 
@@ -313,10 +366,18 @@ The Web UI read-out is a follow-up PR so review surface stays manageable.
 
 ## Failure modes & guardrails
 
-- **Stale-mirror-causing-wrong-decision** (the issue's stated worst case): `CachedClient` always
-  re-fetches on the methods the loop uses to make terminal decisions — `GetPR` when mergeability is
-  unknown, `GetCIStatus` when any run is pending, `ListIssueComments` for the snapshot diff in
-  `internal/loop/snapshot.go`. Decisions that lead to label moves or merges never trust a stale row.
+- **Stale-mirror-causing-wrong-decision** (the issue's stated worst case): handled by the eventual-
+  consistency model, not by read-time GETs. The loop's own writes are observable immediately
+  (write-through `UpsertX` from the mutation response), and the external transitions a decision waits
+  on — `GetPR` mergeability, `GetCIStatus` pending runs — are kept fresh by **loop-driven reconciles**
+  (`MarkDirty` each poll iteration), so a label move or merge is at worst delayed by one reconcile
+  cycle, never made on corrupt data.
+- **Dropped-webhook discovery stall (bounded to ≤1h):** with no read-time refresh, a dropped
+  `issues` webhook that adds an InputLabel leaves the issue invisible to `start()` until a resync
+  re-lists the label. The **hourly `ResyncLists`** (see *Cold-start sync and periodic resync*) caps
+  this at ≤1h rather than "until next restart". Pending transitions the loop already polls are healed
+  sooner still by loop-driven reconciles. If even 1h proves too slow on a forge with a poor delivery
+  record, the resync interval is a single constant to lower.
 - **Schema migration mid-deploy**: the mirror file lives on the persistent volume; a binary that
   requires v2 against a v1 file runs migration on `Open`. A binary that finds v3 against its v2
   expectation refuses to start (operator must roll forward, not back).
@@ -325,8 +386,10 @@ The Web UI read-out is a follow-up PR so review surface stays manageable.
   issues this is ~100 API calls; the daemon starts processing immediately after these complete
   (typically <30s for a healthy quota).
 - **DB corruption**: any open/migrate/integrity error logs `forgemirror: DB unreadable, falling back
-  to passthrough` and `CachedClient` swaps in a no-op mirror so the daemon stays up. Operator
-  action: delete `forge.db` to force a fresh ColdSync.
+  to passthrough` and `CachedClient` reverts to **direct forge reads** (the plain `tracker.Client`
+  path, GETting on every read) so the daemon stays up. This is the one degraded mode that breaks the
+  "reads never GET" invariant on purpose — it trades the cache for availability when the mirror is
+  unusable. Operator action: delete `forge.db` to force a fresh ColdSync.
 - **Disk pressure**: comments + label_events grow unboundedly on a busy repo. A background
   `Mirror.Compact(ctx)` (called from the existing per-loop cleanup tick in `internal/loop/cleanup`)
   deletes comments older than 90 days for issues whose state is `closed`, plus `VACUUM` once per 7
@@ -334,21 +397,29 @@ The Web UI read-out is a follow-up PR so review surface stays manageable.
 - **Webhook storm / reconcile backlog**: because a webhook only marks dirty, a flood can't
   write-amplify the DB — coalescing caps work at one GET per resource per debounce window. If GETs
   can't keep up (quota throttle, forge slow), `dirty_queue` simply grows; `dirty_queue_depth`
-  exposes it and the per-key exponential backoff bounds retry pressure. No update is lost — the
-  worst case is staleness, which the decision-path synchronous reconcile still protects against.
+  exposes it and the per-key exponential backoff bounds retry pressure. No marked update is lost —
+  the worst case is staleness bounded by how fast the Reconciler drains, and the loop-driven
+  `MarkDirty` on pending CI/mergeability keeps re-enqueueing the keys a decision is actually waiting
+  on until they reconcile.
 
 ## Telemetry
 
 Add counters to `internal/metrics`:
 
-- `forgemirror_hit_total{kind}` / `forgemirror_miss_total{kind}` — per read method, lets the
-  operator see the cache hit rate.
-- `forgemirror_dirty_marked_total{event}` — webhook hints accepted (per webhook event type).
+- `forgemirror_hit_total{kind}` / `forgemirror_miss_total{kind}` — per read method. Since reads never
+  GET, a "miss" is "key not yet populated" (returned empty + emitted a loop-driven `MarkDirty`), not
+  a forge fetch; a sustained miss rate flags rows that webhooks/ColdSync aren't keeping populated.
+- `forgemirror_dirty_marked_total{event,source}` — hints accepted, `source` = `webhook|loop` so the
+  operator can see how much freshness is webhook-driven vs. loop-driven (pending CI/mergeability).
 - `forgemirror_reconcile_total{kind,result}` — Reconciler GETs; `result` is `ok|not_modified|error`.
 - `forgemirror_dirty_queue_depth` — gauge of un-drained `dirty_queue` rows. Together with the
   reconcile error rate, the health signal for the hint→reconcile path: a rising depth means GETs
   aren't keeping up (quota throttle or forge slowness).
-- `forgemirror_resync_seconds` — histogram of ColdSync duration per loop.
+- `forgemirror_resync_total{trigger}` — `ResyncLists` runs, `trigger` = `startup|periodic`; a flat
+  periodic count with occasional non-304 reconciles is the signal the hourly backstop is doing its
+  job without churn.
+- `forgemirror_resync_seconds{trigger}` — histogram of `ResyncLists` duration per loop, labelled by
+  the same `startup|periodic` trigger.
 
 ## Tests
 
@@ -360,11 +431,15 @@ Add counters to `internal/metrics`:
   the debounce (crash-safety + startup drain).
 - `keys_test.go` (new in `internal/webhook/`) — small fixtures map GitHub/GitLab/Gitea envelopes to
   the expected resource keys; a malformed envelope yields no key and no panic.
-- `cached_test.go` (new in `internal/tracker/`) — verifies hit-through, miss-then-fetch, dirty-key
-  fall-through, a row past `maxRowAge` refreshing with no webhook (lost-hint backstop), and
-  "decision methods reconcile synchronously" guarantees with a fake tracker.
+- `cached_test.go` (new in `internal/tracker/`) — verifies reads are served purely from the mirror
+  with no forge GET (a fake underlying client that fails the test if any read-path GET fires);
+  write-through populates the mirror from the mutation response so a read-after-write sees the new
+  value with no webhook; an empty mirror returns empty rather than falling through to the forge; and
+  the loop-driven `MarkDirty` on pending mergeability/CI enqueues a reconcile.
 - `coldsync_test.go` — N=500 issues pages through a fake tracker; asserts no duplicate UPSERTs and
-  total wall-time bound.
+  total wall-time bound. Also covers `ResyncLists` re-run: a second run over an unchanged fake writes
+  no new rows (idempotent, `updated_at` guard holds), and a run after a label is added out-of-band
+  (simulating a dropped webhook) discovers the issue — proving the hourly backstop heals discovery.
 - Existing `internal/loop/*_test.go` continue to pass with `Runner.Tracker` set to a `CachedClient`
   over a fake — already proves end-to-end behaviour is unchanged.
 
@@ -376,11 +451,12 @@ Commits, in order (one per PR-style commit per AGENTS.md):
 2. `feat(forgemirror): issues, prs, comments, label_events, workflow_runs CRUD`
 3. `feat(webhook): ResourceKeys identity extraction (GitHub + GitLab/Gitea)`
 4. `feat(forgemirror): dirty_queue + Reconciler (GET-on-dirty, debounce, backoff)`
-5. `feat(forgemirror): ColdSync + per-resource ETag/fetched-at ledger`
+5. `feat(forgemirror): ResyncLists + ColdSync + per-resource ETag/fetched-at ledger`
 6. `feat(tracker): CachedClient wrapping forge calls with the mirror`
 7. `feat(daemon): wire CachedClient + Reconciler + ColdSync per loop`
-8. `feat(metrics): forgemirror hit/miss/reconcile counters`
-9. `feat(forgemirror): Compact() + 90d retention for closed-issue comments`
+8. `feat(loop): hourly ResyncLists backstop on the per-loop cleanup tick (jittered)`
+9. `feat(metrics): forgemirror hit/miss/reconcile/resync counters`
+10. `feat(forgemirror): Compact() + 90d retention for closed-issue comments`
 
 Each commit ships with its own tests so the series can land incrementally. No feature flag — the
 mirror is non-optional once committed; the failure-mode "fallback to passthrough" provides the
@@ -394,9 +470,12 @@ safety valve.
 - 90-day retention threshold for closed-issue comments — too aggressive? Too lenient?
   A: Yes, good.
 - Should `ListIssuesByLabel` keep using the mirror for label snapshots, or should it always fall
-  back to a forge GET once the cache ages past `maxRowAge`? The current plan is mirror-first with
-  `maxRowAge` as the safety bound.
-  A: yes, sounds good.
+  back to a forge GET once the cache ages past `maxRowAge`?
+  A: **Resolved differently — reads never GET.** The read path is pure-mirror with no `maxRowAge`
+  refresh-on-read; `ListIssuesByLabel` always returns the mirror's current label snapshot. Freshness
+  is the Reconciler's job (webhook- and loop-driven hints) and the lost-hint backstop is startup
+  `ColdSync` plus an hourly `ResyncLists` (≤1h worst-case discovery latency). See *Wiring into the
+  tick loop*, *Cold-start sync and periodic resync*, and the discovery-stall entry in *Failure modes*.
 - Debounce window (≈250ms) and Reconciler ticker (≈100ms): right balance of dashboard freshness vs.
   GET coalescing? These are single constants in `reconcile.go`, easy to tune from the
   `forgemirror_reconcile_total` rate once it runs on a busy repo.
