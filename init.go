@@ -99,10 +99,23 @@ func acpxConfig() string {
 globalArgs: [--approve-all]
 # Other optional acpx flags:
 # globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
-# execArgs: [--model, sonnet]                   # exec-scoped flags, after "exec"
-# A free-text label distinguishing this agent login (e.g. "personal", "work")
-# from your other accounts. agentloop appends it to every issue summary so two
-# accounts on the same host are easy to tell apart.
+# promptArgs: [--model, sonnet]                 # agent-scoped flags, after the agent name
+#
+# Routing through OpenRouter instead of Anthropic/OpenAI directly:
+# OpenRouter is wire-compatible with both APIs, so the same agent CLIs work
+# unchanged — set the matching env vars on the worker and pick a slug from
+# https://openrouter.ai/models. agentloop never reads the API key; the agent
+# CLI does. See README "Routing through OpenRouter" for the full recipe.
+#   agent: claude  + env ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1,
+#                    ANTHROPIC_AUTH_TOKEN=<openrouter-key>
+#                  + promptArgs: [--model, anthropic/claude-3.7-sonnet]
+#   agent: codex   + env OPENAI_BASE_URL=https://openrouter.ai/api/v1,
+#                    OPENAI_API_KEY=<openrouter-key>
+#                  + promptArgs: [--model, openai/gpt-4o]
+#
+# A free-text label distinguishing this agent login (e.g. "personal", "work",
+# "openrouter") from your other accounts. agentloop appends it to every issue
+# summary so two accounts on the same host are easy to tell apart.
 # account: personal
 `
 }
