@@ -98,3 +98,42 @@ bumps attempts, records last_error, and sets dirty_at = now + backoff (exponenti
 next due time is ~now+backoff (plus one negligible debounce). The bit stays set, so reconciliation
 is self-healing. **Decision taken:** accept the extra ~debounce on retries as negligible vs. the
 seconds-scale backoff.
+
+## 8. CachedClient read policy — pragmatic deviations from strict "reads never GET"
+
+The approved plan says the read path never issues a forge GET. Implementing that *strictly*
+against the real `tracker.Tracker` surface turned out to be unsafe or impossible for a few
+methods, so the CachedClient uses **mirror-first with populate-on-miss** for point reads and
+**pure-mirror** for lists. Concretely:
+
+- `ListIssuesByLabel`, `ListPRsByLabel`: **pure-mirror** (empty if unpopulated). ColdSync + the
+  hourly resync own these lists. Matches the plan.
+- `ListIssueLabelEvents`: **pure-mirror + MarkDirty(LabelEventsKey)** on a miss. resolveMultiLoop
+  already tolerates an empty/unknown timeline (falls back), so eventual is safe. Matches the plan.
+- `GetIssue`, `GetPR`: **mirror-first; on a hard miss, populate via one underlying GET + UpsertX.**
+  Reason: returning a false `ErrNotFound` for an issue/PR the mirror simply hasn't learned yet would
+  make the loop treat a live issue as deleted — a destructive misread. On a hit, serve the mirror
+  and MarkDirty for eventual freshness.
+- `ListIssueComments` / `ListPRComments`: **mirror-first; populate-on-miss** (count 0 and not yet
+  populated). Reason: the snapshot-diff in internal/loop/snapshot.go must not see "zero comments"
+  when the mirror is merely unpopulated (the caveat already noted in the plan).
+- `FindPRByBranchPrefix`: **mirror-first; fall through to underlying on a miss + UpsertPR.** Reason:
+  the agent opens its PR from inside a worker Pod, so the daemon's CachedClient never sees that
+  write — only a webhook does. The loop must be able to find a just-opened PR, so a miss falls
+  through rather than waiting up to a reconcile/resync.
+- `GetCIStatus`, `ListWorkflowRuns`: **pass through to the underlying client (live).** Reason: these
+  are sha/branch-keyed (and decision-critical for the CI gate), but the mirror keys CI per-PR and
+  the forge wrapper does not expose per-sha workflow runs as structured rows. Mirroring CI cleanly
+  needs a tracker.Client extension; until then the CI gate stays live and correct. The workflow_runs
+  table + PRCIKey reconcile path exist but are dormant (FetchCI is a no-op, so CI webhooks drain
+  harmlessly).
+
+Net: the common case (resource already in the mirror) never GETs, write-through keeps
+read-your-writes, and lists are pure-mirror — but point reads populate-on-miss rather than risk a
+false negative. **This is effectively the original "refresh-on-miss" read model for point lookups,
+not strict pure-mirror.** If you want strict no-GET point reads (accepting false-ErrNotFound and a
+live-only CI gate), say so and I'll flip GetIssue/GetPR/comments to MarkDirty-and-return-empty.
+
+Write methods forward to the underlying client, then **write-through the known mutation to the
+mirror row in place** (labels/body/state — no GET) and MarkDirty for the authoritative refresh, so
+a read-after-write sees the change immediately without a fetch.

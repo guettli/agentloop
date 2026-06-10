@@ -1,0 +1,361 @@
+package tracker
+
+import (
+	"context"
+	"errors"
+	"log"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/forgemirror"
+)
+
+// CachedClient is a Tracker that serves reads from a forgemirror.Mirror and
+// forwards writes to an underlying Tracker (the live forge client), applying
+// the known mutation to the mirror in place so a read-after-write observes it.
+//
+// It also implements forgemirror.Fetcher and forgemirror.ListFetcher: those
+// methods perform the *underlying* forge GETs the Reconciler and ColdSync use
+// to (re)populate the mirror. So the daemon constructs one CachedClient per loop
+// and uses it as the loop's Tracker, the Reconciler's Fetcher, and ColdSync's
+// ListFetcher.
+//
+// Read policy and its deviations from a strict "reads never GET" model are
+// documented in questions.md #8: lists are pure-mirror; point reads
+// (GetIssue/GetPR/comments/FindPR) are mirror-first with populate-on-miss to
+// avoid a false ErrNotFound; GetCIStatus/ListWorkflowRuns/ListIssueLabelEvents
+// pass through to the live client.
+type CachedClient struct {
+	under  Tracker
+	mirror *forgemirror.Mirror
+}
+
+// NewCachedClient wraps under with mirror.
+func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
+	return &CachedClient{under: under, mirror: mirror}
+}
+
+var (
+	_ Tracker                 = (*CachedClient)(nil)
+	_ forgemirror.Fetcher     = (*CachedClient)(nil)
+	_ forgemirror.ListFetcher = (*CachedClient)(nil)
+)
+
+// ---- reads ----------------------------------------------------------------
+
+// ListIssuesByLabel serves purely from the mirror (ColdSync + the hourly resync
+// own these lists). On a mirror error it falls back to the live client.
+func (c *CachedClient) ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	rows, err := c.mirror.ListIssuesByLabel(label, openOnly)
+	if err != nil {
+		return c.under.ListIssuesByLabel(ctx, label, openOnly)
+	}
+	out := make([]forges.Issue, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, forgeIssueFromRow(r))
+	}
+	return out, nil
+}
+
+// GetIssue serves the mirror row; on a miss it populates from one underlying
+// GET (avoids a false ErrNotFound for an issue the mirror hasn't learned yet).
+func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, error) {
+	row, err := c.mirror.GetIssue(number)
+	if err == nil {
+		return forgeIssueFromRow(row), nil
+	}
+	if !errors.Is(err, forgemirror.ErrNotFound) {
+		log.Printf("forgemirror: GetIssue %d mirror error, falling back to forge: %v", number, err)
+	}
+	issue, ferr := c.under.GetIssue(ctx, number)
+	if ferr != nil {
+		return forges.Issue{}, ferr
+	}
+	_, _ = c.mirror.UpsertIssue(issueRowFromForge(issue))
+	return issue, nil
+}
+
+// GetPR serves the mirror row; on a miss it populates from one underlying GET.
+// On a hit whose mergeability is still unknown it marks the PR dirty so the
+// Reconciler re-fetches (loop-driven reconcile for the pending transition).
+func (c *CachedClient) GetPR(ctx context.Context, number int) (*PRDetail, error) {
+	row, err := c.mirror.GetPR(number)
+	if err == nil {
+		if row.Mergeability == string(MergeableUnknown) {
+			_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+		}
+		return prDetailFromRow(row), nil
+	}
+	if !errors.Is(err, forgemirror.ErrNotFound) {
+		log.Printf("forgemirror: GetPR %d mirror error, falling back to forge: %v", number, err)
+	}
+	d, ferr := c.under.GetPR(ctx, number)
+	if ferr != nil {
+		return nil, ferr
+	}
+	_, _ = c.mirror.UpsertPR(prRowFromDetail(d, ""))
+	return d, nil
+}
+
+// ListIssueComments serves the mirror; an unpopulated set (count 0) is filled
+// from the live client so the snapshot-diff never mistakes "not mirrored yet"
+// for "zero comments".
+func (c *CachedClient) ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error) {
+	return c.listComments(ctx, "issue", number, c.under.ListIssueComments)
+}
+
+// ListPRComments behaves like ListIssueComments for a PR.
+func (c *CachedClient) ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error) {
+	return c.listComments(ctx, "pr", prNumber, c.under.ListPRComments)
+}
+
+func (c *CachedClient) listComments(ctx context.Context, kind string, n int, fetch func(context.Context, int) ([]forges.Comment, error)) ([]forges.Comment, error) {
+	rows, err := c.mirror.ListIssueComments(n)
+	if kind == "pr" {
+		rows, err = c.mirror.ListPRComments(n)
+	}
+	if err == nil && len(rows) > 0 {
+		return forgeCommentsFromRows(rows), nil
+	}
+	// Unpopulated (or mirror error): populate from the live client.
+	comments, ferr := fetch(ctx, n)
+	if ferr != nil {
+		return nil, ferr
+	}
+	_ = c.mirror.ReplaceComments(kind, n, commentRowsFromForge(comments))
+	return comments, nil
+}
+
+// FindPRByBranchPrefix scans the mirror; on no match it falls through to the
+// live client (the agent opens its PR from a worker Pod, so the daemon only
+// learns of it via a webhook — the loop must still be able to find it).
+func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+	row, err := c.mirror.FindPRByBranchPrefix(prefix)
+	if err == nil {
+		return &PR{Number: row.Number, Head: row.HeadBranch, HeadSHA: row.HeadSHA, HTMLURL: row.HTMLURL}, nil
+	}
+	pr, ferr := c.under.FindPRByBranchPrefix(ctx, prefix)
+	if ferr != nil || pr == nil {
+		return pr, ferr
+	}
+	_, _ = c.mirror.UpsertPR(forgemirror.PRRow{
+		Number: pr.Number, State: "open", HeadBranch: pr.Head, HeadSHA: pr.HeadSHA, HTMLURL: pr.HTMLURL,
+	})
+	return pr, nil
+}
+
+// ListPRsByLabel serves purely from the mirror, falling back on a mirror error.
+func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, error) {
+	rows, err := c.mirror.ListPRsByLabel(label)
+	if err != nil {
+		return c.under.ListPRsByLabel(ctx, label)
+	}
+	out := make([]PR, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, PR{Number: r.Number, Head: r.HeadBranch, HeadSHA: r.HeadSHA, HTMLURL: r.HTMLURL})
+	}
+	return out, nil
+}
+
+// GetCIStatus passes through to the live client: CI is sha/branch-keyed and
+// decision-critical, and the mirror keys CI per-PR (questions.md #8).
+func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (string, error) {
+	return c.under.GetCIStatus(ctx, branch, sha)
+}
+
+// ListWorkflowRuns passes through to the live client (repo-wide, sha-less).
+func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
+	return c.under.ListWorkflowRuns(ctx)
+}
+
+// ListIssueLabelEvents passes through to the live client so resolveMultiLoop
+// keeps GitHub timing / the ErrLabelTimingUnsupported fallback exactly as today.
+func (c *CachedClient) ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error) {
+	return c.under.ListIssueLabelEvents(ctx, number)
+}
+
+// ---- writes (forward + write-through + MarkDirty) -------------------------
+
+func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string) error {
+	return c.under.EnsureLabel(ctx, name, description) // labels are repo-level, not mirrored
+}
+
+func (c *CachedClient) SetLabels(ctx context.Context, number int, labels []string) error {
+	if err := c.under.SetLabels(ctx, number, labels); err != nil {
+		return err
+	}
+	_ = c.mirror.SetIssueLabels(number, labels)
+	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
+	return nil
+}
+
+func (c *CachedClient) CreateComment(ctx context.Context, number int, body string) error {
+	if err := c.under.CreateComment(ctx, number, body); err != nil {
+		return err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.CommentsKey("issue", number))
+	return nil
+}
+
+func (c *CachedClient) UpdateIssueBody(ctx context.Context, number int, body string) error {
+	if err := c.under.UpdateIssueBody(ctx, number, body); err != nil {
+		return err
+	}
+	_ = c.mirror.SetIssueBody(number, body)
+	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
+	return nil
+}
+
+func (c *CachedClient) UpdatePRBody(ctx context.Context, number int, body string) error {
+	if err := c.under.UpdatePRBody(ctx, number, body); err != nil {
+		return err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
+func (c *CachedClient) MergePR(ctx context.Context, number int, method string) error {
+	if err := c.under.MergePR(ctx, number, method); err != nil {
+		return err
+	}
+	_ = c.mirror.SetPRState(number, "merged", true)
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
+func (c *CachedClient) CloseIssue(ctx context.Context, number int) error {
+	if err := c.under.CloseIssue(ctx, number); err != nil {
+		return err
+	}
+	_ = c.mirror.SetIssueState(number, "closed")
+	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
+	return nil
+}
+
+func (c *CachedClient) ClosePR(ctx context.Context, number int) error {
+	if err := c.under.ClosePR(ctx, number); err != nil {
+		return err
+	}
+	_ = c.mirror.SetPRState(number, "closed", false)
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
+func (c *CachedClient) SetPRLabels(ctx context.Context, number int, labels []string) error {
+	if err := c.under.SetPRLabels(ctx, number, labels); err != nil {
+		return err
+	}
+	_ = c.mirror.SetPRLabels(number, labels)
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
+func (c *CachedClient) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {
+	number, url, err := c.under.CreatePR(ctx, opts)
+	if err != nil {
+		return number, url, err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return number, url, nil
+}
+
+func (c *CachedClient) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {
+	issue, err := c.under.CreateIssue(ctx, title, body, labels)
+	if err != nil {
+		return issue, err
+	}
+	_, _ = c.mirror.UpsertIssue(issueRowFromForge(issue))
+	return issue, nil
+}
+
+// ---- forgemirror.Fetcher (underlying GETs for the Reconciler) -------------
+
+func (c *CachedClient) FetchIssue(ctx context.Context, n int) (forgemirror.IssueRow, error) {
+	i, err := c.under.GetIssue(ctx, n)
+	if err != nil {
+		return forgemirror.IssueRow{}, err
+	}
+	return issueRowFromForge(i), nil
+}
+
+func (c *CachedClient) FetchPR(ctx context.Context, n int) (forgemirror.PRRow, error) {
+	d, err := c.under.GetPR(ctx, n)
+	if err != nil {
+		return forgemirror.PRRow{}, err
+	}
+	return prRowFromDetail(d, ""), nil
+}
+
+func (c *CachedClient) FetchComments(ctx context.Context, kind string, n int) ([]forgemirror.CommentRow, error) {
+	var (
+		cs  []forges.Comment
+		err error
+	)
+	if kind == "pr" {
+		cs, err = c.under.ListPRComments(ctx, n)
+	} else {
+		cs, err = c.under.ListIssueComments(ctx, n)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return commentRowsFromForge(cs), nil
+}
+
+// FetchCI is dormant: CI mirroring is sha-keyed and not wired (questions.md #8).
+// Returning an empty head SHA makes the Reconciler skip storing, so a PRCI dirty
+// mark drains harmlessly.
+func (c *CachedClient) FetchCI(_ context.Context, _ int) (string, []forgemirror.WorkflowRunRow, error) {
+	return "", nil, nil
+}
+
+func (c *CachedClient) FetchLabelEvents(ctx context.Context, n int) ([]forgemirror.LabelEventRow, error) {
+	events, err := c.under.ListIssueLabelEvents(ctx, n)
+	if errors.Is(err, ErrLabelTimingUnsupported) {
+		return nil, forgemirror.ErrLabelTimingUnsupported
+	}
+	if err != nil {
+		return nil, err
+	}
+	return labelEventRowsFromTracker(events), nil
+}
+
+// ---- forgemirror.ListFetcher (underlying list GETs for ColdSync) ----------
+
+func (c *CachedClient) FetchIssuesByLabel(ctx context.Context, label string) ([]forgemirror.IssueRow, error) {
+	issues, err := c.under.ListIssuesByLabel(ctx, label, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forgemirror.IssueRow, 0, len(issues))
+	for _, i := range issues {
+		out = append(out, issueRowFromForge(i))
+	}
+	return out, nil
+}
+
+func (c *CachedClient) FetchPRsByLabel(ctx context.Context, label string) ([]forgemirror.PRRow, error) {
+	prs, err := c.under.ListPRsByLabel(ctx, label)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forgemirror.PRRow, 0, len(prs))
+	for _, p := range prs {
+		out = append(out, forgemirror.PRRow{
+			Number: p.Number, State: "open", HeadBranch: p.Head, HeadSHA: p.HeadSHA, HTMLURL: p.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
+// FetchOpenPRs returns nil: the Tracker interface has no "list all open PRs"
+// primitive, so cold start seeds PRs by label only; other open PRs populate
+// lazily via FindPRByBranchPrefix (questions.md #8).
+func (c *CachedClient) FetchOpenPRs(_ context.Context) ([]forgemirror.PRRow, error) {
+	return nil, nil
+}
+
+// trackerLabelEventsFromRows keeps the convert.go helper referenced even though
+// ListIssueLabelEvents currently passes through; the mirror label-event read
+// path may use it once label-event mirroring is enabled.
+var _ = trackerLabelEventsFromRows

@@ -1,0 +1,200 @@
+package tracker
+
+import (
+	"context"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/forgemirror"
+)
+
+// countingTracker is a minimal in-memory Tracker that counts read calls so a
+// test can assert the CachedClient does NOT hit the forge when the mirror can
+// serve a read.
+type countingTracker struct {
+	issues map[int]forges.Issue
+	prs    map[int]*PRDetail
+
+	getIssueCalls   int32
+	getPRCalls      int32
+	listByLabelHits int32
+
+	setLabelsCalls int32
+}
+
+func newCountingTracker() *countingTracker {
+	return &countingTracker{issues: map[int]forges.Issue{}, prs: map[int]*PRDetail{}}
+}
+
+func (c *countingTracker) GetIssue(_ context.Context, n int) (forges.Issue, error) {
+	atomic.AddInt32(&c.getIssueCalls, 1)
+	i, ok := c.issues[n]
+	if !ok {
+		return forges.Issue{}, forges.ErrNotFound
+	}
+	return i, nil
+}
+func (c *countingTracker) GetPR(_ context.Context, n int) (*PRDetail, error) {
+	atomic.AddInt32(&c.getPRCalls, 1)
+	d, ok := c.prs[n]
+	if !ok {
+		return nil, forges.ErrNotFound
+	}
+	return d, nil
+}
+func (c *countingTracker) ListIssuesByLabel(_ context.Context, _ string, _ bool) ([]forges.Issue, error) {
+	atomic.AddInt32(&c.listByLabelHits, 1)
+	out := make([]forges.Issue, 0, len(c.issues))
+	for _, i := range c.issues {
+		out = append(out, i)
+	}
+	return out, nil
+}
+func (c *countingTracker) SetLabels(_ context.Context, _ int, _ []string) error {
+	atomic.AddInt32(&c.setLabelsCalls, 1)
+	return nil
+}
+
+// Remaining Tracker methods are no-ops/empty for these tests.
+func (c *countingTracker) EnsureLabel(context.Context, string, string) error  { return nil }
+func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
+func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { return nil }
+func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comment, error) {
+	return nil, nil
+}
+func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) { return nil, nil }
+func (c *countingTracker) GetCIStatus(context.Context, string, string) (string, error) {
+	return CIStatusPending, nil
+}
+func (c *countingTracker) CreatePR(context.Context, CreatePROpts) (int, string, error) {
+	return 0, "", nil
+}
+func (c *countingTracker) UpdatePRBody(context.Context, int, string) error { return nil }
+func (c *countingTracker) ListPRComments(context.Context, int) ([]forges.Comment, error) {
+	return nil, nil
+}
+func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, error) { return nil, nil }
+func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
+	return forges.Issue{}, nil
+}
+func (c *countingTracker) MergePR(context.Context, int, string) error           { return nil }
+func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
+func (c *countingTracker) ClosePR(context.Context, int) error                   { return nil }
+func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error) { return nil, nil }
+func (c *countingTracker) SetPRLabels(context.Context, int, []string) error     { return nil }
+func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEvent, error) {
+	return nil, ErrLabelTimingUnsupported
+}
+
+var _ Tracker = (*countingTracker)(nil)
+
+func cachedTestClient(t *testing.T) (*CachedClient, *countingTracker, *forgemirror.Mirror) {
+	t.Helper()
+	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	if err != nil {
+		t.Fatalf("Open mirror: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	under := newCountingTracker()
+	return NewCachedClient(under, m), under, m
+}
+
+func TestCachedGetIssueServedFromMirrorNoGet(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	// Seed the mirror directly (as ColdSync/Reconcile would).
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 1, Title: "mirrored", State: "open"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	got, err := c.GetIssue(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if got.Title != "mirrored" {
+		t.Fatalf("served wrong row: %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.getIssueCalls); n != 0 {
+		t.Fatalf("GetIssue hit the forge %d times; want 0 (served from mirror)", n)
+	}
+}
+
+func TestCachedGetIssuePopulateOnMiss(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.issues[2] = forges.Issue{Number: 2, Title: "from forge", State: "open"}
+	got, err := c.GetIssue(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if got.Title != "from forge" {
+		t.Fatalf("miss did not return forge issue: %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.getIssueCalls); n != 1 {
+		t.Fatalf("miss should GET once, got %d", n)
+	}
+	// The miss populated the mirror, so a second read serves from it (no 2nd GET).
+	if _, err := c.GetIssue(context.Background(), 2); err != nil {
+		t.Fatalf("second GetIssue: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.getIssueCalls); n != 1 {
+		t.Fatalf("second read should be served from mirror; GET count = %d", n)
+	}
+}
+
+func TestCachedSetLabelsWriteThrough(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 3, State: "open", Labels: []string{"old"}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := c.SetLabels(context.Background(), 3, []string{"new-a", "new-b"}); err != nil {
+		t.Fatalf("SetLabels: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.setLabelsCalls); n != 1 {
+		t.Fatalf("SetLabels should forward to forge once, got %d", n)
+	}
+	// Read-after-write must observe the new labels from the mirror, no GET.
+	got, err := c.GetIssue(context.Background(), 3)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if len(got.Labels) != 2 || got.Labels[0].Name != "new-a" {
+		t.Fatalf("write-through not visible: %+v", got.Labels)
+	}
+	if n := atomic.LoadInt32(&under.getIssueCalls); n != 0 {
+		t.Fatalf("read-after-write hit forge %d times; want 0", n)
+	}
+	// And the issue was marked dirty for the authoritative refresh.
+	dirty, _ := m.IsDirty(forgemirror.IssueKey(3))
+	if !dirty {
+		t.Fatal("SetLabels did not MarkDirty the issue")
+	}
+}
+
+func TestCachedListIssuesByLabelPureMirror(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	_, _ = m.UpsertIssue(forgemirror.IssueRow{Number: 1, State: "open", Labels: []string{"loop/code"}})
+	_, _ = m.UpsertIssue(forgemirror.IssueRow{Number: 2, State: "open", Labels: []string{"loop/code"}})
+	got, err := c.ListIssuesByLabel(context.Background(), "loop/code", true)
+	if err != nil {
+		t.Fatalf("ListIssuesByLabel: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 from mirror, got %d", len(got))
+	}
+	if n := atomic.LoadInt32(&under.listByLabelHits); n != 0 {
+		t.Fatalf("list should be pure-mirror; forge hit %d times", n)
+	}
+}
+
+func TestCachedGetPRMarksDirtyOnUnknownMergeability(t *testing.T) {
+	c, _, m := cachedTestClient(t)
+	_, _ = m.UpsertPR(forgemirror.PRRow{Number: 7, State: "open", Mergeability: string(MergeableUnknown)})
+	if _, err := c.GetPR(context.Background(), 7); err != nil {
+		t.Fatalf("GetPR: %v", err)
+	}
+	dirty, _ := m.IsDirty(forgemirror.PRKey(7))
+	if !dirty {
+		t.Fatal("GetPR with unknown mergeability should MarkDirty for a loop-driven reconcile")
+	}
+}
