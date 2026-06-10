@@ -231,6 +231,14 @@ func (c *CachedClient) UpdatePRBody(ctx context.Context, number int, body string
 	return nil
 }
 
+func (c *CachedClient) UpdatePRBase(ctx context.Context, number int, base string) error {
+	if err := c.under.UpdatePRBase(ctx, number, base); err != nil {
+		return err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
 func (c *CachedClient) MergePR(ctx context.Context, number int, method string) error {
 	if err := c.under.MergePR(ctx, number, method); err != nil {
 		return err
