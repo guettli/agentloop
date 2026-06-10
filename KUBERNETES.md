@@ -44,6 +44,22 @@ the manifests below do), or build your own:
 docker build -f docker/Dockerfile -t agentloop:dev .
 ```
 
+The Dockerfile is multi-stage:
+
+1. **`frontend` stage** (`node:22-slim`, `--platform=$BUILDPLATFORM`):
+   `pnpm install --frozen-lockfile` followed by
+   `pnpm --filter agentloop-webui run build` produces the Vite output at
+   `internal/webui/frontend/dist/`. Pinned to the build host's native arch
+   so the JS toolchain never runs under QEMU emulation.
+2. **`build` stage** (`golang:1.26`, `--platform=$BUILDPLATFORM`): cross-
+   compiles the Go binary with `CGO_ENABLED=0 GOOS=$TARGETOS
+   GOARCH=$TARGETARCH`. The SPA `dist/` from stage 1 is copied in before
+   `go build` so the `//go:embed all:frontend/dist` directive in
+   `internal/webui/server.go` picks up the freshly built assets.
+3. **Runtime stage** (`node:22-slim`): installs `git`, `tini`, `pre-commit`
+   and the pinned `acpx` from `pnpm-lock.yaml`. The compiled binary is
+   copied to `/usr/local/bin/agentloop`.
+
 `tini` is the image's PID 1 (signal forwarding and zombie reaping) — handy for
 both the leader Pod and the per-issue worker Pods.
 
@@ -415,13 +431,22 @@ docs for both.
 
 ## Optional: expose the web UI
 
-`agentloop serve` is a separate sub-command (README "Web UI"). To run it in
-the same cluster, add a second container to the Pod (or a second
+`agentloop serve` is a separate sub-command (README "Web UI") that serves the
+embedded Svelte SPA, the `/api/v1` JSON surface (including the published
+`/api/v1/openapi.yaml` spec and the `/api/v1/docs` viewer), the WebAuthn
+`/auth/*` endpoints, and the unauthenticated `/metrics` exposition. To run it
+in the same cluster, add a second container to the Pod (or a second
 `Deployment`) that runs `agentloop serve --addr 0.0.0.0:8080` against the
 same `loop` and `loop-data` volumes, then put a `Service` and `Ingress` in
 front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
+
+The SPA assets are baked into the binary at build time (`//go:embed
+all:frontend/dist`), so there is no extra volume to mount and no separate
+Node runtime to keep alive — the same Pod image that runs the daemon also
+serves the web surface. See `docs/api.md` for the API contract and token
+auth scheme that external clients use against this endpoint.
 
 ## Webhooks in scheduler mode
 
