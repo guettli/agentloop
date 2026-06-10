@@ -221,4 +221,3 @@ func formatCooldown(c webui.CooldownView, now time.Time) string {
 	}
 	return fmt.Sprintf("expired at %s", c.Until.Format(time.RFC3339))
 }
-
