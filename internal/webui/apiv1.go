@@ -34,37 +34,78 @@ func (s *Server) mountAPIv1() {
 	})
 }
 
-// apiAuth gates each /api/v1 operation behind a valid session, accepting
-// either the agentloop_session cookie or a Bearer token whose value is a live
-// session token. Unauthenticated requests get a JSON 401 instead of HTML so
-// the SPA / CLI can branch on the response shape.
+// apiAuth gates each /api/v1 operation behind a valid principal — either an
+// agentloop_session cookie or an `Authorization: Bearer <token>` issued via
+// `POST /api/v1/tokens`. Unauthenticated requests get a JSON 401 instead of
+// HTML so the SPA / CLI can branch on the response shape. Bearer tokens are
+// additionally scope-checked: an endpoint that declares `bearerAuth: [act]`
+// rejects a read-only token with 403.
 func (s *Server) apiAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.authenticatedUser(r); !ok {
+		p, ok := s.authenticatedPrincipal(r)
+		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
+		}
+		if !p.viaCookie {
+			required, _ := r.Context().Value(apiv1.BearerAuthScopes).([]string)
+			for _, scope := range required {
+				if !p.hasScope(scope) {
+					writeJSONError(w, http.StatusForbidden,
+						fmt.Sprintf("token is missing required scope %q", scope))
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// authenticatedUser resolves the request user from either the session cookie
-// (browser SPA) or a Bearer token (programmatic clients). Both schemes are
-// interchangeable per api/openapi.yaml; the bearer token is the same opaque
-// session token the cookie carries, looked up in the same on-disk store.
-func (s *Server) authenticatedUser(r *http.Request) (string, bool) {
+// principal is one authenticated caller — either a browser session (cookie)
+// or an API token (bearer). Cookie sessions carry no scope restriction; token
+// sessions carry the persisted Token.Scopes set.
+type principal struct {
+	username  string
+	viaCookie bool
+	scopes    []string
+}
+
+func (p *principal) hasScope(scope string) bool {
+	for _, s := range p.scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// authenticatedPrincipal resolves the request to a principal, preferring the
+// cookie when both are present. Cookie sessions always satisfy any scope; only
+// bearer tokens are scope-checked.
+func (s *Server) authenticatedPrincipal(r *http.Request) (*principal, bool) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		if sess, ok, err := s.cfg.Store.GetSession(c.Value, s.now()); err == nil && ok {
-			return sess.Username, true
+			return &principal{username: sess.Username, viaCookie: true}, true
 		}
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		token := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-		if sess, ok, err := s.cfg.Store.GetSession(token, s.now()); err == nil && ok {
-			return sess.Username, true
+		raw := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		if tok, ok, err := s.cfg.Store.LookupToken(raw, s.now()); err == nil && ok {
+			return &principal{username: tok.Username, scopes: tok.Scopes}, true
 		}
 	}
-	return "", false
+	return nil, false
+}
+
+// authenticatedUser is the legacy username-only shim — used by handlers that
+// only need the caller's name. New code should prefer authenticatedPrincipal
+// so scope information stays on the call path.
+func (s *Server) authenticatedUser(r *http.Request) (string, bool) {
+	p, ok := s.authenticatedPrincipal(r)
+	if !ok {
+		return "", false
+	}
+	return p.username, true
 }
 
 // writeJSON serialises body as JSON with the given status code. Encoding
