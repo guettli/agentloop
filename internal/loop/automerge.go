@@ -470,13 +470,14 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return err

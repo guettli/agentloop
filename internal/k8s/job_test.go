@@ -387,6 +387,64 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherStartUsesSpecTimeoutSecs: when a per-prompt budget is set
+// (StartSpec.TimeoutSecs), the Job's activeDeadlineSeconds must match it
+// rather than the loop-wide acpx-config default. Otherwise raising a single
+// prompt's Timeout has no effect on the worker Pod and the long task is
+// still killed at 30 min (issue #298).
+func TestJobDispatcherStartUsesSpecTimeoutSecs(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		PollInterval: time.Second,
+		liveCache:    newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:      &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:     "agentloop-acme-issue-42",
+		CloneDir:    "/data/agentloop/acme/issues/42",
+		PromptPath:  filepath.Join(runDir, "prompt.md"),
+		OutputPath:  filepath.Join(runDir, "output.json"),
+		StderrPath:  filepath.Join(runDir, "stderr"),
+		TimeoutSecs: 5400, // 90 min — bigger than Config.Timeout
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if lastJob.Spec.ActiveDeadlineSeconds == nil {
+		t.Fatal("ActiveDeadlineSeconds was not set")
+	}
+	// Spec budget (5400) + the 60s dispatcher margin is the lower bound.
+	if got := *lastJob.Spec.ActiveDeadlineSeconds; got < 5400 || got < int64(spec.TimeoutSecs)+60 {
+		t.Errorf("ActiveDeadlineSeconds = %d, want >= %d (spec.TimeoutSecs+60)", got, spec.TimeoutSecs+60)
+	}
+}
+
 func TestJobDispatcherLiveCachesAndExpires(t *testing.T) {
 	var getCount int
 	mux := http.NewServeMux()
@@ -665,6 +723,48 @@ func TestJobDispatcherClassifyDeadlineExceededBeforeStart(t *testing.T) {
 	}
 	if sf.AgentStarted {
 		t.Errorf("AgentStarted = true, want false")
+	}
+	if sf.Timeout {
+		t.Errorf("Timeout = true, want false (the agent never started, so this is an infra start-failure, not a mid-flight timeout)")
+	}
+}
+
+// TestJobDispatcherClassifyDeadlineExceededAfterStart: the container reached
+// Terminated AND the Job carries Failed/DeadlineExceeded — the worker ran but
+// was killed mid-flight by activeDeadlineSeconds. The classifier must surface
+// this as a distinct Timeout signal (AgentStarted=true, Timeout=true) so the
+// loop runner can resume the same acpx session against its own MaxTimeouts
+// budget instead of treating it as a generic agent failure. See issue #298.
+func TestJobDispatcherClassifyDeadlineExceededAfterStart(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 143, // SIGTERM
+					Reason:   "Error",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods,
+		[]JobCondition{{Type: "Failed", Status: "True", Reason: "DeadlineExceeded",
+			Message: "Job was active longer than specified deadline"}}))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want ok=true", ok, err)
+	}
+	if sf.Reason != "DeadlineExceeded" {
+		t.Errorf("Reason = %q, want DeadlineExceeded", sf.Reason)
+	}
+	if !sf.AgentStarted {
+		t.Errorf("AgentStarted = false, want true (the worker container did run)")
+	}
+	if !sf.Timeout {
+		t.Errorf("Timeout = false, want true (the run was killed mid-flight)")
 	}
 }
 

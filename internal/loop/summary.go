@@ -26,6 +26,13 @@ type runStats struct {
 	InputTokens  int       `json:"inputTokens"`
 	OutputTokens int       `json:"outputTokens"`
 	Success      bool      `json:"success"`
+	// TimedOut records that the run ended because the worker container was
+	// killed mid-flight by the Job's activeDeadlineSeconds (issue #298).
+	// When true, the per-issue summary renders Status="timed_out" so an
+	// operator can tell a long task that was cut short apart from a generic
+	// failure. Omitted from older stats files; absence is treated as "not a
+	// timeout" (Status falls back to "failed").
+	TimedOut bool `json:"timedOut,omitempty"`
 }
 
 type runSummary struct {
@@ -44,6 +51,25 @@ func writeRunStats(runDir string, res agent.Result, success bool, now time.Time)
 		InputTokens:  res.InputTokens,
 		OutputTokens: res.OutputTokens,
 		Success:      success,
+	}
+	path := filepath.Join(runDir, "run-stats.json")
+	if data, err := json.Marshal(stats); err == nil {
+		_ = os.WriteFile(path, data, 0o644)
+	}
+}
+
+// writeRunStatsTimedOut records that the run ended because the worker was
+// killed mid-flight by the Job's activeDeadlineSeconds (issue #298). The
+// resulting per-issue summary shows Status="timed_out" instead of "failed",
+// so an operator scanning the issue can tell a cut-short long task apart
+// from a genuine agent failure.
+func writeRunStatsTimedOut(runDir string, res agent.Result, now time.Time) {
+	stats := runStats{
+		EndTime:      now.UTC(),
+		InputTokens:  res.InputTokens,
+		OutputTokens: res.OutputTokens,
+		Success:      false,
+		TimedOut:     true,
 	}
 	path := filepath.Join(runDir, "run-stats.json")
 	if data, err := json.Marshal(stats); err == nil {
@@ -86,9 +112,12 @@ func collectRuns(metaDir string, livePID int) ([]runSummary, error) {
 				summary.InputTokens = stats.InputTokens
 				summary.OutputTokens = stats.OutputTokens
 				summary.HasTokens = (stats.InputTokens > 0 || stats.OutputTokens > 0)
-				if stats.Success {
+				switch {
+				case stats.Success:
 					summary.Status = "success"
-				} else {
+				case stats.TimedOut:
+					summary.Status = "timed_out"
+				default:
 					summary.Status = "failed"
 				}
 			}

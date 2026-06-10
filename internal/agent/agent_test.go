@@ -95,6 +95,42 @@ func TestArgsOrder(t *testing.T) {
 	}
 }
 
+// TestArgsUsesSpecTimeoutSecsOverride: when StartSpec.TimeoutSecs is set, the
+// acpx --timeout flag must reflect the per-prompt budget rather than the
+// loop-wide Config.Timeout. Lets a single long-running prompt extend the run
+// budget without raising the loop-wide default. See issue #298.
+func TestArgsUsesSpecTimeoutSecsOverride(t *testing.T) {
+	s := StartSpec{
+		Config:      &Config{Agent: "claude", Timeout: 1800},
+		Session:     "agentloop-r-issue-7",
+		PromptPath:  "/p.md",
+		TimeoutSecs: 5400,
+	}
+	got := strings.Join(s.args(), " ")
+	if !strings.Contains(got, "--timeout 5400 ") {
+		t.Errorf("args missing per-prompt --timeout override: %q", got)
+	}
+	if strings.Contains(got, "--timeout 1800 ") {
+		t.Errorf("args used Config.Timeout instead of TimeoutSecs: %q", got)
+	}
+}
+
+// TestArgsFallsBackToConfigTimeoutWhenSpecZero: when TimeoutSecs is 0 the
+// acpx --timeout flag falls back to the loop-wide Config.Timeout. Keeps
+// today's behaviour for any caller that does not opt in to a per-prompt
+// override.
+func TestArgsFallsBackToConfigTimeoutWhenSpecZero(t *testing.T) {
+	s := StartSpec{
+		Config:     &Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-r-issue-7",
+		PromptPath: "/p.md",
+	}
+	got := strings.Join(s.args(), " ")
+	if !strings.Contains(got, "--timeout 1800 ") {
+		t.Errorf("args missing fallback --timeout 1800: %q", got)
+	}
+}
+
 func TestEnsureSessionArgs(t *testing.T) {
 	s := StartSpec{
 		Config:  &Config{Agent: "claude", GlobalArgs: []string{"--approve-all"}},

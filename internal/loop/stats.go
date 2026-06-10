@@ -133,6 +133,15 @@ type tickStats struct {
 	// per-tick summary.
 	infraEscalated int
 
+	// timedOut counts agent runs whose worker container ran but was killed
+	// mid-flight by the Job's activeDeadlineSeconds (Kubernetes SIGTERM
+	// after the deadline elapsed). Includes both resumed runs (the same
+	// acpx session was relaunched against its MaxTimeouts budget) and
+	// budget-exhausted escalations to NeedSupervisor. Distinct from
+	// finishedFail so a long-but-finite task is not confused with a
+	// genuine agent failure in the per-tick summary (issue #298).
+	timedOut int
+
 	// planPRsClosed counts stale do-not-merge plan PRs the loop runner
 	// closed this tick because their issue closed or advanced past the
 	// plan stage (see reconcilePlanPRs).
@@ -176,12 +185,12 @@ func (s *tickStats) log(loopName string) {
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
-			" infra_retried=%d infra_escalated=%d plan_prs_closed=%d stack_retargeted=%d forge_rate_limited=%d",
+			" infra_retried=%d infra_escalated=%d timed_out=%d plan_prs_closed=%d stack_retargeted=%d forge_rate_limited=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
-		s.infraRetried, s.infraEscalated, s.planPRsClosed, s.stackRetargeted, s.forgeRateLimited)
+		s.infraRetried, s.infraEscalated, s.timedOut, s.planPRsClosed, s.stackRetargeted, s.forgeRateLimited)
 
 	log.Println(b.String())
 }
@@ -220,6 +229,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		WaitingForReview:        s.waitingForReview,
 		InfraRetried:            s.infraRetried,
 		InfraEscalated:          s.infraEscalated,
+		TimedOut:                s.timedOut,
 		PlanPRsClosed:           s.planPRsClosed,
 		StackRetargeted:         s.stackRetargeted,
 		ForgeRateLimited:        s.forgeRateLimited,
