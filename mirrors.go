@@ -232,7 +232,10 @@ func coldSyncLabels(l *config.Loop) (issueLabels, prLabels []string) {
 			issueLabels = append(issueLabels, p.CIGateLabel)
 		}
 	}
-	issueLabels = append(issueLabels, config.SupervisorLabel, loop.PlanPRLabel)
+	// SupervisorLabel + the plan-PR label, plus CIFailureLabel: checkCIWorkflows
+	// lists existing ci-failure issues to avoid creating duplicates, so the
+	// mirror must know them (a mirror-empty list would let it re-create issues).
+	issueLabels = append(issueLabels, config.SupervisorLabel, config.CIFailureLabel, loop.PlanPRLabel)
 	prLabels = []string{loop.PlanPRLabel}
 	return issueLabels, prLabels
 }
