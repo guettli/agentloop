@@ -1042,6 +1042,60 @@ which is what agentloop launches — no global `npm install -g acpx` needed. To
 bump acpx, edit `package.json` and run `./run pnpm install` to refresh the
 lockfile, then commit both files.
 
+### Frontend (Svelte SPA)
+
+The Web UI is a Svelte 5 + Vite SPA under
+[`internal/webui/frontend/`](internal/webui/frontend/). The Go binary embeds
+the built `dist/` via `//go:embed` (`internal/webui/server.go`), so a
+production `go build` requires the SPA to be built first. The repo's
+`docker/Dockerfile` chains both stages (`frontend` → `build`); for a local Go
+build, run the frontend build once:
+
+```
+pnpm install --frozen-lockfile
+pnpm run webui:build         # populates internal/webui/frontend/dist/
+go build ./...
+```
+
+For day-to-day frontend work, run the Vite dev server against a separately
+running Go backend so HMR is instant and the API round-trips against the
+real handlers:
+
+```
+agentloop serve --addr 127.0.0.1:8080 --rp-id localhost   # terminal 1
+pnpm run webui:dev                                        # terminal 2
+```
+
+The dev server prints a URL (default `http://localhost:5173`). The SPA's API
+client uses same-origin relative URLs, so configure a Vite
+[`server.proxy`](https://vite.dev/config/server-options.html#server-proxy)
+forwarding `/api`, `/auth` and `/webhooks` to `http://127.0.0.1:8080`, or
+front both with a reverse proxy. WebAuthn requires `--rp-id localhost` and
+`--origins http://localhost:5173` while the dev server is the origin in the
+browser.
+
+### Regenerating the API client from the spec
+
+`api/openapi.yaml` is the single source of truth for the Web UI v1 API. Two
+generated artefacts are checked in:
+
+- `internal/webui/apiv1/zz_generated.go` — the Go server interface and
+  request/response types consumed by `internal/webui/apiv1.go`.
+- `frontend/src/lib/api/openapi.d.ts` — the TypeScript types the SPA's API
+  client imports.
+
+Regenerate both after any edit to `api/openapi.yaml`:
+
+```
+task generate          # go generate ./... + openapi-typescript
+task lint-openapi      # redocly lint
+task generate-check    # CI gate: fails if regenerated output drifts
+```
+
+CI runs `task generate-check`, so an out-of-date `zz_generated.go` or
+`openapi.d.ts` fails the build. See [`docs/api.md`](docs/api.md) for the
+versioning policy that governs what changes to the spec are safe.
+
 Run `agentloop init <repo-url>` to scaffold a new loop. It creates the git-tracked `loop/` config
 (with `plan` and `code` prompts) and the `loop-data/` runtime directory. A complete example is in
 [example/loop/](example/loop/):
@@ -1342,11 +1396,22 @@ goes through `clientcmd` (see #269).
 
 ## Web UI: `agentloop serve` + `agentloop passkey`
 
-`agentloop serve` runs a small HTTP server. As of #255 the server-rendered
-HTML UI has been removed; what remains are the JSON `/auth/*` endpoints used
-by the WebAuthn flow, the `/webhooks/<loop>` receiver, and the `/metrics`
-exposition. A new single-page UI is being built on top of these endpoints
-under #254.
+`agentloop serve` runs a small HTTP server. After the #254 rewrite the only
+surfaces are:
+
+- the embedded **Svelte 5 SPA** (everything not matched by another route
+  resolves against the bundled Vite output and falls back to `index.html`);
+- the **`/api/v1`** JSON surface backing the SPA and any external client
+  (CLI, automation); the spec is published at `/api/v1/openapi.yaml` (and
+  `.json`) with an interactive viewer at `/api/v1/docs`. See
+  [`docs/api.md`](docs/api.md) for the versioning + stability policy,
+  authentication (session cookies + `agl_*` bearer tokens) and scopes;
+- the **`/auth/*`** WebAuthn endpoints (used by the SPA's sign-in view);
+- the **`/webhooks/<loop>`** forge receiver;
+- the **`/metrics`** Prometheus text exposition.
+
+The HTML pages the legacy htmx UI owned (`/login`, `/loop/...`, `/admin/...`, …)
+are served by the SPA shell and the client-side router takes over from there.
 
 ```
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
@@ -1358,12 +1423,11 @@ Sign-in uses WebAuthn passkeys (FIDO2). Registration is split across two
 steps to keep an attacker from creating an account just because they can
 reach the server:
 
-1. The user runs the WebAuthn registration ceremony against
-   `POST /auth/register/begin` and `POST /auth/register/finish`, picks a
-   username and creates a passkey in their browser. The server stores it
-   under `loop-data/webui/pending/<username>.json` — the passkey cannot log
-   in yet. (Until the SPA from #254 lands, this ceremony has no built-in
-   UI; the JSON endpoints can be exercised directly.)
+1. The user opens the SPA at `/register`, picks a username and creates a
+   passkey in their browser. The SPA drives the WebAuthn ceremony against
+   `POST /auth/register/begin` and `POST /auth/register/finish`; the server
+   stores the registration under `loop-data/webui/pending/<username>.json`
+   — the passkey cannot log in yet.
 2. The operator approves the registration on the same machine:
 
    ```
@@ -1372,9 +1436,15 @@ reach the server:
    ```
 
    That moves the record to `loop-data/webui/users/<username>.json`.
-3. The user signs in via `POST /auth/login/begin` and
-   `POST /auth/login/finish`; the server then sets the
-   `agentloop_session` cookie.
+3. The user signs in from the SPA's `/login` view, which drives
+   `POST /auth/login/begin` and `POST /auth/login/finish`; the server then
+   sets the `agentloop_session` cookie.
+
+Programmatic clients (CI scripts, `agentloop cluster-status`, third-party
+automation) authenticate with **API tokens** instead. Tokens are minted in
+the SPA's "Admin → API tokens" view or via `POST /api/v1/tokens`, returned
+once at creation as `agl_…`, and presented as `Authorization: Bearer agl_…`.
+See [`docs/api.md`](docs/api.md) for the scope model (`read` / `act`).
 
 Sub-commands:
 
