@@ -1,0 +1,278 @@
+package store
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"time"
+)
+
+// TokenPlaintextPrefix marks an AgentLoop API token so operators and secret
+// scanners can recognise it at a glance. Tokens minted by NewToken always
+// carry this prefix; everything after it is high-entropy random bytes.
+const TokenPlaintextPrefix = "agl_"
+
+// Token scopes. Read-only tokens see every GET endpoint on /api/v1 but are
+// refused on action endpoints (anything that mutates state). Act tokens carry
+// both privileges. The set is deliberately small; finer-grained scopes can
+// land later without breaking the on-disk shape.
+const (
+	TokenScopeRead = "read"
+	TokenScopeAct  = "act"
+)
+
+// tokenIDPattern restricts the public token ID alphabet so a path traversal in
+// `tokens/<id>.json` is impossible.
+var tokenIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// tokenNamePattern is intentionally permissive — the label is operator-facing
+// text that the SPA renders, not a path component.
+var tokenNamePattern = regexp.MustCompile(`^[\p{L}\p{N} ._:@/+-]{1,128}$`)
+
+// Token records one API token. The plaintext is never persisted — only its
+// SHA-256 hash. The plaintext is shown to the operator exactly once, at
+// creation, and is irrecoverable afterwards.
+type Token struct {
+	// ID is the short opaque identifier surfaced to operators; it names the
+	// on-disk file and is the argument to revoke.
+	ID string `json:"id"`
+
+	// Hash is the hex-encoded SHA-256 of the plaintext token, including the
+	// `agl_` prefix. Stored as hex so the file is human-inspectable.
+	Hash string `json:"hash"`
+
+	// Username records which operator created the token. Used to display the
+	// owner in listings and to bind the API request to a real user.
+	Username string `json:"username"`
+
+	// Name is the operator-typed label ("ci ingest", "laptop", …).
+	Name string `json:"name"`
+
+	// Scopes is the set of permissions the token carries. Always contains
+	// "read"; may also contain "act".
+	Scopes []string `json:"scopes"`
+
+	// CreatedAt is when the operator minted the token.
+	CreatedAt time.Time `json:"createdAt"`
+
+	// ExpiresAt is the absolute expiry. Zero means the token never expires
+	// (the operator must explicitly revoke it).
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+
+	// LastUsedAt is updated lazily on a successful authentication and is
+	// surfaced in listings so operators can spot stale credentials. Zero
+	// when the token has never authenticated.
+	LastUsedAt time.Time `json:"lastUsedAt,omitempty"`
+}
+
+// HasScope reports whether the token carries the named scope.
+func (t *Token) HasScope(scope string) bool {
+	for _, s := range t.Scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// NewToken mints a fresh API token, persists the record (hash only) and
+// returns both the freshly-saved record and the one-time plaintext. The
+// plaintext carries the `agl_` prefix and ~256 bits of entropy.
+//
+// expiresAt is the wall-clock expiry; pass time.Time{} to mint a token that
+// never expires.
+func (s *Store) NewToken(username, name string, scopes []string, expiresAt, now time.Time) (*Token, string, error) {
+	if err := ValidateUsername(username); err != nil {
+		return nil, "", err
+	}
+	if !tokenNamePattern.MatchString(name) {
+		return nil, "", fmt.Errorf("token name %q must match %s", name, tokenNamePattern)
+	}
+	cleanScopes, err := normaliseScopes(scopes)
+	if err != nil {
+		return nil, "", err
+	}
+	id, err := randomTokenID()
+	if err != nil {
+		return nil, "", err
+	}
+	secret, err := randomToken(32)
+	if err != nil {
+		return nil, "", err
+	}
+	plaintext := TokenPlaintextPrefix + secret
+	hash := hashToken(plaintext)
+	t := &Token{
+		ID:        id,
+		Hash:      hash,
+		Username:  username,
+		Name:      name,
+		Scopes:    cleanScopes,
+		CreatedAt: now,
+		ExpiresAt: expiresAt,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := writeJSON(s.tokenPath(id), t); err != nil {
+		return nil, "", err
+	}
+	return t, plaintext, nil
+}
+
+// LookupToken resolves a plaintext bearer string back to its persisted record,
+// updating LastUsedAt on success. Returns (nil, false, nil) for unknown,
+// expired or invalid plaintexts — callers must not distinguish these so a
+// caller cannot use response timing as an oracle for which case applies.
+func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, error) {
+	if plaintext == "" {
+		return nil, false, nil
+	}
+	wantHash := hashToken(plaintext)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := filepath.Join(s.dir, "tokens")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		var t Token
+		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
+		if err != nil || !ok {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(t.Hash), []byte(wantHash)) != 1 {
+			continue
+		}
+		if !t.ExpiresAt.IsZero() && now.After(t.ExpiresAt) {
+			return nil, false, nil
+		}
+		t.LastUsedAt = now
+		if err := writeJSON(s.tokenPath(t.ID), &t); err != nil {
+			return nil, false, err
+		}
+		return &t, true, nil
+	}
+	return nil, false, nil
+}
+
+// GetToken returns the token record for id, or (nil, false) if no such token
+// exists. The plaintext is unrecoverable; this is the metadata only.
+func (s *Store) GetToken(id string) (*Token, bool, error) {
+	if !tokenIDPattern.MatchString(id) {
+		return nil, false, fmt.Errorf("token id %q must match %s", id, tokenIDPattern)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var t Token
+	ok, err := readJSON(s.tokenPath(id), &t)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	return &t, true, nil
+}
+
+// ListTokens returns every persisted token, sorted by CreatedAt newest-first
+// then by ID for deterministic ordering.
+func (s *Store) ListTokens() ([]*Token, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := filepath.Join(s.dir, "tokens")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var tokens []*Token
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		var t Token
+		ok, err := readJSON(filepath.Join(dir, e.Name()), &t)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		tokens = append(tokens, &t)
+	}
+	sort.Slice(tokens, func(i, j int) bool {
+		if !tokens[i].CreatedAt.Equal(tokens[j].CreatedAt) {
+			return tokens[i].CreatedAt.After(tokens[j].CreatedAt)
+		}
+		return tokens[i].ID < tokens[j].ID
+	})
+	return tokens, nil
+}
+
+// DeleteToken removes the token with the given id. Missing tokens return
+// fs.ErrNotExist so callers can map the case to HTTP 404.
+func (s *Store) DeleteToken(id string) error {
+	if !tokenIDPattern.MatchString(id) {
+		return fmt.Errorf("token id %q must match %s", id, tokenIDPattern)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(s.tokenPath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return fs.ErrNotExist
+	}
+	return err
+}
+
+func (s *Store) tokenPath(id string) string {
+	return filepath.Join(s.dir, "tokens", id+".json")
+}
+
+// normaliseScopes returns the deduplicated, validated scope set. "read" is
+// always added; unknown scopes are an error so a typo cannot silently widen a
+// token's privileges.
+func normaliseScopes(in []string) ([]string, error) {
+	seen := map[string]bool{TokenScopeRead: true}
+	for _, s := range in {
+		switch s {
+		case TokenScopeRead, TokenScopeAct:
+			seen[s] = true
+		default:
+			return nil, fmt.Errorf("unknown token scope %q", s)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func hashToken(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomTokenID() (string, error) {
+	b := make([]byte, 9)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}

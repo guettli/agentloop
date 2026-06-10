@@ -52,6 +52,12 @@ const (
 	Red   SummaryViewHealth = "red"
 )
 
+// Defines values for TokenScope.
+const (
+	Act  TokenScope = "act"
+	Read TokenScope = "read"
+)
+
 // Defines values for TranscriptEntryKind.
 const (
 	TranscriptEntryKindAgentMessage TranscriptEntryKind = "agent_message"
@@ -243,11 +249,10 @@ type RunsPage struct {
 	TotalRuns int32     `json:"totalRuns"`
 }
 
-// SSEEvent Envelope for one server-sent event on the future
-// `GET /api/v1/events` stream. The stream itself ships in a separate
-// issue; the payload schemas are defined here so the contract stays in
-// one place and both the Go server and TS client can generate types
-// for the events as soon as they land.
+// SSEEvent Envelope for one server-sent event on the `GET /api/v1/events`
+// stream. `event` matches the SSE `event:` field and discriminates
+// the `data:` payload, which is the JSON encoding of the
+// corresponding `*View` schema.
 type SSEEvent struct {
 	Data SSEEvent_Data `json:"data"`
 
@@ -287,6 +292,66 @@ type SummaryView struct {
 // SummaryViewHealth Single-colour roll-up. Red beats amber beats green so a single
 // failure is never hidden by a wall of successes.
 type SummaryViewHealth string
+
+// TokenCreateRequest Body for `POST /api/v1/tokens`.
+type TokenCreateRequest struct {
+	// ExpiresInSeconds Optional TTL. Zero/omitted means the token never expires; any
+	// positive value is added to the server clock to derive
+	// `expiresAt`.
+	ExpiresInSeconds *int64 `json:"expiresInSeconds,omitempty"`
+
+	// Name Operator-typed label. 1–128 characters.
+	Name string `json:"name"`
+
+	// Scopes Requested scopes. `read` is always granted; pass `["act"]` (or
+	// include "act" alongside "read") to mint a token that can call
+	// mutating endpoints too.
+	Scopes *[]TokenScope `json:"scopes,omitempty"`
+}
+
+// TokenCreated Response body for `POST /api/v1/tokens`. The `plaintext` field is the
+// only time the server reveals the bearer string — copy it now or
+// revoke the token and create another.
+type TokenCreated struct {
+	// Plaintext The bearer value to send in `Authorization: Bearer <plaintext>`.
+	// Begins with `agl_`. Not persisted on the server.
+	Plaintext string `json:"plaintext"`
+
+	// Token Metadata for one persisted API token. The plaintext is never echoed —
+	// only the hash is stored, and only `TokenCreated` surfaces the
+	// original bearer string (once, at creation).
+	Token TokenView `json:"token"`
+}
+
+// TokenScope `read` covers every safe GET on `/api/v1`; `act` is additionally
+// required for any mutating endpoint. New tokens always include
+// `read`; the operator opts in to `act`.
+type TokenScope string
+
+// TokenView Metadata for one persisted API token. The plaintext is never echoed —
+// only the hash is stored, and only `TokenCreated` surfaces the
+// original bearer string (once, at creation).
+type TokenView struct {
+	CreatedAt time.Time `json:"createdAt"`
+
+	// ExpiresAt Absolute expiry. Omitted (or zero) when the token never expires
+	// and must be revoked explicitly.
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+
+	// Id Opaque public identifier; the argument to revoke.
+	Id string `json:"id"`
+
+	// LastUsedAt Timestamp of the last successful authentication, updated lazily.
+	// Omitted when the token has not yet been used.
+	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+
+	// Name Operator-typed label (e.g. "ci ingest").
+	Name   string       `json:"name"`
+	Scopes []TokenScope `json:"scopes"`
+
+	// Username Operator who created the token.
+	Username string `json:"username"`
+}
 
 // Transcript Full ordered timeline of one run's `output.json`.
 type Transcript struct {
@@ -328,6 +393,9 @@ type RunName = string
 // Username defines model for Username.
 type Username = string
 
+// Forbidden Plain-text error wrapped as JSON for machine clients.
+type Forbidden = Error
+
 // NotFound Plain-text error wrapped as JSON for machine clients.
 type NotFound = Error
 
@@ -345,6 +413,9 @@ type ListIssueRunsParams struct {
 
 // GetRunFileParamsFile defines parameters for GetRunFile.
 type GetRunFileParamsFile string
+
+// CreateTokenJSONRequestBody defines body for CreateToken for application/json ContentType.
+type CreateTokenJSONRequestBody = TokenCreateRequest
 
 // AsDashboardView returns the union data inside the SSEEvent_Data as a DashboardView
 func (t SSEEvent_Data) AsDashboardView() (DashboardView, error) {
@@ -465,6 +536,9 @@ type ServerInterface interface {
 	// Per-loop summary counts plus the aggregated total.
 	// (GET /api/v1/dashboard)
 	GetDashboard(w http.ResponseWriter, r *http.Request)
+	// Subscribe to the live-event SSE stream.
+	// (GET /api/v1/events)
+	GetEvents(w http.ResponseWriter, r *http.Request)
 	// State of the global `agentloop.lock` file.
 	// (GET /api/v1/lock)
 	GetGlobalLock(w http.ResponseWriter, r *http.Request)
@@ -498,6 +572,15 @@ type ServerInterface interface {
 	// Reject (delete) a pending passkey registration.
 	// (POST /api/v1/passkeys/pending/{username}/reject)
 	RejectPendingPasskey(w http.ResponseWriter, r *http.Request, username Username)
+	// List all API tokens.
+	// (GET /api/v1/tokens)
+	ListTokens(w http.ResponseWriter, r *http.Request)
+	// Mint a new API token.
+	// (POST /api/v1/tokens)
+	CreateToken(w http.ResponseWriter, r *http.Request)
+	// Revoke (delete) an API token.
+	// (DELETE /api/v1/tokens/{id})
+	RevokeToken(w http.ResponseWriter, r *http.Request, id string)
 }
 
 // ServerInterfaceWrapper converts contexts to parameters.
@@ -522,6 +605,28 @@ func (siw *ServerInterfaceWrapper) GetDashboard(w http.ResponseWriter, r *http.R
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetDashboard(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetEvents operation middleware
+func (siw *ServerInterfaceWrapper) GetEvents(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetEvents(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -884,7 +989,7 @@ func (siw *ServerInterfaceWrapper) ApprovePendingPasskey(w http.ResponseWriter, 
 
 	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
 
-	ctx = context.WithValue(ctx, BearerAuthScopes, []string{})
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
 
 	r = r.WithContext(ctx)
 
@@ -917,12 +1022,89 @@ func (siw *ServerInterfaceWrapper) RejectPendingPasskey(w http.ResponseWriter, r
 
 	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
 
-	ctx = context.WithValue(ctx, BearerAuthScopes, []string{})
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
 
 	r = r.WithContext(ctx)
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.RejectPendingPasskey(w, r, username)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListTokens operation middleware
+func (siw *ServerInterfaceWrapper) ListTokens(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListTokens(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateToken operation middleware
+func (siw *ServerInterfaceWrapper) CreateToken(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateToken(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// RevokeToken operation middleware
+func (siw *ServerInterfaceWrapper) RevokeToken(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.RevokeToken(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1053,6 +1235,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	}
 
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/dashboard", wrapper.GetDashboard)
+	m.HandleFunc("GET "+options.BaseURL+"/api/v1/events", wrapper.GetEvents)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/lock", wrapper.GetGlobalLock)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops", wrapper.ListLoops)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues", wrapper.ListLoopIssues)
@@ -1064,9 +1247,14 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/passkeys/pending", wrapper.ListPendingPasskeys)
 	m.HandleFunc("POST "+options.BaseURL+"/api/v1/passkeys/pending/{username}/approve", wrapper.ApprovePendingPasskey)
 	m.HandleFunc("POST "+options.BaseURL+"/api/v1/passkeys/pending/{username}/reject", wrapper.RejectPendingPasskey)
+	m.HandleFunc("GET "+options.BaseURL+"/api/v1/tokens", wrapper.ListTokens)
+	m.HandleFunc("POST "+options.BaseURL+"/api/v1/tokens", wrapper.CreateToken)
+	m.HandleFunc("DELETE "+options.BaseURL+"/api/v1/tokens/{id}", wrapper.RevokeToken)
 
 	return m
 }
+
+type ForbiddenJSONResponse Error
 
 type NotFoundJSONResponse Error
 
@@ -1091,6 +1279,41 @@ func (response GetDashboard200JSONResponse) VisitGetDashboardResponse(w http.Res
 type GetDashboard401JSONResponse struct{ UnauthorizedJSONResponse }
 
 func (response GetDashboard401JSONResponse) VisitGetDashboardResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type GetEventsRequestObject struct {
+}
+
+type GetEventsResponseObject interface {
+	VisitGetEventsResponse(w http.ResponseWriter) error
+}
+
+type GetEvents200TexteventStreamResponse struct {
+	Body          io.Reader
+	ContentLength int64
+}
+
+func (response GetEvents200TexteventStreamResponse) VisitGetEventsResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "text/event-stream")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type GetEvents401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response GetEvents401JSONResponse) VisitGetEventsResponse(w http.ResponseWriter) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(401)
 
@@ -1416,6 +1639,15 @@ func (response ApprovePendingPasskey401JSONResponse) VisitApprovePendingPasskeyR
 	return json.NewEncoder(w).Encode(response)
 }
 
+type ApprovePendingPasskey403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response ApprovePendingPasskey403JSONResponse) VisitApprovePendingPasskeyResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
 type ApprovePendingPasskey404JSONResponse struct{ NotFoundJSONResponse }
 
 func (response ApprovePendingPasskey404JSONResponse) VisitApprovePendingPasskeyResponse(w http.ResponseWriter) error {
@@ -1459,9 +1691,139 @@ func (response RejectPendingPasskey401JSONResponse) VisitRejectPendingPasskeyRes
 	return json.NewEncoder(w).Encode(response)
 }
 
+type RejectPendingPasskey403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response RejectPendingPasskey403JSONResponse) VisitRejectPendingPasskeyResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
 type RejectPendingPasskey404JSONResponse struct{ NotFoundJSONResponse }
 
 func (response RejectPendingPasskey404JSONResponse) VisitRejectPendingPasskeyResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ListTokensRequestObject struct {
+}
+
+type ListTokensResponseObject interface {
+	VisitListTokensResponse(w http.ResponseWriter) error
+}
+
+type ListTokens200JSONResponse []TokenView
+
+func (response ListTokens200JSONResponse) VisitListTokensResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ListTokens401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response ListTokens401JSONResponse) VisitListTokensResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ListTokens403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response ListTokens403JSONResponse) VisitListTokensResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CreateTokenRequestObject struct {
+	Body *CreateTokenJSONRequestBody
+}
+
+type CreateTokenResponseObject interface {
+	VisitCreateTokenResponse(w http.ResponseWriter) error
+}
+
+type CreateToken201JSONResponse TokenCreated
+
+func (response CreateToken201JSONResponse) VisitCreateTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CreateToken400JSONResponse Error
+
+func (response CreateToken400JSONResponse) VisitCreateTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CreateToken401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response CreateToken401JSONResponse) VisitCreateTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CreateToken403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response CreateToken403JSONResponse) VisitCreateTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type RevokeTokenRequestObject struct {
+	Id string `json:"id"`
+}
+
+type RevokeTokenResponseObject interface {
+	VisitRevokeTokenResponse(w http.ResponseWriter) error
+}
+
+type RevokeToken204Response struct {
+}
+
+func (response RevokeToken204Response) VisitRevokeTokenResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type RevokeToken401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response RevokeToken401JSONResponse) VisitRevokeTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type RevokeToken403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response RevokeToken403JSONResponse) VisitRevokeTokenResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type RevokeToken404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response RevokeToken404JSONResponse) VisitRevokeTokenResponse(w http.ResponseWriter) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(404)
 
@@ -1473,6 +1835,9 @@ type StrictServerInterface interface {
 	// Per-loop summary counts plus the aggregated total.
 	// (GET /api/v1/dashboard)
 	GetDashboard(ctx context.Context, request GetDashboardRequestObject) (GetDashboardResponseObject, error)
+	// Subscribe to the live-event SSE stream.
+	// (GET /api/v1/events)
+	GetEvents(ctx context.Context, request GetEventsRequestObject) (GetEventsResponseObject, error)
 	// State of the global `agentloop.lock` file.
 	// (GET /api/v1/lock)
 	GetGlobalLock(ctx context.Context, request GetGlobalLockRequestObject) (GetGlobalLockResponseObject, error)
@@ -1506,6 +1871,15 @@ type StrictServerInterface interface {
 	// Reject (delete) a pending passkey registration.
 	// (POST /api/v1/passkeys/pending/{username}/reject)
 	RejectPendingPasskey(ctx context.Context, request RejectPendingPasskeyRequestObject) (RejectPendingPasskeyResponseObject, error)
+	// List all API tokens.
+	// (GET /api/v1/tokens)
+	ListTokens(ctx context.Context, request ListTokensRequestObject) (ListTokensResponseObject, error)
+	// Mint a new API token.
+	// (POST /api/v1/tokens)
+	CreateToken(ctx context.Context, request CreateTokenRequestObject) (CreateTokenResponseObject, error)
+	// Revoke (delete) an API token.
+	// (DELETE /api/v1/tokens/{id})
+	RevokeToken(ctx context.Context, request RevokeTokenRequestObject) (RevokeTokenResponseObject, error)
 }
 
 type StrictHandlerFunc = strictnethttp.StrictHTTPHandlerFunc
@@ -1554,6 +1928,30 @@ func (sh *strictHandler) GetDashboard(w http.ResponseWriter, r *http.Request) {
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetDashboardResponseObject); ok {
 		if err := validResponse.VisitGetDashboardResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetEvents operation middleware
+func (sh *strictHandler) GetEvents(w http.ResponseWriter, r *http.Request) {
+	var request GetEventsRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetEvents(ctx, request.(GetEventsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetEvents")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetEventsResponseObject); ok {
+		if err := validResponse.VisitGetEventsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {
@@ -1847,93 +2245,203 @@ func (sh *strictHandler) RejectPendingPasskey(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// ListTokens operation middleware
+func (sh *strictHandler) ListTokens(w http.ResponseWriter, r *http.Request) {
+	var request ListTokensRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ListTokens(ctx, request.(ListTokensRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListTokens")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListTokensResponseObject); ok {
+		if err := validResponse.VisitListTokensResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CreateToken operation middleware
+func (sh *strictHandler) CreateToken(w http.ResponseWriter, r *http.Request) {
+	var request CreateTokenRequestObject
+
+	var body CreateTokenJSONRequestBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CreateToken(ctx, request.(CreateTokenRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CreateToken")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CreateTokenResponseObject); ok {
+		if err := validResponse.VisitCreateTokenResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// RevokeToken operation middleware
+func (sh *strictHandler) RevokeToken(w http.ResponseWriter, r *http.Request, id string) {
+	var request RevokeTokenRequestObject
+
+	request.Id = id
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.RevokeToken(ctx, request.(RevokeTokenRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "RevokeToken")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(RevokeTokenResponseObject); ok {
+		if err := validResponse.VisitRevokeTokenResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // Base64 encoded, gzipped, json marshaled Swagger object
 var swaggerSpec = []string{
 
-	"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",
+	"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",
 }
 
 // GetSwagger returns the content of the embedded swagger specification file

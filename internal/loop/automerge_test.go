@@ -736,6 +736,171 @@ func TestNoCIChecksTimeoutEscalates(t *testing.T) {
 	}
 }
 
+// TestStackedPRBlocksMergeWhileParentOpen: a child PR (#8) whose base names
+// the parent's head branch (and the parent PR is still open) must not be
+// merged by pollAutoMerge even if it would otherwise be ready (issue #293).
+func TestStackedPRBlocksMergeWhileParentOpen(t *testing.T) {
+	f := newFake()
+	// Parent issue/PR: still open. Its head branch is what the child's PR
+	// targets, so the FindPRByBranchPrefix(detail.Base) lookup must find it.
+	f.add(1, "guettli", "open")
+	f.prsByPrefix["issue-1-foo"] = &tracker.PR{
+		Number: 7, Head: "issue-1-foo", HeadSHA: "abc",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	// Child issue/PR: opted into auto-merge, CI green, mergeable, but its
+	// base points at the parent's head branch.
+	f.add(2, "guettli", "open", "loop/code-done", "automerge")
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-bar", HeadSHA: "def",
+		Base: "issue-1-foo", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["def"] = tracker.CIStatusSuccess
+	f.prDetails[8] = &tracker.PRDetail{
+		Number: 8, State: "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-2-bar", Base: "issue-1-foo",
+		HTMLURL: "https://fake.example/pr/8",
+		Labels:  []string{"automerge"},
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("child PR must not merge while parent #7 is still open, got %+v", f.merged)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-done") {
+		t.Fatalf("child issue should stay at loop/code-done, got %v", got)
+	}
+	if len(f.baseUpdates) != 0 {
+		t.Fatalf("parent still open, must not retarget, got %+v", f.baseUpdates)
+	}
+}
+
+// TestStackedPRRetargetsAfterParentMerges: once the parent PR is no longer
+// among the open PRs (it merged into base, or was closed without merging),
+// the child's base is rewritten to the configured base branch and a comment
+// is posted. The tick short-circuits after the retarget so the next tick
+// re-polls against the fresh mergeability state.
+func TestStackedPRRetargetsAfterParentMerges(t *testing.T) {
+	f := newFake()
+	// Child issue/PR with base still pointing at parent's branch, but no
+	// open PR for that head (parent merged).
+	f.add(2, "guettli", "open", "loop/code-done", "automerge")
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-bar", HeadSHA: "def",
+		Base: "issue-1-foo", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["def"] = tracker.CIStatusSuccess
+	f.prDetails[8] = &tracker.PRDetail{
+		Number: 8, State: "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-2-bar", Base: "issue-1-foo",
+		HTMLURL: "https://fake.example/pr/8",
+		Labels:  []string{"automerge"},
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.baseUpdates) != 1 || f.baseUpdates[0].Number != 8 || f.baseUpdates[0].Base != "main" {
+		t.Fatalf("expected one UpdatePRBase(#8, \"main\"), got %+v", f.baseUpdates)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("must not merge on the retarget tick (mergeability is stale), got %+v", f.merged)
+	}
+	if got := f.comments[2]; len(got) == 0 || !strings.Contains(got[len(got)-1], "retargeting") {
+		t.Fatalf("expected a retarget comment on the child issue, got %v", got)
+	}
+	if r.stats.stackRetargeted != 1 {
+		t.Errorf("stackRetargeted = %d, want 1", r.stats.stackRetargeted)
+	}
+}
+
+// TestStackedPRRetargetThenMergesOnNextTick: a follow-up tick after the
+// retarget finds the PR mergeable into the new base and merges it. This
+// confirms the retarget + merge sequence composes cleanly across ticks.
+func TestStackedPRRetargetThenMergesOnNextTick(t *testing.T) {
+	f := newFake()
+	f.add(2, "guettli", "open", "loop/code-done", "automerge")
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-bar", HeadSHA: "def",
+		Base: "issue-1-foo", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["def"] = tracker.CIStatusSuccess
+	f.prDetails[8] = &tracker.PRDetail{
+		Number: 8, State: "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-2-bar", Base: "issue-1-foo",
+		HTMLURL: "https://fake.example/pr/8",
+		Labels:  []string{"automerge"},
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	// First tick: retargets.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	if len(f.baseUpdates) != 1 {
+		t.Fatalf("first tick should retarget, got %+v", f.baseUpdates)
+	}
+	// Second tick: now detail.Base == "main", proceeds to merge.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if len(f.merged) != 1 || f.merged[0].Number != 8 {
+		t.Fatalf("expected MergePR(#8) on second tick, got %+v", f.merged)
+	}
+}
+
+// TestStackedPRRetargetBudgetEscalates: a forge that keeps rejecting the
+// retarget edit eventually escalates the issue to NeedSupervisor instead of
+// thrashing forever.
+func TestStackedPRRetargetBudgetEscalates(t *testing.T) {
+	f := newFake()
+	f.add(2, "guettli", "open", "loop/code-done", "automerge")
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-bar", HeadSHA: "def",
+		Base: "issue-1-foo", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["def"] = tracker.CIStatusSuccess
+	f.prDetails[8] = &tracker.PRDetail{
+		Number: 8, State: "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-2-bar", Base: "issue-1-foo",
+		HTMLURL: "https://fake.example/pr/8",
+		Labels:  []string{"automerge"},
+	}
+	f.failBaseUpdate[8] = true
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	// Seed the budget at the cap so the next observation escalates.
+	if err := r.store(2).Set(retargetAttemptsKey, "3"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, SupervisorLabel) {
+		t.Fatalf("exhausted retarget budget should escalate, got %v", got)
+	}
+	if len(f.comments[2]) == 0 || !strings.Contains(f.comments[2][0], "retarget budget exhausted") {
+		t.Fatalf("expected a retarget-budget-exhausted comment, got %v", f.comments[2])
+	}
+}
+
 // TestAutoMergeIgnoresFsCleanupForReadyPR ensures the per-issue clone
 // directory created on a previous run does not stop pollAutoMerge from
 // detecting "ready". The clone is not consulted on the merge / set-label

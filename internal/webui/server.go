@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -71,10 +72,11 @@ type Config struct {
 // the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
 // (issue #255) ahead of the SPA rewrite tracked in #254.
 type Server struct {
-	cfg Config
-	wa  *webauthn.WebAuthn
-	mux *http.ServeMux
-	now func() time.Time
+	cfg    Config
+	wa     *webauthn.WebAuthn
+	mux    *http.ServeMux
+	now    func() time.Time
+	broker *Broker
 }
 
 // New constructs a Server.
@@ -103,9 +105,25 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("webauthn: %w", err)
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker()}
 	s.routes()
 	return s, nil
+}
+
+// Broker returns the SSE event broker. Callers (the daemon, tests) use it to
+// publish events or to start a Poller that emits change events on a tick.
+func (s *Server) Broker() *Broker { return s.broker }
+
+// RunEventPoller starts the interval-tick fallback Poller and blocks until
+// ctx is cancelled. The daemon calls this in a goroutine so the SSE stream
+// has change events to emit without requiring per-state hooks in the data
+// layer (the "first cut" described in #259).
+func (s *Server) RunEventPoller(ctx context.Context) {
+	(&Poller{
+		Data:   s.cfg.Data,
+		Broker: s.broker,
+		Now:    s.now,
+	}).Run(ctx)
 }
 
 // SetClock overrides time.Now for tests.
@@ -125,6 +143,27 @@ func (s *Server) routes() {
 	// carry session cookies. The operator binds the listener to localhost or
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+
+	// /api/v1/summary is the unauthenticated operator view consumed by the
+	// `agentloop cluster-status` CLI via the API server's pod-proxy subresource
+	// (see internal/k8s.PodProxyGet). It is read-only and unauthenticated at
+	// this layer for the same reason /metrics is: any caller already needed
+	// namespace-level RBAC to reach the Pod through the proxy. Registered
+	// before mountAPIv1 so the more-specific pattern takes precedence; the
+	// codegen surface mounts a disjoint set of operations and never owns this
+	// path.
+	s.mux.HandleFunc("GET /api/v1/summary", s.handleSummary)
+
+	// Published spec + interactive docs. Unauthenticated — the spec is the
+	// public-facing contract and is read-only; the docs viewer is a static
+	// HTML stub that loads the spec from the same origin. See docs/api.md for
+	// the versioning + stability policy.
+	s.mux.HandleFunc("GET /api/v1/openapi.yaml", s.handleOpenAPIYAML)
+	s.mux.HandleFunc("GET /api/v1/openapi.json", s.handleOpenAPIJSON)
+	s.mux.HandleFunc("GET /api/v1/docs", s.handleAPIDocs)
+
+	// /api/v1/* — the generated handler surface backed by Data and Store.
+	s.mountAPIv1()
 
 	// SPA fallback: any GET that does not match a more specific pattern
 	// above resolves against the embedded Vite output, falling back to

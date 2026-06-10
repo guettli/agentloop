@@ -569,6 +569,56 @@ all touching the same base branch at once.
 
 Tick summary keys: `merged=`, `merge_conflict_fixes=`, `waiting_for_review=`.
 
+## Stacked PRs (`Depends on #N`)
+
+A line of the form `Depends on #N` (case-insensitive) anywhere in an issue's
+body declares that the issue depends on issue `#N`. agentloop reads these
+declarations and uses them to order the work on a dependency chain:
+
+- **Stacked PR creation.** When the dependent (B) is started and the
+  parent (A) is still open AND already has its own open code PR, B's
+  agent is instructed (via an `## agentloop: stacked PR` section
+  appended to the rendered prompt) to base its branch on A's head
+  branch and to open its PR with A's branch as the base — not the
+  configured `headBranch`. The dependent therefore builds on the
+  parent's not-yet-merged work instead of branching from the same base.
+  If A has no open PR (it has already merged, or it is still being
+  planned), B is held in the original start-gate: the dependency must
+  be closed first, or B must have a single open-PR parent to stack on.
+- **Merge ordering.** `pollAutoMerge` will not merge B before A. A
+  child PR whose base names another open PR's head branch is observed
+  every tick but is skipped at the final merge decision until that
+  parent PR is no longer open.
+- **Retarget on parent merge.** Once A's PR is no longer open (it
+  merged into the base branch, or it was closed without merging),
+  agentloop rewrites B's base back to the configured `headBranch` via
+  the forge edit-PR API and posts a one-line comment on B's issue. The
+  forge's mergeability calculation is invalidated by the edit, so the
+  next tick either reports `MergeableYes` (B fast-forwards on top of
+  the new base and merges normally) or routes through the existing
+  `MergeableNo` / UNKNOWN-nudge path so the agent merges the new base
+  in and pushes — the same forward-merge mechanism that handles a
+  conflict with any other moving base.
+
+Transitive chains (`A ← B ← C`) compose by repeatedly applying these
+rules: C is opened stacked on B, B on A; A merges, B retargets and
+merges, then C retargets and merges. A direct cycle (A depends on B
+and B depends on A) is detected at start time and falls back to the
+configured base branch instead of refusing to start either side. A
+dependent with **multiple** direct parents that all have open PRs is
+ambiguous (which branch should it be based on?), so the loop falls
+back to the original start-gate behaviour and keeps the dependent at
+its `InputLabel` until all but one parent has closed.
+
+Retarget attempts are bounded by an internal three-strike budget per
+issue. A forge that keeps rejecting the edit (e.g. branch protection
+forbids the new base) escalates the issue to `NeedSupervisor`. The
+post-retarget forward-merge re-uses the existing merge-fix lane, so
+`mergeFixConcurrency` still bounds how many rebase agents can touch
+the same base branch at once.
+
+Tick summary key: `stack_retargeted=`.
+
 ## CI workflow failure tracking
 
 While `ciGateLabel` reacts to CI on the *agent's own* PR, a separate per-tick check looks at the
@@ -1268,6 +1318,27 @@ each issue with a meta directory it reports:
 - The per-issue rate-limit count over the last hour (`N/10`).
 
 The global lock state is reported once at the top.
+
+### From outside the cluster: `agentloop cluster-status`
+
+`agentloop status` reads `loop-data/` directly, so it only works inside the
+leader Pod. `agentloop cluster-status` is the laptop-side counterpart: it
+loads a kubeconfig the same way `kubectl` does (`--kubeconfig` →
+`$KUBECONFIG` → `~/.kube/config`, with `--context` and `--namespace`
+overrides), resolves the leader Pod via its coordination Lease, and fetches
+the same numbers over the API server's pod-proxy subresource.
+
+```
+agentloop cluster-status            # human table
+agentloop cluster-status --json      # raw JSON for jq
+agentloop cluster-status -n my-ns --context staging
+```
+
+The command needs `get` on `coordination.k8s.io/v1.Leases` and `pods`, plus
+`get` on the `pods/proxy` subresource — the same RBAC the recommended
+manifest already grants the operator. It works with client-cert kubeconfigs
+**and** exec-plugin / OIDC ones (EKS/GKE/AKS) because the kubeconfig loader
+goes through `clientcmd` (see #269).
 
 ## Web UI: `agentloop serve` + `agentloop passkey`
 

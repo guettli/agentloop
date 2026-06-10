@@ -1,0 +1,292 @@
+package webui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// DefaultEventPollInterval is the cadence of the interval-tick fallback the
+// broker's Poller runs at when no on-state-change hooks are wired. Picked low
+// enough that the SPA feels responsive (replaces the 15s dashboard polling
+// from #138) while keeping the per-tick stat-read budget modest.
+const DefaultEventPollInterval = 5 * time.Second
+
+// SSEKeepAliveInterval is the time between empty `:keepalive` comments
+// written to an idle SSE stream. Picked under the default reverse-proxy idle
+// timeout (~60s) so the connection survives long quiet stretches.
+const SSEKeepAliveInterval = 25 * time.Second
+
+// sseSubscriberBuffer is the per-client channel depth. Bursts that overflow
+// this drop the oldest queued event for the slow client rather than block the
+// publisher — one stuck subscriber never stalls the server or other clients.
+const sseSubscriberBuffer = 16
+
+// EventName is the SSE `event:` discriminator. Mirrors the
+// apiv1.SSEEventEvent enum but kept as a plain string here so emitters do not
+// have to import the generated package.
+type EventName string
+
+const (
+	// EventDashboard carries an apiv1.DashboardView payload.
+	EventDashboard EventName = "dashboard"
+	// EventIssue carries an apiv1.IssueView payload.
+	EventIssue EventName = "issue"
+	// EventRun carries an apiv1.RunView payload.
+	EventRun EventName = "run"
+	// EventLock carries an apiv1.GlobalLockView payload.
+	EventLock EventName = "lock"
+)
+
+// Event is one broker-side SSE event ready to be framed onto the wire.
+type Event struct {
+	Name EventName
+	ID   string
+	Data []byte
+}
+
+// Broker fans one Event out to every live SSE subscriber.
+//
+// Publishes are non-blocking: a subscriber whose buffer is full silently
+// drops the event so a slow client cannot stall publishers or starve other
+// subscribers. The contract is "best effort" — a missed event is recovered by
+// the next full snapshot the Poller emits, so the SPA's view converges within
+// one poll interval even after a drop.
+type Broker struct {
+	mu     sync.Mutex
+	subs   map[*Subscriber]struct{}
+	nextID atomic.Int64
+}
+
+// Subscriber is one connected SSE client's event channel. Subscribe / Unsubscribe
+// own the lifecycle; the handler reads Events from C until the request context
+// is cancelled.
+type Subscriber struct {
+	C chan Event
+}
+
+// NewBroker constructs an empty Broker.
+func NewBroker() *Broker {
+	return &Broker{subs: make(map[*Subscriber]struct{})}
+}
+
+// Subscribers returns the count of currently connected subscribers. Used by
+// tests and (potentially) operator-facing metrics.
+func (b *Broker) Subscribers() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}
+
+// Subscribe registers a new subscriber and returns its event channel.
+func (b *Broker) Subscribe() *Subscriber {
+	s := &Subscriber{C: make(chan Event, sseSubscriberBuffer)}
+	b.mu.Lock()
+	b.subs[s] = struct{}{}
+	b.mu.Unlock()
+	return s
+}
+
+// Unsubscribe removes the subscriber. Safe to call multiple times.
+func (b *Broker) Unsubscribe(s *Subscriber) {
+	b.mu.Lock()
+	delete(b.subs, s)
+	b.mu.Unlock()
+}
+
+// Publish JSON-encodes payload and fans the resulting event out to every
+// subscriber. Returns the JSON marshal error if any; channel-send overflow is
+// silently dropped per the broker's "slow clients never block" contract.
+func (b *Broker) Publish(name EventName, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	b.publishRaw(name, data)
+	return nil
+}
+
+// publishRaw is the byte-level entry point — used by Publish (after a JSON
+// marshal) and by the Poller (which has already marshalled so it can compare
+// against the previous snapshot for change detection).
+func (b *Broker) publishRaw(name EventName, data []byte) {
+	id := strconv.FormatInt(b.nextID.Add(1), 10)
+	ev := Event{Name: name, ID: id, Data: data}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for s := range b.subs {
+		select {
+		case s.C <- ev:
+		default:
+			// Drop: subscriber's buffer is full. The next full snapshot
+			// (issued by the Poller within DefaultEventPollInterval)
+			// reconciles whatever state this dropped event carried.
+		}
+	}
+}
+
+// Poller polls the data layer at a fixed interval and publishes events when
+// the rendered view differs from the previous snapshot. This is the
+// "interval-tick fallback" called out in #259 — the data layer can grow
+// cheaper per-change hooks later (see internal/loop/notify.go) without
+// requiring the SSE clients to change.
+type Poller struct {
+	Data     *Data
+	Broker   *Broker
+	Now      func() time.Time
+	Interval time.Duration
+
+	lastDashboard []byte
+	lastLock      []byte
+	lastIssues    map[string][]byte
+	lastRuns      map[string][]byte
+}
+
+// Run blocks until ctx is cancelled, polling the data layer every Interval
+// (defaulting to DefaultEventPollInterval) and publishing any detected
+// changes. The first tick fires immediately so a freshly-connected subscriber
+// gets one full snapshot of dashboard + lock without waiting an interval.
+func (p *Poller) Run(ctx context.Context) {
+	interval := p.Interval
+	if interval <= 0 {
+		interval = DefaultEventPollInterval
+	}
+	if p.Now == nil {
+		p.Now = time.Now
+	}
+	p.lastIssues = make(map[string][]byte)
+	p.lastRuns = make(map[string][]byte)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	p.tick()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.tick()
+		}
+	}
+}
+
+// tick walks every loop and emits events for whichever views changed since
+// the last call. Reads that fail (missing files, parse errors) are skipped so
+// one broken loop does not block events for the rest. The per-key snapshot
+// maps are lazy-initialised so a test that drives tick directly does not
+// have to go through Run.
+func (p *Poller) tick() {
+	if p.lastIssues == nil {
+		p.lastIssues = make(map[string][]byte)
+	}
+	if p.lastRuns == nil {
+		p.lastRuns = make(map[string][]byte)
+	}
+	now := p.Now()
+	p.tickDashboard(now)
+	p.tickLock()
+	p.tickIssuesAndRuns(now)
+}
+
+// tickDashboard rebuilds the DashboardView, emits a "dashboard" event when
+// the JSON encoding differs from the last snapshot.
+func (p *Poller) tickDashboard(now time.Time) {
+	perLoop, total, err := p.Data.Summaries(now)
+	if err != nil {
+		return
+	}
+	dv := apiv1.DashboardView{
+		PerLoop: make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:   toAPISummaryView(total, now),
+	}
+	for name, sv := range perLoop {
+		dv.PerLoop[name] = toAPISummaryView(sv, now)
+	}
+	b, err := json.Marshal(dv)
+	if err != nil {
+		return
+	}
+	if bytes.Equal(b, p.lastDashboard) {
+		return
+	}
+	p.lastDashboard = b
+	p.Broker.publishRaw(EventDashboard, b)
+}
+
+// tickLock reads the global lock and emits a "lock" event when its rendered
+// shape differs from the previous snapshot.
+func (p *Poller) tickLock() {
+	gl, err := p.Data.GlobalLock()
+	if err != nil {
+		return
+	}
+	v := apiv1.GlobalLockView{
+		Held:  gl.Held,
+		Live:  gl.Live,
+		Pid:   int32(gl.PID),
+		Match: gl.Match,
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	if bytes.Equal(b, p.lastLock) {
+		return
+	}
+	p.lastLock = b
+	p.Broker.publishRaw(EventLock, b)
+}
+
+// tickIssuesAndRuns walks every loop's issues and emits "issue" / "run"
+// events for any whose JSON shape changed. The run event tracks only the
+// latest run of each issue (which is what the SPA's accordion shows on first
+// paint); older runs do not move, so polling them is wasted work.
+func (p *Poller) tickIssuesAndRuns(now time.Time) {
+	loops, err := p.Data.Loops()
+	if err != nil {
+		return
+	}
+	for _, lv := range loops {
+		issues, err := p.Data.Issues(lv.Name, now)
+		if err != nil {
+			continue
+		}
+		for _, iv := range issues {
+			key := fmt.Sprintf("%s/%d", lv.Name, iv.Number)
+			b, err := json.Marshal(toAPIIssueView(iv))
+			if err != nil {
+				continue
+			}
+			if !bytes.Equal(b, p.lastIssues[key]) {
+				p.lastIssues[key] = b
+				p.Broker.publishRaw(EventIssue, b)
+			}
+			if !iv.HasLatestRun || iv.LatestRun == "" {
+				continue
+			}
+			rv := apiv1.RunView{
+				Name:     iv.LatestRun,
+				Id:       runDirID(iv.LatestRun),
+				Start:    iv.LatestRunStart,
+				Result:   toAPIRunResult(iv.Result),
+				LoopName: lv.Name,
+				IssueNum: int32(iv.Number),
+			}
+			rb, err := json.Marshal(rv)
+			if err != nil {
+				continue
+			}
+			rkey := key + "/" + iv.LatestRun
+			if !bytes.Equal(rb, p.lastRuns[rkey]) {
+				p.lastRuns[rkey] = rb
+				p.Broker.publishRaw(EventRun, rb)
+			}
+		}
+	}
+}

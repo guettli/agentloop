@@ -14,5 +14,153 @@ export type {
 
 import type { components } from "../../../../../frontend/src/lib/api";
 
+// Schema-level aliases used by the SPA pages. Mirrors the OpenAPI schema
+// names so call sites read like the spec they came from.
 export type LoopView = components["schemas"]["LoopView"];
 export type DashboardView = components["schemas"]["DashboardView"];
+export type IssueView = components["schemas"]["IssueView"];
+export type IssueDetail = components["schemas"]["IssueDetail"];
+export type RunView = components["schemas"]["RunView"];
+export type RunDetail = components["schemas"]["RunDetail"];
+export type RunsPage = components["schemas"]["RunsPage"];
+export type RunResult = components["schemas"]["RunResult"];
+export type Transcript = components["schemas"]["Transcript"];
+export type TranscriptEntry = components["schemas"]["TranscriptEntry"];
+export type GlobalLockView = components["schemas"]["GlobalLockView"];
+export type SummaryView = components["schemas"]["SummaryView"];
+export type LoopBadge = components["schemas"]["LoopBadge"];
+export type PendingPasskey = components["schemas"]["PendingPasskey"];
+export type ApprovedPasskey = components["schemas"]["ApprovedPasskey"];
+export type TokenView = components["schemas"]["TokenView"];
+export type TokenCreateRequest = components["schemas"]["TokenCreateRequest"];
+export type TokenCreated = components["schemas"]["TokenCreated"];
+
+// ApiError is thrown by apiFetch on any non-2xx response. `status` carries
+// the HTTP code so callers (and the 401 redirect interceptor) can branch on
+// it; `body` is the parsed `Error` schema when the server sent one,
+// otherwise the raw response text.
+export class ApiError extends Error {
+  status: number;
+  body: string;
+  constructor(status: number, message: string, body: string) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+// onUnauthorized is invoked when an authenticated API call returns 401.
+// The default redirects to #/login from any other route — but never from
+// the login or register pages themselves, since both fire authenticated
+// probes (the navbar's pending-count) on mount and would otherwise enter
+// a no-op redirect cycle every render.
+let onUnauthorized: () => void = () => {
+  if (typeof window === "undefined") return;
+  const here = window.location.hash;
+  if (here === "#/login" || here === "#/register") return;
+  // Hash-based router → swap the fragment so an EventSource that fired the
+  // 401 does not race the navigation.
+  window.location.hash = "#/login";
+};
+
+export function setUnauthorizedHandler(fn: () => void): void {
+  onUnauthorized = fn;
+}
+
+// apiFetch is the single entry point every page uses to call /api/v1. It
+// adds the JSON Accept header, surfaces structured errors via ApiError, and
+// redirects to the login route on 401 so individual pages do not have to
+// repeat that branching. Mutation calls pass `body`; GETs leave it
+// undefined.
+export async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
+      ...(init.headers ?? {}),
+    },
+    ...init,
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+    throw new ApiError(401, "unauthorized", "");
+  }
+  if (!res.ok) {
+    const text = await res.text();
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.error === "string") msg = parsed.error;
+    } catch {
+      /* not JSON — keep the raw text */
+    }
+    throw new ApiError(res.status, msg, text);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const ct = res.headers.get("content-type") ?? "";
+  if (ct.includes("application/json")) {
+    return (await res.json()) as T;
+  }
+  return (await res.text()) as unknown as T;
+}
+
+export const api = {
+  dashboard: () => apiFetch<DashboardView>("/api/v1/dashboard"),
+  lock: () => apiFetch<GlobalLockView>("/api/v1/lock"),
+  loops: () => apiFetch<LoopView[]>("/api/v1/loops"),
+  loopIssues: (loop: string) =>
+    apiFetch<IssueView[]>(
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues`,
+    ),
+  issue: (loop: string, number: number) =>
+    apiFetch<IssueDetail>(
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${number}`,
+    ),
+  issueRuns: (loop: string, number: number, offset: number, limit: number) =>
+    apiFetch<RunsPage>(
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${number}/runs` +
+        `?offset=${offset}&limit=${limit}`,
+    ),
+  run: (loop: string, number: number, run: string) =>
+    apiFetch<RunDetail>(
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${number}/runs/${encodeURIComponent(run)}`,
+    ),
+  runFileURL: (
+    loop: string,
+    number: number,
+    run: string,
+    file: "output.json" | "prompt.txt" | "stderr.log",
+  ) =>
+    `/api/v1/loops/${encodeURIComponent(loop)}/issues/${number}/runs/${encodeURIComponent(run)}/files/${file}`,
+  pendingPasskeys: () =>
+    apiFetch<PendingPasskey[]>("/api/v1/passkeys/pending"),
+  approvedPasskeys: () => apiFetch<ApprovedPasskey[]>("/api/v1/passkeys"),
+  approvePasskey: (username: string) =>
+    apiFetch<ApprovedPasskey>(
+      `/api/v1/passkeys/pending/${encodeURIComponent(username)}/approve`,
+      { method: "POST" },
+    ),
+  rejectPasskey: (username: string) =>
+    apiFetch<void>(
+      `/api/v1/passkeys/pending/${encodeURIComponent(username)}/reject`,
+      { method: "POST" },
+    ),
+  tokens: () => apiFetch<TokenView[]>("/api/v1/tokens"),
+  createToken: (body: TokenCreateRequest) =>
+    apiFetch<TokenCreated>("/api/v1/tokens", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokeToken: (id: string) =>
+    apiFetch<void>(`/api/v1/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  logout: () =>
+    apiFetch<void>("/logout", { method: "POST" }),
+};

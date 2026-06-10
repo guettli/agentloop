@@ -1,0 +1,553 @@
+package webui
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+// apiHandler implements apiv1.ServerInterface against the data + store layer.
+// It only translates between the on-disk types (webui.IssueView,
+// webui.RunDetail, store.User, …) and the spec-conformant apiv1.* shapes —
+// the read logic itself lives in *Data and *store.Store.
+type apiHandler struct{ s *Server }
+
+// mountAPIv1 wires the generated /api/v1/* routes onto the server mux. Each
+// operation is guarded by apiAuth (cookie or Bearer token), and param-parsing
+// errors are surfaced as structured JSON instead of the default plain text.
+func (s *Server) mountAPIv1() {
+	h := &apiHandler{s: s}
+	apiv1.HandlerWithOptions(h, apiv1.StdHTTPServerOptions{
+		BaseRouter:  s.mux,
+		Middlewares: []apiv1.MiddlewareFunc{s.apiAuth},
+		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, err error) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		},
+	})
+}
+
+// apiAuth gates each /api/v1 operation behind a valid principal — either an
+// agentloop_session cookie or an `Authorization: Bearer <token>` issued via
+// `POST /api/v1/tokens`. Unauthenticated requests get a JSON 401 instead of
+// HTML so the SPA / CLI can branch on the response shape. Bearer tokens are
+// additionally scope-checked: an endpoint that declares `bearerAuth: [act]`
+// rejects a read-only token with 403.
+func (s *Server) apiAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.authenticatedPrincipal(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if !p.viaCookie {
+			required, _ := r.Context().Value(apiv1.BearerAuthScopes).([]string)
+			for _, scope := range required {
+				if !p.hasScope(scope) {
+					writeJSONError(w, http.StatusForbidden,
+						fmt.Sprintf("token is missing required scope %q", scope))
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// principal is one authenticated caller — either a browser session (cookie)
+// or an API token (bearer). Cookie sessions carry no scope restriction; token
+// sessions carry the persisted Token.Scopes set.
+type principal struct {
+	username  string
+	viaCookie bool
+	scopes    []string
+}
+
+func (p *principal) hasScope(scope string) bool {
+	for _, s := range p.scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// authenticatedPrincipal resolves the request to a principal, preferring the
+// cookie when both are present. Cookie sessions always satisfy any scope; only
+// bearer tokens are scope-checked.
+func (s *Server) authenticatedPrincipal(r *http.Request) (*principal, bool) {
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		if sess, ok, err := s.cfg.Store.GetSession(c.Value, s.now()); err == nil && ok {
+			return &principal{username: sess.Username, viaCookie: true}, true
+		}
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		raw := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		if tok, ok, err := s.cfg.Store.LookupToken(raw, s.now()); err == nil && ok {
+			return &principal{username: tok.Username, scopes: tok.Scopes}, true
+		}
+	}
+	return nil, false
+}
+
+// authenticatedUser is the legacy username-only shim — used by handlers that
+// only need the caller's name. New code should prefer authenticatedPrincipal
+// so scope information stays on the call path.
+func (s *Server) authenticatedUser(r *http.Request) (string, bool) {
+	p, ok := s.authenticatedPrincipal(r)
+	if !ok {
+		return "", false
+	}
+	return p.username, true
+}
+
+// writeJSON serialises body as JSON with the given status code. Encoding
+// errors are logged via the default handler — the response has already been
+// committed by the time they surface, so there is no useful fallback.
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// writeJSONError emits one of the spec's Error responses — a JSON object with
+// a single "error" key. Used for every non-success status on /api/v1.
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, apiv1.Error{Error: msg})
+}
+
+// GetDashboard returns the summary strip data (per-loop + aggregated).
+func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
+	now := h.s.now()
+	perLoop, total, err := h.s.cfg.Data.Summaries(now)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := apiv1.DashboardView{
+		PerLoop: make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:   toAPISummaryView(total, now),
+	}
+	for name, sv := range perLoop {
+		out.PerLoop[name] = toAPISummaryView(sv, now)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ListLoops returns every configured loop.
+func (h *apiHandler) ListLoops(w http.ResponseWriter, _ *http.Request) {
+	loops, err := h.s.cfg.Data.Loops()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.LoopView, 0, len(loops))
+	for _, lv := range loops {
+		out = append(out, toAPILoopView(lv))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ListLoopIssues returns every issue (NNNN.meta directory) for the loop.
+func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName) {
+	issues, err := h.s.cfg.Data.Issues(loop, h.s.now())
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loop))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.IssueView, 0, len(issues))
+	for _, iv := range issues {
+		out = append(out, toAPIIssueView(iv))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// GetIssue returns one issue's detail plus the first page of runs.
+func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber) {
+	d, err := h.s.cfg.Data.Issue(loop, int(number), h.s.now())
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("issue %d not found in loop %q", number, loop))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runs := make([]apiv1.RunView, 0, len(d.Runs))
+	for _, rv := range d.Runs {
+		runs = append(runs, toAPIRunView(rv))
+	}
+	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
+		Issue:     toAPIIssueView(d.IssueView),
+		Runs:      runs,
+		TotalRuns: int32(d.TotalRuns),
+	})
+}
+
+// ListIssueRuns pages through one issue's runs newest-first.
+func (h *apiHandler) ListIssueRuns(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, params apiv1.ListIssueRunsParams) {
+	offset := 0
+	limit := DefaultRunPageSize
+	if params.Offset != nil {
+		offset = int(*params.Offset)
+	}
+	if params.Limit != nil {
+		limit = int(*params.Limit)
+	}
+	runs, total, err := h.s.cfg.Data.IssueRuns(loop, int(number), offset, limit)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("issue %d not found in loop %q", number, loop))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.RunView, 0, len(runs))
+	for _, rv := range runs {
+		out = append(out, toAPIRunView(rv))
+	}
+	writeJSON(w, http.StatusOK, apiv1.RunsPage{
+		Runs:      out,
+		TotalRuns: int32(total),
+	})
+}
+
+// GetRun returns one run's parsed transcript plus its file presence flags.
+func (h *apiHandler) GetRun(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, run apiv1.RunName) {
+	d, err := h.s.cfg.Data.Run(loop, int(number), run)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("run %q not found", run))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIRunDetail(d))
+}
+
+// GetRunFile streams one whitelisted raw file from a run directory.
+func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, run apiv1.RunName, file apiv1.GetRunFileParamsFile) {
+	b, err := h.s.cfg.Data.RunFile(loop, int(number), run, string(file))
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(b)
+}
+
+// GetGlobalLock returns the state of the global agentloop.lock file.
+func (h *apiHandler) GetGlobalLock(w http.ResponseWriter, _ *http.Request) {
+	gl, err := h.s.cfg.Data.GlobalLock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, apiv1.GlobalLockView{
+		Held:  gl.Held,
+		Live:  gl.Live,
+		Pid:   int32(gl.PID),
+		Match: gl.Match,
+	})
+}
+
+// GetEvents serves the long-lived SSE event stream. Each broker event is
+// framed onto the wire as `id:` / `event:` / `data:` lines per the
+// text/event-stream spec; an empty `:keepalive` comment is emitted every
+// SSEKeepAliveInterval so an idle stream survives reverse-proxy timeouts.
+//
+// The handler exits cleanly when the request context is cancelled — which is
+// what `httptest.NewRecorder`, browser disconnect and `http.Server.Shutdown`
+// all surface — releasing the subscriber slot so the broker map does not
+// leak.
+func (h *apiHandler) GetEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	// Disable buffering on reverse proxies (nginx). Without this the client
+	// only sees events after the proxy buffer fills, which defeats SSE.
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	// Initial comment line proves the stream is open and flushes the headers
+	// so the EventSource readyState transitions to OPEN before the first real
+	// event arrives.
+	_, _ = io.WriteString(w, ": connected\n\n")
+	flusher.Flush()
+
+	sub := h.s.broker.Subscribe()
+	defer h.s.broker.Unsubscribe(sub)
+
+	keepalive := time.NewTicker(SSEKeepAliveInterval)
+	defer keepalive.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-sub.C:
+			if _, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.ID, ev.Name, ev.Data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-keepalive.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+// ListPendingPasskeys returns the passkey registrations awaiting approval.
+func (h *apiHandler) ListPendingPasskeys(w http.ResponseWriter, _ *http.Request) {
+	pending, err := h.s.cfg.Store.ListPending()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.PendingPasskey, 0, len(pending))
+	for _, p := range pending {
+		out = append(out, apiv1.PendingPasskey{
+			Username:    p.User.Name,
+			DisplayName: p.User.DisplayName,
+			CreatedAt:   p.CreatedAt,
+			RemoteAddr:  p.RemoteAddr,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ListApprovedPasskeys returns approved Web UI users.
+func (h *apiHandler) ListApprovedPasskeys(w http.ResponseWriter, _ *http.Request) {
+	users, err := h.s.cfg.Store.ListUsers()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.ApprovedPasskey, 0, len(users))
+	for _, u := range users {
+		out = append(out, toAPIApprovedPasskey(u))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ApprovePendingPasskey promotes a pending registration to an approved user.
+func (h *apiHandler) ApprovePendingPasskey(w http.ResponseWriter, _ *http.Request, username apiv1.Username) {
+	if err := store.ValidateUsername(username); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := h.s.cfg.Store.Approve(username)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no pending registration for %q", username))
+		return
+	}
+	if err != nil {
+		// Store.Approve returns a generic error when the username already
+		// belongs to an approved user — map that to 409 per the spec; anything
+		// else is internal (read/write failure on the on-disk store).
+		if strings.Contains(err.Error(), "already exists") {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIApprovedPasskey(u))
+}
+
+// RejectPendingPasskey deletes a pending registration. The signed-in
+// operator cannot reject themselves — the rule guards a fresh second-device
+// registration from being torn down by mistake (or by a hand-crafted request).
+func (h *apiHandler) RejectPendingPasskey(w http.ResponseWriter, r *http.Request, username apiv1.Username) {
+	if err := store.ValidateUsername(username); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	self, _ := h.authenticatedUser(r)
+	if username == self {
+		writeJSONError(w, http.StatusForbidden, "cannot reject your own registration")
+		return
+	}
+	if err := h.s.cfg.Store.RejectPending(username); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no pending registration for %q", username))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// authenticatedUser is a tiny shim used by handlers that need the caller's
+// username after apiAuth has already validated the session. Going through the
+// server keeps the cookie-or-Bearer logic in one place.
+func (h *apiHandler) authenticatedUser(r *http.Request) (string, bool) {
+	return h.s.authenticatedUser(r)
+}
+
+// Conversion helpers from the on-disk webui types onto the apiv1.* shapes.
+// The width changes (int → int32, time.Duration → seconds) are forced by the
+// OpenAPI integer/format declarations; nil-vs-empty-slice normalisation is
+// forced by JSON marshalling (a required array must encode as `[]`, never
+// `null`).
+
+func toAPILoopView(v LoopView) apiv1.LoopView {
+	prompts := v.Prompts
+	if prompts == nil {
+		prompts = []string{}
+	}
+	return apiv1.LoopView{
+		Name:    v.Name,
+		RepoURL: v.RepoURL,
+		Prompts: prompts,
+	}
+}
+
+func toAPIIssueView(v IssueView) apiv1.IssueView {
+	return apiv1.IssueView{
+		Number:                 int32(v.Number),
+		Prompt:                 v.Prompt,
+		HasLock:                v.HasLock,
+		LockLive:               v.LockLive,
+		LockPID:                int32(v.LockPID),
+		LockMatch:              v.LockMatch,
+		LatestRun:              v.LatestRun,
+		LatestRunStart:         v.LatestRunStart,
+		HasLatestRun:           v.HasLatestRun,
+		Result:                 toAPIRunResult(v.Result),
+		RateLimitCount:         int32(v.RateLimitCount),
+		RateLimitMax:           int32(v.RateLimitMax),
+		RateLimitWindowSeconds: int64(v.RateLimitWindow / time.Second),
+		IssueURL:               v.IssueURL,
+		PlanPRNumber:           int32(v.PlanPRNumber),
+		PlanPRURL:              v.PlanPRURL,
+		CodePRNumber:           int32(v.CodePRNumber),
+		CodePRURL:              v.CodePRURL,
+		HasSession:             v.HasSession,
+	}
+}
+
+func toAPIRunResult(r *agent.Result) *apiv1.RunResult {
+	if r == nil {
+		return nil
+	}
+	return &apiv1.RunResult{
+		Success:      r.Success,
+		StopReason:   r.StopReason,
+		ErrorMessage: r.ErrorMessage,
+		ErrorKind:    r.ErrorKind,
+		Text:         r.Text,
+		Route:        r.Route,
+		Crashed:      r.Crashed,
+		InputTokens:  int32(r.InputTokens),
+		OutputTokens: int32(r.OutputTokens),
+	}
+}
+
+func toAPIRunView(v RunView) apiv1.RunView {
+	return apiv1.RunView{
+		Name:     v.Name,
+		Id:       v.ID,
+		Start:    v.Start,
+		Result:   toAPIRunResult(v.Result),
+		LoopName: v.LoopName,
+		IssueNum: int32(v.IssueNum),
+		Expanded: v.Expanded,
+	}
+}
+
+func toAPIRunDetail(d *RunDetail) apiv1.RunDetail {
+	return apiv1.RunDetail{
+		LoopName:   d.LoopName,
+		IssueNum:   int32(d.IssueNum),
+		Name:       d.Name,
+		Start:      d.Start,
+		Result:     toAPIRunResult(d.Result),
+		Transcript: toAPITranscript(d.Transcript),
+		HasOutput:  d.HasOutput,
+		HasPrompt:  d.HasPrompt,
+		HasStderr:  d.HasStderr,
+	}
+}
+
+func toAPITranscript(t agent.Transcript) apiv1.Transcript {
+	entries := make([]apiv1.TranscriptEntry, 0, len(t.Entries))
+	for _, e := range t.Entries {
+		entries = append(entries, apiv1.TranscriptEntry{
+			Kind:   apiv1.TranscriptEntryKind(e.Kind),
+			Text:   e.Text,
+			Tool:   e.Tool,
+			Status: e.Status,
+			ToolID: e.ToolID,
+			Title:  e.Title,
+			Input:  e.Input,
+			Output: e.Output,
+		})
+	}
+	return apiv1.Transcript{
+		Entries:      entries,
+		InputTokens:  int32(t.InputTokens),
+		OutputTokens: int32(t.OutputTokens),
+		StopReason:   t.StopReason,
+		ErrorMessage: t.ErrorMessage,
+		ErrorKind:    t.ErrorKind,
+		Success:      t.Success,
+		Truncated:    t.Truncated,
+		BytesRead:    int64(t.BytesRead),
+	}
+}
+
+func toAPISummaryView(s SummaryView, now time.Time) apiv1.SummaryView {
+	badge := s.Badge(now)
+	return apiv1.SummaryView{
+		Total:          int32(s.Total),
+		Running:        int32(s.Running),
+		StaleLocks:     int32(s.StaleLocks),
+		AwaitingCI:     int32(s.AwaitingCI),
+		Failed24h:      int32(s.Failed24h),
+		Done:           int32(s.Done),
+		LatestRunStart: s.LatestRunStart,
+		Health:         apiv1.SummaryViewHealth(s.Health()),
+		Badge: apiv1.LoopBadge{
+			Kind:  apiv1.LoopBadgeKind(badge.Kind),
+			Count: int32(badge.Count),
+		},
+	}
+}
+
+func toAPIApprovedPasskey(u *store.User) apiv1.ApprovedPasskey {
+	return apiv1.ApprovedPasskey{
+		Username:        u.Name,
+		DisplayName:     u.DisplayName,
+		CreatedAt:       u.CreatedAt,
+		CredentialCount: int32(len(u.Credentials)),
+	}
+}
