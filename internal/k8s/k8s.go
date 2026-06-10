@@ -4,11 +4,17 @@
 // batch/v1.Job dispatcher (so each per-issue agent runs in its own worker pod
 // instead of inside the leader's process tree).
 //
-// We talk to the API server directly over HTTPS to keep agentloop dependency-
-// light: the binary already vendors a forge SDK and a notification SDK, and
-// pulling in k8s.io/client-go would inflate the image and the dependency tree
-// considerably for the handful of REST calls we make. The two resources we
-// actually use (Lease, Job) are stable APIs with simple JSON shapes.
+// The in-cluster leader talks to the API server directly over HTTPS — the
+// service-account token, a Lease and a Job are simple, stable JSON shapes and
+// hand-rolling them keeps the leader image small and the dependency tree
+// shallow. The out-of-cluster operator CLI is different: it must load
+// arbitrary user kubeconfigs, including EKS/GKE/AKS configs that authenticate
+// via an exec credential plugin or OIDC. Reimplementing that auth surface is
+// error-prone, so for kubeconfig parsing only we use k8s.io/client-go's
+// tools/clientcmd + rest (see NewClientFromKubeconfig) — the resulting
+// rest.Transport handles exec-plugin/OIDC credential refresh transparently.
+// The heavier client-go tiers (typed clientset, remotecommand, SPDY) are
+// deliberately still avoided: our REST calls do not need them.
 //
 // Detection (InCluster) keys off KUBERNETES_SERVICE_HOST: the kubelet always
 // injects it into every Pod's environment. agentloop is Kubernetes-only, so
@@ -180,6 +186,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	// Token is empty on a kubeconfig-loaded Client (the rest.Transport handles
+	// auth on the way out, including exec-plugin/OIDC refresh). Adding a Bearer
+	// header here on top of the transport's would race the two auth mechanisms
+	// against each other, so skip it when the in-cluster bearer token is unset.
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
