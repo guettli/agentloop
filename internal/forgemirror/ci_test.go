@@ -42,8 +42,8 @@ func TestSchemaV2MigratesCITable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if v != 2 {
-		t.Fatalf("schema version = %d, want 2", v)
+	if v != currentSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", v, currentSchemaVersion)
 	}
 	var name string
 	if err := m.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='ci_status'`).Scan(&name); err != nil {

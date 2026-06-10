@@ -14,10 +14,14 @@ import (
 // CachedClient read path).
 func (m *Mirror) MarkDirty(key ResourceKey) error {
 	now := rfc3339(m.now())
+	// dirty_at stays the debounce anchor (DO NOTHING would lose a re-mark that
+	// lands while the Reconciler is mid-GET), so on conflict we bump seq instead
+	// of touching dirty_at. clearDirty only deletes when seq is unchanged, so a
+	// re-mark during a fetch keeps the key queued.
 	_, err := m.db.Exec(`
-		INSERT INTO dirty_queue (resource_key, dirty_at, attempts)
-		VALUES (?, ?, 0)
-		ON CONFLICT(resource_key) DO NOTHING`, key.String(), now)
+		INSERT INTO dirty_queue (resource_key, dirty_at, attempts, seq)
+		VALUES (?, ?, 0, 0)
+		ON CONFLICT(resource_key) DO UPDATE SET seq = seq + 1`, key.String(), now)
 	if err != nil {
 		return fmt.Errorf("forgemirror: mark dirty %s: %w", key, err)
 	}
@@ -25,10 +29,12 @@ func (m *Mirror) MarkDirty(key ResourceKey) error {
 	return nil
 }
 
-// dueItem is one row selected from the dirty queue for reconciliation.
+// dueItem is one row selected from the dirty queue for reconciliation. seq is
+// captured so the clear after a successful GET can detect a concurrent re-mark.
 type dueItem struct {
 	key      ResourceKey
 	attempts int
+	seq      int64
 }
 
 // dueKeys returns the dirty rows whose debounce/backoff window has elapsed
@@ -40,10 +46,10 @@ func (m *Mirror) dueKeys(debounce time.Duration, ignoreDebounce bool) ([]dueItem
 		err  error
 	)
 	if ignoreDebounce {
-		rows, err = m.db.Query(`SELECT resource_key, attempts FROM dirty_queue ORDER BY dirty_at`)
+		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue ORDER BY dirty_at`)
 	} else {
 		cutoff := rfc3339(m.now().Add(-debounce))
-		rows, err = m.db.Query(`SELECT resource_key, attempts FROM dirty_queue WHERE dirty_at <= ? ORDER BY dirty_at`, cutoff)
+		rows, err = m.db.Query(`SELECT resource_key, attempts, seq FROM dirty_queue WHERE dirty_at <= ? ORDER BY dirty_at`, cutoff)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: select due keys: %w", err)
@@ -54,18 +60,23 @@ func (m *Mirror) dueKeys(debounce time.Duration, ignoreDebounce bool) ([]dueItem
 		var (
 			k        string
 			attempts int
+			seq      int64
 		)
-		if err := rows.Scan(&k, &attempts); err != nil {
+		if err := rows.Scan(&k, &attempts, &seq); err != nil {
 			return nil, fmt.Errorf("forgemirror: scan due key: %w", err)
 		}
-		out = append(out, dueItem{key: ResourceKey(k), attempts: attempts})
+		out = append(out, dueItem{key: ResourceKey(k), attempts: attempts, seq: seq})
 	}
 	return out, rows.Err()
 }
 
-// clearDirty deletes a successfully reconciled key from the queue.
-func (m *Mirror) clearDirty(key ResourceKey) error {
-	if _, err := m.db.Exec(`DELETE FROM dirty_queue WHERE resource_key=?`, key.String()); err != nil {
+// clearDirty deletes a successfully reconciled key from the queue, but only if
+// its seq still matches the value captured when it was selected. A concurrent
+// MarkDirty (e.g. a webhook landing during the GET) bumps seq, so the delete
+// matches nothing and the key stays queued for another reconcile — no
+// invalidation is lost.
+func (m *Mirror) clearDirty(key ResourceKey, seq int64) error {
+	if _, err := m.db.Exec(`DELETE FROM dirty_queue WHERE resource_key=? AND seq=?`, key.String(), seq); err != nil {
 		return fmt.Errorf("forgemirror: clear dirty %s: %w", key, err)
 	}
 	return nil

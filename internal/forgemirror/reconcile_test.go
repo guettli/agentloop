@@ -214,6 +214,44 @@ func TestReconcilerEmitsMetrics(t *testing.T) {
 	}
 }
 
+// TestClearDirtySeqGuard reproduces the lost-invalidation race deterministically:
+// a key selected for reconcile (seq captured) is re-marked before the clear, so
+// the seq-guarded clear must NOT delete it — the new change stays queued.
+func TestClearDirtySeqGuard(t *testing.T) {
+	m, _ := testMirror(t)
+	key := IssueKey(1)
+	if err := m.MarkDirty(key); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+	// The Reconciler selects the row, capturing seq.
+	due, err := m.dueKeys(0, true)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("dueKeys: %v (%d items)", err, len(due))
+	}
+	selected := due[0]
+
+	// A webhook re-marks the same key while the (hypothetical) GET is in flight.
+	if err := m.MarkDirty(key); err != nil {
+		t.Fatalf("re-MarkDirty: %v", err)
+	}
+
+	// Clearing with the stale seq must be a no-op: the re-mark bumped seq.
+	if err := m.clearDirty(selected.key, selected.seq); err != nil {
+		t.Fatalf("clearDirty: %v", err)
+	}
+	if d, _ := m.DirtyDepth(); d != 1 {
+		t.Fatalf("re-marked key was lost (depth %d, want 1)", d)
+	}
+	// Clearing with the current seq does delete it.
+	due, _ = m.dueKeys(0, true)
+	if err := m.clearDirty(due[0].key, due[0].seq); err != nil {
+		t.Fatalf("clearDirty current: %v", err)
+	}
+	if d, _ := m.DirtyDepth(); d != 0 {
+		t.Fatalf("current-seq clear did not delete (depth %d)", d)
+	}
+}
+
 func TestReconcilerLabelEventsUnsupported(t *testing.T) {
 	m := liveMirror(t)
 	f := &fakeFetcher{labelUnsupp: true}

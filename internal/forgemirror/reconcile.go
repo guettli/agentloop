@@ -150,7 +150,7 @@ func (r *Reconciler) reconcileOne(ctx context.Context, it dueItem) {
 		return
 	}
 	r.m.recordReconcile("ok")
-	if err := r.m.clearDirty(it.key); err != nil {
+	if err := r.m.clearDirty(it.key, it.seq); err != nil {
 		log.Printf("forgemirror: clearDirty %s: %v", it.key, err)
 		return
 	}

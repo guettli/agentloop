@@ -13,14 +13,14 @@ import (
 // to version N. They are applied in ascending order inside a single
 // transaction at Open time.
 //
-//go:embed schema_v1.sql schema_v2.sql
+//go:embed schema_v1.sql schema_v2.sql schema_v3.sql
 var schemaFS embed.FS
 
 // currentSchemaVersion is the schema version this binary expects. A database
 // file whose meta_schema.version is higher than this is a fatal error: the
 // binary is older than the file and must not run migrations it does not
 // understand (no downgrades).
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // migrate brings db up to currentSchemaVersion. It reads the stored version
 // from meta_schema (treating a missing table as version 0), then applies every
