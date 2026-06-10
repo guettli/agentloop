@@ -121,11 +121,51 @@ func newLoopState() *loopState {
 type Registry struct {
 	mu    sync.Mutex
 	loops map[string]*loopState
+
+	// forge holds the event-driven forgemirror counters, keyed by the rendered
+	// series suffix (metric name + sorted labels). Unlike the per-tick loop
+	// counters these are incremented continuously by the Reconciler / mirror,
+	// not folded in from a tick Snapshot.
+	forge map[string]uint64
 }
 
 // NewRegistry returns a fresh Registry.
 func NewRegistry() *Registry {
-	return &Registry{loops: make(map[string]*loopState)}
+	return &Registry{loops: make(map[string]*loopState), forge: make(map[string]uint64)}
+}
+
+// forgemirror counter metric names.
+const (
+	forgeReconcileMetric   = "forgemirror_reconcile_total"
+	forgeDirtyMarkedMetric = "forgemirror_dirty_marked_total"
+	forgeResyncMetric      = "forgemirror_resync_total"
+)
+
+// IncForgeReconcile counts one Reconciler GET outcome ("ok" | "error").
+func (r *Registry) IncForgeReconcile(result string) {
+	r.incForge(forgeReconcileMetric + `{result=` + quoteLabel(result) + `}`)
+}
+
+// IncForgeDirtyMarked counts one resource marked dirty.
+func (r *Registry) IncForgeDirtyMarked() {
+	r.incForge(forgeDirtyMarkedMetric + `{}`)
+}
+
+// IncForgeResync counts one ResyncLists run by trigger ("startup" | "periodic").
+func (r *Registry) IncForgeResync(trigger string) {
+	r.incForge(forgeResyncMetric + `{trigger=` + quoteLabel(trigger) + `}`)
+}
+
+func (r *Registry) incForge(series string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.forge == nil {
+		r.forge = make(map[string]uint64)
+	}
+	r.forge[series]++
+	r.mu.Unlock()
 }
 
 // RecordTick adds one tick's deltas to the cumulative counters for loopName.
@@ -273,6 +313,8 @@ func (r *Registry) Render(w io.Writer) error {
 		fmt.Fprintf(&b, "agentloop_tick_last_finish_timestamp_seconds{loop=%s} %d\n", quoteLabel(s.Loop), ts)
 	}
 
+	r.renderForge(&b)
+
 	bi := buildinfo.Get()
 	b.WriteString("# HELP agentloop_build_info Build metadata of the running agentloop binary.\n")
 	b.WriteString("# TYPE agentloop_build_info gauge\n")
@@ -293,6 +335,44 @@ func (r *Registry) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_ = r.Render(w)
 	})
+}
+
+// forgeHelp maps each forgemirror metric name to its HELP text.
+var forgeHelp = map[string]string{
+	forgeReconcileMetric:   "Total Reconciler GETs by result (ok|error).",
+	forgeDirtyMarkedMetric: "Total resources marked dirty (webhook + loop-driven hints).",
+	forgeResyncMetric:      "Total ResyncLists runs by trigger (startup|periodic).",
+}
+
+// renderForge writes the forgemirror counters in stable order: grouped by
+// metric name (with one HELP/TYPE header each), series sorted alphabetically.
+func (r *Registry) renderForge(b *strings.Builder) {
+	r.mu.Lock()
+	series := make([]string, 0, len(r.forge))
+	vals := make(map[string]uint64, len(r.forge))
+	for k, v := range r.forge {
+		series = append(series, k)
+		vals[k] = v
+	}
+	r.mu.Unlock()
+	if len(series) == 0 {
+		return
+	}
+	sort.Strings(series)
+
+	emittedHeader := map[string]bool{}
+	for _, s := range series {
+		name := s
+		if i := strings.IndexByte(s, '{'); i >= 0 {
+			name = s[:i]
+		}
+		if !emittedHeader[name] {
+			fmt.Fprintf(b, "# HELP %s %s\n", name, forgeHelp[name])
+			fmt.Fprintf(b, "# TYPE %s counter\n", name)
+			emittedHeader[name] = true
+		}
+		fmt.Fprintf(b, "%s %d\n", s, vals[s])
+	}
 }
 
 // quoteLabel renders a Prometheus label value: enclosed in double quotes with

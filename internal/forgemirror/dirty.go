@@ -21,6 +21,7 @@ func (m *Mirror) MarkDirty(key ResourceKey) error {
 	if err != nil {
 		return fmt.Errorf("forgemirror: mark dirty %s: %w", key, err)
 	}
+	m.recordDirtyMarked()
 	return nil
 }
 

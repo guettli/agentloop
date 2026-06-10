@@ -12,8 +12,18 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/forgemirror"
 	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/tracker"
 )
+
+// forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
+// mirror/Reconciler can emit counters without importing internal/metrics. A nil
+// registry makes every method a no-op (the Inc* methods are nil-tolerant).
+type forgeMetrics struct{ reg *metrics.Registry }
+
+func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(result) }
+func (f forgeMetrics) DirtyMarked()                   { f.reg.IncForgeDirtyMarked() }
+func (f forgeMetrics) Resynced(trigger string)        { f.reg.IncForgeResync(trigger) }
 
 // mirrorRegistry owns the per-loop forgemirror.Mirror + Reconciler for the
 // daemon's process lifetime. The scheduler builds a fresh Runner (and so would
@@ -24,6 +34,7 @@ type mirrorRegistry struct {
 	ctx     context.Context // daemon lifetime; Reconcilers stop when it cancels
 	dataDir string
 	recCfg  forgemirror.ReconcilerConfig
+	metrics forgeMetrics
 
 	mu    sync.Mutex
 	loops map[string]*loopMirror
@@ -39,10 +50,11 @@ type loopMirror struct {
 	cached      *tracker.CachedClient // nil in passthrough
 }
 
-func newMirrorRegistry(ctx context.Context, dataDir string) *mirrorRegistry {
+func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registry) *mirrorRegistry {
 	return &mirrorRegistry{
 		ctx:     ctx,
 		dataDir: dataDir,
+		metrics: forgeMetrics{reg: reg},
 		loops:   map[string]*loopMirror{},
 	}
 }
@@ -70,6 +82,7 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 	if lm.cached != nil {
 		lm.coldOnce.Do(func() {
 			stats, err := lm.mirror.ColdSync(ctx, lm.cached, lm.issueLabels, lm.prLabels)
+			r.metrics.Resynced("startup")
 			if err != nil {
 				log.Printf("forgemirror: loop %s ColdSync: %v", l.Name, err)
 			} else {
@@ -94,6 +107,7 @@ func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirro
 		log.Printf("forgemirror: loop %s DB unreadable (%v); falling back to passthrough. Delete %s to force a fresh ColdSync.", l.Name, err, path)
 		return &loopMirror{tr: under}
 	}
+	m.AttachMetrics(r.metrics)
 	cached := tracker.NewCachedClient(under, m)
 	rec := forgemirror.NewReconciler(m, cached, r.recCfg)
 	go rec.Run(r.ctx)
@@ -173,6 +187,7 @@ func (r *mirrorRegistry) resyncAll(ctx context.Context) {
 			case <-time.After(resyncJitter(name)):
 			}
 			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
+			r.metrics.Resynced("periodic")
 			if err != nil {
 				log.Printf("forgemirror: loop %s hourly resync: %v", name, err)
 				return

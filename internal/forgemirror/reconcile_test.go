@@ -182,6 +182,38 @@ func TestReconcilerStartupDrain(t *testing.T) {
 	waitFor(t, func() bool { d, _ := m.DirtyDepth(); return d == 0 })
 }
 
+type countingMetrics struct {
+	ok, errs, dirty int32
+}
+
+func (c *countingMetrics) ReconcileResult(result string) {
+	if result == "ok" {
+		atomic.AddInt32(&c.ok, 1)
+	} else {
+		atomic.AddInt32(&c.errs, 1)
+	}
+}
+func (c *countingMetrics) DirtyMarked()      { atomic.AddInt32(&c.dirty, 1) }
+func (c *countingMetrics) Resynced(_ string) {}
+
+func TestReconcilerEmitsMetrics(t *testing.T) {
+	m := liveMirror(t)
+	mm := &countingMetrics{}
+	m.AttachMetrics(mm)
+	r := NewReconciler(m, &fakeFetcher{}, fastConfig())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	if err := m.MarkDirty(IssueKey(1)); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+	waitFor(t, func() bool { return atomic.LoadInt32(&mm.ok) >= 1 })
+	if atomic.LoadInt32(&mm.dirty) < 1 {
+		t.Fatal("DirtyMarked not recorded")
+	}
+}
+
 func TestReconcilerLabelEventsUnsupported(t *testing.T) {
 	m := liveMirror(t)
 	f := &fakeFetcher{labelUnsupp: true}

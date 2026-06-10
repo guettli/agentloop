@@ -140,12 +140,14 @@ func (r *Reconciler) reconcileOne(ctx context.Context, it dueItem) {
 		if ctx.Err() != nil {
 			return
 		}
+		r.m.recordReconcile("error")
 		backoff := r.backoff(it.attempts)
 		if ferr := r.m.failDirty(it.key, it.attempts, err, backoff); ferr != nil {
 			log.Printf("forgemirror: failDirty %s: %v", it.key, ferr)
 		}
 		return
 	}
+	r.m.recordReconcile("ok")
 	if err := r.m.clearDirty(it.key); err != nil {
 		log.Printf("forgemirror: clearDirty %s: %v", it.key, err)
 		return

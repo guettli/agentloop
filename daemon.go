@@ -78,7 +78,7 @@ func newDaemonCmd() *cobra.Command {
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
 			// scheduler and marked dirty by the webhook handler. See issue #329.
-			mirrors := newMirrorRegistry(ctx, resolvedData)
+			mirrors := newMirrorRegistry(ctx, resolvedData, reg)
 			defer mirrors.Close()
 
 			// Hourly lost-hint backstop: re-list each loop's watched labels so a
