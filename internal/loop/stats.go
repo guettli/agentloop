@@ -132,6 +132,11 @@ type tickStats struct {
 	// distinguish cluster-side failures from agent-side ones in the
 	// per-tick summary.
 	infraEscalated int
+
+	// planPRsClosed counts stale do-not-merge plan PRs the loop runner
+	// closed this tick because their issue closed or advanced past the
+	// plan stage (see reconcilePlanPRs).
+	planPRsClosed int
 }
 
 func newTickStats() *tickStats {
@@ -159,12 +164,12 @@ func (s *tickStats) log(loopName string) {
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
-			" infra_retried=%d infra_escalated=%d",
+			" infra_retried=%d infra_escalated=%d plan_prs_closed=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
-		s.infraRetried, s.infraEscalated)
+		s.infraRetried, s.infraEscalated, s.planPRsClosed)
 
 	log.Println(b.String())
 }
@@ -203,6 +208,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		WaitingForReview:        s.waitingForReview,
 		InfraRetried:            s.infraRetried,
 		InfraEscalated:          s.infraEscalated,
+		PlanPRsClosed:           s.planPRsClosed,
 		Inputs:                  inputs,
 	}
 }

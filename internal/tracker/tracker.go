@@ -180,6 +180,17 @@ type Tracker interface {
 	// omit, and which Forgejo/Gitea do not reliably honour).
 	CloseIssue(ctx context.Context, number int) error
 
+	// ClosePR closes the pull request without merging. The plan flow
+	// uses it to retire a stale do-not-merge plan PR once its issue has
+	// closed or moved past planning.
+	ClosePR(ctx context.Context, number int) error
+
+	// ListPRsByLabel returns every open PR carrying the named label. The
+	// plan flow uses it to find do-not-merge plan PRs without depending
+	// on per-issue meta lookups, so PRs whose meta has been cleaned up
+	// (or that predate meta-tracking) remain reapable.
+	ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
+
 	// SetPRLabels replaces the PR's full label set with labels. PRs and
 	// issues share the same numbering on GitHub/Forgejo, so the
 	// underlying call is the issue-label API against the PR number. Pass
@@ -640,6 +651,32 @@ func (c *Client) MergePR(ctx context.Context, number int, method string) error {
 
 func (c *Client) CloseIssue(ctx context.Context, number int) error {
 	return c.f.Issues().Close(ctx, c.owner, c.repo, number)
+}
+
+func (c *Client) ClosePR(ctx context.Context, number int) error {
+	return c.f.PullRequests().Close(ctx, c.owner, c.repo, number)
+}
+
+// ListPRsByLabel returns every open PR carrying label. HeadSHA is left empty
+// because the plan-PR reconcile only needs the number and head branch to
+// decide whether to close.
+func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error) {
+	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+		State:  "open",
+		Labels: []string{label},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list PRs by label %q: %w", label, err)
+	}
+	out := make([]PR, 0, len(prs))
+	for _, pr := range prs {
+		out = append(out, PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			HTMLURL: pr.HTMLURL,
+		})
+	}
+	return out, nil
 }
 
 // SetPRLabels replaces the PR's label set. Pull requests are issues on
