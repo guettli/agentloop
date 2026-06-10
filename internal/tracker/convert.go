@@ -71,12 +71,19 @@ func prRowFromDetail(d *PRDetail, headSHA string) forgemirror.PRRow {
 	}
 }
 
-// prDetailFromRow reconstructs the PRDetail the auto-merge flow reads.
+// prDetailFromRow reconstructs the PRDetail the auto-merge flow reads. An empty
+// mergeability (a row seeded by FindPRByBranchPrefix / FetchPRsByLabel before
+// any reconcile computed it) maps to MergeableUnknown — never the empty string,
+// which the auto-merge switch would treat as a hard error.
 func prDetailFromRow(r forgemirror.PRRow) *PRDetail {
+	m := Mergeability(r.Mergeability)
+	if m == "" {
+		m = MergeableUnknown
+	}
 	return &PRDetail{
 		Number:       r.Number,
 		State:        r.State,
-		Mergeability: Mergeability(r.Mergeability),
+		Mergeability: m,
 		Merged:       r.Merged,
 		Head:         r.HeadBranch,
 		Base:         r.BaseBranch,

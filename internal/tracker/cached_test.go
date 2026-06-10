@@ -235,6 +235,24 @@ func TestCachedGetCIStatusPendingNotCached(t *testing.T) {
 	}
 }
 
+func TestCachedGetPREmptyMergeabilityTreatedUnknown(t *testing.T) {
+	c, _, m := cachedTestClient(t)
+	// A row seeded by FindPRByBranchPrefix/FetchPRsByLabel before any reconcile
+	// computed mergeability has "". It must read back as Unknown (not ""), which
+	// the auto-merge switch would otherwise treat as a hard error.
+	_, _ = m.UpsertPR(forgemirror.PRRow{Number: 8, State: "open", Mergeability: ""})
+	d, err := c.GetPR(context.Background(), 8)
+	if err != nil {
+		t.Fatalf("GetPR: %v", err)
+	}
+	if d.Mergeability != MergeableUnknown {
+		t.Fatalf("empty mergeability should map to Unknown, got %q", d.Mergeability)
+	}
+	if dirty, _ := m.IsDirty(forgemirror.PRKey(8)); !dirty {
+		t.Fatal("empty mergeability should mark the PR dirty for a reconcile")
+	}
+}
+
 func TestCachedGetPRMarksDirtyOnUnknownMergeability(t *testing.T) {
 	c, _, m := cachedTestClient(t)
 	_, _ = m.UpsertPR(forgemirror.PRRow{Number: 7, State: "open", Mergeability: string(MergeableUnknown)})

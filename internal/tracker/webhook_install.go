@@ -57,7 +57,9 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 	case forges.GitHub:
 		err = ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsGitHub, "web")
 		return hookScopeHint(err, "the GitHub token needs the 'admin:repo_hook' scope (classic PAT) or 'Webhooks: read & write' repo permission (fine-grained)")
-	case forges.Gitea:
+	case forges.Gitea, forges.Forgejo:
+		// Codeberg is detected as Forgejo (X-Forgejo-Version); it shares Gitea's
+		// /api/v1 hooks API, so handle both the same way.
 		err = ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsGitea, "gitea")
 		return hookScopeHint(err, "the Gitea/Forgejo token's user must be a repo owner/admin and the token needs the 'write:repository' scope")
 	default:

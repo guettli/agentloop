@@ -27,7 +27,7 @@ func (m *Mirror) UpsertPR(row PRRow) (written bool, err error) {
 			base_branch=excluded.base_branch, html_url=excluded.html_url,
 			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
 			fetched_at=excluded.fetched_at, etag=excluded.etag
-		WHERE excluded.updated_at >= prs.updated_at`,
+		WHERE excluded.updated_at > prs.updated_at`,
 		row.Number, row.State, merged, row.Mergeability, row.HeadBranch, row.HeadSHA,
 		row.BaseBranch, row.HTMLURL, marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
 	if err != nil {
