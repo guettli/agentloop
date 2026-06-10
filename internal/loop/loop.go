@@ -97,6 +97,18 @@ type Runner struct {
 	// CI-fix relaunch). nil means clone.SyncBranch — tests inject a no-op.
 	SyncBranch func(ctx context.Context, dir string) error
 
+	// HasUnmergedPaths reports whether dir's working tree currently contains
+	// conflict markers. The CI-fix relaunch consults it to classify a
+	// SyncBranch failure as a real conflict-with-base (route to the
+	// conflict-fix relaunch) versus a transient network error (retry next
+	// tick). nil means clone.HasUnmergedPaths — tests inject canned results.
+	HasUnmergedPaths func(dir string) (bool, error)
+
+	// AbortMerge cleans up a half-finished merge left behind by a failing
+	// SyncBranch, so the resumed agent starts from a clean tree. nil means
+	// clone.AbortMerge — tests inject a no-op.
+	AbortMerge func(ctx context.Context, dir string) error
+
 	// Dispatcher launches the per-issue agent and reports whether previously
 	// launched instances are still alive. It is a hard requirement: agentloop
 	// only ships the Kubernetes JobDispatcher, and callers must wire one in
@@ -166,6 +178,24 @@ func (r *Runner) syncBranch(ctx context.Context, dir string) error {
 		return r.SyncBranch(ctx, dir)
 	}
 	return clone.SyncBranch(ctx, dir)
+}
+
+// hasUnmergedPaths resolves the configured HasUnmergedPaths hook, defaulting
+// to clone.HasUnmergedPaths when none is set.
+func (r *Runner) hasUnmergedPaths(dir string) (bool, error) {
+	if r.HasUnmergedPaths != nil {
+		return r.HasUnmergedPaths(dir)
+	}
+	return clone.HasUnmergedPaths(dir)
+}
+
+// abortMerge resolves the configured AbortMerge hook, defaulting to
+// clone.AbortMerge when none is set.
+func (r *Runner) abortMerge(ctx context.Context, dir string) error {
+	if r.AbortMerge != nil {
+		return r.AbortMerge(ctx, dir)
+	}
+	return clone.AbortMerge(ctx, dir)
 }
 
 // Run executes the loop once: ensure labels exist, then for each prompt finish
@@ -1597,6 +1627,11 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 
 // pollCIGateOne resolves one CI-pending issue:
 //   - no PR yet -> wait until next tick (the agent may still be opening it);
+//   - PR is mergeably-no with base -> resume the agent to merge base in and
+//     resolve, bounded by MaxConflictFixes (so a base-branch advance during
+//     CI does not strand the PR — issue #294);
+//   - PR mergeability is UNKNOWN -> wait, with an eventual nudge after
+//     MaxUnknownMergeabilityPolls to break a wedged forge-side recompute;
 //   - CI pending -> wait, or escalate to NeedSupervisor when the continuous
 //     pending streak has exceeded p.CIPendingTimeout (watchdog);
 //   - CI success -> advance to OutputLabel and full cleanup;
@@ -1615,11 +1650,22 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err := recordCodePR(r.store(issue.Number), pr.Number, pr.HTMLURL); err != nil {
 		return err
 	}
+	st := r.store(issue.Number)
+	// Inspect mergeability before CI status: a PR that conflicts with base
+	// while CI is still pending would otherwise sit until the
+	// CIPendingTimeout watchdog escalates it. Healing the conflict here
+	// unsticks the PR without human intervention (issue #294).
+	handled, err := r.handleCIGateMergeability(ctx, p, issue, pr)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
+	}
 	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
 	}
-	st := r.store(issue.Number)
 	switch status {
 	case tracker.CIStatusPending:
 		return r.handleCIPendingTick(ctx, p, issue, pr)
@@ -1641,6 +1687,95 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
 	}
+}
+
+// handleCIGateMergeability resolves the PR's mergeability against base and,
+// when the PR is definitively in conflict, routes it to the conflict-fix
+// relaunch instead of leaving it in CI-pending (where the watchdog would
+// eventually escalate it). Returns handled=true when the tick is done — the
+// caller must NOT fall through to the CI-status switch.
+//
+//   - MergeableNo -> conflict-fix relaunch (counted against MaxConflictFixes),
+//     ciPendingSinceKey cleared so a healed PR's next CI run starts with a
+//     fresh deadline.
+//   - MergeableUnknown -> wait (counted against MaxUnknownMergeabilityPolls);
+//     once the cap is reached the loop falls through to the MergeableNo
+//     branch to break a wedged forge-side recompute, mirroring the
+//     pollAutoMerge UNKNOWN nudge.
+//   - MergeableYes / unrecognised -> not handled; counter cleared.
+//
+// The GetPR call is the only added forge round trip per CI-gate issue per
+// tick, which matches what pollAutoMerge already does for OutputLabel PRs.
+func (r *Runner) handleCIGateMergeability(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) (bool, error) {
+	detail, err := r.Tracker.GetPR(ctx, pr.Number)
+	if err != nil {
+		// A forge hiccup on GetPR must not block the rest of the tick —
+		// fall through to the CI-status path and try again next tick.
+		return false, nil
+	}
+	st := r.store(issue.Number)
+	switch detail.Mergeability {
+	case tracker.MergeableUnknown:
+		count, err := readCounter(st, unknownMergeabilityCountKey)
+		if err != nil {
+			return false, err
+		}
+		count++
+		if err := st.Set(unknownMergeabilityCountKey, strconv.Itoa(count)); err != nil {
+			return false, err
+		}
+		if p.MaxUnknownMergeabilityPolls <= 0 || count < p.MaxUnknownMergeabilityPolls {
+			return true, nil
+		}
+		// Fall through: treat persistent UNKNOWN as MergeableNo to break
+		// the stall — the agent's merge-base-in push doubles as the
+		// forge-side recompute nudge that would otherwise never fire.
+		fallthrough
+	case tracker.MergeableNo:
+		_ = st.Delete(unknownMergeabilityCountKey)
+		_ = st.Delete(ciPendingSinceKey)
+		until, err := r.getCooldown()
+		if err != nil {
+			return false, err
+		}
+		if r.now().Before(until) {
+			return true, nil // wait, in cooldown
+		}
+		return true, r.relaunchForConflictFix(ctx, p, issue, pr, detail.Base)
+	case tracker.MergeableYes:
+		_ = st.Delete(unknownMergeabilityCountKey)
+		return false, nil
+	default:
+		// Unrecognised / empty mergeability: do nothing, fall through.
+		return false, nil
+	}
+}
+
+// relaunchForConflictFix routes a CI-gate PR with a base-branch conflict
+// (real or stuck-UNKNOWN) to the shared session-relaunch helper with the
+// conflict-fix spec. base is the PR's base branch as the forge reports it
+// (used only for the prompt body), defaulting to "the base branch" when the
+// detail call did not populate it.
+func (r *Runner) relaunchForConflictFix(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR, base string) error {
+	if base == "" {
+		base = "the base branch"
+	}
+	return r.relaunchSession(ctx, p, issue, pr, sessionRelaunchSpec{
+		counterKey:  conflictFixAttemptsKey,
+		budget:      p.MaxConflictFixes,
+		budgetLabel: "conflict-fix",
+		body: fmt.Sprintf(
+			"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
+				"conflict with the base branch, or the forge has been unable to compute mergeability "+
+				"after repeated polls. Merge the base branch INTO your PR branch (do not rebase), "+
+				"resolve any conflicts, commit the merge and push to the same branch with a plain "+
+				"`git push` (no force). The push also forces the forge to recompute mergeability. "+
+				"Exit when the push has landed.",
+			pr.HTMLURL, pr.Head, base),
+		noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict (or stuck UNKNOWN mergeability); resuming acpx session to resolve",
+			pr.Number),
+		statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
+	})
 }
 
 // handleCIPendingTick advances the CI-pending watchdog for one issue parked
@@ -1759,11 +1894,25 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	}
 
 	// Refresh the PR branch before resuming so the CI-fix agent sees any
-	// commits that landed on the base branch while CI was running. A merge
-	// conflict here needs human resolution, so escalate instead of resuming.
+	// commits that landed on the base branch while CI was running. A real
+	// merge conflict here used to escalate to NeedSupervisor; instead route
+	// it to the conflict-fix relaunch so the agent can resolve it itself
+	// (issue #294). A non-conflict error (network/fetch/etc.) leaves the
+	// CI-fix attempt unburned so the next tick can retry.
 	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
-		return r.fail(ctx, issue, fmt.Sprintf(
-			"agentloop: CI failed on PR #%d but syncing the local branch failed: %v", pr.Number, err))
+		unmerged, _ := r.hasUnmergedPaths(r.cloneDir(n))
+		if unmerged {
+			// Clean up the half-merge so the resumed conflict-fix agent
+			// starts from a known state, and leave no dangling tree if the
+			// relaunch can't proceed.
+			_ = r.abortMerge(ctx, r.cloneDir(n))
+			// Hand off to the conflict-fix relaunch. detail.Base is not
+			// available here (relaunchForCIFix has no PRDetail), so let
+			// relaunchForConflictFix fall back to the generic phrasing.
+			return r.relaunchForConflictFix(ctx, p, issue, pr, "")
+		}
+		// Transient — leave attempts/counters alone and retry next tick.
+		return nil
 	}
 
 	runDir, err := st.CreateRun(r.now())
@@ -2267,7 +2416,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			}
 			continue
 		}
-		unmet, err := r.unmetDependencies(ctx, issue)
+		state, err := r.dependencyState(ctx, issue)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
 			continue
@@ -2276,14 +2425,20 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// the issue: writes the block when there are unmet deps, strips it
 		// the tick the last dep closes. Failure to update the body is per-issue
 		// noise — collect it but do not let it gate startOne.
-		if err := r.syncWaitingSection(ctx, issue, unmet); err != nil {
+		if err := r.syncWaitingSection(ctx, issue, state.Unmet); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: waiting section: %w", issue.Number, err))
 		}
-		if len(unmet) > 0 {
+		if len(state.Unmet) > 0 {
 			r.stats.waiting++
 			continue
 		}
-		if err := r.startOne(ctx, p, issue); err != nil {
+		// A non-nil StackParent means a single direct dependency has an open
+		// PR; start this issue stacked on it (issue #293). startOne records
+		// the parent in meta and appends the stack advisory to the agent's
+		// prompt so the agent bases its branch on the parent's branch and
+		// opens its PR against the parent's branch instead of the configured
+		// base.
+		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 		active++
@@ -2378,7 +2533,7 @@ func (r *Runner) infraNextAttempt(n int) (time.Time, bool, error) {
 	return t, true, nil
 }
 
-func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue, stackParent *StackParent) error {
 	n := issue.Number
 
 	if err := r.ensureClone(ctx, n); err != nil {
@@ -2420,6 +2575,18 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	promptText := agent.RenderPrompt(p.Body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
+	// When this issue is starting stacked on an open parent PR (issue #293),
+	// append the stack advisory so the agent knows to base its branch on the
+	// parent's head and to open its PR against the parent's branch. The
+	// parent is also persisted in meta so pollAutoMergeOne can recognise the
+	// PR as stacked even after the body advisory is dropped from the rendered
+	// prompt.
+	if stackParent != nil {
+		promptText += stackAdvisory(stackParent)
+		if err := st.Set(stackParentKey, strconv.Itoa(stackParent.IssueNumber)); err != nil {
+			return err
+		}
+	}
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return err

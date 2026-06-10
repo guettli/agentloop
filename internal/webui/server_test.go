@@ -128,7 +128,8 @@ func TestSPAServesStaticAssets(t *testing.T) {
 
 // TestReservedPrefixesNeverServeSPA pins the prefix list the SPA fallback
 // must never shadow. A stale or scraper URL hitting one of these paths
-// should get a clean 404, not the app shell.
+// must get the matching server-side response (401/404/405 depending on the
+// endpoint and method), never the app shell.
 func TestReservedPrefixesNeverServeSPA(t *testing.T) {
 	s, _ := newTestServer(t)
 	paths := []string{
@@ -143,8 +144,8 @@ func TestReservedPrefixesNeverServeSPA(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, p, nil)
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, req)
-			if w.Code != http.StatusNotFound {
-				t.Errorf("GET %s status %d, want 404", p, w.Code)
+			if w.Code == http.StatusOK {
+				t.Errorf("GET %s status 200, want a server-side error", p)
 			}
 			if body := w.Body.String(); strings.Contains(body, `id="app"`) {
 				t.Errorf("GET %s leaked the SPA shell into a reserved path:\n%s", p, body)

@@ -63,6 +63,7 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(
 		newInitCmd(),
 		newStatusCmd(),
+		newClusterStatusCmd(),
 		newServeCmd(),
 		newPasskeyCmd(),
 		newGitCredentialCmd(),

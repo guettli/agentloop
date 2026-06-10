@@ -12,9 +12,7 @@
 
   // svelte-spa-router uses hash-based routing (#/path), so the Go server only
   // ever has to serve index.html for any non-API URL. The route names mirror
-  // the pages the htmx UI exposed before it was removed in #255; the pages
-  // themselves are stubs for now and will be filled in by follow-up issues
-  // in the #254 SPA-rewrite series.
+  // the pages the htmx UI exposed before it was removed in #255.
   const routes = {
     "/": Dashboard,
     "/login": Login,
@@ -27,15 +25,4 @@
   };
 </script>
 
-<main>
-  <Router {routes} />
-</main>
-
-<style>
-  main {
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    max-width: 64rem;
-    margin: 0 auto;
-    padding: 2rem 1rem;
-  }
-</style>
+<Router {routes} />

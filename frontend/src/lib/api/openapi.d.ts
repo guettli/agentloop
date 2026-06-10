@@ -154,6 +154,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Subscribe to the live-event SSE stream.
+         * @description Long-lived `text/event-stream` response that pushes one `SSEEvent`
+         *     per state change. The discriminator on the SSE `event:` field is
+         *     one of `dashboard`, `issue`, `run` or `lock`; the `data:` field is
+         *     the JSON encoding of the matching payload from
+         *     `#/components/schemas/SSEEvent`.
+         *
+         *     The server emits whenever a poll detects a difference against the
+         *     previous snapshot, plus a periodic `:keepalive` comment line so
+         *     idle connections survive reverse-proxy timeouts. Clients may send
+         *     `Last-Event-ID` on reconnect; the current implementation accepts
+         *     the header but does not replay missed events — clients should
+         *     treat each fresh subscription as a full refresh.
+         */
+        get: operations["getEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/passkeys/pending": {
         parameters: {
             query?: never;
@@ -217,6 +248,51 @@ export interface paths {
         /** Reject (delete) a pending passkey registration. */
         post: operations["rejectPendingPasskey"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List all API tokens.
+         * @description Returns every persisted token, newest-first. The plaintext is never
+         *     echoed — `LookupToken` is the only way to recover the user, and it
+         *     only works with the original plaintext.
+         */
+        get: operations["listTokens"];
+        put?: never;
+        /**
+         * Mint a new API token.
+         * @description Returns the freshly minted token. The `plaintext` field is the only
+         *     time the server reveals the bearer string; the operator must copy
+         *     it now or revoke the token and create another.
+         */
+        post: operations["createToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke (delete) an API token. */
+        delete: operations["revokeToken"];
         options?: never;
         head?: never;
         patch?: never;
@@ -454,11 +530,76 @@ export interface components {
             credentialCount: number;
         };
         /**
-         * @description Envelope for one server-sent event on the future
-         *     `GET /api/v1/events` stream. The stream itself ships in a separate
-         *     issue; the payload schemas are defined here so the contract stays in
-         *     one place and both the Go server and TS client can generate types
-         *     for the events as soon as they land.
+         * @description `read` covers every safe GET on `/api/v1`; `act` is additionally
+         *     required for any mutating endpoint. New tokens always include
+         *     `read`; the operator opts in to `act`.
+         * @enum {string}
+         */
+        TokenScope: "read" | "act";
+        /**
+         * @description Metadata for one persisted API token. The plaintext is never echoed —
+         *     only the hash is stored, and only `TokenCreated` surfaces the
+         *     original bearer string (once, at creation).
+         */
+        TokenView: {
+            /** @description Opaque public identifier; the argument to revoke. */
+            id: string;
+            /** @description Operator who created the token. */
+            username: string;
+            /** @description Operator-typed label (e.g. "ci ingest"). */
+            name: string;
+            scopes: components["schemas"]["TokenScope"][];
+            /** Format: date-time */
+            createdAt: string;
+            /**
+             * Format: date-time
+             * @description Absolute expiry. Omitted (or zero) when the token never expires
+             *     and must be revoked explicitly.
+             */
+            expiresAt?: string;
+            /**
+             * Format: date-time
+             * @description Timestamp of the last successful authentication, updated lazily.
+             *     Omitted when the token has not yet been used.
+             */
+            lastUsedAt?: string;
+        };
+        /** @description Body for `POST /api/v1/tokens`. */
+        TokenCreateRequest: {
+            /** @description Operator-typed label. 1–128 characters. */
+            name: string;
+            /**
+             * @description Requested scopes. `read` is always granted; pass `["act"]` (or
+             *     include "act" alongside "read") to mint a token that can call
+             *     mutating endpoints too.
+             */
+            scopes?: components["schemas"]["TokenScope"][];
+            /**
+             * Format: int64
+             * @description Optional TTL. Zero/omitted means the token never expires; any
+             *     positive value is added to the server clock to derive
+             *     `expiresAt`.
+             */
+            expiresInSeconds?: number;
+        };
+        /**
+         * @description Response body for `POST /api/v1/tokens`. The `plaintext` field is the
+         *     only time the server reveals the bearer string — copy it now or
+         *     revoke the token and create another.
+         */
+        TokenCreated: {
+            token: components["schemas"]["TokenView"];
+            /**
+             * @description The bearer value to send in `Authorization: Bearer <plaintext>`.
+             *     Begins with `agl_`. Not persisted on the server.
+             */
+            plaintext: string;
+        };
+        /**
+         * @description Envelope for one server-sent event on the `GET /api/v1/events`
+         *     stream. `event` matches the SSE `event:` field and discriminates
+         *     the `data:` payload, which is the JSON encoding of the
+         *     corresponding `*View` schema.
          */
         SSEEvent: {
             /**
@@ -472,6 +613,18 @@ export interface components {
     responses: {
         /** @description Missing or invalid session cookie / bearer token. */
         Unauthorized: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description The authenticated principal is missing a required scope (for example a
+         *     read-only bearer token calling an action endpoint).
+         */
+        Forbidden: {
             headers: {
                 [name: string]: unknown;
             };
@@ -712,6 +865,27 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
         };
     };
+    getEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent event stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
     listPendingPasskeys: {
         parameters: {
             query?: never;
@@ -776,6 +950,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             /** @description An approved user with this name already exists. */
             409: {
@@ -808,6 +983,88 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tokens, sorted newest-first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenView"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description The freshly created token plus its one-time plaintext. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenCreated"];
+                };
+            };
+            /** @description Invalid request body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    revokeToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The token's opaque ID. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Token removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };

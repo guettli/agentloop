@@ -8,6 +8,7 @@
 package webui
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -128,6 +129,17 @@ type GlobalLockView struct {
 	Live  bool
 	PID   int
 	Match string
+}
+
+// CooldownView is the parsed contents of a loop's cooldown.json. The file is
+// absent when the loop is not paused; in that case Held is false and the other
+// fields are zero. When Held is true Until carries the wall-clock time at
+// which the loop is allowed to resume — operators read this off the cluster-
+// status command to know whether a quiet loop is paused on an Anthropic-quota
+// cooldown or simply has nothing to do.
+type CooldownView struct {
+	Held  bool      `json:"held"`
+	Until time.Time `json:"until,omitempty"`
 }
 
 // IssuePhase is the bucket an issue falls into for the dashboard summary
@@ -387,6 +399,30 @@ func (d *Data) Loops() ([]LoopView, error) {
 		out = append(out, LoopView{Name: l.Name, RepoURL: l.Config.RepoURL, Prompts: names})
 	}
 	return out, nil
+}
+
+// Cooldown reads the per-loop cooldown.json file. A missing file (the common
+// case) returns CooldownView{Held: false}. A parse error returns it as the
+// caller error so a malformed file is not silently swallowed.
+func (d *Data) Cooldown(loopName string) (CooldownView, error) {
+	path := filepath.Join(d.DataDir, loopName, "cooldown.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return CooldownView{}, nil
+	}
+	if err != nil {
+		return CooldownView{}, err
+	}
+	var cd struct {
+		Until time.Time `json:"until"`
+	}
+	if err := json.Unmarshal(data, &cd); err != nil {
+		return CooldownView{}, err
+	}
+	if cd.Until.IsZero() {
+		return CooldownView{}, nil
+	}
+	return CooldownView{Held: true, Until: cd.Until.UTC()}, nil
 }
 
 // GlobalLock reads the global lock file.
