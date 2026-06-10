@@ -32,9 +32,10 @@ const openPragmas = "?_pragma=journal_mode(wal)&_pragma=foreign_keys(on)&_pragma
 // here do take the database lock, so direct concurrent writers would serialize
 // on it; in normal operation only the Reconciler writes.
 type Mirror struct {
-	db      *sql.DB
-	now     func() time.Time
-	metrics Metrics // nil-tolerant; set via AttachMetrics
+	db         *sql.DB
+	now        func() time.Time
+	metrics    Metrics   // nil-tolerant; set via AttachMetrics
+	lastVacuum time.Time // gates Compact's VACUUM to once per vacuumInterval
 }
 
 // Open opens (creating if needed) the mirror file at path and migrates it to

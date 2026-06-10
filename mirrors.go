@@ -188,6 +188,9 @@ func (r *mirrorRegistry) resyncAll(ctx context.Context) {
 			}
 			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
 			r.metrics.Resynced("periodic")
+			if cerr := lm.mirror.Compact(ctx); cerr != nil {
+				log.Printf("forgemirror: loop %s compact: %v", name, cerr)
+			}
 			if err != nil {
 				log.Printf("forgemirror: loop %s hourly resync: %v", name, err)
 				return
