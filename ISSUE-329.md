@@ -4,6 +4,8 @@
 
 Add a SQLite-backed mirror of the read-only forge state the loop, webhook receiver and Web UI already fetch from GitHub on every tick. The mirror is the new source of truth for read-paths; forge calls become "refresh-on-miss / refresh-on-webhook" instead of "fetch every tick". Mirror lives on the daemon Pod's persistent volume so a restart re-uses cached state.
 
+A webhook is treated as a pure **cache-invalidation hint**: it marks the affected resource dirty and a single reconciler re-fetches it through the forge. Webhook payload bodies are never decoded into mirror rows. This makes the **forge GET the only writer of authoritative state**, so the system has one writer, not two — the consistency model below follows from that choice.
+
 Out of scope: writes to the forge (label moves, comments, merges) stay direct via `internal/tracker` — the mirror only models read state. Branches, commits, code review threads are out of scope (the issue's section E names exactly five tables).
 
 ## Package layout
@@ -22,7 +24,9 @@ internal/forgemirror/
   workflow_runs.go   // UpsertWorkflowRun, ListWorkflowRuns, LatestRunPerWorkflow
   etag.go            // GetETag(resourceKey), SetETag(resourceKey, etag, fetchedAt)
   sync.go            // ResyncIssue(ctx, tracker, n), ResyncPR(...), ColdSync(...)
-  webhook_apply.go   // Apply(ctx, webhook.Event, rawBody) -> dirty resource keys
+  keys.go            // type ResourceKey + constructors: IssueKey(n), PRKey(n), PRCIKey(n), CommentsKey(kind,n)
+  dirty.go           // MarkDirty(key), dirty_queue CRUD, due() selection
+  reconcile.go       // Reconciler goroutine: drain dirty_queue, GET -> UpsertX, fan SSE keys
   testdata/
   *_test.go
 ```
@@ -114,20 +118,44 @@ CREATE TABLE forge_etags (
   etag         TEXT NOT NULL,
   fetched_at   TEXT NOT NULL
 );
+
+CREATE TABLE dirty_queue (
+  -- A webhook marks a resource dirty here; the Reconciler drains it via a forge GET.
+  -- Persisted (not in-memory) so a crash between "marked" and "reconciled" loses nothing.
+  resource_key TEXT PRIMARY KEY,         -- "issues/142", "pulls/77", "pulls/77/ci", "issues/142/comments"
+  dirty_at     TEXT NOT NULL,            -- first mark since last reconcile = the debounce anchor
+  attempts     INTEGER NOT NULL DEFAULT 0,  -- bumped on GET failure, drives exponential backoff
+  last_error   TEXT
+);
+CREATE INDEX dirty_queue_due ON dirty_queue(dirty_at);
 ```
 
 Migrations are sequential numbered files (`schema_v1.sql`, `schema_v2.sql`, …) embedded via `//go:embed`. `Mirror.Open` reads `meta_schema.version`, runs missing steps in a transaction, commits. A schema version newer than the binary is a fatal error (no downgrades).
 
-## Two-writer consistency
+## Single-writer reconciliation
 
-Two paths produce writes: the tick loop (after every forge GET it issues) and the webhook receiver (when it accepts a verified payload). Both go through `Mirror` and serialize on per-row UPSERTs with `updated_at` as a monotonic guard:
+Only one path writes authoritative row state: a **forge GET**. The webhook receiver never decodes payload bodies into rows — it extracts the affected resource key(s) and marks them dirty (see *Wiring into the webhook receiver*). A single per-loop **Reconciler** goroutine owns every mutation of the DB and turns dirty keys into `GET → UpsertX`. This collapses the old two-writer problem: there are no longer two sources of different ages racing to write the same row, so the elaborate `updated_at` merge is no longer the load-bearing mechanism — it survives only as cheap insurance.
 
-- `UpsertIssue`/`UpsertPR` only overwrite when the incoming `updated_at >= existing.updated_at`. Equal timestamps win for the newer `fetched_at` so a fresh full-fetch can correct a stale webhook delta.
-- `ReplaceComments(parentKind, parentNum, slice)` runs a `DELETE … WHERE parent_kind=? AND parent_num=?` + bulk insert inside one transaction. Webhook `issue_comment` (single comment created/edited/deleted) is handled by `UpsertComment` / `DeleteComment` on the single row.
-- `AppendLabelEvent` is idempotent on the `UNIQUE(issue_num, created_at, name, action)` constraint — replaying a webhook is safe.
-- `UpsertWorkflowRun` keys on `(workflow_id, head_sha)` so re-runs supersede earlier attempts in place, matching today's "newest wins per workflow" reduce in `tracker.GetCIStatus`.
+- **One writer.** All mutations — Reconciler refreshes, `CachedClient` miss-fills, the loop's own post-mutation refresh, `ColdSync` — funnel through the Reconciler's inbox channel. Writes are serialized by construction: no write-lock contention, no `BEGIN IMMEDIATE` ceremony for write-vs-write. Multi-row updates (`ReplaceComments`) still run in a single transaction so concurrent **readers** (WebUI, decision-path reads) never observe a torn snapshot. WAL keeps those readers lock-free.
+- **`updated_at` guard, kept as insurance.** A slow in-flight GET can still return a snapshot older than one a later GET already wrote. `UpsertIssue`/`UpsertPR` keep the `incoming.updated_at >= existing.updated_at` check so an out-of-order response can't regress a row — now a one-line safety net rather than the core consistency design.
+- `ReplaceComments(parentKind, parentNum, slice)` does `DELETE … WHERE parent_kind=? AND parent_num=?` + bulk insert in one transaction; it is written only from a comments-list GET, never from a single webhook delta.
+- `AppendLabelEvent` stays idempotent on `UNIQUE(issue_num, created_at, name, action)`, and `UpsertWorkflowRun` keys on `(workflow_id, head_sha)` — both fed only from GET results.
 
-All multi-statement updates run in `BEGIN IMMEDIATE` transactions. SQLite's WAL mode keeps readers concurrent with the single writer.
+### The dirty queue and the Reconciler
+
+`MarkDirty(key)` inserts a `dirty_queue` row, or — if the key is already queued — leaves `dirty_at` untouched so a burst stays anchored to its first event. The Reconciler wakes on a short ticker (~100ms) and processes every row where `now >= dirty_at + debounce` (debounce ≈ 250ms):
+
+1. conditional GET (`If-None-Match` from `forge_etags`); a 304 just promotes `fetched_at`;
+2. `UpsertX` the decoded result (the single write site);
+3. delete the `dirty_queue` row and hand the key to the SSE broker so the dashboard repaints.
+
+A GET failure bumps `attempts`, records `last_error`, and pushes `dirty_at` forward by an exponential backoff — the bit stays set, so reconciliation is **self-healing**: a forge outage delays an update, it never drops one. A burst of N events on one resource collapses to a single GET. Worst-case mirror/dashboard latency for a change is `debounce + ticker + RTT` (~0.4–0.8s) — the agreed trade for deleting all webhook payload parsing.
+
+**Single writer, concurrent GETs.** "One writer" constrains *writes*, not network calls. When many keys come due at once the Reconciler fetches them with bounded concurrency (a small worker pool); only the `UpsertX` write funnels through the inbox channel and is serialized. So a backlog drains at forge-latency-in-parallel, not one RTT at a time, while the single-writer invariant holds.
+
+**Startup drain.** The `dirty_queue` lives on the PV and survives a crash between "marked" and "reconciled". On `Open`, the Reconciler immediately processes any pre-existing rows, skipping the debounce (they are already aged), so a hint accepted just before a restart is not lost. This runs alongside `ColdSync`.
+
+**Typed keys.** A resource key string (`pulls/77/ci`) is referenced in four places — webhook extraction, `dirty_queue`, `forge_etags`, and the read-freshness checks. To keep those from drifting, `keys.go` defines a `ResourceKey` type with constructors (`IssueKey`, `PRKey`, `PRCIKey`, `CommentsKey`); the raw string never appears outside it.
 
 ## Wiring into the tick loop
 
@@ -140,33 +168,37 @@ Freshness rules per read (initial values, tuned via constants in `cached.go`):
 
 | Method | Mirror serve-from-cache condition |
 |---|---|
-| `GetIssue` | row exists; otherwise refresh |
+| `GetIssue` | row exists AND `fetched_at` within `maxRowAge`; otherwise refresh |
 | `ListIssuesByLabel` | always refresh — list shape is hard to invalidate from webhooks reliably; mirror is only a cache for the per-row reads it implies |
-| `GetPR` | row exists AND `mergeability != "unknown"`; otherwise refresh (matches today's "re-poll on unknown" behaviour) |
-| `ListIssueComments` | row of (issue,N) snapshot exists and was fetched within last 60s OR an `issue_comment` webhook has arrived since last refresh that invalidated it; otherwise refresh |
+| `GetPR` | row exists AND `mergeability != "unknown"` AND `fetched_at` within `maxRowAge`; otherwise refresh (matches today's "re-poll on unknown" behaviour) |
+| `ListIssueComments` | snapshot of (issue,N) exists, `issues/N/comments` is **not** in `dirty_queue`, and was fetched within last 60s; otherwise refresh |
 | `ListPRComments` | analogous |
-| `GetCIStatus` | rows for `head_sha` exist AND any incomplete run has been re-fetched within 30s; otherwise refresh |
-| `ListIssueLabelEvents` | row count for issue ≥ 1 AND no `issues:labeled/unlabeled` webhook newer than last refresh; otherwise refresh |
-| `FindPRByBranchPrefix` | scan `prs` table — already authoritative when populated by webhooks; fall back to forge list when no row matches |
+| `GetCIStatus` | rows for `head_sha` exist, `pulls/N/ci` is **not** dirty, AND any incomplete run was re-fetched within 30s; otherwise refresh |
+| `ListIssueLabelEvents` | row count for issue ≥ 1 AND `issues/N` is **not** dirty; otherwise refresh |
+| `FindPRByBranchPrefix` | scan `prs` table — authoritative once the Reconciler has populated it; fall back to forge list when no row matches |
 
-The "snapshot fetched_at" gate is stored per resource in `forge_etags` (re-used as a generic last-refresh ledger, not just ETags). When the underlying forge supports conditional requests (GitHub: `If-None-Match` + ETag), `CachedClient` sends it; a 304 promotes `fetched_at` without re-decoding the body.
+**Lost-webhook backstop (`maxRowAge` = 30min).** Webhooks are at-most-once: a dropped `issues`/`pull_request` delivery would otherwise leave a cached row stale until the next restart's `ColdSync`. Every per-row serve-from-cache condition therefore also requires `fetched_at` within `maxRowAge` (30min). A row past that age is treated as a miss and refreshed even with no webhook activity, so the mirror is self-correcting against dropped hints. `ListIssuesByLabel` already always-refreshes, so set *membership* is never at risk; `maxRowAge` covers per-row field drift. The shorter per-method windows (60s comments, 30s CI) still apply on top — `maxRowAge` is only the outer bound.
+
+Invalidation is otherwise uniform: a key present in `dirty_queue` means "the Reconciler will refresh this within a debounce window," so a cache read for a dirty key falls through to a direct refresh instead of waiting. The "snapshot fetched_at" gate is stored per resource in `forge_etags` (re-used as a generic last-refresh ledger, not just ETags). When the forge supports conditional requests (GitHub: `If-None-Match` + ETag), the GET sends it; a 304 promotes `fetched_at` without re-decoding the body.
+
+Decision-path reads (`GetPR` on unknown mergeability, `GetCIStatus` while runs are pending, the snapshot-diff `ListIssueComments`) never wait on the debounce: they call the Reconciler synchronously for an immediate GET so a label move or merge is never gated on an eventual reconcile.
 
 ## Wiring into the webhook receiver
 
-`internal/webhook` today only classifies and verifies. New helper `forgemirror.Apply(ctx, m *Mirror, ev webhook.Event, body []byte) ([]ResourceKey, error)` is called by the webhook HTTP handler in `internal/webui/webhook.go` (where the verified payload already exists) **before** the existing "wake the tick loop" signal fires. The set of dirty resource keys it returns is forwarded to the existing SSE broker so the dashboard repaints without waiting for a poll.
+`internal/webhook` already classifies and verifies. It gains one small, forge-specific helper, `webhook.ResourceKeys(ev webhook.Event, body []byte) []ResourceKey`, that pulls only the **identity** of what changed out of the verified envelope — issue number, PR number, head SHA — never the full state. The webhook HTTP handler in `internal/webui/webhook.go` calls it, `m.MarkDirty(key)` for each key, then fires the existing "wake the tick loop" signal. No row writes happen on the webhook path; the Reconciler does the GET shortly after.
 
-Mapping (the closed set, matching `webhook.relevantEvents`):
+Key extraction (the closed set, matching `webhook.relevantEvents`):
 
-| Webhook | Mirror action |
+| Webhook | Dirty key(s) |
 |---|---|
-| `issues` (any action) | `UpsertIssue` from payload; on `labeled`/`unlabeled` also `AppendLabelEvent` |
-| `issue_comment` | `UpsertComment` / `DeleteComment` keyed on the comment id in payload |
-| `pull_request` | `UpsertPR`; on `labeled`/`unlabeled` also touch PR labels |
-| `check_run`, `check_suite`, `workflow_run` | `UpsertWorkflowRun` keyed on `(workflow_id, head_sha)` |
-| `status` | legacy path: do not mirror commit statuses in v1; let `GetCIStatus` re-fetch through the client |
-| GitLab `issue`/`merge_request`/`note`/`pipeline` | parsed by separate parsers in `webhook_apply_gitlab.go`; mapped to the same row writes |
+| `issues` (any action) | `issues/{n}` |
+| `issue_comment` | `issues/{n}/comments` (or `pulls/{n}/comments` for a PR comment) |
+| `pull_request` | `pulls/{n}` |
+| `check_run`, `check_suite`, `workflow_run` | `pulls/{n}/ci`, resolved from head SHA / branch in the envelope |
+| `status` | `pulls/{n}/ci` resolved by matching the payload SHA against `prs.head_sha`; if no open PR matches (e.g. a push to a branch with no PR) the hint is dropped — nothing to mirror |
+| GitLab/Gitea `issue`/`merge_request`/`note`/`pipeline` | the same keys — ~10 lines of envelope field access per forge, no per-field state mapping |
 
-Payload parsing is best-effort: a parse failure logs and returns nil so the verified webhook still wakes the loop (failing closed would mean a single schema surprise breaks the whole pipeline). A subsequent forge GET corrects any drift.
+Because the handler reads only identity fields, a payload-shape surprise degrades to "no key found → log and still wake the loop": there is no half-applied row to corrupt, and the next reconcile (or `ColdSync`) is authoritative regardless. This deletes the entire `webhook_apply.go` / `webhook_apply_gitlab.go` field-mapping surface and its golden-payload test corpus — the heaviest, most forge-coupled part of the original plan.
 
 ## Cold-start sync
 
@@ -182,7 +214,7 @@ ColdSync runs serially before `Runner.Process` is allowed to start its first tic
 
 The Web UI currently inspects the on-disk meta dirs and asks `tracker.Tracker` for nothing (it is read-only against the filesystem). The mirror unlocks one new use case: showing forge truth (issue title/body/labels, PR status, comment counts) without an API call.
 
-Phase 2 (separate PR, listed here so the design accommodates it): `internal/webui/data.go` gets an optional `*forgemirror.Mirror` and merges the row data into `IssueView` / per-issue page. The `apiv1` package gets `/api/v1/forge/issues/{n}` and `/api/v1/forge/prs/{n}` endpoints reading directly from the mirror. The SSE broker fans `forgemirror.Apply`'s dirty keys to subscribers as a new `forge` event name.
+Phase 2 (separate PR, listed here so the design accommodates it): `internal/webui/data.go` gets an optional `*forgemirror.Mirror` and merges the row data into `IssueView` / per-issue page. The `apiv1` package gets `/api/v1/forge/issues/{n}` and `/api/v1/forge/prs/{n}` endpoints reading directly from the mirror. The SSE broker fans the Reconciler's drained dirty keys to subscribers as a new `forge` event name.
 
 This PR (#329) only adds the package and wires it behind `CachedClient` and the webhook receiver. The Web UI read-out is a follow-up PR so review surface stays manageable.
 
@@ -193,20 +225,24 @@ This PR (#329) only adds the package and wires it behind `CachedClient` and the 
 - **Cold start back-pressure**: ColdSync paginates with `Per-Page=100` and respects the GitHub `Retry-After` header through the forge library's existing retry layer. For a loop with N=10k issues this is ~100 API calls; the daemon starts processing immediately after these complete (typically <30s for a healthy quota).
 - **DB corruption**: any open/migrate/integrity error logs `forgemirror: DB unreadable, falling back to passthrough` and `CachedClient` swaps in a no-op mirror so the daemon stays up. Operator action: delete `forge.db` to force a fresh ColdSync.
 - **Disk pressure**: comments + label_events grow unboundedly on a busy repo. A background `Mirror.Compact(ctx)` (called from the existing per-loop cleanup tick in `internal/loop/cleanup`) deletes comments older than 90 days for issues whose state is `closed`, plus `VACUUM` once per 7 days.
+- **Webhook storm / reconcile backlog**: because a webhook only marks dirty, a flood can't write-amplify the DB — coalescing caps work at one GET per resource per debounce window. If GETs can't keep up (quota throttle, forge slow), `dirty_queue` simply grows; `dirty_queue_depth` exposes it and the per-key exponential backoff bounds retry pressure. No update is lost — the worst case is staleness, which the decision-path synchronous reconcile still protects against.
 
 ## Telemetry
 
 Add counters to `internal/metrics`:
 
 - `forgemirror_hit_total{kind}` / `forgemirror_miss_total{kind}` — per read method, lets the operator see the cache hit rate.
-- `forgemirror_apply_total{event,result}` — webhook ingest stats; `result` is `ok|parse_error|skip`.
+- `forgemirror_dirty_marked_total{event}` — webhook hints accepted (per webhook event type).
+- `forgemirror_reconcile_total{kind,result}` — Reconciler GETs; `result` is `ok|not_modified|error`.
+- `forgemirror_dirty_queue_depth` — gauge of un-drained `dirty_queue` rows. Together with the reconcile error rate, the health signal for the hint→reconcile path: a rising depth means GETs aren't keeping up (quota throttle or forge slowness).
 - `forgemirror_resync_seconds` — histogram of ColdSync duration per loop.
 
 ## Tests
 
 - `mirror_test.go` — open / migrate / round-trip per table, including the `updated_at` monotonic guard.
-- `webhook_apply_test.go` — table-driven on golden payloads under `testdata/payloads/` (GitHub + GitLab + Gitea); validates row state after each event.
-- `cached_test.go` (new in `internal/tracker/`) — verifies hit-through, miss-then-fetch, and "decision methods always re-fetch" guarantees with a fake tracker.
+- `reconcile_test.go` — `MarkDirty` enqueues; a burst on one key coalesces to a **single** GET after the debounce; a failing GET bumps `attempts` and retries with backoff while leaving the bit set; the `dirty_queue` row survives a `Close`/`Open` cycle and is drained on the next `Open` ignoring the debounce (crash-safety + startup drain).
+- `keys_test.go` (new in `internal/webhook/`) — small fixtures map GitHub/GitLab/Gitea envelopes to the expected resource keys; a malformed envelope yields no key and no panic.
+- `cached_test.go` (new in `internal/tracker/`) — verifies hit-through, miss-then-fetch, dirty-key fall-through, a row past `maxRowAge` refreshing with no webhook (lost-hint backstop), and "decision methods reconcile synchronously" guarantees with a fake tracker.
 - `coldsync_test.go` — N=500 issues pages through a fake tracker; asserts no duplicate UPSERTs and total wall-time bound.
 - Existing `internal/loop/*_test.go` continue to pass with `Runner.Tracker` set to a `CachedClient` over a fake — already proves end-to-end behaviour is unchanged.
 
@@ -216,12 +252,12 @@ Commits, in order (one per PR-style commit per AGENTS.md):
 
 1. `feat(forgemirror): add package skeleton + sqlite open/migrate (v1 schema)`
 2. `feat(forgemirror): issues, prs, comments, label_events, workflow_runs CRUD`
-3. `feat(forgemirror): webhook Apply for GitHub events`
-4. `feat(forgemirror): webhook Apply for GitLab/Gitea events`
+3. `feat(webhook): ResourceKeys identity extraction (GitHub + GitLab/Gitea)`
+4. `feat(forgemirror): dirty_queue + Reconciler (GET-on-dirty, debounce, backoff)`
 5. `feat(forgemirror): ColdSync + per-resource ETag/fetched-at ledger`
 6. `feat(tracker): CachedClient wrapping forge calls with the mirror`
-7. `feat(daemon): wire CachedClient + ColdSync per loop`
-8. `feat(metrics): forgemirror hit/miss/apply counters`
+7. `feat(daemon): wire CachedClient + Reconciler + ColdSync per loop`
+8. `feat(metrics): forgemirror hit/miss/reconcile counters`
 9. `feat(forgemirror): Compact() + 90d retention for closed-issue comments`
 
 Each commit ships with its own tests so the series can land incrementally. No feature flag — the mirror is non-optional once committed; the failure-mode "fallback to passthrough" provides the safety valve.
@@ -231,4 +267,5 @@ Each commit ships with its own tests so the series can land incrementally. No fe
 - Per-loop DB vs one process-wide DB? Picked per-loop here to match the existing per-loop data dir partitioning; flag if you'd prefer one DB and `loop_name` columns.
 - 90-day retention threshold for closed-issue comments — too aggressive? Too lenient?
 - Should `ListIssuesByLabel` ever be served from the mirror? Today the plan is "always refresh"; a fast path keyed on a per-label "last full list time" would be cheap to add but risks subtle staleness.
-- For GitLab/Gitea: should label-event timestamps come from the existing `tracker.ErrLabelTimingUnsupported` fallback, or should the mirror synthesize them from webhook arrival times? The latter would unlock the `resolveMultiLoop` ordering path on non-GitHub forges.
+- Debounce window (≈250ms) and Reconciler ticker (≈100ms): right balance of dashboard freshness vs. GET coalescing? These are single constants in `reconcile.go`, easy to tune from the `forgemirror_reconcile_total` rate once it runs on a busy repo.
+- For GitLab/Gitea: with payloads no longer decoded into rows, label-event timestamps now always come from the forge GET. Is the existing `tracker.ErrLabelTimingUnsupported` fallback enough, or do we still want webhook-arrival times synthesized to unlock the `resolveMultiLoop` ordering path on non-GitHub forges?
