@@ -1271,18 +1271,15 @@ The global lock state is reported once at the top.
 
 ## Web UI: `agentloop serve` + `agentloop passkey`
 
-`agentloop serve` runs a small HTTP server that renders the same view the
-`status` command prints, plus per-issue run details. It is independent of the
-scheduler tick loop: it only reads `loop/` and `loop-data/`, never moves labels.
+`agentloop serve` runs a small HTTP server. As of #255 the server-rendered
+HTML UI has been removed; what remains are the JSON `/auth/*` endpoints used
+by the WebAuthn flow, the `/webhooks/<loop>` receiver, and the `/metrics`
+exposition. A new single-page UI is being built on top of these endpoints
+under #254.
 
 ```
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
 ```
-
-Pages use [Bootstrap](https://getbootstrap.com/) and
-[htmx](https://htmx.org/) loaded from public CDNs (no JS build step). The
-loop view auto-refreshes its issues table every 15 seconds via an htmx
-partial.
 
 ### Authentication: passkeys, approved out-of-band
 
@@ -1290,9 +1287,12 @@ Sign-in uses WebAuthn passkeys (FIDO2). Registration is split across two
 steps to keep an attacker from creating an account just because they can
 reach the server:
 
-1. The user opens `/register`, picks a username, and creates a passkey in
-   their browser. The server stores it under
-   `loop-data/webui/pending/<username>.json` — it cannot log in yet.
+1. The user runs the WebAuthn registration ceremony against
+   `POST /auth/register/begin` and `POST /auth/register/finish`, picks a
+   username and creates a passkey in their browser. The server stores it
+   under `loop-data/webui/pending/<username>.json` — the passkey cannot log
+   in yet. (Until the SPA from #254 lands, this ceremony has no built-in
+   UI; the JSON endpoints can be exercised directly.)
 2. The operator approves the registration on the same machine:
 
    ```
@@ -1301,7 +1301,9 @@ reach the server:
    ```
 
    That moves the record to `loop-data/webui/users/<username>.json`.
-3. The user opens `/login` and signs in with the passkey.
+3. The user signs in via `POST /auth/login/begin` and
+   `POST /auth/login/finish`; the server then sets the
+   `agentloop_session` cookie.
 
 Sub-commands:
 
