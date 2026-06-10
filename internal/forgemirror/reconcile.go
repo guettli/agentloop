@@ -23,8 +23,10 @@ type Fetcher interface {
 	// FetchComments returns the full comment list for a parent (kind "issue"
 	// or "pr").
 	FetchComments(ctx context.Context, kind string, n int) ([]CommentRow, error)
-	// FetchCI returns the head SHA of PR n and the workflow runs for that head.
-	FetchCI(ctx context.Context, prNumber int) (headSHA string, runs []WorkflowRunRow, err error)
+	// FetchCI returns the head SHA, head branch and combined CI verdict
+	// (success|failure|pending) for PR n. An empty headSHA means the PR's head
+	// is not known yet, so there is nothing to cache.
+	FetchCI(ctx context.Context, prNumber int) (headSHA, branch, status string, err error)
 	// FetchLabelEvents returns the label timeline for issue n, or
 	// ErrLabelTimingUnsupported on non-GitHub forges.
 	FetchLabelEvents(ctx context.Context, n int) ([]LabelEventRow, error)
@@ -192,14 +194,14 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 		}
 		return r.m.ReplaceComments("pr", n, comments)
 	case kindPRCI:
-		headSHA, runs, err := r.f.FetchCI(ctx, n)
+		headSHA, branch, status, err := r.f.FetchCI(ctx, n)
 		if err != nil {
 			return err
 		}
 		if headSHA == "" {
-			return nil
+			return nil // PR head not known yet; nothing to cache
 		}
-		return r.m.ReplaceWorkflowRuns(headSHA, runs)
+		return r.m.SetCIStatus(headSHA, branch, status)
 	case kindLabelEvents:
 		events, err := r.f.FetchLabelEvents(ctx, n)
 		if errors.Is(err, ErrLabelTimingUnsupported) {

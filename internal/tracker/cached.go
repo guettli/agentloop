@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -157,10 +158,26 @@ func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, 
 	return out, nil
 }
 
-// GetCIStatus passes through to the live client: CI is sha/branch-keyed and
-// decision-critical, and the mirror keys CI per-PR (questions.md #8).
+// ciCacheTTL bounds how long a terminal CI verdict is served from the mirror
+// before re-fetching live. It is short because a verdict can still change (a CI
+// re-run) and the gate it feeds is decision-critical; pending verdicts are
+// never cached.
+const ciCacheTTL = 30 * time.Second
+
+// GetCIStatus serves a fresh terminal verdict from the mirror; a pending,
+// stale, or missing verdict is fetched live and the result cached. Because CI
+// is volatile and gates merges, the cache window is short and pending always
+// re-fetches — but a busy poll loop on a settled PR is served from the mirror.
 func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (string, error) {
-	return c.under.GetCIStatus(ctx, branch, sha)
+	if status, ok := c.mirror.FreshCIStatus(sha, ciCacheTTL); ok {
+		return status, nil
+	}
+	status, err := c.under.GetCIStatus(ctx, branch, sha)
+	if err != nil {
+		return "", err
+	}
+	_ = c.mirror.SetCIStatus(sha, branch, status)
+	return status, nil
 }
 
 // ListWorkflowRuns passes through to the live client (repo-wide, sha-less).
@@ -302,11 +319,20 @@ func (c *CachedClient) FetchComments(ctx context.Context, kind string, n int) ([
 	return commentRowsFromForge(cs), nil
 }
 
-// FetchCI is dormant: CI mirroring is sha-keyed and not wired (questions.md #8).
-// Returning an empty head SHA makes the Reconciler skip storing, so a PRCI dirty
-// mark drains harmlessly.
-func (c *CachedClient) FetchCI(_ context.Context, _ int) (string, []forgemirror.WorkflowRunRow, error) {
-	return "", nil, nil
+// FetchCI resolves PR n's head branch+SHA from the mirror row and computes the
+// combined CI verdict via the live client, so a check_run/status webhook
+// refreshes the cached verdict. An empty head SHA (PR head not mirrored yet)
+// returns empty so the Reconciler skips caching.
+func (c *CachedClient) FetchCI(ctx context.Context, n int) (headSHA, branch, status string, err error) {
+	row, gerr := c.mirror.GetPR(n)
+	if gerr != nil || row.HeadSHA == "" {
+		return "", "", "", nil
+	}
+	status, err = c.under.GetCIStatus(ctx, row.HeadBranch, row.HeadSHA)
+	if err != nil {
+		return "", "", "", err
+	}
+	return row.HeadSHA, row.HeadBranch, status, nil
 }
 
 func (c *CachedClient) FetchLabelEvents(ctx context.Context, n int) ([]forgemirror.LabelEventRow, error) {

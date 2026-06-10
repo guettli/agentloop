@@ -23,6 +23,9 @@ type countingTracker struct {
 	listByLabelHits int32
 
 	setLabelsCalls int32
+
+	ciStatus string // verdict GetCIStatus returns (default pending)
+	ciCalls  int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -67,6 +70,10 @@ func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comm
 }
 func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) { return nil, nil }
 func (c *countingTracker) GetCIStatus(context.Context, string, string) (string, error) {
+	atomic.AddInt32(&c.ciCalls, 1)
+	if c.ciStatus != "" {
+		return c.ciStatus, nil
+	}
 	return CIStatusPending, nil
 }
 func (c *countingTracker) CreatePR(context.Context, CreatePROpts) (int, string, error) {
@@ -184,6 +191,46 @@ func TestCachedListIssuesByLabelPureMirror(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.listByLabelHits); n != 0 {
 		t.Fatalf("list should be pure-mirror; forge hit %d times", n)
+	}
+}
+
+func TestCachedGetCIStatusCachesTerminalVerdict(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	// First read misses the cache -> hits the forge (pending here), caches it.
+	under.ciStatus = "success"
+	got, err := c.GetCIStatus(context.Background(), "main", "abc")
+	if err != nil {
+		t.Fatalf("GetCIStatus: %v", err)
+	}
+	if got != "success" {
+		t.Fatalf("got %q, want success", got)
+	}
+	if n := atomic.LoadInt32(&under.ciCalls); n != 1 {
+		t.Fatalf("first GetCIStatus should hit forge once, got %d", n)
+	}
+	// Second read within the TTL is served from the mirror (no forge call).
+	if _, err := c.GetCIStatus(context.Background(), "main", "abc"); err != nil {
+		t.Fatalf("GetCIStatus 2: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ciCalls); n != 1 {
+		t.Fatalf("terminal verdict should be served from mirror; forge calls = %d", n)
+	}
+	// Sanity: the verdict is in the mirror.
+	if st, ok := m.FreshCIStatus("abc", ciCacheTTL); !ok || st != "success" {
+		t.Fatalf("verdict not cached: %q ok=%v", st, ok)
+	}
+}
+
+func TestCachedGetCIStatusPendingNotCached(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.ciStatus = "pending"
+	for i := 0; i < 3; i++ {
+		if _, err := c.GetCIStatus(context.Background(), "main", "xyz"); err != nil {
+			t.Fatalf("GetCIStatus: %v", err)
+		}
+	}
+	if n := atomic.LoadInt32(&under.ciCalls); n != 3 {
+		t.Fatalf("pending verdict must re-fetch every time; forge calls = %d, want 3", n)
 	}
 }
 

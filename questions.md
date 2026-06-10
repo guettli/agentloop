@@ -20,6 +20,8 @@ using `tracker.New` directly — they are one-shot and do not benefit from a per
 Open for review: is a registry owned by the daemon command acceptable, or do you want the
 mirror lifecycle expressed differently (e.g. owned by the Runner with explicit Start/Stop)?
 
+--> Has your decision drawbacks?
+
 ## 2. forgemirror metrics don't fit the tick-snapshot `metrics.Registry`
 
 `internal/metrics` is built around a per-tick `Snapshot` of fixed integer fields folded in at
@@ -34,6 +36,8 @@ testable; the daemon passes a Registry-backed adapter.
 
 Open for review: acceptable, or would you prefer the mirror counters live in their own
 exposition path / package?
+
+--> Did you use the prompetheus package for that? Would it be useful?
 
 ## 3. webhook handler → MarkDirty plumbing
 
@@ -63,6 +67,8 @@ type in `forgemirror/keys.go`. Two wrinkles:
   no-match drops the CI hint (nothing to mirror), matching the plan's "if no open PR matches … the
   hint is dropped".
 
+--> Has your decision drawbacks?
+
 ## 5. Conditional requests (ETag / If-None-Match / 304) not wired
 
 The plan's reconcile step 1 is a conditional GET that promotes `fetched_at` on a 304 without
@@ -77,6 +83,8 @@ Correctness is unaffected — the hourly resync / freshness logic only needs `fe
 `forgemirror.Fetcher` interface (implemented by a tracker-backed adapter) so forgemirror does not
 import `internal/tracker`.
 
+--> Has your decision drawbacks?
+
 ## 6. Label-events get their own resource key
 
 The plan's canonical key set is issues/{n}, issues/{n}/comments, pulls/{n}, pulls/{n}/comments,
@@ -90,6 +98,8 @@ MarkDirty's it lazily on a label-events read miss, so issue reconciles stay one 
 timing stays independent and lazy. Minor deviation from the 5-key set; behaviourally matches "lazy
 on first read".
 
+--> Has your decision drawbacks?
+
 ## 7. Reconciler retry timing
 
 dirty_at is the debounce anchor for coalescing a burst (ON CONFLICT DO NOTHING keeps the first
@@ -98,6 +108,8 @@ bumps attempts, records last_error, and sets dirty_at = now + backoff (exponenti
 next due time is ~now+backoff (plus one negligible debounce). The bit stays set, so reconciliation
 is self-healing. **Decision taken:** accept the extra ~debounce on retries as negligible vs. the
 seconds-scale backoff.
+
+--> Has your decision drawbacks?
 
 ## 8. CachedClient read policy — pragmatic deviations from strict "reads never GET"
 
@@ -121,12 +133,16 @@ methods, so the CachedClient uses **mirror-first with populate-on-miss** for poi
   the agent opens its PR from inside a worker Pod, so the daemon's CachedClient never sees that
   write — only a webhook does. The loop must be able to find a just-opened PR, so a miss falls
   through rather than waiting up to a reconcile/resync.
-- `GetCIStatus`, `ListWorkflowRuns`: **pass through to the underlying client (live).** Reason: these
-  are sha/branch-keyed (and decision-critical for the CI gate), but the mirror keys CI per-PR and
-  the forge wrapper does not expose per-sha workflow runs as structured rows. Mirroring CI cleanly
-  needs a tracker.Client extension; until then the CI gate stays live and correct. The workflow_runs
-  table + PRCIKey reconcile path exist but are dormant (FetchCI is a no-op, so CI webhooks drain
-  harmlessly).
+- `GetCIStatus`: **now mirrored as a verdict cache (schema v2 `ci_status` table).** Rather than
+  decomposing into workflow-runs + commit-statuses, the mirror caches the *combined* verdict keyed by
+  head SHA. `GetCIStatus` serves a **terminal** verdict (success|failure) from the cache within a
+  short TTL (`ciCacheTTL`=30s); a **pending** verdict is never cached and always re-fetched live, and
+  a check_run/status webhook → `pulls/{n}/ci` reconcile refreshes the cached verdict via `FetchCI`.
+  This gives a real cache hit for a busy poll loop on a settled PR while keeping the merge gate
+  correct (pending is always live; the TTL bounds a re-run changing a terminal verdict).
+- `ListWorkflowRuns`: **still passes through to the live client.** It is repo-wide and sha-less (used
+  by checkCIWorkflows for failure-issue creation, not the per-PR gate); caching it has little value
+  and a different shape, so it stays live.
 
 Net: the common case (resource already in the mirror) never GETs, write-through keeps
 read-your-writes, and lists are pure-mirror — but point reads populate-on-miss rather than risk a

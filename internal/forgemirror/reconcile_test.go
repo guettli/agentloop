@@ -37,8 +37,8 @@ func (f *fakeFetcher) FetchComments(_ context.Context, _ string, _ int) ([]Comme
 	return []CommentRow{{ID: 1, Body: "c", CreatedAt: time.Unix(1, 0)}}, nil
 }
 
-func (f *fakeFetcher) FetchCI(_ context.Context, _ int) (string, []WorkflowRunRow, error) {
-	return "sha1", []WorkflowRunRow{{WorkflowID: 1, HeadSHA: "sha1", Status: "completed", Conclusion: "success"}}, nil
+func (f *fakeFetcher) FetchCI(_ context.Context, _ int) (string, string, string, error) {
+	return "sha1", "main", CIStatusSuccess, nil
 }
 
 func (f *fakeFetcher) FetchLabelEvents(_ context.Context, n int) ([]LabelEventRow, error) {
