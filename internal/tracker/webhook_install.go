@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -51,12 +52,26 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 
 	switch ftype {
 	case forges.GitHub:
-		return ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsGitHub, "web")
+		err = ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsGitHub, "web")
+		return hookScopeHint(err, "the GitHub token needs the 'admin:repo_hook' scope (classic PAT) or 'Webhooks: read & write' repo permission (fine-grained)")
 	case forges.Gitea:
-		return ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsGitea, "gitea")
+		err = ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsGitea, "gitea")
+		return hookScopeHint(err, "the Gitea/Forgejo token's user must be a repo owner/admin and the token needs the 'write:repository' scope")
 	default:
 		return fmt.Errorf("ensure webhook: forge type %v (%s) not supported for auto-install; configure the hook manually", ftype, domain)
 	}
+}
+
+// hookScopeHint appends a permission hint to a 403/404 hook error, the usual
+// symptom of a token without webhook-admin rights.
+func hookScopeHint(err error, hint string) error {
+	if err == nil {
+		return nil
+	}
+	if msg := err.Error(); strings.Contains(msg, "HTTP 403") || strings.Contains(msg, "HTTP 404") {
+		return fmt.Errorf("%w — likely a permissions problem: %s", err, hint)
+	}
+	return err
 }
 
 func githubAPIBase(domain string) string {
