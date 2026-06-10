@@ -101,6 +101,11 @@ func newDaemonCmd() *cobra.Command {
 			errCh := make(chan error, 1)
 			go func() { errCh <- srv.Serve(ln) }()
 
+			// Drive the SSE /api/v1/events stream: poll the data layer and
+			// publish change events so subscribed clients see updates without
+			// re-polling (closes #138 once the SPA wires the EventSource).
+			go s.RunEventPoller(ctx)
+
 			// Ticker for periodic ticks. With forge webhooks waking the loop
 			// on relevant events, the periodic tick is the long-interval
 			// safety net (covers cooldown expiry, idle-alert window, missed

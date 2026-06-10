@@ -48,7 +48,7 @@ tags:
   - name: tokens
     description: Bearer-token issuance, listing and revocation.
   - name: events
-    description: SSE event payload schemas (the stream itself is defined elsewhere).
+    description: Server-sent live-event stream and its typed payload schemas.
 
 paths:
   /api/v1/dashboard:
@@ -259,6 +259,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GlobalLockView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/events:
+    get:
+      operationId: getEvents
+      tags: [events]
+      summary: Subscribe to the live-event SSE stream.
+      description: |
+        Long-lived `text/event-stream` response that pushes one `SSEEvent`
+        per state change. The discriminator on the SSE `event:` field is
+        one of `dashboard`, `issue`, `run` or `lock`; the `data:` field is
+        the JSON encoding of the matching payload from
+        `#/components/schemas/SSEEvent`.
+
+        The server emits whenever a poll detects a difference against the
+        previous snapshot, plus a periodic `:keepalive` comment line so
+        idle connections survive reverse-proxy timeouts. Clients may send
+        `Last-Event-ID` on reconnect; the current implementation accepts
+        the header but does not replay missed events — clients should
+        treat each fresh subscription as a full refresh.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Server-sent event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Standard `text/event-stream` framing. Each event line set
+                  carries `id`, `event` and `data` fields; see `SSEEvent`
+                  for the parsed payload shape.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -1050,11 +1085,10 @@ components:
     SSEEvent:
       type: object
       description: |
-        Envelope for one server-sent event on the future
-        `GET /api/v1/events` stream. The stream itself ships in a separate
-        issue; the payload schemas are defined here so the contract stays in
-        one place and both the Go server and TS client can generate types
-        for the events as soon as they land.
+        Envelope for one server-sent event on the `GET /api/v1/events`
+        stream. `event` matches the SSE `event:` field and discriminates
+        the `data:` payload, which is the JSON encoding of the
+        corresponding `*View` schema.
       additionalProperties: false
       required: [event, data]
       properties:
