@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/forgemirror"
@@ -116,6 +118,77 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 		return lm.mirror
 	}
 	return nil
+}
+
+// resyncInterval is the hourly lost-hint backstop cadence: re-list every open
+// mirror's watched labels so a dropped webhook (most importantly, discovery of
+// newly-labelled work) self-corrects within an hour rather than waiting for the
+// next daemon restart. See ISSUE-329.md "Hourly resync".
+const resyncInterval = time.Hour
+
+// resyncJitterWindow spreads per-loop resyncs so a multi-loop daemon does not
+// fire every loop's list GETs at the same instant.
+const resyncJitterWindow = 90 * time.Second
+
+// RunResyncLoop drives the hourly ResyncLists backstop until ctx is cancelled.
+// It is meant to run in its own daemon goroutine.
+func (r *mirrorRegistry) RunResyncLoop(ctx context.Context) {
+	t := time.NewTicker(resyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.resyncAll(ctx)
+		}
+	}
+}
+
+// resyncAll re-runs ResyncLists for every open mirror, each on its own
+// hash-derived jitter offset so they do not stampede the forge. Errors are
+// logged, not returned.
+func (r *mirrorRegistry) resyncAll(ctx context.Context) {
+	r.mu.Lock()
+	type job struct {
+		name string
+		lm   *loopMirror
+	}
+	jobs := make([]job, 0, len(r.loops))
+	for name, lm := range r.loops {
+		if lm.cached != nil {
+			jobs = append(jobs, job{name, lm})
+		}
+	}
+	r.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(name string, lm *loopMirror) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(resyncJitter(name)):
+			}
+			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
+			if err != nil {
+				log.Printf("forgemirror: loop %s hourly resync: %v", name, err)
+				return
+			}
+			log.Printf("forgemirror: loop %s hourly resync re-listed %d issues, %d PRs", name, stats.IssuesSeen, stats.PRsSeen)
+		}(j.name, j.lm)
+	}
+	wg.Wait()
+}
+
+// resyncJitter returns a deterministic per-loop offset in [0, resyncJitterWindow)
+// derived from the loop name.
+func resyncJitter(name string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return time.Duration(h.Sum32()%uint32(resyncJitterWindow.Milliseconds())) * time.Millisecond
 }
 
 // Close closes every open mirror DB.

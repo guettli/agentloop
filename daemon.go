@@ -81,6 +81,11 @@ func newDaemonCmd() *cobra.Command {
 			mirrors := newMirrorRegistry(ctx, resolvedData)
 			defer mirrors.Close()
 
+			// Hourly lost-hint backstop: re-list each loop's watched labels so a
+			// dropped webhook (notably discovery of newly-labelled work)
+			// self-corrects within the hour instead of waiting for a restart.
+			go mirrors.RunResyncLoop(ctx)
+
 			// markDirty turns a verified webhook into mirror cache-invalidation
 			// hints: it resolves the affected resource key(s) and marks them
 			// dirty so the loop's Reconciler re-fetches them. No-op until the
