@@ -44,9 +44,12 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 	if err != nil {
 		return fmt.Errorf("ensure webhook: parse %q: %w", repoURL, err)
 	}
-	token := auth.TokenForDomain(domain)
+	// Installing a hook is a privileged operation, so prefer the project-admin
+	// token (issue #313); auth falls back to the regular token when no admin
+	// token is configured.
+	token := auth.AdminTokenForDomain(domain)
 	if token == "" {
-		return fmt.Errorf("ensure webhook: no forge token for %s", domain)
+		return fmt.Errorf("ensure webhook: no forge admin token for %s", domain)
 	}
 	ftype, _ := forges.DetectForgeType(ctx, domain)
 
