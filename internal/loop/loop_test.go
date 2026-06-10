@@ -160,6 +160,22 @@ type fakeTracker struct {
 	// a transient API failure.
 	labelEventsErr map[int]error
 
+	// prefixErr maps a branch prefix to an error that FindPRByBranchPrefix
+	// should return instead of resolving a PR. Tests use this to inject
+	// rate-limit errors at the same point that pollAutoMerge / pollCIGates
+	// hit them in production (issue #296).
+	prefixErr map[string]error
+
+	// listIssuesByLabelErr maps a label to an error ListIssuesByLabel should
+	// return. Tests use this to inject a rate-limit on the very first call
+	// of a poll loop.
+	listIssuesByLabelErr map[string]error
+
+	// listIssuesByLabelCalls counts ListIssuesByLabel invocations so tests
+	// can assert short-circuiting after a rate-limit (no follow-up calls
+	// for the same prompt this tick).
+	listIssuesByLabelCalls map[string]int
+
 	// bodyUpdates counts UpdateIssueBody calls per issue number. Tests
 	// assert this to prove the waiting-section flow does not churn the
 	// body when nothing changed across ticks.
@@ -197,23 +213,26 @@ type baseUpdate struct {
 
 func newFake() *fakeTracker {
 	return &fakeTracker{
-		issues:           map[int]*forges.Issue{},
-		comments:         map[int][]string{},
-		authoredComments: map[int][]forges.Comment{},
-		ensured:          map[string]bool{},
-		labelDesc:        map[string]string{},
-		failComment:      map[int]bool{},
-		prsByPrefix:      map[string]*tracker.PR{},
-		ciStatus:         map[string]string{},
-		prComments:       map[int][]forges.Comment{},
-		prDetails:        map[int]*tracker.PRDetail{},
-		nextIssueNumber:  1000,
-		prsByNumber:      map[int]*fakePR{},
-		nextPRNumber:     1000,
-		labelEvents:      map[int][]tracker.LabelEvent{},
-		labelEventsErr:   map[int]error{},
-		bodyUpdates:      map[int]int{},
-		failBaseUpdate:   map[int]bool{},
+		issues:                 map[int]*forges.Issue{},
+		comments:               map[int][]string{},
+		authoredComments:       map[int][]forges.Comment{},
+		ensured:                map[string]bool{},
+		labelDesc:              map[string]string{},
+		failComment:            map[int]bool{},
+		prsByPrefix:            map[string]*tracker.PR{},
+		ciStatus:               map[string]string{},
+		prComments:             map[int][]forges.Comment{},
+		prDetails:              map[int]*tracker.PRDetail{},
+		nextIssueNumber:        1000,
+		prsByNumber:            map[int]*fakePR{},
+		nextPRNumber:           1000,
+		labelEvents:            map[int][]tracker.LabelEvent{},
+		labelEventsErr:         map[int]error{},
+		bodyUpdates:            map[int]int{},
+		failBaseUpdate:         map[int]bool{},
+		prefixErr:              map[string]error{},
+		listIssuesByLabelErr:   map[string]error{},
+		listIssuesByLabelCalls: map[string]int{},
 	}
 }
 
@@ -237,6 +256,12 @@ func toLabels(names []string) []forges.Label {
 }
 
 func (f *fakeTracker) ListIssuesByLabel(_ context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	if f.listIssuesByLabelCalls != nil {
+		f.listIssuesByLabelCalls[label]++
+	}
+	if err, ok := f.listIssuesByLabelErr[label]; ok && err != nil {
+		return nil, err
+	}
 	var out []forges.Issue
 	for _, is := range f.issues {
 		if openOnly && is.State != "open" {
@@ -294,6 +319,9 @@ func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges
 }
 
 func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+	if err, ok := f.prefixErr[prefix]; ok && err != nil {
+		return nil, err
+	}
 	return f.prsByPrefix[prefix], nil
 }
 

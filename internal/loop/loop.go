@@ -135,6 +135,11 @@ type Runner struct {
 	// at tick boundaries.
 	cloneCacheReady bool
 	cloneCacheErr   error
+
+	// OnForgeRateLimit is invoked whenever the poll loops observe a forge
+	// rate-limit response. nil disables the hook — production code leaves
+	// it unset; tests inject one to assert the rate-limit branch fired.
+	OnForgeRateLimit func(promptName string, issue int, op string, resetAt time.Time)
 }
 
 // dispatcher returns r.Dispatcher. It panics if no dispatcher was wired so
@@ -493,6 +498,12 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 	for _, l := range managed {
 		issues, err := r.Tracker.ListIssuesByLabel(ctx, l, false)
 		if err != nil {
+			if limited, reset := tracker.IsRateLimit(err); limited {
+				r.noteForgeRateLimit("multi-loop", 0, fmt.Sprintf("list %q", l), reset)
+				// Re-scanning labels under rate-limit is pointless; abort
+				// the whole scan and let the next tick try again.
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("list %q: %w", l, err))
 			continue
 		}
@@ -1608,6 +1619,10 @@ func (r *Runner) cleanup(n int) {
 func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.CIGateLabel, false)
 	if err != nil {
+		if limited, reset := tracker.IsRateLimit(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list issues", reset)
+			return nil
+		}
 		return err
 	}
 	var errs []error
@@ -1619,6 +1634,12 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 			continue
 		}
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
+			if limited, reset := tracker.IsRateLimit(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "CI-gate poll", reset)
+				// Forge rate-limit is process-global; skip the remaining
+				// issues this tick rather than re-hitting it on each one.
+				break
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
@@ -2730,6 +2751,35 @@ func (r *Runner) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+// noteForgeRateLimit records a forge rate-limit hit. The poll loops degrade
+// the affected call to "wait next tick" instead of failing the whole tick, so
+// this is the only place the event is observable to operators. A single
+// structured log line per prompt is enough — the reset time is advisory.
+//
+// The hook is also used by tests to assert the rate-limit branch fired without
+// touching log output.
+func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time) {
+	r.stats.forgeRateLimited++
+	if r.OnForgeRateLimit != nil {
+		r.OnForgeRateLimit(promptName, issue, op, resetAt)
+	}
+	var when string
+	if resetAt.IsZero() {
+		when = "unknown"
+	} else if d := time.Until(resetAt); d > 0 {
+		when = fmt.Sprintf("in %s", d.Round(time.Second))
+	} else {
+		when = "now"
+	}
+	if issue != 0 {
+		log.Printf("forge rate-limited (prompt=%s issue=%d op=%s reset=%s); waiting until next tick",
+			promptName, issue, op, when)
+	} else {
+		log.Printf("forge rate-limited (prompt=%s op=%s reset=%s); waiting until next tick",
+			promptName, op, when)
+	}
 }
 
 func (r *Runner) crashWatch() time.Duration {

@@ -2,10 +2,12 @@ package tracker
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 )
@@ -139,6 +141,71 @@ func TestGithubMergeabilityTriState(t *testing.T) {
 				t.Errorf("Mergeability = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestGithubBranchSHASingleRequest covers the issue-#296 fix: branchSHA must
+// hit the single-branch endpoint, not page through the full branch list.
+func TestGithubBranchSHASingleRequest(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if got, want := r.URL.Path, "/repos/o/r/branches/issue-1-foo"; got != want {
+			t.Errorf("URL path = %q, want %q", got, want)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer fake-token" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer fake-token")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"issue-1-foo","commit":{"sha":"deadbeef"}}`))
+	}))
+	defer srv.Close()
+	cli := &Client{
+		owner:   "o",
+		repo:    "r",
+		token:   "fake-token",
+		ftype:   forges.GitHub,
+		apiBase: srv.URL,
+	}
+	sha, err := cli.branchSHA(context.Background(), "issue-1-foo")
+	if err != nil {
+		t.Fatalf("branchSHA: %v", err)
+	}
+	if sha != "deadbeef" {
+		t.Errorf("sha = %q, want %q", sha, "deadbeef")
+	}
+	if calls != 1 {
+		t.Errorf("branchSHA made %d HTTP calls, want exactly 1 (no pagination)", calls)
+	}
+}
+
+// TestGithubBranchSHARateLimit covers the integration between branchSHA and
+// IsRateLimit: a 403 rate-limit response on the single-branch endpoint must
+// produce an error that IsRateLimit recognises so callers can degrade to
+// "wait next tick" instead of failing the tick.
+func TestGithubBranchSHARateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Mimic GitHub's primary rate-limit response shape.
+		reset := time.Now().Add(27 * time.Second).Unix()
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", reset))
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}))
+	defer srv.Close()
+	cli := &Client{
+		owner:   "o",
+		repo:    "r",
+		token:   "fake-token",
+		ftype:   forges.GitHub,
+		apiBase: srv.URL,
+	}
+	_, err := cli.branchSHA(context.Background(), "issue-1-foo")
+	if err == nil {
+		t.Fatal("expected error on 403 rate-limit response")
+	}
+	if ok, _ := IsRateLimit(err); !ok {
+		t.Errorf("IsRateLimit(branchSHA err) = false; err = %v", err)
 	}
 }
 
