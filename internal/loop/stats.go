@@ -143,6 +143,12 @@ type tickStats struct {
 	// parent branch is no longer attached to an open PR was moved back
 	// to the configured base branch.
 	stackRetargeted int
+
+	// forgeRateLimited counts forge API rate-limit responses observed by
+	// the poll loops (pollAutoMerge, pollCIGates) this tick. Each hit
+	// short-circuits the rest of that prompt's issues and lets the next
+	// tick try again — no tick error, no budget burned (issue #296).
+	forgeRateLimited int
 }
 
 func newTickStats() *tickStats {
@@ -170,12 +176,12 @@ func (s *tickStats) log(loopName string) {
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
-			" infra_retried=%d infra_escalated=%d plan_prs_closed=%d stack_retargeted=%d",
+			" infra_retried=%d infra_escalated=%d plan_prs_closed=%d stack_retargeted=%d forge_rate_limited=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
-		s.infraRetried, s.infraEscalated, s.planPRsClosed, s.stackRetargeted)
+		s.infraRetried, s.infraEscalated, s.planPRsClosed, s.stackRetargeted, s.forgeRateLimited)
 
 	log.Println(b.String())
 }
@@ -216,6 +222,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		InfraEscalated:          s.infraEscalated,
 		PlanPRsClosed:           s.planPRsClosed,
 		StackRetargeted:         s.stackRetargeted,
+		ForgeRateLimited:        s.forgeRateLimited,
 		Inputs:                  inputs,
 	}
 }

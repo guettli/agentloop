@@ -417,9 +417,19 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 }
 
 // branchSHA looks up the tip SHA of a single branch. forges.BranchService has
-// no Get-by-name primitive, so we list and filter; the branch namespace per
-// repo is small enough for this to be cheap in practice.
+// no Get-by-name primitive, so we drop below the abstraction and call the
+// forge's single-branch endpoint directly: paging the full branch list to
+// resolve one PR's head was the call that drained GitHub's per-hour API quota
+// under load and surfaced as a rate-limit failure on each tick (issue #296).
+// On unknown forge types we fall back to listing as a last resort so behaviour
+// is preserved for backends we have not special-cased.
 func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
+	switch c.ftype {
+	case forges.GitHub:
+		return c.githubBranchSHA(ctx, name)
+	case forges.Gitea, forges.Forgejo:
+		return c.giteaBranchSHA(ctx, name)
+	}
 	branches, err := c.f.Branches().List(ctx, c.owner, c.repo, forges.ListBranchOpts{})
 	if err != nil {
 		return "", fmt.Errorf("list branches: %w", err)
@@ -430,6 +440,102 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("branch %q not found", name)
+}
+
+// githubBranchSHA fetches a single branch via the GitHub REST API. One request
+// regardless of how many branches the repo has — previously we paged the whole
+// branch list to find one head.
+func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, error) {
+	base := c.apiBase
+	if base == "" {
+		base = "https://api.github.com"
+		if c.domain != "github.com" {
+			base = "https://" + c.domain + "/api/v3"
+		}
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
+		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", fmt.Errorf("build branch request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("get branch %q: %w", name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("branch %q not found", name)
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		// Surface rate-limit signals from the response headers so IsRateLimit
+		// can degrade callers to "wait next tick" rather than fail the tick.
+		return "", newHTTPRateLimitError(resp, name)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get branch %q: HTTP %d", name, resp.StatusCode)
+	}
+	var v struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode branch %q: %w", name, err)
+	}
+	if v.Commit.SHA == "" {
+		return "", fmt.Errorf("branch %q: empty commit SHA in response", name)
+	}
+	return v.Commit.SHA, nil
+}
+
+// giteaBranchSHA fetches a single branch via the Gitea/Forgejo REST API.
+// Codeberg is Forgejo and shares the same endpoint shape.
+func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error) {
+	base := c.apiBase
+	if base == "" {
+		base = "https://" + c.domain + "/api/v1"
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
+		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", fmt.Errorf("build branch request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "token "+c.token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("get branch %q: %w", name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("branch %q not found", name)
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return "", newHTTPRateLimitError(resp, name)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get branch %q: HTTP %d", name, resp.StatusCode)
+	}
+	var v struct {
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return "", fmt.Errorf("decode branch %q: %w", name, err)
+	}
+	if v.Commit.ID == "" {
+		return "", fmt.Errorf("branch %q: empty commit SHA in response", name)
+	}
+	return v.Commit.ID, nil
 }
 
 func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {

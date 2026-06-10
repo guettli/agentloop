@@ -46,6 +46,10 @@ import (
 func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.OutputLabel, false)
 	if err != nil {
+		if limited, reset := tracker.IsRateLimit(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list issues", reset)
+			return nil
+		}
 		return err
 	}
 	var errs []error
@@ -54,6 +58,13 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 			continue
 		}
 		if err := r.pollAutoMergeOne(ctx, p, issue); err != nil {
+			if limited, reset := tracker.IsRateLimit(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "auto-merge poll", reset)
+				// Skip the rest of this prompt's issues this tick:
+				// rate-limit is process-global, not per-issue, so the next
+				// FindPRByBranchPrefix / GetPR call will hit it too.
+				break
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
