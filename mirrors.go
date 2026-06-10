@@ -1,0 +1,241 @@
+package main
+
+import (
+	"context"
+	"hash/fnv"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/forgemirror"
+	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/tracker"
+)
+
+// forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
+// mirror/Reconciler can emit counters without importing internal/metrics. A nil
+// registry makes every method a no-op (the Inc* methods are nil-tolerant).
+type forgeMetrics struct{ reg *metrics.Registry }
+
+func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(result) }
+func (f forgeMetrics) DirtyMarked()                   { f.reg.IncForgeDirtyMarked() }
+func (f forgeMetrics) Resynced(trigger string)        { f.reg.IncForgeResync(trigger) }
+
+// mirrorRegistry owns the per-loop forgemirror.Mirror + Reconciler for the
+// daemon's process lifetime. The scheduler builds a fresh Runner (and so would
+// build a fresh tracker) every tick; the mirror must instead persist across
+// ticks (a PV-backed DB plus a long-lived Reconciler goroutine), so it lives
+// here and is fetched per tick via trackerFor. See questions.md #1.
+type mirrorRegistry struct {
+	ctx     context.Context // daemon lifetime; Reconcilers stop when it cancels
+	dataDir string
+	recCfg  forgemirror.ReconcilerConfig
+	metrics forgeMetrics
+
+	mu    sync.Mutex
+	loops map[string]*loopMirror
+}
+
+type loopMirror struct {
+	mirror   *forgemirror.Mirror // nil in passthrough (DB unreadable)
+	tr       tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
+	coldOnce sync.Once
+	// issueLabels/prLabels drive ColdSync and the hourly resync.
+	issueLabels []string
+	prLabels    []string
+	cached      *tracker.CachedClient // nil in passthrough
+}
+
+func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registry) *mirrorRegistry {
+	return &mirrorRegistry{
+		ctx:     ctx,
+		dataDir: dataDir,
+		metrics: forgeMetrics{reg: reg},
+		loops:   map[string]*loopMirror{},
+	}
+}
+
+// trackerFor returns the Tracker the loop should use this tick, building the
+// mirror (open DB, start the Reconciler) on first use and running ColdSync once
+// before the first read. On any mirror-open error it logs and returns the bare
+// live client (passthrough degraded mode).
+func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracker.Tracker, error) {
+	under, err := tracker.New(ctx, l.Config.RepoURL)
+	if err != nil {
+		return nil, err
+	}
+
+	r.mu.Lock()
+	lm, ok := r.loops[l.Name]
+	if !ok {
+		lm = r.build(l, under)
+		r.loops[l.Name] = lm
+	}
+	r.mu.Unlock()
+
+	// ColdSync once, outside the lock (it makes network calls). A failure is
+	// non-fatal: the mirror fills in on the first reconcile / next hourly resync.
+	if lm.cached != nil {
+		lm.coldOnce.Do(func() {
+			stats, err := lm.mirror.ColdSync(ctx, lm.cached, lm.issueLabels, lm.prLabels)
+			r.metrics.Resynced("startup")
+			if err != nil {
+				log.Printf("forgemirror: loop %s ColdSync: %v", l.Name, err)
+			} else {
+				log.Printf("forgemirror: loop %s ColdSync seeded %d issues, %d PRs", l.Name, stats.IssuesSeen, stats.PRsSeen)
+			}
+		})
+	}
+	return lm.tr, nil
+}
+
+// build opens the mirror for a loop and starts its Reconciler. It must be
+// called with r.mu held.
+func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirror {
+	dir := filepath.Join(r.dataDir, l.Name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("forgemirror: loop %s mkdir %s: %v; falling back to passthrough", l.Name, dir, err)
+		return &loopMirror{tr: under}
+	}
+	path := filepath.Join(dir, "forge.db")
+	m, err := forgemirror.Open(path)
+	if err != nil {
+		log.Printf("forgemirror: loop %s DB unreadable (%v); falling back to passthrough. Delete %s to force a fresh ColdSync.", l.Name, err, path)
+		return &loopMirror{tr: under}
+	}
+	m.AttachMetrics(r.metrics)
+	cached := tracker.NewCachedClient(under, m)
+	rec := forgemirror.NewReconciler(m, cached, r.recCfg)
+	go rec.Run(r.ctx)
+
+	il, pl := coldSyncLabels(l)
+	return &loopMirror{
+		mirror:      m,
+		tr:          cached,
+		cached:      cached,
+		issueLabels: il,
+		prLabels:    pl,
+	}
+}
+
+// mirrorFor returns the open mirror for a loop name, or nil when the loop has
+// no mirror yet (not reconciled this process) or is in passthrough mode. Used
+// by the webhook handler to MarkDirty.
+func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if lm, ok := r.loops[name]; ok {
+		return lm.mirror
+	}
+	return nil
+}
+
+// resyncInterval is the hourly lost-hint backstop cadence: re-list every open
+// mirror's watched labels so a dropped webhook (most importantly, discovery of
+// newly-labelled work) self-corrects within an hour rather than waiting for the
+// next daemon restart. See ISSUE-329.md "Hourly resync".
+const resyncInterval = time.Hour
+
+// resyncJitterWindow spreads per-loop resyncs so a multi-loop daemon does not
+// fire every loop's list GETs at the same instant.
+const resyncJitterWindow = 90 * time.Second
+
+// RunResyncLoop drives the hourly ResyncLists backstop until ctx is cancelled.
+// It is meant to run in its own daemon goroutine.
+func (r *mirrorRegistry) RunResyncLoop(ctx context.Context) {
+	t := time.NewTicker(resyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.resyncAll(ctx)
+		}
+	}
+}
+
+// resyncAll re-runs ResyncLists for every open mirror, each on its own
+// hash-derived jitter offset so they do not stampede the forge. Errors are
+// logged, not returned.
+func (r *mirrorRegistry) resyncAll(ctx context.Context) {
+	r.mu.Lock()
+	type job struct {
+		name string
+		lm   *loopMirror
+	}
+	jobs := make([]job, 0, len(r.loops))
+	for name, lm := range r.loops {
+		if lm.cached != nil {
+			jobs = append(jobs, job{name, lm})
+		}
+	}
+	r.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(name string, lm *loopMirror) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(resyncJitter(name)):
+			}
+			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
+			r.metrics.Resynced("periodic")
+			if cerr := lm.mirror.Compact(ctx); cerr != nil {
+				log.Printf("forgemirror: loop %s compact: %v", name, cerr)
+			}
+			if err != nil {
+				log.Printf("forgemirror: loop %s hourly resync: %v", name, err)
+				return
+			}
+			log.Printf("forgemirror: loop %s hourly resync re-listed %d issues, %d PRs", name, stats.IssuesSeen, stats.PRsSeen)
+		}(j.name, j.lm)
+	}
+	wg.Wait()
+}
+
+// resyncJitter returns a deterministic per-loop offset in [0, resyncJitterWindow)
+// derived from the loop name.
+func resyncJitter(name string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return time.Duration(h.Sum32()%uint32(resyncJitterWindow.Milliseconds())) * time.Millisecond
+}
+
+// Close closes every open mirror DB.
+func (r *mirrorRegistry) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name, lm := range r.loops {
+		if lm.mirror != nil {
+			if err := lm.mirror.Close(); err != nil {
+				log.Printf("forgemirror: loop %s close: %v", name, err)
+			}
+		}
+	}
+}
+
+// coldSyncLabels returns the issue labels and PR labels ColdSync / the hourly
+// resync should re-list for a loop: every prompt's input/in-process/output/CI
+// labels plus the supervisor and plan-PR labels.
+func coldSyncLabels(l *config.Loop) (issueLabels, prLabels []string) {
+	for _, p := range l.Prompts {
+		issueLabels = append(issueLabels, p.InputLabel, p.InProcessLabel, p.OutputLabel)
+		if p.CIGateLabel != "" {
+			issueLabels = append(issueLabels, p.CIGateLabel)
+		}
+	}
+	// SupervisorLabel + the plan-PR label, plus CIFailureLabel: checkCIWorkflows
+	// lists existing ci-failure issues to avoid creating duplicates, so the
+	// mirror must know them (a mirror-empty list would let it re-create issues).
+	issueLabels = append(issueLabels, config.SupervisorLabel, config.CIFailureLabel, loop.PlanPRLabel)
+	prLabels = []string{loop.PlanPRLabel}
+	return issueLabels, prLabels
+}
