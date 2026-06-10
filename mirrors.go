@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,31 +32,36 @@ func (f forgeMetrics) Resynced(trigger string)        { f.reg.IncForgeResync(tri
 // ticks (a PV-backed DB plus a long-lived Reconciler goroutine), so it lives
 // here and is fetched per tick via trackerFor. See questions.md #1.
 type mirrorRegistry struct {
-	ctx     context.Context // daemon lifetime; Reconcilers stop when it cancels
-	dataDir string
-	recCfg  forgemirror.ReconcilerConfig
-	metrics forgeMetrics
+	ctx            context.Context // daemon lifetime; Reconcilers stop when it cancels
+	dataDir        string
+	recCfg         forgemirror.ReconcilerConfig
+	metrics        forgeMetrics
+	webhookBaseURL string // public base; hooks installed at <base>/webhooks/<loop>
+	webhookSecret  string // daemon-wide secret; "" disables auto-install
 
 	mu    sync.Mutex
 	loops map[string]*loopMirror
 }
 
 type loopMirror struct {
-	mirror   *forgemirror.Mirror // nil in passthrough (DB unreadable)
-	tr       tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
-	coldOnce sync.Once
+	mirror      *forgemirror.Mirror // nil in passthrough (DB unreadable)
+	tr          tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
+	coldOnce    sync.Once
+	webhookOnce sync.Once
 	// issueLabels/prLabels drive ColdSync and the hourly resync.
 	issueLabels []string
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
 }
 
-func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registry) *mirrorRegistry {
+func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registry, webhookBaseURL, webhookSecret string) *mirrorRegistry {
 	return &mirrorRegistry{
-		ctx:     ctx,
-		dataDir: dataDir,
-		metrics: forgeMetrics{reg: reg},
-		loops:   map[string]*loopMirror{},
+		ctx:            ctx,
+		dataDir:        dataDir,
+		metrics:        forgeMetrics{reg: reg},
+		webhookBaseURL: strings.TrimRight(webhookBaseURL, "/"),
+		webhookSecret:  webhookSecret,
+		loops:          map[string]*loopMirror{},
 	}
 }
 
@@ -90,7 +96,35 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 			}
 		})
 	}
+
+	// Install the forge webhook once per loop, here rather than at daemon start:
+	// this runs on the first tick that actually finds the loop config, so it
+	// can't race git-sync populating the loop dir (the bug that left hooks
+	// uninstalled at boot). EnsureWebhook is idempotent.
+	r.installWebhookOnce(ctx, lm, l)
+
 	return lm.tr, nil
+}
+
+// installWebhookOnce registers the loop's forge webhook exactly once per
+// process. Non-fatal: the periodic tick + hourly resync keep the loop working
+// without a webhook.
+func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Loop) {
+	if r.webhookSecret == "" || r.webhookBaseURL == "" {
+		return
+	}
+	lm.webhookOnce.Do(func() {
+		secret := r.webhookSecret
+		if l.Config.WebhookSecret != "" {
+			secret = l.Config.WebhookSecret
+		}
+		delivery := r.webhookBaseURL + "/webhooks/" + l.Name
+		if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret); err != nil {
+			log.Printf("daemon: webhook install for loop %s (%s -> %s): %v", l.Name, l.Config.RepoURL, delivery, err)
+			return
+		}
+		log.Printf("daemon: webhook installed for loop %s: %s -> %s", l.Name, l.Config.RepoURL, delivery)
+	})
 }
 
 // build opens the mirror for a loop and starts its Reconciler. It must be
