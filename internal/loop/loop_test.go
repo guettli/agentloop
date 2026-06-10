@@ -1975,6 +1975,7 @@ func codeWithCIGatePrompt() *config.Prompt {
 		OutputLabel:                 "loop/code-done",
 		CIGateLabel:                 "loop/code-ci-pending",
 		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		MaxConflictFixes:            config.DefaultMaxConflictFixes,
 		CIPendingTimeout:            config.DefaultCIPendingTimeout,
 		OpenOnly:                    true,
 		Concurrency:                 1,
@@ -2403,10 +2404,58 @@ func TestCIGateFixSyncsBranchFirst(t *testing.T) {
 	}
 }
 
-// TestCIGateFixSyncFailureEscalates: when SyncBranch errors during a CI-fix
-// relaunch, the issue is escalated to NeedSupervisor and the CI-fix attempts
-// counter is not bumped (no acpx run was actually started).
-func TestCIGateFixSyncFailureEscalates(t *testing.T) {
+// TestCIGateFixSyncConflictRoutesToConflictFix: when SyncBranch errors during
+// a CI-fix relaunch AND the working tree has unmerged paths (the canonical
+// merge-conflict signal), the loop routes the issue to the conflict-fix
+// relaunch instead of escalating. The CI-fix counter is untouched; the
+// conflict-fix counter is bumped (issue #294).
+func TestCIGateFixSyncConflictRoutesToConflictFix(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusFailure
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.SyncBranch = func(context.Context, string) error {
+		return fmt.Errorf("merge main failed: conflict")
+	}
+	var aborted bool
+	r.HasUnmergedPaths = func(string) (bool, error) { return true, nil }
+	r.AbortMerge = func(context.Context, string) error { aborted = true; return nil }
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("sync conflict during CI fix should route to conflict-fix relaunch: %v", got)
+	}
+	if !aborted {
+		t.Fatal("AbortMerge must be called before the conflict-fix relaunch so the agent starts from a clean tree")
+	}
+	if v, _, _ := r.store(1).Get(ciFixAttemptsKey); v != "" {
+		t.Fatalf("ciFixAttempts must not be bumped on a sync conflict, got %q", v)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "merge conflict") {
+		t.Fatalf("expected a merge-conflict relaunch comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateFixSyncTransientErrorRetries: a SyncBranch failure with NO
+// unmerged paths (network/fetch error, not a real merge conflict) is treated
+// as transient. The issue stays in the CI gate, neither counter is bumped,
+// and no NeedSupervisor escalation happens — the next tick can retry.
+func TestCIGateFixSyncTransientErrorRetries(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
@@ -2415,9 +2464,13 @@ func TestCIGateFixSyncFailureEscalates(t *testing.T) {
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	r.SyncBranch = func(context.Context, string) error {
-		return fmt.Errorf("merge conflict")
+		return fmt.Errorf("fetch origin: temporary network error")
 	}
+	r.HasUnmergedPaths = func(string) (bool, error) { return false, nil }
 
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -2425,14 +2478,205 @@ func TestCIGateFixSyncFailureEscalates(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
-		t.Fatalf("sync failure during CI fix should escalate: %v", got)
-	}
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "syncing the local branch failed") {
-		t.Fatalf("expected sync-failure comment, got %v", f.comments[1])
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("transient sync error must leave the issue in the CI gate, got %v", got)
 	}
 	if v, _, _ := r.store(1).Get(ciFixAttemptsKey); v != "" {
-		t.Fatalf("ciFixAttempts must not be bumped when sync fails, got %q", v)
+		t.Fatalf("ciFixAttempts must not be bumped on a transient sync error, got %q", v)
+	}
+	if v, _, _ := r.store(1).Get(conflictFixAttemptsKey); v != "" {
+		t.Fatalf("conflictFixAttempts must not be bumped on a transient sync error, got %q", v)
+	}
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "budget exhausted") || strings.Contains(c, "syncing the local branch failed") {
+			t.Fatalf("transient sync error must not post an escalation comment, got %q", c)
+		}
+	}
+}
+
+// TestCIGateConflictRelaunches: a CI-gate PR with MergeableNo is healed by
+// the loop — the conflict-fix relaunch fires before the CI-status check, so
+// a PR that fell behind base while CI was still pending no longer sits
+// waiting for the watchdog to escalate it (issue #294).
+func TestCIGateConflictRelaunches(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "https://fake.example/pr/7"}
+	// CI is still pending: with the conflict-aware path, CI status no longer
+	// matters once the loop sees MergeableNo on the PR.
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableNo,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "https://fake.example/pr/7",
+	}
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed a stale pending-since timer to confirm the conflict-fix path
+	// clears it (otherwise a healed-and-re-pending PR would inherit the old
+	// deadline and risk a premature watchdog escalation).
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("MergeableNo in CI gate should relaunch into in-process, got %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, _, _ := r.store(1).Get(ciFixAttemptsKey); v != "" {
+		t.Fatalf("ciFixAttempts must not be touched by a conflict-fix relaunch, got %q", v)
+	}
+	if _, ok, _ := r.store(1).Get(ciPendingSinceKey); ok {
+		t.Fatal("ciPendingSinceKey should be cleared when the conflict-fix relaunch fires")
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("lock should be written for the relaunched agent")
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "merge conflict") {
+		t.Fatalf("expected a merge-conflict relaunch comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateConflictBudgetEscalates: the conflict-fix budget exhausted in
+// the CI-gate path escalates to NeedSupervisor with a clear comment, mirror
+// of the same behaviour pollAutoMerge enforces in the OutputLabel state.
+func TestCIGateConflictBudgetEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableNo,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "u",
+	}
+
+	r := newRunner(t, f, "")
+	p := codeWithCIGatePrompt()
+	p.MaxConflictFixes = 2
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(conflictFixAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("at-cap conflict-fix should escalate, got %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "budget exhausted") {
+		t.Fatalf("expected a budget-exhausted comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateUnknownMergeabilityWaits: a CI-gate PR whose mergeability is
+// UNKNOWN does NOT trigger a conflict-fix relaunch — the loop waits and the
+// unknown-poll counter is incremented so an eventual nudge can fire (issue
+// #218 tuning carried through to the CI-gate state).
+func TestCIGateUnknownMergeabilityWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableUnknown,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "u",
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("UNKNOWN mergeability should leave the issue in the gate, got %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); !ok || v != "1" {
+		t.Fatalf("unknownMergeabilityCount = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, _, _ := r.store(1).Get(conflictFixAttemptsKey); v != "" {
+		t.Fatalf("conflictFixAttempts must not be bumped on UNKNOWN, got %q", v)
+	}
+}
+
+// TestCIGateUnknownMergeabilityNudgesAfterCap: once the unknown-poll counter
+// reaches MaxUnknownMergeabilityPolls, the loop falls through to the
+// MergeableNo branch and resumes the agent to push a merge-base-in commit,
+// which doubles as the forge-side recompute nudge.
+func TestCIGateUnknownMergeabilityNudgesAfterCap(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableUnknown,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "u",
+	}
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	p := codeWithCIGatePrompt()
+	p.MaxUnknownMergeabilityPolls = 2
+	r.Loop.Prompts = []*config.Prompt{p}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Already at cap-1; this tick lands on cap and triggers the nudge.
+	if err := r.store(1).Set(unknownMergeabilityCountKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("UNKNOWN past the cap should nudge into in-process, got %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if _, ok, _ := r.store(1).Get(unknownMergeabilityCountKey); ok {
+		t.Fatal("unknownMergeabilityCount should be cleared when the nudge fires")
+	}
+}
+
+// TestCIGateMergeableYesPropagatesToCI: a healthy CI-gate PR (MergeableYes)
+// is not short-circuited by the mergeability inspection — the CI-status
+// switch runs and advances/holds/relaunches as before.
+func TestCIGateMergeableYesPropagatesToCI(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableYes,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "u",
+	}
+	f.ciStatus["abc123"] = tracker.CIStatusSuccess
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("CI success on a mergeable PR should advance to OutputLabel, got %v", got)
 	}
 }
 
