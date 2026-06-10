@@ -41,10 +41,10 @@ type snapshotComment struct {
 
 // issueSnapshot is the title/body/comments triple captured at agent start
 // time and re-captured before transitioning to OutputLabel. Only comments
-// authored by an allowlisted user (Loop.Config.Usernames) are kept, so a
-// random commenter cannot cause a diff that re-prompts the agent — the
-// trust boundary is the issue-author allowlist, same as for selecting
-// which issues are processed at all.
+// authored by an allowlisted user (Loop.Config.AllowedAuthors — humans and
+// trusted automation accounts) are kept, so a random commenter cannot cause
+// a diff that re-prompts the agent — the trust boundary is the issue-author
+// allowlist, same as for selecting which issues are processed at all.
 type issueSnapshot struct {
 	Title    string            `json:"title"`
 	Body     string            `json:"body"`

@@ -39,6 +39,19 @@ type Config struct {
 	// could instruct agents by creating an issue.
 	Usernames []string
 
+	// BotUsernames is an optional second allowlist for trusted forge
+	// automation accounts (e.g. "forgejo-actions", "github-actions[bot]",
+	// "gitea-actions") that may task the loop the same way a human in
+	// Usernames does. Kept separate from Usernames so the human trust
+	// boundary remains readable at a glance, and so adding a CI bot is an
+	// explicit opt-in.
+	//
+	// Security tradeoff: anyone who can push to a workflow that runs as one
+	// of these identities can file actionable issues. Keep input-label sets
+	// minimal and restrict who can land workflow changes on the default
+	// branch.
+	BotUsernames []string
+
 	// ExclusionLabels globally excludes issues carrying any of these labels,
 	// for example "NeedSupervisor".
 	ExclusionLabels []string
@@ -106,6 +119,7 @@ type Config struct {
 type configYAML struct {
 	RepoURL              string   `yaml:"repoURL"`
 	Usernames            []string `yaml:"usernames"`
+	BotUsernames         []string `yaml:"botUsernames"`
 	ExclusionLabels      []string `yaml:"exclusionLabels"`
 	HeadBranch           string   `yaml:"headBranch"`
 	RateLimitWindow      *string  `yaml:"rateLimitWindow"`
@@ -139,6 +153,7 @@ func Load(path string) (*Config, error) {
 	c := &Config{
 		RepoURL:              y.RepoURL,
 		Usernames:            y.Usernames,
+		BotUsernames:         y.BotUsernames,
 		ExclusionLabels:      y.ExclusionLabels,
 		HeadBranch:           y.HeadBranch,
 		RateLimitWindow:      DefaultRateLimitWindow,
@@ -200,6 +215,17 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// AllowedAuthors returns the union of human Usernames and BotUsernames in a
+// fresh slice. Callers that filter comments or check issue authorship should
+// use this rather than reading Usernames directly so that trusted automation
+// accounts are honoured everywhere the human allowlist is.
+func (c *Config) AllowedAuthors() []string {
+	out := make([]string, 0, len(c.Usernames)+len(c.BotUsernames))
+	out = append(out, c.Usernames...)
+	out = append(out, c.BotUsernames...)
+	return out
+}
+
 func (c *Config) validate() error {
 	if c.RepoURL == "" {
 		return fmt.Errorf("repoURL is required")
@@ -210,6 +236,18 @@ func (c *Config) validate() error {
 	for i, u := range c.Usernames {
 		if u == "" {
 			return fmt.Errorf("usernames[%d] must not be empty", i)
+		}
+	}
+	humans := make(map[string]bool, len(c.Usernames))
+	for _, u := range c.Usernames {
+		humans[u] = true
+	}
+	for i, u := range c.BotUsernames {
+		if u == "" {
+			return fmt.Errorf("botUsernames[%d] must not be empty", i)
+		}
+		if humans[u] {
+			return fmt.Errorf("botUsernames[%d] %q is already listed in usernames; pick one bucket", i, u)
 		}
 	}
 	if c.RateLimitWindow <= 0 {
