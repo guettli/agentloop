@@ -18,6 +18,29 @@ tasks:
     cmds:
       - pnpm install --frozen-lockfile
 
+  generate:
+    desc: Regenerate Go + TS clients from api/openapi.yaml
+    cmds:
+      - go generate ./...
+      - pnpm install --frozen-lockfile
+      - pnpm run generate:api-ts
+
+  lint-openapi:
+    desc: Lint the OpenAPI spec with redocly
+    cmds:
+      - pnpm dlx --package=@redocly/cli redocly lint --config api/redocly.yaml api/openapi.yaml
+
+  generate-check:
+    desc: Fail if regenerated Go + TS differ from the committed sources
+    cmds:
+      - task: generate
+      - |
+        if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts; then
+          echo "::error::generated API code is out of date; run 'task generate' and commit the result" >&2
+          git --no-pager diff --stat -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts >&2
+          exit 1
+        fi
+
   pre-commit:
     desc: Run all pre-commit hooks against all files
     cmds:

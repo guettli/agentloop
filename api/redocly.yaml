@@ -1,0 +1,12 @@
+# Redocly config for `redocly lint api/openapi.yaml`.
+#
+# The two waivers below silence rules that fight the way this contract is
+# authored — an open-source internal API with no license metadata, and forward
+# schemas (SSE event payloads) declared here so the eventual stream PR doesn't
+# have to re-author them.
+extends:
+  - recommended
+
+rules:
+  info-license: off
+  no-unused-components: off

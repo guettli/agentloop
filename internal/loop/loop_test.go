@@ -563,6 +563,22 @@ func TestRunSkipsDisallowedAuthor(t *testing.T) {
 	if r.stats.waiting != 0 {
 		t.Fatalf("waiting = %d, want 0", r.stats.waiting)
 	}
+	// The author-allowlist skip is permanent, so the issue body gets a visible
+	// managed block explaining why nothing happened.
+	body := f.issues[1].Body
+	if !strings.Contains(body, "<!-- "+authorSkipMarker+" -->") ||
+		!strings.Contains(body, "not in this loop's configured `usernames` allowlist") ||
+		!strings.Contains(body, "stranger") {
+		t.Fatalf("issue body missing author-skip block: %q", body)
+	}
+	// A second tick must be idempotent: the block is refreshed in place, not
+	// duplicated.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (2nd): %v", err)
+	}
+	if got := strings.Count(f.issues[1].Body, "<!-- "+authorSkipMarker+" -->"); got != 1 {
+		t.Fatalf("author-skip block appears %d times, want 1", got)
+	}
 }
 
 func TestRunRespectsConcurrency(t *testing.T) {
