@@ -14,6 +14,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -72,14 +73,39 @@ func newDaemonCmd() *cobra.Command {
 			// observe the same numbers.
 			reg := metrics.NewRegistry()
 
+			ctx := cmd.Context()
+
+			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
+			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
+			// scheduler and marked dirty by the webhook handler. See issue #329.
+			mirrors := newMirrorRegistry(ctx, resolvedData)
+			defer mirrors.Close()
+
+			// markDirty turns a verified webhook into mirror cache-invalidation
+			// hints: it resolves the affected resource key(s) and marks them
+			// dirty so the loop's Reconciler re-fetches them. No-op until the
+			// loop's mirror has been opened (first tick).
+			markDirty := func(loopName string, ev webhook.Event, body []byte) {
+				m := mirrors.mirrorFor(loopName)
+				if m == nil {
+					return
+				}
+				for _, key := range webhook.ResourceKeys(ev, body, m.ResolvePR) {
+					if err := m.MarkDirty(key); err != nil {
+						log.Printf("daemon: mark dirty %s for loop %s: %v", key, loopName, err)
+					}
+				}
+			}
+
 			s, err := webui.New(webui.Config{
-				RPID:          rpID,
-				RPDisplayName: rpName,
-				Origins:       originList,
-				Data:          webui.NewData(loopDir, resolvedData),
-				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
-				OnWebhook:     wake,
-				Metrics:       reg,
+				RPID:           rpID,
+				RPDisplayName:  rpName,
+				Origins:        originList,
+				Data:           webui.NewData(loopDir, resolvedData),
+				Store:          store.New(filepath.Join(resolvedData, webuiStoreDirName)),
+				OnWebhook:      wake,
+				OnWebhookDirty: markDirty,
+				Metrics:        reg,
 			})
 			if err != nil {
 				return err
@@ -97,7 +123,6 @@ func newDaemonCmd() *cobra.Command {
 			log.Printf("agentloop daemon: web UI listening on http://%s (rp-id=%s, origins=%v)",
 				ln.Addr(), rpID, originList)
 
-			ctx := cmd.Context()
 			errCh := make(chan error, 1)
 			go func() { errCh <- srv.Serve(ln) }()
 
@@ -144,6 +169,7 @@ func newDaemonCmd() *cobra.Command {
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
+				Mirrors:      mirrors,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
 			if err != nil {

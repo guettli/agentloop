@@ -102,6 +102,13 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Mark the affected mirror resource(s) dirty before waking the tick. The
+	// handler passes the verified envelope back out; the daemon decodes it and
+	// calls MarkDirty (webui itself stays free of forgemirror).
+	if s.cfg.OnWebhookDirty != nil {
+		s.cfg.OnWebhookDirty(name, ev, body)
+	}
+
 	s.cfg.OnWebhook(name)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = fmt.Fprintln(w, "tick queued")

@@ -106,6 +106,12 @@ type schedulerOpts struct {
 	// recording — the `agentloop scheduler` mode leaves this unset because it
 	// does not serve HTTP.
 	Metrics *metrics.Registry
+
+	// Mirrors owns the per-loop forgemirror.Mirror + Reconciler for the daemon's
+	// lifetime. When set, runLoopWithDispatcher fetches the loop's Tracker from
+	// it (a mirror-backed CachedClient) instead of building a bare tracker every
+	// tick. nil (e.g. `agentloop scheduler` mode) keeps the direct-tracker path.
+	Mirrors *mirrorRegistry
 }
 
 // runScheduler is the scheduler's body, split out so tests can drive it
@@ -247,7 +253,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		wg.Add(1)
 		go func(configDir string) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.Mirrors); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
@@ -263,7 +269,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 // runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
 // produced by the supplied factory. The shared metrics registry (nil-tolerant)
 // receives the loop's per-tick counters so /metrics can expose them.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry) error {
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, mirrors *mirrorRegistry) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -272,7 +278,14 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return err
 	}
-	tr, err := tracker.New(ctx, l.Config.RepoURL)
+	// With a mirror registry (daemon mode) the loop reads through the per-loop
+	// mirror-backed CachedClient; otherwise it talks to the forge directly.
+	var tr tracker.Tracker
+	if mirrors != nil {
+		tr, err = mirrors.trackerFor(ctx, l)
+	} else {
+		tr, err = tracker.New(ctx, l.Config.RepoURL)
+	}
 	if err != nil {
 		return err
 	}

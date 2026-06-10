@@ -12,6 +12,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -53,6 +54,13 @@ type Config struct {
 	// before responding 202, so the callback must not block (it is meant to
 	// be a non-blocking "wake the tick loop" channel send).
 	OnWebhook func(loopName string)
+
+	// OnWebhookDirty, if set, is invoked with the verified event and raw body
+	// just before OnWebhook, so the daemon can mark the affected forgemirror
+	// resource(s) dirty. The handler does not decode the body itself — it hands
+	// the verified envelope back out so webui stays free of forgemirror. Must
+	// not block.
+	OnWebhookDirty func(loopName string, ev webhook.Event, body []byte)
 
 	// Metrics is the shared in-memory metrics registry the daemon's tick
 	// worker feeds. nil disables /metrics (the endpoint returns 503).
