@@ -1032,6 +1032,57 @@ remaining slashes replaced by underscores. Example: a loop at
 `/home/u/foo/loop` defaults its data dir to `/home/u/.cache/agentloop/foo`.
 Pass `--loop-data` explicitly to override.
 
+## Routing through OpenRouter
+
+agentloop has no built-in OpenRouter knob — it does not call any LLM API
+itself, it shells out to `acpx`, which shells out to the agent CLI named in
+`acpx-config` (Claude Code, Codex, …). Each of those CLIs already lets you
+redirect its requests at an alternative provider via two environment
+variables, and [OpenRouter](https://openrouter.ai) exposes both an
+Anthropic-compatible and an OpenAI-compatible endpoint, so switching is
+configuration, not code.
+
+Pick the route that matches the agent in `acpx-config`:
+
+- **`agent: claude`** (Claude Code → OpenRouter, Anthropic-compatible path):
+  ```sh
+  export ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1
+  export ANTHROPIC_AUTH_TOKEN=<your-openrouter-key>   # NOT ANTHROPIC_API_KEY
+  ```
+- **`agent: codex`** (Codex → OpenRouter, OpenAI-compatible path):
+  ```sh
+  export OPENAI_BASE_URL=https://openrouter.ai/api/v1
+  export OPENAI_API_KEY=<your-openrouter-key>
+  ```
+
+Choose the model via the agent's own `--model` flag in `promptArgs`:
+
+```yaml
+agent: claude
+globalArgs: [--approve-all]
+promptArgs: [--model, anthropic/claude-3.7-sonnet]   # any OpenRouter slug
+```
+
+The full slug catalogue lives at https://openrouter.ai/models. The slug
+family must match the route: `anthropic/...` slugs for the `claude` agent's
+Anthropic path, `openai/...` / `meta-llama/...` / etc. for the `codex`
+agent's OpenAI path. Model fidelity for tool use varies — Claude Code's
+edit/bash/diff tools assume Anthropic-style tool-use semantics, so models
+that approximate them loosely can break a run. Stick to first-party
+Anthropic and OpenAI slugs unless the loop is read-only (e.g. a planning
+prompt that only emits markdown).
+
+For local runs (`./run agentloop daemon`) the variables are inherited from
+the launching shell. For Kubernetes deployments the variables go on the
+worker Pod template — see [KUBERNETES.md § Routing through OpenRouter](KUBERNETES.md#routing-through-openrouter)
+for the `Secret` + `envFrom` snippet. Either way, agentloop does not need to
+be rebuilt or reconfigured: the same Job dispatch path that forwards the
+worker template's existing environment (`internal/k8s/dispatcher.go`)
+carries the OpenRouter variables through unchanged.
+
+Set `account: openrouter` in `acpx-config` so the per-comment footer makes
+the routing visible without grepping logs.
+
 ## Webhooks: skip the wait between ticks
 
 The long-running modes (`agentloop daemon`, `agentloop scheduler`) tick on
