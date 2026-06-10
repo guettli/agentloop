@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -267,6 +268,60 @@ func (h *apiHandler) GetGlobalLock(w http.ResponseWriter, _ *http.Request) {
 		Pid:   int32(gl.PID),
 		Match: gl.Match,
 	})
+}
+
+// GetEvents serves the long-lived SSE event stream. Each broker event is
+// framed onto the wire as `id:` / `event:` / `data:` lines per the
+// text/event-stream spec; an empty `:keepalive` comment is emitted every
+// SSEKeepAliveInterval so an idle stream survives reverse-proxy timeouts.
+//
+// The handler exits cleanly when the request context is cancelled — which is
+// what `httptest.NewRecorder`, browser disconnect and `http.Server.Shutdown`
+// all surface — releasing the subscriber slot so the broker map does not
+// leak.
+func (h *apiHandler) GetEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	// Disable buffering on reverse proxies (nginx). Without this the client
+	// only sees events after the proxy buffer fills, which defeats SSE.
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	// Initial comment line proves the stream is open and flushes the headers
+	// so the EventSource readyState transitions to OPEN before the first real
+	// event arrives.
+	_, _ = io.WriteString(w, ": connected\n\n")
+	flusher.Flush()
+
+	sub := h.s.broker.Subscribe()
+	defer h.s.broker.Unsubscribe(sub)
+
+	keepalive := time.NewTicker(SSEKeepAliveInterval)
+	defer keepalive.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-sub.C:
+			if _, err := fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.ID, ev.Name, ev.Data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-keepalive.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 // ListPendingPasskeys returns the passkey registrations awaiting approval.

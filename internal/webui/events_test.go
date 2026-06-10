@@ -1,0 +1,426 @@
+package webui
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// TestBrokerPublishFanOut proves that one Publish reaches every live
+// subscriber, and that the published JSON survives the round-trip unchanged.
+func TestBrokerPublishFanOut(t *testing.T) {
+	b := NewBroker()
+	a := b.Subscribe()
+	bb := b.Subscribe()
+	defer b.Unsubscribe(a)
+	defer b.Unsubscribe(bb)
+
+	payload := apiv1.GlobalLockView{Held: true, Live: true, Pid: 42, Match: "x"}
+	if err := b.Publish(EventLock, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, s := range []*Subscriber{a, bb} {
+		select {
+		case ev := <-s.C:
+			if ev.Name != EventLock {
+				t.Errorf("event name = %q, want %q", ev.Name, EventLock)
+			}
+			var got apiv1.GlobalLockView
+			if err := json.Unmarshal(ev.Data, &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if got != payload {
+				t.Errorf("payload mismatch: got %+v, want %+v", got, payload)
+			}
+			if ev.ID == "" {
+				t.Errorf("ID empty; want monotonically increasing string")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("subscriber did not receive event in time")
+		}
+	}
+}
+
+// TestBrokerUnsubscribe proves that an Unsubscribe call disconnects the
+// subscriber so further publishes do not queue onto it.
+func TestBrokerUnsubscribe(t *testing.T) {
+	b := NewBroker()
+	s := b.Subscribe()
+	if got := b.Subscribers(); got != 1 {
+		t.Fatalf("Subscribers()=%d, want 1", got)
+	}
+	b.Unsubscribe(s)
+	if got := b.Subscribers(); got != 0 {
+		t.Fatalf("Subscribers() after Unsubscribe = %d, want 0", got)
+	}
+	// A publish after Unsubscribe must not panic and must not deliver to the
+	// stale subscriber.
+	if err := b.Publish(EventLock, apiv1.GlobalLockView{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev, ok := <-s.C:
+		if ok {
+			t.Errorf("stale subscriber received event after Unsubscribe: %+v", ev)
+		}
+	default:
+		// expected
+	}
+}
+
+// TestBrokerPublishNonBlocking proves that a stalled subscriber (full buffer)
+// does not block the publisher and does not stall other subscribers.
+func TestBrokerPublishNonBlocking(t *testing.T) {
+	b := NewBroker()
+	slow := b.Subscribe()
+	fast := b.Subscribe()
+	defer b.Unsubscribe(slow)
+	defer b.Unsubscribe(fast)
+	// Fill `slow`'s buffer.
+	for i := 0; i < sseSubscriberBuffer; i++ {
+		if err := b.Publish(EventLock, apiv1.GlobalLockView{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One more publish: must NOT block, even though slow's buffer is full.
+	done := make(chan struct{})
+	go func() {
+		_ = b.Publish(EventLock, apiv1.GlobalLockView{Held: true})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Publish blocked on a full subscriber buffer")
+	}
+	// Drain fast — it should have received every publish (its buffer is the
+	// same size but it has not been drained yet so it dropped the last one).
+	// The key is that publishing did not stall: fast may legitimately have
+	// dropped one event, which is exactly the documented behaviour.
+	gotFast := 0
+drain:
+	for {
+		select {
+		case <-fast.C:
+			gotFast++
+		default:
+			break drain
+		}
+	}
+	if gotFast == 0 {
+		t.Errorf("fast subscriber received zero events; expected near %d", sseSubscriberBuffer)
+	}
+}
+
+// TestGetEventsServesSSEStream walks the whole stack: subscribe to
+// /api/v1/events, publish an event via the broker, read it off the wire and
+// assert the SSE framing matches the spec.
+func TestGetEventsServesSSEStream(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req = req.WithContext(ctx)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type %q, want text/event-stream", ct)
+	}
+
+	// Read until we've seen the ": connected" line — proves the handler
+	// flushed the headers and is now sitting on the select.
+	br := bufio.NewReader(resp.Body)
+	if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, ":") {
+		t.Fatalf("initial comment line: %q (err=%v)", line, err)
+	}
+
+	// Wait until the subscriber registers before publishing — Subscribe runs
+	// inside the handler goroutine, which may not have reached its Subscribe
+	// call yet.
+	waitForSubscribers(t, s.broker, 1)
+
+	want := apiv1.GlobalLockView{Held: true, Live: true, Pid: 7, Match: "abc"}
+	if err := s.broker.Publish(EventLock, want); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read one event block: id / event / data lines, then a blank line.
+	id, name, data := readSSEEvent(t, br)
+	if id == "" || name != string(EventLock) {
+		t.Fatalf("event header mismatch: id=%q event=%q", id, name)
+	}
+	var got apiv1.GlobalLockView
+	if err := json.Unmarshal([]byte(data), &got); err != nil {
+		t.Fatalf("decode SSE data: %v — raw=%q", err, data)
+	}
+	if got != want {
+		t.Errorf("payload: got %+v, want %+v", got, want)
+	}
+
+	// Cancel the request — the handler should exit cleanly, releasing its
+	// subscriber slot from the broker.
+	cancel()
+	waitForSubscribers(t, s.broker, 0)
+}
+
+// TestGetEventsRequiresAuth proves the SSE endpoint is gated by the same
+// session-cookie / Bearer rules as the rest of /api/v1.
+func TestGetEventsRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401 — body=%s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type %q, want application/json", ct)
+	}
+}
+
+// TestGetEventsCancelDoesNotLeak proves that cancelling the request context
+// releases the broker subscription — and the handler goroutine — promptly.
+// This is the "stream closes cleanly on context cancel; no goroutine leak"
+// requirement from #259.
+func TestGetEventsCancelDoesNotLeak(t *testing.T) {
+	s, _ := newTestServer(t)
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+
+	baseGoroutines := runtime.NumGoroutine()
+
+	// Spin up several SSE clients, then cancel them all.
+	const n = 8
+	var wg sync.WaitGroup
+	cancels := make([]context.CancelFunc, n)
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/events", nil)
+			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			// Read at least one byte to confirm the stream is established
+			// before the test cancels.
+			_, _ = io.ReadAll(io.LimitReader(resp.Body, 1))
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+	}
+	waitForSubscribers(t, s.broker, n)
+
+	for _, c := range cancels {
+		c()
+	}
+	wg.Wait()
+	waitForSubscribers(t, s.broker, 0)
+
+	// Headroom: net/http server goroutines may briefly outlive the request,
+	// so allow a small slack and a couple of retries before concluding leak.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine()-baseGoroutines < 8 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Errorf("goroutine leak suspected: started=%d, now=%d", baseGoroutines, runtime.NumGoroutine())
+}
+
+// TestPollerEmitsRunEventOnStateTransition is the headline acceptance test
+// from #259: when a run transitions state on disk, a subscribed client
+// receives an event without re-polling.
+func TestPollerEmitsRunEventOnStateTransition(t *testing.T) {
+	s, _ := newTestServer(t)
+	sub := s.broker.Subscribe()
+	defer s.broker.Unsubscribe(sub)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+	// Establish a baseline snapshot so the first state we write counts as a
+	// transition (rather than the initial-population event).
+	p.tick()
+	drainSubscriber(sub)
+
+	// Seed one issue with a single run and re-tick.
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 42, "plan", now)
+	p.tick()
+
+	// Read events until we see one of kind EventRun whose payload names the
+	// issue we just seeded. The same tick also emits dashboard + issue events,
+	// so the run event may not be first.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Name != EventRun {
+				continue
+			}
+			var rv apiv1.RunView
+			if err := json.Unmarshal(ev.Data, &rv); err != nil {
+				t.Fatalf("decode run event: %v", err)
+			}
+			if rv.LoopName != "demo" || rv.IssueNum != 42 {
+				t.Errorf("run event mismatch: %+v", rv)
+			}
+			return
+		case <-deadline:
+			t.Fatal("did not receive a run event after seeding a fresh run")
+		}
+	}
+}
+
+// TestPollerSuppressesDuplicates proves that two ticks against the same
+// on-disk state emit at most one set of change events — the per-event change
+// detection is what stops the broker from spamming clients every tick.
+func TestPollerSuppressesDuplicates(t *testing.T) {
+	s, _ := newTestServer(t)
+	sub := s.broker.Subscribe()
+	defer s.broker.Unsubscribe(sub)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 7, "plan", now)
+	p.tick()
+	drainSubscriber(sub)
+
+	// Second tick with no on-disk changes must not emit any event.
+	p.tick()
+	select {
+	case ev := <-sub.C:
+		t.Errorf("unexpected event on second tick (no state change): %s %s", ev.Name, ev.Data)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestPollerRunRespectsContextCancel proves the Poller goroutine exits when
+// its context is cancelled — the daemon relies on this for shutdown.
+func TestPollerRunRespectsContextCancel(t *testing.T) {
+	s, _ := newTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		(&Poller{
+			Data:     s.cfg.Data,
+			Broker:   s.broker,
+			Now:      s.now,
+			Interval: 10 * time.Millisecond,
+		}).Run(ctx)
+		close(done)
+	}()
+	// Give the Poller a moment to settle into its select.
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Poller.Run did not exit on context cancel")
+	}
+}
+
+// waitForSubscribers blocks until the broker reports the expected count or
+// the test deadline elapses. Used to defeat the inherent race between an HTTP
+// client returning and the server-side handler reaching its Subscribe call.
+func waitForSubscribers(t *testing.T, b *Broker, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.Subscribers() == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("Subscribers()=%d, want %d", b.Subscribers(), want)
+}
+
+// readSSEEvent parses one event block (id / event / data, terminated by a
+// blank line) from a text/event-stream reader. Comments and unknown fields
+// are skipped, which is exactly what an EventSource implementation does.
+func readSSEEvent(t *testing.T, br *bufio.Reader) (id, name, data string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out reading SSE event")
+		}
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if name != "" || data != "" || id != "" {
+				return
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "id: "):
+			id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			if data != "" {
+				data += "\n"
+			}
+			data += strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+// drainSubscriber empties whatever events the subscriber has already
+// buffered. Used between Poller ticks to isolate the events from one tick.
+func drainSubscriber(s *Subscriber) {
+	for {
+		select {
+		case <-s.C:
+		default:
+			return
+		}
+	}
+}
