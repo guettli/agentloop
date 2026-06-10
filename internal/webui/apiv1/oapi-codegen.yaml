@@ -1,0 +1,19 @@
+# oapi-codegen config for the v1 Web UI HTTP API.
+#
+# The generated file is the boundary between the OpenAPI contract and the
+# (still-to-be-written) handler implementation: it carries the server
+# interface (ServerInterface), a net/http-compatible router (HandlerFromMux),
+# the request/response types and the strict-server wrapper.
+#
+# Drift guard: `go generate ./...` regenerates this file; CI fails if the
+# committed output differs from the freshly generated one (see .github/
+# workflows/ci.yml).
+package: apiv1
+output: zz_generated.go
+generate:
+  std-http-server: true
+  strict-server: true
+  models: true
+  embedded-spec: true
+output-options:
+  skip-prune: true
