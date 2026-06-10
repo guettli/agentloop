@@ -102,6 +102,9 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 		{http.MethodGet, "/api/v1/passkeys/pending"},
 		{http.MethodPost, "/api/v1/passkeys/pending/bob/approve"},
 		{http.MethodPost, "/api/v1/passkeys/pending/bob/reject"},
+		{http.MethodGet, "/api/v1/tokens"},
+		{http.MethodPost, "/api/v1/tokens"},
+		{http.MethodDelete, "/api/v1/tokens/abc"},
 	}
 	for _, e := range endpoints {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {
@@ -122,15 +125,128 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 
 // TestAPIv1BearerTokenIsAccepted mirrors TestAPIv1ListLoops but proves the
 // cookieAuth / bearerAuth interchangeability declared in the spec — a CLI
-// client sending Authorization: Bearer <session> works without a cookie jar.
+// client sending Authorization: Bearer <token> works without a cookie jar.
 func TestAPIv1BearerTokenIsAccepted(t *testing.T) {
 	s, _ := newTestServer(t)
-	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	_, plain, err := s.cfg.Store.NewToken("alice", "ci",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
-	req.Header.Set("Authorization", "Bearer "+sess.Token)
+	req.Header.Set("Authorization", "Bearer "+plain)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1BearerTokenInvalid covers the revoked / expired / unknown cases —
+// all three look identical from the client's perspective: a JSON 401.
+func TestAPIv1BearerTokenInvalid(t *testing.T) {
+	s, _ := newTestServer(t)
+	tok, plain, err := s.cfg.Store.NewToken("alice", "ci",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, bearer string
+	}{
+		{"unknown", "agl_neverexisted"},
+		{"empty", ""},
+		{"garbage", "not-a-token"},
+	}
+	// Revoke the live token; its plaintext should now also fail.
+	if err := s.cfg.Store.DeleteToken(tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct{ name, bearer string }{"revoked", plain})
+	// Expired token.
+	_, expiredPlain, err := s.cfg.Store.NewToken("alice", "short",
+		[]string{store.TokenScopeRead}, s.now().Add(time.Minute), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := s.now
+	s.SetClock(func() time.Time { return prev().Add(2 * time.Minute) })
+	defer s.SetClock(prev)
+	cases = append(cases, struct{ name, bearer string }{"expired", expiredPlain})
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+			if c.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+c.bearer)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("status %d, want 401 — body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestAPIv1ReadTokenForbiddenOnActionEndpoint nails down the scope rule: a
+// read-only token can call any GET but must be rejected with 403 on the
+// mutating endpoints — anything POST/DELETE under /api/v1.
+func TestAPIv1ReadTokenForbiddenOnActionEndpoint(t *testing.T) {
+	s, _ := newTestServer(t)
+	_, plain, err := s.cfg.Store.NewToken("alice", "ro",
+		[]string{store.TokenScopeRead}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	actEndpoints := []struct {
+		method, path string
+	}{
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/approve"},
+		{http.MethodPost, "/api/v1/passkeys/pending/bob/reject"},
+		{http.MethodGet, "/api/v1/tokens"},
+		{http.MethodPost, "/api/v1/tokens"},
+		{http.MethodDelete, "/api/v1/tokens/abc"},
+	}
+	for _, e := range actEndpoints {
+		t.Run(e.method+" "+e.path, func(t *testing.T) {
+			req := httptest.NewRequest(e.method, e.path, nil)
+			req.Header.Set("Authorization", "Bearer "+plain)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status %d, want 403 — body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestAPIv1ActTokenCanCallActionEndpoint is the positive counterpart: a token
+// that explicitly carries `act` can drive the mutating endpoints.
+func TestAPIv1ActTokenCanCallActionEndpoint(t *testing.T) {
+	s, _ := newTestServer(t)
+	_, plain, err := s.cfg.Store.NewToken("alice", "rw",
+		[]string{store.TokenScopeAct}, time.Time{}, s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := store.NewUserHandle()
+	if err := s.cfg.Store.SavePending(&store.Pending{
+		User:      store.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()},
+		CreatedAt: s.now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/passkeys/pending/bob/approve", nil)
+	req.Header.Set("Authorization", "Bearer "+plain)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -494,6 +610,81 @@ func TestAPIv1RejectPendingPasskeyNotFound(t *testing.T) {
 	s, _ := newTestServer(t)
 	w := authedAPI(t, s, http.MethodPost, "/api/v1/passkeys/pending/ghost/reject", "")
 	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateAndListTokens drives the token management endpoints over the
+// real HTTP surface — the operator's cookie session creates a token, lists it,
+// then revokes it. The plaintext must be present on creation and never echoed
+// again.
+func TestAPIv1CreateAndListTokens(t *testing.T) {
+	s, _ := newTestServer(t)
+	body := `{"name":"ci ingest","scopes":["read"]}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/tokens", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var created apiv1.TokenCreated
+	decode(t, w, &created)
+	if !strings.HasPrefix(created.Plaintext, "agl_") {
+		t.Errorf("plaintext=%q, want agl_ prefix", created.Plaintext)
+	}
+	if created.Token.Id == "" || created.Token.Username != "alice" {
+		t.Errorf("Token=%+v", created.Token)
+	}
+
+	// List must show the token; the plaintext must not be re-served.
+	wl := authedAPI(t, s, http.MethodGet, "/api/v1/tokens", "")
+	if wl.Code != http.StatusOK {
+		t.Fatalf("list status %d", wl.Code)
+	}
+	if strings.Contains(wl.Body.String(), created.Plaintext) {
+		t.Errorf("ListTokens leaked the plaintext: %s", wl.Body.String())
+	}
+	var list []apiv1.TokenView
+	decode(t, wl, &list)
+	if len(list) != 1 || list[0].Id != created.Token.Id {
+		t.Fatalf("list=%+v", list)
+	}
+
+	// Bearer-authenticated GET works with the freshly minted plaintext.
+	greq := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+	greq.Header.Set("Authorization", "Bearer "+created.Plaintext)
+	gw := httptest.NewRecorder()
+	s.ServeHTTP(gw, greq)
+	if gw.Code != http.StatusOK {
+		t.Fatalf("bearer-GET status %d, body=%s", gw.Code, gw.Body.String())
+	}
+
+	// Revoke; the same plaintext must now 401 on subsequent requests.
+	rw := authedAPI(t, s, http.MethodDelete, "/api/v1/tokens/"+created.Token.Id, "")
+	if rw.Code != http.StatusNoContent {
+		t.Fatalf("revoke status %d, body=%s", rw.Code, rw.Body.String())
+	}
+	greq = httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
+	greq.Header.Set("Authorization", "Bearer "+created.Plaintext)
+	gw = httptest.NewRecorder()
+	s.ServeHTTP(gw, greq)
+	if gw.Code != http.StatusUnauthorized {
+		t.Errorf("post-revoke status %d, want 401", gw.Code)
+	}
+}
+
+// TestAPIv1RevokeTokenNotFound is the 404 path on revoke.
+func TestAPIv1RevokeTokenNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/tokens/no-such-token", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateTokenRejectsEmptyName is the 400 path on create.
+func TestAPIv1CreateTokenRejectsEmptyName(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/tokens", `{"name":""}`)
+	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
 	}
 }

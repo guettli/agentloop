@@ -127,6 +127,14 @@ func (s *Server) routes() {
 	// path.
 	s.mux.HandleFunc("GET /api/v1/summary", s.handleSummary)
 
+	// Published spec + interactive docs. Unauthenticated — the spec is the
+	// public-facing contract and is read-only; the docs viewer is a static
+	// HTML stub that loads the spec from the same origin. See docs/api.md for
+	// the versioning + stability policy.
+	s.mux.HandleFunc("GET /api/v1/openapi.yaml", s.handleOpenAPIYAML)
+	s.mux.HandleFunc("GET /api/v1/openapi.json", s.handleOpenAPIJSON)
+	s.mux.HandleFunc("GET /api/v1/docs", s.handleAPIDocs)
+
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
 }

@@ -18,8 +18,16 @@ info:
     operation. The browser SPA sends `agentloop_session` as an HTTP-only
     cookie; programmatic clients (CLI, automation) send a `Bearer` token via
     `Authorization`. The audience is internal-only (see issue #254). Public
-    endpoints — webhook receipt, Prometheus `/metrics`, login/registration —
-    sit outside `/api/v1` and are out of scope here.
+    endpoints — webhook receipt, Prometheus `/metrics`, login/registration,
+    the raw spec at `/api/v1/openapi.{json,yaml}` and the docs viewer at
+    `/api/v1/docs` — sit outside the authenticated surface and are
+    documented in `docs/api.md`.
+
+    Bearer tokens carry one or more scopes. `read` grants every safe GET on
+    `/api/v1`; `act` is additionally required to call mutating endpoints
+    (anything POST/DELETE). Cookie sessions are minted via WebAuthn and
+    always carry both scopes. Scope mismatches return `403 Forbidden`;
+    missing, expired or revoked credentials return `401 Unauthorized`.
 servers:
   - url: /
     description: Same-origin, the URL the Web UI is served from.
@@ -37,6 +45,8 @@ tags:
     description: Global agentloop.lock state.
   - name: passkeys
     description: Passkey registration approval queue and approved-user list.
+  - name: tokens
+    description: Bearer-token issuance, listing and revocation.
   - name: events
     description: SSE event payload schemas (the stream itself is defined elsewhere).
 
@@ -299,7 +309,7 @@ paths:
       summary: Approve a pending passkey registration.
       security:
         - cookieAuth: []
-        - bearerAuth: []
+        - bearerAuth: [act]
       parameters:
         - $ref: "#/components/parameters/Username"
       responses:
@@ -311,6 +321,8 @@ paths:
                 $ref: "#/components/schemas/ApprovedPasskey"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -327,7 +339,7 @@ paths:
       summary: Reject (delete) a pending passkey registration.
       security:
         - cookieAuth: []
-        - bearerAuth: []
+        - bearerAuth: [act]
       parameters:
         - $ref: "#/components/parameters/Username"
       responses:
@@ -335,6 +347,94 @@ paths:
           description: Pending registration removed.
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/tokens:
+    get:
+      operationId: listTokens
+      tags: [tokens]
+      summary: List all API tokens.
+      description: |
+        Returns every persisted token, newest-first. The plaintext is never
+        echoed — `LookupToken` is the only way to recover the user, and it
+        only works with the original plaintext.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      responses:
+        "200":
+          description: Tokens, sorted newest-first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TokenView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createToken
+      tags: [tokens]
+      summary: Mint a new API token.
+      description: |
+        Returns the freshly minted token. The `plaintext` field is the only
+        time the server reveals the bearer string; the operator must copy
+        it now or revoke the token and create another.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenCreateRequest"
+      responses:
+        "201":
+          description: The freshly created token plus its one-time plaintext.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenCreated"
+        "400":
+          description: Invalid request body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/tokens/{id}:
+    delete:
+      operationId: revokeToken
+      tags: [tokens]
+      summary: Revoke (delete) an API token.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The token's opaque ID.
+          schema:
+            type: string
+            pattern: "^[a-zA-Z0-9_-]{1,64}$"
+      responses:
+        "204":
+          description: Token removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -381,6 +481,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: |
+        The authenticated principal is missing a required scope (for example a
+        read-only bearer token calling an action endpoint).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotFound:
       description: The requested loop, issue, run or file does not exist.
       content:
@@ -401,8 +509,12 @@ components:
       scheme: bearer
       bearerFormat: opaque
       description: |
-        Programmatic-client bearer token. The audience is internal-only —
-        the operator mints these tokens locally; there is no /token endpoint.
+        Programmatic-client bearer token. Tokens are minted via
+        `POST /api/v1/tokens` (operator-only) and revoked via
+        `DELETE /api/v1/tokens/{id}`. The plaintext starts with `agl_`; it
+        is shown to the operator exactly once at creation and only its
+        SHA-256 hash is persisted. Tokens carry one or more scopes:
+        `read` (all GET endpoints) and `act` (mutating endpoints).
 
   schemas:
     Error:
@@ -845,6 +957,95 @@ components:
           type: integer
           format: int32
           description: Number of registered WebAuthn credentials for the user.
+
+    TokenScope:
+      type: string
+      enum: [read, act]
+      description: |
+        `read` covers every safe GET on `/api/v1`; `act` is additionally
+        required for any mutating endpoint. New tokens always include
+        `read`; the operator opts in to `act`.
+
+    TokenView:
+      type: object
+      description: |
+        Metadata for one persisted API token. The plaintext is never echoed —
+        only the hash is stored, and only `TokenCreated` surfaces the
+        original bearer string (once, at creation).
+      additionalProperties: false
+      required: [id, username, name, scopes, createdAt]
+      properties:
+        id:
+          type: string
+          description: Opaque public identifier; the argument to revoke.
+        username:
+          type: string
+          description: Operator who created the token.
+        name:
+          type: string
+          description: Operator-typed label (e.g. "ci ingest").
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenScope"
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: |
+            Absolute expiry. Omitted (or zero) when the token never expires
+            and must be revoked explicitly.
+        lastUsedAt:
+          type: string
+          format: date-time
+          description: |
+            Timestamp of the last successful authentication, updated lazily.
+            Omitted when the token has not yet been used.
+
+    TokenCreateRequest:
+      type: object
+      description: Body for `POST /api/v1/tokens`.
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Operator-typed label. 1–128 characters.
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenScope"
+          description: |
+            Requested scopes. `read` is always granted; pass `["act"]` (or
+            include "act" alongside "read") to mint a token that can call
+            mutating endpoints too.
+        expiresInSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Optional TTL. Zero/omitted means the token never expires; any
+            positive value is added to the server clock to derive
+            `expiresAt`.
+
+    TokenCreated:
+      type: object
+      description: |
+        Response body for `POST /api/v1/tokens`. The `plaintext` field is the
+        only time the server reveals the bearer string — copy it now or
+        revoke the token and create another.
+      additionalProperties: false
+      required: [token, plaintext]
+      properties:
+        token:
+          $ref: "#/components/schemas/TokenView"
+        plaintext:
+          type: string
+          description: |
+            The bearer value to send in `Authorization: Bearer <plaintext>`.
+            Begins with `agl_`. Not persisted on the server.
 
     SSEEvent:
       type: object
