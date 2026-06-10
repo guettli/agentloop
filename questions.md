@@ -153,3 +153,33 @@ live-only CI gate), say so and I'll flip GetIssue/GetPR/comments to MarkDirty-an
 Write methods forward to the underlying client, then **write-through the known mutation to the
 mirror row in place** (labels/body/state — no GET) and MarkDirty for the authoritative refresh, so
 a read-after-write sees the change immediately without a fetch.
+
+## 9. Live deployment findings (issue #329 rollout)
+
+Deployed to the live cluster (agentloop.thomas-guettler.de) and tested end-to-end.
+
+**Working (verified live):**
+- ColdSync: `sharedinbox` seeded 107 issues / 3 PRs, `agentloop` 174 issues / 6 PRs.
+- `forgemirror_resync_total{trigger="startup"}=2` on `/metrics`.
+- Full receive→mirror pipeline: a correctly-signed `issues` delivery to
+  `/webhooks/agentloop` returned 202, then `forgemirror_dirty_marked_total=1` and
+  `forgemirror_reconcile_total{result="ok"}=1` — i.e. signature verify →
+  ResourceKeys → MarkDirty → Reconciler GET → mirror upsert all work in prod.
+- Webhook install now runs per-loop after git-sync (fixed the startup race).
+
+**Blocked — NOT a code issue, needs operator action: forge token scopes.**
+Auto-install is attempted correctly but both forges reject it for permissions:
+- GitHub (`guettli/agentloop`): `404` listing hooks → the `GITHUB_TOKEN` in
+  agentloop-secrets lacks `admin:repo_hook` (classic) / `Webhooks: read & write`
+  (fine-grained). GitHub returns 404 (not 403) when the token can't see hooks.
+- Codeberg (`guettli/sharedinbox`): `403 "user should be an owner or a
+  collaborator with admin write"` → the `GITEA_TOKEN`'s user needs repo
+  owner/admin + `write:repository` scope.
+ACTION: re-issue both tokens with hook-admin scope and re-run
+`task k8s-create-agentloop-secret` (or `kubectl patch` the secret). The daemon
+re-attempts install once per loop per restart; the error log now names the scope.
+
+**Observed, pre-existing, out of scope:** the `agentloop` loop fails to start an
+agent for issue #299 with `git fetch ... could not read Username for github.com`
+(a worktree/credential setup error in the agent-prep path, unrelated to the
+mirror). Worth a separate look.
