@@ -128,14 +128,38 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, found.Number)
 	}
 
+	st := r.store(issue.Number)
 	switch detail.Mergeability {
 	case tracker.MergeableUnknown:
 		// GitHub computes mergeability asynchronously and reports null
-		// while the calculation runs. Treating that as "in conflict"
-		// would resume the agent to fix a phantom conflict, so we wait
-		// for the next tick when the resolved value should be available.
-		return nil
+		// while the calculation runs. Treating UNKNOWN as "in conflict"
+		// on the very first observation would resume the agent to fix a
+		// phantom conflict, so the default is to wait and re-poll.
+		//
+		// But GitHub may never recompute mergeability for a PR behind a
+		// fast-moving base — issue #274 — leaving the PR wedged forever.
+		// After p.MaxUnknownMergeabilityPolls consecutive UNKNOWN ticks
+		// the loop nudges the PR by resuming the agent to merge base
+		// into the PR branch and push: the resulting commit forces a
+		// forge-side mergeability recompute, and on a real conflict the
+		// agent resolves it as it would for a definite MergeableNo.
+		count, err := readCounter(st, unknownMergeabilityCountKey)
+		if err != nil {
+			return err
+		}
+		count++
+		if err := st.Set(unknownMergeabilityCountKey, strconv.Itoa(count)); err != nil {
+			return err
+		}
+		if p.MaxUnknownMergeabilityPolls <= 0 || count < p.MaxUnknownMergeabilityPolls {
+			return nil
+		}
+		// Fall through: treat persistent UNKNOWN as MergeableNo to break
+		// the stall (the agent's merge-base-in push doubles as the
+		// recompute nudge GitHub would otherwise never trigger).
+		fallthrough
 	case tracker.MergeableNo:
+		_ = st.Delete(unknownMergeabilityCountKey)
 		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
 			return err
 		}
@@ -152,15 +176,18 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 			budgetLabel: "conflict-fix",
 			body: fmt.Sprintf(
 				"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
-					"conflict with the base branch. Merge the base branch INTO your PR branch "+
-					"(do not rebase), resolve the conflicts, commit the merge and push to the same "+
-					"branch with a plain `git push` (no force). Exit when the push has landed.",
+					"conflict with the base branch, or the forge has been unable to compute mergeability "+
+					"after repeated polls. Merge the base branch INTO your PR branch (do not rebase), "+
+					"resolve any conflicts, commit the merge and push to the same branch with a plain "+
+					"`git push` (no force). The push also forces the forge to recompute mergeability. "+
+					"Exit when the push has landed.",
 				found.HTMLURL, found.Head, detail.Base),
-			noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict with base; resuming acpx session to resolve",
+			noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict (or stuck UNKNOWN mergeability); resuming acpx session to resolve",
 				found.Number),
 			statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
 		})
 	case tracker.MergeableYes:
+		_ = st.Delete(unknownMergeabilityCountKey)
 		// fall through to the merge / set-waiting-for-review decision
 	default:
 		return fmt.Errorf("unknown mergeability %q for PR #%d", detail.Mergeability, found.Number)
@@ -239,6 +266,21 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 			"agentloop: %s on PR #%d; %s budget exhausted (%d/%d).",
 			spec.budgetLabel, pr.Number, spec.budgetLabel, count, spec.budget))
 	}
+	// Gate against the merge-fix lane: too many concurrent rebase/CI-fix
+	// agents would all touch the same base branch at once, so hold the
+	// relaunch when the lane is full and try again on the next tick.
+	// Skipped when the issue is already marker-tagged (a previously-held
+	// relaunch retrying within the same tick is part of the existing
+	// lane occupancy, not a new occupant).
+	if !r.isMergeFixActive(n) {
+		active, err := r.countMergeFixActive(ctx, p)
+		if err != nil {
+			return err
+		}
+		if active >= p.MergeFixConcurrency {
+			return nil
+		}
+	}
 	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
@@ -316,6 +358,12 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 		return err
 	}
 
+	// Mark the relaunch as occupying the merge-fix lane (issue #274) BEFORE
+	// the label move so start() sees the marker as soon as the issue lands
+	// back in InProcessLabel and does not double-count it as a coding slot.
+	if err := st.Set(mergeFixActiveKey, "1"); err != nil {
+		return err
+	}
 	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InProcessLabel)); err != nil {
 		return err
 	}

@@ -81,6 +81,12 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.MaxConflictFixes == nil {
 		p.MaxConflictFixes = base.MaxConflictFixes
 	}
+	if fm.MergeFixConcurrency == nil {
+		p.MergeFixConcurrency = base.MergeFixConcurrency
+	}
+	if fm.MaxUnknownMergeabilityPolls == nil {
+		p.MaxUnknownMergeabilityPolls = base.MaxUnknownMergeabilityPolls
+	}
 	if len(fm.Routes) == 0 && len(base.Routes) > 0 {
 		p.Routes = make(map[string]string, len(base.Routes))
 		for k, v := range base.Routes {

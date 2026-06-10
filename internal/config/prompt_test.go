@@ -801,3 +801,75 @@ body
 		t.Fatalf("expected concurrency error, got: %v", err)
 	}
 }
+
+func TestLoadPromptMergeFixConcurrencyOverride(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+mergeFixConcurrency: 2
+maxUnknownMergeabilityPolls: 7
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MergeFixConcurrency != 2 {
+		t.Errorf("MergeFixConcurrency = %d, want 2", p.MergeFixConcurrency)
+	}
+	if p.MaxUnknownMergeabilityPolls != 7 {
+		t.Errorf("MaxUnknownMergeabilityPolls = %d, want 7", p.MaxUnknownMergeabilityPolls)
+	}
+}
+
+func TestLoadPromptMergeFixConcurrencyDefault(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MergeFixConcurrency != DefaultMergeFixConcurrency {
+		t.Errorf("MergeFixConcurrency = %d, want %d", p.MergeFixConcurrency, DefaultMergeFixConcurrency)
+	}
+	if p.MaxUnknownMergeabilityPolls != DefaultMaxUnknownMergeabilityPolls {
+		t.Errorf("MaxUnknownMergeabilityPolls = %d, want %d", p.MaxUnknownMergeabilityPolls, DefaultMaxUnknownMergeabilityPolls)
+	}
+}
+
+func TestLoadPromptBadMergeFixConcurrency(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+mergeFixConcurrency: 0
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "mergeFixConcurrency") {
+		t.Fatalf("expected mergeFixConcurrency error, got: %v", err)
+	}
+}
+
+func TestLoadPromptBadMaxUnknownMergeabilityPolls(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+maxUnknownMergeabilityPolls: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxUnknownMergeabilityPolls") {
+		t.Fatalf("expected maxUnknownMergeabilityPolls error, got: %v", err)
+	}
+}
