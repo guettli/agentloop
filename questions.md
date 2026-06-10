@@ -62,3 +62,39 @@ type in `forgemirror/keys.go`. Two wrinkles:
   The daemon backs `resolvePR` with `Mirror.PRNumberByHeadSHA` / `…ByBranch`. A nil resolver or a
   no-match drops the CI hint (nothing to mirror), matching the plan's "if no open PR matches … the
   hint is dropped".
+
+## 5. Conditional requests (ETag / If-None-Match / 304) not wired
+
+The plan's reconcile step 1 is a conditional GET that promotes `fetched_at` on a 304 without
+re-decoding. The forge abstraction (`github.com/git-pkgs/forge`) does not expose response ETags
+or accept `If-None-Match` through `internal/tracker`'s methods, so threading real conditional
+requests would require changes down in the forge wrapper.
+
+**Decision taken:** ship the `forge_etags` table + `Get/SetETag` ledger and always stamp
+`fetched_at`, but the Reconciler issues **unconditional** GETs for now (no 304 short-circuit).
+Correctness is unaffected — the hourly resync / freshness logic only needs `fetched_at`. The
+304 optimization is a follow-up once the forge layer surfaces ETags. The Reconciler talks to a
+`forgemirror.Fetcher` interface (implemented by a tracker-backed adapter) so forgemirror does not
+import `internal/tracker`.
+
+## 6. Label-events get their own resource key
+
+The plan's canonical key set is issues/{n}, issues/{n}/comments, pulls/{n}, pulls/{n}/comments,
+pulls/{n}/ci — no label-events key — and the read-freshness table gates label events on
+"issues/N not dirty". Fetching label events inside every issue reconcile would add a second
+(GitHub-only) GET to every issue refresh, even though only resolveMultiLoop (multi-labelled
+issues) consumes them.
+
+**Decision taken:** add a distinct `LabelEventsKey(n)` = `issues/{n}/labelevents`. The CachedClient
+MarkDirty's it lazily on a label-events read miss, so issue reconciles stay one GET and label-event
+timing stays independent and lazy. Minor deviation from the 5-key set; behaviourally matches "lazy
+on first read".
+
+## 7. Reconciler retry timing
+
+dirty_at is the debounce anchor for coalescing a burst (ON CONFLICT DO NOTHING keeps the first
+mark's dirty_at). A row is "due" when now >= dirty_at + debounce. On a failed GET the Reconciler
+bumps attempts, records last_error, and sets dirty_at = now + backoff (exponential, capped), so the
+next due time is ~now+backoff (plus one negligible debounce). The bit stays set, so reconciliation
+is self-healing. **Decision taken:** accept the extra ~debounce on retries as negligible vs. the
+seconds-scale backoff.

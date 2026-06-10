@@ -6,6 +6,24 @@ import (
 	"time"
 )
 
+// tmpDB returns a path to a fresh mirror file in a temp dir.
+func tmpDB(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "forge.db")
+}
+
+// liveMirror opens a fresh mirror with the real wall clock, for tests that run
+// the Reconciler (whose debounce/due logic needs an advancing clock).
+func liveMirror(t *testing.T) *Mirror {
+	t.Helper()
+	m, err := Open(tmpDB(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
 // testMirror opens a fresh mirror with a controllable clock.
 func testMirror(t *testing.T) (*Mirror, *time.Time) {
 	t.Helper()

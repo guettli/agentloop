@@ -69,11 +69,22 @@ type WorkflowRunRow struct {
 	HTMLURL      string
 }
 
-// rfc3339 formats t in the canonical text form stored in TEXT columns.
-func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+// tsLayout is a FIXED-WIDTH RFC3339 layout: always 9 fractional digits and a
+// "Z" zone (we store UTC). Fixed width is essential — RFC3339Nano trims
+// trailing zeros, which makes timestamps NOT lexicographically sortable as TEXT
+// (e.g. "...00.5Z" < "...00Z"), and several queries compare/order the stored
+// timestamp strings directly (dirty_queue due selection, the updated_at
+// monotonic guard). A constant-width format keeps lexical order == chronological
+// order.
+const tsLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
-// parseTime parses a stored RFC3339 timestamp. A zero/empty value parses to the
-// zero Time so callers can treat "never" uniformly.
+// rfc3339 formats t in the canonical, lexicographically-sortable text form
+// stored in TEXT columns.
+func rfc3339(t time.Time) string { return t.UTC().Format(tsLayout) }
+
+// parseTime parses a stored timestamp. A zero/empty value parses to the zero
+// Time so callers can treat "never" uniformly. It accepts any RFC3339 form so
+// historical rows still read back.
 func parseTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}
