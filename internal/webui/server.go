@@ -117,12 +117,18 @@ func (s *Server) routes() {
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// /api/v1/summary feeds the `agentloop cluster-status` CLI via the API
-	// server's pod-proxy subresource (see internal/k8s.PodProxyGet). It is
-	// read-only and unauthenticated at this layer for the same reason
-	// /metrics is: any caller already needed namespace-level RBAC to reach
-	// the Pod through the proxy.
+	// /api/v1/summary is the unauthenticated operator view consumed by the
+	// `agentloop cluster-status` CLI via the API server's pod-proxy subresource
+	// (see internal/k8s.PodProxyGet). It is read-only and unauthenticated at
+	// this layer for the same reason /metrics is: any caller already needed
+	// namespace-level RBAC to reach the Pod through the proxy. Registered
+	// before mountAPIv1 so the more-specific pattern takes precedence; the
+	// codegen surface mounts a disjoint set of operations and never owns this
+	// path.
 	s.mux.HandleFunc("GET /api/v1/summary", s.handleSummary)
+
+	// /api/v1/* — the generated handler surface backed by Data and Store.
+	s.mountAPIv1()
 }
 
 // handleMetrics serves the Prometheus text-format exposition. Returns 503 when
