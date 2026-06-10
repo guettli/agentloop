@@ -53,3 +53,7 @@ func (stubServer) ApprovePendingPasskey(http.ResponseWriter, *http.Request, stri
 }
 func (stubServer) RejectPendingPasskey(http.ResponseWriter, *http.Request, string) {
 }
+func (stubServer) ListTokens(http.ResponseWriter, *http.Request)  {}
+func (stubServer) CreateToken(http.ResponseWriter, *http.Request) {}
+func (stubServer) RevokeToken(http.ResponseWriter, *http.Request, string) {
+}
