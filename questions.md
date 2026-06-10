@@ -43,6 +43,22 @@ mirror. The handler already reads + verifies the body.
 
 **Decision taken:** add an optional `OnWebhookDirty func(loopName string, ev webhook.Event, body []byte)`
 to `webui.Config`. The handler calls it after signature verification (and before the existing
-`OnWebhook` wake). The daemon wires it to compute `webhook.ResourceKeys(ev, body)` and call
+`OnWebhook` wake). The daemon wires it to compute `webhook.ResourceKeys(ev, body, resolve)` and call
 `MarkDirty` on the loop's mirror via the registry. `internal/webui` does not import
 `forgemirror` — it only passes the verified event + body back out.
+
+## 4. ResourceKeys return type + CI SHA→PR resolution
+
+The plan names `webhook.ResourceKeys(ev, body) []ResourceKey` and puts the `ResourceKey`
+type in `forgemirror/keys.go`. Two wrinkles:
+
+- **Type ownership:** to avoid a second key type, `webhook.ResourceKeys` returns
+  `[]forgemirror.ResourceKey`, so `internal/webhook` imports `internal/forgemirror`. No cycle
+  (forgemirror does not import webhook). **Decision taken:** accept this import.
+- **CI events can't be resolved from the body alone:** `check_run`/`check_suite`/`workflow_run`/
+  `status`/`pipeline` only carry a head SHA (+ branch), and the plan resolves the PR by matching
+  that SHA against `prs.head_sha` in the mirror. So `ResourceKeys` takes a resolver:
+  `ResourceKeys(ev Event, body []byte, resolvePR func(sha, branch string) (int, bool)) []ResourceKey`.
+  The daemon backs `resolvePR` with `Mirror.PRNumberByHeadSHA` / `…ByBranch`. A nil resolver or a
+  no-match drops the CI hint (nothing to mirror), matching the plan's "if no open PR matches … the
+  hint is dropped".
