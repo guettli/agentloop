@@ -22,11 +22,15 @@ type Dispatcher interface {
 	// Classify inspects a finished run that produced no usable output and
 	// reports whether the failure was infrastructure-side (the worker Pod
 	// never reached the agent, e.g. ImagePullBackOff / FailedMount / Job
-	// DeadlineExceeded before the container started). ok=true means an
-	// infrastructure failure was identified; ok=false means the classifier
-	// has no infra signal and the caller should treat the failure as a
-	// regular agent failure. The loop runner uses this to keep cluster-side
-	// breakage from burning the issue's escalation budget (issue #216).
+	// DeadlineExceeded before the container started) or a mid-flight Job
+	// timeout (the container DID run but was killed by the Job's
+	// activeDeadlineSeconds — see StartFailure.Timeout). ok=true means
+	// either signal was identified; ok=false means the classifier has no
+	// signal and the caller should treat the failure as a regular agent
+	// failure. The loop runner uses this to keep cluster-side breakage from
+	// burning the issue's escalation budget (issue #216) and to route
+	// mid-flight timeouts through their own resume-and-retry budget
+	// (issue #298).
 	Classify(ctx context.Context, info lock.Info) (sf StartFailure, ok bool, err error)
 	// Adopt enumerates the live agent runs the dispatcher knows about,
 	// keyed by issue number. The loop runner calls it at the start of every
@@ -54,6 +58,15 @@ type StartFailure struct {
 	// Terminated at any point — i.e. the agent did start. The loop runner
 	// treats only AgentStarted=false as an infra failure to retry; an
 	// AgentStarted=true result falls through to the existing agent-failure
-	// retry path.
+	// retry path, unless Timeout is also set (see below).
 	AgentStarted bool
+	// Timeout is true when the worker container ran but was killed mid-run
+	// because the Job's activeDeadlineSeconds elapsed (SIGTERM). It is set
+	// alongside AgentStarted=true and Reason="DeadlineExceeded" so the loop
+	// runner can resume the same acpx session against its own timeout
+	// budget instead of consuming the agent restart budget (issue #298). A
+	// DeadlineExceeded before the container reached Running is reported as
+	// an infra start-failure (Timeout=false, AgentStarted=false) so the
+	// existing infra-retry path handles it.
+	Timeout bool
 }

@@ -157,6 +157,17 @@ func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.Sta
 	return r.dispatcher().Start(ctx, issue, spec)
 }
 
+// promptTimeoutSecs returns the prompt's per-run timeout budget in whole
+// seconds, for use as StartSpec.TimeoutSecs. Zero means "no per-prompt
+// override" — the dispatcher then falls back to the loop-wide acpx-config
+// default.
+func promptTimeoutSecs(p *config.Prompt) int {
+	if p == nil || p.Timeout <= 0 {
+		return 0
+	}
+	return int(p.Timeout / time.Second)
+}
+
 // live reports whether the lock owner identified by info is still alive,
 // going through the configured dispatcher so K8s mode can poll a Job's status
 // instead of /proc.
@@ -992,16 +1003,43 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// Evicted, Unschedulable) the loop runner re-dispatches with backoff
 		// against its own infra-retry budget instead of consuming the agent
 		// restart budget and escalating to NeedSupervisor (issue #216).
-		// Otherwise — agent ran and died, or classifier had no signal — fall
-		// through to the existing transient-retry path.
-		writeRunStats(runDir, agent.Result{}, false, r.now())
-		if sf, infra, classifyErr := r.classifyStartFailure(ctx, issue); classifyErr != nil {
-			log.Printf("issue %d: classify start failure: %v", issue.Number, classifyErr)
-		} else if infra {
-			return r.handleInfraFailure(ctx, p, issue, sf)
+		// A mid-flight Job timeout (DeadlineExceeded with the container
+		// observed Running/Terminated) resumes the same acpx session against
+		// its own MaxTimeouts budget (issue #298). Otherwise — agent ran and
+		// died, or classifier had no signal — fall through to the existing
+		// transient-retry path.
+		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+			writeRunStats(runDir, agent.Result{}, false, r.now())
+			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+		} else {
+			switch kind {
+			case "infra":
+				writeRunStats(runDir, agent.Result{}, false, r.now())
+				return r.handleInfraFailure(ctx, p, issue, sf)
+			case "timeout":
+				writeRunStatsTimedOut(runDir, agent.Result{}, r.now())
+				return r.handleTimeout(ctx, p, issue, sf, runDir)
+			default:
+				writeRunStats(runDir, agent.Result{}, false, r.now())
+			}
 		}
 		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
 		return r.retryOrFail(ctx, p, issue, base)
+	}
+	// Mid-flight Job timeout signature: the stream produced JSON (so the
+	// agent did substantive work) but no terminal result, and the dispatcher
+	// reports a Job DeadlineExceeded with the container observed
+	// Running/Terminated. Route through handleTimeout so the same acpx
+	// session can be resumed against its own MaxTimeouts budget (issue #298)
+	// instead of consuming the agent restart budget. Done before
+	// writeRunStats so the per-run stats reflect the timeout outcome.
+	if !res.Success && res.Crashed && res.InputTokens == 0 && res.OutputTokens == 0 {
+		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+		} else if kind == "timeout" {
+			writeRunStatsTimedOut(runDir, res, r.now())
+			return r.handleTimeout(ctx, p, issue, sf, runDir)
+		}
 	}
 	writeRunStats(runDir, res, res.Success, r.now())
 	if !res.Success {
@@ -1198,13 +1236,14 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return false, err
@@ -1315,13 +1354,14 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return false, err
@@ -1421,26 +1461,33 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	return r.fail(ctx, issue, r.retryDeclinedNote(issue.Number, p, base))
 }
 
-// classifyStartFailure asks the dispatcher whether the missing-output failure
-// on issue.Number was infrastructure-side (worker Pod never reached the agent).
-// Returns (sf, true, nil) on an infra failure; (_, false, nil) when the
-// dispatcher has no infra signal (e.g. agent ran and died, or a lockless tick).
-// A classifier error is returned to the caller, which logs it and falls
-// through to the existing agent-retry path — better to occasionally treat an
-// infra failure as agent-side than to silently loop on a buggy classifier.
-func (r *Runner) classifyStartFailure(ctx context.Context, issue forges.Issue) (agent.StartFailure, bool, error) {
+// classifyRunFailure asks the dispatcher how the failed run on issue.Number
+// died. It returns the raw signal: kind="infra" for a worker that never
+// reached the agent (issue #216), kind="timeout" for a worker that ran but
+// was killed mid-flight by the Job's activeDeadlineSeconds (issue #298), and
+// kind="" when the dispatcher has no signal — the caller then treats the
+// failure as agent-side. A classifier error is returned so the caller can
+// log it and fall through to the existing agent-retry path.
+func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (agent.StartFailure, string, error) {
 	info, ok, err := lock.Read(r.lockPath(issue.Number))
 	if err != nil || !ok {
-		return agent.StartFailure{}, false, err
+		return agent.StartFailure{}, "", err
 	}
-	sf, infra, err := r.dispatcher().Classify(ctx, info)
+	sf, ok, err := r.dispatcher().Classify(ctx, info)
 	if err != nil {
-		return agent.StartFailure{}, false, err
+		return agent.StartFailure{}, "", err
 	}
-	if !infra || sf.AgentStarted {
-		return agent.StartFailure{}, false, nil
+	if !ok {
+		return agent.StartFailure{}, "", nil
 	}
-	return sf, true, nil
+	switch {
+	case sf.Timeout:
+		return sf, "timeout", nil
+	case !sf.AgentStarted:
+		return sf, "infra", nil
+	default:
+		return agent.StartFailure{}, "", nil
+	}
 }
 
 // handleInfraFailure routes one infrastructure-side run failure: bump the
@@ -1501,6 +1548,131 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 		_ = r.updateIssueSummary(ctx, refreshed)
 	}
 	return nil
+}
+
+// handleTimeout routes one mid-flight Job timeout (the worker container ran
+// but was killed by activeDeadlineSeconds): bump the per-issue timeout
+// counter and either resume the same acpx session with a follow-up "your run
+// was cut short" prompt, or — when MaxTimeouts is exhausted — escalate to
+// NeedSupervisor with a clear "repeatedly timed out" diagnostic note. The
+// agent restart counter is NOT touched; a mid-flight timeout is not an agent
+// crash and must not deplete that budget (issue #298).
+//
+// runDir names the directory that holds the killed run's output.json /
+// stderr so the resume comment can quote a stderr tail to the operator.
+func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string) error {
+	n := issue.Number
+	st := r.store(n)
+	count, _ := readCounter(st, timeoutsKey)
+
+	// Budget exhausted (or disabled): escalate with the timeout reason
+	// rather than a misleading "agent failed".
+	if p.MaxTimeouts <= 0 || count >= p.MaxTimeouts {
+		r.stats.timedOut++
+		note := fmt.Sprintf(
+			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
+				"The agent has repeatedly timed out (%d/%d); escalating.",
+			p.Timeout, sf.Reason, count, p.MaxTimeouts)
+		note += stderrTail(runDir)
+		return r.fail(ctx, issue, note)
+	}
+
+	// Resume the same acpx session. The worker Pod and lock are gone (the
+	// Job was deleted by activeDeadlineSeconds); maybeRestart's checks
+	// (session recorded, per-issue rate-limit budget) gate the resume.
+	session, hasSession, err := st.Get(sessionKey)
+	if err != nil {
+		return err
+	}
+	if !hasSession {
+		// Legacy run (or the session bookkeeping was cleared by a prior
+		// path): there is no acpx session to resume, so escalate.
+		r.stats.timedOut++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
+				"no acpx session is recorded to resume, so escalating.",
+			p.Timeout, sf.Reason))
+	}
+	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		r.stats.timedOut++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
+				"per-issue start rate-limit exhausted, so escalating.",
+			p.Timeout, sf.Reason))
+	}
+
+	// Release the stale lock from the killed worker before dispatching the
+	// new one — without this Live() would still see the dead Job for a tick.
+	_ = lock.Release(r.lockPath(n))
+
+	// Refresh the local branch before resuming so the agent picks up commits
+	// that landed on the base branch while it was running. A sync failure
+	// (typically a merge conflict on the agent's branch) needs a human, so
+	// escalate instead of resuming on a stale or conflicted tree.
+	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
+		r.stats.timedOut++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: cannot resume acpx session after a mid-flight timeout — syncing the local branch failed: %v", err))
+	}
+
+	newRunDir, err := st.CreateRun(r.now())
+	if err != nil {
+		return err
+	}
+	resumeBody := fmt.Sprintf(
+		"Your previous run was cut short by the worker timeout (%s) before it finished. "+
+			"Your prior context is still loaded in this session — continue from where you "+
+			"left off and finish the task.", p.Timeout)
+	promptText := agent.RenderPrompt(resumeBody, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	})
+	promptPath, err := agent.WritePrompt(newRunDir, promptText)
+	if err != nil {
+		return err
+	}
+	promptPath, err = filepath.Abs(promptPath)
+	if err != nil {
+		return err
+	}
+
+	info, err := r.dispatch(ctx, agent.Issue{
+		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
+	}, agent.StartSpec{
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(newRunDir, agent.OutputFile),
+		StderrPath:  filepath.Join(newRunDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
+	})
+	if err != nil {
+		return err
+	}
+	if err := lock.Write(r.lockPath(n), info); err != nil {
+		return err
+	}
+	next := count + 1
+	if err := st.Set(timeoutsKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	r.stats.timedOut++
+	note := fmt.Sprintf(
+		"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
+			"resuming the same acpx session (timeout %d/%d).",
+		p.Timeout, sf.Reason, next, p.MaxTimeouts)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
+	return r.watchStartup(ctx, p, issue, info)
 }
 
 // infraBackoff returns the delay before the n-th infra retry attempt:
@@ -1600,6 +1772,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(restartsKey)
 	_ = r.store(n).Delete(infraRetriesKey)
 	_ = r.store(n).Delete(infraNextAttemptKey)
+	_ = r.store(n).Delete(timeoutsKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
@@ -1960,13 +2133,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return err
@@ -2150,13 +2324,14 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return err
@@ -2626,13 +2801,14 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	info, err := r.dispatch(ctx, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	}, agent.StartSpec{
-		Bin:        r.Bin,
-		Config:     r.Acpx,
-		CloneDir:   r.cloneDir(n),
-		Session:    session,
-		PromptPath: promptPath,
-		OutputPath: filepath.Join(runDir, agent.OutputFile),
-		StderrPath: filepath.Join(runDir, agent.StderrFile),
+		Bin:         r.Bin,
+		Config:      r.Acpx,
+		CloneDir:    r.cloneDir(n),
+		Session:     session,
+		PromptPath:  promptPath,
+		OutputPath:  filepath.Join(runDir, agent.OutputFile),
+		StderrPath:  filepath.Join(runDir, agent.StderrFile),
+		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
 		return err

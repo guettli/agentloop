@@ -134,6 +134,22 @@ type StartSpec struct {
 	// OutputPath and StderrPath receive the agent's stdout and stderr.
 	OutputPath string
 	StderrPath string
+
+	// TimeoutSecs is the per-prompt run budget in seconds. When non-zero it
+	// overrides Config.Timeout for both the acpx --timeout flag and the
+	// dispatcher's Job activeDeadlineSeconds, so a long-running prompt can
+	// raise its budget without also raising the loop-wide acpx-config
+	// default. Zero falls back to Config.Timeout.
+	TimeoutSecs int
+}
+
+// effectiveTimeoutSecs returns the per-run timeout in seconds: the prompt
+// override (TimeoutSecs) when set, otherwise the loop-wide Config.Timeout.
+func (s StartSpec) effectiveTimeoutSecs() int {
+	if s.TimeoutSecs > 0 {
+		return s.TimeoutSecs
+	}
+	return s.Config.Timeout
 }
 
 // args builds the acpx argument vector:
@@ -142,8 +158,8 @@ type StartSpec struct {
 func (s StartSpec) args() []string {
 	var args []string
 	args = append(args, s.Config.GlobalArgs...)
-	if s.Config.Timeout > 0 {
-		args = append(args, "--timeout", strconv.Itoa(s.Config.Timeout))
+	if t := s.effectiveTimeoutSecs(); t > 0 {
+		args = append(args, "--timeout", strconv.Itoa(t))
 	}
 	args = append(args, "--format", OutputFormat)
 	args = append(args, s.Config.Agent)

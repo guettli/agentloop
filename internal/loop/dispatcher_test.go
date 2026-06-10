@@ -111,12 +111,18 @@ func runEnsureSession(bin string, spec agent.StartSpec) error {
 }
 
 // dispatchArgs returns the acpx prompt-launch argv, matching the order
-// agent.StartSpec.args() builds in production.
+// agent.StartSpec.args() builds in production. Mirrors the per-prompt
+// timeout override (StartSpec.TimeoutSecs) so a test that wires a non-zero
+// TimeoutSecs sees the same --timeout flag the real dispatcher uses.
 func dispatchArgs(spec agent.StartSpec) []string {
 	var args []string
 	args = append(args, spec.Config.GlobalArgs...)
-	if spec.Config.Timeout > 0 {
-		args = append(args, "--timeout", strconv.Itoa(spec.Config.Timeout))
+	timeoutSecs := spec.TimeoutSecs
+	if timeoutSecs <= 0 {
+		timeoutSecs = spec.Config.Timeout
+	}
+	if timeoutSecs > 0 {
+		args = append(args, "--timeout", strconv.Itoa(timeoutSecs))
 	}
 	args = append(args, "--format", agent.OutputFormat)
 	args = append(args, spec.Config.Agent)

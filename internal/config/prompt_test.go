@@ -355,6 +355,56 @@ body
 	}
 }
 
+func TestLoadPromptDefaultMaxTimeouts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxTimeouts != DefaultMaxTimeouts {
+		t.Errorf("MaxTimeouts = %d, want %d", p.MaxTimeouts, DefaultMaxTimeouts)
+	}
+}
+
+func TestLoadPromptExplicitMaxTimeouts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxTimeouts: 0
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxTimeouts != 0 {
+		t.Errorf("MaxTimeouts = %d, want 0", p.MaxTimeouts)
+	}
+}
+
+func TestLoadPromptBadMaxTimeouts(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxTimeouts: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxTimeouts") {
+		t.Fatalf("expected maxTimeouts error, got: %v", err)
+	}
+}
+
 func TestLoadPromptCIGate(t *testing.T) {
 	path := writePrompt(t, "code.md", `---
 inputLabel: loop/code
