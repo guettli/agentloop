@@ -1,9 +1,15 @@
 {
   "name": "agentloop-tools",
   "private": true,
-  "description": "Pins the acpx CLI used to launch coding agents. Materialized to node_modules/.bin/acpx by `pnpm install --frozen-lockfile`.",
+  "description": "Pins the acpx CLI used to launch coding agents, plus the openapi-typescript tool the API codegen pipeline shells out to. Materialized to node_modules/.bin by `pnpm install --frozen-lockfile`.",
   "packageManager": "pnpm@10.33.2",
   "dependencies": {
     "acpx": "0.10.0"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0"
+  },
+  "scripts": {
+    "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts"
   }
 }
