@@ -1269,6 +1269,27 @@ each issue with a meta directory it reports:
 
 The global lock state is reported once at the top.
 
+### From outside the cluster: `agentloop cluster-status`
+
+`agentloop status` reads `loop-data/` directly, so it only works inside the
+leader Pod. `agentloop cluster-status` is the laptop-side counterpart: it
+loads a kubeconfig the same way `kubectl` does (`--kubeconfig` →
+`$KUBECONFIG` → `~/.kube/config`, with `--context` and `--namespace`
+overrides), resolves the leader Pod via its coordination Lease, and fetches
+the same numbers over the API server's pod-proxy subresource.
+
+```
+agentloop cluster-status            # human table
+agentloop cluster-status --json      # raw JSON for jq
+agentloop cluster-status -n my-ns --context staging
+```
+
+The command needs `get` on `coordination.k8s.io/v1.Leases` and `pods`, plus
+`get` on the `pods/proxy` subresource — the same RBAC the recommended
+manifest already grants the operator. It works with client-cert kubeconfigs
+**and** exec-plugin / OIDC ones (EKS/GKE/AKS) because the kubeconfig loader
+goes through `clientcmd` (see #269).
+
 ## Web UI: `agentloop serve` + `agentloop passkey`
 
 `agentloop serve` runs a small HTTP server. As of #255 the server-rendered
