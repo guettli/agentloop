@@ -1,0 +1,114 @@
+package forgemirror
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+// UpsertPR writes row, stamping fetched_at with the mirror clock. Like
+// UpsertIssue it honours the updated_at monotonic guard. Returns whether a row
+// was written.
+func (m *Mirror) UpsertPR(row PRRow) (written bool, err error) {
+	now := rfc3339(m.now())
+	var etag any
+	if row.ETag != "" {
+		etag = row.ETag
+	}
+	merged := 0
+	if row.Merged {
+		merged = 1
+	}
+	res, err := m.db.Exec(`
+		INSERT INTO prs (number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(number) DO UPDATE SET
+			state=excluded.state, merged=excluded.merged, mergeability=excluded.mergeability,
+			head_branch=excluded.head_branch, head_sha=excluded.head_sha,
+			base_branch=excluded.base_branch, html_url=excluded.html_url,
+			labels_json=excluded.labels_json, updated_at=excluded.updated_at,
+			fetched_at=excluded.fetched_at, etag=excluded.etag
+		WHERE excluded.updated_at >= prs.updated_at`,
+		row.Number, row.State, merged, row.Mergeability, row.HeadBranch, row.HeadSHA,
+		row.BaseBranch, row.HTMLURL, marshalLabels(row.Labels), rfc3339(row.UpdatedAt), now, etag)
+	if err != nil {
+		return false, fmt.Errorf("forgemirror: upsert pr %d: %w", row.Number, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (m *Mirror) scanPR(scan func(...any) error) (PRRow, error) {
+	var (
+		row       PRRow
+		merged    int
+		labels    string
+		updatedAt string
+		fetchedAt string
+		etag      sql.NullString
+	)
+	if err := scan(&row.Number, &row.State, &merged, &row.Mergeability, &row.HeadBranch,
+		&row.HeadSHA, &row.BaseBranch, &row.HTMLURL, &labels, &updatedAt, &fetchedAt, &etag); err != nil {
+		return PRRow{}, err
+	}
+	row.Merged = merged != 0
+	row.Labels = unmarshalLabels(labels)
+	row.UpdatedAt = parseTime(updatedAt)
+	row.FetchedAt = parseTime(fetchedAt)
+	row.ETag = etag.String
+	return row, nil
+}
+
+const prSelect = `SELECT number, state, merged, mergeability, head_branch, head_sha, base_branch, html_url, labels_json, updated_at, fetched_at, etag FROM prs`
+
+// GetPR returns the mirrored PR row for n, or ErrNotFound.
+func (m *Mirror) GetPR(n int) (PRRow, error) {
+	row, err := m.scanPR(m.db.QueryRow(prSelect+` WHERE number=?`, n).Scan)
+	if err == sql.ErrNoRows {
+		return PRRow{}, ErrNotFound
+	}
+	if err != nil {
+		return PRRow{}, fmt.Errorf("forgemirror: get pr %d: %w", n, err)
+	}
+	return row, nil
+}
+
+// ListPRsByLabel returns every open PR carrying label.
+func (m *Mirror) ListPRsByLabel(label string) ([]PRRow, error) {
+	rows, err := m.db.Query(prSelect + ` WHERE state='open' ORDER BY number`)
+	if err != nil {
+		return nil, fmt.Errorf("forgemirror: list prs by label %q: %w", label, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []PRRow
+	for rows.Next() {
+		row, err := m.scanPR(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("forgemirror: scan pr: %w", err)
+		}
+		if containsString(row.Labels, label) {
+			out = append(out, row)
+		}
+	}
+	return out, rows.Err()
+}
+
+// FindPRByBranchPrefix returns the first open PR whose head branch starts with
+// prefix (lowest number first), or ErrNotFound when none matches.
+func (m *Mirror) FindPRByBranchPrefix(prefix string) (PRRow, error) {
+	rows, err := m.db.Query(prSelect+` WHERE state='open' AND head_branch LIKE ? ORDER BY number`, prefix+"%")
+	if err != nil {
+		return PRRow{}, fmt.Errorf("forgemirror: find pr by prefix %q: %w", prefix, err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		row, err := m.scanPR(rows.Scan)
+		if err != nil {
+			return PRRow{}, fmt.Errorf("forgemirror: scan pr: %w", err)
+		}
+		return row, nil
+	}
+	if err := rows.Err(); err != nil {
+		return PRRow{}, err
+	}
+	return PRRow{}, ErrNotFound
+}
