@@ -32,6 +32,34 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: openapi lint
+        run: pnpm dlx --package=@redocly/cli redocly lint --config api/redocly.yaml api/openapi.yaml
+
+      # Drift guard: regenerate the v1 API code from api/openapi.yaml and fail
+      # if the committed Go + TS sources differ from what `task generate`
+      # would produce. The contract has to stay the single source of truth.
+      - name: api codegen drift
+        run: |
+          go generate ./...
+          pnpm install --frozen-lockfile
+          pnpm run generate:api-ts
+          if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts; then
+            echo "::error::generated API code is out of date; run 'task generate' and commit the result"
+            git --no-pager diff --stat -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts
+            git --no-pager diff -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts
+            exit 1
+          fi
+
       - name: gofmt
         run: |
           out=$(gofmt -l .)
