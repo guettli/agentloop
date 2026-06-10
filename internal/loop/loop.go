@@ -2416,7 +2416,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			}
 			continue
 		}
-		unmet, err := r.unmetDependencies(ctx, issue)
+		state, err := r.dependencyState(ctx, issue)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: dependencies: %w", issue.Number, err))
 			continue
@@ -2425,14 +2425,20 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// the issue: writes the block when there are unmet deps, strips it
 		// the tick the last dep closes. Failure to update the body is per-issue
 		// noise — collect it but do not let it gate startOne.
-		if err := r.syncWaitingSection(ctx, issue, unmet); err != nil {
+		if err := r.syncWaitingSection(ctx, issue, state.Unmet); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: waiting section: %w", issue.Number, err))
 		}
-		if len(unmet) > 0 {
+		if len(state.Unmet) > 0 {
 			r.stats.waiting++
 			continue
 		}
-		if err := r.startOne(ctx, p, issue); err != nil {
+		// A non-nil StackParent means a single direct dependency has an open
+		// PR; start this issue stacked on it (issue #293). startOne records
+		// the parent in meta and appends the stack advisory to the agent's
+		// prompt so the agent bases its branch on the parent's branch and
+		// opens its PR against the parent's branch instead of the configured
+		// base.
+		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 		active++
@@ -2527,7 +2533,7 @@ func (r *Runner) infraNextAttempt(n int) (time.Time, bool, error) {
 	return t, true, nil
 }
 
-func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue, stackParent *StackParent) error {
 	n := issue.Number
 
 	if err := r.ensureClone(ctx, n); err != nil {
@@ -2569,6 +2575,18 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	promptText := agent.RenderPrompt(p.Body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
+	// When this issue is starting stacked on an open parent PR (issue #293),
+	// append the stack advisory so the agent knows to base its branch on the
+	// parent's head and to open its PR against the parent's branch. The
+	// parent is also persisted in meta so pollAutoMergeOne can recognise the
+	// PR as stacked even after the body advisory is dropped from the rendered
+	// prompt.
+	if stackParent != nil {
+		promptText += stackAdvisory(stackParent)
+		if err := st.Set(stackParentKey, strconv.Itoa(stackParent.IssueNumber)); err != nil {
+			return err
+		}
+	}
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return err
