@@ -16,6 +16,8 @@
 # nix build output
 /result
 
-# pnpm install output (acpx is materialized here from pnpm-lock.yaml)
+# pnpm install output (acpx is materialized here from pnpm-lock.yaml, and the
+# Svelte SPA workspace gets its own node_modules under internal/webui/frontend/).
 /node_modules
+**/node_modules
 /*.kubeconfig

@@ -49,11 +49,10 @@ func newTestServer(t *testing.T) (*Server, string) {
 	return s, storeDir
 }
 
-// TestRemovedHTMLRoutesReturn404 guards the clean-slate promise of #255: every
-// user-facing HTML route the old server-rendered UI exposed must now be gone.
-// The new SPA will own its own routes; until then these paths are
-// unrecognised and the default ServeMux responds with 404.
-func TestRemovedHTMLRoutesReturn404(t *testing.T) {
+// TestSPAFallbackServesIndex verifies the Svelte SPA shell answers every
+// non-API GET — including all of the HTML URLs the htmx UI used to own
+// before it was removed in #255. The client-side router takes it from there.
+func TestSPAFallbackServesIndex(t *testing.T) {
 	s, _ := newTestServer(t)
 	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
 	if err != nil {
@@ -80,8 +79,75 @@ func TestRemovedHTMLRoutesReturn404(t *testing.T) {
 			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s status %d, want 200", p, w.Code)
+			}
+			if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+				t.Errorf("GET %s Content-Type %q, want text/html", p, ct)
+			}
+			if body := w.Body.String(); !strings.Contains(body, `id="app"`) {
+				t.Errorf("GET %s body does not contain the SPA mount point:\n%s", p, body)
+			}
+		})
+	}
+}
+
+// TestSPAServesStaticAssets verifies the bundle's hashed JS/CSS assets are
+// reachable so the index.html the SPA fallback returned can actually load
+// the script and stylesheet it references.
+func TestSPAServesStaticAssets(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Discover the asset filenames Vite emitted by parsing the embedded
+	// index.html for /assets/* references. Vite hashes the names, so the test
+	// must not hard-code them.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	body := w.Body.String()
+	for _, prefix := range []string{`/assets/index-`, `href="/assets/`, `src="/assets/`} {
+		if !strings.Contains(body, prefix) {
+			continue
+		}
+		// Pull the first /assets/... reference and request it.
+		start := strings.Index(body, "/assets/")
+		end := start
+		for end < len(body) && body[end] != '"' && body[end] != ' ' && body[end] != '\'' {
+			end++
+		}
+		asset := body[start:end]
+		req := httptest.NewRequest(http.MethodGet, asset, nil)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status %d, want 200", asset, w.Code)
+		}
+		return
+	}
+	t.Skip("index.html does not reference any /assets/ files; Vite may have inlined them")
+}
+
+// TestReservedPrefixesNeverServeSPA pins the prefix list the SPA fallback
+// must never shadow. A stale or scraper URL hitting one of these paths
+// should get a clean 404, not the app shell.
+func TestReservedPrefixesNeverServeSPA(t *testing.T) {
+	s, _ := newTestServer(t)
+	paths := []string{
+		"/api/v1/dashboard",
+		"/api/v1/loops",
+		"/auth/register/begin",
+		"/auth/login/begin",
+		"/webhooks/demo",
+	}
+	for _, p := range paths {
+		t.Run(p, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
 			if w.Code != http.StatusNotFound {
 				t.Errorf("GET %s status %d, want 404", p, w.Code)
+			}
+			if body := w.Body.String(); strings.Contains(body, `id="app"`) {
+				t.Errorf("GET %s leaked the SPA shell into a reserved path:\n%s", p, body)
 			}
 		})
 	}

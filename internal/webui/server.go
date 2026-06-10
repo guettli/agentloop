@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"embed"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,14 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
+
+// spaFS embeds the Vite-built Svelte 5 SPA. The Dockerfile (and CI) run
+// `pnpm --filter agentloop-webui build` before `go build`, which populates
+// internal/webui/frontend/dist/. The `all:` prefix makes go:embed include
+// hidden files Vite may emit (e.g. .vite/manifest.json).
+//
+//go:embed all:frontend/dist
+var spaFS embed.FS
 
 // SessionCookie is the cookie name carrying the authenticated session token.
 const SessionCookie = "agentloop_session"
@@ -116,6 +125,13 @@ func (s *Server) routes() {
 	// carry session cookies. The operator binds the listener to localhost or
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+
+	// SPA fallback: any GET that does not match a more specific pattern
+	// above resolves against the embedded Vite output, falling back to
+	// index.html so the client-side router owns the URL space. The
+	// reserved-prefix list inside handleSPA keeps API/control-plane paths
+	// from being shadowed by the shell.
+	s.mux.HandleFunc("GET /", s.handleSPA)
 }
 
 // handleMetrics serves the Prometheus text-format exposition. Returns 503 when

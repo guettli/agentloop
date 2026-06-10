@@ -3,7 +3,20 @@
 # Codex, Gemini, …) is launched by acpx and is not baked into this image.
 # See KUBERNETES.md for the Kubernetes deployment that consumes the image.
 
-# Build stage. Pin to the build host's native arch (BUILDPLATFORM) and
+# Frontend build stage. Pin to the build host's native arch so the Vite
+# build runs natively even when the final image targets a different arch.
+FROM --platform=$BUILDPLATFORM node:22-slim AS frontend
+RUN corepack enable
+WORKDIR /frontend
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY internal/webui/frontend/package.json internal/webui/frontend/package.json
+RUN pnpm install --frozen-lockfile
+COPY internal/webui/frontend internal/webui/frontend
+COPY api/openapi.yaml api/openapi.yaml
+COPY frontend/src/lib/api frontend/src/lib/api
+RUN pnpm --filter agentloop-webui run build
+
+# Go build stage. Pin to the build host's native arch (BUILDPLATFORM) and
 # cross-compile to the target arch so the Go toolchain never runs under
 # QEMU emulation — only the lightweight runtime stage does.
 FROM --platform=$BUILDPLATFORM golang:1.26 AS build
@@ -11,6 +24,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+# Layer the freshly built SPA dist/ on top of the source tree so the
+# //go:embed directive in internal/webui has something to pick up.
+COPY --from=frontend /frontend/internal/webui/frontend/dist internal/webui/frontend/dist
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 

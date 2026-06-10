@@ -1,0 +1,8 @@
+# pnpm workspace layout.
+#
+# The root package.json holds the tools the Go side shells out to (acpx,
+# openapi-typescript). The Svelte 5 SPA lives in internal/webui/frontend
+# as its own workspace package so its devDependencies do not pollute the
+# root install Docker pulls in.
+packages:
+  - "internal/webui/frontend"
