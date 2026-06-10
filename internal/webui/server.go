@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -62,10 +63,11 @@ type Config struct {
 // the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
 // (issue #255) ahead of the SPA rewrite tracked in #254.
 type Server struct {
-	cfg Config
-	wa  *webauthn.WebAuthn
-	mux *http.ServeMux
-	now func() time.Time
+	cfg    Config
+	wa     *webauthn.WebAuthn
+	mux    *http.ServeMux
+	now    func() time.Time
+	broker *Broker
 }
 
 // New constructs a Server.
@@ -94,9 +96,25 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("webauthn: %w", err)
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker()}
 	s.routes()
 	return s, nil
+}
+
+// Broker returns the SSE event broker. Callers (the daemon, tests) use it to
+// publish events or to start a Poller that emits change events on a tick.
+func (s *Server) Broker() *Broker { return s.broker }
+
+// RunEventPoller starts the interval-tick fallback Poller and blocks until
+// ctx is cancelled. The daemon calls this in a goroutine so the SSE stream
+// has change events to emit without requiring per-state hooks in the data
+// layer (the "first cut" described in #259).
+func (s *Server) RunEventPoller(ctx context.Context) {
+	(&Poller{
+		Data:   s.cfg.Data,
+		Broker: s.broker,
+		Now:    s.now,
+	}).Run(ctx)
 }
 
 // SetClock overrides time.Now for tests.

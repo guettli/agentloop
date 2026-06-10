@@ -84,6 +84,10 @@ func newServeCmd() *cobra.Command {
 			ctx := cmd.Context()
 			errCh := make(chan error, 1)
 			go func() { errCh <- srv.Serve(ln) }()
+			// Drive the SSE /api/v1/events stream: poll the data layer and
+			// publish change events so subscribed clients see updates without
+			// re-polling (closes #138 once the SPA wires the EventSource).
+			go s.RunEventPoller(ctx)
 			select {
 			case <-ctx.Done():
 				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

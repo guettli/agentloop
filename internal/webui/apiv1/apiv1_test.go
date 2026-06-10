@@ -47,6 +47,7 @@ func (stubServer) GetRun(http.ResponseWriter, *http.Request, string, int32, stri
 func (stubServer) GetRunFile(http.ResponseWriter, *http.Request, string, int32, string, apiv1.GetRunFileParamsFile) {
 }
 func (stubServer) GetGlobalLock(http.ResponseWriter, *http.Request)        {}
+func (stubServer) GetEvents(http.ResponseWriter, *http.Request)            {}
 func (stubServer) ListPendingPasskeys(http.ResponseWriter, *http.Request)  {}
 func (stubServer) ListApprovedPasskeys(http.ResponseWriter, *http.Request) {}
 func (stubServer) ApprovePendingPasskey(http.ResponseWriter, *http.Request, string) {

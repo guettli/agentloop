@@ -154,6 +154,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Subscribe to the live-event SSE stream.
+         * @description Long-lived `text/event-stream` response that pushes one `SSEEvent`
+         *     per state change. The discriminator on the SSE `event:` field is
+         *     one of `dashboard`, `issue`, `run` or `lock`; the `data:` field is
+         *     the JSON encoding of the matching payload from
+         *     `#/components/schemas/SSEEvent`.
+         *
+         *     The server emits whenever a poll detects a difference against the
+         *     previous snapshot, plus a periodic `:keepalive` comment line so
+         *     idle connections survive reverse-proxy timeouts. Clients may send
+         *     `Last-Event-ID` on reconnect; the current implementation accepts
+         *     the header but does not replay missed events — clients should
+         *     treat each fresh subscription as a full refresh.
+         */
+        get: operations["getEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/passkeys/pending": {
         parameters: {
             query?: never;
@@ -565,11 +596,10 @@ export interface components {
             plaintext: string;
         };
         /**
-         * @description Envelope for one server-sent event on the future
-         *     `GET /api/v1/events` stream. The stream itself ships in a separate
-         *     issue; the payload schemas are defined here so the contract stays in
-         *     one place and both the Go server and TS client can generate types
-         *     for the events as soon as they land.
+         * @description Envelope for one server-sent event on the `GET /api/v1/events`
+         *     stream. `event` matches the SSE `event:` field and discriminates
+         *     the `data:` payload, which is the JSON encoding of the
+         *     corresponding `*View` schema.
          */
         SSEEvent: {
             /**
@@ -830,6 +860,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GlobalLockView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent event stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
                 };
             };
             401: components["responses"]["Unauthorized"];
