@@ -408,4 +408,3 @@ func decodePendingUser(s string) (*store.User, error) {
 	}
 	return &u, nil
 }
-
