@@ -66,12 +66,19 @@ const (
 // SHA is what callers feed into GetCIStatus. Base lets the auto-merge flow
 // recognise a stacked PR (one whose base is another open PR's head branch)
 // without a second GetPR round-trip.
+//
+// Labels carries the PR's current label set. It is populated by ListOpenPRs
+// and ListPRsByLabel so a caller iterating over an open-PR sweep can filter
+// on labels (e.g. skip plan PRs while reaping orphan code PRs) without a
+// per-PR GetPR round-trip. FindPRByBranchPrefix leaves it empty — that caller
+// already has the issue-side label state.
 type PR struct {
 	Number  int
 	Head    string
 	Base    string
 	HeadSHA string
 	HTMLURL string
+	Labels  []string
 }
 
 // PRDetail carries the per-PR fields the auto-merge flow consults: state,
@@ -201,6 +208,21 @@ type Tracker interface {
 	// on per-issue meta lookups, so PRs whose meta has been cleaned up
 	// (or that predate meta-tracking) remain reapable.
 	ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
+
+	// ListOpenPRs returns every open PR with its label set populated. The
+	// code-PR reaper uses it to walk every open PR on a tick, filter on
+	// the head branch and the label set, and act on orphans whose owning
+	// issue has closed (see internal/loop.reconcileCodePRs). HeadSHA is
+	// left empty — the reaper does not need it.
+	ListOpenPRs(ctx context.Context) ([]PR, error)
+
+	// DeleteBranch deletes the named branch from the bound repository.
+	// The code-PR reaper calls it after closing an orphan PR so the
+	// abandoned head branch does not accumulate. Implementations return
+	// forges.ErrNotFound when the branch is already gone (e.g. the PR
+	// came from a fork or the merge-time delete-branch flag already
+	// removed it); callers treat that as success.
+	DeleteBranch(ctx context.Context, name string) error
 
 	// SetPRLabels replaces the PR's full label set with labels. PRs and
 	// issues share the same numbering on GitHub/Forgejo, so the
@@ -800,9 +822,41 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			Labels:  labelNames(pr.Labels),
 		})
 	}
 	return out, nil
+}
+
+// ListOpenPRs returns every open PR with its label set populated. HeadSHA is
+// left empty: the code-PR reaper that drives this call decides whether to
+// close based on the head branch and the owning issue's state, not on CI.
+func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
+	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+		State: "open",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list open PRs: %w", err)
+	}
+	out := make([]PR, 0, len(prs))
+	for _, pr := range prs {
+		out = append(out, PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			Base:    pr.Base,
+			HTMLURL: pr.HTMLURL,
+			Labels:  labelNames(pr.Labels),
+		})
+	}
+	return out, nil
+}
+
+// DeleteBranch removes the named branch from the bound repository. Returns
+// forges.ErrNotFound when the branch is already gone (e.g. the PR came from
+// a fork, or the merge-time delete-branch option already removed it). Callers
+// treat that case as success.
+func (c *Client) DeleteBranch(ctx context.Context, name string) error {
+	return c.f.Branches().Delete(ctx, c.owner, c.repo, name)
 }
 
 // SetPRLabels replaces the PR's label set. Pull requests are issues on

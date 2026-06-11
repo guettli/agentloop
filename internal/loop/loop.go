@@ -326,6 +326,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
 		}
 	}
+	// Close orphan code PRs whose owning issue is closed or has been
+	// deleted (issue #311). Runs after the prompts so a code PR opened in
+	// this same tick still sees its issue in an active state, and after
+	// reconcilePlanPRs so the do-not-merge sweep has already retired stale
+	// plan PRs (the code-PR sweep skips PlanPRLabel anyway, but ordering
+	// keeps the two sweeps independent).
+	if err := r.reconcileCodePRs(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile code PRs: %w", err))
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.

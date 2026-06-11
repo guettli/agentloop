@@ -42,6 +42,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		InfraEscalated:          25,
 		TimedOut:                26,
 		PlanPRsClosed:           27,
+		CodePRsReaped:           30,
 		StackRetargeted:         28,
 		ForgeRateLimited:        29,
 	}
@@ -82,6 +83,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		"agentloop_tick_plan_prs_closed_total":            27,
 		"agentloop_tick_stack_retargeted_total":           28,
 		"agentloop_tick_forge_rate_limited_total":         29,
+		"agentloop_tick_code_prs_reaped_total":            30,
 	}
 	if len(want) != len(counters) {
 		t.Fatalf("registry has %d counters but test maps %d — keep them in sync", len(counters), len(want))
