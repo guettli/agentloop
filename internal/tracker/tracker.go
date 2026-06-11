@@ -102,6 +102,14 @@ type Tracker interface {
 	// only open issues are returned.
 	ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
 
+	// ListIssues returns every issue in the repository, unfiltered by label.
+	// When openOnly is true only open issues are returned. The reverse-deps
+	// reconcile flow uses it to walk every issue once per tick: both to build
+	// the cross-issue "depends on" map and to upsert the reverse-deps block
+	// on each issue's body (issue #333). The list is repository-wide because
+	// a depender can reference any issue, not just ones managed by the loop.
+	ListIssues(ctx context.Context, openOnly bool) ([]forges.Issue, error)
+
 	// GetIssue returns a single issue by number. It returns forges.ErrNotFound
 	// when the issue does not exist (e.g. it was deleted).
 	GetIssue(ctx context.Context, number int) (forges.Issue, error)
@@ -308,6 +316,16 @@ func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly b
 	return c.forge.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
 		State:  state,
 		Labels: []string{label},
+	})
+}
+
+func (c *Client) ListIssues(ctx context.Context, openOnly bool) ([]forges.Issue, error) {
+	state := "all"
+	if openOnly {
+		state = "open"
+	}
+	return c.forge.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
+		State: state,
 	})
 }
 

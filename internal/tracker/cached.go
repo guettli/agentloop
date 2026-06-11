@@ -58,6 +58,22 @@ func (c *CachedClient) ListIssuesByLabel(ctx context.Context, label string, open
 	return out, nil
 }
 
+// ListIssues serves purely from the mirror. The reverse-deps reconcile path
+// is mirror-only by design: it walks every mirrored issue once per tick and a
+// fallback live "list all issues" call would defeat the rate-budget the mirror
+// is there to protect.
+func (c *CachedClient) ListIssues(_ context.Context, openOnly bool) ([]forges.Issue, error) {
+	rows, err := c.mirror.ListIssues(openOnly)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forges.Issue, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, forgeIssueFromRow(r))
+	}
+	return out, nil
+}
+
 // GetIssue serves the mirror row; on a miss it populates from one underlying
 // GET (avoids a false ErrNotFound for an issue the mirror hasn't learned yet).
 func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, error) {

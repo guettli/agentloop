@@ -936,6 +936,15 @@ A self-reference (`Depends on #B` in issue B) is ignored so a typo cannot wedge
 the issue forever. The tick summary gains a `waiting=<n>` counter for issues
 skipped this tick because of an unmet dependency.
 
+## Reverse dependencies
+
+Every tick agentloop also inverts these declarations and writes a managed
+`<!-- agentloop:reverse-deps -->` block into the body of issue A listing every
+open issue B that declares `Depends on #A`. So opening A shows at a glance
+which other issues are blocked on it, without anyone having to maintain the
+back-link by hand. The block is reconciled in place: when B drops its
+`Depends on #A` line or closes, A's entry for B disappears on the next tick.
+
 # Failure handling
 
 If an agent fails (crashes early, errors, or produces unusable output), remove its `loop/*` label

@@ -275,6 +275,18 @@ func (f *fakeTracker) ListIssuesByLabel(_ context.Context, label string, openOnl
 	return out, nil
 }
 
+func (f *fakeTracker) ListIssues(_ context.Context, openOnly bool) ([]forges.Issue, error) {
+	var out []forges.Issue
+	for _, is := range f.issues {
+		if openOnly && is.State != "open" {
+			continue
+		}
+		out = append(out, *is)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
 func (f *fakeTracker) GetIssue(_ context.Context, number int) (forges.Issue, error) {
 	is, ok := f.issues[number]
 	if !ok {
