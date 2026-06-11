@@ -274,7 +274,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return err
 	}
-	acpxCfg, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
+	acpxConfig, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
 	if err != nil {
 		return err
 	}
@@ -299,7 +299,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	}
 	r := &loop.Runner{
 		Loop:       l,
-		Acpx:       acpxCfg,
+		Acpx:       acpxConfig,
 		Tracker:    tr,
 		Notifier:   notifier,
 		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),

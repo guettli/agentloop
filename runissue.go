@@ -58,12 +58,12 @@ func newRunIssueCmd() *cobra.Command {
 					return err
 				}
 			}
-			acpxCfg, err := agent.LoadConfig(cfgPath)
+			acpxConfig, err := agent.LoadConfig(cfgPath)
 			if err != nil {
 				return fmt.Errorf("run-issue: load acpx-config: %w", err)
 			}
 			spec := agent.StartSpec{
-				Config:     acpxCfg,
+				Config:     acpxConfig,
 				CloneDir:   cloneDir,
 				Session:    session,
 				PromptPath: promptPath,
