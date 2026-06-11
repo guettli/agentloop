@@ -712,6 +712,68 @@ func TestRunRespectsConcurrency(t *testing.T) {
 	}
 }
 
+// TestRunUrgentBypassesConcurrency verifies that an Urgent-labelled input issue
+// starts even when the prompt's Concurrency cap is already full (issue #330).
+func TestRunUrgentBypassesConcurrency(t *testing.T) {
+	f := newFake()
+	// Issue #1 is already in-process with a live lock and fills the
+	// Concurrency=1 budget; issue #2 carries Urgent and must still start.
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.add(2, "guettli", "open", "loop/plan", UrgentLabel)
+	self, _ := lock.Self()
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	if err := lock.Write(r.lockPath(1), self); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("urgent issue 2 should start despite concurrency cap: %v", got)
+	}
+}
+
+// TestRunUrgentBypassesConcurrencyNonUrgentStillCapped verifies that when an
+// Urgent issue starts and consumes a slot, a non-urgent issue queued behind it
+// still respects the Concurrency cap (issue #330).
+func TestRunUrgentBypassesConcurrencyNonUrgentStillCapped(t *testing.T) {
+	f := newFake()
+	// Concurrency=1, no agent active yet. The urgent issue starts; the
+	// non-urgent must remain queued because the slot is now full.
+	f.add(1, "guettli", "open", "loop/plan", UrgentLabel)
+	f.add(2, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("urgent issue 1 should start: %v", got)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/plan") {
+		t.Fatalf("non-urgent issue 2 should not start while cap is full: %v", got)
+	}
+}
+
+// TestRunMultipleUrgentsAllStart verifies that multiple Urgent issues all start
+// in the same tick even when Concurrency is 1 (issue #330).
+func TestRunMultipleUrgentsAllStart(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan", UrgentLabel)
+	f.add(2, "guettli", "open", "loop/plan", UrgentLabel)
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, n := range []int{1, 2} {
+		if got := labelsOf(f, n); !contains(got, "loop/plan-in-process") {
+			t.Fatalf("urgent issue %d should have started: %v", n, got)
+		}
+	}
+}
+
 func TestRunRespectsConcurrencyExcludesClosedAndSupervisor(t *testing.T) {
 	f := newFake()
 	// Issue #1 is closed but has loop/plan-in-process.
