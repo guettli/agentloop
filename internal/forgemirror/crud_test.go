@@ -239,3 +239,29 @@ func TestWorkflowRuns(t *testing.T) {
 		t.Fatalf("want 2 runs after replace, got %d", len(runs))
 	}
 }
+
+// TestUpsertPRRefreshesWithRealTimestamp pins the merge-gate bug: PR rows must
+// carry a real updated_at so a reconcile can refresh mergeability. With a zero
+// timestamp the `>` guard would reject every reconcile after the first insert,
+// freezing mergeability at "unknown".
+func TestUpsertPRRefreshesWithRealTimestamp(t *testing.T) {
+	m, _ := testMirror(t)
+	// First mirror of a freshly-opened PR: mergeability not yet computed.
+	first := PRRow{Number: 7, State: "open", Mergeability: "unknown", HeadSHA: "abc", UpdatedAt: time.Unix(1000, 0).UTC()}
+	if w, _ := m.UpsertPR(first); !w {
+		t.Fatal("first UpsertPR not written")
+	}
+	// A later reconcile (forge computed mergeability; newer updated_at) must apply.
+	later := PRRow{Number: 7, State: "open", Mergeability: "yes", HeadSHA: "abc", UpdatedAt: time.Unix(2000, 0).UTC()}
+	w, err := m.UpsertPR(later)
+	if err != nil {
+		t.Fatalf("reconcile UpsertPR: %v", err)
+	}
+	if !w {
+		t.Fatal("reconcile with newer updated_at was rejected — mergeability would stay frozen")
+	}
+	got, _ := m.GetPR(7)
+	if got.Mergeability != "yes" {
+		t.Fatalf("mergeability did not refresh: %q", got.Mergeability)
+	}
+}

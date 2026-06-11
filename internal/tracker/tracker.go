@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 	gtforge "github.com/git-pkgs/forge/gitea"
@@ -93,6 +94,11 @@ type PRDetail struct {
 	Base         string
 	HTMLURL      string
 	Labels       []string
+	// UpdatedAt is the forge's last-updated timestamp. The forge mirror needs
+	// it as the monotonic key for UpsertPR: without a real timestamp every PR
+	// reconcile is rejected by the updated_at guard and mergeability never
+	// refreshes from "unknown".
+	UpdatedAt time.Time
 }
 
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
@@ -716,6 +722,7 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 		Base:         pr.Base,
 		HTMLURL:      pr.HTMLURL,
 		Labels:       labels,
+		UpdatedAt:    pr.UpdatedAt,
 	}, nil
 }
 
