@@ -306,6 +306,20 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 // Repo returns the bound owner and repository name.
 func (c *Client) Repo() (owner, repo string) { return c.owner, c.repo }
 
+// githubAPIBase returns the GitHub REST API base URL for this client: an
+// explicit apiBase override (set by tests pointing at an httptest server)
+// wins, then api.github.com for the public host, then /api/v3 on the bound
+// domain for GitHub Enterprise.
+func (c *Client) githubAPIBase() string {
+	if c.apiBase != "" {
+		return c.apiBase
+	}
+	if c.domain == "github.com" {
+		return "https://api.github.com"
+	}
+	return "https://" + c.domain + "/api/v3"
+}
+
 func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
 	state := "all"
 	if openOnly {
@@ -452,15 +466,8 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 // regardless of how many branches the repo has — previously we paged the whole
 // branch list to find one head.
 func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, error) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://api.github.com"
-		if c.domain != "github.com" {
-			base = "https://" + c.domain + "/api/v3"
-		}
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", fmt.Errorf("build branch request: %w", err)
@@ -735,15 +742,8 @@ func (c *Client) resolveMergeability(ctx context.Context, pr *forges.PullRequest
 // back to the forge bool. The endpoint is /repos/{owner}/{repo}/pulls/{n}
 // on api.github.com for github.com or /api/v3 on GitHub Enterprise.
 func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeability, bool) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://api.github.com"
-		if c.domain != "github.com" {
-			base = "https://" + c.domain + "/api/v3"
-		}
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), number)
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", false

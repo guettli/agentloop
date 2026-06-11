@@ -96,7 +96,7 @@ func (c *CachedClient) GetPR(ctx context.Context, number int) (*PRDetail, error)
 	if ferr != nil {
 		return nil, ferr
 	}
-	_, _ = c.mirror.UpsertPR(prRowFromDetail(d, ""))
+	_, _ = c.mirror.UpsertPR(prRowFromDetail(d))
 	return d, nil
 }
 
@@ -333,7 +333,7 @@ func (c *CachedClient) FetchPR(ctx context.Context, n int) (forgemirror.PRRow, e
 	if err != nil {
 		return forgemirror.PRRow{}, err
 	}
-	return prRowFromDetail(d, ""), nil
+	return prRowFromDetail(d), nil
 }
 
 func (c *CachedClient) FetchComments(ctx context.Context, kind string, n int) ([]forgemirror.CommentRow, error) {
