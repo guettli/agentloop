@@ -134,7 +134,12 @@ func (c *CachedClient) listComments(ctx context.Context, kind string, n int, fet
 // learns of it via a webhook — the loop must still be able to find it).
 func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
 	row, err := c.mirror.FindPRByBranchPrefix(prefix)
-	if err == nil {
+	// Only serve from the mirror when the head SHA is resolved. Rows seeded by
+	// ColdSync/FetchPRsByLabel/FetchPR carry an empty head_sha, and the caller
+	// feeds HeadSHA into GetCIStatus — an empty SHA produces a malformed forge
+	// request ("path segment empty"). So an empty-SHA row falls through to the
+	// live client, which resolves the SHA (and we cache it).
+	if err == nil && row.HeadSHA != "" {
 		return &PR{Number: row.Number, Head: row.HeadBranch, HeadSHA: row.HeadSHA, HTMLURL: row.HTMLURL}, nil
 	}
 	pr, ferr := c.under.FindPRByBranchPrefix(ctx, prefix)
@@ -172,6 +177,11 @@ const ciCacheTTL = 30 * time.Second
 // is volatile and gates merges, the cache window is short and pending always
 // re-fetches — but a busy poll loop on a settled PR is served from the mirror.
 func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (string, error) {
+	if sha == "" {
+		// No resolved head commit yet — treat as pending rather than issuing a
+		// malformed forge request (empty path segment).
+		return CIStatusPending, nil
+	}
 	if status, ok := c.mirror.FreshCIStatus(sha, ciCacheTTL); ok {
 		return status, nil
 	}
