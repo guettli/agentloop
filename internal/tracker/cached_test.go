@@ -28,6 +28,11 @@ type countingTracker struct {
 	ciCalls  int32
 
 	findPR *PR
+
+	issueComments        []forges.Comment
+	listIssueCommentsHit int32
+	prComments           []forges.Comment
+	listPRCommentsHit    int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -68,7 +73,8 @@ func (c *countingTracker) EnsureLabel(context.Context, string, string) error  { 
 func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
 func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { return nil }
 func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comment, error) {
-	return nil, nil
+	atomic.AddInt32(&c.listIssueCommentsHit, 1)
+	return c.issueComments, nil
 }
 func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) {
 	return c.findPR, nil
@@ -86,7 +92,8 @@ func (c *countingTracker) CreatePR(context.Context, CreatePROpts) (int, string, 
 func (c *countingTracker) UpdatePRBody(context.Context, int, string) error { return nil }
 func (c *countingTracker) UpdatePRBase(context.Context, int, string) error { return nil }
 func (c *countingTracker) ListPRComments(context.Context, int) ([]forges.Comment, error) {
-	return nil, nil
+	atomic.AddInt32(&c.listPRCommentsHit, 1)
+	return c.prComments, nil
 }
 func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, error) { return nil, nil }
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
@@ -296,5 +303,93 @@ func TestCachedGetCIStatusEmptySHA(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.ciCalls); n != 0 {
 		t.Fatalf("empty sha must not hit the forge; calls=%d", n)
+	}
+}
+
+// TestCachedListIssueCommentsEmptyPopulatedNoGet is the regression guard for
+// issue #349: an issue the forge genuinely has zero comments for must be served
+// from the mirror across every tick, with no live GET. The old len(rows) > 0
+// check fell through on every call because a zero-row mirror was
+// indistinguishable from an unpopulated one.
+func TestCachedListIssueCommentsEmptyPopulatedNoGet(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	// Seed the mirror as if a prior ColdSync/Reconcile populated an empty set.
+	if err := m.ReplaceComments("issue", 10, nil); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := c.ListIssueComments(context.Background(), 10)
+		if err != nil {
+			t.Fatalf("ListIssueComments[%d]: %v", i, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("want empty, got %+v", got)
+		}
+	}
+	if n := atomic.LoadInt32(&under.listIssueCommentsHit); n != 0 {
+		t.Fatalf("empty populated set must be served from mirror; forge calls=%d, want 0", n)
+	}
+}
+
+func TestCachedListIssueCommentsUnpopulatedDoesGetThenCaches(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	under.issueComments = []forges.Comment{{ID: 1, Author: forges.User{Login: "alice"}, Body: "hi"}}
+	// First call: nothing mirrored yet -> one GET that populates the mirror.
+	got, err := c.ListIssueComments(context.Background(), 11)
+	if err != nil {
+		t.Fatalf("first ListIssueComments: %v", err)
+	}
+	if len(got) != 1 || got[0].Body != "hi" {
+		t.Fatalf("first call returned %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listIssueCommentsHit); n != 1 {
+		t.Fatalf("first call should GET once, got %d", n)
+	}
+	// Second call: populated marker is set, so serve from the mirror.
+	got, err = c.ListIssueComments(context.Background(), 11)
+	if err != nil {
+		t.Fatalf("second ListIssueComments: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("second call returned %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listIssueCommentsHit); n != 1 {
+		t.Fatalf("second call should be served from mirror; forge calls=%d", n)
+	}
+	if pop, _ := m.CommentsPopulated("issue", 11); !pop {
+		t.Fatal("first call did not stamp the populated marker")
+	}
+}
+
+func TestCachedListPRCommentsEmptyPopulatedNoGet(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	if err := m.ReplaceComments("pr", 12, nil); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := c.ListPRComments(context.Background(), 12)
+		if err != nil {
+			t.Fatalf("ListPRComments[%d]: %v", i, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("want empty, got %+v", got)
+		}
+	}
+	if n := atomic.LoadInt32(&under.listPRCommentsHit); n != 0 {
+		t.Fatalf("empty populated PR set must be served from mirror; forge calls=%d, want 0", n)
+	}
+}
+
+func TestCachedListPRCommentsUnpopulatedDoesGetThenCaches(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.prComments = []forges.Comment{{ID: 2, Author: forges.User{Login: "bob"}, Body: "hey"}}
+	if _, err := c.ListPRComments(context.Background(), 13); err != nil {
+		t.Fatalf("first ListPRComments: %v", err)
+	}
+	if _, err := c.ListPRComments(context.Background(), 13); err != nil {
+		t.Fatalf("second ListPRComments: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listPRCommentsHit); n != 1 {
+		t.Fatalf("only first call should GET; forge calls=%d, want 1", n)
 	}
 }
