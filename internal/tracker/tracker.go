@@ -1,6 +1,6 @@
-// Package tracker wraps github.com/git-pkgs/forge with the small set of
-// issue-tracker operations agentloop needs: list issues by label, ensure a
-// label exists, set an issue's labels, and post a comment.
+// Package tracker wraps github.com/git-pkgs/forge with the issue-tracker,
+// pull-request, CI-status and label-event-timeline operations agentloop needs
+// to drive its loop.
 //
 // It binds a single repository (owner/repo) detected from the repo URL and
 // routes every call to the matching forge backend
