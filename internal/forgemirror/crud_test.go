@@ -186,6 +186,50 @@ func TestReplaceComments(t *testing.T) {
 	}
 }
 
+// TestCommentsPopulated pins the issue #349 fix: ReplaceComments stamps the
+// populated marker so a later read can tell "nothing mirrored yet" (no marker)
+// apart from "genuinely zero comments" (marker present, zero rows).
+func TestCommentsPopulated(t *testing.T) {
+	m, _ := testMirror(t)
+	// Untouched key: no marker.
+	if pop, err := m.CommentsPopulated("issue", 999); err != nil || pop {
+		t.Fatalf("unpopulated: got pop=%v err=%v, want false/nil", pop, err)
+	}
+	// Populate with one comment: marker set, etag row exists.
+	if err := m.ReplaceComments("issue", 5, []CommentRow{
+		{ID: 1, Author: "a", Body: "one", CreatedAt: time.Unix(10, 0)},
+	}); err != nil {
+		t.Fatalf("ReplaceComments: %v", err)
+	}
+	if pop, err := m.CommentsPopulated("issue", 5); err != nil || !pop {
+		t.Fatalf("after populate: got pop=%v err=%v, want true/nil", pop, err)
+	}
+	if _, _, ok, err := m.GetETag(CommentsKey("issue", 5)); err != nil || !ok {
+		t.Fatalf("expected etag marker for issue/5/comments: ok=%v err=%v", ok, err)
+	}
+	// Populate with zero comments: marker still set, count is zero. This is
+	// the case CommentCount alone cannot distinguish from "not mirrored yet".
+	if err := m.ReplaceComments("issue", 6, nil); err != nil {
+		t.Fatalf("ReplaceComments empty: %v", err)
+	}
+	if c, _ := m.CommentCount("issue", 6); c != 0 {
+		t.Fatalf("CommentCount for empty populate = %d, want 0", c)
+	}
+	if pop, err := m.CommentsPopulated("issue", 6); err != nil || !pop {
+		t.Fatalf("empty populate: got pop=%v err=%v, want true/nil", pop, err)
+	}
+	// PR parent kind tracks its own marker independently from issues.
+	if pop, _ := m.CommentsPopulated("pr", 6); pop {
+		t.Fatal("PR/6 leaked populated marker from issue/6")
+	}
+	if err := m.ReplaceComments("pr", 6, nil); err != nil {
+		t.Fatalf("ReplaceComments pr: %v", err)
+	}
+	if pop, _ := m.CommentsPopulated("pr", 6); !pop {
+		t.Fatal("PR/6 marker not set after ReplaceComments")
+	}
+}
+
 func TestAppendLabelEventsIdempotent(t *testing.T) {
 	m, _ := testMirror(t)
 	ev := []LabelEventRow{
