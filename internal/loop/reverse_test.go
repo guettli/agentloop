@@ -159,7 +159,7 @@ func TestReconcileReverseDepsMultipleDependents(t *testing.T) {
 	if i2 < 0 || i3 < 0 || i4 < 0 {
 		t.Fatalf("missing one of #2/#3/#4 entries, body:\n%s", body)
 	}
-	if !(i2 < i3 && i3 < i4) {
+	if i2 >= i3 || i3 >= i4 {
 		t.Fatalf("dependents should be listed in ascending order, body:\n%s", body)
 	}
 }
