@@ -7,12 +7,18 @@ import (
 
 func TestForgeCountersRender(t *testing.T) {
 	r := NewRegistry()
-	r.IncForgeReconcile("ok")
-	r.IncForgeReconcile("ok")
-	r.IncForgeReconcile("error")
-	r.IncForgeDirtyMarked()
-	r.IncForgeResync("startup")
-	r.IncForgeResync("periodic")
+	r.IncForgeReconcile("agentloop", "ok")
+	r.IncForgeReconcile("agentloop", "ok")
+	r.IncForgeReconcile("agentloop", "error")
+	r.IncForgeDirtyMarked("agentloop")
+	r.IncForgeResync("agentloop", "startup")
+	r.IncForgeResync("agentloop", "periodic")
+
+	// A second loop must not collide with the first — series are keyed by the
+	// full label set so {loop="sharedinbox"} sits beside {loop="agentloop"}.
+	r.IncForgeReconcile("sharedinbox", "ok")
+	r.IncForgeDirtyMarked("sharedinbox")
+	r.IncForgeResync("sharedinbox", "startup")
 
 	var b strings.Builder
 	if err := r.Render(&b); err != nil {
@@ -20,11 +26,14 @@ func TestForgeCountersRender(t *testing.T) {
 	}
 	out := b.String()
 	for _, want := range []string{
-		`forgemirror_reconcile_total{result="ok"} 2`,
-		`forgemirror_reconcile_total{result="error"} 1`,
-		`forgemirror_dirty_marked_total{} 1`,
-		`forgemirror_resync_total{trigger="startup"} 1`,
-		`forgemirror_resync_total{trigger="periodic"} 1`,
+		`forgemirror_reconcile_total{loop="agentloop",result="ok"} 2`,
+		`forgemirror_reconcile_total{loop="agentloop",result="error"} 1`,
+		`forgemirror_reconcile_total{loop="sharedinbox",result="ok"} 1`,
+		`forgemirror_dirty_marked_total{loop="agentloop"} 1`,
+		`forgemirror_dirty_marked_total{loop="sharedinbox"} 1`,
+		`forgemirror_resync_total{loop="agentloop",trigger="startup"} 1`,
+		`forgemirror_resync_total{loop="agentloop",trigger="periodic"} 1`,
+		`forgemirror_resync_total{loop="sharedinbox",trigger="startup"} 1`,
 		"# TYPE forgemirror_reconcile_total counter",
 	} {
 		if !strings.Contains(out, want) {
@@ -36,7 +45,7 @@ func TestForgeCountersRender(t *testing.T) {
 func TestForgeCountersNilSafe(t *testing.T) {
 	var r *Registry
 	// Must not panic on a nil registry (the adapter wraps a possibly-nil reg).
-	r.IncForgeReconcile("ok")
-	r.IncForgeDirtyMarked()
-	r.IncForgeResync("startup")
+	r.IncForgeReconcile("agentloop", "ok")
+	r.IncForgeDirtyMarked("agentloop")
+	r.IncForgeResync("agentloop", "startup")
 }
