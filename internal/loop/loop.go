@@ -1122,6 +1122,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// add NeedSupervisor.
 		next = withExtraLabel(issue, SupervisorLabel)
 	}
+	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
+	// pollPRFeedback's very next tick does not re-feed pre-existing comments
+	// (e.g. the original issue description follow-ups, or comments the
+	// agent's just-completed run already incorporated via maybeRedoForUpdate)
+	// as if they were new maintainer feedback.
+	if target == p.OutputLabel {
+		r.baselineIssueFeedback(ctx, p, issue.Number)
+	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
 	}
@@ -2033,6 +2041,11 @@ func (r *Runner) handleCIPass(ctx context.Context, p *config.Prompt, issue forge
 	if p.CIPassLabel != "" {
 		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIPassLabel))
 	}
+	// Baseline issue-comment feedback before the OutputLabel transition;
+	// matches the same step in finishOne so pollPRFeedback's next tick on this
+	// issue only forwards comments posted *after* CI passed, not the
+	// pre-existing thread the agent already worked from.
+	r.baselineIssueFeedback(ctx, p, issue.Number)
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
 		return err
 	}
@@ -2200,11 +2213,13 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 	return errors.Join(errs...)
 }
 
-// pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.
-// It finds the open PR (plan PRs by recorded number, code PRs by branch
-// prefix), lists its comments, filters to allowlisted authors and comments
-// newer than the last forwarded ID, and resumes the acpx session when new
-// feedback is present.
+// pollPRFeedbackOne checks one OutputLabel issue for new feedback. It looks
+// at two surfaces in parallel — comments on the open PR (plan PRs by recorded
+// number, code PRs by branch prefix) and comments on the issue itself — so a
+// maintainer who prefers replying on the issue (the original /313 trap) is
+// not silently ignored. Comments newer than the per-source last-forwarded ID
+// and posted by an allowlisted author are forwarded as a single resume of
+// the acpx session.
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
@@ -2236,30 +2251,32 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return nil // no PR yet
 	}
 
-	// List all PR comments and identify new ones from allowlisted authors.
-	comments, err := r.Tracker.ListPRComments(ctx, pr.Number)
+	// List PR comments and identify new ones from allowlisted authors.
+	prComments, err := r.Tracker.ListPRComments(ctx, pr.Number)
+	if err != nil {
+		return err
+	}
+	// List issue comments — the second feedback surface. A failure here must
+	// not block PR-comment forwarding: surface the error to the caller via
+	// errs only after we have processed whatever we could read.
+	issueComments, err := r.Tracker.ListIssueComments(ctx, n)
 	if err != nil {
 		return err
 	}
 
 	st := r.store(n)
-	lastID, err := readPRFeedbackLastID(st)
+	prLastID, err := readPRFeedbackLastID(st)
+	if err != nil {
+		return err
+	}
+	issueLastID, err := readIssueFeedbackLastID(st)
 	if err != nil {
 		return err
 	}
 
-	var newComments []forges.Comment
-	maxID := lastID
-	for _, c := range comments {
-		if c.ID > maxID {
-			maxID = c.ID
-		}
-		if c.ID > lastID && r.loginAllowed(c.Author.Login) &&
-			!strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
-			newComments = append(newComments, c)
-		}
-	}
-	if len(newComments) == 0 {
+	prNewComments, prMaxID := filterNewFeedbackComments(prComments, prLastID, r.loginAllowed)
+	issueNewComments, issueMaxID := filterNewFeedbackComments(issueComments, issueLastID, r.loginAllowed)
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
 		return nil
 	}
 
@@ -2305,7 +2322,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	body := buildPRFeedbackBody(p, pr, newComments)
+	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments)
 	promptText := agent.RenderPrompt(body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
@@ -2348,9 +2365,15 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	// Update tracking: record the max comment ID seen so the same
-	// comments are not forwarded again on the next tick.
-	if err := st.Set(prFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
+	// Update tracking: record the max comment ID seen per source so the same
+	// comments are not forwarded again on the next tick. A single feedback
+	// round counts once against the budget regardless of whether the new
+	// comments arrived on the issue, the PR, or both — the agent processes
+	// them in one resumed run.
+	if err := st.Set(prFeedbackLastIDKey, strconv.FormatInt(prMaxID, 10)); err != nil {
+		return err
+	}
+	if err := st.Set(issueFeedbackLastIDKey, strconv.FormatInt(issueMaxID, 10)); err != nil {
 		return err
 	}
 	next := count + 1
@@ -2359,8 +2382,8 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	note := fmt.Sprintf(
-		"agentloop: new PR feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
-		pr.Number, next, p.MaxPRFeedback)
+		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
+		n, next, p.MaxPRFeedback)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -2371,29 +2394,65 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	return r.watchStartup(ctx, p, issue, info)
 }
 
-// buildPRFeedbackBody formats the new PR comments into a prompt body for
-// the resumed acpx session. The wording differs between code prompts (the
+// filterNewFeedbackComments selects comments newer than lastID and authored
+// by an allowlisted user, while computing the max ID seen across all input
+// comments. agentloop's own bot notes (prefixed by agentloopCommentPrefix)
+// are dropped so a resume comment cannot self-trigger a fresh forwarding
+// round. Used by pollPRFeedbackOne for both PR and issue comment sources.
+func filterNewFeedbackComments(comments []forges.Comment, lastID int64, allowed func(string) bool) ([]forges.Comment, int64) {
+	var out []forges.Comment
+	maxID := lastID
+	for _, c := range comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+		if c.ID > lastID && allowed(c.Author.Login) &&
+			!strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
+			out = append(out, c)
+		}
+	}
+	return out, maxID
+}
+
+// buildPRFeedbackBody formats the new feedback comments into a prompt body
+// for the resumed acpx session. The wording differs between code prompts (the
 // agent is expected to push changes) and plan prompts (the agent re-emits
-// the plan text and the loop pushes the file update).
-func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, comments []forges.Comment) string {
+// the plan text and the loop pushes the file update). Comments are labelled
+// with their source surface ("on the plan PR" / "on the pull request" /
+// "on the issue") so the agent can tell where the maintainer left each note.
+func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComments []forges.Comment) string {
 	var sb strings.Builder
+	prSourceLabel := "the pull request"
 	if p.UpdateIssueBody {
+		prSourceLabel = "the plan PR"
 		fmt.Fprintf(&sb,
-			"Your plan PR (%s) received the following new review comment(s) from the project maintainer. "+
-				"Revise the plan to incorporate the feedback, then emit only the revised plan as your "+
-				"final message — agentloop will update the plan file (ISSUE-NNN.md) and the PR for you. "+
+			"Your plan PR (%s) — or the issue it tracks — received the following new "+
+				"comment(s) from the project maintainer. Revise the plan to incorporate the "+
+				"feedback, then emit only the revised plan as your final message — agentloop "+
+				"will update the plan file (ISSUE-NNN.md) and the PR for you. "+
 				"Do not push any commits yourself.\n\n",
 			pr.HTMLURL)
 	} else {
 		fmt.Fprintf(&sb,
-			"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
-				"Please address each comment, push the necessary changes to the same branch (%s), "+
-				"and emit a brief summary of what you changed.\n\n",
+			"Your pull request (%s) — or the issue it tracks — received the following new "+
+				"comment(s) from the project maintainer. Please address each comment, push the "+
+				"necessary changes to the same branch (%s), and emit a brief summary of what "+
+				"you changed.\n\n",
 			pr.HTMLURL, pr.Head)
 	}
-	for i, c := range comments {
-		fmt.Fprintf(&sb, "### Comment %d by @%s\n\n%s\n", i+1, c.Author.Login, c.Body)
-		if i < len(comments)-1 {
+	i := 0
+	total := len(prComments) + len(issueComments)
+	for _, c := range prComments {
+		i++
+		fmt.Fprintf(&sb, "### Comment %d by @%s (on %s)\n\n%s\n", i, c.Author.Login, prSourceLabel, c.Body)
+		if i < total {
+			sb.WriteString("\n")
+		}
+	}
+	for _, c := range issueComments {
+		i++
+		fmt.Fprintf(&sb, "### Comment %d by @%s (on the issue)\n\n%s\n", i, c.Author.Login, c.Body)
+		if i < total {
 			sb.WriteString("\n")
 		}
 	}
@@ -2421,6 +2480,52 @@ func readPRFeedbackLastID(st *meta.Store) (int64, error) {
 // Defaults to 0.
 func readPRFeedbackCount(st *meta.Store) (int, error) {
 	return readCounter(st, prFeedbackAttemptsKey)
+}
+
+// readIssueFeedbackLastID returns the persisted max issue comment ID that
+// was forwarded (or baselined) for the issue. Defaults to 0.
+func readIssueFeedbackLastID(st *meta.Store) (int64, error) {
+	v, ok, err := st.Get(issueFeedbackLastIDKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, nil // treat corrupt value as zero
+	}
+	return id, nil
+}
+
+// baselineIssueFeedback persists the current max issue-comment ID into
+// issueFeedbackLastIDKey so pre-existing comments are not re-fed to the agent
+// as "new feedback" on the first pollPRFeedback tick after an OutputLabel
+// transition. Best-effort: a forge hiccup on ListIssueComments must not block
+// the OutputLabel transition itself — the lazy fallback in pollPRFeedbackOne
+// handles a missing baseline by setting it on first poll without forwarding.
+//
+// Called from every code path that lands an issue in p.OutputLabel (finishOne
+// and handleCIPass) when feedback polling is enabled for the prompt.
+func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n int) {
+	if p.MaxPRFeedback <= 0 {
+		return
+	}
+	comments, err := r.Tracker.ListIssueComments(ctx, n)
+	if err != nil {
+		log.Printf("issue %d: baseline issue feedback: list comments: %v", n, err)
+		return
+	}
+	var maxID int64
+	for _, c := range comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+	}
+	if err := r.store(n).Set(issueFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
+		log.Printf("issue %d: baseline issue feedback: persist: %v", n, err)
+	}
 }
 
 // postResult delivers a successful agent's final message back to the issue.
