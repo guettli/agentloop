@@ -29,6 +29,13 @@ const (
 // idleAlertWindow. See Config.IdleAlertWindow.
 const DefaultIdleAlertWindow = 6 * time.Hour
 
+// DefaultPollConcurrency is the per-tick fan-out applied to the three
+// poll passes (pollAutoMerge, pollCIGates, pollPRFeedback) when
+// config.yaml does not override it. Sized so loops with many tracked PRs
+// see materially lower tick wall-clock (issue #299) while staying well
+// under typical per-token forge rate-limit headroom.
+const DefaultPollConcurrency = 4
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
@@ -87,6 +94,15 @@ type Config struct {
 	// full window of continued silence.
 	IdleAlertWindow time.Duration
 
+	// PollConcurrency bounds the per-tick fan-out applied to the three
+	// poll passes (pollAutoMerge, pollCIGates, pollPRFeedback). The
+	// per-tick read cache is concurrency-safe, so independent per-PR
+	// forge reads (CI status, mergeability, comment listing) happen in
+	// parallel without re-querying the forge. Defaults to
+	// DefaultPollConcurrency. Set to 1 to keep the historical serial
+	// behaviour (e.g. for repros under a strict rate limit).
+	PollConcurrency int
+
 	// WebhookSecret authenticates POST /webhooks/<loop> on the daemon's Web
 	// UI. Empty disables webhook receipt (the endpoint then returns 401).
 	// Resolved at load time from webhookSecret (inline) or webhookSecretEnv
@@ -127,6 +143,7 @@ type configYAML struct {
 	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
 	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
 	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
+	PollConcurrency      *int     `yaml:"pollConcurrency"`
 	WebhookSecret        string   `yaml:"webhookSecret"`
 	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
 	WorkerImage          string   `yaml:"workerImage"`
@@ -161,6 +178,7 @@ func Load(path string) (*Config, error) {
 		DefaultPrompts:       true,
 		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
 		IdleAlertWindow:      DefaultIdleAlertWindow,
+		PollConcurrency:      DefaultPollConcurrency,
 		WorkerImage:          y.WorkerImage,
 	}
 	if y.Devcontainer != nil {
@@ -188,6 +206,9 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("parse %s idleAlertWindow: %w", path, err)
 		}
 		c.IdleAlertWindow = d
+	}
+	if y.PollConcurrency != nil {
+		c.PollConcurrency = *y.PollConcurrency
 	}
 	if y.WebhookSecret != "" && y.WebhookSecretEnv != "" {
 		return nil, fmt.Errorf("invalid %s: webhookSecret and webhookSecretEnv are mutually exclusive", path)
@@ -258,6 +279,9 @@ func (c *Config) validate() error {
 	}
 	if c.IdleAlertWindow < 0 {
 		return fmt.Errorf("idleAlertWindow must be >= 0, got %s", c.IdleAlertWindow)
+	}
+	if c.PollConcurrency < 1 {
+		return fmt.Errorf("pollConcurrency must be >= 1, got %d", c.PollConcurrency)
 	}
 	if err := notify.Validate(c.SupervisorNotifyURLs); err != nil {
 		return err

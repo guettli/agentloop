@@ -153,6 +153,22 @@ func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) 
 	return pr, nil
 }
 
+// ListOpenPRs passes through to the live client: the mirror does not index a
+// "give me every open PR" set independently of label, so issue-#299 callers
+// (the poll cache) reach the live client when they need to enumerate. The
+// live Client memoises within one tick (see Client.openPRsOnce), so even a
+// cold mirror only triggers one underlying PullRequests.List per tick.
+func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
+	return c.under.ListOpenPRs(ctx)
+}
+
+// GetBranchSHA passes through to the live client. The live Client memoises
+// per branch name for the tick's lifetime, so repeated lookups of the same
+// head branch collapse to one HTTP request (issue #299).
+func (c *CachedClient) GetBranchSHA(ctx context.Context, name string) (string, error) {
+	return c.under.GetBranchSHA(ctx, name)
+}
+
 // ListPRsByLabel serves purely from the mirror, falling back on a mirror error.
 func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, error) {
 	rows, err := c.mirror.ListPRsByLabel(label)

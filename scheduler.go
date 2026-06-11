@@ -298,14 +298,15 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		return err
 	}
 	r := &loop.Runner{
-		Loop:       l,
-		Acpx:       acpxCfg,
-		Tracker:    tr,
-		Notifier:   notifier,
-		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),
-		HelperCmd:  helperCmd(),
-		Dispatcher: dispatcher,
-		Metrics:    reg,
+		Loop:            l,
+		Acpx:            acpxCfg,
+		Tracker:         tr,
+		Notifier:        notifier,
+		IssuesDir:       filepath.Join(dataDir, l.Name, "issues"),
+		HelperCmd:       helperCmd(),
+		Dispatcher:      dispatcher,
+		Metrics:         reg,
+		PollConcurrency: l.Config.PollConcurrency,
 	}
 	return r.Run(ctx)
 }
