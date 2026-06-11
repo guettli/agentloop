@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -187,31 +188,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// requireAuth gates a handler behind a valid session cookie. Unauthenticated
-// requests get a plain 401 — the JSON SPA decides what to do with it (typically
-// route the user to its own login view).
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.currentUser(r); !ok {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next(w, r)
-	}
-}
-
-func (s *Server) currentUser(r *http.Request) (string, bool) {
-	c, err := r.Cookie(SessionCookie)
-	if err != nil {
-		return "", false
-	}
-	sess, ok, err := s.cfg.Store.GetSession(c.Value, s.now())
-	if err != nil || !ok {
-		return "", false
-	}
-	return sess.Username, true
-}
-
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		_ = s.cfg.Store.DeleteSession(c.Value)
@@ -390,7 +366,7 @@ func (s *Server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	// Replace the matching credential in-place so its sign-count is persisted.
 	for i := range loggedIn.Credentials {
-		if equalBytes(loggedIn.Credentials[i].ID, cred.ID) {
+		if bytes.Equal(loggedIn.Credentials[i].ID, cred.ID) {
 			loggedIn.Credentials[i] = *cred
 			break
 		}
@@ -433,14 +409,3 @@ func decodePendingUser(s string) (*store.User, error) {
 	return &u, nil
 }
 
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
