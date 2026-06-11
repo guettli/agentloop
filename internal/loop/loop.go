@@ -953,8 +953,9 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 }
 
 // finish handles issues in the prompt's InProcessLabel whose agent has exited
-// (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
-// crashed agent leaves a stale lock and is treated here.
+// (per-issue lock stale). A crashed or otherwise-departed agent leaves a stale
+// lock behind, and this step picks up that issue to record the outcome and
+// release the label.
 func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
@@ -1685,15 +1686,15 @@ func infraBackoff(attempt int) time.Duration {
 		attempt = 1
 	}
 	base := 30 * time.Second
-	max := 30 * time.Minute
+	maxDelay := 30 * time.Minute
 	// attempt-1 because the first retry should wait the base interval.
 	shift := uint(attempt - 1)
 	if shift > 30 { // guard against overflow on absurd attempt counts
-		return max
+		return maxDelay
 	}
 	d := base << shift
-	if d <= 0 || d > max {
-		return max
+	if d <= 0 || d > maxDelay {
+		return maxDelay
 	}
 	return d
 }
@@ -1841,10 +1842,10 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
-	if err := recordCodePR(r.store(issue.Number), pr.Number, pr.HTMLURL); err != nil {
+	st := r.store(issue.Number)
+	if err := recordCodePR(st, pr.Number, pr.HTMLURL); err != nil {
 		return err
 	}
-	st := r.store(issue.Number)
 	// Inspect mergeability before CI status: a PR that conflicts with base
 	// while CI is still pending would otherwise sit until the
 	// CIPendingTimeout watchdog escalates it. Healing the conflict here
@@ -2464,38 +2465,6 @@ func runFooter(cfg *agent.Config) string {
 // two prompts on the same loop never overwrite each other's section.
 func planSectionMarker(name string) string {
 	return "agentloop:" + name
-}
-
-// spliceManagedSection rewrites the section of body delimited by
-// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the opening
-// marker is absent (first run, or a maintainer deleted it) the section is
-// appended after the existing body, so maintainer text is never lost. An
-// opening marker with no closing marker is treated as absent for the same
-// reason — splicing into a malformed section would silently truncate
-// whatever followed.
-func spliceManagedSection(body, marker, content string) string {
-	openTag := "<!-- " + marker + " -->"
-	closeTag := "<!-- /" + marker + " -->"
-	section := openTag + "\n" + content + "\n" + closeTag
-
-	start := strings.Index(body, openTag)
-	if start < 0 {
-		return appendSection(body, section)
-	}
-	rel := strings.Index(body[start+len(openTag):], closeTag)
-	if rel < 0 {
-		return appendSection(body, section)
-	}
-	end := start + len(openTag) + rel + len(closeTag)
-	return body[:start] + section + body[end:]
-}
-
-func appendSection(body, section string) string {
-	body = strings.TrimRight(body, "\n")
-	if body == "" {
-		return section + "\n"
-	}
-	return body + "\n\n" + section + "\n"
 }
 
 func failNote(res agent.Result) string {
