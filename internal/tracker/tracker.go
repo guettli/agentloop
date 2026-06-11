@@ -151,6 +151,12 @@ type Tracker interface {
 	// on a re-run to refresh the description without opening a duplicate PR.
 	UpdatePRBody(ctx context.Context, number int, body string) error
 
+	// GetPRBody returns the current body of the pull request identified by
+	// number. The issue-link reconciler uses it to compare the desired
+	// managed-section content against what is on the forge so the body is
+	// rewritten only when it has drifted (issue #321).
+	GetPRBody(ctx context.Context, number int) (string, error)
+
 	// UpdatePRBase rewrites the PR's base branch. The stacked-PR flow calls
 	// it after a parent PR merges so the child is retargeted from the
 	// parent's (now-deleted) head branch back to the configured base
@@ -557,6 +563,14 @@ func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) erro
 		Body: &body,
 	})
 	return err
+}
+
+func (c *Client) GetPRBody(ctx context.Context, number int) (string, error) {
+	pr, err := c.forge.PullRequests().Get(ctx, c.owner, c.repo, number)
+	if err != nil {
+		return "", err
+	}
+	return pr.Body, nil
 }
 
 func (c *Client) UpdatePRBase(ctx context.Context, number int, base string) error {

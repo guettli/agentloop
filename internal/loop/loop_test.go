@@ -180,6 +180,11 @@ type fakeTracker struct {
 	// assert this to prove the waiting-section flow does not churn the
 	// body when nothing changed across ticks.
 	bodyUpdates map[int]int
+
+	// prBodyUpdates counts UpdatePRBody calls per PR number. Tests assert
+	// this to prove the issue-link reconciler (issue #321) does not rewrite
+	// the PR description when the managed section is already up to date.
+	prBodyUpdates map[int]int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -229,6 +234,7 @@ func newFake() *fakeTracker {
 		labelEvents:            map[int][]tracker.LabelEvent{},
 		labelEventsErr:         map[int]error{},
 		bodyUpdates:            map[int]int{},
+		prBodyUpdates:          map[int]int{},
 		failBaseUpdate:         map[int]bool{},
 		prefixErr:              map[string]error{},
 		listIssuesByLabelErr:   map[string]error{},
@@ -356,9 +362,46 @@ func (f *fakeTracker) CreatePR(_ context.Context, opts tracker.CreatePROpts) (in
 func (f *fakeTracker) UpdatePRBody(_ context.Context, number int, body string) error {
 	pr, ok := f.prsByNumber[number]
 	if !ok {
-		return forges.ErrNotFound
+		// Many tests seed only prsByPrefix to model a PR opened by the agent
+		// outside of CreatePR. Backfill a fakePR entry on the fly so the
+		// write succeeds and a subsequent GetPRBody reads the same value.
+		ref := f.findPRByNumberInPrefixes(number)
+		if ref == nil {
+			return forges.ErrNotFound
+		}
+		pr = &fakePR{Number: number, Head: ref.Head, HTMLURL: ref.HTMLURL}
+		f.prsByNumber[number] = pr
 	}
 	pr.Body = body
+	if f.prBodyUpdates != nil {
+		f.prBodyUpdates[number]++
+	}
+	return nil
+}
+
+func (f *fakeTracker) GetPRBody(_ context.Context, number int) (string, error) {
+	if pr, ok := f.prsByNumber[number]; ok {
+		return pr.Body, nil
+	}
+	// PR seeded via prsByPrefix only: it exists on the forge but the test
+	// did not register a body for it. Match real-forge semantics for an
+	// agent-opened PR with no description: empty body, no error.
+	if ref := f.findPRByNumberInPrefixes(number); ref != nil {
+		return "", nil
+	}
+	return "", forges.ErrNotFound
+}
+
+// findPRByNumberInPrefixes scans prsByPrefix for an entry whose Number
+// matches n. Returns nil when no entry references that PR number. Used to
+// keep GetPRBody / UpdatePRBody consistent with FindPRByBranchPrefix for the
+// many tests that seed only prsByPrefix.
+func (f *fakeTracker) findPRByNumberInPrefixes(n int) *tracker.PR {
+	for _, ref := range f.prsByPrefix {
+		if ref != nil && ref.Number == n {
+			return ref
+		}
+	}
 	return nil
 }
 
