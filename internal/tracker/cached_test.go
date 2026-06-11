@@ -26,6 +26,8 @@ type countingTracker struct {
 
 	ciStatus string // verdict GetCIStatus returns (default pending)
 	ciCalls  int32
+
+	findPR *PR
 }
 
 func newCountingTracker() *countingTracker {
@@ -68,7 +70,9 @@ func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { 
 func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comment, error) {
 	return nil, nil
 }
-func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) { return nil, nil }
+func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) {
+	return c.findPR, nil
+}
 func (c *countingTracker) GetCIStatus(context.Context, string, string) (string, error) {
 	atomic.AddInt32(&c.ciCalls, 1)
 	if c.ciStatus != "" {
@@ -262,5 +266,35 @@ func TestCachedGetPRMarksDirtyOnUnknownMergeability(t *testing.T) {
 	dirty, _ := m.IsDirty(forgemirror.PRKey(7))
 	if !dirty {
 		t.Fatal("GetPR with unknown mergeability should MarkDirty for a loop-driven reconcile")
+	}
+}
+
+func TestCachedFindPREmptySHAFallsThrough(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	// Mirror has a PR row with NO resolved head SHA (as ColdSync/FetchPRsByLabel seed it).
+	_, _ = m.UpsertPR(forgemirror.PRRow{Number: 5, State: "open", HeadBranch: "issue-5-x", HeadSHA: ""})
+	// The live client can resolve the real SHA.
+	under.findPR = &PR{Number: 5, Head: "issue-5-x", HeadSHA: "realsha", HTMLURL: "u"}
+	got, err := c.FindPRByBranchPrefix(context.Background(), "issue-5-")
+	if err != nil {
+		t.Fatalf("FindPRByBranchPrefix: %v", err)
+	}
+	if got == nil || got.HeadSHA != "realsha" {
+		t.Fatalf("empty-SHA mirror row should fall through to the resolved SHA; got %+v", got)
+	}
+}
+
+func TestCachedGetCIStatusEmptySHA(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.ciStatus = "success"
+	st, err := c.GetCIStatus(context.Background(), "main", "")
+	if err != nil {
+		t.Fatalf("GetCIStatus empty sha: %v", err)
+	}
+	if st != CIStatusPending {
+		t.Fatalf("empty sha should be pending, got %q", st)
+	}
+	if n := atomic.LoadInt32(&under.ciCalls); n != 0 {
+		t.Fatalf("empty sha must not hit the forge; calls=%d", n)
 	}
 }
