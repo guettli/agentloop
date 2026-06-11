@@ -56,6 +56,7 @@ type Snapshot struct {
 	InfraEscalated          int
 	TimedOut                int
 	PlanPRsClosed           int
+	CodePRsReaped           int
 	StackRetargeted         int
 	ForgeRateLimited        int
 
@@ -101,6 +102,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_infra_escalated_total", "Total number of agent runs escalated to NeedSupervisor after the infra retry budget was exhausted.", func(s Snapshot) int { return s.InfraEscalated }},
 	{"agentloop_tick_timed_out_total", "Total number of agent runs whose worker was killed mid-flight by the Job's activeDeadlineSeconds (issue #298): includes both resume-on-timeout and budget-exhausted escalations.", func(s Snapshot) int { return s.TimedOut }},
 	{"agentloop_tick_plan_prs_closed_total", "Total number of stale do-not-merge plan PRs closed by the reconciler.", func(s Snapshot) int { return s.PlanPRsClosed }},
+	{"agentloop_tick_code_prs_reaped_total", "Total number of orphan code PRs closed by the reconciler because their owning issue is closed or missing (issue #311).", func(s Snapshot) int { return s.CodePRsReaped }},
 	{"agentloop_tick_stack_retargeted_total", "Total number of stacked PRs retargeted back to the configured base branch after their parent merged or closed.", func(s Snapshot) int { return s.StackRetargeted }},
 	{"agentloop_tick_forge_rate_limited_total", "Total number of forge API rate-limit responses observed by the poll loops (issue #296).", func(s Snapshot) int { return s.ForgeRateLimited }},
 }

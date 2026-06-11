@@ -161,9 +161,18 @@ func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, 
 	}
 	out := make([]PR, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, PR{Number: r.Number, Head: r.HeadBranch, HeadSHA: r.HeadSHA, HTMLURL: r.HTMLURL})
+		out = append(out, PR{Number: r.Number, Head: r.HeadBranch, HeadSHA: r.HeadSHA, HTMLURL: r.HTMLURL, Labels: append([]string(nil), r.Labels...)})
 	}
 	return out, nil
+}
+
+// ListOpenPRs passes through to the live client. The mirror's PR list is seeded
+// from per-label cold-syncs (ColdSync calls FetchPRsByLabel) so an open PR that
+// carries no label tracked by the loop config is not in the mirror; the
+// code-PR reaper needs every open PR — including human-opened ones — so it
+// goes live.
+func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
+	return c.under.ListOpenPRs(ctx)
 }
 
 // ciCacheTTL bounds how long a terminal CI verdict is served from the mirror
@@ -277,6 +286,12 @@ func (c *CachedClient) ClosePR(ctx context.Context, number int) error {
 	_ = c.mirror.SetPRState(number, "closed", false)
 	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
 	return nil
+}
+
+// DeleteBranch passes through to the live client. The mirror does not track
+// branches, so there is no cache to invalidate.
+func (c *CachedClient) DeleteBranch(ctx context.Context, name string) error {
+	return c.under.DeleteBranch(ctx, name)
 }
 
 func (c *CachedClient) SetPRLabels(ctx context.Context, number int, labels []string) error {
