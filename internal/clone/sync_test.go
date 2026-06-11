@@ -18,7 +18,7 @@ func TestSyncBranchPullsNewCommitFromOrigin(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "clone")
 	ctx := context.Background()
 
-	if err := Ensure(ctx, origin, "main", dir); err != nil {
+	if err := Ensure(ctx, origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 
@@ -53,7 +53,7 @@ func TestSyncBranchEmptyDirErrors(t *testing.T) {
 func TestHasUnmergedPathsClean(t *testing.T) {
 	origin := initOrigin(t)
 	dir := filepath.Join(t.TempDir(), "clone")
-	if err := Ensure(context.Background(), origin, "main", dir); err != nil {
+	if err := Ensure(context.Background(), origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	unmerged, err := HasUnmergedPaths(dir)
@@ -122,7 +122,7 @@ func TestHasUnmergedPathsAfterConflict(t *testing.T) {
 func TestAbortMergeNoMergeInProgress(t *testing.T) {
 	origin := initOrigin(t)
 	dir := filepath.Join(t.TempDir(), "clone")
-	if err := Ensure(context.Background(), origin, "main", dir); err != nil {
+	if err := Ensure(context.Background(), origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if err := AbortMerge(context.Background(), dir); err != nil {

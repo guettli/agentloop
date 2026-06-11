@@ -2995,7 +2995,7 @@ func (r *Runner) ensureClone(ctx context.Context, n int) error {
 	if err := r.ensureCloneCache(ctx); err != nil {
 		return err
 	}
-	return clone.SeedFromCache(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n))
+	return clone.SeedFromCache(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n), r.HelperCmd)
 }
 
 // ensureCloneCache refreshes (or creates) the per-loop shared clone of
@@ -3006,7 +3006,7 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 	if r.cloneCacheReady {
 		return r.cloneCacheErr
 	}
-	r.cloneCacheErr = clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir())
+	r.cloneCacheErr = clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.HelperCmd)
 	r.cloneCacheReady = true
 	return r.cloneCacheErr
 }

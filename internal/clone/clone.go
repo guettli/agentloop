@@ -21,16 +21,31 @@ import (
 	"strings"
 )
 
-// Ensure makes dir a clean checkout of headBranch from repoURL.
-func Ensure(ctx context.Context, repoURL, headBranch, dir string) error {
+// Ensure makes dir a clean checkout of headBranch from repoURL. helperCmd is a
+// git credential.helper value (see internal/gitcred); it is applied to the
+// clone/fetch against the forge so a PRIVATE repo authenticates. Pass "" when
+// the repo is public or credentials are configured elsewhere.
+func Ensure(ctx context.Context, repoURL, headBranch, dir, helperCmd string) error {
 	if headBranch == "" {
 		return fmt.Errorf("headBranch must not be empty")
 	}
 
 	if isGitRepo(dir) {
-		return refresh(ctx, headBranch, dir)
+		return refresh(ctx, headBranch, dir, helperCmd)
 	}
-	return freshClone(ctx, repoURL, headBranch, dir)
+	return freshClone(ctx, repoURL, headBranch, dir, helperCmd)
+}
+
+// credArgs prepends `-c credential.helper=<helperCmd>` to a git invocation so an
+// origin clone/fetch against a private forge authenticates without relying on
+// the target dir's stored config (the clone-cache has none). An empty
+// credential.helper reset is included first as defence against an inherited
+// global helper. helperCmd "" leaves args unchanged.
+func credArgs(helperCmd string, args ...string) []string {
+	if helperCmd == "" {
+		return args
+	}
+	return append([]string{"-c", "credential.helper=", "-c", "credential.helper=" + helperCmd}, args...)
 }
 
 // SeedFromCache makes dir a clean checkout of headBranch by performing a
@@ -45,7 +60,7 @@ func Ensure(ctx context.Context, repoURL, headBranch, dir string) error {
 // If dir already exists as a git repo, behaves like Ensure: fetch + reset +
 // clean. The cache is not consulted in that path because an incremental
 // refresh from the forge is already cheap.
-func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir string) error {
+func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir, helperCmd string) error {
 	if headBranch == "" {
 		return fmt.Errorf("headBranch must not be empty")
 	}
@@ -53,7 +68,7 @@ func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir strin
 		return fmt.Errorf("cacheDir must not be empty")
 	}
 	if isGitRepo(dir) {
-		return refresh(ctx, headBranch, dir)
+		return refresh(ctx, headBranch, dir, helperCmd)
 	}
 	empty, err := dirEmptyOrMissing(dir)
 	if err != nil {
@@ -83,7 +98,7 @@ func Remove(dir string) error {
 	return os.RemoveAll(dir)
 }
 
-func freshClone(ctx context.Context, repoURL, headBranch, dir string) error {
+func freshClone(ctx context.Context, repoURL, headBranch, dir, helperCmd string) error {
 	empty, err := dirEmptyOrMissing(dir)
 	if err != nil {
 		return err
@@ -94,13 +109,13 @@ func freshClone(ctx context.Context, repoURL, headBranch, dir string) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return err
 	}
-	return git(ctx, "", "clone", "--branch", headBranch, "--", repoURL, dir)
+	return git(ctx, "", credArgs(helperCmd, "clone", "--branch", headBranch, "--", repoURL, dir)...)
 }
 
-func refresh(ctx context.Context, headBranch, dir string) error {
+func refresh(ctx context.Context, headBranch, dir, helperCmd string) error {
 	remote := "origin/" + headBranch
 	steps := [][]string{
-		{"fetch", "--prune", "origin"},
+		credArgs(helperCmd, "fetch", "--prune", "origin"),
 		{"checkout", "-B", headBranch, remote},
 		{"reset", "--hard", remote},
 		{"clean", "-fdx"},
