@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -52,23 +51,16 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 		}
 		return err
 	}
-	var errs []error
+	eligible := issues[:0:0]
 	for _, issue := range issues {
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
-		if err := r.pollAutoMergeOne(ctx, p, issue); err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit(p.Name, issue.Number, "auto-merge poll", reset)
-				// Skip the rest of this prompt's issues this tick:
-				// rate-limit is process-global, not per-issue, so the next
-				// FindPRByBranchPrefix / GetPR call will hit it too.
-				break
-			}
-			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
-		}
+		eligible = append(eligible, issue)
 	}
-	return errors.Join(errs...)
+	return r.forIssuesBounded(ctx, p.Name, "auto-merge poll", eligible, func(ctx context.Context, issue forges.Issue) error {
+		return r.pollAutoMergeOne(ctx, p, issue)
+	})
 }
 
 func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {

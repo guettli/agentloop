@@ -96,6 +96,8 @@ func (c *countingTracker) MergePR(context.Context, int, string) error           
 func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
 func (c *countingTracker) ClosePR(context.Context, int) error                   { return nil }
 func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error) { return nil, nil }
+func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error)             { return nil, nil }
+func (c *countingTracker) GetBranchSHA(context.Context, string) (string, error)  { return "", nil }
 func (c *countingTracker) SetPRLabels(context.Context, int, []string) error     { return nil }
 func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEvent, error) {
 	return nil, ErrLabelTimingUnsupported

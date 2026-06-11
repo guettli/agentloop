@@ -180,6 +180,19 @@ type fakeTracker struct {
 	// assert this to prove the waiting-section flow does not churn the
 	// body when nothing changed across ticks.
 	bodyUpdates map[int]int
+
+	// findPRByBranchPrefixCalls counts FindPRByBranchPrefix invocations
+	// across the tick. The issue-#299 poll cache memoises by prefix so a
+	// per-issue prefix queried by multiple polls in one tick should add
+	// at most one underlying call.
+	findPRByBranchPrefixCalls int
+	// getCIStatusCalls counts GetCIStatus invocations across the tick.
+	getCIStatusCalls int
+	// getPRCalls counts GetPR invocations across the tick.
+	getPRCalls int
+	// listPRCommentsCalls counts ListPRComments invocations across the
+	// tick (issue #299: shared with pollPRFeedback).
+	listPRCommentsCalls int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -319,13 +332,56 @@ func (f *fakeTracker) ListIssueComments(_ context.Context, number int) ([]forges
 }
 
 func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+	f.findPRByBranchPrefixCalls++
 	if err, ok := f.prefixErr[prefix]; ok && err != nil {
 		return nil, err
 	}
 	return f.prsByPrefix[prefix], nil
 }
 
+// ListOpenPRs returns the union of PRs known via prsByPrefix and prsByNumber,
+// deduplicated by PR number and sorted by number for stable assertions. The
+// poll cache (issue #299) calls this once per tick.
+func (f *fakeTracker) ListOpenPRs(_ context.Context) ([]tracker.PR, error) {
+	seen := map[int]bool{}
+	var out []tracker.PR
+	for _, pr := range f.prsByPrefix {
+		if pr == nil || seen[pr.Number] {
+			continue
+		}
+		seen[pr.Number] = true
+		out = append(out, *pr)
+	}
+	for num, pr := range f.prsByNumber {
+		if seen[num] {
+			continue
+		}
+		seen[num] = true
+		out = append(out, tracker.PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			Base:    pr.Base,
+			HTMLURL: pr.HTMLURL,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
+// GetBranchSHA looks the SHA up in prsByPrefix (the fake's source of truth
+// for PR head SHAs). An unknown branch returns ("", nil) so tests that rely
+// on the pre-#299 behaviour of "no PR yet" do not need to seed branch SHAs.
+func (f *fakeTracker) GetBranchSHA(_ context.Context, name string) (string, error) {
+	for _, pr := range f.prsByPrefix {
+		if pr != nil && pr.Head == name {
+			return pr.HeadSHA, nil
+		}
+	}
+	return "", nil
+}
+
 func (f *fakeTracker) ListPRComments(_ context.Context, prNumber int) ([]forges.Comment, error) {
+	f.listPRCommentsCalls++
 	return append([]forges.Comment(nil), f.prComments[prNumber]...), nil
 }
 
@@ -377,6 +433,7 @@ func (f *fakeTracker) UpdatePRBase(_ context.Context, number int, base string) e
 }
 
 func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (string, error) {
+	f.getCIStatusCalls++
 	s, ok := f.ciStatus[sha]
 	if !ok {
 		return tracker.CIStatusPending, nil
@@ -389,6 +446,7 @@ func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun
 }
 
 func (f *fakeTracker) GetPR(_ context.Context, number int) (*tracker.PRDetail, error) {
+	f.getPRCalls++
 	d, ok := f.prDetails[number]
 	if !ok {
 		return nil, forges.ErrNotFound

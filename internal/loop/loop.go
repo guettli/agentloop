@@ -140,6 +140,15 @@ type Runner struct {
 	// rate-limit response. nil disables the hook — production code leaves
 	// it unset; tests inject one to assert the rate-limit branch fired.
 	OnForgeRateLimit func(promptName string, issue int, op string, resetAt time.Time)
+
+	// PollConcurrency bounds the number of issues the three poll passes
+	// (pollAutoMerge, pollCIGates, pollPRFeedback) process at the same
+	// time. 0 or 1 keeps the historical serial behaviour. Higher values
+	// fan out per-issue work via a bounded semaphore so independent forge
+	// reads happen in parallel — the per-tick read cache is
+	// concurrency-safe, so unique reads still collapse to one underlying
+	// call regardless of fan-out (issue #299).
+	PollConcurrency int
 }
 
 // dispatcher returns r.Dispatcher. It panics if no dispatcher was wired so
@@ -241,6 +250,16 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		end := r.now()
 		r.Metrics.RecordTick(r.Loop.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
+	// Route every tracker call through a per-tick read cache so the polls
+	// share their ListIssuesByLabel / FindPRByBranchPrefix / GetPR /
+	// GetCIStatus / ListPRComments fetches across the three poll passes
+	// instead of each issue re-querying the forge (issue #299). Writes
+	// pass through but invalidate the relevant cached entries — see
+	// pollcache.go for the staleness contract. The original tracker is
+	// restored before Run returns so the Runner can be safely re-used.
+	innerTracker := r.Tracker
+	r.Tracker = newPollCache(innerTracker)
+	defer func() { r.Tracker = innerTracker }()
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
@@ -1798,25 +1817,19 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		}
 		return err
 	}
-	var errs []error
+	// fail() preserves the CIGateLabel alongside SupervisorLabel. Skip
+	// already-escalated issues so the gate is not polled (and re-escalated)
+	// again after the supervisor has been notified.
+	eligible := issues[:0:0]
 	for _, issue := range issues {
-		// fail() preserves the CIGateLabel alongside SupervisorLabel.
-		// Skip already-escalated issues so the gate is not polled (and
-		// re-escalated) again after the supervisor has been notified.
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
-		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit(p.Name, issue.Number, "CI-gate poll", reset)
-				// Forge rate-limit is process-global; skip the remaining
-				// issues this tick rather than re-hitting it on each one.
-				break
-			}
-			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
-		}
+		eligible = append(eligible, issue)
 	}
-	return errors.Join(errs...)
+	return r.forIssuesBounded(ctx, p.Name, "CI-gate poll", eligible, func(ctx context.Context, issue forges.Issue) error {
+		return r.pollCIGateOne(ctx, p, issue)
+	})
 }
 
 // pollCIGateOne resolves one CI-pending issue:
@@ -2191,13 +2204,9 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
-	var errs []error
-	for _, issue := range issues {
-		if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
-			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
-		}
-	}
-	return errors.Join(errs...)
+	return r.forIssuesBounded(ctx, p.Name, "PR-feedback poll", issues, func(ctx context.Context, issue forges.Issue) error {
+		return r.pollPRFeedbackOne(ctx, p, issue)
+	})
 }
 
 // pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.

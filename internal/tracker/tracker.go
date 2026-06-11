@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	forges "github.com/git-pkgs/forge"
 	gtforge "github.com/git-pkgs/forge/gitea"
@@ -131,6 +132,20 @@ type Tracker interface {
 	// match accommodates the agent's "issue-<N>-<slug>" naming convention,
 	// where only the issue-N- part is known to the caller.
 	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+
+	// ListOpenPRs returns every open pull request, with the head branch
+	// name on each entry but HeadSHA left blank. The poll loops use it to
+	// build a per-tick snapshot so FindPRByBranchPrefix lookups for many
+	// issues collapse onto one underlying PullRequests().List call instead
+	// of one per issue (issue #299).
+	ListOpenPRs(ctx context.Context) ([]PR, error)
+
+	// GetBranchSHA returns the tip SHA of one branch by name. It is the
+	// single-branch primitive that the poll-cache memoises so resolving
+	// PR head SHAs across many issues collapses to one call per unique
+	// branch (issue #296 made each call cheap; issue #299 shares the
+	// results across the three poll passes in one tick).
+	GetBranchSHA(ctx context.Context, name string) (string, error)
 
 	// GetCIStatus returns the combined CI conclusion for the head commit sha
 	// on branch: CIStatusSuccess, CIStatusFailure or CIStatusPending. It folds
@@ -266,6 +281,29 @@ type Client struct {
 	// GitHub raw API call in githubMergeability. Used by tests to point
 	// the call at an httptest server.
 	apiBase string
+
+	// openPRsOnce / openPRsList / openPRsErr memoise the unfiltered open-PR
+	// listing for the lifetime of this Client. A fresh Client is built per
+	// tick (see scheduler.go's runLoopWithDispatcher), so this naturally
+	// collapses to "at most one PullRequests.List(state=open) per tick"
+	// regardless of how many issues each poll pass resolves PRs for. Part
+	// of the issue-#299 work to drop per-tick forge API volume.
+	openPRsOnce sync.Once
+	openPRsList []PR
+	openPRsErr  error
+
+	// branchSHAMu guards the per-name SHA cache below. Each unique branch
+	// name is fetched at most once per tick — the second poll asking for
+	// the same head branch sees the memoised SHA. Per-call cost was already
+	// reduced to one HTTP request by issue #296; this cuts the number of
+	// requests for repeated lookups.
+	branchSHAMu    sync.Mutex
+	branchSHACache map[string]branchSHAResult
+}
+
+type branchSHAResult struct {
+	sha string
+	err error
 }
 
 var _ Tracker = (*Client)(nil)
@@ -388,32 +426,73 @@ func (c *Client) ListIssueComments(ctx context.Context, number int) ([]forges.Co
 }
 
 // FindPRByBranchPrefix walks open PRs and returns the first one whose head
-// branch starts with prefix. HeadSHA is resolved via Branches().List because
-// the forge's PullRequest abstraction does not carry the head SHA.
+// branch starts with prefix. HeadSHA is resolved via a single-branch fetch
+// because the forge's PullRequest abstraction does not carry the head SHA.
 func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
-	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
-		State: "open",
-	})
+	prs, err := c.ListOpenPRs(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list PRs: %w", err)
+		return nil, err
 	}
-	for _, pr := range prs {
+	for i := range prs {
+		pr := prs[i]
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
-		sha, err := c.branchSHA(ctx, pr.Head)
+		sha, err := c.GetBranchSHA(ctx, pr.Head)
 		if err != nil {
 			return nil, err
 		}
-		return &PR{
-			Number:  pr.Number,
-			Head:    pr.Head,
-			Base:    pr.Base,
-			HeadSHA: sha,
-			HTMLURL: pr.HTMLURL,
-		}, nil
+		pr.HeadSHA = sha
+		return &pr, nil
 	}
 	return nil, nil
+}
+
+// ListOpenPRs returns every open pull request. HeadSHA is left empty — pair
+// with GetBranchSHA for callers that need the head commit (e.g. GetCIStatus).
+// The result is memoised for the Client's lifetime so per-tick poll passes
+// share one underlying PullRequests.List call (issue #299).
+func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
+	c.openPRsOnce.Do(func() {
+		prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+			State: "open",
+		})
+		if err != nil {
+			c.openPRsErr = fmt.Errorf("list PRs: %w", err)
+			return
+		}
+		out := make([]PR, 0, len(prs))
+		for _, pr := range prs {
+			out = append(out, PR{
+				Number:  pr.Number,
+				Head:    pr.Head,
+				Base:    pr.Base,
+				HTMLURL: pr.HTMLURL,
+			})
+		}
+		c.openPRsList = out
+	})
+	return c.openPRsList, c.openPRsErr
+}
+
+// GetBranchSHA returns the tip SHA of one branch by name. Results are
+// memoised per name for the Client's lifetime (one fetch per unique branch
+// per tick).
+func (c *Client) GetBranchSHA(ctx context.Context, name string) (string, error) {
+	c.branchSHAMu.Lock()
+	if c.branchSHACache == nil {
+		c.branchSHACache = map[string]branchSHAResult{}
+	}
+	cached, ok := c.branchSHACache[name]
+	c.branchSHAMu.Unlock()
+	if ok {
+		return cached.sha, cached.err
+	}
+	sha, err := c.branchSHA(ctx, name)
+	c.branchSHAMu.Lock()
+	c.branchSHACache[name] = branchSHAResult{sha: sha, err: err}
+	c.branchSHAMu.Unlock()
+	return sha, err
 }
 
 // branchSHA looks up the tip SHA of a single branch. forges.BranchService has

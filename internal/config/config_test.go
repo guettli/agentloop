@@ -354,6 +354,47 @@ idleAlertWindow: not-a-duration
 	}
 }
 
+func TestPollConcurrencyDefault(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.PollConcurrency != DefaultPollConcurrency {
+		t.Errorf("PollConcurrency = %d, want %d", c.PollConcurrency, DefaultPollConcurrency)
+	}
+}
+
+func TestPollConcurrencyOverride(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+pollConcurrency: 8
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.PollConcurrency != 8 {
+		t.Errorf("PollConcurrency = %d, want 8", c.PollConcurrency)
+	}
+}
+
+func TestPollConcurrencyZeroFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+pollConcurrency: 0
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "pollConcurrency") {
+		t.Fatalf("expected pollConcurrency validation error, got: %v", err)
+	}
+}
+
 func TestWebhookSecretInline(t *testing.T) {
 	path := writeTemp(t, `
 repoURL: https://github.com/guettli/agentloop
