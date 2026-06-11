@@ -23,8 +23,8 @@ import (
 type forgeMetrics struct{ reg *metrics.Registry }
 
 func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(result) }
-func (f forgeMetrics) DirtyMarked()                   { f.reg.IncForgeDirtyMarked() }
-func (f forgeMetrics) Resynced(trigger string)        { f.reg.IncForgeResync(trigger) }
+func (f forgeMetrics) DirtyMarked()                  { f.reg.IncForgeDirtyMarked() }
+func (f forgeMetrics) Resynced(trigger string)       { f.reg.IncForgeResync(trigger) }
 
 // mirrorRegistry owns the per-loop forgemirror.Mirror + Reconciler for the
 // daemon's process lifetime. The scheduler builds a fresh Runner (and so would
