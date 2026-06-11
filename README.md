@@ -66,6 +66,24 @@ loop/REPO-NAME/config.yaml:
   When set, `workerImage` becomes the envbuilder fallback image. See
   "Per-repo worker environments" in `KUBERNETES.md`.
 
+**Editor autocomplete.** A JSON Schema for `config.yaml` is published at
+`api/config.schema.json` and generated from the loader struct, so the two
+cannot drift (`task generate` regenerates it; `task generate-check` fails CI
+on drift). Editors with [yaml-language-server][yls] (VS Code's Red Hat YAML
+extension, Neovim, Helix, IntelliJ, Zed) pick the schema up automatically
+when the file carries this header on its first line — `agentloop init`
+already adds it to scaffolded configs:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/guettli/agentloop/main/api/config.schema.json
+```
+
+You then get inline completion, hover docs, type validation and unknown-key
+detection. Operators on private mirrors can vendor a copy of the schema and
+point `yaml.schemas` at it instead.
+
+[yls]: https://github.com/redhat-developer/yaml-language-server
+
 loop-data/REPO-NAME/issues:
 - Directory, for each issue there is a git clone in sub-directory. Example directory 1234 is the git
   clone for solving issue 1234
