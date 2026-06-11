@@ -2574,16 +2574,18 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
 	sortByPriority(inputs)
-	if active >= p.Concurrency {
-		return nil
-	}
 	// Process every eligible issue; collect per-issue errors so one issue that
 	// fails to start does not block the rest. A failed start still consumed a
 	// concurrency slot (the issue was moved to InProcessLabel, or its state is
 	// now uncertain), so count it as active.
+	//
+	// Urgent-labelled issues bypass the per-prompt Concurrency cap (issue #330):
+	// they start immediately even when active >= p.Concurrency. sortByPriority
+	// puts them first, so once we see a non-urgent issue at the cap we know no
+	// later issue can be urgent either and we can stop scanning.
 	var errs []error
 	for _, issue := range inputs {
-		if active >= p.Concurrency {
+		if active >= p.Concurrency && !hasLabel(issue, UrgentLabel) {
 			break
 		}
 		ok, reason, err := r.eligible(issue)
