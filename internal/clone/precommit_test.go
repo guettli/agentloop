@@ -13,7 +13,7 @@ func TestActivatePreCommitNoConfigIsNoop(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "clone")
 	ctx := context.Background()
 
-	if err := Ensure(ctx, origin, "main", dir); err != nil {
+	if err := Ensure(ctx, origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	// No .pre-commit-config.yaml in the origin, so this must succeed without
@@ -42,7 +42,7 @@ func TestActivatePreCommitInstallsHook(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), "clone")
 	ctx := context.Background()
-	if err := Ensure(ctx, origin, "main", dir); err != nil {
+	if err := Ensure(ctx, origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if err := ActivatePreCommit(ctx, dir); err != nil {

@@ -2958,7 +2958,7 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 	// Set up a real clone for the plan flow's git operations. The
 	// SyncBranch hook is a no-op in tests, so the clone must exist on
 	// disk before publishPlanPR runs.
-	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1)); err != nil {
+	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1), ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3053,7 +3053,7 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 
 	// cleanup() removed the clone after the first run's terminal
 	// transition; re-create it before the second tick.
-	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1)); err != nil {
+	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1), ""); err != nil {
 		t.Fatal(err)
 	}
 

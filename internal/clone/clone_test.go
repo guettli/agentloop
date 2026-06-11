@@ -37,7 +37,7 @@ func TestEnsureFreshClone(t *testing.T) {
 	origin := initOrigin(t)
 	dir := filepath.Join(t.TempDir(), "issues", "1234")
 
-	if err := Ensure(context.Background(), origin, "main", dir); err != nil {
+	if err := Ensure(context.Background(), origin, "main", dir, ""); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
@@ -50,7 +50,7 @@ func TestEnsureCleansDirtyClone(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "1234")
 	ctx := context.Background()
 
-	if err := Ensure(ctx, origin, "main", dir); err != nil {
+	if err := Ensure(ctx, origin, "main", dir, ""); err != nil {
 		t.Fatalf("initial Ensure: %v", err)
 	}
 
@@ -63,7 +63,7 @@ func TestEnsureCleansDirtyClone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Ensure(ctx, origin, "main", dir); err != nil {
+	if err := Ensure(ctx, origin, "main", dir, ""); err != nil {
 		t.Fatalf("second Ensure: %v", err)
 	}
 
@@ -81,7 +81,7 @@ func TestEnsureNonEmptyNonRepoFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := Ensure(context.Background(), "ignored", "main", dir)
+	err := Ensure(context.Background(), "ignored", "main", dir, "")
 	if err == nil {
 		t.Fatal("expected error for non-empty non-repo dir")
 	}
@@ -94,12 +94,12 @@ func TestSeedFromCache(t *testing.T) {
 
 	// Prime the cache from origin (same shape as the Runner does once per
 	// tick before seeding).
-	if err := Ensure(ctx, origin, "main", cache); err != nil {
+	if err := Ensure(ctx, origin, "main", cache, ""); err != nil {
 		t.Fatalf("Ensure cache: %v", err)
 	}
 
 	dir := filepath.Join(t.TempDir(), "issues", "1234")
-	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+	if err := SeedFromCache(ctx, origin, "main", cache, dir, ""); err != nil {
 		t.Fatalf("SeedFromCache: %v", err)
 	}
 
@@ -131,13 +131,13 @@ func TestSeedFromCacheDoesNotTouchRepoURL(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "clone-cache")
 	ctx := context.Background()
 
-	if err := Ensure(ctx, origin, "main", cache); err != nil {
+	if err := Ensure(ctx, origin, "main", cache, ""); err != nil {
 		t.Fatalf("Ensure cache: %v", err)
 	}
 
 	bogusRepoURL := filepath.Join(t.TempDir(), "does-not-exist")
 	dir := filepath.Join(t.TempDir(), "issues", "1234")
-	if err := SeedFromCache(ctx, bogusRepoURL, "main", cache, dir); err != nil {
+	if err := SeedFromCache(ctx, bogusRepoURL, "main", cache, dir, ""); err != nil {
 		t.Fatalf("SeedFromCache must not contact repoURL: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
@@ -155,12 +155,12 @@ func TestSeedFromCacheRefreshesExistingClone(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "clone-cache")
 	ctx := context.Background()
 
-	if err := Ensure(ctx, origin, "main", cache); err != nil {
+	if err := Ensure(ctx, origin, "main", cache, ""); err != nil {
 		t.Fatalf("Ensure cache: %v", err)
 	}
 
 	dir := filepath.Join(t.TempDir(), "1234")
-	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+	if err := SeedFromCache(ctx, origin, "main", cache, dir, ""); err != nil {
 		t.Fatalf("SeedFromCache (initial): %v", err)
 	}
 
@@ -173,7 +173,7 @@ func TestSeedFromCacheRefreshesExistingClone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := SeedFromCache(ctx, origin, "main", cache, dir); err != nil {
+	if err := SeedFromCache(ctx, origin, "main", cache, dir, ""); err != nil {
 		t.Fatalf("SeedFromCache (refresh): %v", err)
 	}
 
@@ -217,5 +217,25 @@ func TestRemove(t *testing.T) {
 	// Removing a missing directory is not an error.
 	if err := Remove(dir); err != nil {
 		t.Fatalf("Remove missing: %v", err)
+	}
+}
+
+func TestCredArgs(t *testing.T) {
+	// No helper: args unchanged.
+	got := credArgs("", "fetch", "--prune", "origin")
+	if len(got) != 3 || got[0] != "fetch" {
+		t.Fatalf("empty helper changed args: %v", got)
+	}
+	// With a helper: prepend a reset + the helper before the git subcommand.
+	h := "!'/usr/local/bin/agentloop' git-credential"
+	got = credArgs(h, "fetch", "--prune", "origin")
+	want := []string{"-c", "credential.helper=", "-c", "credential.helper=" + h, "fetch", "--prune", "origin"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("arg %d: got %q want %q", i, got[i], want[i])
+		}
 	}
 }
