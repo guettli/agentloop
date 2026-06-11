@@ -1844,6 +1844,9 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err := recordCodePR(r.store(issue.Number), pr.Number, pr.HTMLURL); err != nil {
 		return err
 	}
+	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
+		return err
+	}
 	st := r.store(issue.Number)
 	// Inspect mergeability before CI status: a PR that conflicts with base
 	// while CI is still pending would otherwise sit until the
@@ -2228,6 +2231,9 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		pr = found
 		if pr != nil {
 			if err := recordCodePR(r.store(n), pr.Number, pr.HTMLURL); err != nil {
+				return err
+			}
+			if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 				return err
 			}
 		}
