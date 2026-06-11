@@ -140,11 +140,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 			counterKey:  ciFixAttemptsKey,
 			budget:      p.MaxCIFixes,
 			budgetLabel: "CI-fix",
-			body: fmt.Sprintf(
-				"CI failed on the pull request you opened (%s, branch %s). "+
-					"Inspect the failing checks, fix the code on the same branch and push. "+
-					"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
-				found.HTMLURL, found.Head),
+			body:        ciFixBody(found),
 			noteTemplate: fmt.Sprintf("agentloop: CI failed on PR #%d; resuming acpx session to fix",
 				found.Number),
 			statBumpRelaunched: func() { r.stats.ciRelaunched++ },
@@ -203,14 +199,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 			counterKey:  conflictFixAttemptsKey,
 			budget:      p.MaxConflictFixes,
 			budgetLabel: "conflict-fix",
-			body: fmt.Sprintf(
-				"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
-					"conflict with the base branch, or the forge has been unable to compute mergeability "+
-					"after repeated polls. Merge the base branch INTO your PR branch (do not rebase), "+
-					"resolve any conflicts, commit the merge and push to the same branch with a plain "+
-					"`git push` (no force). The push also forces the forge to recompute mergeability. "+
-					"Exit when the push has landed.",
-				found.HTMLURL, found.Head, detail.Base),
+			body:        conflictFixBody(found, detail.Base),
 			noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict (or stuck UNKNOWN mergeability); resuming acpx session to resolve",
 				found.Number),
 			statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
@@ -452,14 +441,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err != nil {
 		return err
 	}
-	promptText := agent.RenderPrompt(spec.body, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(runDir, promptText)
-	if err != nil {
-		return err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(runDir, spec.body, issue)
 	if err != nil {
 		return err
 	}
@@ -467,9 +449,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	// The session name is deterministic, so we can resume it even after
 	// cleanup cleared the stored sessionKey.
 	session := r.sessionName(n)
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -512,9 +492,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return r.watchStartup(ctx, p, issue, info)
 }
 
