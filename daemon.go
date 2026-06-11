@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -130,25 +127,12 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 
-			srv := &http.Server{
-				Addr:              addr,
-				Handler:           s,
-				ReadHeaderTimeout: 5 * time.Second,
-			}
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
 				return err
 			}
 			log.Printf("agentloop daemon: web UI listening on http://%s (rp-id=%s, origins=%v)",
 				ln.Addr(), rpID, originList)
-
-			errCh := make(chan error, 1)
-			go func() { errCh <- srv.Serve(ln) }()
-
-			// Drive the SSE /api/v1/events stream: poll the data layer and
-			// publish change events so subscribed clients see updates without
-			// re-polling (closes #138 once the SPA wires the EventSource).
-			go s.RunEventPoller(ctx)
 
 			// Ticker for periodic ticks. With forge webhooks waking the loop
 			// on relevant events, the periodic tick is the long-interval
@@ -184,7 +168,6 @@ func newDaemonCmd() *cobra.Command {
 			schedOpts := schedulerOpts{
 				LoopDir:      loopDir,
 				DataDir:      resolvedData,
-				Interval:     interval,
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
@@ -212,18 +195,7 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			select {
-			case <-ctx.Done():
-				log.Printf("daemon: shutting down web server...")
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				return srv.Shutdown(shutdownCtx)
-			case err := <-errCh:
-				if errors.Is(err, http.ErrServerClosed) {
-					return nil
-				}
-				return err
-			}
+			return runWebUI(ctx, ln, s)
 		},
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
