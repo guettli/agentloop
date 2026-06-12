@@ -50,7 +50,7 @@ var ErrLabelTimingUnsupported = errors.New("tracker: label-event timeline not su
 // fallback (today: keep the existing drop-stale-OutputLabels behaviour in
 // resolveMultiLoop).
 func (c *Client) ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error) {
-	if c.ftype != forges.GitHub {
+	if c.forgeType != forges.GitHub {
 		return nil, ErrLabelTimingUnsupported
 	}
 	return c.listGitHubLabelEvents(ctx, number)

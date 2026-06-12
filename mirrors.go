@@ -19,12 +19,17 @@ import (
 
 // forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
 // mirror/Reconciler can emit counters without importing internal/metrics. A nil
-// registry makes every method a no-op (the Inc* methods are nil-tolerant).
-type forgeMetrics struct{ reg *metrics.Registry }
+// registry makes every method a no-op (the Inc* methods are nil-tolerant). The
+// loop name is baked in so every series carries {loop="..."}, which lets a
+// multi-loop daemon distinguish which loop's mirror is reconciling on /metrics.
+type forgeMetrics struct {
+	reg  *metrics.Registry
+	loop string
+}
 
-func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(result) }
-func (f forgeMetrics) DirtyMarked()                   { f.reg.IncForgeDirtyMarked() }
-func (f forgeMetrics) Resynced(trigger string)        { f.reg.IncForgeResync(trigger) }
+func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(f.loop, result) }
+func (f forgeMetrics) DirtyMarked()                  { f.reg.IncForgeDirtyMarked(f.loop) }
+func (f forgeMetrics) Resynced(trigger string)       { f.reg.IncForgeResync(f.loop, trigger) }
 
 // mirrorRegistry owns the per-loop forgemirror.Mirror + Reconciler for the
 // daemon's process lifetime. The scheduler builds a fresh Runner (and so would
@@ -35,9 +40,9 @@ type mirrorRegistry struct {
 	ctx            context.Context // daemon lifetime; Reconcilers stop when it cancels
 	dataDir        string
 	recCfg         forgemirror.ReconcilerConfig
-	metrics        forgeMetrics
-	webhookBaseURL string // public base; hooks installed at <base>/webhooks/<loop>
-	webhookSecret  string // daemon-wide secret; "" disables auto-install
+	reg            *metrics.Registry // shared registry; per-loop adapters wrap it in build()
+	webhookBaseURL string            // public base; hooks installed at <base>/webhooks/<loop>
+	webhookSecret  string            // daemon-wide secret; "" disables auto-install
 
 	mu    sync.Mutex
 	loops map[string]*loopMirror
@@ -46,6 +51,7 @@ type mirrorRegistry struct {
 type loopMirror struct {
 	mirror      *forgemirror.Mirror // nil in passthrough (DB unreadable)
 	tr          tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
+	metrics     forgeMetrics        // loop-scoped adapter; emits {loop="<name>"} on every series
 	coldOnce    sync.Once
 	webhookOnce sync.Once
 	// issueLabels/prLabels drive ColdSync and the hourly resync.
@@ -58,7 +64,7 @@ func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registr
 	return &mirrorRegistry{
 		ctx:            ctx,
 		dataDir:        dataDir,
-		metrics:        forgeMetrics{reg: reg},
+		reg:            reg,
 		webhookBaseURL: strings.TrimRight(webhookBaseURL, "/"),
 		webhookSecret:  webhookSecret,
 		loops:          map[string]*loopMirror{},
@@ -96,7 +102,7 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 	if lm.cached != nil {
 		lm.coldOnce.Do(func() {
 			stats, err := lm.mirror.ColdSync(ctx, lm.cached, lm.issueLabels, lm.prLabels)
-			r.metrics.Resynced("startup")
+			lm.metrics.Resynced("startup")
 			if err != nil {
 				log.Printf("forgemirror: loop %s ColdSync: %v", l.Name, err)
 			} else {
@@ -138,18 +144,19 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 // build opens the mirror for a loop and starts its Reconciler. It must be
 // called with r.mu held.
 func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirror {
+	mm := forgeMetrics{reg: r.reg, loop: l.Name}
 	dir := filepath.Join(r.dataDir, l.Name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("forgemirror: loop %s mkdir %s: %v; falling back to passthrough", l.Name, dir, err)
-		return &loopMirror{tr: under}
+		return &loopMirror{tr: under, metrics: mm}
 	}
 	path := filepath.Join(dir, "forge.db")
 	m, err := forgemirror.Open(path)
 	if err != nil {
 		log.Printf("forgemirror: loop %s DB unreadable (%v); falling back to passthrough. Delete %s to force a fresh ColdSync.", l.Name, err, path)
-		return &loopMirror{tr: under}
+		return &loopMirror{tr: under, metrics: mm}
 	}
-	m.AttachMetrics(r.metrics)
+	m.AttachMetrics(mm)
 	cached := tracker.NewCachedClient(under, m)
 	rec := forgemirror.NewReconciler(m, cached, r.recCfg)
 	go rec.Run(r.ctx)
@@ -158,6 +165,7 @@ func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirro
 	return &loopMirror{
 		mirror:      m,
 		tr:          cached,
+		metrics:     mm,
 		cached:      cached,
 		issueLabels: il,
 		prLabels:    pl,
@@ -229,7 +237,7 @@ func (r *mirrorRegistry) resyncAll(ctx context.Context) {
 			case <-time.After(resyncJitter(name)):
 			}
 			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
-			r.metrics.Resynced("periodic")
+			lm.metrics.Resynced("periodic")
 			if cerr := lm.mirror.Compact(ctx); cerr != nil {
 				log.Printf("forgemirror: loop %s compact: %v", name, cerr)
 			}

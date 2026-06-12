@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 	gtforge "github.com/git-pkgs/forge/gitea"
@@ -93,6 +94,11 @@ type PRDetail struct {
 	Base         string
 	HTMLURL      string
 	Labels       []string
+	// UpdatedAt is the forge's last-updated timestamp. The forge mirror needs
+	// it as the monotonic key for UpsertPR: without a real timestamp every PR
+	// reconcile is rejected by the updated_at guard and mergeability never
+	// refreshes from "unknown".
+	UpdatedAt time.Time
 }
 
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
@@ -252,16 +258,16 @@ var builders = forges.ForgeBuilders{
 
 // Client is a Tracker bound to one repository.
 type Client struct {
-	f      forges.Forge
+	forge  forges.Forge
 	owner  string
 	repo   string
 	domain string
 	token  string
-	// ftype is the detected forge type, cached so GetPR can decide whether
+	// forgeType is the detected forge type, cached so GetPR can decide whether
 	// to drop below the forge abstraction to read a nullable mergeable
 	// field. forges.Unknown is treated as "do not try the GitHub-specific
 	// path"; the bool-collapse fallback still works for the merge decision.
-	ftype forges.ForgeType
+	forgeType forges.ForgeType
 	// apiBase, when non-empty, overrides the computed base URL for the
 	// GitHub raw API call in githubMergeability. Used by tests to point
 	// the call at an httptest server.
@@ -281,11 +287,11 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no forge token for %s: set GITHUB_TOKEN/GITLAB_TOKEN/... or FORGE_TOKEN, or add it to forge's config", domain)
 	}
-	fc := forges.NewClient()
-	if err := fc.RegisterDomain(ctx, domain, token, builders); err != nil {
+	forgeClient := forges.NewClient()
+	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
 	}
-	f, err := fc.ForgeFor(domain)
+	forge, err := forgeClient.ForgeFor(domain)
 	if err != nil {
 		return nil, err
 	}
@@ -293,8 +299,8 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	// nullable mergeable field directly. Errors here are non-fatal: if
 	// detection fails GetPR falls back to the forge bool, which loses the
 	// unknown/no distinction but preserves the legacy behaviour.
-	ftype, _ := forges.DetectForgeType(ctx, domain)
-	return &Client{f: f, owner: owner, repo: repo, domain: domain, token: token, ftype: ftype}, nil
+	forgeType, _ := forges.DetectForgeType(ctx, domain)
+	return &Client{forge: forge, owner: owner, repo: repo, domain: domain, token: token, forgeType: forgeType}, nil
 }
 
 // Repo returns the bound owner and repository name.
@@ -305,14 +311,14 @@ func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly b
 	if openOnly {
 		state = "open"
 	}
-	return c.f.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
+	return c.forge.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
 		State:  state,
 		Labels: []string{label},
 	})
 }
 
 func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error) {
-	issue, err := c.f.Issues().Get(ctx, c.owner, c.repo, number)
+	issue, err := c.forge.Issues().Get(ctx, c.owner, c.repo, number)
 	if err != nil {
 		return forges.Issue{}, err
 	}
@@ -321,13 +327,13 @@ func (c *Client) GetIssue(ctx context.Context, number int) (forges.Issue, error)
 
 func (c *Client) EnsureLabel(ctx context.Context, name, description string) error {
 	description = TruncateLabelDescription(description)
-	existing, err := c.f.Labels().Get(ctx, c.owner, c.repo, name)
+	existing, err := c.forge.Labels().Get(ctx, c.owner, c.repo, name)
 	if err == nil {
 		if existing.Description == description {
 			return nil
 		}
 		desc := description
-		if _, err := c.f.Labels().Update(ctx, c.owner, c.repo, name, forges.UpdateLabelOpts{
+		if _, err := c.forge.Labels().Update(ctx, c.owner, c.repo, name, forges.UpdateLabelOpts{
 			Description: &desc,
 		}); err != nil {
 			return fmt.Errorf("update label %q description: %w", name, err)
@@ -337,7 +343,7 @@ func (c *Client) EnsureLabel(ctx context.Context, name, description string) erro
 	if !errors.Is(err, forges.ErrNotFound) {
 		return fmt.Errorf("get label %q: %w", name, err)
 	}
-	if _, err := c.f.Labels().Create(ctx, c.owner, c.repo, forges.CreateLabelOpts{
+	if _, err := c.forge.Labels().Create(ctx, c.owner, c.repo, forges.CreateLabelOpts{
 		Name:        name,
 		Color:       labelColor,
 		Description: description,
@@ -365,33 +371,33 @@ func (c *Client) SetLabels(ctx context.Context, number int, labels []string) err
 	if labels == nil {
 		labels = []string{}
 	}
-	_, err := c.f.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
+	_, err := c.forge.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
 		Labels: labels,
 	})
 	return err
 }
 
 func (c *Client) CreateComment(ctx context.Context, number int, body string) error {
-	_, err := c.f.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
+	_, err := c.forge.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
 	return err
 }
 
 func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) error {
-	_, err := c.f.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
+	_, err := c.forge.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
 		Body: &body,
 	})
 	return err
 }
 
 func (c *Client) ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error) {
-	return c.f.Issues().ListComments(ctx, c.owner, c.repo, number)
+	return c.forge.Issues().ListComments(ctx, c.owner, c.repo, number)
 }
 
 // FindPRByBranchPrefix walks open PRs and returns the first one whose head
 // branch starts with prefix. HeadSHA is resolved via Branches().List because
 // the forge's PullRequest abstraction does not carry the head SHA.
 func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
-	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "open",
 	})
 	if err != nil {
@@ -424,13 +430,13 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 // On unknown forge types we fall back to listing as a last resort so behaviour
 // is preserved for backends we have not special-cased.
 func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
-	switch c.ftype {
+	switch c.forgeType {
 	case forges.GitHub:
 		return c.githubBranchSHA(ctx, name)
 	case forges.Gitea, forges.Forgejo:
 		return c.giteaBranchSHA(ctx, name)
 	}
-	branches, err := c.f.Branches().List(ctx, c.owner, c.repo, forges.ListBranchOpts{})
+	branches, err := c.forge.Branches().List(ctx, c.owner, c.repo, forges.ListBranchOpts{})
 	if err != nil {
 		return "", fmt.Errorf("list branches: %w", err)
 	}
@@ -539,7 +545,7 @@ func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error
 }
 
 func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {
-	pr, err := c.f.PullRequests().Create(ctx, c.owner, c.repo, forges.CreatePROpts{
+	pr, err := c.forge.PullRequests().Create(ctx, c.owner, c.repo, forges.CreatePROpts{
 		Title:  opts.Title,
 		Body:   opts.Body,
 		Head:   opts.Head,
@@ -553,21 +559,21 @@ func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, 
 }
 
 func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) error {
-	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+	_, err := c.forge.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
 		Body: &body,
 	})
 	return err
 }
 
 func (c *Client) UpdatePRBase(ctx context.Context, number int, base string) error {
-	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+	_, err := c.forge.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
 		Base: &base,
 	})
 	return err
 }
 
 func (c *Client) ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error) {
-	return c.f.PullRequests().ListComments(ctx, c.owner, c.repo, prNumber)
+	return c.forge.PullRequests().ListComments(ctx, c.owner, c.repo, prNumber)
 }
 
 // GetCIStatus folds together two independent CI signal sources on the PR's head
@@ -589,7 +595,7 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 	var verdicts []string
 
 	if branch != "" {
-		runs, err := c.f.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
+		runs, err := c.forge.CI().ListRuns(ctx, c.owner, c.repo, forges.ListCIRunOpts{Branch: branch})
 		if err != nil && !errors.Is(err, forges.ErrNotFound) {
 			return "", fmt.Errorf("list workflow runs: %w", err)
 		}
@@ -605,7 +611,7 @@ func (c *Client) GetCIStatus(ctx context.Context, branch, sha string) (string, e
 		}
 	}
 
-	statuses, err := c.f.CommitStatuses().List(ctx, c.owner, c.repo, sha)
+	statuses, err := c.forge.CommitStatuses().List(ctx, c.owner, c.repo, sha)
 	if err != nil {
 		return "", fmt.Errorf("list commit statuses: %w", err)
 	}
@@ -680,7 +686,7 @@ func combineCIVerdicts(verdicts []string) string {
 }
 
 func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
-	pr, err := c.f.PullRequests().Get(ctx, c.owner, c.repo, number)
+	pr, err := c.forge.PullRequests().Get(ctx, c.owner, c.repo, number)
 	if err != nil {
 		return nil, err
 	}
@@ -698,6 +704,7 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 		Base:         pr.Base,
 		HTMLURL:      pr.HTMLURL,
 		Labels:       labels,
+		UpdatedAt:    pr.UpdatedAt,
 	}, nil
 }
 
@@ -711,7 +718,7 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 // do not report mergeability as null in the same async way, so the bool is
 // authoritative there.
 func (c *Client) resolveMergeability(ctx context.Context, pr *forges.PullRequest, number int) Mergeability {
-	if c.ftype == forges.GitHub {
+	if c.forgeType == forges.GitHub {
 		if m, ok := c.githubMergeability(ctx, number); ok {
 			return m
 		}
@@ -769,24 +776,24 @@ func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeabili
 }
 
 func (c *Client) MergePR(ctx context.Context, number int, method string) error {
-	return c.f.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
+	return c.forge.PullRequests().Merge(ctx, c.owner, c.repo, number, forges.MergePROpts{
 		Method: method,
 	})
 }
 
 func (c *Client) CloseIssue(ctx context.Context, number int) error {
-	return c.f.Issues().Close(ctx, c.owner, c.repo, number)
+	return c.forge.Issues().Close(ctx, c.owner, c.repo, number)
 }
 
 func (c *Client) ClosePR(ctx context.Context, number int) error {
-	return c.f.PullRequests().Close(ctx, c.owner, c.repo, number)
+	return c.forge.PullRequests().Close(ctx, c.owner, c.repo, number)
 }
 
 // ListPRsByLabel returns every open PR carrying label. HeadSHA is left empty
 // because the plan-PR reconcile only needs the number and head branch to
 // decide whether to close.
 func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error) {
-	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State:  "open",
 		Labels: []string{label},
 	})
@@ -813,14 +820,14 @@ func (c *Client) SetPRLabels(ctx context.Context, number int, labels []string) e
 	if labels == nil {
 		labels = []string{}
 	}
-	_, err := c.f.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
+	_, err := c.forge.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
 		Labels: labels,
 	})
 	return err
 }
 
 func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {
-	issue, err := c.f.Issues().Create(ctx, c.owner, c.repo, forges.CreateIssueOpts{
+	issue, err := c.forge.Issues().Create(ctx, c.owner, c.repo, forges.CreateIssueOpts{
 		Title:  title,
 		Body:   body,
 		Labels: labels,
