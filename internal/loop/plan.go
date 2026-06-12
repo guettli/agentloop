@@ -12,6 +12,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/tracker"
 )
@@ -59,9 +60,9 @@ func planPRBody(issue forges.Issue) string {
 // The commit uses an agentloop bot identity so the operation works even when
 // the surrounding environment has no global git user configured (tests, fresh
 // containers).
-func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content, message string) error {
+func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content, message, helperCmd string) error {
 	steps := [][]string{
-		{"fetch", "--prune", "origin"},
+		clone.CredArgs(helperCmd, "fetch", "--prune", "origin"),
 		{"checkout", "-B", branch, "origin/" + baseBranch},
 	}
 	for _, args := range steps {
@@ -86,7 +87,7 @@ func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content
 			// start its engine in the pod) would wrongly block the plan flow.
 			"commit", "--no-verify", "--allow-empty", "-m", message,
 		},
-		{"push", "--force", "origin", branch},
+		clone.CredArgs(helperCmd, "push", "--force", "origin", branch),
 	}
 	for _, args := range steps {
 		if err := gitCmd(ctx, dir, args...); err != nil {
@@ -125,7 +126,7 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 		return fmt.Errorf("ensure clone: %w", err)
 	}
 
-	if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg); err != nil {
+	if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg, r.HelperCmd); err != nil {
 		return fmt.Errorf("write plan commit: %w", err)
 	}
 

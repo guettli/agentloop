@@ -222,13 +222,13 @@ func TestRemove(t *testing.T) {
 
 func TestCredArgs(t *testing.T) {
 	// No helper: args unchanged.
-	got := credArgs("", "fetch", "--prune", "origin")
+	got := CredArgs("", "fetch", "--prune", "origin")
 	if len(got) != 3 || got[0] != "fetch" {
 		t.Fatalf("empty helper changed args: %v", got)
 	}
 	// With a helper: prepend a reset + the helper before the git subcommand.
 	h := "!'/usr/local/bin/agentloop' git-credential"
-	got = credArgs(h, "fetch", "--prune", "origin")
+	got = CredArgs(h, "fetch", "--prune", "origin")
 	want := []string{"-c", "credential.helper=", "-c", "credential.helper=" + h, "fetch", "--prune", "origin"}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
