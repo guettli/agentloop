@@ -121,13 +121,13 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	path := planFilePath(n)
 	commitMsg := fmt.Sprintf("plan: refresh plan for issue #%d", n)
 
-    if err := r.ensureClone(ctx, n); err != nil {
-        return fmt.Errorf("ensure clone: %w", err)
-    }
+	if err := r.ensureClone(ctx, n); err != nil {
+		return fmt.Errorf("ensure clone: %w", err)
+	}
 
-    if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg); err != nil {
-        return fmt.Errorf("write plan commit: %w", err)
-    }
+	if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg); err != nil {
+		return fmt.Errorf("write plan commit: %w", err)
+	}
 
 	prNum, prURL, err := r.createOrUpdatePlanPR(ctx, issue, branch)
 	if err != nil {
