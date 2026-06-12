@@ -43,9 +43,10 @@ func planPRTitle(issue forges.Issue) string {
 func planPRBody(issue forges.Issue) string {
 	return fmt.Sprintf(
 		"Plan for #%d.\n\n"+
-			"This PR exists only to host the plan for review. Use the **Files changed** tab "+
-			"to leave inline comments; agentloop forwards them to the planning agent on the "+
-			"next tick. Do not merge this PR — the %q label marks it as review-only.",
+			"This PR exists only to host the plan for review. Leave feedback either as a "+
+			"comment on the issue, or as an inline comment on the **Files changed** tab "+
+			"here — agentloop forwards both surfaces to the planning agent on the next "+
+			"tick. Do not merge this PR — the %q label marks it as review-only.",
 		issue.Number, PlanPRLabel)
 }
 
