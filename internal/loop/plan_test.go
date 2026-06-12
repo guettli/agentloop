@@ -31,7 +31,7 @@ func TestWritePlanCommitBypassesPreCommitHooks(t *testing.T) {
 	}
 
 	err := writePlanCommit(context.Background(), dir,
-		planBranchName(1), "main", planFilePath(1), "the plan\n", "plan: #1")
+		planBranchName(1), "main", planFilePath(1), "the plan\n", "plan: #1", "")
 	if err != nil {
 		t.Fatalf("writePlanCommit with failing pre-commit hook: %v", err)
 	}
