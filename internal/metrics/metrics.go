@@ -49,6 +49,7 @@ type Snapshot struct {
 	Waiting                 int
 	Skipped                 int
 	IdleAlerted             int
+	StuckAlerted            int
 	Merged                  int
 	MergeConflictFixes      int
 	WaitingForReview        int
@@ -95,6 +96,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_waiting_total", "Total number of input issues skipped because at least one dependency was still open.", func(s Snapshot) int { return s.Waiting }},
 	{"agentloop_tick_skipped_total", "Total number of input issues skipped because they failed an eligibility check (author not allowlisted, excluded label, cooldown, infra-retry backoff, live lock, or per-issue rate limit).", func(s Snapshot) int { return s.Skipped }},
 	{"agentloop_tick_idle_alerted_total", "Total number of pushme idle warnings emitted.", func(s Snapshot) int { return s.IdleAlerted }},
+	{"agentloop_tick_stuck_alerted_total", "Total number of stuck-loop warnings emitted (inputs were visible but no agent started and no other counter explained the zero for at least stuckAlertWindow; issue #390).", func(s Snapshot) int { return s.StuckAlerted }},
 	{"agentloop_tick_merged_total", "Total number of PRs merged by pollAutoMerge.", func(s Snapshot) int { return s.Merged }},
 	{"agentloop_tick_merge_conflict_fixes_total", "Total number of agent sessions resumed to resolve a PR merge conflict.", func(s Snapshot) int { return s.MergeConflictFixes }},
 	{"agentloop_tick_waiting_for_review_total", "Total number of review-mode PRs flagged as ready for human review.", func(s Snapshot) int { return s.WaitingForReview }},
