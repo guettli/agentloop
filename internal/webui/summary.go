@@ -61,7 +61,7 @@ type LoopSummary struct {
 // via the API server's pod-proxy subresource, which already requires cluster
 // RBAC, so adding a second auth layer here would just duplicate the gate.
 // Composes with the API tokens from #258 when they land.
-func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSummary(w http.ResponseWriter, _ *http.Request) {
 	out, err := s.buildSummary(s.now())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
