@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -130,25 +128,12 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 
-			srv := &http.Server{
-				Addr:              addr,
-				Handler:           s,
-				ReadHeaderTimeout: 5 * time.Second,
-			}
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
 				return err
 			}
 			log.Printf("agentloop daemon: web UI listening on http://%s (rp-id=%s, origins=%v)",
 				ln.Addr(), rpID, originList)
-
-			errCh := make(chan error, 1)
-			go func() { errCh <- srv.Serve(ln) }()
-
-			// Drive the SSE /api/v1/events stream: poll the data layer and
-			// publish change events so subscribed clients see updates without
-			// re-polling (closes #138 once the SPA wires the EventSource).
-			go s.RunEventPoller(ctx)
 
 			// Ticker for periodic ticks. With forge webhooks waking the loop
 			// on relevant events, the periodic tick is the long-interval
@@ -157,6 +142,16 @@ func newDaemonCmd() *cobra.Command {
 			// deliver checks).
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
+
+			// The loop dir is populated asynchronously by the git-sync sidecar
+			// into a shared emptyDir, so on a fresh pod the very first tick can
+			// race the clone and find zero loops — leaving ColdSync and webhook
+			// auto-install to slip to the next periodic tick (#389). Bound the
+			// wait so a genuinely empty/misconfigured loop dir still proceeds;
+			// the periodic ticker recovers if git-sync is slower than expected.
+			if !waitForLoopDirPopulated(ctx, loopDir, firstTickLoopDirTimeout) {
+				log.Printf("daemon: loop dir %q still empty after %s; firing first tick anyway", loopDir, firstTickLoopDirTimeout)
+			}
 
 			// Trigger the first tick immediately
 			tickChan <- struct{}{}
@@ -184,7 +179,6 @@ func newDaemonCmd() *cobra.Command {
 			schedOpts := schedulerOpts{
 				LoopDir:      loopDir,
 				DataDir:      resolvedData,
-				Interval:     interval,
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
@@ -212,18 +206,7 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			select {
-			case <-ctx.Done():
-				log.Printf("daemon: shutting down web server...")
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				return srv.Shutdown(shutdownCtx)
-			case err := <-errCh:
-				if errors.Is(err, http.ErrServerClosed) {
-					return nil
-				}
-				return err
-			}
+			return runWebUI(ctx, ln, s)
 		},
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
@@ -237,4 +220,37 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	return cmd
+}
+
+// firstTickLoopDirTimeout bounds how long the daemon waits for git-sync to
+// populate the shared loop dir before the very first tick. Sized to comfortably
+// cover a cold-cache clone of a small config repo; if it elapses the daemon
+// ticks anyway and the periodic ticker keeps trying.
+const firstTickLoopDirTimeout = 60 * time.Second
+
+// firstTickLoopDirPollInterval is the gap between glob checks while waiting
+// for git-sync. Short enough that a healthy startup is unblocked within a
+// second of the clone completing.
+const firstTickLoopDirPollInterval = time.Second
+
+// waitForLoopDirPopulated polls loopDir until at least one loop config.yaml
+// appears or timeout elapses, honoring ctx. Returns true if a config was seen,
+// false on timeout or context cancellation. Used to keep the first daemon
+// tick from racing the git-sync sidecar's clone (#389).
+func waitForLoopDirPopulated(ctx context.Context, loopDir string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		matches, _ := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
+		if len(matches) > 0 {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(firstTickLoopDirPollInterval):
+		}
+	}
 }

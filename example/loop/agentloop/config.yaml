@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/guettli/agentloop/main/api/config.schema.json
 repoURL: https://github.com/guettli/agentloop
 usernames:
   - guettli

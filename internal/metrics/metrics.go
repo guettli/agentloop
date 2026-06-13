@@ -149,19 +149,19 @@ const (
 	forgeResyncMetric      = "forgemirror_resync_total"
 )
 
-// IncForgeReconcile counts one Reconciler GET outcome ("ok" | "error").
-func (r *Registry) IncForgeReconcile(result string) {
-	r.incForge(forgeReconcileMetric + `{result=` + quoteLabel(result) + `}`)
+// IncForgeReconcile counts one Reconciler GET outcome ("ok" | "error") for loop.
+func (r *Registry) IncForgeReconcile(loop, result string) {
+	r.incForge(forgeReconcileMetric + `{loop=` + quoteLabel(loop) + `,result=` + quoteLabel(result) + `}`)
 }
 
-// IncForgeDirtyMarked counts one resource marked dirty.
-func (r *Registry) IncForgeDirtyMarked() {
-	r.incForge(forgeDirtyMarkedMetric + `{}`)
+// IncForgeDirtyMarked counts one resource marked dirty for loop.
+func (r *Registry) IncForgeDirtyMarked(loop string) {
+	r.incForge(forgeDirtyMarkedMetric + `{loop=` + quoteLabel(loop) + `}`)
 }
 
-// IncForgeResync counts one ResyncLists run by trigger ("startup" | "periodic").
-func (r *Registry) IncForgeResync(trigger string) {
-	r.incForge(forgeResyncMetric + `{trigger=` + quoteLabel(trigger) + `}`)
+// IncForgeResync counts one ResyncLists run by trigger ("startup" | "periodic") for loop.
+func (r *Registry) IncForgeResync(loop, trigger string) {
+	r.incForge(forgeResyncMetric + `{loop=` + quoteLabel(loop) + `,trigger=` + quoteLabel(trigger) + `}`)
 }
 
 func (r *Registry) incForge(series string) {

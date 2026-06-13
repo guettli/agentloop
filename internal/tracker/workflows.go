@@ -72,9 +72,9 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 	return out, nil
 }
 
-// isGitHub reports whether this Client is bound to github.com or a GitHub
-// Enterprise host. Detection is by domain since the forge backend type is
-// not exported by the forge library.
+// isGitHub reports whether this Client is bound to github.com only. GitHub
+// Enterprise hosts are NOT covered: the check is a literal domain match
+// because the forge backend type is not consulted here.
 func (c *Client) isGitHub() bool {
 	return c.domain == "github.com"
 }

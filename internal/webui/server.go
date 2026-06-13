@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -187,31 +188,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// requireAuth gates a handler behind a valid session cookie. Unauthenticated
-// requests get a plain 401 — the JSON SPA decides what to do with it (typically
-// route the user to its own login view).
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.currentUser(r); !ok {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next(w, r)
-	}
-}
-
-func (s *Server) currentUser(r *http.Request) (string, bool) {
-	c, err := r.Cookie(SessionCookie)
-	if err != nil {
-		return "", false
-	}
-	sess, ok, err := s.cfg.Store.GetSession(c.Value, s.now())
-	if err != nil || !ok {
-		return "", false
-	}
-	return sess.Username, true
-}
-
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		_ = s.cfg.Store.DeleteSession(c.Value)
@@ -277,16 +253,30 @@ func (s *Server) handleRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	setTransientCookie(w, tr.ID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(creation)
+}
+
+// setTransientCookie writes the in-flight WebAuthn ceremony cookie. Both
+// begin handlers (register and login) call this so the cookie attributes
+// stay in lockstep.
+func setTransientCookie(w http.ResponseWriter, id string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     TransientCookie,
-		Value:    tr.ID,
+		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(TransientTTL.Seconds()),
 	})
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(creation)
+}
+
+// clearTransientCookie expires the in-flight WebAuthn ceremony cookie. Both
+// finish handlers call this once the transient has been consumed (or has
+// expired) so the browser stops sending the stale id on later requests.
+func clearTransientCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
 }
 
 func (s *Server) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +294,7 @@ func (s *Server) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "registration expired or not found", http.StatusBadRequest)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+	clearTransientCookie(w)
 
 	user, err := decodePendingUser(tr.Username)
 	if err != nil {
@@ -341,14 +331,7 @@ func (s *Server) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     TransientCookie,
-		Value:    tr.ID,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(TransientTTL.Seconds()),
-	})
+	setTransientCookie(w, tr.ID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(assertion)
 }
@@ -368,7 +351,7 @@ func (s *Server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login expired or not found", http.StatusBadRequest)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+	clearTransientCookie(w)
 
 	var loggedIn *store.User
 	handler := func(_, userHandle []byte) (webauthn.User, error) {
@@ -390,7 +373,7 @@ func (s *Server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	// Replace the matching credential in-place so its sign-count is persisted.
 	for i := range loggedIn.Credentials {
-		if equalBytes(loggedIn.Credentials[i].ID, cred.ID) {
+		if bytes.Equal(loggedIn.Credentials[i].ID, cred.ID) {
 			loggedIn.Credentials[i] = *cred
 			break
 		}
@@ -431,16 +414,4 @@ func decodePendingUser(s string) (*store.User, error) {
 		return nil, err
 	}
 	return &u, nil
-}
-
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
