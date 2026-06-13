@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/guettli/agentloop/internal/redact"
 )
 
 // Ensure makes dir a clean checkout of headBranch from repoURL. helperCmd is a
@@ -155,7 +157,15 @@ func git(ctx context.Context, dir string, args ...string) error {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		// freshClone passes the configured repoURL as a positional arg
+		// ("git clone … -- <repoURL> <dir>"); redact userinfo on every arg
+		// so a network/auth failure cannot leak a token through the wrapped
+		// error.
+		safe := make([]string, len(args))
+		for i, a := range args {
+			safe[i] = redact.URLCredentials(a)
+		}
+		return fmt.Errorf("git %s: %w\n%s", strings.Join(safe, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
