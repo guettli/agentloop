@@ -9,6 +9,14 @@
 // relaunched against the same session in a later tick. acpx itself
 // transparently respawns the agent and reconnects via session/resume or
 // session/load (see README "Locking and crash recovery").
+//
+// Shutdown contract: when the parent context is cancelled (e.g. the worker
+// Pod receives SIGTERM after Kubernetes' activeDeadlineSeconds elapses, see
+// main.go's signal.NotifyContext), child processes are forwarded SIGTERM
+// rather than the os/exec default of SIGKILL, and given shutdownGrace to flush
+// state and exit before Go escalates to SIGKILL. This lets acpx persist its
+// session record so the next tick's resume picks up where the killed run left
+// off (issue #340, see also #298 for the mid-flight timeout retry path).
 package agent
 
 import (
@@ -18,6 +26,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -38,6 +48,24 @@ const (
 // defaultTimeout is the maximum seconds an acpx session may run. Operators can
 // override it with a timeout field in their acpx-config.
 const defaultTimeout = 1800
+
+// shutdownGrace bounds how long a child process has to handle SIGTERM and exit
+// cleanly after the parent context is cancelled, before Go escalates to
+// SIGKILL via Cmd.WaitDelay. Must stay comfortably under the worker Pod's
+// terminationGracePeriodSeconds (Kubernetes default: 30s) so the grace window
+// belongs to us and not to the kubelet. Override with SetShutdownGrace from
+// tests that need a faster escalation.
+var shutdownGrace = 25 * time.Second
+
+// SetShutdownGrace overrides the SIGTERM→SIGKILL grace window for the calling
+// test and restores the previous value on t.Cleanup. The Cleanup-only
+// interface keeps it impossible to call from production code, which never has
+// a *testing.T to hand in.
+func SetShutdownGrace(t interface{ Cleanup(func()) }, d time.Duration) {
+	prev := shutdownGrace
+	shutdownGrace = d
+	t.Cleanup(func() { shutdownGrace = prev })
+}
 
 // Config is the per-repo acpx-config file: which agent to run and extra flags.
 //
@@ -208,10 +236,10 @@ func Run(ctx context.Context, spec StartSpec) error {
 	if bin == "" {
 		bin = ExeName
 	}
-	if err := runWorkspaceSetup(spec.CloneDir); err != nil {
+	if err := runWorkspaceSetup(ctx, spec.CloneDir); err != nil {
 		return err
 	}
-	if err := ensureSession(bin, spec); err != nil {
+	if err := ensureSession(ctx, bin, spec); err != nil {
 		return err
 	}
 	stdin, err := os.Open(os.DevNull)
@@ -234,17 +262,35 @@ func Run(ctx context.Context, spec StartSpec) error {
 	cmd.Stdin = stdin
 	cmd.Stdout = out
 	cmd.Stderr = errf
+	setGracefulCancel(cmd)
 	return cmd.Run()
+}
+
+// setGracefulCancel wires Cmd.Cancel + Cmd.WaitDelay so a parent context
+// cancellation forwards SIGTERM to the child (instead of os/exec's default
+// SIGKILL) and only escalates to SIGKILL once shutdownGrace has elapsed
+// without the child exiting. This is what makes a Kubernetes-driven
+// activeDeadlineSeconds SIGTERM reach acpx as SIGTERM, so the session is
+// flushed cleanly before the worker Pod dies (issue #340).
+func setGracefulCancel(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return os.ErrProcessDone
+		}
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
+	cmd.WaitDelay = shutdownGrace
 }
 
 // runWorkspaceSetup runs ./agentloop-setup.bash in cloneDir if present. It is
 // a no-op when the script is missing.
-func runWorkspaceSetup(cloneDir string) error {
+func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 	if _, err := os.Stat(filepath.Join(cloneDir, workspaceSetupScript)); err != nil {
 		return nil
 	}
-	cmd := exec.Command("bash", "./"+workspaceSetupScript)
+	cmd := exec.CommandContext(ctx, "bash", "./"+workspaceSetupScript)
 	cmd.Dir = cloneDir
+	setGracefulCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("workspace setup failed: %w: %s", err, out)
 	}
@@ -254,9 +300,10 @@ func runWorkspaceSetup(cloneDir string) error {
 // ensureSession runs `acpx <Agent> sessions ensure --name <Session>`
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
-func ensureSession(bin string, spec StartSpec) error {
-	cmd := exec.Command(bin, spec.ensureSessionArgs()...)
+func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
+	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
+	setGracefulCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
 	}
@@ -281,7 +328,7 @@ const AcpxConfigFile = "acpx-config"
 // The Kubernetes JobDispatcher stages the loop's acpx-config next to the
 // rendered prompt on the shared volume so the worker Pod can load it directly
 // with --acpx-config. The worker does not have the loop config tree mounted, so
-// it cannot re-derive the acpx-config path from --loop the way the in-leader
+// it cannot re-derive the acpx-config path from --loop-dir the way the in-leader
 // dispatch can.
 func WriteConfig(runDir string, c *Config) (string, error) {
 	data, err := yaml.Marshal(c)

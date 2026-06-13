@@ -10,10 +10,10 @@ import (
 
 // newWebhookCmd implements: agentloop webhook info <loop>
 //
-// agentloop does not install hooks itself (it would need repo-admin scope
-// and an ownership model for deletion). Instead this subcommand prints the
-// URL, secret and event list the operator pastes into the forge's "Add
-// webhook" UI.
+// In daemon mode agentloop auto-installs hooks when a webhook secret is
+// configured (see daemon.go's tracker.EnsureWebhook wiring). This subcommand
+// prints the URL, secret and event list so the operator can paste them into
+// the forge's "Add webhook" UI on providers without auto-install.
 func newWebhookCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "webhook",
