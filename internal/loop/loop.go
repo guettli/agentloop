@@ -326,6 +326,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
 		}
 	}
+	// Sync the agentloop:reverse-deps block on every open issue so an issue
+	// that is depended on by another open issue carries a visible back-link
+	// (issue #333). Runs once per tick after the prompts have processed, so
+	// any waiting/start body edits made earlier in the tick are already
+	// reflected in the issue list this scan reads.
+	if err := r.reconcileReverseDeps(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile reverse-deps: %w", err))
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.
@@ -953,8 +961,9 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 }
 
 // finish handles issues in the prompt's InProcessLabel whose agent has exited
-// (per-issue lock stale). It is the reconcile + for-each-2 step combined: a
-// crashed agent leaves a stale lock and is treated here.
+// (per-issue lock stale). A crashed or otherwise-departed agent leaves a stale
+// lock behind, and this step picks up that issue to record the outcome and
+// release the label.
 func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
@@ -1121,6 +1130,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// so the supervisor sees the state the run failed from) and just
 		// add NeedSupervisor.
 		next = withExtraLabel(issue, SupervisorLabel)
+	}
+	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
+	// pollPRFeedback's very next tick does not re-feed pre-existing comments
+	// (e.g. the original issue description follow-ups, or comments the
+	// agent's just-completed run already incorporated via maybeRedoForUpdate)
+	// as if they were new maintainer feedback.
+	if target == p.OutputLabel {
+		r.baselineIssueFeedback(ctx, p, issue.Number)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
@@ -1685,15 +1702,15 @@ func infraBackoff(attempt int) time.Duration {
 		attempt = 1
 	}
 	base := 30 * time.Second
-	max := 30 * time.Minute
+	maxDelay := 30 * time.Minute
 	// attempt-1 because the first retry should wait the base interval.
 	shift := uint(attempt - 1)
 	if shift > 30 { // guard against overflow on absurd attempt counts
-		return max
+		return maxDelay
 	}
 	d := base << shift
-	if d <= 0 || d > max {
-		return max
+	if d <= 0 || d > maxDelay {
+		return maxDelay
 	}
 	return d
 }
@@ -1841,13 +1858,13 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if pr == nil {
 		return nil // PR not opened yet; check next tick
 	}
-	if err := recordCodePR(r.store(issue.Number), pr.Number, pr.HTMLURL); err != nil {
+	st := r.store(issue.Number)
+	if err := recordCodePR(st, pr.Number, pr.HTMLURL); err != nil {
 		return err
 	}
 	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 		return err
 	}
-	st := r.store(issue.Number)
 	// Inspect mergeability before CI status: a PR that conflicts with base
 	// while CI is still pending would otherwise sit until the
 	// CIPendingTimeout watchdog escalates it. Healing the conflict here
@@ -2036,6 +2053,11 @@ func (r *Runner) handleCIPass(ctx context.Context, p *config.Prompt, issue forge
 	if p.CIPassLabel != "" {
 		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIPassLabel))
 	}
+	// Baseline issue-comment feedback before the OutputLabel transition;
+	// matches the same step in finishOne so pollPRFeedback's next tick on this
+	// issue only forwards comments posted *after* CI passed, not the
+	// pre-existing thread the agent already worked from.
+	r.baselineIssueFeedback(ctx, p, issue.Number)
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.OutputLabel)); err != nil {
 		return err
 	}
@@ -2203,11 +2225,13 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 	return errors.Join(errs...)
 }
 
-// pollPRFeedbackOne checks one OutputLabel issue for new PR feedback.
-// It finds the open PR (plan PRs by recorded number, code PRs by branch
-// prefix), lists its comments, filters to allowlisted authors and comments
-// newer than the last forwarded ID, and resumes the acpx session when new
-// feedback is present.
+// pollPRFeedbackOne checks one OutputLabel issue for new feedback. It looks
+// at two surfaces in parallel — comments on the open PR (plan PRs by recorded
+// number, code PRs by branch prefix) and comments on the issue itself — so a
+// maintainer who prefers replying on the issue (the original /313 trap) is
+// not silently ignored. Comments newer than the per-source last-forwarded ID
+// and posted by an allowlisted author are forwarded as a single resume of
+// the acpx session.
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
@@ -2242,30 +2266,32 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return nil // no PR yet
 	}
 
-	// List all PR comments and identify new ones from allowlisted authors.
-	comments, err := r.Tracker.ListPRComments(ctx, pr.Number)
+	// List PR comments and identify new ones from allowlisted authors.
+	prComments, err := r.Tracker.ListPRComments(ctx, pr.Number)
+	if err != nil {
+		return err
+	}
+	// List issue comments — the second feedback surface. A failure here must
+	// not block PR-comment forwarding: surface the error to the caller via
+	// errs only after we have processed whatever we could read.
+	issueComments, err := r.Tracker.ListIssueComments(ctx, n)
 	if err != nil {
 		return err
 	}
 
 	st := r.store(n)
-	lastID, err := readPRFeedbackLastID(st)
+	prLastID, err := readPRFeedbackLastID(st)
+	if err != nil {
+		return err
+	}
+	issueLastID, err := readIssueFeedbackLastID(st)
 	if err != nil {
 		return err
 	}
 
-	var newComments []forges.Comment
-	maxID := lastID
-	for _, c := range comments {
-		if c.ID > maxID {
-			maxID = c.ID
-		}
-		if c.ID > lastID && r.loginAllowed(c.Author.Login) &&
-			!strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
-			newComments = append(newComments, c)
-		}
-	}
-	if len(newComments) == 0 {
+	prNewComments, prMaxID := filterNewFeedbackComments(prComments, prLastID, r.loginAllowed)
+	issueNewComments, issueMaxID := filterNewFeedbackComments(issueComments, issueLastID, r.loginAllowed)
+	if len(prNewComments) == 0 && len(issueNewComments) == 0 {
 		return nil
 	}
 
@@ -2311,7 +2337,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	body := buildPRFeedbackBody(p, pr, newComments)
+	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments)
 	promptText := agent.RenderPrompt(body, agent.Issue{
 		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
 	})
@@ -2354,9 +2380,15 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
-	// Update tracking: record the max comment ID seen so the same
-	// comments are not forwarded again on the next tick.
-	if err := st.Set(prFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
+	// Update tracking: record the max comment ID seen per source so the same
+	// comments are not forwarded again on the next tick. A single feedback
+	// round counts once against the budget regardless of whether the new
+	// comments arrived on the issue, the PR, or both — the agent processes
+	// them in one resumed run.
+	if err := st.Set(prFeedbackLastIDKey, strconv.FormatInt(prMaxID, 10)); err != nil {
+		return err
+	}
+	if err := st.Set(issueFeedbackLastIDKey, strconv.FormatInt(issueMaxID, 10)); err != nil {
 		return err
 	}
 	next := count + 1
@@ -2365,8 +2397,8 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	note := fmt.Sprintf(
-		"agentloop: new PR feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
-		pr.Number, next, p.MaxPRFeedback)
+		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
+		n, next, p.MaxPRFeedback)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -2377,29 +2409,65 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	return r.watchStartup(ctx, p, issue, info)
 }
 
-// buildPRFeedbackBody formats the new PR comments into a prompt body for
-// the resumed acpx session. The wording differs between code prompts (the
+// filterNewFeedbackComments selects comments newer than lastID and authored
+// by an allowlisted user, while computing the max ID seen across all input
+// comments. agentloop's own bot notes (prefixed by agentloopCommentPrefix)
+// are dropped so a resume comment cannot self-trigger a fresh forwarding
+// round. Used by pollPRFeedbackOne for both PR and issue comment sources.
+func filterNewFeedbackComments(comments []forges.Comment, lastID int64, allowed func(string) bool) ([]forges.Comment, int64) {
+	var out []forges.Comment
+	maxID := lastID
+	for _, c := range comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+		if c.ID > lastID && allowed(c.Author.Login) &&
+			!strings.HasPrefix(strings.TrimSpace(c.Body), agentloopCommentPrefix) {
+			out = append(out, c)
+		}
+	}
+	return out, maxID
+}
+
+// buildPRFeedbackBody formats the new feedback comments into a prompt body
+// for the resumed acpx session. The wording differs between code prompts (the
 // agent is expected to push changes) and plan prompts (the agent re-emits
-// the plan text and the loop pushes the file update).
-func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, comments []forges.Comment) string {
+// the plan text and the loop pushes the file update). Comments are labelled
+// with their source surface ("on the plan PR" / "on the pull request" /
+// "on the issue") so the agent can tell where the maintainer left each note.
+func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComments []forges.Comment) string {
 	var sb strings.Builder
+	prSourceLabel := "the pull request"
 	if p.UpdateIssueBody {
+		prSourceLabel = "the plan PR"
 		fmt.Fprintf(&sb,
-			"Your plan PR (%s) received the following new review comment(s) from the project maintainer. "+
-				"Revise the plan to incorporate the feedback, then emit only the revised plan as your "+
-				"final message — agentloop will update the plan file (ISSUE-NNN.md) and the PR for you. "+
+			"Your plan PR (%s) — or the issue it tracks — received the following new "+
+				"comment(s) from the project maintainer. Revise the plan to incorporate the "+
+				"feedback, then emit only the revised plan as your final message — agentloop "+
+				"will update the plan file (ISSUE-NNN.md) and the PR for you. "+
 				"Do not push any commits yourself.\n\n",
 			pr.HTMLURL)
 	} else {
 		fmt.Fprintf(&sb,
-			"Your pull request (%s) received the following new review comment(s) from the project maintainer. "+
-				"Please address each comment, push the necessary changes to the same branch (%s), "+
-				"and emit a brief summary of what you changed.\n\n",
+			"Your pull request (%s) — or the issue it tracks — received the following new "+
+				"comment(s) from the project maintainer. Please address each comment, push the "+
+				"necessary changes to the same branch (%s), and emit a brief summary of what "+
+				"you changed.\n\n",
 			pr.HTMLURL, pr.Head)
 	}
-	for i, c := range comments {
-		fmt.Fprintf(&sb, "### Comment %d by @%s\n\n%s\n", i+1, c.Author.Login, c.Body)
-		if i < len(comments)-1 {
+	i := 0
+	total := len(prComments) + len(issueComments)
+	for _, c := range prComments {
+		i++
+		fmt.Fprintf(&sb, "### Comment %d by @%s (on %s)\n\n%s\n", i, c.Author.Login, prSourceLabel, c.Body)
+		if i < total {
+			sb.WriteString("\n")
+		}
+	}
+	for _, c := range issueComments {
+		i++
+		fmt.Fprintf(&sb, "### Comment %d by @%s (on the issue)\n\n%s\n", i, c.Author.Login, c.Body)
+		if i < total {
 			sb.WriteString("\n")
 		}
 	}
@@ -2427,6 +2495,52 @@ func readPRFeedbackLastID(st *meta.Store) (int64, error) {
 // Defaults to 0.
 func readPRFeedbackCount(st *meta.Store) (int, error) {
 	return readCounter(st, prFeedbackAttemptsKey)
+}
+
+// readIssueFeedbackLastID returns the persisted max issue comment ID that
+// was forwarded (or baselined) for the issue. Defaults to 0.
+func readIssueFeedbackLastID(st *meta.Store) (int64, error) {
+	v, ok, err := st.Get(issueFeedbackLastIDKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, nil // treat corrupt value as zero
+	}
+	return id, nil
+}
+
+// baselineIssueFeedback persists the current max issue-comment ID into
+// issueFeedbackLastIDKey so pre-existing comments are not re-fed to the agent
+// as "new feedback" on the first pollPRFeedback tick after an OutputLabel
+// transition. Best-effort: a forge hiccup on ListIssueComments must not block
+// the OutputLabel transition itself — the lazy fallback in pollPRFeedbackOne
+// handles a missing baseline by setting it on first poll without forwarding.
+//
+// Called from every code path that lands an issue in p.OutputLabel (finishOne
+// and handleCIPass) when feedback polling is enabled for the prompt.
+func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n int) {
+	if p.MaxPRFeedback <= 0 {
+		return
+	}
+	comments, err := r.Tracker.ListIssueComments(ctx, n)
+	if err != nil {
+		log.Printf("issue %d: baseline issue feedback: list comments: %v", n, err)
+		return
+	}
+	var maxID int64
+	for _, c := range comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+	}
+	if err := r.store(n).Set(issueFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
+		log.Printf("issue %d: baseline issue feedback: persist: %v", n, err)
+	}
 }
 
 // postResult delivers a successful agent's final message back to the issue.
@@ -2470,38 +2584,6 @@ func runFooter(cfg *agent.Config) string {
 // two prompts on the same loop never overwrite each other's section.
 func planSectionMarker(name string) string {
 	return "agentloop:" + name
-}
-
-// spliceManagedSection rewrites the section of body delimited by
-// "<!-- <marker> -->" / "<!-- /<marker> -->" to content. If the opening
-// marker is absent (first run, or a maintainer deleted it) the section is
-// appended after the existing body, so maintainer text is never lost. An
-// opening marker with no closing marker is treated as absent for the same
-// reason — splicing into a malformed section would silently truncate
-// whatever followed.
-func spliceManagedSection(body, marker, content string) string {
-	openTag := "<!-- " + marker + " -->"
-	closeTag := "<!-- /" + marker + " -->"
-	section := openTag + "\n" + content + "\n" + closeTag
-
-	start := strings.Index(body, openTag)
-	if start < 0 {
-		return appendSection(body, section)
-	}
-	rel := strings.Index(body[start+len(openTag):], closeTag)
-	if rel < 0 {
-		return appendSection(body, section)
-	}
-	end := start + len(openTag) + rel + len(closeTag)
-	return body[:start] + section + body[end:]
-}
-
-func appendSection(body, section string) string {
-	body = strings.TrimRight(body, "\n")
-	if body == "" {
-		return section + "\n"
-	}
-	return body + "\n\n" + section + "\n"
 }
 
 func failNote(res agent.Result) string {
@@ -2580,16 +2662,18 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
 	sortByPriority(inputs)
-	if active >= p.Concurrency {
-		return nil
-	}
 	// Process every eligible issue; collect per-issue errors so one issue that
 	// fails to start does not block the rest. A failed start still consumed a
 	// concurrency slot (the issue was moved to InProcessLabel, or its state is
 	// now uncertain), so count it as active.
+	//
+	// Urgent-labelled issues bypass the per-prompt Concurrency cap (issue #330):
+	// they start immediately even when active >= p.Concurrency. sortByPriority
+	// puts them first, so once we see a non-urgent issue at the cap we know no
+	// later issue can be urgent either and we can stop scanning.
 	var errs []error
 	for _, issue := range inputs {
-		if active >= p.Concurrency {
+		if active >= p.Concurrency && !hasLabel(issue, UrgentLabel) {
 			break
 		}
 		ok, reason, err := r.eligible(issue)

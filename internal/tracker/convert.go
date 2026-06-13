@@ -55,19 +55,20 @@ func forgeIssueFromRow(r forgemirror.IssueRow) forges.Issue {
 	}
 }
 
-// prRowFromDetail converts a PRDetail (+ resolved head SHA, may be "") into a
-// mirror row.
-func prRowFromDetail(d *PRDetail, headSHA string) forgemirror.PRRow {
+// prRowFromDetail converts a PRDetail into a mirror row. HeadSHA is left empty
+// because no caller resolves it before writing.
+func prRowFromDetail(d *PRDetail) forgemirror.PRRow {
 	return forgemirror.PRRow{
 		Number:       d.Number,
 		State:        d.State,
 		Merged:       d.Merged,
 		Mergeability: string(d.Mergeability),
 		HeadBranch:   d.Head,
-		HeadSHA:      headSHA,
+		HeadSHA:      "",
 		BaseBranch:   d.Base,
 		HTMLURL:      d.HTMLURL,
 		Labels:       d.Labels,
+		UpdatedAt:    d.UpdatedAt,
 	}
 }
 
@@ -89,6 +90,7 @@ func prDetailFromRow(r forgemirror.PRRow) *PRDetail {
 		Base:         r.BaseBranch,
 		HTMLURL:      r.HTMLURL,
 		Labels:       append([]string(nil), r.Labels...),
+		UpdatedAt:    r.UpdatedAt,
 	}
 }
 

@@ -1,6 +1,8 @@
 // Package config loads and validates loops/REPO-NAME/config.yaml.
 package config
 
+//go:generate go run ./schemagen -o ../../api/config.schema.json
+
 import (
 	"fmt"
 	"os"

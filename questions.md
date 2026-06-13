@@ -160,10 +160,11 @@ Deployed to the live cluster (agentloop.thomas-guettler.de) and tested end-to-en
 
 **Working (verified live):**
 - ColdSync: `sharedinbox` seeded 107 issues / 3 PRs, `agentloop` 174 issues / 6 PRs.
-- `forgemirror_resync_total{trigger="startup"}=2` on `/metrics`.
+- `forgemirror_resync_total{loop="agentloop",trigger="startup"}=1` and
+  `forgemirror_resync_total{loop="sharedinbox",trigger="startup"}=1` on `/metrics`.
 - Full receive→mirror pipeline: a correctly-signed `issues` delivery to
-  `/webhooks/agentloop` returned 202, then `forgemirror_dirty_marked_total=1` and
-  `forgemirror_reconcile_total{result="ok"}=1` — i.e. signature verify →
+  `/webhooks/agentloop` returned 202, then `forgemirror_dirty_marked_total{loop="agentloop"}=1` and
+  `forgemirror_reconcile_total{loop="agentloop",result="ok"}=1` — i.e. signature verify →
   ResourceKeys → MarkDirty → Reconciler GET → mirror upsert all work in prod.
 - Webhook install now runs per-loop after git-sync (fixed the startup race).
 

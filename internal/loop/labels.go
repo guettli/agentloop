@@ -9,7 +9,9 @@ import (
 )
 
 // UrgentLabel is the issue label that moves an issue to the front of the
-// processing queue, ahead of the default oldest-first ordering.
+// processing queue, ahead of the default oldest-first ordering, and lets it
+// bypass the per-prompt Concurrency cap so it starts a coding agent even when
+// the prompt's slots are already full (issue #330).
 const UrgentLabel = "Urgent"
 
 // sortByPriority sorts issues so that Urgent-labelled issues come first; within
