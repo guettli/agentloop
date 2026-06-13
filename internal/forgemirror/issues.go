@@ -106,6 +106,43 @@ func (m *Mirror) ListIssuesByLabel(label string, openOnly bool) ([]IssueRow, err
 	return out, rows.Err()
 }
 
+// ListIssues returns every mirrored issue, unfiltered by label. When openOnly
+// is true, only issues in state "open" are returned. The reverse-deps
+// reconcile flow uses it to walk every issue once per tick (issue #333).
+func (m *Mirror) ListIssues(openOnly bool) ([]IssueRow, error) {
+	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues`
+	if openOnly {
+		q += ` WHERE state='open'`
+	}
+	q += ` ORDER BY number`
+	rows, err := m.db.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("forgemirror: list issues: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []IssueRow
+	for rows.Next() {
+		var (
+			row       IssueRow
+			labels    string
+			updatedAt string
+			fetchedAt string
+			etag      sql.NullString
+		)
+		if err := rows.Scan(&row.Number, &row.Title, &row.Body, &row.State, &row.Author,
+			&row.HTMLURL, &labels, &updatedAt, &fetchedAt, &etag); err != nil {
+			return nil, fmt.Errorf("forgemirror: scan issue: %w", err)
+		}
+		row.Labels = unmarshalLabels(labels)
+		row.UpdatedAt = parseTime(updatedAt)
+		row.FetchedAt = parseTime(fetchedAt)
+		row.ETag = etag.String
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 func containsString(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {

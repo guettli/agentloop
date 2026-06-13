@@ -326,6 +326,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
 		}
 	}
+	// Sync the agentloop:reverse-deps block on every open issue so an issue
+	// that is depended on by another open issue carries a visible back-link
+	// (issue #333). Runs once per tick after the prompts have processed, so
+	// any waiting/start body edits made earlier in the tick are already
+	// reflected in the issue list this scan reads.
+	if err := r.reconcileReverseDeps(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile reverse-deps: %w", err))
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.
