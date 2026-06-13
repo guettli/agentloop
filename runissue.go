@@ -73,9 +73,9 @@ func newRunIssueCmd() *cobra.Command {
 			return agent.Run(cmd.Context(), spec)
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: derive from --loop)")
+	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: derive from --loop-dir)")
 	cmd.Flags().IntVar(&issueNumber, "issue", 0, "issue number this worker is running")
 	cmd.Flags().StringVar(&session, "session", "", "acpx session name (stable per issue)")
 	cmd.Flags().StringVar(&cloneDir, "clone-dir", "", "per-issue clone directory (working directory for acpx)")
