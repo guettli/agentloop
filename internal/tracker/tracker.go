@@ -1,6 +1,6 @@
-// Package tracker wraps github.com/git-pkgs/forge with the small set of
-// issue-tracker operations agentloop needs: list issues by label, ensure a
-// label exists, set an issue's labels, and post a comment.
+// Package tracker wraps github.com/git-pkgs/forge with the issue-tracker,
+// pull-request, CI-status and label-event-timeline operations agentloop needs
+// to drive its loop.
 //
 // It binds a single repository (owner/repo) detected from the repo URL and
 // routes every call to the matching forge backend
@@ -107,6 +107,14 @@ type Tracker interface {
 	// ListIssuesByLabel returns issues carrying label. When openOnly is true
 	// only open issues are returned.
 	ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
+
+	// ListIssues returns every issue in the repository, unfiltered by label.
+	// When openOnly is true only open issues are returned. The reverse-deps
+	// reconcile flow uses it to walk every issue once per tick: both to build
+	// the cross-issue "depends on" map and to upsert the reverse-deps block
+	// on each issue's body (issue #333). The list is repository-wide because
+	// a depender can reference any issue, not just ones managed by the loop.
+	ListIssues(ctx context.Context, openOnly bool) ([]forges.Issue, error)
 
 	// GetIssue returns a single issue by number. It returns forges.ErrNotFound
 	// when the issue does not exist (e.g. it was deleted).
@@ -306,6 +314,20 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 // Repo returns the bound owner and repository name.
 func (c *Client) Repo() (owner, repo string) { return c.owner, c.repo }
 
+// githubAPIBase returns the GitHub REST API base URL for this client: an
+// explicit apiBase override (set by tests pointing at an httptest server)
+// wins, then api.github.com for the public host, then /api/v3 on the bound
+// domain for GitHub Enterprise.
+func (c *Client) githubAPIBase() string {
+	if c.apiBase != "" {
+		return c.apiBase
+	}
+	if c.domain == "github.com" {
+		return "https://api.github.com"
+	}
+	return "https://" + c.domain + "/api/v3"
+}
+
 func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
 	state := "all"
 	if openOnly {
@@ -314,6 +336,16 @@ func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly b
 	return c.forge.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
 		State:  state,
 		Labels: []string{label},
+	})
+}
+
+func (c *Client) ListIssues(ctx context.Context, openOnly bool) ([]forges.Issue, error) {
+	state := "all"
+	if openOnly {
+		state = "open"
+	}
+	return c.forge.Issues().List(ctx, c.owner, c.repo, forges.ListIssueOpts{
+		State: state,
 	})
 }
 
@@ -452,15 +484,8 @@ func (c *Client) branchSHA(ctx context.Context, name string) (string, error) {
 // regardless of how many branches the repo has — previously we paged the whole
 // branch list to find one head.
 func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, error) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://api.github.com"
-		if c.domain != "github.com" {
-			base = "https://" + c.domain + "/api/v3"
-		}
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), url.PathEscape(name))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", fmt.Errorf("build branch request: %w", err)
@@ -735,15 +760,8 @@ func (c *Client) resolveMergeability(ctx context.Context, pr *forges.PullRequest
 // back to the forge bool. The endpoint is /repos/{owner}/{repo}/pulls/{n}
 // on api.github.com for github.com or /api/v3 on GitHub Enterprise.
 func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeability, bool) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://api.github.com"
-		if c.domain != "github.com" {
-			base = "https://" + c.domain + "/api/v3"
-		}
-	}
 	u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
-		base, url.PathEscape(c.owner), url.PathEscape(c.repo), number)
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", false

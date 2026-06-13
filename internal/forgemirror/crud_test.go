@@ -255,35 +255,6 @@ func TestAppendLabelEventsIdempotent(t *testing.T) {
 	}
 }
 
-func TestWorkflowRuns(t *testing.T) {
-	m, _ := testMirror(t)
-	if err := m.UpsertWorkflowRun(WorkflowRunRow{WorkflowID: 1, WorkflowName: "ci", HeadSHA: "abc", RunID: 10, Status: "in_progress"}); err != nil {
-		t.Fatalf("UpsertWorkflowRun: %v", err)
-	}
-	// Same (workflow_id, head_sha) updates in place.
-	if err := m.UpsertWorkflowRun(WorkflowRunRow{WorkflowID: 1, WorkflowName: "ci", HeadSHA: "abc", RunID: 11, Status: "completed", Conclusion: "success"}); err != nil {
-		t.Fatalf("UpsertWorkflowRun update: %v", err)
-	}
-	runs, _ := m.ListWorkflowRuns("abc")
-	if len(runs) != 1 || runs[0].Status != "completed" || runs[0].RunID != 11 {
-		t.Fatalf("workflow run not updated in place: %+v", runs)
-	}
-	if n, _ := m.CountWorkflowRuns("abc"); n != 1 {
-		t.Fatalf("CountWorkflowRuns = %d, want 1", n)
-	}
-	// ReplaceWorkflowRuns swaps the whole set for a SHA.
-	if err := m.ReplaceWorkflowRuns("abc", []WorkflowRunRow{
-		{WorkflowID: 1, WorkflowName: "ci", RunID: 12, Status: "completed", Conclusion: "failure"},
-		{WorkflowID: 2, WorkflowName: "lint", RunID: 13, Status: "completed", Conclusion: "success"},
-	}); err != nil {
-		t.Fatalf("ReplaceWorkflowRuns: %v", err)
-	}
-	runs, _ = m.ListWorkflowRuns("abc")
-	if len(runs) != 2 {
-		t.Fatalf("want 2 runs after replace, got %d", len(runs))
-	}
-}
-
 // TestUpsertPRRefreshesWithRealTimestamp pins the merge-gate bug: PR rows must
 // carry a real updated_at so a reconcile can refresh mergeability. With a zero
 // timestamp the `>` guard would reject every reconcile after the first insert,

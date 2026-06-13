@@ -65,9 +65,7 @@ func (m *Mirror) ListPRComments(n int) ([]CommentRow, error) {
 	return m.listComments("pr", n)
 }
 
-// CommentCount returns how many comment rows are stored for the parent. It
-// pairs with CommentsPopulated for the "no comments mirrored yet" vs "the
-// forge has zero comments" distinction the CachedClient needs.
+// CommentCount returns how many comment rows are stored for the parent.
 func (m *Mirror) CommentCount(kind string, n int) (int, error) {
 	var c int
 	err := m.db.QueryRow(`SELECT COUNT(*) FROM comments WHERE parent_kind=? AND parent_num=?`,

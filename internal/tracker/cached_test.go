@@ -63,6 +63,13 @@ func (c *countingTracker) ListIssuesByLabel(_ context.Context, _ string, _ bool)
 	}
 	return out, nil
 }
+func (c *countingTracker) ListIssues(_ context.Context, _ bool) ([]forges.Issue, error) {
+	out := make([]forges.Issue, 0, len(c.issues))
+	for _, i := range c.issues {
+		out = append(out, i)
+	}
+	return out, nil
+}
 func (c *countingTracker) SetLabels(_ context.Context, _ int, _ []string) error {
 	atomic.AddInt32(&c.setLabelsCalls, 1)
 	return nil

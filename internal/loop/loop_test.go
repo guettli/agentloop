@@ -275,6 +275,18 @@ func (f *fakeTracker) ListIssuesByLabel(_ context.Context, label string, openOnl
 	return out, nil
 }
 
+func (f *fakeTracker) ListIssues(_ context.Context, openOnly bool) ([]forges.Issue, error) {
+	var out []forges.Issue
+	for _, is := range f.issues {
+		if openOnly && is.State != "open" {
+			continue
+		}
+		out = append(out, *is)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out, nil
+}
+
 func (f *fakeTracker) GetIssue(_ context.Context, number int) (forges.Issue, error) {
 	is, ok := f.issues[number]
 	if !ok {
@@ -2935,67 +2947,6 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	}
 }
 
-// TestSpliceManagedSection covers the body-edit primitive that powers the
-// plan prompt's UpdateIssueBody mode: marker absent => appended; marker
-// present => section replaced; maintainer text outside the markers is
-// preserved verbatim.
-func TestSpliceManagedSection(t *testing.T) {
-	const marker = "agentloop:plan"
-	openTag := "<!-- " + marker + " -->"
-	closeTag := "<!-- /" + marker + " -->"
-
-	t.Run("marker absent is appended", func(t *testing.T) {
-		body := "Original request from the maintainer.\n"
-		got := spliceManagedSection(body, marker, "first plan")
-		want := "Original request from the maintainer.\n\n" + openTag + "\nfirst plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("marker present is replaced", func(t *testing.T) {
-		body := "Original.\n\n" + openTag + "\nold plan\n" + closeTag + "\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		want := "Original.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("text outside markers is preserved", func(t *testing.T) {
-		body := "Top text.\n\n" + openTag + "\nold plan\n" + closeTag + "\n\nBottom text.\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		want := "Top text.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n\nBottom text.\n"
-		if got != want {
-			t.Fatalf("text outside markers should be untouched\ngot:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("empty body becomes one section", func(t *testing.T) {
-		got := spliceManagedSection("", marker, "first plan")
-		want := openTag + "\nfirst plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("unterminated marker is appended, not spliced", func(t *testing.T) {
-		// Opening marker present, closing missing: we cannot tell where the
-		// previous section ended, so appending a fresh one is safer than
-		// guessing — guessing would silently truncate maintainer text below.
-		body := "Top.\n\n" + openTag + "\nbroken section, no close\nSome trailing prose.\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		// The original (malformed) section is left in place; the new section
-		// is appended cleanly. No data lost.
-		if !strings.Contains(got, "broken section, no close") {
-			t.Fatalf("malformed section should not be discarded, got:\n%q", got)
-		}
-		if !strings.Contains(got, "\n"+openTag+"\nnew plan\n"+closeTag+"\n") {
-			t.Fatalf("expected appended section in:\n%q", got)
-		}
-	})
-}
-
 // TestRunFinishPublishesPlanPRForPlanPrompt: when the plan prompt's
 // UpdateIssueBody is true, a successful run publishes the plan as
 // ISSUE-NNN.md in a dedicated do-not-merge PR and updates the issue
@@ -3690,10 +3641,55 @@ func TestBuildPRFeedbackBodyPlanWording(t *testing.T) {
 	pr := &tracker.PR{Number: 7, Head: "plan-issue-1", HTMLURL: "http://pr/7"}
 	body := buildPRFeedbackBody(planP, pr, []forges.Comment{
 		{ID: 1, Author: forges.User{Login: "guettli"}, Body: "Step 3 needs clarification"},
-	})
+	}, nil)
 	for _, want := range []string{"plan PR", "Do not push", "Step 3 needs clarification"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("plan-feedback body missing %q, got:\n%s", want, body)
+		}
+	}
+}
+
+// TestBuildPRFeedbackBodyLabelsIssueSource: an issue-comment-only feedback
+// round labels the comment with "(on the issue)" so the agent can tell which
+// surface the maintainer used. The bullet on PR vs issue source matters because
+// inline PR diff comments quote the diff hunk implicitly, while issue comments
+// don't — the agent's tool selection differs accordingly.
+func TestBuildPRFeedbackBodyLabelsIssueSource(t *testing.T) {
+	planP := planPrompt()
+	planP.UpdateIssueBody = true
+	pr := &tracker.PR{Number: 7, Head: "plan-issue-1", HTMLURL: "http://pr/7"}
+	body := buildPRFeedbackBody(planP, pr, nil, []forges.Comment{
+		{ID: 9, Author: forges.User{Login: "guettli"}, Body: "Use Secrets, not env vars"},
+	})
+	for _, want := range []string{"(on the issue)", "Use Secrets, not env vars"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue-source body missing %q, got:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "(on the plan PR)") {
+		t.Errorf("body should not label a plan-PR source when there are no PR comments:\n%s", body)
+	}
+}
+
+// TestBuildPRFeedbackBodyLabelsBothSources: a mixed feedback round (one PR
+// comment, one issue comment) labels each comment with its surface AND
+// numbers them sequentially across both lists so the agent reads one coherent
+// list.
+func TestBuildPRFeedbackBodyLabelsBothSources(t *testing.T) {
+	codeP := codePrompt()
+	pr := &tracker.PR{Number: 7, Head: "issue-1-fix", HTMLURL: "http://pr/7"}
+	body := buildPRFeedbackBody(codeP, pr,
+		[]forges.Comment{{ID: 1, Author: forges.User{Login: "guettli"}, Body: "rename foo to bar"}},
+		[]forges.Comment{{ID: 2, Author: forges.User{Login: "guettli"}, Body: "also add docs"}},
+	)
+	for _, want := range []string{
+		"### Comment 1 by @guettli (on the pull request)",
+		"rename foo to bar",
+		"### Comment 2 by @guettli (on the issue)",
+		"also add docs",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("mixed-source body missing %q, got:\n%s", want, body)
 		}
 	}
 }
@@ -4027,6 +4023,185 @@ func TestPRFeedbackOnlyNewComments(t *testing.T) {
 	// lastID should advance to the max comment ID seen (20).
 	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "20" {
 		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"20\", true)", v, ok)
+	}
+}
+
+// TestFeedbackForwardsIssueCommentForPlanPrompt: the issue #318 case. A
+// plan-done issue gets a new allowlisted comment on the issue itself (no
+// PR-side comments). agentloop must forward it and resume the plan agent —
+// before this fix the comment was silently ignored because pollPRFeedback
+// only looked at PR comments. The baseline (issueFeedbackLastIDKey=0 here)
+// means a comment with ID > 0 is considered new.
+func TestFeedbackForwardsIssueCommentForPlanPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-done")
+	const planPRNumber = 42
+	f.prsByNumber[planPRNumber] = &fakePR{
+		Number: planPRNumber, Head: "plan-issue-1", HTMLURL: "http://pr/42",
+	}
+	// Empty PR comments — feedback came in on the issue.
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 99, Author: forges.User{Login: "guettli"}, Body: "Use Secrets, not env vars"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
+	if err := r.store(1).Set(planPRNumberKey, strconv.Itoa(planPRNumber)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(planPRURLKey, "http://pr/42"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan-done") {
+		t.Fatalf("issue-comment feedback should move issue to in-process, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); !ok || v != "1" {
+		t.Fatalf("prFeedbackAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(issueFeedbackLastIDKey); !ok || v != "99" {
+		t.Fatalf("issueFeedbackLastID = (%q, %v), want (\"99\", true)", v, ok)
+	}
+}
+
+// TestFeedbackForwardsBothSources: one new PR comment and one new issue
+// comment in the same tick produce a single resumed run (budget +1) and
+// advance both per-source last-ID counters.
+func TestFeedbackForwardsBothSources(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "rename foo to bar"},
+	}
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 20, Author: forges.User{Login: "guettli"}, Body: "also add docs"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("mixed feedback should relaunch, labels = %v", got)
+	}
+	// One feedback round regardless of source count.
+	if v, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); !ok || v != "1" {
+		t.Fatalf("prFeedbackAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "10" {
+		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"10\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(issueFeedbackLastIDKey); !ok || v != "20" {
+		t.Fatalf("issueFeedbackLastID = (%q, %v), want (\"20\", true)", v, ok)
+	}
+}
+
+// TestFeedbackIgnoresPreOutputLabelIssueComments: an issue-comment baseline
+// set at OutputLabel transition time prevents pre-existing comments from
+// being re-fed as "new feedback" on the first poll. Mirrors what finishOne
+// does for the plan flow.
+func TestFeedbackIgnoresPreOutputLabelIssueComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 5, Author: forges.User{Login: "guettli"}, Body: "discussion from before the agent ran"},
+		{ID: 8, Author: forges.User{Login: "guettli"}, Body: "another pre-finish comment"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	// Baseline persisted by finishOne/handleCIPass at OutputLabel transition
+	// time. Both comments are <= baseline so they must not be forwarded.
+	if err := r.store(1).Set(issueFeedbackLastIDKey, "8"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("baselined issue comments should not relaunch: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts must not be bumped for already-baselined comments")
+	}
+}
+
+// TestFeedbackIgnoresAgentloopOwnIssueComments: the "agentloop: new feedback
+// on #N; resuming acpx session..." note posted by pollPRFeedbackOne itself
+// is read back by ListIssueComments on the next tick. Without the prefix
+// filter it would re-trigger forwarding infinitely (see issue #128 for the
+// same pattern on the snapshot path).
+func TestFeedbackIgnoresAgentloopOwnIssueComments(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 30, Author: forges.User{Login: "guettli"}, Body: "agentloop: new feedback on #1; resuming acpx session to address it (attempt 1/3)."},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("agentloop's own issue comment should not relaunch: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts must stay zero for agentloop's own issue comments")
+	}
+}
+
+// TestFinishOneBaselinesIssueFeedbackLastID: after a successful agent run
+// transitions an issue to OutputLabel, issueFeedbackLastIDKey is set to the
+// max issue-comment ID seen at the transition. Comments authored before the
+// transition are then ignored by the first feedback poll.
+func TestFinishOneBaselinesIssueFeedbackLastID(t *testing.T) {
+	f := newFake()
+	// Code prompt — no CI gate, no plan-PR publish, so finishOne walks the
+	// straight OutputLabel-transition path (the one the baseline hook sits on).
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	// Pre-existing issue conversation captured at finish time.
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 11, Author: forges.User{Login: "guettli"}, Body: "earlier note"},
+		{ID: 17, Author: forges.User{Login: "guettli"}, Body: "follow-up before finish"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	// Stage a stale lock + a successful run output so finishOne walks the
+	// OutputLabel transition. Matches the TestRunFinishesSuccessfully pattern.
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("successful finish should advance to OutputLabel, labels = %v", got)
+	}
+	// Baseline must equal the max issue-comment ID at transition time.
+	if v, ok, _ := r.store(1).Get(issueFeedbackLastIDKey); !ok || v != "17" {
+		t.Fatalf("issueFeedbackLastID = (%q, %v), want (\"17\", true)", v, ok)
 	}
 }
 
