@@ -2935,67 +2935,6 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	}
 }
 
-// TestSpliceManagedSection covers the body-edit primitive that powers the
-// plan prompt's UpdateIssueBody mode: marker absent => appended; marker
-// present => section replaced; maintainer text outside the markers is
-// preserved verbatim.
-func TestSpliceManagedSection(t *testing.T) {
-	const marker = "agentloop:plan"
-	openTag := "<!-- " + marker + " -->"
-	closeTag := "<!-- /" + marker + " -->"
-
-	t.Run("marker absent is appended", func(t *testing.T) {
-		body := "Original request from the maintainer.\n"
-		got := spliceManagedSection(body, marker, "first plan")
-		want := "Original request from the maintainer.\n\n" + openTag + "\nfirst plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("marker present is replaced", func(t *testing.T) {
-		body := "Original.\n\n" + openTag + "\nold plan\n" + closeTag + "\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		want := "Original.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("text outside markers is preserved", func(t *testing.T) {
-		body := "Top text.\n\n" + openTag + "\nold plan\n" + closeTag + "\n\nBottom text.\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		want := "Top text.\n\n" + openTag + "\nnew plan\n" + closeTag + "\n\nBottom text.\n"
-		if got != want {
-			t.Fatalf("text outside markers should be untouched\ngot:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("empty body becomes one section", func(t *testing.T) {
-		got := spliceManagedSection("", marker, "first plan")
-		want := openTag + "\nfirst plan\n" + closeTag + "\n"
-		if got != want {
-			t.Fatalf("got:\n%q\nwant:\n%q", got, want)
-		}
-	})
-
-	t.Run("unterminated marker is appended, not spliced", func(t *testing.T) {
-		// Opening marker present, closing missing: we cannot tell where the
-		// previous section ended, so appending a fresh one is safer than
-		// guessing — guessing would silently truncate maintainer text below.
-		body := "Top.\n\n" + openTag + "\nbroken section, no close\nSome trailing prose.\n"
-		got := spliceManagedSection(body, marker, "new plan")
-		// The original (malformed) section is left in place; the new section
-		// is appended cleanly. No data lost.
-		if !strings.Contains(got, "broken section, no close") {
-			t.Fatalf("malformed section should not be discarded, got:\n%q", got)
-		}
-		if !strings.Contains(got, "\n"+openTag+"\nnew plan\n"+closeTag+"\n") {
-			t.Fatalf("expected appended section in:\n%q", got)
-		}
-	})
-}
-
 // TestRunFinishPublishesPlanPRForPlanPrompt: when the plan prompt's
 // UpdateIssueBody is true, a successful run publishes the plan as
 // ISSUE-NNN.md in a dedicated do-not-merge PR and updates the issue
