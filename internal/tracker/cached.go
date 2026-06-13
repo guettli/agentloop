@@ -281,6 +281,14 @@ func (c *CachedClient) UpdatePRBody(ctx context.Context, number int, body string
 	return nil
 }
 
+// GetPRBody passes through to the live client: the mirror does not store PR
+// bodies, and the reconciler in the loop only consults it once per tick per
+// PR (right before deciding whether to UpdatePRBody), so caching here would
+// not save any forge calls in the common case.
+func (c *CachedClient) GetPRBody(ctx context.Context, number int) (string, error) {
+	return c.under.GetPRBody(ctx, number)
+}
+
 func (c *CachedClient) UpdatePRBase(ctx context.Context, number int, base string) error {
 	if err := c.under.UpdatePRBase(ctx, number, base); err != nil {
 		return err
