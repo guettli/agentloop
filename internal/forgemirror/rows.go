@@ -57,18 +57,6 @@ type LabelEventRow struct {
 	CreatedAt time.Time
 }
 
-// WorkflowRunRow is one row of the workflow_runs table.
-type WorkflowRunRow struct {
-	WorkflowID   int64
-	WorkflowName string
-	HeadSHA      string
-	Branch       string
-	RunID        int64
-	Status       string // "queued" | "in_progress" | "completed"
-	Conclusion   string // "" until completed
-	HTMLURL      string
-}
-
 // tsLayout is a FIXED-WIDTH RFC3339 layout: always 9 fractional digits and a
 // "Z" zone (we store UTC). Fixed width is essential — RFC3339Nano trims
 // trailing zeros, which makes timestamps NOT lexicographically sortable as TEXT

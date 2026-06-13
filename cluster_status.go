@@ -121,39 +121,39 @@ func writeSummaryJSON(w io.Writer, s webui.SummaryAPI) error {
 // writeSummaryTable renders the per-loop numbers as a compact table. The
 // columns mirror the dashboard's summary strip so an operator can switch
 // between the CLI and the Web UI without re-learning the bucket names. All
-// writes go through a tinyWriter that records the first error so the
+// writes go through a statusWriter that records the first error so the
 // formatting code stays readable — a stdout write almost never fails, but
 // the linter still requires the return values to be checked.
 func writeSummaryTable(w io.Writer, leader k8s.LeaderRef, s webui.SummaryAPI) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	tiny := &tinyWriter{w: tw}
+	sw := &statusWriter{w: tw}
 
 	id := s.Leader.Identity
 	if id == "" {
 		id = leader.Pod
 	}
-	tiny.printf("Leader: %s (namespace %s, via %s)\n",
+	sw.printf("Leader: %s (namespace %s, via %s)\n",
 		id, leader.Namespace, leader.Source)
-	tiny.printf("Now:    %s\n", s.Now.Format(time.RFC3339))
+	sw.printf("Now:    %s\n", s.Now.Format(time.RFC3339))
 
 	if s.GlobalLock.Held {
 		state := "stale"
 		if s.GlobalLock.Live {
 			state = "live"
 		}
-		tiny.printf("Global lock: %s (PID %d, match %q)\n",
+		sw.printf("Global lock: %s (PID %d, match %q)\n",
 			state, s.GlobalLock.PID, s.GlobalLock.Match)
 	} else {
-		tiny.printf("Global lock: free\n")
+		sw.printf("Global lock: free\n")
 	}
-	tiny.printf("\n")
+	sw.printf("\n")
 
-	tiny.printf("LOOP\tTOTAL\tRUNNING\tAWAITING-CI\tFAILED-24H\tDONE\tSTALE-LOCKS\tBADGE\tCOOLDOWN\n")
+	sw.printf("LOOP\tTOTAL\tRUNNING\tAWAITING-CI\tFAILED-24H\tDONE\tSTALE-LOCKS\tBADGE\tCOOLDOWN\n")
 	if len(s.Loops) == 0 {
-		tiny.printf("(no loops)\n")
+		sw.printf("(no loops)\n")
 	}
 	for _, l := range s.Loops {
-		tiny.printf("%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
+		sw.printf("%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
 			l.Name,
 			l.Summary.Total,
 			l.Summary.Running,
@@ -165,7 +165,7 @@ func writeSummaryTable(w io.Writer, leader k8s.LeaderRef, s webui.SummaryAPI) er
 			formatCooldown(l.Cooldown, s.Now),
 		)
 	}
-	tiny.printf("TOTAL\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t—\n",
+	sw.printf("TOTAL\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t—\n",
 		s.Totals.Total,
 		s.Totals.Running,
 		s.Totals.AwaitingCI,
@@ -174,26 +174,10 @@ func writeSummaryTable(w io.Writer, leader k8s.LeaderRef, s webui.SummaryAPI) er
 		s.Totals.StaleLocks,
 		s.Totals.Health(),
 	)
-	if tiny.err != nil {
-		return tiny.err
+	if sw.err != nil {
+		return sw.err
 	}
 	return tw.Flush()
-}
-
-// tinyWriter is the same shape as status.go's statusWriter: it records the
-// first write error so the rendering helpers above can stay free of error
-// plumbing. Duplicated here (rather than exported) to keep both inspectors
-// independent of each other.
-type tinyWriter struct {
-	w   io.Writer
-	err error
-}
-
-func (t *tinyWriter) printf(format string, args ...any) {
-	if t.err != nil {
-		return
-	}
-	_, t.err = fmt.Fprintf(t.w, format, args...)
 }
 
 // formatBadge collapses a LoopBadge into one cell. The count is suppressed

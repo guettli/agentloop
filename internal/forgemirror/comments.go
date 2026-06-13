@@ -1,6 +1,8 @@
 package forgemirror
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -9,6 +11,11 @@ import (
 // transaction so a concurrent reader never sees a torn snapshot. It is written
 // only from a comments-list GET, never from a single webhook delta. fetched_at
 // is stamped with the mirror clock.
+//
+// The same transaction stamps the comments ResourceKey in forge_etags so a
+// later CommentsPopulated read can distinguish "not mirrored yet" from
+// "genuinely zero comments" — without that marker the CachedClient would
+// re-fetch every comment-less issue on every tick (issue #349).
 func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) error {
 	parentKind := normalizeParentKind(kind)
 	now := rfc3339(m.now())
@@ -32,6 +39,16 @@ func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) erro
 			return fmt.Errorf("forgemirror: insert comment %d: %w", c.ID, err)
 		}
 	}
+	// Populated marker: keep in the same tx so a crash mid-populate cannot leave
+	// "marker recorded, rows missing". An existing etag value (from a future
+	// conditional-request wiring) is preserved.
+	if _, err := tx.Exec(`
+		INSERT INTO forge_etags (resource_key, etag, fetched_at)
+		VALUES (?, '', ?)
+		ON CONFLICT(resource_key) DO UPDATE SET fetched_at=excluded.fetched_at`,
+		CommentsKey(parentKind, n).String(), now); err != nil {
+		return fmt.Errorf("forgemirror: stamp populated marker for %s/%d: %w", parentKind, n, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("forgemirror: commit ReplaceComments: %w", err)
 	}
@@ -48,10 +65,7 @@ func (m *Mirror) ListPRComments(n int) ([]CommentRow, error) {
 	return m.listComments("pr", n)
 }
 
-// CommentCount returns how many comment rows are stored for the parent. The
-// CachedClient uses it to distinguish "no comments mirrored yet" (count 0, key
-// not populated) from "the forge has zero comments" — see the snapshot-diff
-// caveat in ISSUE-329.md. It pairs with HasComments.
+// CommentCount returns how many comment rows are stored for the parent.
 func (m *Mirror) CommentCount(kind string, n int) (int, error) {
 	var c int
 	err := m.db.QueryRow(`SELECT COUNT(*) FROM comments WHERE parent_kind=? AND parent_num=?`,
@@ -60,6 +74,24 @@ func (m *Mirror) CommentCount(kind string, n int) (int, error) {
 		return 0, fmt.Errorf("forgemirror: count comments %s/%d: %w", kind, n, err)
 	}
 	return c, nil
+}
+
+// CommentsPopulated reports whether the comment list for parent (kind, n) has
+// been fully populated by a prior ReplaceComments. The CachedClient uses it to
+// serve an empty-but-mirrored set without a live GET — the distinction between
+// "not mirrored yet" and "genuinely zero comments" that CommentCount alone
+// cannot make (issue #349).
+func (m *Mirror) CommentsPopulated(kind string, n int) (bool, error) {
+	var one int
+	err := m.db.QueryRow(`SELECT 1 FROM forge_etags WHERE resource_key=?`,
+		CommentsKey(normalizeParentKind(kind), n).String()).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("forgemirror: comments populated %s/%d: %w", kind, n, err)
+	}
+	return true, nil
 }
 
 func (m *Mirror) listComments(kind string, n int) ([]CommentRow, error) {

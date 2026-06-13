@@ -111,6 +111,18 @@ const prFeedbackAttemptsKey = "pr-feedback-attempts"
 // never sent the same PR comment twice across OutputLabel transitions.
 const prFeedbackLastIDKey = "pr-feedback-last-id"
 
+// issueFeedbackLastIDKey is the per-issue meta key storing the maximum
+// forges.Comment ID on the issue itself that the loop has either forwarded
+// or baselined at OutputLabel transition time. Only comments with a higher
+// ID are forwarded in subsequent ticks. Mirrors prFeedbackLastIDKey but for
+// the issue-comment source (see pollPRFeedbackOne). Intentionally NOT reset
+// by cleanup so the agent is never sent the same issue comment twice across
+// OutputLabel re-entries. The baseline is written by finishOne / holdForCI
+// when the issue enters OutputLabel so pre-existing issue comments (already
+// considered by the original run via maybeRedoForUpdate) are not re-fed as
+// "new feedback" on the first poll.
+const issueFeedbackLastIDKey = "issue-feedback-last-id"
+
 // planPRNumberKey is the per-issue meta key storing the plan PR's number.
 // The plan flow opens a do-not-merge PR containing the plan markdown and
 // records its number here so subsequent ticks (re-runs, PR feedback) can
