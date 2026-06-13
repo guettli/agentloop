@@ -14,6 +14,7 @@ import (
 	"github.com/guettli/agentloop/internal/forgemirror"
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/redact"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -134,10 +135,10 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 		}
 		delivery := r.webhookBaseURL + "/webhooks/" + l.Name
 		if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret); err != nil {
-			log.Printf("daemon: webhook install for loop %s (%s -> %s): %v", l.Name, l.Config.RepoURL, delivery, err)
+			log.Printf("daemon: webhook install for loop %s (%s -> %s): %v", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery), err)
 			return
 		}
-		log.Printf("daemon: webhook installed for loop %s: %s -> %s", l.Name, l.Config.RepoURL, delivery)
+		log.Printf("daemon: webhook installed for loop %s: %s -> %s", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery))
 	})
 }
 

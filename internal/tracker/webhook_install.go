@@ -13,6 +13,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/auth"
+	"github.com/guettli/agentloop/internal/redact"
 )
 
 // webhookEventsGitHub is the GitHub event set agentloop's webhook receiver
@@ -42,7 +43,7 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 	}
 	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
-		return fmt.Errorf("ensure webhook: parse %q: %w", repoURL, err)
+		return fmt.Errorf("ensure webhook: parse %q: %w", redact.URLCredentials(repoURL), err)
 	}
 	// Installing a hook is a privileged operation, so prefer the project-admin
 	// token (issue #313); auth falls back to the regular token when no admin
