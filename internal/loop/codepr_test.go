@@ -1,0 +1,346 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/tracker"
+)
+
+// seedCodePR registers an open code PR on the fake at an "issue-<N>-<slug>"
+// branch with the given labels, mirroring the agent's naming convention.
+// Returns the PR's assigned number for assertion.
+func seedCodePR(f *fakeTracker, issueNum int, slug string, labels ...string) int {
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	branch := "issue-" + strconv.Itoa(issueNum) + "-" + slug
+	pr := &fakePR{
+		Number:  num,
+		Head:    branch,
+		Base:    "main",
+		Title:   "feat: ...",
+		Labels:  append([]string(nil), labels...),
+		HTMLURL: "http://pr/" + branch,
+	}
+	f.prsByNumber[num] = pr
+	f.prsByPrefix[branch] = &tracker.PR{
+		Number:  num,
+		Head:    branch,
+		HTMLURL: pr.HTMLURL,
+	}
+	return num
+}
+
+// codePromptForReconcile mirrors a non-plan (code-emitting) prompt. The
+// reconcile fires on every loop, so we only need at least one prompt wired
+// up so the runner has a valid label state-machine to exercise.
+func codePromptForReconcile() *config.Prompt {
+	p := planPrompt()
+	p.Name = "code"
+	p.InputLabel = "loop/code"
+	p.InProcessLabel = "loop/code-in-process"
+	p.OutputLabel = "loop/code-done"
+	p.UpdateIssueBody = false
+	return p
+}
+
+// TestReconcileCodePRsClosesWhenIssueClosed: a code PR whose owning issue has
+// been closed (superseded, closed by hand, or the work landed under another
+// PR) must be closed with a short comment and have its head branch deleted.
+// This is the PR #283 / issue #246 scenario from #311.
+func TestReconcileCodePRsClosesWhenIssueClosed(t *testing.T) {
+	f := newFake()
+	f.add(246, "guettli", "closed", "loop/code-ci-pending", SupervisorLabel, "automerge")
+	prNum := seedCodePR(f, 246, "close-stale-plan-prs")
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	got := f.comments[prNum]
+	if len(got) != 1 || got[0] != codePRClosedComment {
+		t.Errorf("code PR comment = %v, want exactly %q", got, codePRClosedComment)
+	}
+	wantBranch := "issue-246-close-stale-plan-prs"
+	if len(f.deletedBranches) != 1 || f.deletedBranches[0] != wantBranch {
+		t.Errorf("deletedBranches = %v, want [%q]", f.deletedBranches, wantBranch)
+	}
+}
+
+// TestReconcileCodePRsClosesWhenIssueMissing: a code PR whose head branch
+// references an issue the tracker no longer knows about is orphaned and must
+// be reaped. Models a hand-deleted issue or a stale branch the agent left
+// behind.
+func TestReconcileCodePRsClosesWhenIssueMissing(t *testing.T) {
+	f := newFake()
+	// No issue added — GetIssue will return forges.ErrNotFound.
+	prNum := seedCodePR(f, 42, "fix-things")
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	if len(f.deletedBranches) != 1 || f.deletedBranches[0] != "issue-42-fix-things" {
+		t.Errorf("deletedBranches = %v, want [%q]", f.deletedBranches, "issue-42-fix-things")
+	}
+}
+
+// TestReconcileCodePRsLeavesOpenIssueAlone: an issue still in an active loop
+// label state (loop/code-ci-pending and friends) has the loop's normal flows
+// driving it. The reaper must not touch its PR. Covers the
+// "no effect on code PRs whose issue is still open and in an active label
+// state" acceptance criterion from #311.
+func TestReconcileCodePRsLeavesOpenIssueAlone(t *testing.T) {
+	for _, label := range []string{
+		"loop/code",
+		"loop/code-in-process",
+		"loop/code-done",
+		"loop/code-ci-pending",
+	} {
+		t.Run(label, func(t *testing.T) {
+			f := newFake()
+			f.add(7, "guettli", "open", label)
+			seedCodePR(f, 7, "wip")
+
+			// stub stands in for acpx in case the "loop/code" sub-case
+			// matches the prompt's InputLabel and start() would
+			// otherwise exec the real binary.
+			r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+			r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+			if err := r.Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			if len(f.closedPRs) != 0 {
+				t.Errorf("active code PR must not be closed, closedPRs=%v", f.closedPRs)
+			}
+			if len(f.deletedBranches) != 0 {
+				t.Errorf("active code PR's branch must not be deleted, deletedBranches=%v", f.deletedBranches)
+			}
+		})
+	}
+}
+
+// TestReconcileCodePRsLeavesEscalatedIssueAlone: an issue escalated to
+// NeedSupervisor (but still open) is intentionally a human's call — they may
+// want the PR open to inspect or pick up the work (#311 / #294). The reaper
+// must leave it untouched.
+func TestReconcileCodePRsLeavesEscalatedIssueAlone(t *testing.T) {
+	f := newFake()
+	f.add(8, "guettli", "open", SupervisorLabel)
+	seedCodePR(f, 8, "blocked")
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Errorf("escalated code PR must not be closed, closedPRs=%v", f.closedPRs)
+	}
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("escalated code PR's branch must not be deleted, deletedBranches=%v", f.deletedBranches)
+	}
+}
+
+// TestReconcileCodePRsSkipsPlanPRs: a PR carrying PlanPRLabel is owned by
+// reconcilePlanPRs — the code reaper must skip it even if its head branch
+// would otherwise look code-ish. In practice plan PRs use "plan-issue-<N>"
+// which already fails the issue-<N>- prefix, so this is belt-and-braces.
+func TestReconcileCodePRsSkipsPlanPRs(t *testing.T) {
+	f := newFake()
+	f.add(9, "guettli", "closed", "loop/plan-done")
+	// Use the canonical plan branch shape; the test would still pass with a
+	// code-shaped branch because PlanPRLabel short-circuits the reaper.
+	planPRNum := seedPlanPR(f, 9)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile(), codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// reconcilePlanPRs closes the plan PR (issue is closed) — assert that
+	// no further closes happened on top.
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != planPRNum {
+		t.Fatalf("closedPRs = %v, want exactly [%d] from the plan reconciler", f.closedPRs, planPRNum)
+	}
+	// The plan reconciler doesn't delete branches; the code reaper would have,
+	// but it must have skipped this PR.
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("code reaper must not delete plan PR branch: %v", f.deletedBranches)
+	}
+}
+
+// TestReconcileCodePRsIgnoresUnrelatedBranches: PRs on branches that do not
+// parse as "issue-<N>-..." (e.g. dependabot, manual contributions, plan
+// branches with PlanPRLabel removed) must be left alone. A regression here
+// would silently start closing human work.
+func TestReconcileCodePRsIgnoresUnrelatedBranches(t *testing.T) {
+	f := newFake()
+	for _, head := range []string{
+		"dependabot/npm_and_yarn/foo-1.2.3",
+		"renovate/lockfile",
+		"main",
+		"plan-issue-1", // looks like a plan branch but has no PlanPRLabel here
+		"feature/x",
+	} {
+		num := f.nextPRNumber
+		f.nextPRNumber++
+		f.prsByNumber[num] = &fakePR{
+			Number: num, Head: head, Base: "main", HTMLURL: "http://pr/" + head,
+		}
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Errorf("unrelated PRs must not be closed, closedPRs=%v", f.closedPRs)
+	}
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("unrelated branches must not be deleted: %v", f.deletedBranches)
+	}
+}
+
+// TestReconcileCodePRsToleratesBranchAlreadyGone: when DeleteBranch reports
+// the branch is already gone (e.g. the PR was from a fork, or a previous tick
+// raced on the delete), the reap must still count as successful — the close
+// happened and that is what matters. A propagated ErrNotFound would put the
+// reaper into a permanent retry loop on the same dead branch.
+func TestReconcileCodePRsToleratesBranchAlreadyGone(t *testing.T) {
+	f := newFake()
+	f.add(11, "guettli", "closed")
+	prNum := seedCodePR(f, 11, "x")
+	f.deleteBranchErr["issue-11-x"] = forges.ErrNotFound
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs = %v, want [%d]", f.closedPRs, prNum)
+	}
+	// The branch delete returned ErrNotFound, so deletedBranches must stay
+	// empty (the fake only records successful deletes).
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("deletedBranches recorded a delete that returned ErrNotFound: %v", f.deletedBranches)
+	}
+}
+
+// TestReconcileCodePRsIdempotent: a second tick on the same fixture must be a
+// no-op — the previous tick already closed the PR, so the rescan must not
+// re-comment or re-delete. ClosePR on the fake drops the PR from prsByNumber,
+// so a subsequent ListOpenPRs no longer sees it (mirrors the production
+// "ListPRsByLabel only returns open PRs" semantics).
+func TestReconcileCodePRsIdempotent(t *testing.T) {
+	f := newFake()
+	f.add(12, "guettli", "closed")
+	prNum := seedCodePR(f, 12, "y")
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #1: %v", err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #2: %v", err)
+	}
+
+	if len(f.closedPRs) != 1 || f.closedPRs[0] != prNum {
+		t.Fatalf("closedPRs after two ticks = %v, want one entry %d", f.closedPRs, prNum)
+	}
+	if got := f.comments[prNum]; len(got) != 1 {
+		t.Errorf("code PR comment count = %d, want 1 (no duplicates on rescan): %v", len(got), got)
+	}
+	if len(f.deletedBranches) != 1 {
+		t.Errorf("deletedBranches count = %d, want 1 (no duplicate delete on rescan): %v", len(f.deletedBranches), f.deletedBranches)
+	}
+}
+
+// TestReconcileCodePRsListError: a list error must be surfaced from Run() so
+// an operator sees the failure in the tick error log, but it must not abort
+// the rest of the tick (the error is wrapped through errors.Join in Run()).
+func TestReconcileCodePRsListError(t *testing.T) {
+	f := newFake()
+	f.listOpenPRsErr = errors.New("forge unavailable")
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	err := r.Run(context.Background())
+	if err == nil {
+		t.Fatal("Run: want error, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "reconcile code PRs") || !strings.Contains(msg, "forge unavailable") {
+		t.Errorf("Run error = %q, want it to wrap reconcile-code-PRs and the list failure", err)
+	}
+}
+
+// TestIssueFromCodeBranch exercises the small parser that recovers the issue
+// number from a code branch name. It is the only identity information the
+// reaper gets out of forges.PullRequest, so a regression here would silently
+// stop reaping orphan code PRs.
+func TestIssueFromCodeBranch(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantNum  int
+		wantOk   bool
+		describe string
+	}{
+		{"issue-246-close-stale-plan-prs", 246, true, "canonical agent branch"},
+		{"issue-1-foo", 1, true, "minimal slug"},
+		{"issue-12345-multi-digit", 12345, true, "multi-digit"},
+		{"issue-7", 7, true, "no slug"},
+		{"issue-7-", 7, true, "trailing dash, empty slug"},
+		{"issue-0-zero", 0, false, "zero rejected"},
+		{"issue--foo", 0, false, "empty number"},
+		{"issue-abc-foo", 0, false, "non-numeric"},
+		{"issue-", 0, false, "missing number"},
+		{"issue", 0, false, "no separator"},
+		{"plan-issue-1", 0, false, "plan branch shape excluded"},
+		{"main", 0, false, "unrelated"},
+		{"feature/issue-1-x", 0, false, "prefix not at start"},
+		{"", 0, false, "empty"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.describe, func(t *testing.T) {
+			gotNum, gotOk := issueFromCodeBranch(tc.in)
+			if gotNum != tc.wantNum || gotOk != tc.wantOk {
+				t.Errorf("issueFromCodeBranch(%q) = (%d, %v), want (%d, %v)",
+					tc.in, gotNum, gotOk, tc.wantNum, tc.wantOk)
+			}
+		})
+	}
+}
