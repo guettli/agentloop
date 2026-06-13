@@ -181,6 +181,21 @@ type fakeTracker struct {
 	// body when nothing changed across ticks.
 	bodyUpdates map[int]int
 
+	// listOpenPRsErr, when non-nil, is the error ListOpenPRs returns.
+	// Tests use this to assert reconcileCodePRs propagates list failures
+	// without crashing the rest of the tick.
+	listOpenPRsErr error
+
+	// deletedBranches records every branch name passed to DeleteBranch,
+	// in call order, so the code-PR reaper tests can assert the head
+	// branch was deleted alongside the close.
+	deletedBranches []string
+
+	// deleteBranchErr maps a branch name to an error DeleteBranch should
+	// return. Tests use this to model an already-deleted branch
+	// (forges.ErrNotFound) — the reaper must treat that as success.
+	deleteBranchErr map[string]error
+
 	// prBodyUpdates counts UpdatePRBody calls per PR number. Tests assert
 	// this to prove the issue-link reconciler (issue #321) does not rewrite
 	// the PR description when the managed section is already up to date.
@@ -239,6 +254,7 @@ func newFake() *fakeTracker {
 		prefixErr:              map[string]error{},
 		listIssuesByLabelErr:   map[string]error{},
 		listIssuesByLabelCalls: map[string]int{},
+		deleteBranchErr:        map[string]error{},
 	}
 }
 
@@ -500,9 +516,40 @@ func (f *fakeTracker) ListPRsByLabel(_ context.Context, label string) ([]tracker
 			Number:  pr.Number,
 			Head:    pr.Head,
 			HTMLURL: pr.HTMLURL,
+			Labels:  append([]string(nil), pr.Labels...),
 		})
 	}
 	return out, nil
+}
+
+func (f *fakeTracker) ListOpenPRs(_ context.Context) ([]tracker.PR, error) {
+	if f.listOpenPRsErr != nil {
+		return nil, f.listOpenPRsErr
+	}
+	nums := make([]int, 0, len(f.prsByNumber))
+	for n := range f.prsByNumber {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+	out := make([]tracker.PR, 0, len(nums))
+	for _, n := range nums {
+		pr := f.prsByNumber[n]
+		out = append(out, tracker.PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			HTMLURL: pr.HTMLURL,
+			Labels:  append([]string(nil), pr.Labels...),
+		})
+	}
+	return out, nil
+}
+
+func (f *fakeTracker) DeleteBranch(_ context.Context, name string) error {
+	if err, ok := f.deleteBranchErr[name]; ok {
+		return err
+	}
+	f.deletedBranches = append(f.deletedBranches, name)
+	return nil
 }
 
 func (f *fakeTracker) SetPRLabels(_ context.Context, number int, labels []string) error {
