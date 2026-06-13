@@ -104,6 +104,15 @@ type tickStats struct {
 	// int so the counter stays consistent with the rest of tickStats.
 	idleAlerted int
 
+	// stuckAlerted counts stuck-loop warnings emitted this tick (see
+	// checkStuck): inputs were visible but no agent started and no other
+	// counter (skipped/waiting/rateLimited/cooldown) explained the zero for
+	// at least StuckAlertWindow. Bounded at 1 by the dedup in checkStuck.
+	// Distinct from idleAlerted so an operator can tell "loop is silent and
+	// there is no work labelled" apart from "work is labelled and the loop
+	// is failing to dispatch it" in the per-tick summary (issue #390).
+	stuckAlerted int
+
 	// merged counts pull requests merged by pollAutoMerge this tick (the
 	// per-PR `automerge` marker was present and the PR was CI-green,
 	// mergeable and up to date).
@@ -189,12 +198,12 @@ func (s *tickStats) log(loopName string) {
 	fmt.Fprintf(&b,
 		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d"+
+			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d stuck_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
 			" infra_retried=%d infra_escalated=%d timed_out=%d plan_prs_closed=%d code_prs_reaped=%d stack_retargeted=%d forge_rate_limited=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted,
+		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted, s.stuckAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
 		s.infraRetried, s.infraEscalated, s.timedOut, s.planPRsClosed, s.codePRsReaped, s.stackRetargeted, s.forgeRateLimited)
 
@@ -230,6 +239,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		Waiting:                 s.waiting,
 		Skipped:                 s.skipped,
 		IdleAlerted:             s.idleAlerted,
+		StuckAlerted:            s.stuckAlerted,
 		Merged:                  s.merged,
 		MergeConflictFixes:      s.mergeConflictFixes,
 		WaitingForReview:        s.waitingForReview,

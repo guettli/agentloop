@@ -349,6 +349,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkIdle(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check idle: %w", err))
 	}
+	// Stuck-loop alert: inputs were visible but no agent started and no
+	// other counter explained the zero for at least StuckAlertWindow.
+	// Targets the credential-outage shape (issue #390); complementary to
+	// the absolute-silence pushme alert above.
+	if err := r.checkStuck(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("check stuck: %w", err))
+	}
 	return errors.Join(errs...)
 }
 

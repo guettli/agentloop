@@ -31,6 +31,10 @@ const (
 // idleAlertWindow. See Config.IdleAlertWindow.
 const DefaultIdleAlertWindow = 6 * time.Hour
 
+// DefaultStuckAlertWindow is used when config.yaml does not set
+// stuckAlertWindow. See Config.StuckAlertWindow.
+const DefaultStuckAlertWindow = 30 * time.Minute
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
@@ -89,6 +93,18 @@ type Config struct {
 	// full window of continued silence.
 	IdleAlertWindow time.Duration
 
+	// StuckAlertWindow is the stuck-loop warning: when input issues are
+	// visible (sum(Inputs) > 0) but no agent starts and no counter (skipped,
+	// waiting, rateLimited, or cooldown) explains the zero for at least this
+	// long, a brief notification fans out through SupervisorNotifyURLs.
+	// Distinct from IdleAlertWindow because it fires only on *unexplained*
+	// zero-starts — the credential-outage scenario where startOne errors out
+	// after eligibility passed — and at a much shorter horizon. Defaults to
+	// DefaultStuckAlertWindow. Set to 0 to disable. The same duration also
+	// dedupes the alert: once sent, a re-alert is only emitted after another
+	// full window of continued stuck-ness.
+	StuckAlertWindow time.Duration
+
 	// WebhookSecret authenticates POST /webhooks/<loop> on the daemon's Web
 	// UI. Empty disables webhook receipt (the endpoint then returns 401).
 	// Resolved at load time from webhookSecret (inline) or webhookSecretEnv
@@ -129,6 +145,7 @@ type configYAML struct {
 	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
 	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
 	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
+	StuckAlertWindow     *string  `yaml:"stuckAlertWindow"`
 	WebhookSecret        string   `yaml:"webhookSecret"`
 	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
 	WorkerImage          string   `yaml:"workerImage"`
@@ -163,6 +180,7 @@ func Load(path string) (*Config, error) {
 		DefaultPrompts:       true,
 		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
 		IdleAlertWindow:      DefaultIdleAlertWindow,
+		StuckAlertWindow:     DefaultStuckAlertWindow,
 		WorkerImage:          y.WorkerImage,
 	}
 	if y.Devcontainer != nil {
@@ -190,6 +208,13 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("parse %s idleAlertWindow: %w", path, err)
 		}
 		c.IdleAlertWindow = d
+	}
+	if y.StuckAlertWindow != nil {
+		d, err := time.ParseDuration(*y.StuckAlertWindow)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s stuckAlertWindow: %w", path, err)
+		}
+		c.StuckAlertWindow = d
 	}
 	if y.WebhookSecret != "" && y.WebhookSecretEnv != "" {
 		return nil, fmt.Errorf("invalid %s: webhookSecret and webhookSecretEnv are mutually exclusive", path)
@@ -260,6 +285,9 @@ func (c *Config) validate() error {
 	}
 	if c.IdleAlertWindow < 0 {
 		return fmt.Errorf("idleAlertWindow must be >= 0, got %s", c.IdleAlertWindow)
+	}
+	if c.StuckAlertWindow < 0 {
+		return fmt.Errorf("stuckAlertWindow must be >= 0, got %s", c.StuckAlertWindow)
 	}
 	if err := notify.Validate(c.SupervisorNotifyURLs); err != nil {
 		return err

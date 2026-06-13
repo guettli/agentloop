@@ -83,6 +83,17 @@
       "format": "uri",
       "type": "string"
     },
+    "stuckAlertWindow": {
+      "default": "30m",
+      "description": "Stuck-loop warning window as a Go duration string. When input issues are visible but no agent starts and no counter (skipped, waiting, rateLimited, cooldown) explains the zero for at least this long, a brief notification fans out through supervisorNotifyURLs. Distinct from idleAlertWindow because it fires only on unexplained zero-starts. Defaults to 30m. Set to 0 to disable.",
+      "examples": [
+        "30m",
+        "10m",
+        "0s"
+      ],
+      "pattern": "^-?(\\d+(\\.\\d+)?(ns|us|µs|ms|s|m|h))+$",
+      "type": "string"
+    },
     "supervisorNotifyURLs": {
       "description": "List of shoutrrr URLs (https://containrrr.dev/shoutrrr/) fanned a notification whenever an issue is observed carrying the NeedSupervisor label for the first time. Empty disables notifications.",
       "examples": [
