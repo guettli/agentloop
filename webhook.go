@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/redact"
 )
 
 // newWebhookCmd implements: agentloop webhook info <loop>
@@ -50,7 +51,7 @@ func newWebhookInfoCmd() *cobra.Command {
 			_, _ = fmt.Fprintf(out, "URL:          %s/webhooks/%s\n", baseURL, name)
 			_, _ = fmt.Fprintf(out, "Content type: application/json\n")
 			_, _ = fmt.Fprintf(out, "Secret:       %s\n", secretLine)
-			_, _ = fmt.Fprintf(out, "Repo URL:     %s\n", c.RepoURL)
+			_, _ = fmt.Fprintf(out, "Repo URL:     %s\n", redact.URLCredentials(c.RepoURL))
 			_, _ = fmt.Fprintln(out, "Events to enable in the forge UI:")
 			_, _ = fmt.Fprintln(out, "  - Issues (labeled / unlabeled / edited)")
 			_, _ = fmt.Fprintln(out, "  - Issue comments")
