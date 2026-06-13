@@ -69,36 +69,13 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 
-			srv := &http.Server{
-				Addr:              addr,
-				Handler:           s,
-				ReadHeaderTimeout: 5 * time.Second,
-			}
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
 				return err
 			}
 			log.Printf("agentloop serve: listening on http://%s (rp-id=%s, origins=%v)",
 				ln.Addr(), rpID, originList)
-
-			ctx := cmd.Context()
-			errCh := make(chan error, 1)
-			go func() { errCh <- srv.Serve(ln) }()
-			// Drive the SSE /api/v1/events stream: poll the data layer and
-			// publish change events so subscribed clients see updates without
-			// re-polling (closes #138 once the SPA wires the EventSource).
-			go s.RunEventPoller(ctx)
-			select {
-			case <-ctx.Done():
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				return srv.Shutdown(shutdownCtx)
-			case err := <-errCh:
-				if errors.Is(err, http.ErrServerClosed) {
-					return nil
-				}
-				return err
-			}
+			return runWebUI(cmd.Context(), ln, s)
 		},
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
@@ -108,6 +85,34 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
 	return cmd
+}
+
+// runWebUI serves the Web UI handler on ln until ctx is cancelled, driving
+// the SSE /api/v1/events Poller in a background goroutine. Shared by `serve`
+// and `daemon`; the daemon's extra goroutines (tick scheduler/worker, mirror
+// setup) live in daemon.go.
+func runWebUI(ctx context.Context, ln net.Listener, s *webui.Server) error {
+	srv := &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	// Drive the SSE /api/v1/events stream: poll the data layer and
+	// publish change events so subscribed clients see updates without
+	// re-polling (closes #138 once the SPA wires the EventSource).
+	go s.RunEventPoller(ctx)
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
 }
 
 func splitOrigins(s string) []string {
