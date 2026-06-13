@@ -88,7 +88,8 @@ type IssueView struct {
 // IssueDetail extends IssueView with a windowed list of runs (for the
 // per-issue page). Runs is bounded by DefaultRunPageSize so the first paint
 // stays fast even for issues with dozens of retries; TotalRuns carries the
-// unbounded count so the template can offer a "show older runs" button.
+// unbounded count so the SPA can decide whether to offer a "load older runs"
+// affordance and page through the rest via IssueRuns.
 type IssueDetail struct {
 	IssueView
 	Runs      []RunView
@@ -98,14 +99,14 @@ type IssueDetail struct {
 // RunView is one run-XXXX/ directory.
 type RunView struct {
 	Name     string
-	ID       string // CSS-safe variant of Name, used as the accordion collapse id
+	ID       string // dot-free variant of Name the SPA uses as a DOM key
 	Start    time.Time
 	Result   *agent.Result
 	LoopName string
 	IssueNum int
-	// Expanded is set on the run that should render with its accordion body
-	// already open. The server only sets this on the latest run of the initial
-	// page render; lazily-loaded older batches all stay collapsed.
+	// Expanded is true on the run the SPA should render pre-opened. The server
+	// only sets this on the latest run of the initial page; lazily-loaded older
+	// batches all stay collapsed.
 	Expanded bool
 }
 
@@ -589,9 +590,10 @@ func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset,
 	return runs, total, nil
 }
 
-// runDirID returns a CSS-safe id derived from a run directory name. The raw
-// name carries a dot (the fractional-seconds separator) which Bootstrap's
-// collapse data-bs-target cannot select reliably, so we strip it.
+// runDirID returns a dot-free id derived from a run directory name. The raw
+// name carries a dot (the fractional-seconds separator) that some DOM
+// selectors and SPA-side keys handle poorly, so we strip it before handing
+// the id to the SPA as a stable DOM key.
 func runDirID(name string) string {
 	return strings.ReplaceAll(name, ".", "")
 }

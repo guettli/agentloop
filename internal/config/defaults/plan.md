@@ -15,6 +15,7 @@ preamble, no "here is the plan" framing. The same PR is reused on every
 re-run, so a re-trigger replaces the previous plan in place rather than
 opening a duplicate.
 
-Users will leave feedback as inline diff comments on the PR's "Files
-changed" tab. Those comments are forwarded back to you on the next tick so
-you can revise the plan; do not push commits yourself.
+Users will leave feedback either as a comment on the issue, or as an inline
+diff comment on the plan PR's "Files changed" tab. Both surfaces are
+forwarded back to you on the next tick so you can revise the plan; do not
+push commits yourself.
