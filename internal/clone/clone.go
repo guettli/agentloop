@@ -36,12 +36,12 @@ func Ensure(ctx context.Context, repoURL, headBranch, dir, helperCmd string) err
 	return freshClone(ctx, repoURL, headBranch, dir, helperCmd)
 }
 
-// credArgs prepends `-c credential.helper=<helperCmd>` to a git invocation so an
+// CredArgs prepends `-c credential.helper=<helperCmd>` to a git invocation so an
 // origin clone/fetch against a private forge authenticates without relying on
 // the target dir's stored config (the clone-cache has none). An empty
 // credential.helper reset is included first as defence against an inherited
 // global helper. helperCmd "" leaves args unchanged.
-func credArgs(helperCmd string, args ...string) []string {
+func CredArgs(helperCmd string, args ...string) []string {
 	if helperCmd == "" {
 		return args
 	}
@@ -109,13 +109,13 @@ func freshClone(ctx context.Context, repoURL, headBranch, dir, helperCmd string)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return err
 	}
-	return git(ctx, "", credArgs(helperCmd, "clone", "--branch", headBranch, "--", repoURL, dir)...)
+	return git(ctx, "", CredArgs(helperCmd, "clone", "--branch", headBranch, "--", repoURL, dir)...)
 }
 
 func refresh(ctx context.Context, headBranch, dir, helperCmd string) error {
 	remote := "origin/" + headBranch
 	steps := [][]string{
-		credArgs(helperCmd, "fetch", "--prune", "origin"),
+		CredArgs(helperCmd, "fetch", "--prune", "origin"),
 		{"checkout", "-B", headBranch, remote},
 		{"reset", "--hard", remote},
 		{"clean", "-fdx"},
