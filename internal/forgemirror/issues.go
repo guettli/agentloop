@@ -70,12 +70,11 @@ func (m *Mirror) GetIssue(n int) (IssueRow, error) {
 // against the JSON snapshot in labels_json.
 func (m *Mirror) ListIssuesByLabel(label string, openOnly bool) ([]IssueRow, error) {
 	q := `SELECT number, title, body, state, author, html_url, labels_json, updated_at, fetched_at, etag FROM issues`
-	var args []any
 	if openOnly {
 		q += ` WHERE state='open'`
 	}
 	q += ` ORDER BY number`
-	rows, err := m.db.Query(q, args...)
+	rows, err := m.db.Query(q)
 	if err != nil {
 		return nil, fmt.Errorf("forgemirror: list issues by label %q: %w", label, err)
 	}
