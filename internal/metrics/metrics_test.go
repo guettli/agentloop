@@ -45,6 +45,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		CodePRsReaped:           30,
 		StackRetargeted:         28,
 		ForgeRateLimited:        29,
+		StuckAlerted:            31,
 	}
 	r := NewRegistry()
 	r.RecordTick("alpha", snap, 500*time.Millisecond, time.Unix(1700000000, 0), nil)
@@ -74,6 +75,7 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		"agentloop_tick_waiting_total":                    18,
 		"agentloop_tick_skipped_total":                    19,
 		"agentloop_tick_idle_alerted_total":               20,
+		"agentloop_tick_stuck_alerted_total":              31,
 		"agentloop_tick_merged_total":                     21,
 		"agentloop_tick_merge_conflict_fixes_total":       22,
 		"agentloop_tick_waiting_for_review_total":         23,

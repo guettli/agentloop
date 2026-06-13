@@ -24,6 +24,14 @@ headBranch: main
 # across this loop for at least the window. Default 6h, on by default. Set to
 # 0 to disable.
 # idleAlertWindow: 6h
+# Stuck-loop alert: warn (through supervisorNotifyURLs) when input issues are
+# visible but no agent starts and no counter (skipped, waiting, rateLimited,
+# cooldown) explains the zero for at least the window. Distinct from
+# idleAlertWindow because it fires only on *unexplained* zero-starts (the
+# credential-outage scenario where startOne errors out after eligibility
+# passed) and at a much shorter horizon. Default 30m, on by default. Set to
+# 0 to disable.
+# stuckAlertWindow: 30m
 # Webhook receipt: when set, POST /webhooks/<loop> on the daemon's Web UI
 # accepts HMAC-signed forge deliveries (GitHub / Gitea / Forgejo) or a plain
 # shared-token compare (GitLab) and wakes the tick loop. Run

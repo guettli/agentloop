@@ -122,6 +122,13 @@ func BuildSchema() map[string]any {
 				"default":     "6h",
 				"examples":    []string{"6h", "30m", "0s"},
 			},
+			"stuckAlertWindow": map[string]any{
+				"type":        "string",
+				"description": "Stuck-loop warning window as a Go duration string. When input issues are visible but no agent starts and no counter (skipped, waiting, rateLimited, cooldown) explains the zero for at least this long, a brief notification fans out through supervisorNotifyURLs. Distinct from idleAlertWindow because it fires only on unexplained zero-starts. Defaults to 30m. Set to 0 to disable.",
+				"pattern":     goDurationPattern,
+				"default":     "30m",
+				"examples":    []string{"30m", "10m", "0s"},
+			},
 			"webhookSecret": map[string]any{
 				"type":        "string",
 				"description": "Inline secret used to authenticate POST /webhooks/<loop> on the daemon's Web UI. Mutually exclusive with webhookSecretEnv. Must be at least 16 characters.",
