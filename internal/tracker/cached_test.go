@@ -97,6 +97,7 @@ func (c *countingTracker) CreatePR(context.Context, CreatePROpts) (int, string, 
 	return 0, "", nil
 }
 func (c *countingTracker) UpdatePRBody(context.Context, int, string) error { return nil }
+func (c *countingTracker) GetPRBody(context.Context, int) (string, error)  { return "", nil }
 func (c *countingTracker) UpdatePRBase(context.Context, int, string) error { return nil }
 func (c *countingTracker) ListPRComments(context.Context, int) ([]forges.Comment, error) {
 	atomic.AddInt32(&c.listPRCommentsHit, 1)
