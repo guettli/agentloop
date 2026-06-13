@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webhook"
@@ -41,6 +42,7 @@ func newDaemonCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			logStartupBuildInfo()
 			if err := k8s.RequireInCluster(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
@@ -220,6 +222,13 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	return cmd
+}
+
+// logStartupBuildInfo writes a single line identifying the running build to
+// the standard logger so an operator inspecting the daemon log can tell which
+// build is deployed.
+func logStartupBuildInfo() {
+	log.Printf("agentloop daemon: build %s", buildinfo.Get().String())
 }
 
 // firstTickLoopDirTimeout bounds how long the daemon waits for git-sync to
