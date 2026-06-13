@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -139,9 +138,7 @@ func loadJobTemplate(ctx context.Context, client *Client, namespace, name string
 
 // Start creates one batch/v1.Job for the issue, with the operator's PodSpec
 // overlaid by the dispatcher's per-issue command line and environment. The
-// returned lock.Info carries the Job name (in Match) and the namespace (in
-// Start as an opaque int64 — re-used here to remember the namespace identifier
-// in a value-typed lock, no separate state needed).
+// returned lock.Info carries the Job name in Match.
 func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent.StartSpec) (lock.Info, error) {
 	if d.Template == nil {
 		return lock.Info{}, errors.New("k8s: dispatcher has no PodSpec template")
@@ -723,15 +720,4 @@ func (c *liveCache) get(key string, now time.Time) (bool, bool) {
 
 func (c *liveCache) put(key string, live bool, expires time.Time) {
 	c.entries[key] = liveCacheEntry{live: live, expires: expires}
-}
-
-// PodNamespace reads the in-pod service account namespace. It is a thin
-// helper used by the scheduler subcommand so callers don't need to handle the
-// well-known path themselves.
-func PodNamespace() (string, error) {
-	b, err := os.ReadFile(serviceAccountPath + "/namespace")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(b)), nil
 }
