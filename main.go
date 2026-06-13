@@ -30,8 +30,7 @@ const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the
 // under loop-data/. The K8s deployment uses a Lease for cross-replica
 // exclusion, so nothing in this binary creates the file any more — but
 // `agentloop status` still surfaces a stale one if it is present in the data
-// directory (e.g. left over from a previous local run). Cleaning the global
-// lock entirely is tracked as a follow-up to this issue.
+// directory (e.g. left over from a previous local run).
 const globalLockFile = "agentloop.lock"
 
 func main() {

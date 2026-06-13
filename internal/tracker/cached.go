@@ -58,6 +58,22 @@ func (c *CachedClient) ListIssuesByLabel(ctx context.Context, label string, open
 	return out, nil
 }
 
+// ListIssues serves purely from the mirror. The reverse-deps reconcile path
+// is mirror-only by design: it walks every mirrored issue once per tick and a
+// fallback live "list all issues" call would defeat the rate-budget the mirror
+// is there to protect.
+func (c *CachedClient) ListIssues(_ context.Context, openOnly bool) ([]forges.Issue, error) {
+	rows, err := c.mirror.ListIssues(openOnly)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forges.Issue, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, forgeIssueFromRow(r))
+	}
+	return out, nil
+}
+
 // GetIssue serves the mirror row; on a miss it populates from one underlying
 // GET (avoids a false ErrNotFound for an issue the mirror hasn't learned yet).
 func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, error) {
@@ -96,13 +112,14 @@ func (c *CachedClient) GetPR(ctx context.Context, number int) (*PRDetail, error)
 	if ferr != nil {
 		return nil, ferr
 	}
-	_, _ = c.mirror.UpsertPR(prRowFromDetail(d, ""))
+	_, _ = c.mirror.UpsertPR(prRowFromDetail(d))
 	return d, nil
 }
 
-// ListIssueComments serves the mirror; an unpopulated set (count 0) is filled
-// from the live client so the snapshot-diff never mistakes "not mirrored yet"
-// for "zero comments".
+// ListIssueComments serves the mirror; an unpopulated set is filled from the
+// live client so the snapshot-diff never mistakes "not mirrored yet" for "zero
+// comments". A previously-populated empty set is served straight from the
+// mirror, with no live GET (issue #349).
 func (c *CachedClient) ListIssueComments(ctx context.Context, number int) ([]forges.Comment, error) {
 	return c.listComments(ctx, "issue", number, c.under.ListIssueComments)
 }
@@ -113,14 +130,25 @@ func (c *CachedClient) ListPRComments(ctx context.Context, prNumber int) ([]forg
 }
 
 func (c *CachedClient) listComments(ctx context.Context, kind string, n int, fetch func(context.Context, int) ([]forges.Comment, error)) ([]forges.Comment, error) {
-	rows, err := c.mirror.ListIssueComments(n)
-	if kind == "pr" {
-		rows, err = c.mirror.ListPRComments(n)
+	// The populated marker (stamped by ReplaceComments) is what lets us tell
+	// apart "genuinely zero comments on the forge" from "nothing mirrored yet".
+	// With a bare len(rows) > 0 check, comment-less issues fell through to a
+	// live GET on every snapshot-diff tick.
+	if populated, perr := c.mirror.CommentsPopulated(kind, n); perr == nil && populated {
+		var (
+			rows []forgemirror.CommentRow
+			err  error
+		)
+		if kind == "pr" {
+			rows, err = c.mirror.ListPRComments(n)
+		} else {
+			rows, err = c.mirror.ListIssueComments(n)
+		}
+		if err == nil {
+			return forgeCommentsFromRows(rows), nil
+		}
 	}
-	if err == nil && len(rows) > 0 {
-		return forgeCommentsFromRows(rows), nil
-	}
-	// Unpopulated (or mirror error): populate from the live client.
+	// Not populated yet (or mirror error): one live GET to seed the mirror.
 	comments, ferr := fetch(ctx, n)
 	if ferr != nil {
 		return nil, ferr
@@ -329,7 +357,7 @@ func (c *CachedClient) FetchPR(ctx context.Context, n int) (forgemirror.PRRow, e
 	if err != nil {
 		return forgemirror.PRRow{}, err
 	}
-	return prRowFromDetail(d, ""), nil
+	return prRowFromDetail(d), nil
 }
 
 func (c *CachedClient) FetchComments(ctx context.Context, kind string, n int) ([]forgemirror.CommentRow, error) {

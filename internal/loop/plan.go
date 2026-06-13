@@ -12,6 +12,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/tracker"
 )
@@ -43,9 +44,10 @@ func planPRTitle(issue forges.Issue) string {
 func planPRBody(issue forges.Issue) string {
 	return fmt.Sprintf(
 		"Plan for #%d.\n\n"+
-			"This PR exists only to host the plan for review. Use the **Files changed** tab "+
-			"to leave inline comments; agentloop forwards them to the planning agent on the "+
-			"next tick. Do not merge this PR — the %q label marks it as review-only.",
+			"This PR exists only to host the plan for review. Leave feedback either as a "+
+			"comment on the issue, or as an inline comment on the **Files changed** tab "+
+			"here — agentloop forwards both surfaces to the planning agent on the next "+
+			"tick. Do not merge this PR — the %q label marks it as review-only.",
 		issue.Number, PlanPRLabel)
 }
 
@@ -58,9 +60,9 @@ func planPRBody(issue forges.Issue) string {
 // The commit uses an agentloop bot identity so the operation works even when
 // the surrounding environment has no global git user configured (tests, fresh
 // containers).
-func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content, message string) error {
+func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content, message, helperCmd string) error {
 	steps := [][]string{
-		{"fetch", "--prune", "origin"},
+		clone.CredArgs(helperCmd, "fetch", "--prune", "origin"),
 		{"checkout", "-B", branch, "origin/" + baseBranch},
 	}
 	for _, args := range steps {
@@ -85,7 +87,7 @@ func writePlanCommit(ctx context.Context, dir, branch, baseBranch, path, content
 			// start its engine in the pod) would wrongly block the plan flow.
 			"commit", "--no-verify", "--allow-empty", "-m", message,
 		},
-		{"push", "--force", "origin", branch},
+		clone.CredArgs(helperCmd, "push", "--force", "origin", branch),
 	}
 	for _, args := range steps {
 		if err := gitCmd(ctx, dir, args...); err != nil {
@@ -120,7 +122,11 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	path := planFilePath(n)
 	commitMsg := fmt.Sprintf("plan: refresh plan for issue #%d", n)
 
-	if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg); err != nil {
+	if err := r.ensureClone(ctx, n); err != nil {
+		return fmt.Errorf("ensure clone: %w", err)
+	}
+
+	if err := writePlanCommit(ctx, r.cloneDir(n), branch, r.Loop.Config.HeadBranch, path, ensureTrailingNewline(text), commitMsg, r.HelperCmd); err != nil {
 		return fmt.Errorf("write plan commit: %w", err)
 	}
 

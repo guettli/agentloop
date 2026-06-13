@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/config"
@@ -41,6 +42,15 @@ func TestInitLoopScaffolds(t *testing.T) {
 	}
 	if loaded.Config.Usernames[0] != "guettli" {
 		t.Errorf("owner not used as username: %v", loaded.Config.Usernames)
+	}
+	// Scaffolded config.yaml carries the yaml-language-server schema
+	// header so editors offer autocomplete for any user who runs `init`.
+	scaffold, err := os.ReadFile(filepath.Join(loopDir, "agentloop", "config.yaml"))
+	if err != nil {
+		t.Fatalf("read scaffolded config.yaml: %v", err)
+	}
+	if !strings.HasPrefix(string(scaffold), config.SchemaHeader) {
+		t.Errorf("scaffolded config.yaml missing schema header; got first line: %q", strings.SplitN(string(scaffold), "\n", 2)[0])
 	}
 	byName := map[string]*config.Prompt{}
 	for _, p := range loaded.Prompts {
