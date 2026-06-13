@@ -857,7 +857,7 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 // left empty: the code-PR reaper that drives this call decides whether to
 // close based on the head branch and the owning issue's state, not on CI.
 func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
-	prs, err := c.f.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
 		State: "open",
 	})
 	if err != nil {
@@ -881,7 +881,7 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 // a fork, or the merge-time delete-branch option already removed it). Callers
 // treat that case as success.
 func (c *Client) DeleteBranch(ctx context.Context, name string) error {
-	return c.f.Branches().Delete(ctx, c.owner, c.repo, name)
+	return c.forge.Branches().Delete(ctx, c.owner, c.repo, name)
 }
 
 // SetPRLabels replaces the PR's label set. Pull requests are issues on
