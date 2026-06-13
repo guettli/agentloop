@@ -71,7 +71,7 @@ func TestExpectedTablesExist(t *testing.T) {
 	}
 	defer func() { _ = m.Close() }()
 
-	want := []string{"meta_schema", "issues", "prs", "comments", "label_events", "workflow_runs", "forge_etags", "dirty_queue"}
+	want := []string{"meta_schema", "issues", "prs", "comments", "label_events", "ci_status", "forge_etags", "dirty_queue"}
 	for _, tbl := range want {
 		var name string
 		err := m.db.QueryRow(
@@ -80,6 +80,26 @@ func TestExpectedTablesExist(t *testing.T) {
 		if err != nil {
 			t.Errorf("table %q missing: %v", tbl, err)
 		}
+	}
+}
+
+// TestSchemaV4DropsWorkflowRuns pins the #352 cleanup: the workflow_runs table
+// from v1 must not survive a fresh migration to current. ci_status (v2) is the
+// surviving CI cache.
+func TestSchemaV4DropsWorkflowRuns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forge.db")
+	m, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+
+	var name string
+	err = m.db.QueryRow(
+		`SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_runs'`,
+	).Scan(&name)
+	if err == nil {
+		t.Fatal("workflow_runs table still exists after migration to v4")
 	}
 }
 

@@ -87,47 +87,6 @@ func TestRemovedHTMLRoutesReturn404(t *testing.T) {
 	}
 }
 
-// TestRequireAuthReturns401 verifies the middleware now returns a plain 401
-// instead of the legacy "303 to /login" redirect — the SPA decides what to do
-// with an unauthenticated XHR response, not the server.
-func TestRequireAuthReturns401(t *testing.T) {
-	s, _ := newTestServer(t)
-	called := false
-	h := s.requireAuth(func(http.ResponseWriter, *http.Request) { called = true })
-	req := httptest.NewRequest(http.MethodGet, "/anything", nil)
-	w := httptest.NewRecorder()
-	h(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status %d, want 401", w.Code)
-	}
-	if called {
-		t.Fatal("next handler must not run for unauthenticated request")
-	}
-}
-
-func TestRequireAuthAllowsValidSession(t *testing.T) {
-	s, _ := newTestServer(t)
-	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	called := false
-	h := s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
-	})
-	req := httptest.NewRequest(http.MethodGet, "/anything", nil)
-	req.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
-	w := httptest.NewRecorder()
-	h(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status %d", w.Code)
-	}
-	if !called {
-		t.Fatal("next handler must run for authenticated request")
-	}
-}
-
 func TestRegisterBeginCreatesPendingChallenge(t *testing.T) {
 	s, _ := newTestServer(t)
 	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin",

@@ -127,11 +127,11 @@ func TestGithubMergeabilityTriState(t *testing.T) {
 			}))
 			defer srv.Close()
 			cli := &Client{
-				owner:   "o",
-				repo:    "r",
-				token:   "fake-token",
-				ftype:   forges.GitHub,
-				apiBase: srv.URL,
+				owner:     "o",
+				repo:      "r",
+				token:     "fake-token",
+				forgeType: forges.GitHub,
+				apiBase:   srv.URL,
 			}
 			got, ok := cli.githubMergeability(context.Background(), 7)
 			if ok != c.ok {
@@ -161,11 +161,11 @@ func TestGithubBranchSHASingleRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	cli := &Client{
-		owner:   "o",
-		repo:    "r",
-		token:   "fake-token",
-		ftype:   forges.GitHub,
-		apiBase: srv.URL,
+		owner:     "o",
+		repo:      "r",
+		token:     "fake-token",
+		forgeType: forges.GitHub,
+		apiBase:   srv.URL,
 	}
 	sha, err := cli.branchSHA(context.Background(), "issue-1-foo")
 	if err != nil {
@@ -194,11 +194,11 @@ func TestGithubBranchSHARateLimit(t *testing.T) {
 	}))
 	defer srv.Close()
 	cli := &Client{
-		owner:   "o",
-		repo:    "r",
-		token:   "fake-token",
-		ftype:   forges.GitHub,
-		apiBase: srv.URL,
+		owner:     "o",
+		repo:      "r",
+		token:     "fake-token",
+		forgeType: forges.GitHub,
+		apiBase:   srv.URL,
 	}
 	_, err := cli.branchSHA(context.Background(), "issue-1-foo")
 	if err == nil {

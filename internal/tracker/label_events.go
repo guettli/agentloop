@@ -50,7 +50,7 @@ var ErrLabelTimingUnsupported = errors.New("tracker: label-event timeline not su
 // fallback (today: keep the existing drop-stale-OutputLabels behaviour in
 // resolveMultiLoop).
 func (c *Client) ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error) {
-	if c.ftype != forges.GitHub {
+	if c.forgeType != forges.GitHub {
 		return nil, ErrLabelTimingUnsupported
 	}
 	return c.listGitHubLabelEvents(ctx, number)
@@ -61,13 +61,7 @@ func (c *Client) ListIssueLabelEvents(ctx context.Context, number int) ([]LabelE
 // returned them (oldest-first). It paginates until the API stops returning a
 // Link: rel="next" so issues with very busy label histories are still covered.
 func (c *Client) listGitHubLabelEvents(ctx context.Context, number int) ([]LabelEvent, error) {
-	base := c.apiBase
-	if base == "" {
-		base = "https://api.github.com"
-		if c.domain != "github.com" {
-			base = "https://" + c.domain + "/api/v3"
-		}
-	}
+	base := c.githubAPIBase()
 	page := 1
 	var out []LabelEvent
 	for {

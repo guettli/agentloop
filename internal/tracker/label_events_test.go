@@ -16,7 +16,7 @@ import (
 func TestListIssueLabelEventsUnsupportedOnNonGitHub(t *testing.T) {
 	for _, ft := range []forges.ForgeType{forges.Gitea, forges.Forgejo, forges.GitLab, forges.Unknown} {
 		t.Run(string(ft), func(t *testing.T) {
-			c := &Client{owner: "o", repo: "r", ftype: ft}
+			c := &Client{owner: "o", repo: "r", forgeType: ft}
 			events, err := c.ListIssueLabelEvents(context.Background(), 1)
 			if !errors.Is(err, ErrLabelTimingUnsupported) {
 				t.Fatalf("err = %v, want ErrLabelTimingUnsupported", err)
@@ -50,11 +50,11 @@ func TestListIssueLabelEventsGitHubFiltersAndOrdersEvents(t *testing.T) {
 	defer srv.Close()
 
 	cli := &Client{
-		owner:   "o",
-		repo:    "r",
-		token:   "fake-token",
-		ftype:   forges.GitHub,
-		apiBase: srv.URL,
+		owner:     "o",
+		repo:      "r",
+		token:     "fake-token",
+		forgeType: forges.GitHub,
+		apiBase:   srv.URL,
 	}
 	events, err := cli.ListIssueLabelEvents(context.Background(), 42)
 	if err != nil {
@@ -100,11 +100,11 @@ func TestListIssueLabelEventsGitHubPaginates(t *testing.T) {
 	defer srv.Close()
 
 	cli := &Client{
-		owner:   "o",
-		repo:    "r",
-		token:   "fake-token",
-		ftype:   forges.GitHub,
-		apiBase: srv.URL,
+		owner:     "o",
+		repo:      "r",
+		token:     "fake-token",
+		forgeType: forges.GitHub,
+		apiBase:   srv.URL,
 	}
 	events, err := cli.ListIssueLabelEvents(context.Background(), 7)
 	if err != nil {
@@ -126,11 +126,11 @@ func TestListIssueLabelEventsGitHubReturnsErrorOnNon200(t *testing.T) {
 	defer srv.Close()
 
 	cli := &Client{
-		owner:   "o",
-		repo:    "r",
-		token:   "fake-token",
-		ftype:   forges.GitHub,
-		apiBase: srv.URL,
+		owner:     "o",
+		repo:      "r",
+		token:     "fake-token",
+		forgeType: forges.GitHub,
+		apiBase:   srv.URL,
 	}
 	_, err := cli.ListIssueLabelEvents(context.Background(), 7)
 	if err == nil {

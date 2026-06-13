@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTemp(t *testing.T, name, content string) string {
@@ -263,6 +265,178 @@ echo "setup_ok" > ` + sentinel + `
 	if strings.TrimSpace(string(data)) != "setup_ok" {
 		t.Errorf("unexpected sentinel data: %q", data)
 	}
+}
+
+// TestRunForwardsSIGTERMOnContextCancel proves that when the parent context
+// is cancelled (e.g. the worker Pod gets SIGTERM from
+// activeDeadlineSeconds), the acpx child receives SIGTERM rather than
+// os/exec's default SIGKILL, and has time to flush state before exiting. This
+// is what lets acpx persist its session record on a Kubernetes-driven shutdown
+// so the next tick's resume picks up cleanly (issue #340).
+func TestRunForwardsSIGTERMOnContextCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM semantics differ on Windows")
+	}
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub acpx: silently exits on `sessions ensure`; otherwise drops a
+	// marker on SIGTERM and exits 0 cleanly. The marker is the "I got a
+	// chance to clean up" signal — present iff the parent forwarded SIGTERM
+	// instead of SIGKILL.
+	marker := filepath.Join(dir, "sigterm-marker")
+	started := filepath.Join(dir, "started")
+	stub := filepath.Join(dir, "fakeacpx")
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then exit 0; fi
+done
+trap 'echo got-sigterm > ` + marker + `; exit 0' TERM
+echo started > ` + started + `
+while true; do sleep 0.05; done
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-sigterm-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, spec) }()
+
+	// Wait until the stub is actually running before we cancel, so we are
+	// not racing the `sessions ensure` pre-step.
+	if !waitForFile(started, 3*time.Second) {
+		t.Fatal("stub never reached the SIGTERM-handler phase")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		// Stub exited 0 on SIGTERM, so Run sees a clean exit; the only
+		// reason it might still report an error is if Cancel returned
+		// something other than os.ErrProcessDone — in either case, the
+		// marker file is the load-bearing assertion.
+		_ = err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after context cancel")
+	}
+
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("SIGTERM marker missing — child was killed without the chance to clean up: %v", err)
+	}
+}
+
+// TestRunEscalatesToSIGKILLAfterGrace proves that a child that ignores
+// SIGTERM is eventually killed once shutdownGrace elapses, so a stuck acpx
+// cannot keep the worker process alive past the Pod's terminationGracePeriod.
+func TestRunEscalatesToSIGKILLAfterGrace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM semantics differ on Windows")
+	}
+	SetShutdownGrace(t, 300*time.Millisecond)
+
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	started := filepath.Join(dir, "started")
+	stub := filepath.Join(dir, "fakeacpx")
+	// trap '' TERM: SIGTERM is explicitly ignored, so only SIGKILL ends it.
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then exit 0; fi
+done
+trap '' TERM
+echo started > ` + started + `
+while true; do sleep 0.05; done
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-sigkill-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, spec) }()
+
+	if !waitForFile(started, 3*time.Second) {
+		t.Fatal("stub never reached the SIGTERM-ignoring phase")
+	}
+	cancelAt := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Run returned nil error after SIGKILL escalation; want non-nil")
+		}
+		elapsed := time.Since(cancelAt)
+		// Should be at least shutdownGrace (300ms) before SIGKILL fires,
+		// and well under any sane upper bound. The upper bound is loose
+		// to absorb CI scheduler jitter.
+		if elapsed < 250*time.Millisecond {
+			t.Errorf("Run returned in %s, want at least ~shutdownGrace (300ms) — SIGKILL fired too early", elapsed)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("Run took %s, want under 5s — SIGKILL escalation did not fire", elapsed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after SIGKILL escalation; child kept running")
+	}
+}
+
+// waitForFile polls for path's existence up to deadline. Returns true once it
+// appears; false on timeout. Used to synchronise tests with stub child
+// processes that need to reach a specific phase before the test cancels.
+func waitForFile(path string, deadline time.Duration) bool {
+	until := time.Now().Add(deadline)
+	for time.Now().Before(until) {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
 }
 
 func TestRunReportsWorkspaceSetupFailure(t *testing.T) {
