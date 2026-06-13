@@ -253,16 +253,30 @@ func (s *Server) handleRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	setTransientCookie(w, tr.ID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(creation)
+}
+
+// setTransientCookie writes the in-flight WebAuthn ceremony cookie. Both
+// begin handlers (register and login) call this so the cookie attributes
+// stay in lockstep.
+func setTransientCookie(w http.ResponseWriter, id string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     TransientCookie,
-		Value:    tr.ID,
+		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(TransientTTL.Seconds()),
 	})
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(creation)
+}
+
+// clearTransientCookie expires the in-flight WebAuthn ceremony cookie. Both
+// finish handlers call this once the transient has been consumed (or has
+// expired) so the browser stops sending the stale id on later requests.
+func clearTransientCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
 }
 
 func (s *Server) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
@@ -280,7 +294,7 @@ func (s *Server) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "registration expired or not found", http.StatusBadRequest)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+	clearTransientCookie(w)
 
 	user, err := decodePendingUser(tr.Username)
 	if err != nil {
@@ -317,14 +331,7 @@ func (s *Server) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     TransientCookie,
-		Value:    tr.ID,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(TransientTTL.Seconds()),
-	})
+	setTransientCookie(w, tr.ID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(assertion)
 }
@@ -344,7 +351,7 @@ func (s *Server) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "login expired or not found", http.StatusBadRequest)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: TransientCookie, Path: "/", MaxAge: -1})
+	clearTransientCookie(w)
 
 	var loggedIn *store.User
 	handler := func(_, userHandle []byte) (webauthn.User, error) {
