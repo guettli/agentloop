@@ -161,8 +161,6 @@ func (p *Poller) Run(ctx context.Context) {
 	if p.Now == nil {
 		p.Now = time.Now
 	}
-	p.lastIssues = make(map[string][]byte)
-	p.lastRuns = make(map[string][]byte)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	p.tick()
