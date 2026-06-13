@@ -827,9 +827,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 		}
 		_ = lock.Release(r.lockPath(lk.number))
 		r.cleanup(lk.number)
-		if refreshed, err := r.Tracker.GetIssue(ctx, lk.number); err == nil {
-			_ = r.updateIssueSummary(ctx, refreshed)
-		}
+		r.refreshAndSummarize(ctx, lk.number)
 		return nil
 	}
 	if r.lockMatchesLabels(lk, issue) {
@@ -1068,9 +1066,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.stats.rateLimited++
-			if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-				_ = r.updateIssueSummary(ctx, refreshed)
-			}
+			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
 		}
 		// Retry transient failures against the same acpx session before
@@ -1144,9 +1140,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	r.cleanup(issue.Number)
 	r.stats.finishedOK++
-	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
 
@@ -1180,9 +1174,7 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 		log.Printf("issue %d: prune runs: %v", issue.Number, err)
 	}
 	r.stats.ciHeld++
-	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
 
@@ -1238,21 +1230,12 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	}
 	resumeBody := "Your previous run did not complete (it was interrupted or hit a transient error). " +
 		"Continue from where you left off — any prior context is still loaded in this session."
-	promptText := agent.RenderPrompt(resumeBody, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(runDir, promptText)
-	if err != nil {
-		return false, err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(runDir, resumeBody, issue)
 	if err != nil {
 		return false, err
 	}
 
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -1278,9 +1261,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return true, r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1356,21 +1337,12 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		"(or the changes you have already made) needs to be adjusted. If yes, adapt and emit a new " +
 		"final message; if not, re-emit your previous final answer as-is so the run can finish.\n\n" +
 		"Diff between the issue state when you started and now:\n\n" + diff
-	promptText := agent.RenderPrompt(body, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(runDir, promptText)
-	if err != nil {
-		return false, err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(runDir, body, issue)
 	if err != nil {
 		return false, err
 	}
 
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -1402,9 +1374,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return true, r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1462,9 +1432,7 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 		return err
 	}
 	if r.now().Before(until) {
-		if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-			_ = r.updateIssueSummary(ctx, refreshed)
-		}
+		r.refreshAndSummarize(ctx, issue.Number)
 		return nil // wait, in cooldown
 	}
 	restarted, err := r.maybeRestart(ctx, p, issue)
@@ -1561,9 +1529,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 		return err
 	}
 	r.stats.infraRetried++
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return nil
 }
 
@@ -1644,21 +1610,12 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		"Your previous run was cut short by the worker timeout (%s) before it finished. "+
 			"Your prior context is still loaded in this session — continue from where you "+
 			"left off and finish the task.", p.Timeout)
-	promptText := agent.RenderPrompt(resumeBody, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(newRunDir, promptText)
-	if err != nil {
-		return err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(newRunDir, resumeBody, issue)
 	if err != nil {
 		return err
 	}
 
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -1686,9 +1643,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return r.watchStartup(ctx, p, issue, info)
 }
 
@@ -1769,9 +1724,7 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 		return err
 	}
 	r.cleanup(issue.Number)
-	if refreshed, err := r.Tracker.GetIssue(ctx, issue.Number); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
 
@@ -1975,14 +1928,7 @@ func (r *Runner) relaunchForConflictFix(ctx context.Context, p *config.Prompt, i
 		counterKey:  conflictFixAttemptsKey,
 		budget:      p.MaxConflictFixes,
 		budgetLabel: "conflict-fix",
-		body: fmt.Sprintf(
-			"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
-				"conflict with the base branch, or the forge has been unable to compute mergeability "+
-				"after repeated polls. Merge the base branch INTO your PR branch (do not rebase), "+
-				"resolve any conflicts, commit the merge and push to the same branch with a plain "+
-				"`git push` (no force). The push also forces the forge to recompute mergeability. "+
-				"Exit when the push has landed.",
-			pr.HTMLURL, pr.Head, base),
+		body:        conflictFixBody(pr, base),
 		noteTemplate: fmt.Sprintf("agentloop: PR #%d has a merge conflict (or stuck UNKNOWN mergeability); resuming acpx session to resolve",
 			pr.Number),
 		statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
@@ -2135,26 +2081,12 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	if err != nil {
 		return err
 	}
-	fixBody := fmt.Sprintf(
-		"CI failed on the pull request you opened (%s, branch %s). "+
-			"Inspect the failing checks, fix the code on the same branch and push. "+
-			"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
-		pr.HTMLURL, pr.Head)
-	promptText := agent.RenderPrompt(fixBody, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(runDir, promptText)
-	if err != nil {
-		return err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(runDir, ciFixBody(pr), issue)
 	if err != nil {
 		return err
 	}
 
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -2198,9 +2130,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	r.stats.ciRelaunched++
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return r.watchStartup(ctx, p, issue, info)
 }
 
@@ -2332,14 +2262,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments)
-	promptText := agent.RenderPrompt(body, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
-	promptPath, err := agent.WritePrompt(runDir, promptText)
-	if err != nil {
-		return err
-	}
-	promptPath, err = filepath.Abs(promptPath)
+	promptPath, err := writeRunPrompt(runDir, body, issue)
 	if err != nil {
 		return err
 	}
@@ -2347,9 +2270,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// The session name is deterministic, so we can resume it even after
 	// cleanup cleared the stored sessionKey.
 	session := r.sessionName(n)
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -2397,9 +2318,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	r.stats.prFeedbackRelaunched++
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 	return r.watchStartup(ctx, p, issue, info)
 }
 
@@ -2853,9 +2772,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	} else {
 		log.Printf("issue %d: capture snapshot: %v", n, err)
 	}
-	promptText := agent.RenderPrompt(p.Body, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	})
+	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue))
 	// When this issue is starting stacked on an open parent PR (issue #293),
 	// append the stack advisory so the agent knows to base its branch on the
 	// parent's head and to open its PR against the parent's branch. The
@@ -2882,9 +2799,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 
 	session := r.sessionName(n)
-	info, err := r.dispatch(ctx, agent.Issue{
-		Number: n, Title: issue.Title, URL: issue.HTMLURL, Body: issue.Body,
-	}, agent.StartSpec{
+	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
 		CloneDir:    r.cloneDir(n),
@@ -2915,9 +2830,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	if err := st.Set(sessionKey, session); err != nil {
 		return err
 	}
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
-	}
+	r.refreshAndSummarize(ctx, n)
 
 	return r.watchStartup(ctx, p, issue, info)
 }
@@ -2952,6 +2865,67 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 }
 
 // --- helpers ---
+
+// issueToAgent projects a forge issue into the agent.Issue shape that
+// RenderPrompt and dispatch expect (the loop dispatches against the same
+// four fields at every site).
+func issueToAgent(issue forges.Issue) agent.Issue {
+	return agent.Issue{
+		Number: issue.Number,
+		Title:  issue.Title,
+		URL:    issue.HTMLURL,
+		Body:   issue.Body,
+	}
+}
+
+// refreshAndSummarize re-reads issue n and updates its on-disk summary.
+// A GetIssue failure is swallowed: the caller has already committed the
+// state transition, and the summary refresh is best-effort bookkeeping.
+func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
+	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
+		_ = r.updateIssueSummary(ctx, refreshed)
+	}
+}
+
+// writeRunPrompt renders body + issue into a prompt, writes it under runDir
+// and returns its absolute path. acpx runs with cwd set to the clone, so the
+// prompt path must be absolute — both for argv (the lock Match below uses the
+// same string) and so it resolves outside the clone.
+func writeRunPrompt(runDir, body string, issue forges.Issue) (string, error) {
+	promptText := agent.RenderPrompt(body, issueToAgent(issue))
+	promptPath, err := agent.WritePrompt(runDir, promptText)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(promptPath)
+}
+
+// ciFixBody is the CI-fix instruction shared by the CI-gate relaunch
+// (relaunchForCIFix in loop.go) and the auto-merge CI-fix relaunch
+// (pollAutoMergeOne in automerge.go). Hoisted to one place so the two paths
+// cannot drift out of sync.
+func ciFixBody(pr *tracker.PR) string {
+	return fmt.Sprintf(
+		"CI failed on the pull request you opened (%s, branch %s). "+
+			"Inspect the failing checks, fix the code on the same branch and push. "+
+			"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
+		pr.HTMLURL, pr.Head)
+}
+
+// conflictFixBody is the merge-conflict-fix instruction shared by the
+// conflict-fix relaunch (relaunchForConflictFix in loop.go) and the
+// auto-merge conflict-fix relaunch (pollAutoMergeOne in automerge.go).
+// Hoisted to one place so the two paths cannot drift out of sync.
+func conflictFixBody(pr *tracker.PR, base string) string {
+	return fmt.Sprintf(
+		"Your pull request (%s, branch %s) is no longer mergeable into %s — it has a merge "+
+			"conflict with the base branch, or the forge has been unable to compute mergeability "+
+			"after repeated polls. Merge the base branch INTO your PR branch (do not rebase), "+
+			"resolve any conflicts, commit the merge and push to the same branch with a plain "+
+			"`git push` (no force). The push also forces the forge to recompute mergeability. "+
+			"Exit when the push has landed.",
+		pr.HTMLURL, pr.Head, base)
+}
 
 // rateLimitWait classifies a failed agent result as an Anthropic quota error
 // and returns when the quota is expected to reset. It accepts both signals
