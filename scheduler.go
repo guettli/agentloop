@@ -76,7 +76,7 @@ func newSchedulerCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")
@@ -274,7 +274,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return err
 	}
-	acpxCfg, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
+	acpxConfig, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
 	if err != nil {
 		return err
 	}
@@ -299,7 +299,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	}
 	r := &loop.Runner{
 		Loop:       l,
-		Acpx:       acpxCfg,
+		Acpx:       acpxConfig,
 		Tracker:    tr,
 		Notifier:   notifier,
 		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),

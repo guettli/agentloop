@@ -93,20 +93,8 @@ func (s JobStatus) Done() bool {
 	return false
 }
 
-// Complete reports whether the Job has at least one explicit Complete=True
-// condition. A Job that exceeded ActiveDeadlineSeconds or backoffLimit will
-// have a Failed condition instead and return false here.
-func (s JobStatus) Complete() bool {
-	for _, c := range s.Conditions {
-		if c.Type == "Complete" && c.Status == "True" {
-			return true
-		}
-	}
-	return false
-}
-
 // CreateJob POSTs a new Job. The body must already have all the operator-
-// supplied fields filled in (use FillJobTemplate to build it from a ConfigMap
+// supplied fields filled in (use loadJobTemplate to build it from a ConfigMap
 // template).
 func (c *Client) CreateJob(ctx context.Context, namespace string, job *Job) error {
 	if namespace == "" {
@@ -181,17 +169,16 @@ type Pod struct {
 
 // PodStatus is the (small) subset of v1.PodStatus we read.
 type PodStatus struct {
-	Phase                 string            `json:"phase,omitempty"`
-	Reason                string            `json:"reason,omitempty"`
-	Message               string            `json:"message,omitempty"`
-	Conditions            []PodCondition    `json:"conditions,omitempty"`
-	ContainerStatuses     []ContainerStatus `json:"containerStatuses,omitempty"`
-	InitContainerStatuses []ContainerStatus `json:"initContainerStatuses,omitempty"`
+	Phase             string            `json:"phase,omitempty"`
+	Reason            string            `json:"reason,omitempty"`
+	Message           string            `json:"message,omitempty"`
+	Conditions        []PodCondition    `json:"conditions,omitempty"`
+	ContainerStatuses []ContainerStatus `json:"containerStatuses,omitempty"`
 }
 
-// PodCondition is one entry from PodStatus.Conditions. The two we care about
-// are PodScheduled (status=False, reason=Unschedulable) and Initialized
-// (status=False), both signals of a Pod that never reached the agent.
+// PodCondition is one entry from PodStatus.Conditions. The one we care about
+// is PodScheduled (status=False, reason=Unschedulable), which signals a Pod
+// that never reached the agent.
 type PodCondition struct {
 	Type    string `json:"type"`
 	Status  string `json:"status"`
@@ -205,7 +192,6 @@ type PodCondition struct {
 type ContainerStatus struct {
 	Name  string         `json:"name,omitempty"`
 	State ContainerState `json:"state,omitempty"`
-	Ready bool           `json:"ready,omitempty"`
 }
 
 // ContainerState mirrors the upstream discriminated union: at most one of
@@ -272,8 +258,10 @@ func SafeJobName(prefix string, parts ...string) string {
 		}
 		name += "-" + clean
 	}
-	// Truncate but keep the trailing portion of the last part — it usually
-	// carries the run ID, which is what distinguishes one Job from the next.
+	// Truncate by keeping the leading bytes (name[:JobNameMaxLen]); the
+	// trailing portion — usually the run ID that distinguishes one Job from
+	// the next — is what falls off when the joined name overflows the
+	// 63-byte limit.
 	if len(name) > JobNameMaxLen {
 		name = name[:JobNameMaxLen]
 		name = strings.TrimRight(name, "-")
@@ -302,6 +290,6 @@ func dns1123(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-// ErrTemplateMissing is returned by FillJobTemplate when the operator-supplied
+// ErrTemplateMissing is returned by loadJobTemplate when the operator-supplied
 // template ConfigMap key does not contain the required structure.
 var ErrTemplateMissing = errors.New("k8s: job template missing required field")

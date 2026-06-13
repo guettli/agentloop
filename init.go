@@ -8,6 +8,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/loop"
 )
 
@@ -82,13 +83,14 @@ func initLoop(loopDir, dataDir, repoURL string) error {
 }
 
 func configYAML(repoURL, owner string) string {
-	return fmt.Sprintf(`repoURL: %s
+	return fmt.Sprintf(`%s
+repoURL: %s
 usernames:
   - %s
 exclusionLabels:
   - %s
 headBranch: main
-`, repoURL, owner, loop.SupervisorLabel)
+`, config.SchemaHeader, repoURL, owner, loop.SupervisorLabel)
 }
 
 func acpxConfig() string {
