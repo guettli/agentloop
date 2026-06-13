@@ -157,6 +157,26 @@ jobs:
 
       - uses: docker/setup-qemu-action@v3
 
+      # docker/setup-buildx-action bootstraps buildkit by having the Docker
+      # daemon pull moby/buildkit:buildx-stable-1 from Docker Hub. Cold pulls
+      # have been timing out (registry-1.docker.io "context deadline
+      # exceeded"), failing the whole workflow. Pre-pull with retries so the
+      # bootstrap finds the image cached locally. See #308.
+      - name: pre-pull buildkit image
+        run: |
+          set -euo pipefail
+          image="moby/buildkit:buildx-stable-1"
+          for attempt in 1 2 3 4 5; do
+            if docker pull "$image"; then
+              exit 0
+            fi
+            sleep_secs=$((attempt * 10))
+            echo "::warning::pull attempt $attempt for $image failed; sleeping ${sleep_secs}s"
+            sleep "$sleep_secs"
+          done
+          echo "::error::failed to pull $image after 5 attempts"
+          exit 1
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -212,6 +232,23 @@ jobs:
             echo "src=$name:latest"
             echo "dst=$name:$TAG"
           } >> "$GITHUB_OUTPUT"
+
+      # Same pre-pull as image-build: avoid transient Docker Hub timeouts
+      # while bootstrapping buildkit. See #308.
+      - name: pre-pull buildkit image
+        run: |
+          set -euo pipefail
+          image="moby/buildkit:buildx-stable-1"
+          for attempt in 1 2 3 4 5; do
+            if docker pull "$image"; then
+              exit 0
+            fi
+            sleep_secs=$((attempt * 10))
+            echo "::warning::pull attempt $attempt for $image failed; sleeping ${sleep_secs}s"
+            sleep "$sleep_secs"
+          done
+          echo "::error::failed to pull $image after 5 attempts"
+          exit 1
 
       - uses: docker/setup-buildx-action@v3
 
