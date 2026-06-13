@@ -1,12 +1,43 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/buildinfo"
 )
+
+// TestLogStartupBuildInfoEmitsOneLine pins the daemon's startup banner:
+// exactly one log line, prefixed so it is greppable, carrying the same string
+// the `version` subcommand prints.
+func TestLogStartupBuildInfoEmitsOneLine(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+
+	logStartupBuildInfo()
+
+	got := buf.String()
+	want := "agentloop daemon: build " + buildinfo.Get().String() + "\n"
+	if got != want {
+		t.Fatalf("startup log mismatch\n got: %q\nwant: %q", got, want)
+	}
+	if n := strings.Count(got, "\n"); n != 1 {
+		t.Fatalf("expected exactly one log line, got %d", n)
+	}
+}
 
 // TestWaitForLoopDirPopulatedReturnsImmediatelyWhenConfigPresent covers the
 // hot path: git-sync finished before the daemon got here, so the helper must
