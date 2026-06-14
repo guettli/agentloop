@@ -226,10 +226,10 @@ afford the gap between a node failure and the next reconcile tick — use
    instead of forking acpx into its own process tree. The worker Pod mounts
    the same loop-data volume the leader does and writes
    `run-XXXX/output.json` into it; the leader's next tick reads the result.
-3. Inherits the worker's `command:` and a few `AGENTLOOP_ISSUE_*` env vars
-   from the scheduler, but everything else (image, securityContext, envFrom,
-   volumes, imagePullSecrets, resource requests) comes verbatim from a
-   `ConfigMap` template you ship alongside the Deployment.
+3. Sets the worker's `command:` to `agentloop run-issue …` and injects a few
+   `AGENTLOOP_ISSUE_*` env vars, but everything else (image, securityContext,
+   envFrom, volumes, imagePullSecrets, resource requests) comes verbatim from
+   a `ConfigMap` template you ship alongside the Deployment.
 
 A ready-to-apply manifest lives in
 [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). Adjust the image
