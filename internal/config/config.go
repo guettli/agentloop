@@ -73,7 +73,7 @@ type Config struct {
 	RateLimitWindow time.Duration
 	RateLimitMax    int
 
-	// DefaultPrompts toggles whether the built-in plan/code/merge prompts are
+	// DefaultPrompts toggles whether the built-in plan/code prompts are
 	// merged into the loop when not overridden by a user file. Defaults to
 	// true. Set to false to require all prompts to come from prompts/*.md.
 	DefaultPrompts bool

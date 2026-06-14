@@ -1,8 +1,10 @@
 # AgentLoop Web UI v1 API
 
 The `v1` Web UI API is the contract that backs both the browser SPA and any
-external/programmatic client (CLI, automation, scrapers). Everything below
-sits under `/api/v1`; older HTML routes were removed in [#255][1].
+external/programmatic client (CLI, automation, scrapers). The contract below
+lives under `/api/v1`, alongside the related WebAuthn auth routes under
+`/auth` (documented in the Authentication section); older HTML routes were
+removed in [#255][1].
 
 ## Where the contract lives
 
