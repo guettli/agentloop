@@ -40,6 +40,11 @@ loop/REPO-NAME/config.yaml:
 - Configures the repo URL (like https://github.com/guettli/agentloop)
 - Configures a global issue selector. Required: Usernames, otherwise everybody could give
   instructions to agents by creating issues!
+- `botUsernames` (list of strings, optional, default empty). A second allowlist
+  for trusted forge CI bots (e.g. `forgejo-actions`, `github-actions[bot]`)
+  whose issues/comments agentloop should act on. Kept separate from `usernames`
+  so a bot cannot be confused with a human author; the two lists must not
+  overlap. See the issue-selector section below.
 - Global issue exclusion Labels. For example NeedSupervisor
 - Name of head-branch. Defaults to "main".
 - Per-issue rate-limit ceiling. `rateLimitWindow` (Go duration, default `1h`) and
@@ -58,6 +63,15 @@ loop/REPO-NAME/config.yaml:
   when no agent has been started across this loop for at least the window, a
   brief notification fans out through `supervisorNotifyURLs`. On by default;
   set to `0` to disable. See "Idle alert (pushme)" below.
+- `stuckAlertWindow` (Go duration, default `30m`). The stuck-loop warning:
+  when input issues are waiting but no agent has started for at least the
+  window (an unexplained zero-starts condition), a notification fans out
+  through `supervisorNotifyURLs`. On by default; set to `0` to disable.
+- `webhookSecret` / `webhookSecretEnv` (string, optional, mutually exclusive).
+  Authenticates `POST /webhooks/<loop>` on the daemon's Web UI. `webhookSecret`
+  holds the value inline (≥ 16 chars); `webhookSecretEnv` names an env var to
+  resolve it from at load time so the secret stays out of git. See "Webhooks"
+  below.
 - `workerImage` (string, optional, Kubernetes only). Overrides the per-issue
   worker Pod image for this loop instead of the cluster-wide job-template image.
   See "Per-repo worker environments" in `KUBERNETES.md`.
@@ -109,7 +123,8 @@ loop/REPO-NAME/prompts/some-name.md:
   - OutputLabel: set when the agent finished successfully (e.g. `loop/plan-done`).
 - An issue carries at most ONE `loop/*` label at a time — that single label is the issue's state.
   Transitions are moves (see "Label state machine" below).
-- By default only open issues are selected. Can be overwritten.
+- `openOnly` (front-matter, bool, default `true`) selects only open issues. Set to `false` to
+  also include closed issues.
 - Concurrency level can be defined. By default 1. This is **per prompt**: the maximum number of
   agents triggered by this prompt that may run at once. It is enforced by counting the issues
   currently in this prompt's InProcessLabel. Example: planning prompts (which create no PRs) can
@@ -139,6 +154,9 @@ loop/REPO-NAME/prompts/some-name.md:
   the diagnostic comment names "repeatedly timed out" instead of a generic "agent failed". The
   per-prompt `timeout` value also flows into the worker Job's `activeDeadlineSeconds`, so raising
   `timeout` on a heavy prompt actually buys the agent more wall-clock time. See issue #298.
+- `maxPRFeedback` (front-matter, integer, default `3`) caps how many times the same acpx session
+  may be resumed to forward new PR review comments posted by an allowlisted user while the issue is
+  in the `OutputLabel` state. Set to `0` to disable PR-feedback forwarding entirely.
 - `ciGateLabel` (front-matter, optional `loop/*` label) holds a successful agent run pending CI on
   the PR it opened instead of advancing it to `OutputLabel`. See "CI gate" below.
 - `maxCIFixes` (front-matter, integer) caps how many times the same acpx session may be resumed

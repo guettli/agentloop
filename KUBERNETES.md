@@ -7,28 +7,53 @@ Any Kubernetes distribution can host it: this guide uses
 a single VM, but the same manifests work on GKE, AKS, EKS, Syself, OpenShift,
 k0s, kind/minikube — anything that speaks the Kubernetes API.
 
-## Pick the right workload type: `Deployment`, not `CronJob`
+## The deployment model
 
-agentloop runs as a long-lived process. The leader uses a Lease-based leader
-election so multiple replicas can run safely, and each "tick" dispatches the
-per-issue agents as their own short-lived `batch/v1.Jobs`. A `CronJob` is the
-wrong shape because the leader needs to stay up between ticks (it owns the
-Lease, serves webhooks, and holds the in-memory tick channel).
+agentloop runs as a long-lived `Deployment`, and every per-issue agent run is
+dispatched as its own short-lived `batch/v1.Job` ("worker Pod"). This holds for
+both entrypoints — there is no in-process agent mode:
 
-Use a long-lived `Deployment` Pod instead: the Pod stays up between ticks, and
-the per-issue worker Pods (created by `agentloop`'s built-in
-`JobDispatcher`) inherit the right environment from the worker template
-ConfigMap.
+- **`agentloop daemon`** — a single active Pod. It dispatches worker Jobs, and
+  it also serves the read-only Web UI and receives forge webhooks (so a labelled
+  issue picks up an agent within seconds). It has no leader election, so **do not
+  scale it beyond one replica**. This is the simplest setup.
+- **`agentloop scheduler`** — the highly available variant. Two or more replicas
+  join a Lease-based leader election (`coordination.k8s.io/v1`); only the leader
+  ticks, the rest idle until it is replaced. It does **not** receive webhooks
+  today (see "Webhooks" below). Use it when you cannot afford the gap between a
+  node failure and the next reconcile tick.
+
+A `CronJob` is the wrong shape for either: the process needs to stay up between
+ticks (it owns the Lease, serves webhooks, and holds the in-memory tick
+channel).
+
+Because agents run in separate worker Pods, the deployment needs three things a
+bare process did not:
+
+- **RBAC** — a `ServiceAccount` + `Role` + `RoleBinding` granting
+  `create/list/watch/delete` on `batch/jobs`, `get/list/watch` on `pods`,
+  `pods/log` and `configmaps`, plus `leases` for `scheduler`.
+- **A worker PodSpec `ConfigMap`** (`agentloop-job-template` by default) — the
+  template every worker Job is built from. The dispatcher overlays
+  `container[0].command` with `agentloop run-issue …` and a few
+  `AGENTLOOP_ISSUE_*` env vars; everything else (image, securityContext,
+  envFrom, volumes, resources) is passed through verbatim.
+- **A shared `loop-data` PVC** mounted by both the leader Pod and every worker
+  Pod. Use `ReadWriteMany` for `scheduler` or any multi-node cluster;
+  `ReadWriteOnce` works only when the leader and all worker Pods are guaranteed
+  to land on one node (e.g. single-node k3s).
 
 ## What you need
 
-| Object                  | Purpose                                                                   |
+| Object | Purpose |
 |---|---|
-| Container image         | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
-| `PersistentVolumeClaim` | Backs `<loop-data>/` so per-issue meta, locks and the rate-limit state survive restarts (see README "Loop"). |
-| `Secret`                | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
-| `git-sync` sidecar      | Pulls your deployment repo so the Pod sees the `loop/` config tree at a mounted path. `loop/` is meant to be git-tracked, so git-sync is the intended way to deliver it. |
-| `Deployment`            | One replica running the tick loop. **Do not scale beyond 1**: the global lock is filesystem-local, and `ReadWriteOnce` volumes can only mount to one Pod anyway. |
+| Container image | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
+| `ServiceAccount` + `Role` + `RoleBinding` | Let the process create worker Jobs, read their Pods/logs, read the job-template ConfigMap, and (for `scheduler`) hold the leader Lease. |
+| `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
+| `loop-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
+| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
+| The loop config tree | The `loop/` directory, delivered either as a `ConfigMap` (as the shipped manifest does) or by a `git-sync` sidecar pulling your deployment repo. |
+| `Deployment` | `agentloop daemon` (1 replica) or `agentloop scheduler` (2+ replicas with leader election). |
 
 ## Building the image
 
@@ -53,134 +78,84 @@ signs in with its own credentials, stored under `$HOME` on the PVC — see
 "Agent authentication" below for where they live, how to inspect the active
 account, and how to re-authenticate.
 
-## Manifests (k3s example)
+## The manifest
 
-The manifests below use the `agentloop` namespace and assume `loop/` is
-checked out from a git repository by a `git-sync` sidecar. Adjust paths and
-image references for your environment.
+A ready-to-apply, end-to-end manifest lives at
+[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). It is the single
+source of truth for a working deployment and bundles everything from "What you
+need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, a
+`ReadWriteMany` `loop-data` PVC, the `agentloop-job-template` worker PodSpec
+`ConfigMap`, the `Deployment` and a `PodDisruptionBudget`.
+
+As shipped it runs `agentloop scheduler` with two replicas (one leader, one
+warm standby) and expects the loop config in a `ConfigMap` named
+`agentloop-loop`. To use it, adjust:
+
+- the image reference (if you build your own),
+- the `agentloop-loop` ConfigMap (or swap it for a `git-sync` sidecar — see
+  below),
+- the `storageClassName` on the PVC (pick an RWX-capable class), and
+- the tokens in the `Secret`.
+
+Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
+
+### Running the single-Pod daemon instead
+
+For the simplest setup — and to get webhook-driven responsiveness and the Web
+UI — run `agentloop daemon` instead of `scheduler`. Starting from
+`contrib/k8s/agentloop.yaml`, change the `Deployment` only:
+
+- set `replicas: 1` (daemon has no leader election),
+- set the container `command:` to `["agentloop", "daemon"]` and drop the
+  `--lease-name` flag,
+- you may drop the `PodDisruptionBudget` (it guards leader handoff, which
+  daemon does not do).
+
+Everything else — the RBAC, the `agentloop-job-template` ConfigMap, the
+`loop-data` PVC — is still required, because daemon dispatches worker Jobs
+exactly the way scheduler does. On a single-node cluster you can also relax the
+PVC to `ReadWriteOnce` (see "The deployment model").
+
+### Delivering the loop config
+
+The shipped manifest mounts `loop/` from a `ConfigMap` (`agentloop-loop`). The
+alternative is a `git-sync` sidecar that pulls your deployment repo so the Pod
+sees the tree at a mounted path — `loop/` is meant to be git-tracked, so this
+keeps it in version control:
 
 ```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: agentloop
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: loop-data
-  namespace: agentloop
-spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests:
-      storage: 10Gi
-  # k3s ships with the local-path provisioner as the default StorageClass.
-  # On GKE/AKS/EKS/Syself omit storageClassName to use the cluster default,
-  # or name your preferred class explicitly.
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: agentloop-secrets
-  namespace: agentloop
-type: Opaque
-stringData:
-  GITHUB_TOKEN: "ghp_replace_me"
-  # For Codeberg / Forgejo repos:
-  # GITEA_TOKEN: "your_codeberg_token"
-  # Add other forge tokens as needed. The agent CLI's own credentials are
-  # NOT stored here — they live on the loop-data PVC under $HOME
-  # (see "Agent authentication" below).
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: agentloop
-  namespace: agentloop
-spec:
-  replicas: 1                     # never scale up: the global lock is local.
-  strategy:
-    type: Recreate                # ReadWriteOnce volume → no rolling updates.
-  selector:
-    matchLabels:
-      app: agentloop
-  template:
-    metadata:
-      labels:
-        app: agentloop
-    spec:
-      securityContext:
-        runAsUser: 1000
-        fsGroup: 1000
-      containers:
-        - name: agentloop
-          image: ghcr.io/guettli/agentloop:latest
-          envFrom:
-            - secretRef:
-                name: agentloop-secrets
-          env:
-            - name: HOME
-              value: /home/agentloop
-            - name: XDG_CACHE_HOME
-              value: /data
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              set -e
-              # Wait for git-sync's initial clone before the first tick,
-              # otherwise the first cycle no-ops and real work waits one
-              # full sleep interval.
-              until [ -e /loop/current ]; do sleep 1; done
-              while true; do
-                agentloop --loop-dir /loop --loop-data /data/agentloop || true
-                sleep 300                # 5-minute tick
-              done
-          volumeMounts:
-            - name: loop
-              mountPath: /loop
-              readOnly: true
-            - name: data
-              mountPath: /data
-            - name: home
-              mountPath: /home/agentloop
-        - name: git-sync
-          image: registry.k8s.io/git-sync/git-sync:v4.3.0
-          args:
-            - --repo=https://github.com/your-org/your-loop-config
-            - --root=/loop
-            - --period=60s
-            - --link=current
-          volumeMounts:
-            - name: loop
-              mountPath: /loop
-      volumes:
-        - name: loop
-          emptyDir: {}
-        - name: data
-          persistentVolumeClaim:
-            claimName: loop-data
-        - name: home
-          emptyDir: {}              # not durable across restarts — see note below
+- name: git-sync
+  image: registry.k8s.io/git-sync/git-sync:v4.3.0
+  args:
+    - --repo=https://github.com/your-org/your-loop-config
+    - --root=/loop
+    - --period=60s
+    - --link=current
+  volumeMounts:
+    - name: loop
+      mountPath: /loop
 ```
 
-Two things to know about this manifest:
+With a sidecar, point the leader's and the worker template's `loop` mount at
+the synced path. `agentloop daemon` already waits for `/loop/current` to appear
+before its first tick.
 
-- **`HOME` and the acpx session store.** acpx keeps its persistent sessions
-  under `~/.acpx/sessions/` (see README "Session"), and the agent CLI keeps
-  its login credentials under `~/.claude/` (or the equivalent for other
-  agents — see "Agent authentication" below). The example above puts `HOME`
-  on an `emptyDir`, which means **both sessions and the agent login are
-  lost** when the Pod restarts — fine for evaluation, **not** for production.
-  For production, back `home` with its own `PersistentVolumeClaim` (or carve
-  a `subPath` out of the `loop-data` PVC) so a crashed agent can be resumed
-  from its real session in the next tick and so the agent login persists
-  across rollouts.
-- **`loop/` from `git-sync`.** The `git-sync` sidecar pulls your deployment
-  repo every minute; agentloop reads the rendered tree at `/loop`. `loop/` is
-  meant to be git-tracked, so git-sync is the intended way to deliver it.
+### `HOME` and persistence
+
+The shipped manifest puts `home` on an `emptyDir`, which means both the acpx
+session store (`~/.acpx/sessions/`, see README "Session") and the agent CLI's
+login (`~/.claude/`, or the equivalent for other agents) are **lost when the
+Pod restarts** — fine for evaluation, **not** for production. For production,
+back `home` with its own `PersistentVolumeClaim` (or carve a `subPath` out of
+the `loop-data` PVC) so a crashed agent resumes from its real session and the
+agent login survives rollouts. See "Agent authentication" below for the full
+model.
 
 ## Quickstart on k3s
+
+k3s is a one-command single-node cluster, handy for evaluation. Its default
+`local-path` StorageClass is `ReadWriteOnce`, which is fine here because every
+Pod lands on the one node.
 
 ```bash
 # 1. Install k3s on a Linux VM. Its kubeconfig is written to
@@ -194,9 +169,13 @@ chmod 600 ~/.kube/agentloop.yaml
 sed -i 's#https://127.0.0.1:6443#https://<vm>:6443#' ~/.kube/agentloop.yaml
 export KUBECONFIG=~/.kube/agentloop.yaml
 
-# 3. Edit the Secret in the manifest above, then apply it. k3s pulls
-#    ghcr.io/guettli/agentloop:latest from the registry automatically.
-kubectl apply -f agentloop.yaml
+# 3. Edit contrib/k8s/agentloop.yaml: set the Secret tokens and the
+#    agentloop-loop ConfigMap, and — for single-node k3s — switch the
+#    Deployment to the single-Pod daemon (replicas: 1, command agentloop
+#    daemon; see "Running the single-Pod daemon instead") and relax the PVC to
+#    accessModes: [ReadWriteOnce] with no storageClassName (local-path). k3s
+#    pulls ghcr.io/guettli/agentloop:latest from the registry automatically.
+kubectl apply -f contrib/k8s/agentloop.yaml
 
 # 4. Watch the tick log.
 kubectl -n agentloop logs -f deploy/agentloop
@@ -212,48 +191,25 @@ docker save agentloop:dev | sudo k3s ctr images import -
 
 You should see one tick-summary line per cycle (see README "Tick summary").
 
-## Highly available (multi-replica) mode
+## Worker Jobs
 
-The single-replica Deployment above is the simplest configuration: one Pod
-runs both the tick loop and every agent process. For HA — where you cannot
-afford the gap between a node failure and the next reconcile tick — use
-`agentloop scheduler` instead. It:
-
-1. Joins a Lease-based leader election with its peer replicas
-   (`coordination.k8s.io/v1.Lease`, named `agentloop` by default). Only the
-   leader ticks; followers idle until the leader's Pod is replaced.
-2. Dispatches each per-issue agent run as a `batch/v1.Job` ("worker Pod"),
-   instead of forking acpx into its own process tree. The worker Pod mounts
-   the same loop-data volume the leader does and writes
-   `run-XXXX/output.json` into it; the leader's next tick reads the result.
-3. Sets the worker's `command:` to `agentloop run-issue …` and injects a few
-   `AGENTLOOP_ISSUE_*` env vars, but everything else (image, securityContext,
-   envFrom, volumes, imagePullSecrets, resource requests) comes verbatim from
-   a `ConfigMap` template you ship alongside the Deployment.
-
-A ready-to-apply manifest lives in
-[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). Adjust the image
-reference, the loop ConfigMap, the StorageClass on the PVC and the tokens in
-the Secret, then `kubectl apply -f`.
-
-### What you need that the single-replica setup did not
-
-| Object | Why |
-|---|---|
-| `Role` + `RoleBinding` | The scheduler talks to the API server (Leases, Jobs, ConfigMaps). |
-| `Lease` (created lazily) | Mutual exclusion across replicas; the leader holds the Lease. |
-| `agentloop-job-template` `ConfigMap` | PodSpec used for every worker Job. |
-| **RWX** `loop-data` PVC | Shared between scheduler replicas and every worker Job. RWO works only for the single-replica setup. |
-| `PodDisruptionBudget(minAvailable: 1)` | Keep at least one candidate during voluntary disruptions. |
-| `Secret` (`kubernetes.io/dockerconfigjson`), optional | Required only when the worker image is on a private registry — see "Private worker images" below. |
+Every per-issue agent run — under `daemon` or `scheduler` — is a `batch/v1.Job`
+("worker Pod"). The leader dispatches the Job, the worker mounts the same
+`loop-data` volume the leader does and writes `run-XXXX/output.json` into it,
+and the leader's next tick reads the result. The Job is built from the
+`agentloop-job-template` ConfigMap: the dispatcher overlays
+`container[0].command` with `agentloop run-issue …` and injects a few
+`AGENTLOOP_ISSUE_*` env vars, while everything else (image, securityContext,
+envFrom, volumes, imagePullSecrets, resource requests) is passed through
+verbatim.
 
 ### Worker image
 
 The worker image (`containers[0].image` in the `agentloop-job-template`
 ConfigMap) must already contain the agent CLIs the run launches: `acpx`
 (pinned by `pnpm-lock.yaml`) and whichever agent CLI `acpx` runs (Claude,
-Codex, Gemini, …). The scheduler forks them inside the worker Pod, so they
-need to be on its `PATH`.
+Codex, Gemini, …). The worker container runs `agentloop run-issue`, which forks
+those CLIs inside the worker Pod, so they need to be on its `PATH`.
 
 The `agentloop` binary itself does **not** need to be baked into the worker
 image. The PodSpec template ships an `inject-agentloop` init-container that
@@ -279,7 +235,7 @@ The leader does not pass tokens through Job env or args (anyone with
 the same `Secret` via `envFrom`:
 
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
-  referenced from the scheduler Deployment **and** from the worker PodSpec
+  referenced from the leader Deployment **and** from the worker PodSpec
   template. Rotating is one `kubectl apply`.
 * Agent CLI credentials (Claude/Codex/Gemini config) — these live under
   `$HOME` on the shared `loop-data` PVC, not in a `Secret`. The worker
@@ -350,12 +306,13 @@ The ready-to-apply manifest at
 [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) carries both
 attach points as commented-out fields; uncomment the one you want.
 
-### Operational notes for HA mode
+### Worker operations
 
-* **Replicas.** The recommended setup runs two replicas: a leader and a
-  warm standby. The Lease's `LeaseDuration` (30 s by default) bounds how
-  long the cluster can be without a leader after a node loss. Tune via
-  `--lease-name` if you run multiple agentloop instances in one namespace.
+* **Replicas.** `daemon` runs a single Pod (no leader election — do not scale
+  it past one). `scheduler` runs two or more: a leader and warm standbys. The
+  Lease's `LeaseDuration` (30 s by default) bounds how long the cluster can be
+  without a leader after a node loss. Tune via `--lease-name` if you run
+  multiple agentloop instances in one namespace.
 * **Worker concurrency.** The leader still enforces every prompt's
   `concurrency:` ceiling, just by counting Jobs labelled
   `agentloop.io/loop=<name>` rather than by counting processes on a host.
@@ -367,8 +324,7 @@ attach points as commented-out fields; uncomment the one you want.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
-* **PVC backups.** Same as the single-replica setup — back up `loop-data/`
-  as you would any stateful volume.
+* **PVC backups.** Back up `loop-data/` as you would any stateful volume.
 
 ### Troubleshooting workers
 
@@ -399,8 +355,8 @@ three that bite most often:
   resolves to an empty `emptyDir` instead of the volume holding those
   credentials, the agent starts cleanly but acts as an anonymous user. Make
   sure the worker PodSpec template sets `HOME` to the mount path of the
-  volume that carries the agent config, the same way the single-replica
-  Deployment does (see "Auth handover" above). The "Inspecting which account
+  volume that carries the agent config, the same way the leader Pod does
+  (see "Auth handover" above). The "Inspecting which account
   is logged in" one-liner under "Agent authentication" below confirms which
   account the leader (and therefore every worker) is using.
 
@@ -423,15 +379,16 @@ front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
 
-## Webhooks in scheduler mode
+## Webhooks
 
 Forge webhooks (README "Webhooks") wake the tick loop on the `daemon`
-sub-command, which owns the HTTP server. The `scheduler` sub-command used in
-this Kubernetes setup does *not* receive webhooks today — only the
-leader-elected Pod owns the on-disk state, so a Service routing webhooks to
-any replica is not currently safe. Until that is wired, drop the default
-`--interval=1h` back down to `--interval=5m` if you need the historical
-"tick every 5 minutes" responsiveness in-cluster.
+sub-command, which owns the HTTP server — this is the main reason to prefer
+`daemon` when you do not need multi-replica failover. The `scheduler`
+sub-command does *not* receive webhooks today: only the leader-elected Pod owns
+the on-disk state, so a Service routing webhooks to any replica is not
+currently safe. Until that is wired, drop the default `--interval=1h` back down
+to `--interval=5m` on `scheduler` if you need the historical "tick every 5
+minutes" responsiveness in-cluster.
 
 ## Auto-deploy with keel
 
@@ -451,9 +408,12 @@ metadata:
 ```
 
 keel polls GHCR from inside the cluster, so no CI credentials need to leave
-the cluster. It honours the Deployment's update strategy, so `Recreate`
-(required because `loop-data` is `ReadWriteOnce`) keeps the old Pod from
-holding the PVC while the new one starts.
+the cluster. It honours the Deployment's update strategy. The shipped
+`scheduler` manifest uses `RollingUpdate` with `maxUnavailable: 0` on a
+`ReadWriteMany` PVC, so a new leader is ready before the old one steps down.
+A single-node `daemon` setup on a `ReadWriteOnce` PVC must instead use
+`strategy: Recreate`, so the old Pod releases the PVC before the new one
+starts.
 
 Docs-only pushes (changes confined to `*.md` / `LICENSE`) still get a
 monotonic `vX.Y.Z` tag, but the workflow retags the existing `:latest`
@@ -617,9 +577,10 @@ every run and never writes credential state to disk.
 
 ## Operational notes
 
-- **Replicas.** Each replica joins a Lease-based leader election, so it is
-  safe to scale beyond one. Only the leader runs ticks; non-leaders idle
-  waiting for the Lease.
+- **Replicas.** `daemon` must stay at one replica (no leader election).
+  `scheduler` replicas each join a Lease-based leader election, so it is safe to
+  scale beyond one; only the leader runs ticks, non-leaders idle waiting for the
+  Lease.
 - **Forge token lifecycle.** Rotate the token by updating the `Secret`; the
   next tick picks it up. The per-clone git credential helper resolves the
   token at push time (see README "Clone lifecycle"), so no clone needs to be
