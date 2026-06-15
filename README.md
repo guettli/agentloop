@@ -1147,6 +1147,9 @@ token additionally needs push scope (`repo` / `write_repository` / equivalent); 
 enough for prompts that only plan or comment. A user-written merge-style prompt that rebases and
 force-pushes the PR branch needs the same push scope.
 
+For manual issue-tracker interaction from the shell, install the `forge` CLI with
+`go install github.com/git-pkgs/forge/cmd/forge@latest`.
+
 The **agent** (the one named in `acpx-config`) authenticates with its own credentials, stored by
 the agent CLI under the invoking user's `$HOME` (the exact path depends on the agent — Claude keeps
 an OAuth token at `$HOME/.claude/.credentials.json` that it refreshes in place). agentloop does not
