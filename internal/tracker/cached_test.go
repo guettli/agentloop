@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -33,6 +34,9 @@ type countingTracker struct {
 	listIssueCommentsHit int32
 	prComments           []forges.Comment
 	listPRCommentsHit    int32
+
+	ensureLabelCalls int32
+	ensureLabelErr   error
 }
 
 func newCountingTracker() *countingTracker {
@@ -76,7 +80,10 @@ func (c *countingTracker) SetLabels(_ context.Context, _ int, _ []string) error 
 }
 
 // Remaining Tracker methods are no-ops/empty for these tests.
-func (c *countingTracker) EnsureLabel(context.Context, string, string) error  { return nil }
+func (c *countingTracker) EnsureLabel(context.Context, string, string) error {
+	atomic.AddInt32(&c.ensureLabelCalls, 1)
+	return c.ensureLabelErr
+}
 func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
 func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { return nil }
 func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comment, error) {
@@ -401,5 +408,97 @@ func TestCachedListPRCommentsUnpopulatedDoesGetThenCaches(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.listPRCommentsHit); n != 1 {
 		t.Fatalf("only first call should GET; forge calls=%d, want 1", n)
+	}
+}
+
+// TestCachedEnsureLabelDedupedWithinBackstop is the regression guard for issue
+// #422: the loop's per-tick ensureLabels pass calls EnsureLabel once per
+// label, every tick. On a busy webhook-driven daemon that can exhaust the
+// GitHub 5000/hr primary rate limit on label-ensuring alone. The CachedClient
+// must forward the first call but serve later calls (with the same name +
+// description) from an in-memory cache until labelEnsureBackstop elapses.
+func TestCachedEnsureLabelDedupedWithinBackstop(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	// First call forwards.
+	if err := c.EnsureLabel(context.Background(), "loop/code", "code prompt input"); err != nil {
+		t.Fatalf("first EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	// A bunch of follow-up calls (simulating the per-tick pass on later ticks)
+	// must be served from the cache, with zero additional forwards.
+	for i := 0; i < 5; i++ {
+		if err := c.EnsureLabel(context.Background(), "loop/code", "code prompt input"); err != nil {
+			t.Fatalf("repeat EnsureLabel[%d]: %v", i, err)
+		}
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 1 {
+		t.Fatalf("subsequent calls within the backstop must not forward; calls=%d, want 1", n)
+	}
+	// A different label still forwards (the cache is per-name).
+	if err := c.EnsureLabel(context.Background(), "loop/code-in-process", "in-process marker"); err != nil {
+		t.Fatalf("other EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 2 {
+		t.Fatalf("new label must forward; calls=%d, want 2", n)
+	}
+	// A description drift on an already-ensured name forwards again so the
+	// underlying Update path can correct the description.
+	if err := c.EnsureLabel(context.Background(), "loop/code", "code prompt input — updated"); err != nil {
+		t.Fatalf("description-drift EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 3 {
+		t.Fatalf("description drift must forward; calls=%d, want 3", n)
+	}
+}
+
+// TestCachedEnsureLabelReforwardsAfterBackstop verifies the long-interval
+// backstop: a label deleted out of band gets re-ensured once the
+// labelEnsureBackstop has elapsed, rather than only on daemon restart.
+func TestCachedEnsureLabelReforwardsAfterBackstop(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	if err := c.EnsureLabel(context.Background(), "loop/code", "x"); err != nil {
+		t.Fatalf("first EnsureLabel: %v", err)
+	}
+	// Within the backstop: still cached.
+	c.now = func() time.Time { return base.Add(labelEnsureBackstop - time.Second) }
+	if err := c.EnsureLabel(context.Background(), "loop/code", "x"); err != nil {
+		t.Fatalf("within-backstop EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 1 {
+		t.Fatalf("within-backstop call must not forward; calls=%d, want 1", n)
+	}
+	// Past the backstop: re-forward.
+	c.now = func() time.Time { return base.Add(labelEnsureBackstop + time.Second) }
+	if err := c.EnsureLabel(context.Background(), "loop/code", "x"); err != nil {
+		t.Fatalf("post-backstop EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 2 {
+		t.Fatalf("post-backstop call must forward; calls=%d, want 2", n)
+	}
+}
+
+// TestCachedEnsureLabelDoesNotCacheFailures verifies that a forwarded call
+// that errors does not get stamped, so the next tick retries instead of
+// silently masking a transient failure.
+func TestCachedEnsureLabelDoesNotCacheFailures(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.ensureLabelErr = forges.ErrNotFound
+	if err := c.EnsureLabel(context.Background(), "loop/code", "x"); err == nil {
+		t.Fatal("EnsureLabel: want error from under, got nil")
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	// Failure must not stamp the cache: the next call retries.
+	under.ensureLabelErr = nil
+	if err := c.EnsureLabel(context.Background(), "loop/code", "x"); err != nil {
+		t.Fatalf("retry EnsureLabel: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 2 {
+		t.Fatalf("retry after failure must forward; calls=%d, want 2", n)
 	}
 }
