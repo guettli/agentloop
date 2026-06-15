@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -29,11 +30,32 @@ import (
 type CachedClient struct {
 	under  Tracker
 	mirror *forgemirror.Mirror
+
+	// labelEnsured records the time each (name, description) pair was last
+	// successfully forwarded to the underlying client, so a busy daemon does not
+	// re-issue the per-label GET on every tick (issue #422). The TTL is
+	// labelEnsureBackstop; on expiry the next call forwards and re-stamps.
+	labelMu      sync.Mutex
+	labelEnsured map[string]time.Time
+	// now is the clock used by the label-ensure cache; tests override it to
+	// drive the backstop without sleeping. Defaults to time.Now.
+	now func() time.Time
 }
+
+// labelEnsureBackstop bounds how long a successfully-ensured label is served
+// from the in-memory cache before the underlying client is consulted again.
+// Labels are effectively constant at runtime, but a label deleted out of band
+// must be recreated within this window rather than only on daemon restart.
+const labelEnsureBackstop = time.Hour
 
 // NewCachedClient wraps under with mirror.
 func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
-	return &CachedClient{under: under, mirror: mirror}
+	return &CachedClient{
+		under:        under,
+		mirror:       mirror,
+		labelEnsured: map[string]time.Time{},
+		now:          time.Now,
+	}
 }
 
 var (
@@ -243,8 +265,30 @@ func (c *CachedClient) ListIssueLabelEvents(ctx context.Context, number int) ([]
 
 // ---- writes (forward + write-through + MarkDirty) -------------------------
 
+// EnsureLabel forwards to the underlying client on the first call (per
+// process) for a given (name, description) pair, then serves later calls from
+// an in-memory cache for labelEnsureBackstop. The loop's per-tick
+// ensureLabels pass would otherwise burn ~12 GETs/tick on labels that
+// effectively never change, and a webhook-driven busy tick rate can exhaust
+// the GitHub 5000/hr primary rate limit on label-ensuring alone (issue #422).
+// Keying on the description ensures a code change that updates a label's text
+// is picked up immediately, not after the backstop expires.
 func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string) error {
-	return c.under.EnsureLabel(ctx, name, description) // labels are repo-level, not mirrored
+	key := name + "\x00" + description
+	c.labelMu.Lock()
+	last, ok := c.labelEnsured[key]
+	fresh := ok && c.now().Sub(last) < labelEnsureBackstop
+	c.labelMu.Unlock()
+	if fresh {
+		return nil
+	}
+	if err := c.under.EnsureLabel(ctx, name, description); err != nil {
+		return err
+	}
+	c.labelMu.Lock()
+	c.labelEnsured[key] = c.now()
+	c.labelMu.Unlock()
+	return nil
 }
 
 func (c *CachedClient) SetLabels(ctx context.Context, number int, labels []string) error {
