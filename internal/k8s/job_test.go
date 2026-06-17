@@ -609,6 +609,72 @@ func TestJobDispatcherAdoptSkipsUnparseableIssueLabel(t *testing.T) {
 	}
 }
 
+func TestJobDispatcherCleanupDeletesJob(t *testing.T) {
+	// Cleanup must issue a DELETE for the worker Job named in info.Match so
+	// a finished (Failed or Complete) Job is removed from kubectl right
+	// away, not after the full ttlSecondsAfterFinished window (issue #430).
+	var gotMethod, gotPath string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.RequestURI()
+		w.WriteHeader(http.StatusOK)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	if err := d.Cleanup(context.Background(), lock.Info{Match: "agentloop-acme-issue-7-run-X"}); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if gotMethod != http.MethodDelete {
+		t.Errorf("method = %q, want DELETE", gotMethod)
+	}
+	if !strings.Contains(gotPath, "/agentloop-acme-issue-7-run-X") {
+		t.Errorf("path %q missing the Job name", gotPath)
+	}
+	// Background propagation makes the API server tear down the Pod alongside
+	// the Job — otherwise the Pod would linger as orphaned (issue #430).
+	if !strings.Contains(gotPath, "propagationPolicy=Background") {
+		t.Errorf("path %q missing propagationPolicy=Background", gotPath)
+	}
+}
+
+func TestJobDispatcherCleanupEmptyMatchIsNoop(t *testing.T) {
+	// An empty info.Match means the runner never recorded a worker name
+	// (lockfile was never written, or already cleared) — Cleanup must
+	// not even contact the API server, let alone return an error.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("Cleanup with empty Match should not call the API server: %s %s", r.Method, r.URL.Path)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	if err := d.Cleanup(context.Background(), lock.Info{}); err != nil {
+		t.Fatalf("Cleanup(empty) = %v, want nil", err)
+	}
+}
+
+func TestJobDispatcherCleanupMissingJobIsNotError(t *testing.T) {
+	// A Job that has already been GC'd by the TTL controller (or by a
+	// previous finishOne pass after a leader rollover) returns NotFound;
+	// Cleanup must swallow that so the runner's best-effort log line is
+	// not spammed with benign 404s.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		writeAPIError(w, http.StatusNotFound, "NotFound", "gone")
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	if err := d.Cleanup(context.Background(), lock.Info{Match: "already-gone"}); err != nil {
+		t.Fatalf("Cleanup of a missing Job should not surface an error, got %v", err)
+	}
+}
+
 func TestJobDispatcherAdoptListErrorPropagates(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {

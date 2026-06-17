@@ -47,6 +47,11 @@ func (localTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFail
 // dispatcher.
 func (localTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
 
+// Cleanup is a no-op: the detached-subprocess model has no external resource
+// (like a Kubernetes Job) to delete after a run finishes — the per-issue lock
+// release already removes the only state the runner cares about.
+func (localTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
+
 // startDetached launches acpx via Setsid so it survives the parent test
 // goroutine and the per-issue lock's /proc-based liveness probing has a real
 // detached process to observe. It mirrors the runtime behaviour the deleted

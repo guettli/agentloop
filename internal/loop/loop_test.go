@@ -4303,21 +4303,27 @@ func TestFinishOneBaselinesIssueFeedbackLastID(t *testing.T) {
 // are no subprocesses to clean up and the failure can be triggered without a
 // stub binary.
 type infraTestDispatcher struct {
-	sf    agent.StartFailure
-	infra bool
+	sf      agent.StartFailure
+	infra   bool
+	cleaned []lock.Info // captured Cleanup calls (for issue #430 assertions)
 }
 
-func (infraTestDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
+func (*infraTestDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
 	return lock.Info{}, fmt.Errorf("infraTestDispatcher.Start should not be called")
 }
 
-func (infraTestDispatcher) Live(lock.Info) bool { return false }
+func (*infraTestDispatcher) Live(lock.Info) bool { return false }
 
-func (d infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+func (d *infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
 	return d.sf, d.infra, nil
 }
 
-func (infraTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+func (*infraTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+
+func (d *infraTestDispatcher) Cleanup(_ context.Context, info lock.Info) error {
+	d.cleaned = append(d.cleaned, info)
+	return nil
+}
 
 // stageInfraFailure prepares the issue's per-issue state to mimic a worker
 // Pod that never produced output.json: a stale lock and a created run dir
@@ -4350,7 +4356,7 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Dispatcher = infraTestDispatcher{
+	r.Dispatcher = &infraTestDispatcher{
 		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off pulling image"},
 		infra: true,
 	}
@@ -4397,6 +4403,38 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	}
 }
 
+// TestRunFinishCallsDispatcherCleanup: after finishOne processes a terminal
+// run, the runner must call dispatcher.Cleanup with the lock.Info that owned
+// the (now-dead) worker — so the Failed/Complete batch/v1.Job is deleted
+// right away instead of lingering for ttlSecondsAfterFinished (issue #430).
+// We piggy-back on the existing infra-failure fixture (which stages a stale
+// lock with Match="worker-job" via stageInfraFailure) because it's the most
+// compact way to drive a run to its terminal state through finish().
+func TestRunFinishCallsDispatcherCleanup(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	d := &infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off"},
+		infra: true,
+	}
+	r.Dispatcher = d
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(d.cleaned) != 1 {
+		t.Fatalf("dispatcher.Cleanup calls = %d, want 1 (after finishOne the worker Job must be deleted)", len(d.cleaned))
+	}
+	// The Match must point at the dead worker the lockfile named, so the
+	// dispatcher knows which Job to DELETE. Anything else would either delete
+	// the wrong Job or skip the cleanup (issue #430).
+	if d.cleaned[0].Match != "worker-job" {
+		t.Errorf("Cleanup Match = %q, want %q", d.cleaned[0].Match, "worker-job")
+	}
+}
+
 // TestRunInfraFailureEscalatesAfterBudget: an infra failure with the budget
 // exhausted (counter already at MaxInfraRetries) escalates to NeedSupervisor
 // with a clear "infra failure" note rather than silently retrying forever.
@@ -4404,7 +4442,7 @@ func TestRunInfraFailureEscalatesAfterBudget(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Dispatcher = infraTestDispatcher{
+	r.Dispatcher = &infraTestDispatcher{
 		sf:    agent.StartFailure{Reason: "DeadlineExceeded", Message: "Job exceeded deadline"},
 		infra: true,
 	}
@@ -4439,7 +4477,7 @@ func TestRunInfraFailureZeroBudgetEscalates(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Dispatcher = infraTestDispatcher{
+	r.Dispatcher = &infraTestDispatcher{
 		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off"},
 		infra: true,
 	}
@@ -4605,6 +4643,8 @@ func (d *timeoutTestDispatcher) Classify(context.Context, lock.Info) (agent.Star
 }
 
 func (*timeoutTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
+
+func (*timeoutTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
 
 // stageTimeoutMissingOutput is the missing-output variant of the mid-flight
 // timeout signature: the worker was killed before output.json could be

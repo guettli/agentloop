@@ -44,6 +44,8 @@ func (a *adoptTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) 
 	return out, nil
 }
 
+func (a *adoptTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
+
 func TestAdoptWorkersWritesMissingLockfile(t *testing.T) {
 	// Scenario: the leader rolled mid-tick. The new leader has no lockfile
 	// for issue 5 even though its worker Job is still running. adoptWorkers
