@@ -70,6 +70,24 @@ func TestDefaultCodePromptGatesOnCI(t *testing.T) {
 	}
 }
 
+// The built-in "code" prompt opts in to the auto-merge flow so an issue
+// carrying the `automerge` label is merged automatically once CI is green
+// (issue #428). Without this, pollAutoMerge is skipped entirely and the
+// label has no effect on the built-in workflow.
+func TestDefaultCodePromptEnablesAutoMerge(t *testing.T) {
+	code, err := LoadDefaultPrompt("code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code.AutoMergeLabel != DefaultAutoMergeLabel {
+		t.Errorf("code AutoMergeLabel = %q, want %q", code.AutoMergeLabel, DefaultAutoMergeLabel)
+	}
+	if code.WaitingForReviewLabel != DefaultWaitingForReviewLabel {
+		t.Errorf("code WaitingForReviewLabel = %q, want %q (parser fills it when autoMergeLabel is set)",
+			code.WaitingForReviewLabel, DefaultWaitingForReviewLabel)
+	}
+}
+
 // A user file with `default: plan` adopts the built-in's body, concurrency,
 // timeout and routes while keeping whatever the user explicitly set in
 // front-matter (here: an override of the InputLabel).
