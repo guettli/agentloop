@@ -994,7 +994,7 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		if hasLabel(issue, SupervisorLabel) {
 			continue
 		}
-		_, live, err := r.isHeldLive(r.lockPath(issue.Number))
+		info, live, err := r.isHeldLive(r.lockPath(issue.Number))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			continue
@@ -1002,7 +1002,11 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		if live {
 			continue // agent still running
 		}
-		if err := r.finishOne(ctx, p, issue); err != nil {
+		// info was captured before finishOne ran so it still points at the
+		// dead worker even when finishOne resumed the session (handleTimeout)
+		// with a fresh dispatch under a new Job name — Cleanup deletes the
+		// dead one, not the resumed one.
+		if err := r.finishOneAndCleanup(ctx, p, issue, info); err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
@@ -2876,14 +2880,30 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 		if r.live(info) {
 			seenLive = true
 		} else if seenLive {
-			return r.finishOne(ctx, p, issue) // exited within the window
+			return r.finishOneAndCleanup(ctx, p, issue, info) // exited within the window
 		}
 		time.Sleep(r.crashPoll())
 	}
 	if !seenLive && !r.live(info) {
-		return r.finishOne(ctx, p, issue) // never came up
+		return r.finishOneAndCleanup(ctx, p, issue, info) // never came up
 	}
 	return nil
+}
+
+// finishOneAndCleanup wraps finishOne with a best-effort dispatcher.Cleanup so
+// the dead worker Job is deleted right after the run's outcome is processed
+// (issue #430). Used by both finish() (the normal "tick noticed a terminal
+// run" path) and watchStartup (the "agent exited inside the crash-watch
+// window" path), so both paths consistently delete the Job instead of leaving
+// it for ttlSecondsAfterFinished to GC.
+func (r *Runner) finishOneAndCleanup(ctx context.Context, p *config.Prompt, issue forges.Issue, info lock.Info) error {
+	err := r.finishOne(ctx, p, issue)
+	if info.Match != "" {
+		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
+			log.Printf("issue %d: cleanup worker %q: %v", issue.Number, info.Match, cerr)
+		}
+	}
+	return err
 }
 
 // --- helpers ---
