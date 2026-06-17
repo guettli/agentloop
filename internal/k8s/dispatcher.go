@@ -288,6 +288,20 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 	return out, nil
 }
 
+// Cleanup deletes the worker Job named in info.Match (and its Pods via the
+// Background propagation policy). Called by the loop runner after finishOne
+// has processed the run's outcome so a Failed/Complete Job does not sit in
+// `kubectl get jobs` for the full ttlSecondsAfterFinished window (issue #430).
+// A missing Job is not an error — the Job may already have been GC'd by the
+// TTL controller, or finishOne may run twice on the same run after a leader
+// rollover.
+func (d *JobDispatcher) Cleanup(ctx context.Context, info lock.Info) error {
+	if info.Match == "" {
+		return nil
+	}
+	return d.Client.DeleteJob(ctx, d.Namespace, info.Match)
+}
+
 // Classify inspects the worker Job + its Pod to decide whether a finished run
 // that produced no output failed before the agent could run (infra failure),
 // was killed mid-run by the Job's activeDeadlineSeconds (mid-flight timeout),

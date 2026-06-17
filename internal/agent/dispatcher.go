@@ -40,6 +40,14 @@ type Dispatcher interface {
 	// dead and escalating the issue to NeedSupervisor (issue #222). An empty
 	// map (or a nil one) means the dispatcher has no live runs to adopt.
 	Adopt(ctx context.Context) (map[int]lock.Info, error)
+	// Cleanup releases dispatcher-side resources held by a finished run —
+	// for the Kubernetes JobDispatcher this deletes the worker Job so it
+	// does not sit visible in `kubectl get jobs` (Failed or Complete) for
+	// ttlSecondsAfterFinished. The loop runner calls it after finishOne
+	// has processed the run's outcome (issue #430). A missing/already-gone
+	// resource is not an error. The call is best-effort: a Cleanup failure
+	// must not flip the run's outcome, so callers log and move on.
+	Cleanup(ctx context.Context, info lock.Info) error
 }
 
 // StartFailure summarises an infrastructure-side run failure detected by
