@@ -3,6 +3,7 @@ inputLabel: loop/code
 inProcessLabel: loop/code-in-process
 outputLabel: loop/code-done
 ciGateLabel: loop/code-ci-pending
+autoMergeLabel: automerge
 concurrency: 1
 ---
 You are a coding agent working inside a clean checkout of this repository.
@@ -34,10 +35,9 @@ agentloop resumes this session with the failing logs so you can push a fix, so
 make sure CI is actually green before considering the work complete. If CI
 never reports a conclusion within `ciPendingTimeout` (default 30 minutes),
 agentloop escalates the issue to a supervisor instead of waiting forever — so
-make sure the workflows actually trigger on the PR. A human reviews the PR and
-merges it; if you want the forge to merge it automatically once CI is green,
-enable forge-side auto-merge before exiting (for example `gh pr merge --auto`
-on GitHub).
+make sure the workflows actually trigger on the PR. An issue carrying the
+`automerge` label is merged automatically once CI is green and the PR is
+mergeable; otherwise a human reviews and merges it.
 
 If agentloop resumes this session to resolve a merge conflict, merge the base
 branch INTO your PR branch (do not rebase), resolve the conflicts, commit the
