@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -155,7 +156,7 @@ func TestAutoMergeSyncsIssueLabelOntoPR(t *testing.T) {
 	if len(f.merged) != 0 {
 		t.Fatalf("CI-pending PR must not be merged, got %+v", f.merged)
 	}
-	if !containsString(d.Labels, "automerge") {
+	if !slices.Contains(d.Labels, "automerge") {
 		t.Fatalf("expected the PR to gain the automerge label from the issue, got %v", d.Labels)
 	}
 }
