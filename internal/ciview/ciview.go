@@ -1,0 +1,220 @@
+// Package ciview renders the static HTML pages the daemon serves at /ci/<traceID>.
+//
+// Each rendered page presents one OTLP trace as a CI pipeline run:
+//
+//   - The root span's name, status, start / end timestamps and total duration.
+//   - A collapsible tree of every child span with its own duration.
+//   - The log records that were emitted under each span, hidden behind a
+//     "Logs" toggle so the page is readable even on noisy runs.
+//
+// Markup is plain HTML + <details>/<summary> — no JavaScript, no framework.
+// The index page (RenderIndex) lists the most recent runs.
+package ciview
+
+import (
+	"bytes"
+	_ "embed"
+	"fmt"
+	"html/template"
+	"sort"
+	"time"
+
+	"github.com/guettli/agentloop/internal/otelstore"
+)
+
+//go:embed templates/trace.html.tmpl
+var traceTmplSrc string
+
+//go:embed templates/index.html.tmpl
+var indexTmplSrc string
+
+var (
+	traceTmpl = template.Must(template.New("trace").Funcs(funcMap()).Parse(traceTmplSrc))
+	indexTmpl = template.Must(template.New("index").Funcs(funcMap()).Parse(indexTmplSrc))
+)
+
+// statusLabels maps the OTLP Status_StatusCode enum to a short human label.
+// Values come from opentelemetry/proto/trace/v1/Status.StatusCode.
+var statusLabels = map[int32]string{
+	0: "unset",
+	1: "ok",
+	2: "error",
+}
+
+func funcMap() template.FuncMap {
+	return template.FuncMap{
+		"fmtTime":     fmtTime,
+		"fmtDuration": fmtDuration,
+		"statusLabel": statusLabel,
+		"statusClass": statusClass,
+		"sortKeys":    sortKeys,
+	}
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+func fmtDuration(d time.Duration) string {
+	if d <= 0 {
+		return "—"
+	}
+	if d < time.Millisecond {
+		return d.String()
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%d ms", d.Milliseconds())
+	}
+	return d.Truncate(time.Millisecond).String()
+}
+
+func statusLabel(code int32) string {
+	if s, ok := statusLabels[code]; ok {
+		return s
+	}
+	return fmt.Sprintf("code %d", code)
+}
+
+func statusClass(code int32) string {
+	switch code {
+	case 1:
+		return "ok"
+	case 2:
+		return "error"
+	}
+	return "unset"
+}
+
+func sortKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// SpanNode is the recursive view-model the template renders.
+type SpanNode struct {
+	Span     otelstore.Span
+	Depth    int
+	Children []*SpanNode
+	Logs     []otelstore.LogRecord
+}
+
+// buildTree groups every span under its parent. Orphan spans (parent id set
+// but parent absent — happens when the receiver gets the child batch before
+// the parent batch) are attached at the root so they still show up.
+func buildTree(trace otelstore.Trace) (*SpanNode, []*SpanNode) {
+	byID := make(map[string]*SpanNode, len(trace.Spans))
+	for i := range trace.Spans {
+		s := trace.Spans[i]
+		byID[s.SpanID] = &SpanNode{Span: s}
+	}
+
+	logsBySpan := make(map[string][]otelstore.LogRecord, len(trace.Logs))
+	for _, l := range trace.Logs {
+		logsBySpan[l.SpanID] = append(logsBySpan[l.SpanID], l)
+	}
+	for id, node := range byID {
+		node.Logs = logsBySpan[id]
+	}
+
+	var root *SpanNode
+	var orphans []*SpanNode
+	for _, node := range byID {
+		if node.Span.IsRoot() {
+			root = node
+			continue
+		}
+		parent, ok := byID[node.Span.ParentSpanID]
+		if ok {
+			parent.Children = append(parent.Children, node)
+			continue
+		}
+		orphans = append(orphans, node)
+	}
+
+	walk(root, 0)
+	for _, o := range orphans {
+		walk(o, 0)
+	}
+	return root, orphans
+}
+
+// walk assigns Depth and sorts every Children slice by StartTime so the
+// template renders them in causal order. Logs are sorted the same way.
+func walk(n *SpanNode, depth int) {
+	if n == nil {
+		return
+	}
+	n.Depth = depth
+	sort.Slice(n.Children, func(i, j int) bool {
+		return n.Children[i].Span.StartTime.Before(n.Children[j].Span.StartTime)
+	})
+	sort.Slice(n.Logs, func(i, j int) bool { return n.Logs[i].Time.Before(n.Logs[j].Time) })
+	for _, c := range n.Children {
+		walk(c, depth+1)
+	}
+}
+
+// flatten linearises the tree depth-first so the template can render a single
+// indented list — html/template's nested ranges are awkward to indent.
+func flatten(n *SpanNode) []*SpanNode {
+	if n == nil {
+		return nil
+	}
+	out := []*SpanNode{n}
+	for _, c := range n.Children {
+		out = append(out, flatten(c)...)
+	}
+	return out
+}
+
+// traceView is the value passed to the trace template.
+type traceView struct {
+	TraceID  string
+	Root     *SpanNode
+	Flat     []*SpanNode
+	Orphans  []*SpanNode
+	Duration time.Duration
+	HasRoot  bool
+}
+
+// RenderTrace produces the standalone HTML page for a single trace. It does
+// not write to disk; the caller decides whether to serve it inline or
+// snapshot it as a static file.
+func RenderTrace(trace otelstore.Trace) ([]byte, error) {
+	root, orphans := buildTree(trace)
+	view := traceView{TraceID: trace.TraceID, Root: root, Orphans: orphans}
+	if root != nil {
+		view.HasRoot = true
+		view.Duration = root.Span.Duration()
+		view.Flat = flatten(root)
+	}
+	for _, o := range orphans {
+		view.Flat = append(view.Flat, flatten(o)...)
+	}
+	var buf bytes.Buffer
+	if err := traceTmpl.Execute(&buf, view); err != nil {
+		return nil, fmt.Errorf("ciview: render trace: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// RenderIndex produces the list page shown at /ci/. Traces without a root span
+// are filtered out upstream by the store, but the renderer is tolerant of
+// either input.
+func RenderIndex(summaries []otelstore.TraceSummary) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := indexTmpl.Execute(&buf, summaries); err != nil {
+		return nil, fmt.Errorf("ciview: render index: %w", err)
+	}
+	return buf.Bytes(), nil
+}
