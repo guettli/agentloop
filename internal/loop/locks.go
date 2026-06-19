@@ -123,24 +123,12 @@ const prFeedbackLastIDKey = "pr-feedback-last-id"
 // "new feedback" on the first poll.
 const issueFeedbackLastIDKey = "issue-feedback-last-id"
 
-// planPRNumberKey is the per-issue meta key storing the plan PR's number.
-// The plan flow opens a do-not-merge PR containing the plan markdown and
-// records its number here so subsequent ticks (re-runs, PR feedback) can
-// update the same PR instead of opening a duplicate. Intentionally NOT
-// reset by cleanup so a follow-on plan re-trigger reuses the same PR.
-const planPRNumberKey = "plan-pr-number"
-
-// planPRURLKey is the per-issue meta key storing the plan PR's HTML URL,
-// saved alongside planPRNumberKey so pollPRFeedback can render the URL in
-// the resumed prompt without an extra forge round trip.
-const planPRURLKey = "plan-pr-url"
-
 // codePRNumberKey is the per-issue meta key storing the code PR's number.
-// Unlike the plan PR (which the loop creates itself), code PRs are opened
-// by the agent and discovered by FindPRByBranchPrefix. The loop persists
-// the number here so the Web UI can link to the PR without having to
-// re-query the forge. Intentionally NOT reset by cleanup so the link
-// survives the OutputLabel transition that tears down the agent's clone.
+// Code PRs are opened by the agent and discovered by FindPRByBranchPrefix.
+// The loop persists the number here so the Web UI can link to the PR
+// without having to re-query the forge. Intentionally NOT reset by cleanup
+// so the link survives the OutputLabel transition that tears down the
+// agent's clone.
 const codePRNumberKey = "code-pr-number"
 
 // codePRURLKey is the per-issue meta key storing the code PR's HTML URL,
