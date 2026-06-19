@@ -3879,6 +3879,40 @@ func TestPRFeedbackIgnoresNonAllowlistedComments(t *testing.T) {
 	}
 }
 
+// TestPRFeedbackSkipsClosedIssue: an issue that still carries the OutputLabel
+// after being closed must never be resumed by a new feedback comment (issue
+// #436). The OutputLabel is left in place as a historical marker; closed is
+// the terminal state until a human reopens.
+func TestPRFeedbackSkipsClosedIssue(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "closed", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Please fix the typo on line 5"},
+	}
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") || contains(got, "loop/code-in-process") {
+		t.Fatalf("closed issue must keep OutputLabel and not be moved to in-process: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
+		t.Fatal("prFeedbackAttempts must stay zero for a closed issue")
+	}
+	if _, ok, _ := r.store(1).Get(prFeedbackLastIDKey); ok {
+		t.Fatal("prFeedbackLastID must not advance for a closed issue")
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no resume comment should be posted on a closed issue, got %v", f.comments[1])
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Fatal("no lock should be written for a closed issue")
+	}
+}
+
 // TestPRFeedbackIgnoresAgentloopOwnComments: a PR comment posted by
 // agentloop itself (allowlisted author, body prefixed with "agentloop:")
 // is filtered out and does not trigger a relaunch — see issue #128.
