@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,7 +51,7 @@ func (r *Runner) reconcileCodePRs(ctx context.Context) error {
 	}
 	var errs []error
 	for _, pr := range prs {
-		if containsString(pr.Labels, PlanPRLabel) {
+		if slices.Contains(pr.Labels, PlanPRLabel) {
 			continue // reconcilePlanPRs handles plan PRs
 		}
 		issueNum, ok := issueFromCodeBranch(pr.Head)

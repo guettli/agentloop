@@ -3,6 +3,7 @@ package forgemirror
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 )
 
 // UpsertPR writes row, stamping fetched_at with the mirror clock. Like
@@ -85,7 +86,7 @@ func (m *Mirror) ListPRsByLabel(label string) ([]PRRow, error) {
 		if err != nil {
 			return nil, fmt.Errorf("forgemirror: scan pr: %w", err)
 		}
-		if containsString(row.Labels, label) {
+		if slices.Contains(row.Labels, label) {
 			out = append(out, row)
 		}
 	}

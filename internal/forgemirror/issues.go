@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // ErrNotFound is returned by the Get* methods when no row exists for the key.
@@ -94,7 +95,7 @@ func (m *Mirror) ListIssuesByLabel(label string, openOnly bool) ([]IssueRow, err
 			return nil, fmt.Errorf("forgemirror: scan issue: %w", err)
 		}
 		row.Labels = unmarshalLabels(labels)
-		if !containsString(row.Labels, label) {
+		if !slices.Contains(row.Labels, label) {
 			continue
 		}
 		row.UpdatedAt = parseTime(updatedAt)
@@ -140,13 +141,4 @@ func (m *Mirror) ListIssues(openOnly bool) ([]IssueRow, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
-}
-
-func containsString(ss []string, want string) bool {
-	for _, s := range ss {
-		if s == want {
-			return true
-		}
-	}
-	return false
 }

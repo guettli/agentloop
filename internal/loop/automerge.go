@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	forges "github.com/git-pkgs/forge"
@@ -231,7 +232,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// human or the agent labels the PR) OR on the issue, so an operator can mark
 	// an issue "auto-merge" once, up front, and have it carry through the loop/*
 	// state machine to the eventual code PR.
-	optedIn := containsString(detail.Labels, p.AutoMergeLabel) || hasLabel(issue, p.AutoMergeLabel)
+	optedIn := slices.Contains(detail.Labels, p.AutoMergeLabel) || hasLabel(issue, p.AutoMergeLabel)
 	if p.AutoMergeLabel != "" && optedIn {
 		if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
 			return fmt.Errorf("merge PR #%d: %w", detail.Number, err)
@@ -503,7 +504,7 @@ func (r *Runner) setWaitingForReview(ctx context.Context, p *config.Prompt, deta
 	if p.WaitingForReviewLabel == "" {
 		return nil
 	}
-	if containsString(detail.Labels, p.WaitingForReviewLabel) {
+	if slices.Contains(detail.Labels, p.WaitingForReviewLabel) {
 		return nil
 	}
 	next := append([]string(nil), detail.Labels...)
@@ -523,7 +524,7 @@ func (r *Runner) clearWaitingForReview(ctx context.Context, p *config.Prompt, de
 	if p.WaitingForReviewLabel == "" {
 		return nil
 	}
-	if !containsString(detail.Labels, p.WaitingForReviewLabel) {
+	if !slices.Contains(detail.Labels, p.WaitingForReviewLabel) {
 		return nil
 	}
 	next := make([]string, 0, len(detail.Labels))
@@ -551,7 +552,7 @@ func (r *Runner) syncAutoMergeLabel(ctx context.Context, p *config.Prompt, issue
 	if p.AutoMergeLabel == "" || !hasLabel(issue, p.AutoMergeLabel) {
 		return nil
 	}
-	if containsString(detail.Labels, p.AutoMergeLabel) {
+	if slices.Contains(detail.Labels, p.AutoMergeLabel) {
 		return nil
 	}
 	next := append([]string(nil), detail.Labels...)
@@ -561,13 +562,4 @@ func (r *Runner) syncAutoMergeLabel(ctx context.Context, p *config.Prompt, issue
 	}
 	detail.Labels = next
 	return nil
-}
-
-func containsString(haystack []string, needle string) bool {
-	for _, s := range haystack {
-		if s == needle {
-			return true
-		}
-	}
-	return false
 }
