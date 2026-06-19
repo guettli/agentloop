@@ -7,8 +7,10 @@
 //   - The log records that were emitted under each span, hidden behind a
 //     "Logs" toggle so the page is readable even on noisy runs.
 //
-// Markup is plain HTML + <details>/<summary> — no JavaScript, no framework.
-// The index page (RenderIndex) lists the most recent runs.
+// The trace page ships a small inline JavaScript snippet that wires up
+// expand/collapse-all buttons and client-side log search / severity filters;
+// no external framework is loaded. The index page (RenderIndex) lists the
+// most recent runs.
 package ciview
 
 import (
@@ -17,6 +19,7 @@ import (
 	"fmt"
 	"html/template"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/guettli/agentloop/internal/otelstore"
@@ -43,11 +46,12 @@ var statusLabels = map[int32]string{
 
 func funcMap() template.FuncMap {
 	return template.FuncMap{
-		"fmtTime":     fmtTime,
-		"fmtDuration": fmtDuration,
-		"statusLabel": statusLabel,
-		"statusClass": statusClass,
-		"sortKeys":    sortKeys,
+		"fmtTime":       fmtTime,
+		"fmtDuration":   fmtDuration,
+		"statusLabel":   statusLabel,
+		"statusClass":   statusClass,
+		"sortKeys":      sortKeys,
+		"severityClass": severityClass,
 	}
 }
 
@@ -86,6 +90,24 @@ func statusClass(code int32) string {
 		return "error"
 	}
 	return "unset"
+}
+
+// severityClass maps an OTLP severity text to a short CSS class so the
+// template can color-code each log line. Unknown levels render as "default".
+func severityClass(sev string) string {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "fatal", "fatal2", "fatal3", "fatal4", "error", "error2", "error3", "error4":
+		return "error"
+	case "warn", "warning", "warn2", "warn3", "warn4":
+		return "warn"
+	case "info", "info2", "info3", "info4":
+		return "info"
+	case "debug", "debug2", "debug3", "debug4":
+		return "debug"
+	case "trace", "trace2", "trace3", "trace4":
+		return "trace"
+	}
+	return "default"
 }
 
 func sortKeys(m map[string]string) []string {

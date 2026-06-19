@@ -105,6 +105,66 @@ func TestRenderTraceWithOrphan(t *testing.T) {
 	}
 }
 
+func TestRenderTraceHasControlsAndSeverity(t *testing.T) {
+	tr := sampleTrace()
+	tr.Logs = append(tr.Logs,
+		otelstore.LogRecord{
+			TraceID:      tr.TraceID,
+			SpanID:       tr.Spans[1].SpanID,
+			Time:         tr.Spans[1].StartTime.Add(600 * time.Millisecond),
+			SeverityText: "WARN",
+			Body:         "deprecated flag --foo",
+		},
+		otelstore.LogRecord{
+			TraceID:      tr.TraceID,
+			SpanID:       tr.Spans[1].SpanID,
+			Time:         tr.Spans[1].StartTime.Add(700 * time.Millisecond),
+			SeverityText: "ERROR",
+			Body:         "panic: runtime error",
+		},
+	)
+	got, err := RenderTrace(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	wants := []string{
+		`id="expand-all"`,
+		`id="collapse-all"`,
+		`id="log-search"`,
+		`id="severity-filter"`,
+		`class="log-line sev-info"`,
+		`class="log-line sev-warn"`,
+		`class="log-line sev-error"`,
+		`data-severity="error"`,
+	}
+	for _, want := range wants {
+		if !strings.Contains(s, want) {
+			t.Errorf("rendered output missing %q", want)
+		}
+	}
+}
+
+func TestSeverityClass(t *testing.T) {
+	cases := map[string]string{
+		"ERROR":   "error",
+		"error":   "error",
+		"Fatal":   "error",
+		"WARNING": "warn",
+		"warn":    "warn",
+		"INFO":    "info",
+		"DEBUG":   "debug",
+		"TRACE":   "trace",
+		"":        "default",
+		"weird":   "default",
+	}
+	for in, want := range cases {
+		if got := severityClass(in); got != want {
+			t.Errorf("severityClass(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRenderTraceWithoutRoot(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	tr := otelstore.Trace{
