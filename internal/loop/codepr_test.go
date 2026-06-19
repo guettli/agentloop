@@ -164,33 +164,44 @@ func TestReconcileCodePRsLeavesEscalatedIssueAlone(t *testing.T) {
 	}
 }
 
-// TestReconcileCodePRsSkipsPlanPRs: a PR carrying PlanPRLabel is owned by
-// reconcilePlanPRs — the code reaper must skip it even if its head branch
-// would otherwise look code-ish. In practice plan PRs use "plan-issue-<N>"
-// which already fails the issue-<N>- prefix, so this is belt-and-braces.
+// TestReconcileCodePRsSkipsPlanPRs: a PR carrying PlanPRLabel is the
+// pre-#432 do-not-merge plan-PR shape and must be left alone by the code
+// reaper, even when the owning issue is closed. In practice plan PRs use
+// "plan-issue-<N>" which already fails the issue-<N>- prefix, so this is
+// belt-and-braces.
 func TestReconcileCodePRsSkipsPlanPRs(t *testing.T) {
 	f := newFake()
 	f.add(9, "guettli", "closed", "loop/plan-done")
-	// Use the canonical plan branch shape; the test would still pass with a
-	// code-shaped branch because PlanPRLabel short-circuits the reaper.
-	planPRNum := seedPlanPR(f, 9)
+	// Seed a legacy plan PR — agentloop no longer opens these, but a
+	// pre-upgrade one a human hasn't closed yet must be ignored.
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	branch := "plan-issue-9"
+	f.prsByNumber[num] = &fakePR{
+		Number:  num,
+		Head:    branch,
+		Base:    "main",
+		Labels:  []string{PlanPRLabel},
+		HTMLURL: "http://pr/" + branch,
+	}
+	f.prsByPrefix[branch] = &tracker.PR{
+		Number:  num,
+		Head:    branch,
+		HTMLURL: f.prsByNumber[num].HTMLURL,
+	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPromptForReconcile(), codePromptForReconcile()}
+	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
-	// reconcilePlanPRs closes the plan PR (issue is closed) — assert that
-	// no further closes happened on top.
-	if len(f.closedPRs) != 1 || f.closedPRs[0] != planPRNum {
-		t.Fatalf("closedPRs = %v, want exactly [%d] from the plan reconciler", f.closedPRs, planPRNum)
+	if len(f.closedPRs) != 0 {
+		t.Fatalf("code reaper must leave PlanPRLabel-marked PRs alone, closedPRs=%v", f.closedPRs)
 	}
-	// The plan reconciler doesn't delete branches; the code reaper would have,
-	// but it must have skipped this PR.
 	if len(f.deletedBranches) != 0 {
-		t.Errorf("code reaper must not delete plan PR branch: %v", f.deletedBranches)
+		t.Errorf("code reaper must not delete a plan PR's branch: %v", f.deletedBranches)
 	}
 }
 

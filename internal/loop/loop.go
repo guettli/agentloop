@@ -35,9 +35,11 @@ import (
 // treated as a global exclusion label.
 const SupervisorLabel = config.SupervisorLabel
 
-// PlanPRLabel is added to every plan PR the loop opens. It signals
-// to humans and automation alike that the PR is a review-only artefact
-// of the plan flow and must never be merged into the base branch.
+// PlanPRLabel marked the do-not-merge plan PRs the loop used to open
+// before #432 moved the plan into the issue body itself. The loop no
+// longer opens such PRs, but the label and the constant are retained so
+// the code-PR reaper still skips any pre-#432 plan PR a human hasn't
+// closed yet.
 const PlanPRLabel = "do-not-merge"
 
 const (
@@ -317,21 +319,12 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
-	// Close plan PRs whose issue has left the plan stage. Runs after the
-	// prompts so a plan PR opened in this same tick (issue still in
-	// loop/plan*) is left alone, and runs after checkCIWorkflows so a
-	// freshly-opened CI-failure issue is never mistaken for one.
-	if r.hasPlanPrompt() {
-		if err := r.reconcilePlanPRs(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("reconcile plan PRs: %w", err))
-		}
-	}
 	// Close orphan code PRs whose owning issue is closed or has been
 	// deleted (issue #311). Runs after the prompts so a code PR opened in
-	// this same tick still sees its issue in an active state, and after
-	// reconcilePlanPRs so the do-not-merge sweep has already retired stale
-	// plan PRs (the code-PR sweep skips PlanPRLabel anyway, but ordering
-	// keeps the two sweeps independent).
+	// this same tick still sees its issue in an active state. The code-PR
+	// sweep skips PlanPRLabel-carrying PRs (the do-not-merge marker that
+	// pre-#432 plan PRs may still wear) so any legacy plan PR a human
+	// hasn't closed yet is left alone.
 	if err := r.reconcileCodePRs(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile code PRs: %w", err))
 	}
@@ -362,13 +355,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 func (r *Runner) ensureLabels(ctx context.Context) error {
 	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
-	}
-	// PlanPRLabel marks plan PRs as review-only; only ensure it for loops that
-	// use the plan flow (any prompt with UpdateIssueBody=true).
-	if r.hasPlanPrompt() {
-		if err := r.Tracker.EnsureLabel(ctx, PlanPRLabel, planPRLabelDescription()); err != nil {
-			return err
-		}
 	}
 	for _, p := range r.Loop.Prompts {
 		builtin := r.Loop.Builtin[p.Name]
@@ -406,23 +392,6 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 // NeedSupervisor label.
 func supervisorDescription() string {
 	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
-}
-
-// planPRLabelDescription returns the description used for PlanPRLabel.
-func planPRLabelDescription() string {
-	return "Plan PR — review only, do not merge."
-}
-
-// hasPlanPrompt reports whether any prompt in this loop emits a plan PR
-// (i.e. has UpdateIssueBody set). The plan flow opens PRs labelled with
-// PlanPRLabel, so the label only needs to exist on loops that use it.
-func (r *Runner) hasPlanPrompt() bool {
-	for _, p := range r.Loop.Prompts {
-		if p.UpdateIssueBody {
-			return true
-		}
-	}
-	return false
 }
 
 // inputLabelDescription returns a short blurb explaining what adding the
@@ -2185,18 +2154,13 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
-	// Locate the PR this prompt opened for the issue.
-	// For the plan prompt, the loop creates the PR itself and records its
-	// number/URL in meta; FindPRByBranchPrefix would either miss it (the
-	// branch is "plan-issue-N", not "issue-N-...") or, worse, race with a
-	// concurrent code PR on the same issue. For other prompts, the agent
+	// Locate the PR this prompt opened for the issue. The plan prompt no
+	// longer opens a PR — its result is written into the issue body — so
+	// for UpdateIssueBody prompts we skip the PR lookup entirely and only
+	// poll the issue's own comment surface. For other prompts, the agent
 	// names its branch "issue-N-<slug>" so the prefix lookup wins.
 	var pr *tracker.PR
-	if p.UpdateIssueBody {
-		if num, url, ok := readPlanPR(r.store(n)); ok {
-			pr = &tracker.PR{Number: num, HTMLURL: url, Head: planBranchName(n)}
-		}
-	} else {
+	if !p.UpdateIssueBody {
 		prefix := fmt.Sprintf("issue-%d-", n)
 		found, err := r.Tracker.FindPRByBranchPrefix(ctx, prefix)
 		if err != nil {
@@ -2211,19 +2175,25 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 				return err
 			}
 		}
-	}
-	if pr == nil {
-		return nil // no PR yet
+		if pr == nil {
+			return nil // no PR yet
+		}
 	}
 
-	// List PR comments and identify new ones from allowlisted authors.
-	prComments, err := r.Tracker.ListPRComments(ctx, pr.Number)
-	if err != nil {
-		return err
+	// List PR comments and identify new ones from allowlisted authors. The
+	// plan prompt has no PR — its feedback comes from issue comments only.
+	var prComments []forges.Comment
+	if pr != nil {
+		var err error
+		prComments, err = r.Tracker.ListPRComments(ctx, pr.Number)
+		if err != nil {
+			return err
+		}
 	}
-	// List issue comments — the second feedback surface. A failure here must
-	// not block PR-comment forwarding: surface the error to the caller via
-	// errs only after we have processed whatever we could read.
+	// List issue comments — the second feedback surface (and the only one
+	// for plan prompts). A failure here must not block PR-comment forwarding:
+	// surface the error to the caller via errs only after we have processed
+	// whatever we could read.
 	issueComments, err := r.Tracker.ListIssueComments(ctx, n)
 	if err != nil {
 		return err
@@ -2371,21 +2341,21 @@ func filterNewFeedbackComments(comments []forges.Comment, lastID int64, allowed 
 // buildPRFeedbackBody formats the new feedback comments into a prompt body
 // for the resumed acpx session. The wording differs between code prompts (the
 // agent is expected to push changes) and plan prompts (the agent re-emits
-// the plan text and the loop pushes the file update). Comments are labelled
-// with their source surface ("on the plan PR" / "on the pull request" /
+// the plan text and the loop overwrites the issue body's managed block).
+// Comments are labelled with their source surface ("on the pull request" /
 // "on the issue") so the agent can tell where the maintainer left each note.
+// pr may be nil — plan prompts no longer have a PR, so only issue comments
+// are forwarded.
 func buildPRFeedbackBody(p *config.Prompt, pr *tracker.PR, prComments, issueComments []forges.Comment) string {
 	var sb strings.Builder
 	prSourceLabel := "the pull request"
 	if p.UpdateIssueBody {
-		prSourceLabel = "the plan PR"
-		fmt.Fprintf(&sb,
-			"Your plan PR (%s) — or the issue it tracks — received the following new "+
-				"comment(s) from the project maintainer. Revise the plan to incorporate the "+
-				"feedback, then emit only the revised plan as your final message — agentloop "+
-				"will update the plan file (ISSUE-NNN.md) and the PR for you. "+
-				"Do not push any commits yourself.\n\n",
-			pr.HTMLURL)
+		sb.WriteString(
+			"Your issue received the following new comment(s) from the project " +
+				"maintainer. Revise the plan to incorporate the feedback, then emit " +
+				"only the revised plan as your final message — agentloop will update " +
+				"the managed block in the issue description for you. " +
+				"Do not push any commits yourself.\n\n")
 	} else {
 		fmt.Fprintf(&sb,
 			"Your pull request (%s) — or the issue it tracks — received the following new "+
@@ -2484,10 +2454,10 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 
 // postResult delivers a successful agent's final message back to the issue.
 // The default is a new comment (today's behaviour). When the prompt has
-// UpdateIssueBody set (the built-in plan prompt), the result is published
-// as a do-not-merge PR containing ISSUE-NNN.md, and the issue body is
-// updated with a link to that PR's diff view at the top — a re-run of the
-// prompt updates the same PR rather than opening a duplicate.
+// UpdateIssueBody set (the built-in plan prompt), the result is upserted
+// into a managed block inside the issue description — a re-run of the
+// prompt overwrites the same block, so the issue body always shows the
+// most recent plan and feedback is collected from issue comments.
 //
 // A short footer identifying the acpx agent type (and operator-supplied
 // account label when set) is appended to comment results so users running

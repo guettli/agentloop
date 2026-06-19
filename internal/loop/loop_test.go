@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +16,6 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/agent"
-	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/metrics"
@@ -58,18 +56,6 @@ func runGit(t *testing.T, dir string, args ...string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
-}
-
-// gitShow returns the contents of path on ref in dir, the test-helper
-// equivalent of `git -C dir show ref:path`.
-func gitShow(t *testing.T, dir, ref, path string) string {
-	t.Helper()
-	cmd := exec.Command("git", "-C", dir, "show", ref+":"+path)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git show %s:%s in %s: %v\n%s", ref, path, dir, err, out)
-	}
-	return string(out)
 }
 
 // fakeTracker is an in-memory Tracker.
@@ -3038,10 +3024,9 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 }
 
 // TestRunFinishPublishesPlanPRForPlanPrompt: when the plan prompt's
-// UpdateIssueBody is true, a successful run publishes the plan as
-// ISSUE-NNN.md in a dedicated do-not-merge PR and updates the issue
-// body with a link to that PR's diff view. A re-trigger updates the
-// same PR rather than opening a new one.
+// UpdateIssueBody is true, a successful run upserts the plan markdown
+// into a managed block inside the issue body itself (#432). No PR is
+// opened. A re-trigger overwrites the same block in place.
 func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
@@ -3050,20 +3035,9 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 	f.issues[1].Body = "Original request from the maintainer.\n"
 
 	r := newRunner(t, f, "")
-	// Set an Account label so the appended footer carries it. This also
-	// asserts the footer is spliced inside the agentloop:plan markers (so a
-	// re-run replaces it cleanly instead of stacking).
-	r.Acpx = &agent.Config{Agent: "claude", Account: "work"}
 	planP := planPrompt()
 	planP.UpdateIssueBody = true
 	r.Loop.Prompts = []*config.Prompt{planP}
-
-	// Set up a real clone for the plan flow's git operations. The
-	// SyncBranch hook is a no-op in tests, so the clone must exist on
-	// disk before publishPlanPR runs.
-	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1), ""); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -3087,58 +3061,40 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 		t.Fatalf("plan flow must not post the plan as an issue comment, got %v", f.comments[1])
 	}
 
-	// Exactly one plan PR was opened on branch plan-issue-1, carrying the
-	// do-not-merge label.
-	if len(f.prsByNumber) != 1 {
-		t.Fatalf("expected one plan PR, got %d", len(f.prsByNumber))
-	}
-	var pr *fakePR
-	for _, p := range f.prsByNumber {
-		pr = p
-	}
-	if pr.Head != "plan-issue-1" {
-		t.Errorf("plan PR head = %q, want plan-issue-1", pr.Head)
-	}
-	if pr.Base != "main" {
-		t.Errorf("plan PR base = %q, want main", pr.Base)
-	}
-	if !contains(pr.Labels, PlanPRLabel) {
-		t.Errorf("plan PR missing do-not-merge label: %v", pr.Labels)
+	// No PR must be opened by the plan flow — the plan lives in the issue
+	// body now.
+	if len(f.prsByNumber) != 0 {
+		t.Fatalf("plan flow must not open a PR, got %d", len(f.prsByNumber))
 	}
 
-	// The plan file is committed to the plan branch in origin.
-	if got := gitShow(t, r.Loop.Config.RepoURL, "plan-issue-1", "ISSUE-1.md"); !strings.Contains(got, "first plan") {
-		t.Errorf("plan file content on origin/plan-issue-1 = %q, want it to contain %q", got, "first plan")
-	}
-
-	// The issue body keeps the maintainer prose and gains a link to the
-	// plan PR's diff view, at the top of the body (before the maintainer
-	// text), inside the agentloop:plan section markers.
+	// The issue body keeps the maintainer prose and gains the plan markdown
+	// inside the agentloop:plan section markers, placed at the top of the
+	// body so the plan is visible before the maintainer text.
 	body := f.issues[1].Body
 	if !strings.Contains(body, "Original request from the maintainer.") {
 		t.Fatalf("maintainer text must be preserved, body=%q", body)
 	}
-	wantLink := fmt.Sprintf("[View and comment on the plan](%s/files)", pr.HTMLURL)
-	if !strings.Contains(body, wantLink) {
-		t.Errorf("expected diff-view link %q in body, got %q", wantLink, body)
+	if !strings.Contains(body, "first plan") {
+		t.Errorf("expected plan markdown %q in body, got %q", "first plan", body)
 	}
 	openTag := "<!-- agentloop:plan -->"
+	closeTag := "<!-- /agentloop:plan -->"
 	idxOpen := strings.Index(body, openTag)
+	idxClose := strings.Index(body, closeTag)
+	idxPlan := strings.Index(body, "first plan")
 	idxOrig := strings.Index(body, "Original request from the maintainer")
-	if idxOpen < 0 || idxOrig < 0 || idxOpen >= idxOrig {
-		t.Errorf("plan link should appear at the top of the issue body; body=%q", body)
+	if idxOpen < 0 || idxClose < 0 || idxPlan < 0 {
+		t.Fatalf("expected plan block markers and content in body; body=%q", body)
 	}
-	// The plan PR number must be persisted so the next tick can find the
-	// same PR (idempotency) and pollPRFeedback can poll it for comments.
-	if got, ok, _ := r.store(1).Get(planPRNumberKey); !ok || got != strconv.Itoa(pr.Number) {
-		t.Errorf("planPRNumberKey = (%q, %v), want %q", got, ok, strconv.Itoa(pr.Number))
+	if idxOpen >= idxPlan || idxPlan >= idxClose {
+		t.Errorf("plan markdown should sit between agentloop:plan markers; body=%q", body)
 	}
-	if got, ok, _ := r.store(1).Get(planPRURLKey); !ok || got != pr.HTMLURL {
-		t.Errorf("planPRURLKey = (%q, %v), want %q", got, ok, pr.HTMLURL)
+	if idxOpen >= idxOrig {
+		t.Errorf("plan block should appear at the top of the issue body; body=%q", body)
 	}
 
-	// Re-trigger the plan: a new plan run completes, the existing PR's
-	// body is refreshed (no second PR opened), the file content updates.
+	// Re-trigger the plan: the managed block is overwritten in place,
+	// still no PR, still no issue comments.
 	f.issues[1].Labels = toLabels([]string{"loop/plan-in-process"})
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -3154,26 +3110,73 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// cleanup() removed the clone after the first run's terminal
-	// transition; re-create it before the second tick.
-	if err := clone.Ensure(context.Background(), r.Loop.Config.RepoURL, "main", r.cloneDir(1), ""); err != nil {
-		t.Fatal(err)
-	}
-
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run (re-trigger): %v", err)
 	}
 
-	if len(f.prsByNumber) != 1 {
-		t.Fatalf("re-trigger must reuse the existing plan PR, got %d PRs", len(f.prsByNumber))
+	if len(f.prsByNumber) != 0 {
+		t.Fatalf("re-trigger must not open a plan PR, got %d", len(f.prsByNumber))
 	}
-	if got := gitShow(t, r.Loop.Config.RepoURL, "plan-issue-1", "ISSUE-1.md"); !strings.Contains(got, "second plan") {
-		t.Errorf("plan file on origin not updated, content = %q", got)
+	body = f.issues[1].Body
+	if !strings.Contains(body, "second plan") {
+		t.Errorf("plan block on re-trigger should contain new plan; body=%q", body)
 	}
-	// Still no comments on the issue — the plan flow communicates via the
-	// PR, not via issue comments.
+	if strings.Contains(body, "first plan") {
+		t.Errorf("re-trigger should replace the previous plan in place; body=%q", body)
+	}
+	if !strings.Contains(body, "Original request from the maintainer.") {
+		t.Errorf("re-trigger must preserve maintainer text; body=%q", body)
+	}
 	if len(f.comments[1]) != 0 {
 		t.Fatalf("re-run must not post an issue comment, got %v", f.comments[1])
+	}
+}
+
+// TestPublishPlanReplacesLegacyLinkBlock: an issue body still carrying the
+// pre-#432 "[View and comment on the plan](...)" link inside the
+// agentloop:plan markers gets that content replaced by the plan markdown
+// on the first new run — no migration code needed, just the in-place
+// semantics of prependManagedSection.
+func TestPublishPlanReplacesLegacyLinkBlock(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.issues[1].Body = "<!-- agentloop:plan -->\n" +
+		"[View and comment on the plan](http://pr/plan-issue-1/files)\n" +
+		"<!-- /agentloop:plan -->\n\n" +
+		"Original request from the maintainer.\n"
+
+	r := newRunner(t, f, "")
+	planP := planPrompt()
+	planP.UpdateIssueBody = true
+	r.Loop.Prompts = []*config.Prompt{planP}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the new plan"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	body := f.issues[1].Body
+	if strings.Contains(body, "View and comment on the plan") {
+		t.Errorf("legacy plan-link content should have been replaced; body=%q", body)
+	}
+	if !strings.Contains(body, "the new plan") {
+		t.Errorf("plan markdown should now occupy the managed block; body=%q", body)
+	}
+	if !strings.Contains(body, "Original request from the maintainer.") {
+		t.Errorf("maintainer text must be preserved; body=%q", body)
 	}
 }
 
@@ -3628,84 +3631,10 @@ func planPromptWithPRFeedback() *config.Prompt {
 	return p
 }
 
-// TestEnsureLabelsCreatesPlanPRLabel verifies that the do-not-merge label
-// is ensured when a loop contains any plan prompt (UpdateIssueBody=true),
-// and that it is NOT ensured when no plan prompt is configured.
-func TestEnsureLabelsCreatesPlanPRLabel(t *testing.T) {
-	t.Run("plan prompt present", func(t *testing.T) {
-		f := newFake()
-		r := newRunner(t, f, "")
-		planP := planPrompt()
-		planP.UpdateIssueBody = true
-		r.Loop.Prompts = []*config.Prompt{planP}
-		if err := r.Run(context.Background()); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if !f.ensured[PlanPRLabel] {
-			t.Errorf("expected %q to be ensured, got %v", PlanPRLabel, f.ensured)
-		}
-	})
-
-	t.Run("no plan prompt", func(t *testing.T) {
-		f := newFake()
-		r := newRunner(t, f, "")
-		r.Loop.Prompts = []*config.Prompt{codePrompt()}
-		if err := r.Run(context.Background()); err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if f.ensured[PlanPRLabel] {
-			t.Errorf("loops with no plan prompt must not create %q", PlanPRLabel)
-		}
-	})
-}
-
-// TestPRFeedbackPlanPromptUsesStoredPRNumber: pollPRFeedback for the plan
-// prompt looks the PR up via the planPRNumberKey/planPRURLKey persisted
-// at plan-publish time, not via the "issue-N-" branch-prefix path the
-// code prompt uses (a plan branch is "plan-issue-N", which would not
-// match that prefix).
-func TestPRFeedbackPlanPromptUsesStoredPRNumber(t *testing.T) {
-	f := newFake()
-	f.add(1, "guettli", "open", "loop/plan-done")
-	// Record the plan PR's coordinates in meta exactly the way
-	// publishPlanPR does.
-	const planPRNumber = 42
-	f.prsByNumber[planPRNumber] = &fakePR{
-		Number: planPRNumber, Head: "plan-issue-1", HTMLURL: "http://pr/42",
-	}
-	f.prComments[planPRNumber] = []forges.Comment{
-		{ID: 11, Author: forges.User{Login: "guettli"}, Body: "Please tighten step 3."},
-	}
-	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
-	if err := r.store(1).Set(planPRNumberKey, strconv.Itoa(planPRNumber)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.store(1).Set(planPRURLKey, "http://pr/42"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := r.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-
-	got := labelsOf(f, 1)
-	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan-done") {
-		t.Fatalf("PR feedback on plan PR should move issue to in-process, labels = %v", got)
-	}
-	if v, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); !ok || v != "1" {
-		t.Fatalf("prFeedbackAttempts = (%q, %v), want (\"1\", true)", v, ok)
-	}
-	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "11" {
-		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"11\", true)", v, ok)
-	}
-}
-
-// TestPRFeedbackPlanPromptIgnoredWithoutStoredPR: a plan-prompt feedback
-// poll on an OutputLabel issue with no recorded plan PR is a no-op (no
-// fallback to the code-PR prefix lookup, since the plan branch never
-// matches that prefix).
-func TestPRFeedbackPlanPromptIgnoredWithoutStoredPR(t *testing.T) {
+// TestPRFeedbackPlanPromptIgnoredWithoutComments: a plan-prompt feedback
+// poll on an OutputLabel issue with no new comments is a no-op (no PR
+// lookup at all, no relaunch).
+func TestPRFeedbackPlanPromptIgnoredWithoutComments(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-done")
 	r := newRunner(t, f, "")
@@ -3715,49 +3644,30 @@ func TestPRFeedbackPlanPromptIgnoredWithoutStoredPR(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
-		t.Fatalf("plan-done issue with no plan PR should stay in OutputLabel: %v", got)
+		t.Fatalf("plan-done issue with no comments should stay in OutputLabel: %v", got)
 	}
 	if _, ok, _ := r.store(1).Get(prFeedbackAttemptsKey); ok {
-		t.Fatal("prFeedbackAttempts should not be set when no plan PR is recorded")
+		t.Fatal("prFeedbackAttempts should not be set when no comments are present")
 	}
 }
 
-// TestBuildPRFeedbackBodyPlanWording: the prompt body for a plan PR's
+// TestBuildPRFeedbackBodyPlanWording: the prompt body for plan-prompt
 // feedback tells the agent to revise the plan and explicitly forbids
-// pushing commits, because the loop owns the file write for plan PRs.
+// pushing commits, because the loop owns the body write for plan blocks.
+// Plan prompts have no PR, so pr is nil.
 func TestBuildPRFeedbackBodyPlanWording(t *testing.T) {
 	planP := planPrompt()
 	planP.UpdateIssueBody = true
-	pr := &tracker.PR{Number: 7, Head: "plan-issue-1", HTMLURL: "http://pr/7"}
-	body := buildPRFeedbackBody(planP, pr, []forges.Comment{
+	body := buildPRFeedbackBody(planP, nil, nil, []forges.Comment{
 		{ID: 1, Author: forges.User{Login: "guettli"}, Body: "Step 3 needs clarification"},
-	}, nil)
-	for _, want := range []string{"plan PR", "Do not push", "Step 3 needs clarification"} {
+	})
+	for _, want := range []string{"managed block", "Do not push", "Step 3 needs clarification", "(on the issue)"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("plan-feedback body missing %q, got:\n%s", want, body)
 		}
 	}
-}
-
-// TestBuildPRFeedbackBodyLabelsIssueSource: an issue-comment-only feedback
-// round labels the comment with "(on the issue)" so the agent can tell which
-// surface the maintainer used. The bullet on PR vs issue source matters because
-// inline PR diff comments quote the diff hunk implicitly, while issue comments
-// don't — the agent's tool selection differs accordingly.
-func TestBuildPRFeedbackBodyLabelsIssueSource(t *testing.T) {
-	planP := planPrompt()
-	planP.UpdateIssueBody = true
-	pr := &tracker.PR{Number: 7, Head: "plan-issue-1", HTMLURL: "http://pr/7"}
-	body := buildPRFeedbackBody(planP, pr, nil, []forges.Comment{
-		{ID: 9, Author: forges.User{Login: "guettli"}, Body: "Use Secrets, not env vars"},
-	})
-	for _, want := range []string{"(on the issue)", "Use Secrets, not env vars"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("issue-source body missing %q, got:\n%s", want, body)
-		}
-	}
-	if strings.Contains(body, "(on the plan PR)") {
-		t.Errorf("body should not label a plan-PR source when there are no PR comments:\n%s", body)
+	if strings.Contains(body, "pull request") || strings.Contains(body, "plan PR") {
+		t.Errorf("plan-feedback body must not reference a PR; got:\n%s", body)
 	}
 }
 
@@ -4117,30 +4027,19 @@ func TestPRFeedbackOnlyNewComments(t *testing.T) {
 }
 
 // TestFeedbackForwardsIssueCommentForPlanPrompt: the issue #318 case. A
-// plan-done issue gets a new allowlisted comment on the issue itself (no
-// PR-side comments). agentloop must forward it and resume the plan agent —
-// before this fix the comment was silently ignored because pollPRFeedback
-// only looked at PR comments. The baseline (issueFeedbackLastIDKey=0 here)
-// means a comment with ID > 0 is considered new.
+// plan-done issue gets a new allowlisted comment on the issue itself.
+// agentloop must forward it and resume the plan agent — before #318 the
+// comment was silently ignored because pollPRFeedback only looked at PR
+// comments. Post-#432 the plan flow has no PR at all, so the issue
+// comment is the only feedback channel; this test guards both fixes.
 func TestFeedbackForwardsIssueCommentForPlanPrompt(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-done")
-	const planPRNumber = 42
-	f.prsByNumber[planPRNumber] = &fakePR{
-		Number: planPRNumber, Head: "plan-issue-1", HTMLURL: "http://pr/42",
-	}
-	// Empty PR comments — feedback came in on the issue.
 	f.authoredComments[1] = []forges.Comment{
 		{ID: 99, Author: forges.User{Login: "guettli"}, Body: "Use Secrets, not env vars"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
-	if err := r.store(1).Set(planPRNumberKey, strconv.Itoa(planPRNumber)); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.store(1).Set(planPRURLKey, "http://pr/42"); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
