@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CI run {{ .TraceID }}</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1d1f21; }
+  h1 { font-size: 1.25rem; margin-bottom: 0.5rem; }
+  .meta { color: #555; font-size: 0.9rem; margin-bottom: 1rem; }
+  .status { display: inline-block; padding: 0.1em 0.6em; border-radius: 0.25rem; font-size: 0.85rem; font-weight: 600; }
+  .status.ok { background: #d6f5d6; color: #145a14; }
+  .status.error { background: #ffd6d6; color: #6e0707; }
+  .status.unset { background: #eee; color: #555; }
+  details { margin: 0.25rem 0; }
+  details > summary { cursor: pointer; padding: 0.2rem 0.4rem; border-radius: 0.2rem; }
+  details > summary:hover { background: #f3f3f3; }
+  .span-summary { display: inline-flex; gap: 0.6rem; align-items: baseline; }
+  .span-name { font-weight: 500; }
+  .span-duration { color: #666; font-size: 0.85rem; }
+  .span-row { padding: 0.1rem 0; border-left: 2px solid #eaeaea; padding-left: 0.5rem; }
+  .attributes, .logs { margin: 0.4rem 0 0.4rem 1rem; font-size: 0.85rem; color: #333; }
+  .attributes table { border-collapse: collapse; }
+  .attributes td { padding: 0.1rem 0.6rem 0.1rem 0; vertical-align: top; }
+  .attributes td.k { color: #555; }
+  .logs pre { background: #0f111a; color: #d3d7e3; padding: 0.6rem; border-radius: 0.3rem; overflow-x: auto; }
+  .severity { display: inline-block; min-width: 4em; color: #777; font-variant-caps: all-small-caps; }
+  nav a { color: #2a5db0; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<nav><a href="./">&larr; all runs</a></nav>
+<h1>CI run <code>{{ .TraceID }}</code></h1>
+{{ if .HasRoot }}
+<div class="meta">
+  <span class="status {{ statusClass .Root.Span.StatusCode }}">{{ statusLabel .Root.Span.StatusCode }}</span>
+  &middot; <strong>{{ .Root.Span.Name }}</strong>
+  {{ if .Root.Span.ServiceName }}&middot; service: {{ .Root.Span.ServiceName }}{{ end }}
+  &middot; duration: {{ fmtDuration .Duration }}
+  &middot; started: {{ fmtTime .Root.Span.StartTime }}
+  &middot; ended: {{ fmtTime .Root.Span.EndTime }}
+  {{ if .Root.Span.StatusMessage }}<br>{{ .Root.Span.StatusMessage }}{{ end }}
+</div>
+{{ else }}
+<div class="meta">root span not yet exported — showing partial trace</div>
+{{ end }}
+
+<section>
+{{ range .Flat }}
+<details class="span-row" style="margin-left: {{ .Depth }}rem;">
+  <summary>
+    <span class="span-summary">
+      <span class="span-name">{{ .Span.Name }}</span>
+      <span class="span-duration">{{ fmtDuration .Span.Duration }}</span>
+      <span class="status {{ statusClass .Span.StatusCode }}">{{ statusLabel .Span.StatusCode }}</span>
+    </span>
+  </summary>
+  <div class="attributes">
+    <table>
+      <tr><td class="k">span_id</td><td><code>{{ .Span.SpanID }}</code></td></tr>
+      <tr><td class="k">started</td><td>{{ fmtTime .Span.StartTime }}</td></tr>
+      <tr><td class="k">ended</td><td>{{ fmtTime .Span.EndTime }}</td></tr>
+      {{ if .Span.StatusMessage }}<tr><td class="k">message</td><td>{{ .Span.StatusMessage }}</td></tr>{{ end }}
+      {{ $attrs := .Span.Attributes }}
+      {{ range $k := sortKeys $attrs }}
+        <tr><td class="k">{{ $k }}</td><td>{{ index $attrs $k }}</td></tr>
+      {{ end }}
+    </table>
+  </div>
+  {{ if .Logs }}
+  <details class="logs">
+    <summary>Logs ({{ len .Logs }})</summary>
+    <pre>{{ range .Logs }}<span class="severity">{{ .SeverityText }}</span> {{ fmtTime .Time }}  {{ .Body }}
+{{ end }}</pre>
+  </details>
+  {{ end }}
+</details>
+{{ end }}
+</section>
+</body>
+</html>

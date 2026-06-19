@@ -14,6 +14,7 @@ import (
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -85,6 +86,22 @@ func newDaemonCmd() *cobra.Command {
 
 			ctx := cmd.Context()
 
+			// Embedded OTLP receiver + CI viewer. The receiver is only enabled
+			// when both AGENTLOOP_OTEL_TOKEN and DATABASE_URL are set — that
+			// is the operator opting in. The token gates writes to /v1/traces
+			// and /v1/logs; DATABASE_URL is the Postgres DSN handed to lib/pq.
+			// See internal/otelstore, internal/otelrecv, internal/ciview.
+			otelToken := os.Getenv("AGENTLOOP_OTEL_TOKEN")
+			databaseURL := os.Getenv("DATABASE_URL")
+			otelStore, err := openOTelStore(ctx, otelToken, databaseURL)
+			if err != nil {
+				return err
+			}
+			if otelStore != nil {
+				defer func() { _ = otelStore.Close() }()
+				go runOTelRetention(ctx, otelStore)
+			}
+
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
 			// scheduler and marked dirty by the webhook handler. See issue #329.
@@ -125,6 +142,8 @@ func newDaemonCmd() *cobra.Command {
 				OnWebhookDirty:       markDirty,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
+				OTelStore:            otelStore,
+				OTelToken:            otelToken,
 			})
 			if err != nil {
 				return err
@@ -241,6 +260,61 @@ const firstTickLoopDirTimeout = 60 * time.Second
 // for git-sync. Short enough that a healthy startup is unblocked within a
 // second of the clone completing.
 const firstTickLoopDirPollInterval = time.Second
+
+// otelRetentionWindow is the default age past which OTLP spans and logs are
+// purged from the Postgres store. Picked to match the figure in issue #440
+// and match what an operator reading the README expects.
+const otelRetentionWindow = 30 * 24 * time.Hour
+
+// otelRetentionInterval is the period of the retention sweep. Hourly is
+// plenty: the cutoff moves slowly, and the DELETE is cheap.
+const otelRetentionInterval = time.Hour
+
+// openOTelStore returns the Postgres-backed Store when both the bearer token
+// and DATABASE_URL are set, nil when both are empty (the receiver is opt-in),
+// or an error when one is configured without the other — that mismatch is a
+// configuration bug we surface at startup rather than silently ignore.
+func openOTelStore(ctx context.Context, token, dsn string) (otelstore.Store, error) {
+	if token == "" && dsn == "" {
+		return nil, nil
+	}
+	if token == "" {
+		return nil, fmt.Errorf("daemon: DATABASE_URL is set but AGENTLOOP_OTEL_TOKEN is empty; OTLP receiver requires both")
+	}
+	if dsn == "" {
+		return nil, fmt.Errorf("daemon: AGENTLOOP_OTEL_TOKEN is set but DATABASE_URL is empty; OTLP receiver requires both")
+	}
+	store, err := otelstore.OpenPostgres(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: open otel store: %w", err)
+	}
+	log.Printf("daemon: OTLP receiver enabled (postgres, %s retention)", otelRetentionWindow)
+	return store, nil
+}
+
+// runOTelRetention sweeps spans and logs older than otelRetentionWindow once
+// per otelRetentionInterval. Errors are logged but never escalated — the next
+// tick retries on its own. Returns when ctx is cancelled.
+func runOTelRetention(ctx context.Context, store otelstore.Store) {
+	tick := time.NewTicker(otelRetentionInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			cutoff := time.Now().Add(-otelRetentionWindow)
+			n, err := store.PurgeOlderThan(ctx, cutoff)
+			if err != nil {
+				log.Printf("daemon: otel retention sweep failed: %v", err)
+				continue
+			}
+			if n > 0 {
+				log.Printf("daemon: otel retention sweep deleted %d rows older than %s", n, cutoff.UTC())
+			}
+		}
+	}
+}
 
 // waitForLoopDirPopulated polls loopDir until at least one loop config.yaml
 // appears or timeout elapses, honoring ctx. Returns true if a config was seen,
