@@ -2154,6 +2154,14 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	n := issue.Number
 
+	// A closed issue keeps its OutputLabel as a historical marker, so
+	// ListIssuesByLabel still returns it. Resuming a closed issue on a new
+	// comment is never desired (issue #436): if the user wants more work, they
+	// reopen the issue and the next poll picks it up naturally.
+	if issue.State == "closed" {
+		return nil
+	}
+
 	// Locate the PR this prompt opened for the issue. The plan prompt no
 	// longer opens a PR — its result is written into the issue body — so
 	// for UpdateIssueBody prompts we skip the PR lookup entirely and only
