@@ -151,15 +151,9 @@ type tickStats struct {
 	// genuine agent failure in the per-tick summary (issue #298).
 	timedOut int
 
-	// planPRsClosed counts stale do-not-merge plan PRs the loop runner
-	// closed this tick because their issue closed or advanced past the
-	// plan stage (see reconcilePlanPRs).
-	planPRsClosed int
-
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
-	// the tracker (see reconcileCodePRs). Distinct from planPRsClosed so
-	// an operator can tell the two sweeps apart in the tick summary.
+	// the tracker (see reconcileCodePRs).
 	codePRsReaped int
 
 	// stackRetargeted counts stacked-PR retargets performed by
@@ -200,12 +194,12 @@ func (s *tickStats) log(loopName string) {
 			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
 			" ci_workflow_issues_created=%d rate_limited=%d waiting=%d skipped=%d idle_alerted=%d stuck_alerted=%d"+
 			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
-			" infra_retried=%d infra_escalated=%d timed_out=%d plan_prs_closed=%d code_prs_reaped=%d stack_retargeted=%d forge_rate_limited=%d",
+			" infra_retried=%d infra_escalated=%d timed_out=%d code_prs_reaped=%d stack_retargeted=%d forge_rate_limited=%d",
 		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
 		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
 		s.ciWorkflowIssuesCreated, s.rateLimited, s.waiting, s.skipped, s.idleAlerted, s.stuckAlerted,
 		s.merged, s.mergeConflictFixes, s.waitingForReview,
-		s.infraRetried, s.infraEscalated, s.timedOut, s.planPRsClosed, s.codePRsReaped, s.stackRetargeted, s.forgeRateLimited)
+		s.infraRetried, s.infraEscalated, s.timedOut, s.codePRsReaped, s.stackRetargeted, s.forgeRateLimited)
 
 	log.Println(b.String())
 }
@@ -246,7 +240,6 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		InfraRetried:            s.infraRetried,
 		InfraEscalated:          s.infraEscalated,
 		TimedOut:                s.timedOut,
-		PlanPRsClosed:           s.planPRsClosed,
 		CodePRsReaped:           s.codePRsReaped,
 		StackRetargeted:         s.stackRetargeted,
 		ForgeRateLimited:        s.forgeRateLimited,

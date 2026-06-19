@@ -15,8 +15,7 @@ import (
 
 // codePRClosedComment is the short note left on a code PR when
 // reconcileCodePRs closes it because its owning issue is closed or has been
-// deleted. The wording mirrors planPRClosedComment so an operator scanning
-// for closes by the bot reads a consistent message.
+// deleted.
 const codePRClosedComment = "agentloop: owning issue closed or missing — closing this orphan code PR."
 
 // reconcileCodePRs closes code PRs whose owning issue is no longer actionable
@@ -28,8 +27,9 @@ const codePRClosedComment = "agentloop: owning issue closed or missing — closi
 // Identification: a code PR's head branch is "issue-<N>-<slug>" by the agent's
 // naming convention, mirrored by the prefix lookup in pollAutoMerge /
 // pollCIGates. The reconcile parses N back out and consults the issue's state.
-// PRs labelled PlanPRLabel are skipped — reconcilePlanPRs owns those, and the
-// "plan-issue-<N>" branch shape would not even parse as a code branch.
+// PRs labelled PlanPRLabel are skipped — the do-not-merge marker is owned
+// by pre-#432 plan PRs (now an issue-body managed block; see plan.go) and
+// the "plan-issue-<N>" branch shape would not even parse as a code branch.
 //
 // Reaping is conservative on purpose. A code PR is closed only when:
 //   - the owning issue is closed (the work is moot), or
