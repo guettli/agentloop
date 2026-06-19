@@ -1,5 +1,7 @@
-# Runs the same checks as `./run task check` on every PR and on pushes to
-# main. The Go version comes from go.mod so CI and local dev never drift.
+# Runs every check through Dagger (.dagger/main.go) so the same pipeline
+# executes locally (`task ci`) and in GitHub Actions. The toolchain image
+# comes from .devcontainer/Dockerfile; tool versions live in
+# .devcontainer/versions.env.
 name: CI
 
 on:
@@ -20,68 +22,16 @@ jobs:
   check:
     # Plan PRs carry the do-not-merge label and only contain the plan markdown
     # (ISSUE-N.md). They are review-only and never merged, so running the full
-    # Go check suite for them is wasted CI minutes. See #273.
+    # check suite for them is wasted CI minutes. See #273.
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     name: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v6
+      - name: dagger check
+        uses: dagger/dagger-for-github@v6
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.2
-          run_install: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: openapi lint
-        run: pnpm dlx --package=@redocly/cli redocly lint --config api/redocly.yaml api/openapi.yaml
-
-      # Drift guard: regenerate the v1 API code from api/openapi.yaml and fail
-      # if the committed Go + TS sources differ from what `task generate`
-      # would produce. The contract has to stay the single source of truth.
-      - name: api codegen drift
-        run: |
-          go generate ./...
-          pnpm install --frozen-lockfile
-          pnpm run generate:api-ts
-          if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts; then
-            echo "::error::generated API code is out of date; run 'task generate' and commit the result"
-            git --no-pager diff --stat -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts
-            git --no-pager diff -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts
-            exit 1
-          fi
-
-      - name: gofmt
-        run: |
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then
-            echo "::error::gofmt found unformatted files:"
-            echo "$out"
-            exit 1
-          fi
-
-      - name: go vet
-        run: go vet ./...
-
-      # v9 installs golangci-lint v2, matching the `version: "2"` .golangci.yaml.
-      # The pinned version must be built with Go >= the go.mod toolchain; keep
-      # local installs (https://golangci-lint.run/usage/install/) in lockstep
-      # with v2.12.2.
-      - uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.12.2
-
-      - name: go build
-        run: go build ./...
-
-      - name: go test
-        run: go test ./...
+          version: "0.21.7"
+          module: .dagger
+          call: check --source=.

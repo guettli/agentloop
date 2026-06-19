@@ -1,0 +1,180 @@
+// Package main is the agentloop CI pipeline expressed as a Dagger module.
+//
+// Every check that runs in GitHub Actions can also run locally with the same
+// container image and the same arguments:
+//
+//	dagger -m .dagger call check --source=.
+//
+// The base container is built from .devcontainer/Dockerfile so VS Code Dev
+// Containers and CI share one toolchain image; tool versions live in
+// .devcontainer/versions.env. See docs/dagger.md for the full picture.
+package main
+
+import (
+	"context"
+	"strings"
+
+	"main/internal/dagger"
+
+	"golang.org/x/sync/errgroup"
+)
+
+// Agentloop is the module entrypoint. Each exported method becomes a Dagger
+// function callable as `dagger call <name>`.
+type Agentloop struct{}
+
+// base returns the container shared by every check: the .devcontainer image
+// with the repo mounted at /workspace and Go / pnpm / golangci-lint caches
+// wired up to Dagger CacheVolumes.
+//
+// Every check starts from the same Container value so Dagger can dedupe the
+// underlying image build across a parallel Check fan-out.
+func (m *Agentloop) base(source *dagger.Directory) *dagger.Container {
+	devcontainer := source.Directory(".devcontainer")
+	img := dag.Container().Build(devcontainer)
+	return img.
+		WithMountedCache("/root/.cache/go-build", dag.CacheVolume("agentloop-go-build")).
+		WithMountedCache("/root/go/pkg/mod", dag.CacheVolume("agentloop-go-mod")).
+		WithMountedCache("/root/.cache/golangci-lint", dag.CacheVolume("agentloop-golangci")).
+		WithMountedCache("/root/.local/share/pnpm/store", dag.CacheVolume("agentloop-pnpm")).
+		WithMountedDirectory("/workspace", source).
+		WithWorkdir("/workspace")
+}
+
+// Fmt fails if any Go source is not gofmt-clean.
+func (m *Agentloop) Fmt(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"sh", "-eu", "-c",
+			`out=$(gofmt -l .); if [ -n "$out" ]; then echo "$out"; exit 1; fi`}).
+		Stdout(ctx)
+}
+
+// Vet runs `go vet ./...`.
+func (m *Agentloop) Vet(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"go", "vet", "./..."}).
+		Stdout(ctx)
+}
+
+// Lint runs golangci-lint over the whole module. The .golangci.yaml file in
+// the repo root is picked up automatically.
+func (m *Agentloop) Lint(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"golangci-lint", "run", "./..."}).
+		Stdout(ctx)
+}
+
+// OpenAPILint runs the redocly linter against api/openapi.yaml using the
+// project's redocly config.
+func (m *Agentloop) OpenAPILint(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"redocly", "lint", "--config", "api/redocly.yaml", "api/openapi.yaml"}).
+		Stdout(ctx)
+}
+
+// CodegenDrift regenerates the API clients (Go + TS) and the config JSON
+// schema, then fails if any of the committed sources differ. This is the
+// contract that keeps api/openapi.yaml the single source of truth.
+//
+// The check snapshots the generated files first instead of using `git diff`
+// so it does not depend on .git being mounted into the container.
+func (m *Agentloop) CodegenDrift(ctx context.Context, source *dagger.Directory) (string, error) {
+	const script = `
+set -eu
+mkdir -p /tmp/before
+cp internal/webui/apiv1/zz_generated.go /tmp/before/zz_generated.go
+cp frontend/src/lib/api/openapi.d.ts /tmp/before/openapi.d.ts
+cp api/config.schema.json /tmp/before/config.schema.json
+
+go generate ./...
+pnpm install --frozen-lockfile
+pnpm run generate:api-ts
+
+fail=0
+for pair in \
+  internal/webui/apiv1/zz_generated.go:/tmp/before/zz_generated.go \
+  frontend/src/lib/api/openapi.d.ts:/tmp/before/openapi.d.ts \
+  api/config.schema.json:/tmp/before/config.schema.json; do
+  now="${pair%%:*}"
+  before="${pair##*:}"
+  if ! diff -u "$before" "$now"; then
+    echo "::error::$now is out of date; run 'task generate' and commit the result" >&2
+    fail=1
+  fi
+done
+exit $fail
+`
+	return m.base(source).
+		WithExec([]string{"sh", "-c", script}).
+		Stdout(ctx)
+}
+
+// Build runs `go build ./...`.
+func (m *Agentloop) Build(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"go", "build", "./..."}).
+		Stdout(ctx)
+}
+
+// Test runs `go test ./...`. Build and module caches are shared with the
+// other checks via the base container's CacheVolumes.
+func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"go", "test", "./..."}).
+		Stdout(ctx)
+}
+
+// Check runs every CI step in parallel and aggregates failures. The output
+// is the concatenated stdout of each step, ordered by completion.
+//
+// This is what `task ci` and the GitHub Actions workflow both call so a green
+// `dagger call check` locally implies a green CI run.
+func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string, error) {
+	steps := []struct {
+		name string
+		run  func(context.Context, *dagger.Directory) (string, error)
+	}{
+		{"fmt", m.Fmt},
+		{"vet", m.Vet},
+		{"lint", m.Lint},
+		{"openapi-lint", m.OpenAPILint},
+		{"codegen-drift", m.CodegenDrift},
+		{"build", m.Build},
+		{"test", m.Test},
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	results := make([]checkResult, len(steps))
+	for i, step := range steps {
+		i, step := i, step
+		g.Go(func() error {
+			out, err := step.run(gctx, source)
+			results[i] = checkResult{name: step.name, out: out}
+			return err
+		})
+	}
+	err := g.Wait()
+	return joinResults(results), err
+}
+
+type checkResult struct {
+	name string
+	out  string
+}
+
+func joinResults(rs []checkResult) string {
+	var b strings.Builder
+	for _, r := range rs {
+		if r.name == "" {
+			continue
+		}
+		b.WriteString("=== ")
+		b.WriteString(r.name)
+		b.WriteString(" ===\n")
+		b.WriteString(r.out)
+		if !strings.HasSuffix(r.out, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
