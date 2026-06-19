@@ -1,4 +1,8 @@
 # See https://pre-commit.com. Install the hook with: ./run task setup
+#
+# These hooks intentionally call the Go toolchain directly so a commit
+# does not pay for a container build. To run the full CI pipeline via
+# Dagger (and so against the exact image CI uses), run `task ci`.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
