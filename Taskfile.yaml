@@ -84,3 +84,8 @@ tasks:
       - task: vet
       - task: lint
       - task: test
+
+  ci:
+    desc: Run the exact CI pipeline locally via Dagger (.dagger/main.go)
+    cmds:
+      - dagger -m .dagger call check --source=.

@@ -1,0 +1,23 @@
+{
+  "name": "agentloop",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "remoteUser": "root",
+  "mounts": [
+    "source=agentloop-go-build,target=/root/.cache/go-build,type=volume",
+    "source=agentloop-go-mod,target=/root/go/pkg/mod,type=volume",
+    "source=agentloop-pnpm,target=/root/.local/share/pnpm/store,type=volume"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "svelte.svelte-vscode",
+        "redhat.vscode-yaml"
+      ]
+    }
+  },
+  "postCreateCommand": "go mod download && pnpm install --frozen-lockfile"
+}
