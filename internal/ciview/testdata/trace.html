@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CI run 00112233445566778899aabbccddeeff</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1d1f21; }
+  h1 { font-size: 1.25rem; margin-bottom: 0.5rem; }
+  .meta { color: #555; font-size: 0.9rem; margin-bottom: 1rem; }
+  .status { display: inline-block; padding: 0.1em 0.6em; border-radius: 0.25rem; font-size: 0.85rem; font-weight: 600; }
+  .status.ok { background: #d6f5d6; color: #145a14; }
+  .status.error { background: #ffd6d6; color: #6e0707; }
+  .status.unset { background: #eee; color: #555; }
+  details { margin: 0.25rem 0; }
+  details > summary { cursor: pointer; padding: 0.2rem 0.4rem; border-radius: 0.2rem; }
+  details > summary:hover { background: #f3f3f3; }
+  .span-summary { display: inline-flex; gap: 0.6rem; align-items: baseline; }
+  .span-name { font-weight: 500; }
+  .span-duration { color: #666; font-size: 0.85rem; }
+  .span-row { padding: 0.1rem 0; border-left: 2px solid #eaeaea; padding-left: 0.5rem; }
+  .attributes, .logs { margin: 0.4rem 0 0.4rem 1rem; font-size: 0.85rem; color: #333; }
+  .attributes table { border-collapse: collapse; }
+  .attributes td { padding: 0.1rem 0.6rem 0.1rem 0; vertical-align: top; }
+  .attributes td.k { color: #555; }
+  .logs pre { background: #0f111a; color: #d3d7e3; padding: 0.6rem; border-radius: 0.3rem; overflow-x: auto; }
+  .severity { display: inline-block; min-width: 4em; color: #777; font-variant-caps: all-small-caps; }
+  nav a { color: #2a5db0; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<nav><a href="./">&larr; all runs</a></nav>
+<h1>CI run <code>00112233445566778899aabbccddeeff</code></h1>
+
+<div class="meta">
+  <span class="status ok">ok</span>
+  &middot; <strong>build</strong>
+  &middot; service: dagger
+  &middot; duration: 2s
+  &middot; started: 2026-06-01 12:00:00 UTC
+  &middot; ended: 2026-06-01 12:00:02 UTC
+  
+</div>
+
+
+<section>
+
+<details class="span-row" style="margin-left: 0rem;">
+  <summary>
+    <span class="span-summary">
+      <span class="span-name">build</span>
+      <span class="span-duration">2s</span>
+      <span class="status ok">ok</span>
+    </span>
+  </summary>
+  <div class="attributes">
+    <table>
+      <tr><td class="k">span_id</td><td><code>0011223344556677</code></td></tr>
+      <tr><td class="k">started</td><td>2026-06-01 12:00:00 UTC</td></tr>
+      <tr><td class="k">ended</td><td>2026-06-01 12:00:02 UTC</td></tr>
+      
+      
+      
+        <tr><td class="k">repo</td><td>guettli/agentloop</td></tr>
+      
+    </table>
+  </div>
+  
+</details>
+
+<details class="span-row" style="margin-left: 1rem;">
+  <summary>
+    <span class="span-summary">
+      <span class="span-name">go test</span>
+      <span class="span-duration">1.8s</span>
+      <span class="status ok">ok</span>
+    </span>
+  </summary>
+  <div class="attributes">
+    <table>
+      <tr><td class="k">span_id</td><td><code>8899aabbccddeeff</code></td></tr>
+      <tr><td class="k">started</td><td>2026-06-01 12:00:00 UTC</td></tr>
+      <tr><td class="k">ended</td><td>2026-06-01 12:00:01 UTC</td></tr>
+      
+      
+      
+    </table>
+  </div>
+  
+  <details class="logs">
+    <summary>Logs (1)</summary>
+    <pre><span class="severity">INFO</span> 2026-06-01 12:00:00 UTC  PASS: TestSomething
+</pre>
+  </details>
+  
+</details>
+
+</section>
+</body>
+</html>

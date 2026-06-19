@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CI runs</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1d1f21; }
+  h1 { font-size: 1.25rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
+  th { font-weight: 600; color: #555; font-size: 0.85rem; }
+  td.status { width: 6rem; }
+  .ok { color: #145a14; }
+  .error { color: #6e0707; }
+  .unset { color: #555; }
+  a { color: #2a5db0; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .empty { color: #777; }
+</style>
+</head>
+<body>
+<h1>CI runs</h1>
+{{ if . }}
+<table>
+  <thead>
+    <tr><th>status</th><th>service</th><th>pipeline</th><th>started</th><th>duration</th><th>trace</th></tr>
+  </thead>
+  <tbody>
+  {{ range . }}
+    <tr>
+      <td class="status {{ statusClass .StatusCode }}">{{ statusLabel .StatusCode }}</td>
+      <td>{{ .ServiceName }}</td>
+      <td>{{ .Name }}</td>
+      <td>{{ fmtTime .StartTime }}</td>
+      <td>{{ fmtDuration (.EndTime.Sub .StartTime) }}</td>
+      <td><a href="./{{ .TraceID }}"><code>{{ .TraceID }}</code></a></td>
+    </tr>
+  {{ end }}
+  </tbody>
+</table>
+{{ else }}
+<p class="empty">No runs yet.</p>
+{{ end }}
+</body>
+</html>

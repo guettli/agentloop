@@ -103,6 +103,41 @@ func TestWaitForLoopDirPopulatedTimesOut(t *testing.T) {
 	}
 }
 
+// TestOpenOTelStoreGuards exercises the env-var configuration matrix for the
+// embedded OTLP receiver. Both unset is the default (receiver disabled); both
+// set succeeds (covered by integration tests against a real Postgres); one set
+// is a config bug and must fail loudly at startup.
+func TestOpenOTelStoreGuards(t *testing.T) {
+	cases := []struct {
+		name    string
+		token   string
+		dsn     string
+		wantErr bool
+		wantNil bool
+	}{
+		{"both empty -> disabled", "", "", false, true},
+		{"token without dsn", "secret", "", true, false},
+		{"dsn without token", "", "postgres://localhost/db", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := openOTelStore(context.Background(), tc.token, tc.dsn)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got nil store=%v", s)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantNil && s != nil {
+				t.Errorf("want nil store, got %v", s)
+			}
+		})
+	}
+}
+
 // TestWaitForLoopDirPopulatedHonorsContext makes sure a cancelled context
 // short-circuits the wait, so shutdown during the first-tick race is clean.
 func TestWaitForLoopDirPopulatedHonorsContext(t *testing.T) {
