@@ -263,6 +263,14 @@ func (c *CachedClient) ListIssueLabelEvents(ctx context.Context, number int) ([]
 	return c.under.ListIssueLabelEvents(ctx, number)
 }
 
+// BranchHeadSHA passes through to the live client. The mirror does not track
+// branch tips, and the Runner already memoises the per-tick lookup behind
+// ensureCloneCache so each tick contacts the forge once regardless of how many
+// per-issue clones are seeded from the cache (issue #449).
+func (c *CachedClient) BranchHeadSHA(ctx context.Context, branch string) (string, error) {
+	return c.under.BranchHeadSHA(ctx, branch)
+}
+
 // ---- writes (forward + write-through + MarkDirty) -------------------------
 
 // EnsureLabel forwards to the underlying client on the first call (per

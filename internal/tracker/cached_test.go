@@ -124,6 +124,7 @@ func (c *countingTracker) SetPRLabels(context.Context, int, []string) error     
 func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEvent, error) {
 	return nil, ErrLabelTimingUnsupported
 }
+func (c *countingTracker) BranchHeadSHA(context.Context, string) (string, error) { return "", nil }
 
 var _ Tracker = (*countingTracker)(nil)
 

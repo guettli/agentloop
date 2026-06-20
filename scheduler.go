@@ -287,6 +287,16 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		tr, err = tracker.New(ctx, l.Config.RepoURL)
 	}
 	if err != nil {
+		// A repo-host mismatch is a config error: the configured repoURL
+		// points at a host that does not host this owner/repo (typically
+		// a stale mirror — issue #449). Log a one-line diagnostic and skip
+		// the tick so the daemon stays up while the operator fixes the
+		// configuration; a transient forge outage is bubbled up unchanged.
+		if errors.Is(err, tracker.ErrRepoHostMismatch) {
+			log.Printf("loop %s: repoURL %q is not a live repository on its own host — refusing to start (see issue #449): %v",
+				l.Name, l.Config.RepoURL, err)
+			return nil
+		}
 		return err
 	}
 	notifier, err := notify.New(l.Config.SupervisorNotifyURLs)

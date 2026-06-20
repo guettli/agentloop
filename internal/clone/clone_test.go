@@ -220,6 +220,49 @@ func TestRemove(t *testing.T) {
 	}
 }
 
+func TestHasCommitPresent(t *testing.T) {
+	origin := initOrigin(t)
+	sha := gitOutput(t, origin, "rev-parse", "HEAD")
+
+	ok, err := HasCommit(context.Background(), origin, sha)
+	if err != nil {
+		t.Fatalf("HasCommit: %v", err)
+	}
+	if !ok {
+		t.Fatalf("HasCommit(%s) = false; want true", sha)
+	}
+}
+
+func TestHasCommitAbsent(t *testing.T) {
+	origin := initOrigin(t)
+	// A well-formed SHA that is not in the repo's object database.
+	bogus := "0123456789012345678901234567890123456789"
+
+	ok, err := HasCommit(context.Background(), origin, bogus)
+	if err != nil {
+		t.Fatalf("HasCommit: %v", err)
+	}
+	if ok {
+		t.Fatalf("HasCommit(%s) = true; want false", bogus)
+	}
+}
+
+func TestHasCommitNotARepo(t *testing.T) {
+	dir := t.TempDir()
+	_, err := HasCommit(context.Background(), dir, "0123456789012345678901234567890123456789")
+	if err == nil {
+		t.Fatal("expected error for non-repo directory")
+	}
+}
+
+func TestHasCommitEmptySHA(t *testing.T) {
+	origin := initOrigin(t)
+	_, err := HasCommit(context.Background(), origin, "")
+	if err == nil {
+		t.Fatal("expected error for empty sha")
+	}
+}
+
 func TestCredArgs(t *testing.T) {
 	// No helper: args unchanged.
 	got := CredArgs("", "fetch", "--prune", "origin")
