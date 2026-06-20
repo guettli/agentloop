@@ -13,7 +13,6 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/guettli/agentloop/internal/metrics"
-	"github.com/guettli/agentloop/internal/otelrecv"
 	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -75,18 +74,11 @@ type Config struct {
 	// worker feeds. nil disables /metrics (the endpoint returns 503).
 	Metrics *metrics.Registry
 
-	// OTelStore is the persistent backing store for the embedded OTLP
-	// receiver and the /ci/... HTML viewer. nil disables both the receiver
-	// endpoints (/v1/traces, /v1/logs) and the viewer routes — requests to
-	// either then 404.
+	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
+	// nil disables the viewer routes — requests then 404. OTLP ingestion is
+	// handled by a sidecar OpenTelemetry Collector; the daemon never accepts
+	// /v1/traces or /v1/logs itself.
 	OTelStore otelstore.Store
-
-	// OTelToken is the required Bearer credential for the receiver. Empty
-	// disables the receiver — the daemon refuses to enable the endpoints
-	// without a token. The viewer routes do not require this token; they
-	// share the same authentication posture as /metrics (operator-only
-	// listener / fronting proxy).
-	OTelToken string
 }
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
@@ -165,14 +157,12 @@ func (s *Server) routes() {
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// OTLP receiver + CI viewer. Both gate on cfg.OTelStore being non-nil:
-	// the daemon only wires it up when DATABASE_URL + AGENTLOOP_OTEL_TOKEN
-	// are set. The viewer reuses the listener so a single TLS / auth-proxy
-	// fronting the Web UI also fronts /ci/... — same posture as /metrics.
-	if s.cfg.OTelStore != nil && s.cfg.OTelToken != "" {
-		recv := otelrecv.New(s.cfg.OTelStore, s.cfg.OTelToken)
-		recv.Routes(s.mux)
-	}
+	// CI viewer. Gates on cfg.OTelStore being non-nil; the daemon only wires
+	// it up when CLICKHOUSE_DSN is set. OTLP ingestion runs in a sidecar
+	// OpenTelemetry Collector that lands data in ClickHouse; the daemon
+	// queries those tables read-only. The viewer reuses the listener so a
+	// single TLS / auth-proxy fronting the Web UI also fronts /ci/... —
+	// same posture as /metrics.
 	if s.cfg.OTelStore != nil {
 		s.mux.HandleFunc("GET /ci/", s.handleCIIndex)
 		s.mux.HandleFunc("GET /ci/{traceID}", s.handleCITrace)

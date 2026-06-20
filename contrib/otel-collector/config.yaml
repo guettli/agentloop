@@ -1,0 +1,81 @@
+# OpenTelemetry Collector configuration for the agentloop CI viewer backend.
+#
+# Producers (Dagger pipelines, the agentloop process itself, future apps) send
+# OTLP/HTTP to this Collector with an Authorization: Bearer <AGENTLOOP_OTEL_TOKEN>
+# header. The Collector terminates the token via bearertokenauth, batches the
+# data, and writes spans, logs and metrics into ClickHouse using the upstream
+# clickhouseexporter (default tables: otel_traces, otel_logs, otel_metrics).
+#
+# The agentloop daemon reads those tables read-only via CLICKHOUSE_DSN to
+# render the /ci/<traceID> viewer; it does not write to ClickHouse itself.
+#
+# This file ships with sane defaults for a single-tenant agentloop install.
+# Image pin: see contrib/otel-collector/docker-compose.yaml.
+
+extensions:
+  bearertokenauth:
+    scheme: Bearer
+    # The token is read from the environment so the collector image can be
+    # shared across deployments. Set AGENTLOOP_OTEL_TOKEN in the Collector
+    # process (matches the same env name producers set in OTEL_EXPORTER_OTLP_HEADERS).
+    token: ${env:AGENTLOOP_OTEL_TOKEN}
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        auth:
+          authenticator: bearertokenauth
+
+processors:
+  # Bound memory before the batch processor so a producer burst cannot push
+  # the Collector to OOM. Limits are conservative; raise for high-throughput
+  # CI fleets.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+  batch:
+    # ClickHouse hates tiny inserts; batch at least a couple of seconds of
+    # traffic before flushing.
+    send_batch_size: 1024
+    timeout: 5s
+
+exporters:
+  clickhouse:
+    # DSN format: clickhouse://user:pass@host:9000/?dial_timeout=10s
+    # The exporter creates otel_traces / otel_logs / otel_metrics in the
+    # configured database on first start; the daemon's read user only needs
+    # SELECT on those tables.
+    endpoint: ${env:CLICKHOUSE_ENDPOINT}
+    username: ${env:CLICKHOUSE_USERNAME}
+    password: ${env:CLICKHOUSE_PASSWORD}
+    database: otel
+    # 30 days matches the previous Postgres-backed retention. Storage is
+    # cheap in ClickHouse; bump if the daemon ever grows long-term query
+    # workloads.
+    ttl: 720h
+    create_schema: true
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 5m
+
+service:
+  extensions: [bearertokenauth]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]
