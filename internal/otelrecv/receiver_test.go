@@ -2,6 +2,7 @@ package otelrecv
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -265,6 +266,130 @@ func TestTracesRejectsUnknownContentType(t *testing.T) {
 	mux.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("status %d, want 400 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+// TestRedactsEnvSecretsFromTracesAndLogs proves that values pulled from an
+// env var whose key looks sensitive (AGENTLOOP_TEST_SECRET → ..._KEY name
+// pattern would match, but we use ..._SECRET here directly), plus the
+// hardcoded CI dummy value, are stripped before they reach the store.
+//
+// The test sends a span whose Name / StatusMessage / Attributes embed the
+// secret, and a log whose Body / Attributes embed it, and asserts every field
+// comes back as [REDACTED].
+func TestRedactsEnvSecretsFromTracesAndLogs(t *testing.T) {
+	const envSecret = "supersecretval"
+	t.Setenv("AGENTLOOP_TEST_SECRET", envSecret)
+
+	store := otelstore.NewMemoryStore()
+	recv := New(store, "")
+	mux := http.NewServeMux()
+	recv.Routes(mux)
+
+	// Both secrets appear in the same string so we can confirm both get
+	// rewritten in one pass.
+	inline := func(label string) string {
+		return label + " env=" + envSecret + " dummy=" + dummySecret
+	}
+
+	traceReq := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			Resource: &resourcepb.Resource{
+				Attributes: []*commonpb.KeyValue{
+					kv("service.name", "dagger"),
+					kv("deployment.env", inline("prod")),
+				},
+			},
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId:           fixedTraceID,
+					SpanId:            fixedRootSpanID,
+					Name:              inline("step"),
+					Kind:              tracepb.Span_SPAN_KIND_INTERNAL,
+					StartTimeUnixNano: 1_700_000_000_000_000_000,
+					EndTimeUnixNano:   1_700_000_002_000_000_000,
+					Status: &tracepb.Status{
+						Code:    tracepb.Status_STATUS_CODE_ERROR,
+						Message: inline("status"),
+					},
+					Attributes: []*commonpb.KeyValue{kv("cmd", inline("bash"))},
+				}},
+			}},
+		}},
+	}
+	postOTLP(t, mux, "/v1/traces", traceReq)
+
+	logReq := &collogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			Resource: &resourcepb.Resource{
+				Attributes: []*commonpb.KeyValue{
+					kv("service.name", "dagger"),
+					kv("deployment.env", inline("prod")),
+				},
+			},
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{{
+					TimeUnixNano: 1_700_000_001_000_000_000,
+					TraceId:      fixedTraceID,
+					SpanId:       fixedRootSpanID,
+					Body: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{
+						StringValue: inline("log"),
+					}},
+					Attributes: []*commonpb.KeyValue{kv("argv", inline("echo"))},
+				}},
+			}},
+		}},
+	}
+	postOTLP(t, mux, "/v1/logs", logReq)
+
+	tr, err := store.GetTrace(context.Background(), hex.EncodeToString(fixedTraceID))
+	if err != nil {
+		t.Fatalf("GetTrace: %v", err)
+	}
+	if len(tr.Spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(tr.Spans))
+	}
+	if len(tr.Logs) != 1 {
+		t.Fatalf("got %d logs, want 1", len(tr.Logs))
+	}
+
+	checks := []struct {
+		field string
+		got   string
+	}{
+		{"span.Name", tr.Spans[0].Name},
+		{"span.StatusMessage", tr.Spans[0].StatusMessage},
+		{"span.Attributes[cmd]", tr.Spans[0].Attributes["cmd"]},
+		{"span.ResourceAttributes[deployment.env]", tr.Spans[0].ResourceAttributes["deployment.env"]},
+		{"log.Body", tr.Logs[0].Body},
+		{"log.Attributes[argv]", tr.Logs[0].Attributes["argv"]},
+		{"log.ResourceAttributes[deployment.env]", tr.Logs[0].ResourceAttributes["deployment.env"]},
+	}
+	for _, c := range checks {
+		if strings.Contains(c.got, envSecret) {
+			t.Errorf("%s leaked env secret: %q", c.field, c.got)
+		}
+		if strings.Contains(c.got, dummySecret) {
+			t.Errorf("%s leaked dummy secret: %q", c.field, c.got)
+		}
+		if !strings.Contains(c.got, "[REDACTED]") {
+			t.Errorf("%s missing [REDACTED] marker: %q", c.field, c.got)
+		}
+	}
+}
+
+func postOTLP(t *testing.T, mux *http.ServeMux, path string, msg proto.Message) {
+	t.Helper()
+	body, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", path, err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST %s: status %d: %s", path, w.Code, w.Body.String())
 	}
 }
 
