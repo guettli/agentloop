@@ -50,6 +50,7 @@ type Receiver struct {
 	store          otelstore.Store
 	token          string
 	onRootFinished func(traceID string)
+	redactor       *redactor
 }
 
 // Option configures the Receiver.
@@ -66,8 +67,13 @@ func WithRootFinishedCallback(fn func(traceID string)) Option {
 // New constructs a Receiver. token is the required Bearer credential; passing
 // an empty token disables auth (intended for tests only — the daemon refuses
 // to wire up the receiver without a token).
+//
+// The receiver snapshots the daemon environment at construction time so any
+// values that look like secrets (env vars whose key contains TOKEN, SECRET,
+// PASSWORD, KEY or PASS) are stripped from incoming spans / logs before they
+// reach the store. See redact.go for the rules.
 func New(store otelstore.Store, token string, opts ...Option) *Receiver {
-	r := &Receiver{store: store, token: token}
+	r := &Receiver{store: store, token: token, redactor: newRedactorFromEnv()}
 	for _, o := range opts {
 		o(r)
 	}
@@ -94,7 +100,7 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid OTLP payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	spans, roots := flattenSpans(msg.GetResourceSpans())
+	spans, roots := r.flattenSpans(msg.GetResourceSpans())
 	if err := r.store.WriteSpans(req.Context(), spans); err != nil {
 		log.Printf("otelrecv: write spans: %v", err)
 		http.Error(w, "store error", http.StatusInternalServerError)
@@ -121,7 +127,7 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid OTLP payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	logs := flattenLogs(msg.GetResourceLogs())
+	logs := r.flattenLogs(msg.GetResourceLogs())
 	if err := r.store.WriteLogs(req.Context(), logs); err != nil {
 		log.Printf("otelrecv: write logs: %v", err)
 		http.Error(w, "store error", http.StatusInternalServerError)
@@ -196,12 +202,16 @@ func writeOTLPAccepted(w http.ResponseWriter, req *http.Request) {
 // per OTLP Span. The second return value carries the trace ids of every root
 // span seen in this batch, in insertion order — used by the receiver to
 // trigger the HTML render hook.
-func flattenSpans(rsList []*tracepb.ResourceSpans) ([]otelstore.Span, []string) {
+//
+// Every string-valued field is run through the receiver's redactor so secrets
+// observed in the daemon environment (and the hardcoded CI dummy secret)
+// never reach the store.
+func (r *Receiver) flattenSpans(rsList []*tracepb.ResourceSpans) ([]otelstore.Span, []string) {
 	var spans []otelstore.Span
 	var roots []string
 	seenRoot := make(map[string]struct{})
 	for _, rs := range rsList {
-		resAttrs := flattenAttrs(rs.GetResource().GetAttributes())
+		resAttrs := r.redactor.redactMap(flattenAttrs(rs.GetResource().GetAttributes()))
 		serviceName := resAttrs["service.name"]
 		for _, ss := range rs.GetScopeSpans() {
 			for _, sp := range ss.GetSpans() {
@@ -209,17 +219,17 @@ func flattenSpans(rsList []*tracepb.ResourceSpans) ([]otelstore.Span, []string) 
 					TraceID:            hex.EncodeToString(sp.GetTraceId()),
 					SpanID:             hex.EncodeToString(sp.GetSpanId()),
 					ParentSpanID:       hex.EncodeToString(sp.GetParentSpanId()),
-					Name:               sp.GetName(),
+					Name:               r.redactor.redact(sp.GetName()),
 					Kind:               int32(sp.GetKind()),
 					StartTime:          time.Unix(0, int64(sp.GetStartTimeUnixNano())).UTC(),
 					EndTime:            time.Unix(0, int64(sp.GetEndTimeUnixNano())).UTC(),
-					Attributes:         flattenAttrs(sp.GetAttributes()),
+					Attributes:         r.redactor.redactMap(flattenAttrs(sp.GetAttributes())),
 					ResourceAttributes: resAttrs,
 					ServiceName:        serviceName,
 				}
 				if st := sp.GetStatus(); st != nil {
 					out.StatusCode = int32(st.GetCode())
-					out.StatusMessage = st.GetMessage()
+					out.StatusMessage = r.redactor.redact(st.GetMessage())
 				}
 				spans = append(spans, out)
 				if out.IsRoot() && out.TraceID != "" {
@@ -234,10 +244,10 @@ func flattenSpans(rsList []*tracepb.ResourceSpans) ([]otelstore.Span, []string) 
 	return spans, roots
 }
 
-func flattenLogs(rlList []*logspb.ResourceLogs) []otelstore.LogRecord {
+func (r *Receiver) flattenLogs(rlList []*logspb.ResourceLogs) []otelstore.LogRecord {
 	var logs []otelstore.LogRecord
 	for _, rl := range rlList {
-		resAttrs := flattenAttrs(rl.GetResource().GetAttributes())
+		resAttrs := r.redactor.redactMap(flattenAttrs(rl.GetResource().GetAttributes()))
 		serviceName := resAttrs["service.name"]
 		for _, sl := range rl.GetScopeLogs() {
 			for _, rec := range sl.GetLogRecords() {
@@ -247,8 +257,8 @@ func flattenLogs(rlList []*logspb.ResourceLogs) []otelstore.LogRecord {
 					Time:               time.Unix(0, int64(rec.GetTimeUnixNano())).UTC(),
 					SeverityNumber:     int32(rec.GetSeverityNumber()),
 					SeverityText:       rec.GetSeverityText(),
-					Body:               anyValueString(rec.GetBody()),
-					Attributes:         flattenAttrs(rec.GetAttributes()),
+					Body:               r.redactor.redact(anyValueString(rec.GetBody())),
+					Attributes:         r.redactor.redactMap(flattenAttrs(rec.GetAttributes())),
 					ResourceAttributes: resAttrs,
 					ServiceName:        serviceName,
 				})
