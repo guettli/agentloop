@@ -1,18 +1,14 @@
-// Package otelstore persists OpenTelemetry spans and log records produced by
-// Dagger CI pipelines.
+// Package otelstore exposes the read surface the daemon uses to render OTel
+// traces and logs produced by Dagger CI pipelines.
 //
 // The package exposes one interface — Store — and two implementations:
 //
-//   - PostgresStore writes to a PostgreSQL database. The schema is applied at
-//     open time, so a fresh database is usable on first connect.
-//   - MemoryStore holds everything in memory. It is intended for tests and for
-//     the daemon's "DATABASE_URL unset" mode (where the receiver is also
-//     disabled, but a few smoke tests still exercise the in-memory path).
-//
-// The OTLP shape (resource spans, scope spans, log records) is flattened into
-// two tables: one row per Span and one row per LogRecord. Resource attributes
-// are denormalised onto each row so a single SELECT WHERE trace_id = $1 is
-// enough to reconstruct everything the HTML viewer needs.
+//   - ClickHouseStore reads the tables written by the upstream
+//     opentelemetry-collector-contrib clickhouseexporter. Writes are owned by
+//     a sidecar OpenTelemetry Collector; the daemon is read-only.
+//   - MemoryStore holds everything in memory. It is the test fallback and
+//     keeps WriteSpans / WriteLogs as concrete helpers tests use to seed
+//     fixture data — those helpers are deliberately not on the interface.
 package otelstore
 
 import (
@@ -48,8 +44,8 @@ func (s Span) Duration() time.Duration { return s.EndTime.Sub(s.StartTime) }
 // LogRecord is one OpenTelemetry log record, flattened the same way Span is.
 //
 // SpanID may be empty (record not associated with a span); TraceID is also
-// optional, but the receiver only persists logs that carry a trace id so the
-// viewer always has somewhere to attach them.
+// optional, but the viewer only renders logs that carry a trace id so the
+// page always has somewhere to attach them.
 type LogRecord struct {
 	TraceID            string
 	SpanID             string
@@ -71,8 +67,8 @@ type Trace struct {
 }
 
 // Root returns the root span of the trace, or false if none was found. A
-// trace can briefly have no root in-flight; once the receiver has the
-// ExportTraceServiceRequest containing the root, this returns true.
+// trace can briefly have no root in-flight; once the Collector has written
+// the root span, this returns true.
 func (t Trace) Root() (Span, bool) {
 	for _, s := range t.Spans {
 		if s.IsRoot() {
@@ -94,19 +90,11 @@ type TraceSummary struct {
 	StatusCode  int32
 }
 
-// Store is the persistence interface used by the receiver and viewer. Both
-// MemoryStore and PostgresStore implement it.
+// Store is the read interface used by the CI viewer. Both MemoryStore and
+// ClickHouseStore implement it. Writes are out of scope: the Collector lands
+// data into ClickHouse directly, and MemoryStore exposes its seed helpers as
+// concrete methods so they stay out of the interface.
 type Store interface {
-	// WriteSpans appends a batch of spans. Repeated calls with the same
-	// SpanID overwrite the previous row (upsert) so a re-export from the
-	// agent is idempotent.
-	WriteSpans(ctx context.Context, spans []Span) error
-
-	// WriteLogs appends a batch of log records. There is no natural unique
-	// key on log records, so duplicates are accepted by design — the OTLP
-	// sender is expected to deliver each record once.
-	WriteLogs(ctx context.Context, logs []LogRecord) error
-
 	// GetTrace returns every span and log row sharing traceID. The slices
 	// are sorted by start / time so the viewer renders them in causal order.
 	GetTrace(ctx context.Context, traceID string) (Trace, error)
@@ -114,11 +102,6 @@ type Store interface {
 	// ListTraces returns the most recent traces (by root-span start time),
 	// newest first. Traces without a root span are skipped.
 	ListTraces(ctx context.Context, limit int) ([]TraceSummary, error)
-
-	// PurgeOlderThan deletes every span and log row whose timestamp is
-	// strictly before cutoff. Returns the number of rows deleted across
-	// both tables.
-	PurgeOlderThan(ctx context.Context, cutoff time.Time) (int, error)
 
 	// Close releases any underlying resources. Safe to call multiple times.
 	Close() error

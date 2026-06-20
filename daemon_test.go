@@ -103,38 +103,18 @@ func TestWaitForLoopDirPopulatedTimesOut(t *testing.T) {
 	}
 }
 
-// TestOpenOTelStoreGuards exercises the env-var configuration matrix for the
-// embedded OTLP receiver. Both unset is the default (receiver disabled); both
-// set succeeds (covered by integration tests against a real Postgres); one set
-// is a config bug and must fail loudly at startup.
-func TestOpenOTelStoreGuards(t *testing.T) {
-	cases := []struct {
-		name    string
-		token   string
-		dsn     string
-		wantErr bool
-		wantNil bool
-	}{
-		{"both empty -> disabled", "", "", false, true},
-		{"token without dsn", "secret", "", true, false},
-		{"dsn without token", "", "postgres://localhost/db", true, false},
+// TestOpenOTelStoreDisabledWithoutDSN pins the env-var behaviour for the CI
+// viewer backend. With CLICKHOUSE_DSN unset the helper returns (nil, nil) —
+// the viewer routes then 404 because the daemon never wires them up.
+// A non-empty DSN is exercised end-to-end in
+// otelstore.TestClickHouseStoreReadsContribSchema (CLICKHOUSE_TEST_DSN gated).
+func TestOpenOTelStoreDisabledWithoutDSN(t *testing.T) {
+	s, err := openOTelStore(context.Background(), "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := openOTelStore(context.Background(), tc.token, tc.dsn)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("want error, got nil store=%v", s)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if tc.wantNil && s != nil {
-				t.Errorf("want nil store, got %v", s)
-			}
-		})
+	if s != nil {
+		t.Errorf("want nil store when CLICKHOUSE_DSN is empty, got %v", s)
 	}
 }
 
