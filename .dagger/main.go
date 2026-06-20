@@ -124,6 +124,20 @@ func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string,
 		Stdout(ctx)
 }
 
+// EchoDummySecret runs a noisy `bash -x` block that prints the hardcoded
+// integration-test dummy secret. The daemon's OTLP receiver always rewrites
+// "super-secret-dummy-value-12345" to [REDACTED] before persisting spans /
+// logs, so once this step has run the trace produced by `dagger check` must
+// not contain the raw value anywhere — and the viewer link posted on the PR
+// summary is the place where that contract is most visible.
+//
+// Keep this step in Check so every CI run exercises the redactor end-to-end.
+func (m *Agentloop) EchoDummySecret(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"bash", "-c", "set -x; echo 'super-secret-dummy-value-12345'"}).
+		Stdout(ctx)
+}
+
 // Check runs every CI step in parallel and aggregates failures. The output
 // is the concatenated stdout of each step, ordered by completion.
 //
@@ -141,6 +155,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"codegen-drift", m.CodegenDrift},
 		{"build", m.Build},
 		{"test", m.Test},
+		{"echo-dummy-secret", m.EchoDummySecret},
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
