@@ -28,12 +28,20 @@ import (
 // git credential.helper value (see internal/gitcred); it is applied to the
 // clone/fetch against the forge so a PRIVATE repo authenticates. Pass "" when
 // the repo is public or credentials are configured elsewhere.
+//
+// On an existing clone the "origin" URL is rewritten to repoURL when the two
+// differ, so a config migration (e.g. forge swap from Codeberg to Gitea) does
+// not leave the cache pointing at the old host and silently breaking every
+// fetch/push (issue #453).
 func Ensure(ctx context.Context, repoURL, headBranch, dir, helperCmd string) error {
 	if headBranch == "" {
 		return fmt.Errorf("headBranch must not be empty")
 	}
 
 	if isGitRepo(dir) {
+		if err := ensureOriginURL(ctx, dir, repoURL); err != nil {
+			return err
+		}
 		return refresh(ctx, headBranch, dir, helperCmd)
 	}
 	return freshClone(ctx, repoURL, headBranch, dir, helperCmd)
@@ -61,8 +69,9 @@ func CredArgs(helperCmd string, args ...string) []string {
 // fresh forge clone.
 //
 // If dir already exists as a git repo, behaves like Ensure: fetch + reset +
-// clean. The cache is not consulted in that path because an incremental
-// refresh from the forge is already cheap.
+// clean, and rewrites "origin" to repoURL when they differ (issue #453). The
+// cache is not consulted in that path because an incremental refresh from the
+// forge is already cheap.
 func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir, helperCmd string) error {
 	if headBranch == "" {
 		return fmt.Errorf("headBranch must not be empty")
@@ -71,6 +80,9 @@ func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir, help
 		return fmt.Errorf("cacheDir must not be empty")
 	}
 	if isGitRepo(dir) {
+		if err := ensureOriginURL(ctx, dir, repoURL); err != nil {
+			return err
+		}
 		return refresh(ctx, headBranch, dir, helperCmd)
 	}
 	empty, err := dirEmptyOrMissing(dir)
@@ -123,6 +135,37 @@ func HasCommit(ctx context.Context, dir, sha string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("git rev-parse --verify --quiet %s^{commit}: %w\n%s", sha, err, strings.TrimSpace(string(out)))
+}
+
+// ensureOriginURL rewrites dir's "origin" remote to repoURL when the two
+// differ, or adds it when origin is missing. A config migration (forge
+// rename, host swap) otherwise leaves the existing clone pointing at the
+// old URL and every subsequent fetch/push fails until the directory is
+// wiped (issue #453). An empty repoURL is a no-op.
+func ensureOriginURL(ctx context.Context, dir, repoURL string) error {
+	if repoURL == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "remote", "get-url", "origin")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			// Exit 2 means "no such remote"; add origin so subsequent
+			// fetch can succeed. Any other exit is an unexpected git
+			// failure (e.g. not a repo) and is surfaced.
+			if exitErr.ExitCode() == 2 {
+				return git(ctx, dir, "remote", "add", "origin", repoURL)
+			}
+			return fmt.Errorf("git remote get-url origin: %w\n%s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return fmt.Errorf("git remote get-url origin: %w", err)
+	}
+	if strings.TrimSpace(string(out)) == repoURL {
+		return nil
+	}
+	return git(ctx, dir, "remote", "set-url", "origin", repoURL)
 }
 
 func freshClone(ctx context.Context, repoURL, headBranch, dir, helperCmd string) error {

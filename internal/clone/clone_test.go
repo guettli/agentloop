@@ -147,6 +147,59 @@ func TestSeedFromCacheDoesNotTouchRepoURL(t *testing.T) {
 	// test is that the seed step itself never tried to read it.
 }
 
+// TestEnsureRewritesStaleOriginURL ensures that a config migration (the
+// repoURL changes between ticks, e.g. forge swap from Codeberg to Gitea)
+// causes the existing clone's "origin" to be rewritten on the next Ensure,
+// rather than silently fetching from the obsolete URL (issue #453).
+func TestEnsureRewritesStaleOriginURL(t *testing.T) {
+	oldOrigin := initOrigin(t)
+	newOrigin := initOrigin(t)
+	dir := filepath.Join(t.TempDir(), "1234")
+	ctx := context.Background()
+
+	if err := Ensure(ctx, oldOrigin, "main", dir, ""); err != nil {
+		t.Fatalf("initial Ensure: %v", err)
+	}
+
+	if err := Ensure(ctx, newOrigin, "main", dir, ""); err != nil {
+		t.Fatalf("Ensure after URL migration: %v", err)
+	}
+
+	remote := gitOutput(t, dir, "remote", "get-url", "origin")
+	if remote != newOrigin {
+		t.Fatalf("origin URL = %q, want %q", remote, newOrigin)
+	}
+}
+
+// TestSeedFromCacheRewritesStaleOriginURL is the SeedFromCache counterpart
+// of TestEnsureRewritesStaleOriginURL: on an existing per-issue clone, the
+// configured repoURL must be propagated to "origin" so the agent's push
+// targets the new forge (issue #453).
+func TestSeedFromCacheRewritesStaleOriginURL(t *testing.T) {
+	oldOrigin := initOrigin(t)
+	newOrigin := initOrigin(t)
+	cache := filepath.Join(t.TempDir(), "clone-cache")
+	ctx := context.Background()
+
+	if err := Ensure(ctx, oldOrigin, "main", cache, ""); err != nil {
+		t.Fatalf("Ensure cache: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "1234")
+	if err := SeedFromCache(ctx, oldOrigin, "main", cache, dir, ""); err != nil {
+		t.Fatalf("SeedFromCache (initial): %v", err)
+	}
+
+	if err := SeedFromCache(ctx, newOrigin, "main", cache, dir, ""); err != nil {
+		t.Fatalf("SeedFromCache after URL migration: %v", err)
+	}
+
+	remote := gitOutput(t, dir, "remote", "get-url", "origin")
+	if remote != newOrigin {
+		t.Fatalf("origin URL = %q, want %q", remote, newOrigin)
+	}
+}
+
 // TestSeedFromCacheRefreshesExistingClone ensures the existing-dir path
 // behaves like Ensure (fetch + reset from the forge), so a clone that's
 // already on disk still picks up upstream changes.
