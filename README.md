@@ -736,6 +736,23 @@ finish (move to the `OutputLabel`) or a failure (move to `NeedSupervisor`):
 
 Cleanup failures are logged and never flip a finished run's outcome.
 
+## Mirror-lag check
+
+`repoURL` must point at the live forge that also hosts the issues. agentloop assumes one forge for
+both code and issues — mirrors are not supported. Two guardrails enforce this so an operator who
+points `repoURL` at a stale mirror (issue #449) does not silently feed the agent an out-of-date
+checkout:
+
+- On the first tracker construction, agentloop asks the forge whether it actually hosts the
+  configured `owner/repo`. A NotFound response is escalated to a `repo-host mismatch` error: the
+  daemon logs a one-line diagnostic and skips the loop's tick (it does not crash) so the operator
+  can fix the configuration and the next tick recovers.
+- On every tick, after fetching `repoURL`, agentloop asks the tracker for the head-branch tip SHA
+  and checks that the just-fetched clone contains it. A missing commit is reported as `mirror lag`,
+  the tick logs it once, no labels move and no agent is dispatched — a later tick (or webhook
+  redelivery) retries once the mirror catches up. PR-feedback and auto-merge relaunches additionally
+  verify that the PR's resolved head SHA is reachable in the clone before dispatching.
+
 # Concurrency and merge conflicts
 
 agentloop does not try to prevent merge conflicts for you — it gives you the knobs and you decide.

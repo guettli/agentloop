@@ -111,6 +111,13 @@ type Runner struct {
 	// clone.AbortMerge — tests inject a no-op.
 	AbortMerge func(ctx context.Context, dir string) error
 
+	// HasCommit reports whether dir's object database contains sha. The
+	// mirror-lag check (issue #449) calls it after fetch to confirm the
+	// forge-reported HEAD is actually present. nil means clone.HasCommit —
+	// tests inject a stub that returns true so synthetic SHA fixtures keep
+	// passing without staging a full git commit just to satisfy the verify.
+	HasCommit func(ctx context.Context, dir, sha string) (bool, error)
+
 	// Dispatcher launches the per-issue agent and reports whether previously
 	// launched instances are still alive. It is a hard requirement: agentloop
 	// only ships the Kubernetes JobDispatcher, and callers must wire one in
@@ -205,6 +212,15 @@ func (r *Runner) hasUnmergedPaths(dir string) (bool, error) {
 		return r.HasUnmergedPaths(dir)
 	}
 	return clone.HasUnmergedPaths(dir)
+}
+
+// hasCommit resolves the configured HasCommit hook, defaulting to
+// clone.HasCommit when none is set.
+func (r *Runner) hasCommit(ctx context.Context, dir, sha string) (bool, error) {
+	if r.HasCommit != nil {
+		return r.HasCommit(ctx, dir, sha)
+	}
+	return clone.HasCommit(ctx, dir, sha)
 }
 
 // abortMerge resolves the configured AbortMerge hook, defaulting to
@@ -2257,8 +2273,18 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	// Ensure the clone exists (it was removed by cleanup on the OutputLabel
-	// transition) so the agent has a workspace to push fixes from.
-	if err := r.ensureClone(ctx, n); err != nil {
+	// transition) so the agent has a workspace to push fixes from. When the
+	// agent is responding to PR feedback the PR's resolved head SHA must
+	// already be in the clone after fetch — otherwise the mirror is lagging
+	// and the fix would be authored on a stale tree (issue #449).
+	var expectedSHA string
+	if pr != nil {
+		expectedSHA = pr.HeadSHA
+	}
+	if err := r.ensureCloneAtSHA(ctx, n, expectedSHA); err != nil {
+		if isMirrorLag(err) {
+			return nil
+		}
 		return err
 	}
 	if r.HelperCmd != "" {
@@ -2756,6 +2782,12 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	n := issue.Number
 
 	if err := r.ensureClone(ctx, n); err != nil {
+		if isMirrorLag(err) {
+			// Logged once in ensureCloneCache; treat the rest of the tick
+			// as "wait for the mirror to catch up" rather than failing the
+			// run (a later tick or webhook redelivery retries).
+			return nil
+		}
 		return err
 	}
 	// Make the clone push-capable: install a credential helper that resolves the
@@ -3091,17 +3123,54 @@ func (r *Runner) ensureClone(ctx context.Context, n int) error {
 	return clone.SeedFromCache(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n), r.HelperCmd)
 }
 
+// ensureCloneAtSHA is ensureClone plus a post-seed mirror-lag check: after the
+// per-issue clone is materialised, expectedSHA must be present in its object
+// database. Callers in the PR-feedback / auto-merge paths already know the
+// PR's resolved head SHA (issue #449); the cache-level check in
+// ensureCloneCache only covers headBranch. An empty expectedSHA falls back to
+// the cache-level guarantee.
+func (r *Runner) ensureCloneAtSHA(ctx context.Context, n int, expectedSHA string) error {
+	if err := r.ensureClone(ctx, n); err != nil {
+		return err
+	}
+	return r.verifyCloneAtSHA(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n), expectedSHA)
+}
+
 // ensureCloneCache refreshes (or creates) the per-loop shared clone of
 // headBranch. The result is memoised across the tick so the forge is
 // contacted at most once per tick regardless of how many per-issue clones
 // are seeded from it.
+//
+// After a successful Ensure, the tracker's BranchHeadSHA is consulted and the
+// cache is required to contain that commit; otherwise an errMirrorLag is
+// memoised so every per-issue ensureClone in this tick fails consistently and
+// the agent is not dispatched on a stale checkout (issue #449). A
+// BranchHeadSHA error is treated as "unknown" and skips the check, matching
+// the existing trackers that may transiently rate-limit; the cache itself is
+// still refreshed so the next tick has the freshest checkout we could obtain.
 func (r *Runner) ensureCloneCache(ctx context.Context) error {
 	if r.cloneCacheReady {
 		return r.cloneCacheErr
 	}
-	r.cloneCacheErr = clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.HelperCmd)
 	r.cloneCacheReady = true
-	return r.cloneCacheErr
+	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.HelperCmd); err != nil {
+		r.cloneCacheErr = err
+		return err
+	}
+	sha, err := r.Tracker.BranchHeadSHA(ctx, r.Loop.Config.HeadBranch)
+	if err != nil {
+		log.Printf("loop %s: BranchHeadSHA(%q) failed; skipping mirror-lag check this tick: %v",
+			r.Loop.Name, r.Loop.Config.HeadBranch, err)
+		return nil
+	}
+	if err := r.verifyCloneAtSHA(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), sha); err != nil {
+		if isMirrorLag(err) {
+			log.Printf("loop %s: %v", r.Loop.Name, err)
+		}
+		r.cloneCacheErr = err
+		return err
+	}
+	return nil
 }
 
 func (r *Runner) store(n int) *meta.Store {

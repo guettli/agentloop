@@ -419,8 +419,14 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	}
 
 	// The clone may have been cleaned up by the OutputLabel transition;
-	// rebuild it from the shared cache before resuming.
-	if err := r.ensureClone(ctx, n); err != nil {
+	// rebuild it from the shared cache before resuming. The PR's resolved
+	// head SHA must be reachable in the clone after fetch — otherwise the
+	// mirror is lagging and the relaunch would happen on a stale tree
+	// (issue #449). On mirror lag the relaunch is held until the next tick.
+	if err := r.ensureCloneAtSHA(ctx, n, pr.HeadSHA); err != nil {
+		if isMirrorLag(err) {
+			return nil
+		}
 		return err
 	}
 	if r.HelperCmd != "" {
