@@ -366,10 +366,15 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 		if p.CIGateLabel != "" {
 			labels = append(labels, struct{ name, desc string }{p.CIGateLabel, ciGateLabelDescription(p)})
 		}
-		if p.AutoMergeLabel != "" && p.WaitingForReviewLabel != "" {
+		if p.AutoMergeLabel != "" {
 			labels = append(labels, struct{ name, desc string }{
-				p.WaitingForReviewLabel, waitingForReviewLabelDescription(p),
+				p.AutoMergeLabel, autoMergeLabelDescription(p),
 			})
+			if p.WaitingForReviewLabel != "" {
+				labels = append(labels, struct{ name, desc string }{
+					p.WaitingForReviewLabel, waitingForReviewLabelDescription(p),
+				})
+			}
 		}
 		for _, l := range labels {
 			if err := r.Tracker.EnsureLabel(ctx, l.name, l.desc); err != nil {
@@ -422,6 +427,16 @@ func outputLabelDescription(p *config.Prompt) string {
 // ciGateLabelDescription describes the CI-hold state on a CI-gated prompt.
 func ciGateLabelDescription(p *config.Prompt) string {
 	return fmt.Sprintf("Prompt %q finished; waiting for the PR's CI to pass before advancing.", p.Name)
+}
+
+// autoMergeLabelDescription describes the opt-in marker a maintainer adds to a
+// code-flow PR (or its issue) to let agentloop merge it automatically once the
+// PR is CI-green and mergeable. agentloop never sets this label itself; it
+// ensures the label exists so a maintainer can add it.
+func autoMergeLabelDescription(p *config.Prompt) string {
+	return fmt.Sprintf(
+		"Add to a %q PR (or its issue) to let agentloop merge it automatically once CI is green and the PR is mergeable.",
+		p.Name)
 }
 
 // waitingForReviewLabelDescription describes the marker agentloop attaches to
