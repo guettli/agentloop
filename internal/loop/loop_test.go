@@ -186,6 +186,16 @@ type fakeTracker struct {
 	// this to prove the issue-link reconciler (issue #321) does not rewrite
 	// the PR description when the managed section is already up to date.
 	prBodyUpdates map[int]int
+
+	// branchHeadSHA maps a branch name to the SHA BranchHeadSHA should return.
+	// Tests use this to simulate the forge reporting a head commit the local
+	// clone does not have (mirror lag — issue #449). An empty map and nil
+	// entry mean "no SHA known"; BranchHeadSHA returns "" so the mirror-lag
+	// check is skipped.
+	branchHeadSHA map[string]string
+
+	// branchHeadSHAErr, when non-nil, is the error BranchHeadSHA returns.
+	branchHeadSHAErr error
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -241,6 +251,7 @@ func newFake() *fakeTracker {
 		listIssuesByLabelErr:   map[string]error{},
 		listIssuesByLabelCalls: map[string]int{},
 		deleteBranchErr:        map[string]error{},
+		branchHeadSHA:          map[string]string{},
 	}
 }
 
@@ -554,6 +565,13 @@ func (f *fakeTracker) ListIssueLabelEvents(_ context.Context, number int) ([]tra
 	return append([]tracker.LabelEvent(nil), f.labelEvents[number]...), nil
 }
 
+func (f *fakeTracker) BranchHeadSHA(_ context.Context, branch string) (string, error) {
+	if f.branchHeadSHAErr != nil {
+		return "", f.branchHeadSHAErr
+	}
+	return f.branchHeadSHA[branch], nil
+}
+
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
 	n := f.nextIssueNumber
 	f.nextIssueNumber++
@@ -615,6 +633,11 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 		// machinery without spinning up a real git/forge interaction. Tests
 		// that care about sync behaviour set this explicitly.
 		SyncBranch: func(context.Context, string) error { return nil },
+		// Default to a "commit always present" stub so PR/auto-merge fixtures
+		// that use synthetic head SHAs (e.g. "abc123") don't trip the
+		// mirror-lag check. Tests that exercise mirror-lag override this
+		// hook explicitly.
+		HasCommit: func(context.Context, string, string) (bool, error) { return true, nil },
 		// Wire the detached-subprocess test dispatcher so the tests can
 		// exercise the lock/crash-recovery machinery against real PIDs.
 		// Production code only ever uses k8s.JobDispatcher.

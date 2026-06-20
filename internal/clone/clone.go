@@ -14,6 +14,7 @@ package clone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,6 +99,30 @@ func SeedFromCache(ctx context.Context, repoURL, headBranch, cacheDir, dir, help
 // error. A re-trigger recreates the clone via Ensure's freshClone path.
 func Remove(dir string) error {
 	return os.RemoveAll(dir)
+}
+
+// HasCommit reports whether dir's object database contains sha as a commit.
+// It runs `git rev-parse --verify --quiet <sha>^{commit}`: exit 0 means
+// present, exit 1 (with --quiet swallowing the error message) means absent,
+// any other non-zero exit (typically 128 for "not a git repository") is
+// surfaced as an error. Used by the mirror-lag check to confirm the
+// forge-reported branch head is actually in the clone after fetch (issue
+// #449).
+func HasCommit(ctx context.Context, dir, sha string) (bool, error) {
+	if sha == "" {
+		return false, fmt.Errorf("sha must not be empty")
+	}
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "--quiet", sha+"^{commit}")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("git rev-parse --verify --quiet %s^{commit}: %w\n%s", sha, err, strings.TrimSpace(string(out)))
 }
 
 func freshClone(ctx context.Context, repoURL, headBranch, dir, helperCmd string) error {

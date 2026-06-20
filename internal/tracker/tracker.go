@@ -259,6 +259,13 @@ type Tracker interface {
 	// ErrLabelTimingUnsupported and a nil slice; callers must treat that
 	// as "ordering data unavailable" and fall back to a safe default.
 	ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error)
+
+	// BranchHeadSHA returns the forge's current head commit SHA for branch.
+	// The mirror-lag check (issue #449) calls it before dispatching an agent
+	// so the per-tick clone refresh can be verified to actually contain the
+	// forge-reported HEAD: a stale mirror behind `repoURL` is rejected
+	// instead of silently feeding the agent an out-of-date checkout.
+	BranchHeadSHA(ctx context.Context, branch string) (string, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
@@ -312,8 +319,21 @@ type Client struct {
 
 var _ Tracker = (*Client)(nil)
 
+// ErrRepoHostMismatch is returned by New when the configured repoURL points
+// at a domain that does not actually host the named owner/repo — typically
+// because the operator pointed `repoURL` at a mirror on one forge while the
+// issues/PRs live on a different forge (issue #449). Callers (scheduler /
+// mirrors registry) skip the tick and log a clear diagnostic so the daemon
+// stays up while the operator fixes the configuration.
+var ErrRepoHostMismatch = errors.New("repoURL is not a live repository on its own host")
+
 // New detects the forge for repoURL, resolves an API token the way the forge
 // CLI does (see internal/auth), and returns a Client bound to the repository.
+// After binding, it probes the forge for the named repository: if the host
+// does not actually host `owner/repo`, New returns ErrRepoHostMismatch so the
+// daemon refuses to dispatch agents against a mirror (issue #449). Errors
+// other than NotFound are returned as-is and treated as transient, matching
+// the existing scheduler behaviour for forge outages.
 func New(ctx context.Context, repoURL string) (*Client, error) {
 	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
@@ -336,7 +356,26 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	// detection fails GetPR falls back to the forge bool, which loses the
 	// unknown/no distinction but preserves the legacy behaviour.
 	forgeType, _ := forges.DetectForgeType(ctx, domain)
-	return &Client{forge: forge, owner: owner, repo: repo, domain: domain, token: token, forgeType: forgeType}, nil
+	c := &Client{forge: forge, owner: owner, repo: repo, domain: domain, token: token, forgeType: forgeType}
+	if err := probeRepoHost(ctx, forge, domain, owner, repo); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// probeRepoHost asks the bound forge whether the named repository exists. A
+// NotFound is escalated to ErrRepoHostMismatch (issue #449); any other error
+// is treated as transient (forge outage, rate limit, network blip) and
+// swallowed so the probe does not gate startup more strictly than the
+// existing tracker calls do.
+func probeRepoHost(ctx context.Context, forge forges.Forge, domain, owner, repo string) error {
+	if _, err := forge.Repos().Get(ctx, owner, repo); err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return fmt.Errorf("%w: %s does not host %s/%s — code and issues must share one forge",
+				ErrRepoHostMismatch, domain, owner, repo)
+		}
+	}
+	return nil
 }
 
 // Repo returns the bound owner and repository name.
@@ -480,6 +519,13 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 		}, nil
 	}
 	return nil, nil
+}
+
+// BranchHeadSHA returns the forge's current head commit SHA for branch. It
+// wraps the existing branchSHA path so the mirror-lag check (issue #449) gets
+// the same single-request behaviour as the open-PR resolver.
+func (c *Client) BranchHeadSHA(ctx context.Context, branch string) (string, error) {
+	return c.branchSHA(ctx, branch)
 }
 
 // branchSHA looks up the tip SHA of a single branch. forges.BranchService has
