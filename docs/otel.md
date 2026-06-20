@@ -1,55 +1,121 @@
-# OpenTelemetry receiver and CI viewer
+# OpenTelemetry pipeline and CI viewer
 
-The agentloop daemon embeds an OTLP/HTTP receiver and a static HTML viewer for
-CI pipeline traces. Dagger pipelines (or any OpenTelemetry exporter) can
-point at it and the resulting traces show up at `/ci/<traceID>` on the
-existing Web UI listener.
+The agentloop daemon embeds a static HTML CI viewer at `/ci/<traceID>`. The
+viewer reads spans and logs from ClickHouse — written there by a sidecar
+OpenTelemetry Collector that terminates OTLP from Dagger pipelines and any
+other producer.
 
-## Enabling the receiver
+```
+ Dagger / agentloop / future apps
+            │ OTLP/HTTP (Bearer auth)
+            ▼
+   OpenTelemetry Collector  ──►  ClickHouse
+     • otlphttp receiver         (otel_traces,
+     • clickhouse exporter        otel_logs,
+     • bearertokenauth            otel_metrics
+     • batch / memory_limiter     — contrib schema)
+            ▲
+            │ SQL (read-only)
+   agentloop daemon
+     • CI viewer reads spans+logs from ClickHouse
+```
 
-Both endpoints (`POST /v1/traces`, `POST /v1/logs`) are off by default. The
-daemon enables them when **both** of these environment variables are set:
+## Breaking change from the previous Postgres-backed receiver
 
-- `DATABASE_URL` — libpq-style connection string for the Postgres database
-  that stores spans and logs (e.g. `postgres://user:pass@host:5432/agentloop?sslmode=disable`).
-- `AGENTLOOP_OTEL_TOKEN` — Bearer credential clients must send in the
-  `Authorization` header. At least 32 random characters is a reasonable
-  baseline; the receiver is exposed on the same listener as the rest of the
-  Web UI and inherits its network posture.
+The `DATABASE_URL` + `AGENTLOOP_OTEL_TOKEN` opt-in mode is gone. The daemon no
+longer exposes `POST /v1/traces` or `POST /v1/logs`, and the `otel_spans` /
+`otel_logs` Postgres tables are no longer touched. Operators upgrade by:
 
-If exactly one of the two is set, the daemon refuses to start — the
-combination is a configuration bug we surface immediately rather than
-silently disabling.
+1. Deploying an OpenTelemetry Collector (see
+   [`contrib/otel-collector/`](../contrib/otel-collector/) for a docker-compose
+   stack and config).
+2. Re-pointing Dagger (and any other producer) at the Collector's `/v1/traces`
+   and `/v1/logs` endpoints.
+3. Setting `CLICKHOUSE_DSN` on the daemon so the viewer can read.
+4. Removing `DATABASE_URL` and `AGENTLOOP_OTEL_TOKEN` from the daemon
+   environment — the daemon no longer reads either.
 
-## Pointing Dagger at it
+Historical traces are not migrated. The 30-day retention window means data
+ages out naturally either way.
 
-Set the standard OpenTelemetry environment variables before running `dagger
-call`:
+## Daemon configuration
+
+Set `CLICKHOUSE_DSN` to the clickhouse-go connection string for the cluster
+the Collector writes to. The daemon needs read-only access to the
+`otel_traces` and `otel_logs` tables in the configured database; a dedicated
+ClickHouse user with `SELECT` privileges is recommended.
 
 ```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT=https://agentloop.example.com
+export CLICKHOUSE_DSN="clickhouse://reader:READPW@clickhouse:9000/otel?dial_timeout=10s"
+```
+
+When `CLICKHOUSE_DSN` is unset the daemon starts normally but the CI viewer
+returns 404 — the routes are not registered.
+
+## Collector configuration
+
+A worked example lives at
+[`contrib/otel-collector/config.yaml`](../contrib/otel-collector/config.yaml).
+Key choices:
+
+- `bearertokenauth` terminates the `AGENTLOOP_OTEL_TOKEN` Bearer token at the
+  Collector. The daemon no longer sees the token; producers continue to set
+  `Authorization=Bearer $AGENTLOOP_OTEL_TOKEN` the same way.
+- `memory_limiter` + `batch` smooth bursty CI traffic before the
+  `clickhouseexporter` writes.
+- `clickhouseexporter` with `create_schema: true` lets the Collector own the
+  tables. `ttl: 720h` replaces the daemon's old hourly purge.
+
+## Pointing Dagger at the Collector
+
+Set the standard OpenTelemetry environment variables to the Collector's
+endpoint (not the daemon's):
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.example.com
 export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $AGENTLOOP_OTEL_TOKEN"
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 dagger -m .dagger call check --source=.
 ```
 
-OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is also accepted; pick
-whichever your exporter prefers.
+OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is also accepted by the
+contrib Collector; pick whichever your exporter prefers.
+
+## Producing metrics from an arbitrary OTel SDK
+
+The Collector pipeline already accepts metrics, so any process configured with
+the same `OTEL_EXPORTER_OTLP_*` env vars lands its meters in ClickHouse's
+`otel_metrics` table. Dagger does not export metrics today; the example here
+is for a Go service using the OTel SDK:
+
+```go
+exporter, _ := otlpmetrichttp.New(ctx,
+    otlpmetrichttp.WithEndpoint("otel.example.com"),
+    otlpmetrichttp.WithHeaders(map[string]string{
+        "Authorization": "Bearer " + os.Getenv("AGENTLOOP_OTEL_TOKEN"),
+    }),
+)
+provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)))
+```
+
+The agentloop UI does not render metrics yet, but the data is queryable
+directly from ClickHouse for ad-hoc dashboards.
 
 ## Viewing runs
 
-- `GET /ci/` — the index page lists the most recent runs (root span name,
-  service, status, duration, link to the trace page). Traces whose root span
-  hasn't arrived yet are omitted.
-- `GET /ci/<traceID>` — the static HTML page for a single run. The span
-  tree is collapsible and the per-span logs hide behind a `Logs` toggle so
-  noisy steps don't drown out the rest of the page.
+- `GET /ci/` — index of recent runs (root span name, service, status,
+  duration, link to the trace page). Traces whose root span hasn't arrived
+  yet are omitted.
+- `GET /ci/<traceID>` — static HTML page for a single run. The span tree is
+  collapsible and the per-span logs hide behind a `Logs` toggle so noisy
+  steps don't drown out the rest of the page.
 
 ## Storage
 
-Spans and logs land in two Postgres tables — `otel_spans` and `otel_logs` —
-created on first connect. The schema is intentionally small and keeps OTLP
-resource attributes denormalised onto each row so the viewer can reconstruct
-a full trace with a single `SELECT ... WHERE trace_id = $1`.
+Spans and logs land in the contrib clickhouseexporter's `otel_traces` and
+`otel_logs` tables. Resource attributes are stored as
+`Map(LowCardinality(String), String)`, so the viewer can reconstruct a full
+trace with a single `SELECT … WHERE TraceId = ?` per table.
 
-A retention sweep runs hourly and deletes spans and logs older than 30 days.
+Retention is owned by the Collector / ClickHouse TTL — the daemon does not
+run a purge loop.

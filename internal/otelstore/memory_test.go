@@ -110,39 +110,3 @@ func TestMemoryStoreGetTraceNotFound(t *testing.T) {
 		t.Errorf("want ErrNotFound, got %v", err)
 	}
 }
-
-func TestMemoryStorePurgeOlderThan(t *testing.T) {
-	m := NewMemoryStore()
-	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	recent := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	if err := m.WriteSpans(context.Background(), []Span{
-		{TraceID: "old", SpanID: "o", StartTime: old, EndTime: old.Add(time.Second)},
-		{TraceID: "new", SpanID: "n", StartTime: recent, EndTime: recent.Add(time.Second)},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.WriteLogs(context.Background(), []LogRecord{
-		{TraceID: "old", SpanID: "o", Time: old},
-		{TraceID: "new", SpanID: "n", Time: recent},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	cutoff := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	deleted, err := m.PurgeOlderThan(context.Background(), cutoff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if deleted != 2 {
-		t.Errorf("deleted = %d, want 2", deleted)
-	}
-	if _, err := m.GetTrace(context.Background(), "old"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("old trace should be gone, got %v", err)
-	}
-	got, err := m.GetTrace(context.Background(), "new")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Spans) != 1 || len(got.Logs) != 1 {
-		t.Errorf("recent rows wrongly purged: %+v", got)
-	}
-}
