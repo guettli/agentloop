@@ -402,8 +402,8 @@ func TestAutoMergeWaitingForReviewIdempotent(t *testing.T) {
 	}
 }
 
-// TestAutoMergeLabelsEnsured: the waiting-for-review label is ensured at the
-// start of every Run when AutoMergeLabel is configured.
+// TestAutoMergeLabelsEnsured: the automerge and waiting-for-review labels are
+// ensured at the start of every Run when AutoMergeLabel is configured.
 func TestAutoMergeLabelsEnsured(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
@@ -411,6 +411,9 @@ func TestAutoMergeLabelsEnsured(t *testing.T) {
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+	if !f.ensured[config.DefaultAutoMergeLabel] {
+		t.Fatalf("automerge label must be ensured: %v", f.ensured)
 	}
 	if !f.ensured[config.DefaultWaitingForReviewLabel] {
 		t.Fatalf("waiting-for-review label must be ensured: %v", f.ensured)
