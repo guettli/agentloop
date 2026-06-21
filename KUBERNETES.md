@@ -237,6 +237,25 @@ the same `Secret` via `envFrom`:
 * `GITHUB_TOKEN` / `GITEA_TOKEN` / `FORGE_TOKEN` — in `agentloop-secrets`,
   referenced from the leader Deployment **and** from the worker PodSpec
   template. Rotating is one `kubectl apply`.
+* `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, referenced from the
+  leader Deployment only (workers never touch it). A base64-encoded 32-byte
+  AES-256 key that seals each Web UI user's personal forge token at rest on
+  the `loop-data` PVC (see README "Connect your forge account"). Generate one
+  with `openssl rand -base64 32`. Leaving it unset disables the interactive
+  UI's per-user actions; **rotating it invalidates every stored token** and
+  users reconnect. Example:
+
+  ```yaml
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: agentloop-secrets
+    namespace: agentloop
+  stringData:
+    GITHUB_TOKEN: ghp_...
+    AGENTLOOP_WEBHOOK_SECRET: ...
+    AGENTLOOP_TOKEN_ENC_KEY: "Wf3v...=="   # openssl rand -base64 32
+  ```
 * Agent CLI credentials (Claude/Codex/Gemini config) — these live under
   `$HOME` on the shared `loop-data` PVC, not in a `Secret`. The worker
   PodSpec template mounts the same PVC and sets `HOME` to the same path the
