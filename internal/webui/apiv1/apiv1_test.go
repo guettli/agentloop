@@ -58,3 +58,17 @@ func (stubServer) ListTokens(http.ResponseWriter, *http.Request)  {}
 func (stubServer) CreateToken(http.ResponseWriter, *http.Request) {}
 func (stubServer) RevokeToken(http.ResponseWriter, *http.Request, string) {
 }
+func (stubServer) GetMe(http.ResponseWriter, *http.Request)        {}
+func (stubServer) ConnectForge(http.ResponseWriter, *http.Request) {}
+func (stubServer) DisconnectForge(http.ResponseWriter, *http.Request) {
+}
+func (stubServer) TransitionIssue(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) MarkIssueUrgent(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) ClearIssueUrgent(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) CommentOnIssue(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) AbandonIssue(http.ResponseWriter, *http.Request, string, int32) {
+}

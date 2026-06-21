@@ -298,6 +298,137 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The authenticated principal and its connected forge identity.
+         * @description Returns the agentloop (passkey) username and, if one is connected, the
+         *     forge identity mutations are executed as. A null `forge` means no
+         *     Personal Access Token has been connected yet — the SPA then opens the
+         *     connect-token panel before offering action buttons.
+         */
+        get: operations["getMe"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/forge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Connect (or replace) the caller's forge Personal Access Token.
+         * @description Verifies the PAT against the forge's current-user endpoint, records the
+         *     resolved forge login and stores the token AES-GCM-encrypted. Replaces
+         *     any previously connected identity for this user.
+         */
+        put: operations["connectForge"];
+        post?: never;
+        /** Disconnect the caller's forge identity (wipe the stored token). */
+        delete: operations["disconnectForge"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/transition": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move an issue to another loop state (relabel).
+         * @description Replaces the issue's `loop/*` label so it enters the named prompt's
+         *     input state — the button form of the manual relabel. `to` must name a
+         *     prompt configured on the loop (e.g. `code`). Executed with the caller's
+         *     forge token, so the relabel is attributed to the real user.
+         */
+        post: operations["transitionIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/urgent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add the Urgent label to an issue. */
+        post: operations["markIssueUrgent"];
+        /** Remove the Urgent label from an issue. */
+        delete: operations["clearIssueUrgent"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post a comment on an issue as the caller's forge user.
+         * @description The fast-feedback path: the comment is posted with the caller's PAT
+         *     (so it is authored by the real user) and a `feedback-received` event is
+         *     broadcast on the SSE stream so other open tabs show the agent has been
+         *     nudged.
+         */
+        post: operations["commentOnIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/abandon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Strip the issue's loop/* state so the loop stops working it.
+         * @description Removes any `loop/*` label from the issue, taking it out of every
+         *     prompt's input set. A no-op if the issue carries no loop label.
+         */
+        post: operations["abandonIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -305,6 +436,13 @@ export interface components {
         /** @description Plain-text error wrapped as JSON for machine clients. */
         Error: {
             error: string;
+            /**
+             * @description Optional machine-readable error code so a client can branch
+             *     without parsing the human `error` string. For example
+             *     `forge-not-connected` (HTTP 409) tells the SPA to open the
+             *     connect-token panel.
+             */
+            code?: string;
         };
         /** @description One `loops/<loop>` directory as the UI sees it. */
         LoopView: {
@@ -596,6 +734,72 @@ export interface components {
             plaintext: string;
         };
         /**
+         * @description The authenticated principal (`GET /api/v1/me`). `forge` is null until
+         *     the user connects a Personal Access Token.
+         */
+        MeView: {
+            /** @description The passkey / session username. */
+            agentloopUser: string;
+            forge: components["schemas"]["ForgeIdentityView"] | null;
+        };
+        /**
+         * @description A connected forge identity. The Personal Access Token itself is never
+         *     included — only the resolved login and metadata.
+         */
+        ForgeIdentityView: {
+            provider: components["schemas"]["ForgeProvider"];
+            /** @description Forge host the token authenticates against. */
+            domain: string;
+            /**
+             * @description The forge username the token resolved to. Authorization checks
+             *     this against the target loop's configured usernames.
+             */
+            login: string;
+            /**
+             * @description Token scopes the forge reported at connect time (best effort;
+             *     empty when the forge does not expose them).
+             */
+            scopes?: string[];
+            /** Format: date-time */
+            addedAt: string;
+            /**
+             * Format: date-time
+             * @description Last time the token was confirmed live against the forge.
+             */
+            lastVerifiedAt: string;
+            /**
+             * Format: date-time
+             * @description Last time the token drove a forge mutation. Omitted if never.
+             */
+            lastUsedAt?: string;
+        };
+        /**
+         * @description Forge API dialect a stored token speaks.
+         * @enum {string}
+         */
+        ForgeProvider: "github" | "gitea" | "gitlab";
+        /** @description Body for `PUT /api/v1/me/forge`. */
+        ForgeConnectRequest: {
+            provider: components["schemas"]["ForgeProvider"];
+            /** @description Forge host (e.g. `github.com`, `codeberg.org`). */
+            domain: string;
+            /** @description The Personal Access Token. Verified, then stored encrypted. */
+            token: string;
+        };
+        /** @description Body for `POST .../transition`. */
+        IssueTransitionRequest: {
+            /**
+             * @description Target prompt name (e.g. `code`). Resolved to that prompt's input
+             *     label; the issue's existing `loop/*` label is replaced with it.
+             */
+            to: string;
+        };
+        /** @description Body for `POST .../comments`. */
+        IssueCommentRequest: {
+            /** @description Comment markdown, posted as the caller's forge user. */
+            body: string;
+        };
+        /**
          * @description Envelope for one server-sent event on the `GET /api/v1/events`
          *     stream. `event` matches the SSE `event:` field and discriminates
          *     the `data:` payload, which is the JSON encoding of the
@@ -606,8 +810,18 @@ export interface components {
              * @description Discriminator matching the SSE `event:` field.
              * @enum {string}
              */
-            event: "dashboard" | "issue" | "run" | "lock";
-            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"];
+            event: "dashboard" | "issue" | "run" | "lock" | "feedback-received";
+            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"] | components["schemas"]["FeedbackReceived"];
+        };
+        /**
+         * @description Payload of the `feedback-received` SSE event: emitted the instant a
+         *     comment is posted through the UI so every open tab can show a
+         *     "picked up — agent is on it" badge without waiting for the next poll.
+         */
+        FeedbackReceived: {
+            loop: string;
+            /** Format: int32 */
+            number: number;
         };
     };
     responses: {
@@ -634,6 +848,19 @@ export interface components {
         };
         /** @description The requested loop, issue, run or file does not exist. */
         NotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description The caller has not connected a forge identity yet, so the mutation
+         *     cannot be attributed to a forge user. The body carries
+         *     `code: forge-not-connected`; the SPA opens the connect-token panel.
+         */
+        ForgeNotConnected: {
             headers: {
                 [name: string]: unknown;
             };
@@ -1066,6 +1293,247 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getMe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The current principal. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MeView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    connectForge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForgeConnectRequest"];
+            };
+        };
+        responses: {
+            /** @description The connected forge identity (token never echoed). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForgeIdentityView"];
+                };
+            };
+            /**
+             * @description The forge rejected the token, the provider/domain was invalid, or
+             *     forge-identity support is not configured on this server
+             *     (AGENTLOOP_TOKEN_ENC_KEY unset).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    disconnectForge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Forge identity removed (no-op if none was connected). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    transitionIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueTransitionRequest"];
+            };
+        };
+        responses: {
+            /** @description Label set updated on the forge. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The `to` target does not resolve to a prompt on this loop. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    markIssueUrgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Urgent label added (no-op if already present). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    clearIssueUrgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Urgent label removed (no-op if absent). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    commentOnIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueCommentRequest"];
+            };
+        };
+        responses: {
+            /** @description Comment posted; agent wake queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Empty or invalid comment body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    abandonIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Loop state removed (no-op if already absent). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
         };
     };
 }

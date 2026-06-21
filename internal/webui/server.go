@@ -12,6 +12,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
@@ -79,6 +80,23 @@ type Config struct {
 	// handled by a sidecar OpenTelemetry Collector; the daemon never accepts
 	// /v1/traces or /v1/logs itself.
 	OTelStore otelstore.Store
+
+	// TokenEncKey is the AES-256 key (raw 32 bytes) used to seal per-user
+	// forge Personal Access Tokens at rest (issue #448). Nil disables the
+	// forge-identity feature: PUT /api/v1/me/forge then returns 400 and the
+	// action endpoints are unreachable (no identity can be connected). The
+	// daemon decodes it from AGENTLOOP_TOKEN_ENC_KEY via
+	// store.ParseEncryptionKey.
+	TokenEncKey []byte
+
+	// ForgeVerifier resolves a PAT to its forge login when a user connects an
+	// identity. nil installs a default forgeauth.Verifier; tests inject a fake.
+	ForgeVerifier ForgeVerifier
+
+	// NewForgeClient builds a per-user forge client (a ForgeActor) from a repo
+	// URL and the caller's decrypted PAT. nil installs a tracker.NewWithToken
+	// wrapper; tests inject a fake so no network is touched.
+	NewForgeClient ForgeClientFactory
 }
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
@@ -117,6 +135,12 @@ func New(cfg Config) (*Server, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("webauthn: %w", err)
+	}
+	if cfg.ForgeVerifier == nil {
+		cfg.ForgeVerifier = &forgeauth.Verifier{}
+	}
+	if cfg.NewForgeClient == nil {
+		cfg.NewForgeClient = defaultForgeClientFactory
 	}
 	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker()}
 	s.routes()

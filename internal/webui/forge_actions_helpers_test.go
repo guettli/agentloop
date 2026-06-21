@@ -1,0 +1,148 @@
+package webui
+
+import (
+	"context"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/forgeauth"
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+// fakeVerifier is an injectable ForgeVerifier that returns a canned identity
+// (or error) without touching the network.
+type fakeVerifier struct {
+	id  *forgeauth.Identity
+	err error
+
+	gotProvider, gotDomain, gotToken string
+}
+
+func (f *fakeVerifier) Verify(_ context.Context, provider, domain, token string) (*forgeauth.Identity, error) {
+	f.gotProvider, f.gotDomain, f.gotToken = provider, domain, token
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.id, nil
+}
+
+// fakeForge records every mutation and serves a canned issue, standing in for a
+// per-user tracker.Client so action tests touch no forge.
+type fakeForge struct {
+	issue      forges.Issue
+	getErr     error
+	setErr     error
+	commentErr error
+
+	setLabels [][]string
+	comments  []string
+	gotToken  string
+}
+
+func (f *fakeForge) GetIssue(context.Context, int) (forges.Issue, error) {
+	return f.issue, f.getErr
+}
+
+func (f *fakeForge) SetLabels(_ context.Context, _ int, labels []string) error {
+	if f.setErr != nil {
+		return f.setErr
+	}
+	f.setLabels = append(f.setLabels, append([]string(nil), labels...))
+	return nil
+}
+
+func (f *fakeForge) CreateComment(_ context.Context, _ int, body string) error {
+	if f.commentErr != nil {
+		return f.commentErr
+	}
+	f.comments = append(f.comments, body)
+	return nil
+}
+
+// newActionTestServer builds a Server wired for the action endpoints: a 32-byte
+// encryption key, a fake verifier and a fake forge client factory. The returned
+// fakeForge captures whatever the factory hands out so a test can assert on the
+// recorded mutations. The loop "demo" allows forge user "alice".
+func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
+	t.Helper()
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "code.md"),
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	key := make([]byte, store.EncryptionKeyBytes)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	ff := &fakeForge{}
+	fv := &fakeVerifier{id: &forgeauth.Identity{Login: "alice", Scopes: []string{"repo"}}}
+
+	s, err := New(Config{
+		RPID:          "localhost",
+		Origins:       []string{"http://localhost"},
+		Data:          NewData(loopDir, dataDir),
+		Store:         store.New(storeDir),
+		TokenEncKey:   key,
+		ForgeVerifier: fv,
+		NewForgeClient: func(_ context.Context, _, token string) (ForgeActor, error) {
+			ff.gotToken = token
+			return ff, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s.SetClock(func() time.Time { return now })
+	return s, ff, fv
+}
+
+// connectForge stores a forge identity for user with the given login, encrypted
+// under the server's key, so an action under that user passes authorization.
+func connectForge(t *testing.T, s *Server, user, login string) {
+	t.Helper()
+	enc, err := store.EncryptToken(s.cfg.TokenEncKey, "agl_user_pat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi := &store.ForgeIdentity{
+		Username:       user,
+		Provider:       store.ForgeProviderGitHub,
+		Domain:         "example.com",
+		Login:          login,
+		TokenEnc:       enc,
+		AddedAt:        s.now(),
+		LastVerifiedAt: s.now(),
+	}
+	if err := s.cfg.Store.PutForgeIdentity(fi); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// issueWithLabels is a small constructor for the fake forge's canned issue.
+func issueWithLabels(number int, names ...string) forges.Issue {
+	labels := make([]forges.Label, 0, len(names))
+	for _, n := range names {
+		labels = append(labels, forges.Label{Name: n})
+	}
+	return forges.Issue{Number: number, Labels: labels}
+}
