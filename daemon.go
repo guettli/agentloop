@@ -154,6 +154,7 @@ func newDaemonCmd() *cobra.Command {
 				Metrics:              reg,
 				OTelStore:            otelStore,
 				TokenEncKey:          tokenEncKey,
+				SPA:                  resolveSPA("daemon"),
 			})
 			if err != nil {
 				return err
