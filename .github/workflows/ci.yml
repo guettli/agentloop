@@ -62,6 +62,10 @@ jobs:
           echo "failed to pull ${image} after 5 attempts" >&2
           exit 1
 
+      # `args:` (not `call:`) carries the function and its flags through to
+      # the dagger CLI. The action silently ignores unknown inputs, so using
+      # `call:` here produced a no-op `dagger call -m .dagger` that just
+      # listed functions while CI reported success.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         env:
@@ -69,7 +73,7 @@ jobs:
         with:
           version: ${{ env.DAGGER_VERSION }}
           module: .dagger
-          call: check --source=.
+          args: check --source=.
 
       # Always post the viewer link so reviewers can inspect the CI trace,
       # even when `dagger check` failed and the link is the fastest way to
