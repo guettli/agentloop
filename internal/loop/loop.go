@@ -1847,7 +1847,12 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 		return err
 	}
 	if pr == nil {
-		return nil // PR not opened yet; check next tick
+		// FindPRByBranchPrefix only returns open PRs. No open PR usually
+		// means the agent has not opened one yet — but if a code PR was
+		// already recorded for this issue and has since been closed without
+		// merging, the gate would otherwise wait forever for a PR that will
+		// never reappear (issue #458). Detect that and escalate instead.
+		return r.handleMissingCodePR(ctx, p, issue)
 	}
 	st := r.store(issue.Number)
 	if err := recordCodePR(st, pr.Number, pr.HTMLURL); err != nil {
@@ -1892,6 +1897,54 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	default:
 		return fmt.Errorf("unknown CI status %q for PR #%d", status, pr.Number)
 	}
+}
+
+// handleMissingCodePR handles the CI-gate case where FindPRByBranchPrefix
+// returns no open PR for the issue's branch prefix. The common case is benign
+// (the agent has not opened the PR yet, so wait for the next tick), but a code
+// PR that was recorded earlier and is now closed-without-merge means the gate
+// has nothing left to wait for — without this check the issue stays parked in
+// CIGateLabel forever (issue #458). Resolution by recorded-PR state:
+//
+//   - no PR recorded yet -> wait (the agent may still be opening one);
+//   - GetPR errors / PR unresolvable -> wait (transient forge hiccup, retry);
+//   - PR merged -> route through the normal CI-pass cleanup;
+//   - PR closed (not merged) -> escalate to NeedSupervisor;
+//   - PR still open (e.g. a branch-prefix mismatch) -> wait.
+func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	st := r.store(issue.Number)
+	v, ok, err := st.Get(codePRNumberKey)
+	if err != nil {
+		return err
+	}
+	if !ok || strings.TrimSpace(v) == "" {
+		return nil // no code PR recorded yet; check next tick
+	}
+	num, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || num <= 0 {
+		return nil // unparseable record; treat as "not opened yet"
+	}
+	detail, err := r.Tracker.GetPR(ctx, num)
+	if err != nil {
+		// Forge hiccup (or the PR was deleted): do not escalate on a
+		// transient error — retry next tick.
+		return nil
+	}
+	if detail.Merged || detail.State == "merged" {
+		// The PR was merged out from under the gate (e.g. a human merged it
+		// directly). Advance through the normal CI-pass path rather than
+		// stranding the issue.
+		_ = st.Delete(ciPendingSinceKey)
+		r.stats.ciPassed++
+		return r.handleCIPass(ctx, p, issue)
+	}
+	if detail.State == "closed" {
+		r.stats.codePRClosed++
+		return r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: PR #%d for this issue was closed without merging, so the CI gate has nothing left to wait for. Escalating.",
+			num))
+	}
+	return nil // still open (branch-prefix mismatch?) — retry next tick
 }
 
 // handleCIGateMergeability resolves the PR's mergeability against base and,
