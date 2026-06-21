@@ -53,14 +53,18 @@
 {#if issues.length > 0}
   <table>
     <thead>
-      <tr><th>#</th><th>Prompt</th><th>Status</th><th>Latest run</th></tr>
+      <tr><th>#</th><th>State</th><th>Status</th><th>Latest run</th></tr>
     </thead>
     <tbody>
       {#each issues as iv (iv.number)}
         {@const st = statusOf(iv)}
+        {@const loopLabel = iv.labels.find((l) => l.startsWith("loop/"))}
         <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number).slice(1))}>
           <td>{iv.number}</td>
-          <td>{iv.prompt || "—"}</td>
+          <td>
+            {#if loopLabel}<span class="badge accent">{loopLabel}</span>{:else}<span class="muted">{iv.prompt || "—"}</span>{/if}
+            {#if iv.labels.includes("Urgent")}<span class="badge amber">Urgent</span>{/if}
+          </td>
           <td><span class="badge {st.cls}">{st.label}</span></td>
           <td class="muted">
             {iv.hasLatestRun ? new Date(iv.latestRunStart).toLocaleString() : "—"}
