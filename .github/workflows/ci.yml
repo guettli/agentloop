@@ -18,6 +18,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  DAGGER_VERSION: "0.21.7"
+
 jobs:
   check:
     # Plan PRs carry the do-not-merge label and only contain the plan markdown
@@ -41,12 +44,30 @@ jobs:
           echo "TRACE_ID=${TRACE_ID}" >> "$GITHUB_ENV"
           echo "TRACEPARENT=00-${TRACE_ID}-${SPAN_ID}-01" >> "$GITHUB_ENV"
 
+      # Pre-pull the Dagger engine image with retries. The engine container
+      # invokes `docker pull` with a 15s timeout and no retry, so a brief
+      # registry hiccup fails the whole run (see #462). Pulling here lets the
+      # engine's own `docker image inspect` short-circuit, and gives us a
+      # retry loop for transient registry.dagger.io timeouts.
+      - name: pre-pull dagger engine image
+        run: |
+          image="registry.dagger.io/engine:v${DAGGER_VERSION}"
+          for attempt in 1 2 3 4 5; do
+            if docker pull "$image"; then
+              exit 0
+            fi
+            echo "pull attempt ${attempt} for ${image} failed; retrying in $((attempt * 10))s..." >&2
+            sleep $((attempt * 10))
+          done
+          echo "failed to pull ${image} after 5 attempts" >&2
+          exit 1
+
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         env:
           TRACEPARENT: ${{ env.TRACEPARENT }}
         with:
-          version: "0.21.7"
+          version: ${{ env.DAGGER_VERSION }}
           module: .dagger
           call: check --source=.
 
