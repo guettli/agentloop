@@ -2887,11 +2887,19 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 }
 
 // sessionName is the stable acpx session name for an issue under a specific
-// prompt. It is unique per repo+issue+prompt (so two prompts on the same
-// issue never share a session, otherwise the second prompt would re-attach
-// to the first prompt's completed session and exit immediately) and stable
-// across restarts of the same prompt (so a relaunch resumes the same
-// conversation rather than starting fresh).
+// prompt. It is unique per (repo, issue, prompt) and stable across restarts
+// of the same prompt.
+//
+// Why the prompt is part of the key: every per-prompt resume (crash restart,
+// CI-fix relaunch, PR-feedback round) must hit the same session so the agent
+// keeps its prior context — that is what the (issue, prompt) scope provides.
+// A prompt *transition* (e.g. plan → code) is different: the prior prompt
+// has already exited via finishOne, and re-attaching to its completed session
+// would cause the new prompt to inherit a "we're done" state and exit without
+// doing any work (issue #458). Cross-prompt knowledge transfer happens through
+// artifacts the prompts publish — the plan prompt writes its output into the
+// issue body via UpdateIssueBody, which the code prompt then reads — not
+// through session continuation.
 func (r *Runner) sessionName(n int, promptName string) string {
 	return fmt.Sprintf("agentloop-%s-issue-%d-%s", r.Loop.Name, n, promptName)
 }
