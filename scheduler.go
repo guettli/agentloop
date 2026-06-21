@@ -217,7 +217,9 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 
 // tickForever runs a tick on every interval until ctx is cancelled.
 func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
-	if err := tickOnce(ctx, opts, factory); err != nil {
+	// The standalone scheduler command has no Web UI / webhook receiver, so it
+	// never accumulates per-issue wake hints — every tick is un-hinted.
+	if err := tickOnce(ctx, opts, factory, nil); err != nil {
 		log.Printf("scheduler: tick: %v", err)
 	}
 	t := time.NewTicker(opts.Interval)
@@ -227,7 +229,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			if err := tickOnce(ctx, opts, factory); err != nil {
+			if err := tickOnce(ctx, opts, factory, nil); err != nil {
 				log.Printf("scheduler: tick: %v", err)
 			}
 		}
@@ -238,7 +240,12 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 // per-loop JobDispatcher. The Lease is the global lock; the on-disk lockfile
 // is not used (running it on a shared RWX volume risks "live" PIDs that
 // belong to a different Pod's namespace).
-func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
+//
+// hints carries the per-tick wake hints accumulated since the last tick, keyed
+// by loop name then issue number: issues a webhook or UI action just touched,
+// which the loop prioritises so they do not wait behind the queue (issue #448).
+// nil means an un-hinted tick (the periodic safety net).
+func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints map[string]map[int]bool) error {
 	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
 	if err != nil {
 		return err
@@ -250,17 +257,18 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 	)
 	for _, cfgPath := range configs {
 		configDir := filepath.Dir(cfgPath)
+		loopHints := hints[filepath.Base(configDir)]
 		wg.Add(1)
-		go func(configDir string) {
+		go func(configDir string, loopHints map[int]bool) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.Mirrors); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.Mirrors, loopHints); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
 				mu.Unlock()
 			}
-		}(configDir)
+		}(configDir, loopHints)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -269,7 +277,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 // runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
 // produced by the supplied factory. The shared metrics registry (nil-tolerant)
 // receives the loop's per-tick counters so /metrics can expose them.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, mirrors *mirrorRegistry) error {
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, mirrors *mirrorRegistry, hints map[int]bool) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -308,14 +316,15 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		return err
 	}
 	r := &loop.Runner{
-		Loop:       l,
-		Acpx:       acpxConfig,
-		Tracker:    tr,
-		Notifier:   notifier,
-		IssuesDir:  filepath.Join(dataDir, l.Name, "issues"),
-		HelperCmd:  helperCmd(),
-		Dispatcher: dispatcher,
-		Metrics:    reg,
+		Loop:           l,
+		Acpx:           acpxConfig,
+		Tracker:        tr,
+		Notifier:       notifier,
+		IssuesDir:      filepath.Join(dataDir, l.Name, "issues"),
+		HelperCmd:      helperCmd(),
+		Dispatcher:     dispatcher,
+		Metrics:        reg,
+		PriorityIssues: hints,
 	}
 	return r.Run(ctx)
 }

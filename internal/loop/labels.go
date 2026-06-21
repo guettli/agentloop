@@ -14,17 +14,28 @@ import (
 // the prompt's slots are already full (issue #330).
 const UrgentLabel = "Urgent"
 
-// sortByPriority sorts issues so that Urgent-labelled issues come first; within
-// each tier issues are ordered oldest (lowest number) first.
-func sortByPriority(issues []forges.Issue) {
+// sortByPriority sorts issues so that prioritised issues come first; within
+// each tier issues are ordered oldest (lowest number) first. An issue is
+// prioritised when it carries the Urgent label or when it appears in hinted —
+// the per-tick wake hint set the daemon fills from a webhook / UI action so the
+// just-touched issue jumps the queue instead of waiting behind it (issue #448).
+// hinted may be nil (no hints this tick), in which case only Urgent applies.
+func sortByPriority(issues []forges.Issue, hinted map[int]bool) {
 	sort.SliceStable(issues, func(i, j int) bool {
-		ui := hasLabel(issues[i], UrgentLabel)
-		uj := hasLabel(issues[j], UrgentLabel)
-		if ui != uj {
-			return ui
+		pi := prioritised(issues[i], hinted)
+		pj := prioritised(issues[j], hinted)
+		if pi != pj {
+			return pi
 		}
 		return issues[i].Number < issues[j].Number
 	})
+}
+
+// prioritised reports whether the issue should jump the per-prompt queue and
+// bypass the Concurrency cap this tick: either it carries the Urgent label, or
+// it is named in the wake hint set.
+func prioritised(issue forges.Issue, hinted map[int]bool) bool {
+	return hasLabel(issue, UrgentLabel) || hinted[issue.Number]
 }
 
 // labelNames returns the issue's label names.

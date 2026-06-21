@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +65,39 @@ func (f *fakeForge) CreateComment(_ context.Context, _ int, body string) error {
 	return nil
 }
 
+// activityLog records the (loop, issue) pairs the server reported via
+// OnIssueActivity, so a test can assert that a successful action queued a
+// prioritised wake hint.
+type activityLog struct {
+	mu   sync.Mutex
+	hits [][2]any
+}
+
+func (a *activityLog) record(loop string, issue int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.hits = append(a.hits, [2]any{loop, issue})
+}
+
+func (a *activityLog) len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.hits)
+}
+
+// activityByServer lets a test fetch the activity log for a server built by
+// newActionTestServer without widening the helper's return signature.
+var (
+	activityMu       sync.Mutex
+	activityByServer = map[*Server]*activityLog{}
+)
+
+func activityFor(s *Server) *activityLog {
+	activityMu.Lock()
+	defer activityMu.Unlock()
+	return activityByServer[s]
+}
+
 // newActionTestServer builds a Server wired for the action endpoints: a 32-byte
 // encryption key, a fake verifier and a fake forge client factory. The returned
 // fakeForge captures whatever the factory hands out so a test can assert on the
@@ -95,6 +129,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 	}
 	ff := &fakeForge{}
 	fv := &fakeVerifier{id: &forgeauth.Identity{Login: "alice", Scopes: []string{"repo"}}}
+	al := &activityLog{}
 
 	s, err := New(Config{
 		RPID:          "localhost",
@@ -107,12 +142,16 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 			ff.gotToken = token
 			return ff, nil
 		},
+		OnIssueActivity: al.record,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s.SetClock(func() time.Time { return now })
+	activityMu.Lock()
+	activityByServer[s] = al
+	activityMu.Unlock()
 	return s, ff, fv
 }
 
