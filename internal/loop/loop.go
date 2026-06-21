@@ -1215,7 +1215,13 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 //     this feature has none, so there is no acpx-side session to resume);
 //   - the per-issue restart counter is below p.MaxRestarts;
 //   - the per-issue rate-limit window still has budget.
-func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forges.Issue) (bool, error) {
+//
+// cause is the failure note built by the caller (transient API error, missing
+// output, stop reason, plus a stderr tail when present). It is surfaced in
+// the restart comment under a "Reason:" heading so the operator can see why
+// the run did not complete instead of just "previous agent run did not
+// complete" (issue #460).
+func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forges.Issue, cause string) (bool, error) {
 	n := issue.Number
 	st := r.store(n)
 
@@ -1287,6 +1293,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	note := fmt.Sprintf(
 		"agentloop: previous agent run did not complete; resuming acpx session (restart %d/%d).",
 		next, p.MaxRestarts)
+	if c := strings.TrimSpace(cause); c != "" {
+		note = note + "\n\nReason:\n" + c
+	}
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
@@ -1464,7 +1473,7 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 		r.refreshAndSummarize(ctx, issue.Number)
 		return nil // wait, in cooldown
 	}
-	restarted, err := r.maybeRestart(ctx, p, issue)
+	restarted, err := r.maybeRestart(ctx, p, issue, base)
 	if err != nil {
 		return err
 	}
