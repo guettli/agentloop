@@ -241,13 +241,15 @@ deep-dive section and only cross-referenced here.
   <name>` against an existing session transparently resumes it via
   `session/resume` or `session/load`. This is how a mid-run crash recovers
   without losing context.
-- **Issue ↔ session relationship** — one issue has exactly one session for
-  its lifetime. The session name is `agentloop-<repo>-issue-<NNNN>`, stable
-  per issue and unique per (repo, issue). A re-trigger of the same issue,
-  a CI-fix relaunch, and a crash-recovery restart all reuse this one session
-  so the agent keeps its prior context. The session is reset only when an
-  operator deletes it explicitly; cleanup of the clone directory does not
-  touch it.
+- **Issue ↔ session relationship** — one issue has exactly one session per
+  prompt. The session name is `agentloop-<repo>-issue-<NNNN>-<prompt>`,
+  stable per (repo, issue, prompt) and unique across them. A re-trigger of
+  the same issue, a CI-fix relaunch, and a crash-recovery restart all reuse
+  the prompt's session so the agent keeps its prior context. A transition
+  to a different prompt (e.g. plan → code) starts a new session so the
+  coding agent is not re-attached to the completed planning conversation.
+  Sessions are reset only when an operator deletes them explicitly;
+  cleanup of the clone directory does not touch them.
 - **Run** — one launched agent process for one issue. Recorded under
   `NNNN.meta/run-XXXX/` (XXXX is the start time). Each run writes its
   `output.json` (the acpx JSON-RPC stream) and a stderr file; the result is
@@ -355,8 +357,10 @@ the next tick without any /proc plumbing:
   later tick (acpx transparently reconnects via `session/resume` or `session/load`). agentloop runs
   `<agent> sessions ensure --name <session>` synchronously before each launch so the session record
   exists when the prompt is dispatched; no extra setup is needed (acpx maintains `~/.acpx/sessions/`
-  itself). The session name is `agentloop-<repo>-issue-<NNNN>` — stable per issue (so a restart
-  resumes the same conversation) and unique per repo+issue.
+  itself). The session name is `agentloop-<repo>-issue-<NNNN>-<prompt>` — stable per
+  (repo, issue, prompt) so a restart resumes the same conversation, and unique across prompts
+  so a prompt transition (e.g. plan → code) starts a fresh session instead of re-attaching to
+  the prior prompt's completed run.
 
 After starting, watch the subprocess for 5 seconds. If it crashes within that window, remove the
 InProcessLabel and set the `NeedSupervisor` label so a human can look at it.

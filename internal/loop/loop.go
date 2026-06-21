@@ -2314,7 +2314,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 
 	// The session name is deterministic, so we can resume it even after
 	// cleanup cleared the stored sessionKey.
-	session := r.sessionName(n)
+	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
@@ -2849,7 +2849,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 
-	session := r.sessionName(n)
+	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
@@ -2886,11 +2886,14 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	return r.watchStartup(ctx, p, issue, info)
 }
 
-// sessionName is the stable acpx session name for an issue. It is unique per
-// repo+issue (so two issues never share a session) and stable across restarts
-// (so a relaunch resumes the same conversation rather than starting fresh).
-func (r *Runner) sessionName(n int) string {
-	return fmt.Sprintf("agentloop-%s-issue-%d", r.Loop.Name, n)
+// sessionName is the stable acpx session name for an issue under a specific
+// prompt. It is unique per repo+issue+prompt (so two prompts on the same
+// issue never share a session, otherwise the second prompt would re-attach
+// to the first prompt's completed session and exit immediately) and stable
+// across restarts of the same prompt (so a relaunch resumes the same
+// conversation rather than starting fresh).
+func (r *Runner) sessionName(n int, promptName string) string {
+	return fmt.Sprintf("agentloop-%s-issue-%d-%s", r.Loop.Name, n, promptName)
 }
 
 // watchStartup watches a freshly started agent for CrashWatch. If the agent
