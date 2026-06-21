@@ -24,14 +24,18 @@ func renderIssueLinkSection(issue forges.Issue) string {
 	return fmt.Sprintf("Closes #%d — %s", issue.Number, issue.Title)
 }
 
-// syncCodePRIssueLink upserts the agentloop:issue-link block at the top of
-// the code PR's body so the link to the originating issue is always visible.
-// Reconciliation is a byte-equality check on the rewritten body: the forge is
-// updated only when the managed section has drifted (the agent's initial
-// body had no link, the issue title changed, the marker was deleted, ...).
+// syncCodePRIssueLink upserts two managed blocks at the top of the code PR's
+// body so the link to the originating issue and the deep-link into the
+// AgentLoop web UI are always visible. Reconciliation is a byte-equality
+// check on the rewritten body: the forge is updated only when one of the
+// managed sections has drifted (the agent's initial body had no links, the
+// issue title changed, a marker was deleted, ...).
+//
+// The agentloop:ui-link block is prepended last so it sits at the very top
+// of the description; the agentloop:issue-link block follows below it.
 //
 // Idempotent: a second tick on a body that already carries the up-to-date
-// block leaves the PR untouched. Plan PRs are excluded — their body is
+// blocks leaves the PR untouched. Plan PRs are excluded — their body is
 // already managed by publishPlanPR and contains the issue reference.
 func (r *Runner) syncCodePRIssueLink(ctx context.Context, issue forges.Issue, prNumber int) error {
 	if prNumber <= 0 {
@@ -42,6 +46,7 @@ func (r *Runner) syncCodePRIssueLink(ctx context.Context, issue forges.Issue, pr
 		return fmt.Errorf("get PR #%d body: %w", prNumber, err)
 	}
 	newBody := prependManagedSection(body, issueLinkMarker, renderIssueLinkSection(issue))
+	newBody = prependManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
 	if newBody == body {
 		return nil
 	}

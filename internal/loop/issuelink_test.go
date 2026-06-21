@@ -12,6 +12,10 @@ func issueLinkTags() (string, string) {
 	return "<!-- " + issueLinkMarker + " -->", "<!-- /" + issueLinkMarker + " -->"
 }
 
+func uiLinkTags() (string, string) {
+	return "<!-- " + uiLinkMarker + " -->", "<!-- /" + uiLinkMarker + " -->"
+}
+
 // TestRenderIssueLinkSectionWithTitle verifies the rendered section embeds
 // the issue number and title in the "Closes #N — Title" form so the link is
 // visible at a glance and forges that honour "Closes #N" auto-close the
@@ -58,8 +62,15 @@ func TestSyncCodePRIssueLinkInsertsAtTop(t *testing.T) {
 
 	body := f.prsByNumber[num].Body
 	open, closeTag := issueLinkTags()
-	if !strings.HasPrefix(body, open) {
-		t.Errorf("body should start with %q, got %q", open, body)
+	uiOpen, _ := uiLinkTags()
+	if !strings.HasPrefix(body, uiOpen) {
+		t.Errorf("body should start with %q (UI link above issue-link), got %q", uiOpen, body)
+	}
+	if !strings.Contains(body, open) {
+		t.Errorf("body should contain the issue-link open tag %q, got %q", open, body)
+	}
+	if strings.Index(body, uiOpen) >= strings.Index(body, open) {
+		t.Errorf("UI link must appear before the issue-link block, got %q", body)
 	}
 	if !strings.Contains(body, "Closes #1 — T") {
 		t.Errorf("body should contain the rendered link, got %q", body)

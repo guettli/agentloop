@@ -11,6 +11,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 )
 
@@ -48,6 +49,7 @@ func TestUpdateIssueSummary(t *testing.T) {
 	f.issues[1].Body = "Original issue body text."
 
 	runner := &Runner{
+		Loop:      &config.Loop{Name: "r"},
 		IssuesDir: tmpDir,
 		Tracker:   f,
 		Now: func() time.Time {
