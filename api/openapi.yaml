@@ -473,6 +473,232 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/me:
+    get:
+      operationId: getMe
+      tags: [me]
+      summary: The authenticated principal and its connected forge identity.
+      description: |
+        Returns the agentloop (passkey) username and, if one is connected, the
+        forge identity mutations are executed as. A null `forge` means no
+        Personal Access Token has been connected yet — the SPA then opens the
+        connect-token panel before offering action buttons.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: The current principal.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/me/forge:
+    put:
+      operationId: connectForge
+      tags: [me]
+      summary: Connect (or replace) the caller's forge Personal Access Token.
+      description: |
+        Verifies the PAT against the forge's current-user endpoint, records the
+        resolved forge login and stores the token AES-GCM-encrypted. Replaces
+        any previously connected identity for this user.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForgeConnectRequest"
+      responses:
+        "200":
+          description: The connected forge identity (token never echoed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeIdentityView"
+        "400":
+          description: |
+            The forge rejected the token, the provider/domain was invalid, or
+            forge-identity support is not configured on this server
+            (AGENTLOOP_TOKEN_ENC_KEY unset).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    delete:
+      operationId: disconnectForge
+      tags: [me]
+      summary: Disconnect the caller's forge identity (wipe the stored token).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      responses:
+        "204":
+          description: Forge identity removed (no-op if none was connected).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/loops/{loop}/issues/{number}/transition:
+    post:
+      operationId: transitionIssue
+      tags: [actions]
+      summary: Move an issue to another loop state (relabel).
+      description: |
+        Replaces the issue's `loop/*` label so it enters the named prompt's
+        input state — the button form of the manual relabel. `to` must name a
+        prompt configured on the loop (e.g. `code`). Executed with the caller's
+        forge token, so the relabel is attributed to the real user.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssueTransitionRequest"
+      responses:
+        "204":
+          description: Label set updated on the forge.
+        "400":
+          description: The `to` target does not resolve to a prompt on this loop.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/issues/{number}/urgent:
+    post:
+      operationId: markIssueUrgent
+      tags: [actions]
+      summary: Add the Urgent label to an issue.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Urgent label added (no-op if already present).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+    delete:
+      operationId: clearIssueUrgent
+      tags: [actions]
+      summary: Remove the Urgent label from an issue.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Urgent label removed (no-op if absent).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/issues/{number}/comments:
+    post:
+      operationId: commentOnIssue
+      tags: [actions]
+      summary: Post a comment on an issue as the caller's forge user.
+      description: |
+        The fast-feedback path: the comment is posted with the caller's PAT
+        (so it is authored by the real user) and a `feedback-received` event is
+        broadcast on the SSE stream so other open tabs show the agent has been
+        nudged.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssueCommentRequest"
+      responses:
+        "202":
+          description: Comment posted; agent wake queued.
+        "400":
+          description: Empty or invalid comment body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/issues/{number}/abandon:
+    post:
+      operationId: abandonIssue
+      tags: [actions]
+      summary: Strip the issue's loop/* state so the loop stops working it.
+      description: |
+        Removes any `loop/*` label from the issue, taking it out of every
+        prompt's input set. A no-op if the issue carries no loop label.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Loop state removed (no-op if already absent).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
 components:
   parameters:
     LoopName:
@@ -530,6 +756,15 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    ForgeNotConnected:
+      description: |
+        The caller has not connected a forge identity yet, so the mutation
+        cannot be attributed to a forge user. The body carries
+        `code: forge-not-connected`; the SPA opens the connect-token panel.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
 
   securitySchemes:
     cookieAuth:
@@ -560,6 +795,13 @@ components:
       properties:
         error:
           type: string
+        code:
+          type: string
+          description: |
+            Optional machine-readable error code so a client can branch
+            without parsing the human `error` string. For example
+            `forge-not-connected` (HTTP 409) tells the SPA to open the
+            connect-token panel.
 
     LoopView:
       type: object
@@ -1082,6 +1324,108 @@ components:
             The bearer value to send in `Authorization: Bearer <plaintext>`.
             Begins with `agl_`. Not persisted on the server.
 
+    MeView:
+      type: object
+      description: |
+        The authenticated principal (`GET /api/v1/me`). `forge` is null until
+        the user connects a Personal Access Token.
+      additionalProperties: false
+      required: [agentloopUser, forge]
+      properties:
+        agentloopUser:
+          type: string
+          description: The passkey / session username.
+        forge:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/ForgeIdentityView"
+
+    ForgeIdentityView:
+      type: object
+      description: |
+        A connected forge identity. The Personal Access Token itself is never
+        included — only the resolved login and metadata.
+      additionalProperties: false
+      required: [provider, domain, login, addedAt, lastVerifiedAt]
+      properties:
+        provider:
+          $ref: "#/components/schemas/ForgeProvider"
+        domain:
+          type: string
+          description: Forge host the token authenticates against.
+        login:
+          type: string
+          description: |
+            The forge username the token resolved to. Authorization checks
+            this against the target loop's configured usernames.
+        scopes:
+          type: array
+          items:
+            type: string
+          description: |
+            Token scopes the forge reported at connect time (best effort;
+            empty when the forge does not expose them).
+        addedAt:
+          type: string
+          format: date-time
+        lastVerifiedAt:
+          type: string
+          format: date-time
+          description: Last time the token was confirmed live against the forge.
+        lastUsedAt:
+          type: string
+          format: date-time
+          description: Last time the token drove a forge mutation. Omitted if never.
+
+    ForgeProvider:
+      type: string
+      description: Forge API dialect a stored token speaks.
+      enum:
+        - github
+        - gitea
+        - gitlab
+
+    ForgeConnectRequest:
+      type: object
+      description: Body for `PUT /api/v1/me/forge`.
+      additionalProperties: false
+      required: [provider, domain, token]
+      properties:
+        provider:
+          $ref: "#/components/schemas/ForgeProvider"
+        domain:
+          type: string
+          minLength: 1
+          description: Forge host (e.g. `github.com`, `codeberg.org`).
+        token:
+          type: string
+          minLength: 1
+          description: The Personal Access Token. Verified, then stored encrypted.
+
+    IssueTransitionRequest:
+      type: object
+      description: Body for `POST .../transition`.
+      additionalProperties: false
+      required: [to]
+      properties:
+        to:
+          type: string
+          minLength: 1
+          description: |
+            Target prompt name (e.g. `code`). Resolved to that prompt's input
+            label; the issue's existing `loop/*` label is replaced with it.
+
+    IssueCommentRequest:
+      type: object
+      description: Body for `POST .../comments`.
+      additionalProperties: false
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          description: Comment markdown, posted as the caller's forge user.
+
     SSEEvent:
       type: object
       description: |
@@ -1099,6 +1443,7 @@ components:
             - issue
             - run
             - lock
+            - feedback-received
           description: Discriminator matching the SSE `event:` field.
         data:
           oneOf:
@@ -1106,3 +1451,19 @@ components:
             - $ref: "#/components/schemas/IssueView"
             - $ref: "#/components/schemas/RunView"
             - $ref: "#/components/schemas/GlobalLockView"
+            - $ref: "#/components/schemas/FeedbackReceived"
+
+    FeedbackReceived:
+      type: object
+      description: |
+        Payload of the `feedback-received` SSE event: emitted the instant a
+        comment is posted through the UI so every open tab can show a
+        "picked up — agent is on it" badge without waiting for the next poll.
+      additionalProperties: false
+      required: [loop, number]
+      properties:
+        loop:
+          type: string
+        number:
+          type: integer
+          format: int32

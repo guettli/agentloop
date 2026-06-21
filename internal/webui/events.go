@@ -43,6 +43,10 @@ const (
 	EventRun EventName = "run"
 	// EventLock carries an apiv1.GlobalLockView payload.
 	EventLock EventName = "lock"
+	// EventFeedback carries an apiv1.FeedbackReceived payload — emitted the
+	// instant a comment is posted through the UI so open tabs can show a
+	// "picked up" badge without waiting for the next poll (issue #448).
+	EventFeedback EventName = "feedback-received"
 )
 
 // Event is one broker-side SSE event ready to be framed onto the wire.

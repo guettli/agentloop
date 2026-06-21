@@ -124,6 +124,13 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, apiv1.Error{Error: msg})
 }
 
+// writeJSONErrorCode is writeJSONError with a machine-readable code so a client
+// can branch without parsing the human message (e.g. "forge-not-connected").
+func writeJSONErrorCode(w http.ResponseWriter, status int, msg, code string) {
+	c := code
+	writeJSON(w, status, apiv1.Error{Error: msg, Code: &c})
+}
+
 // GetDashboard returns the summary strip data (per-loop + aggregated).
 func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 	now := h.s.now()

@@ -1469,6 +1469,63 @@ Sub-commands:
 (see "Running" above): `--loop-data` is derived from `XDG_CACHE_HOME` and the
 loop dir's parent when not given explicitly.
 
+### Connect your forge account
+
+The interactive UI lets a signed-in user drive common issue transitions
+(plan-done → code, mark urgent, abandon) and post feedback comments as **a
+single API call** instead of fiddling with labels by hand. Every such
+mutation is executed with the *user's own* forge credentials, so the comment
+or relabel shows up authored by the real user on GitHub/Gitea — never by the
+bot account the daemon polls with.
+
+Authentication is two independent layers:
+
+1. **Who may open the UI** — the passkey session above (`agentloop_session`
+   cookie). Unchanged.
+2. **What forge identity the user acts as** — a Personal Access Token (PAT)
+   the user connects once after signing in. The token is verified against the
+   forge's current-user endpoint, the resolved forge login is recorded, and
+   the token is stored **AES-256-GCM encrypted** under the daemon-wide
+   `AGENTLOOP_TOKEN_ENC_KEY` at `loop-data/webui/forge/<username>.json`. The
+   plaintext is never logged or echoed back.
+
+Minting the PAT:
+
+- **GitHub** — *Settings → Developer settings → Personal access tokens*. A
+  classic token needs the `repo` scope (a read-only `public_repo` token
+  cannot move labels or comment); a fine-grained token needs *Issues:
+  read & write* and *Pull requests: read & write* on the target repo.
+- **Gitea / Forgejo / Codeberg** — *Settings → Applications → Generate New
+  Token* with the `issue` and `repository` scopes.
+
+Connecting and inspecting it (until the SPA lands, drive the JSON endpoints
+directly):
+
+```sh
+# Connect (or replace) your token.
+curl -b cookies.txt -X PUT https://agentloop.example.com/api/v1/me/forge \
+  -H 'content-type: application/json' \
+  -d '{"provider":"github","domain":"github.com","token":"ghp_..."}'
+
+# See the connected identity (token never returned).
+curl -b cookies.txt https://agentloop.example.com/api/v1/me
+
+# Disconnect.
+curl -b cookies.txt -X DELETE https://agentloop.example.com/api/v1/me/forge
+```
+
+Authorization: the resolved forge login must appear in the target loop's
+`usernames` allowlist, otherwise the action returns `403`. A user who has not
+connected a token yet gets `409 {"code":"forge-not-connected"}` from the
+action endpoints, which the UI uses to prompt for one.
+
+The encryption key is required for this feature: set
+`AGENTLOOP_TOKEN_ENC_KEY` (base64 of 32 random bytes,
+`openssl rand -base64 32`) in the daemon's environment — see KUBERNETES.md
+"Auth handover". With it unset, `PUT /api/v1/me/forge` returns `400` and the
+action endpoints are unreachable. Rotating the key invalidates every stored
+token; users simply reconnect.
+
 ### Flags
 
 | Flag         | Default              | Notes                                                       |

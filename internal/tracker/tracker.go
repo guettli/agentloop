@@ -335,13 +335,34 @@ var ErrRepoHostMismatch = errors.New("repoURL is not a live repository on its ow
 // other than NotFound are returned as-is and treated as transient, matching
 // the existing scheduler behaviour for forge outages.
 func New(ctx context.Context, repoURL string) (*Client, error) {
-	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
+	domain, _, _, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
 		return nil, err
 	}
 	token := auth.TokenForDomain(domain)
 	if token == "" {
 		return nil, fmt.Errorf("no forge token for %s: set GITHUB_TOKEN/GITLAB_TOKEN/... or FORGE_TOKEN, or add it to forge's config", domain)
+	}
+	return newWithToken(ctx, repoURL, token)
+}
+
+// NewWithToken binds a Client to repoURL using the supplied token instead of
+// resolving one from the environment / forge config. The interactive Web UI
+// uses it to act as a specific end user: every mutation made through the
+// returned client is attributed to whoever the PAT belongs to, not the daemon's
+// bot identity (issue #448).
+func NewWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("token is required")
+	}
+	return newWithToken(ctx, repoURL, token)
+}
+
+// newWithToken is the shared constructor body for New and NewWithToken.
+func newWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
+	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
+	if err != nil {
+		return nil, err
 	}
 	forgeClient := forges.NewClient()
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {

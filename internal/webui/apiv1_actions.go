@@ -1,0 +1,317 @@
+package webui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/tracker"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+	"github.com/guettli/agentloop/internal/webui/store"
+)
+
+// codeForgeNotConnected is the machine-readable Error.code returned when a
+// caller has not connected a forge identity. The SPA branches on it to open the
+// connect-token panel rather than parsing the human message.
+const codeForgeNotConnected = "forge-not-connected"
+
+// ForgeActor is the slice of tracker.Tracker the action endpoints need to drive
+// a forge as a specific user. tracker.Client satisfies it; tests pass a fake so
+// no network is touched.
+type ForgeActor interface {
+	GetIssue(ctx context.Context, number int) (forges.Issue, error)
+	SetLabels(ctx context.Context, number int, labels []string) error
+	CreateComment(ctx context.Context, number int, body string) error
+}
+
+// ForgeClientFactory builds a ForgeActor bound to repoURL, authenticating with
+// the caller's decrypted PAT.
+type ForgeClientFactory func(ctx context.Context, repoURL, token string) (ForgeActor, error)
+
+// defaultForgeClientFactory wraps tracker.NewWithToken so production code talks
+// to a real forge. Installed by New when Config.NewForgeClient is nil.
+func defaultForgeClientFactory(ctx context.Context, repoURL, token string) (ForgeActor, error) {
+	return tracker.NewWithToken(ctx, repoURL, token)
+}
+
+// forgeContext bundles everything an action handler needs after authentication,
+// identity lookup and authorization have all passed: a forge client acting as
+// the user, the loop's parsed config, and the user's identity record.
+type forgeContext struct {
+	client   ForgeActor
+	loop     *config.Loop
+	identity *store.ForgeIdentity
+}
+
+// forgeClientFor resolves the request to a forgeContext or writes the
+// appropriate error response and returns ok=false. It enforces the full action
+// trust boundary in one place:
+//   - the loop must exist (404),
+//   - the caller must have a connected forge identity (409 forge-not-connected),
+//   - the identity's resolved forge login must appear in the loop's configured
+//     usernames (403),
+//   - the stored PAT must decrypt (500 — a key rotation surfaces here).
+func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loopName string) (*forgeContext, bool) {
+	username, ok := h.authenticatedUser(r)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return nil, false
+	}
+	l, err := h.s.cfg.Data.FindLoop(loopName)
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loopName))
+		return nil, false
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return nil, false
+	}
+	fi, ok, err := h.s.cfg.Store.GetForgeIdentity(username)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return nil, false
+	}
+	if !ok {
+		writeJSONErrorCode(w, http.StatusConflict, "connect a forge account before acting on issues", codeForgeNotConnected)
+		return nil, false
+	}
+	if !authorizedLogin(l.Config, fi.Login) {
+		writeJSONError(w, http.StatusForbidden,
+			fmt.Sprintf("forge user %q is not in loop %q's usernames allowlist", fi.Login, loopName))
+		return nil, false
+	}
+	if len(h.s.cfg.TokenEncKey) == 0 {
+		writeJSONError(w, http.StatusInternalServerError, "server has no token encryption key configured")
+		return nil, false
+	}
+	token, err := store.DecryptToken(h.s.cfg.TokenEncKey, fi.TokenEnc)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "stored forge token could not be decrypted; reconnect your forge account")
+		return nil, false
+	}
+	client, err := h.s.cfg.NewForgeClient(r.Context(), l.Config.RepoURL, token)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "could not reach the forge: "+err.Error())
+		return nil, false
+	}
+	return &forgeContext{client: client, loop: l, identity: fi}, true
+}
+
+// authorizedLogin reports whether login is allowed to drive actions on the
+// loop. It checks the human usernames allowlist — the same trust boundary the
+// loop applies to actionable feedback authors.
+func authorizedLogin(cfg *config.Config, login string) bool {
+	for _, u := range cfg.Usernames {
+		if strings.EqualFold(u, login) {
+			return true
+		}
+	}
+	return false
+}
+
+// TransitionIssue replaces the issue's loop/* label so it enters the named
+// prompt's input state — the button form of a manual relabel.
+func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	var body apiv1.IssueTransitionRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	to := strings.TrimSpace(body.To)
+	if to == "" {
+		writeJSONError(w, http.StatusBadRequest, "to is required")
+		return
+	}
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	target := inputLabelForPrompt(fc.loop, to)
+	if target == "" {
+		writeJSONError(w, http.StatusBadRequest,
+			fmt.Sprintf("%q does not name a prompt on loop %q", to, loopName))
+		return
+	}
+	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
+	if !ok {
+		return
+	}
+	if err := fc.client.SetLabels(r.Context(), int(number), withLoopLabel(issue, target)); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// MarkIssueUrgent adds the Urgent label so the issue jumps the queue.
+func (h *apiHandler) MarkIssueUrgent(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	h.toggleUrgent(w, r, loopName, number, true)
+}
+
+// ClearIssueUrgent removes the Urgent label.
+func (h *apiHandler) ClearIssueUrgent(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	h.toggleUrgent(w, r, loopName, number, false)
+}
+
+func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber, urgent bool) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
+	if !ok {
+		return
+	}
+	labels := labelNames(issue)
+	if urgent {
+		labels = addLabel(labels, loop.UrgentLabel)
+	} else {
+		labels = removeLabel(labels, loop.UrgentLabel)
+	}
+	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// CommentOnIssue posts a comment as the caller's forge user and broadcasts a
+// feedback-received SSE event so open tabs show the agent was nudged.
+func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	var body apiv1.IssueCommentRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(body.Body) == "" {
+		writeJSONError(w, http.StatusBadRequest, "comment body is required")
+		return
+	}
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	if err := fc.client.CreateComment(r.Context(), int(number), body.Body); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "post comment on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	_ = h.s.broker.Publish(EventFeedback, apiv1.FeedbackReceived{Loop: loopName, Number: int32(number)})
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// AbandonIssue strips any loop/* label so the loop stops working the issue.
+func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
+	if !ok {
+		return
+	}
+	if err := fc.client.SetLabels(r.Context(), int(number), withLoopLabel(issue, "")); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// getIssueOrError fetches the issue from the forge, mapping a not-found to 404.
+func (h *apiHandler) getIssueOrError(w http.ResponseWriter, r *http.Request, fc *forgeContext, number int, loopName string) (forges.Issue, bool) {
+	issue, err := fc.client.GetIssue(r.Context(), number)
+	if errors.Is(err, forges.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("issue %d not found in loop %q", number, loopName))
+		return forges.Issue{}, false
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "read issue from forge: "+err.Error())
+		return forges.Issue{}, false
+	}
+	return issue, true
+}
+
+// markIdentityUsed bumps LastUsedAt on the identity, best effort — a write
+// failure here must not fail an action that already succeeded on the forge.
+func (h *apiHandler) markIdentityUsed(fi *store.ForgeIdentity) {
+	fi.LastUsedAt = h.s.now()
+	_ = h.s.cfg.Store.PutForgeIdentity(fi)
+}
+
+// inputLabelForPrompt returns the InputLabel of the prompt named name on the
+// loop, or "" when no such prompt exists. A "loop/"-prefixed input label is
+// also accepted directly so a caller can pass either the prompt name ("code")
+// or the label itself ("loop/code").
+func inputLabelForPrompt(l *config.Loop, name string) string {
+	for _, p := range l.Prompts {
+		if p.Name == name || p.InputLabel == name {
+			return p.InputLabel
+		}
+	}
+	return ""
+}
+
+// --- label-set helpers (operate on forge label names) -----------------------
+//
+// These mirror internal/loop/labels.go but live here so the read-only webui
+// package does not reach into the loop runner's unexported helpers. The
+// loop/ namespace constant is the authoritative one from internal/config.
+
+func labelNames(issue forges.Issue) []string {
+	out := make([]string, 0, len(issue.Labels))
+	for _, l := range issue.Labels {
+		out = append(out, l.Name)
+	}
+	return out
+}
+
+func isLoopLabel(name string) bool {
+	return strings.HasPrefix(name, config.LabelNamespace)
+}
+
+// withLoopLabel returns the label set so the issue carries exactly the single
+// loop/ label target (or none when target is ""), preserving every non-loop
+// label. This is the "move" the state machine performs.
+func withLoopLabel(issue forges.Issue, target string) []string {
+	var out []string
+	for _, l := range issue.Labels {
+		if isLoopLabel(l.Name) {
+			continue
+		}
+		out = append(out, l.Name)
+	}
+	if target != "" {
+		out = append(out, target)
+	}
+	return out
+}
+
+func addLabel(labels []string, name string) []string {
+	for _, l := range labels {
+		if l == name {
+			return labels
+		}
+	}
+	return append(labels, name)
+}
+
+func removeLabel(labels []string, name string) []string {
+	out := labels[:0:0]
+	for _, l := range labels {
+		if l != name {
+			out = append(out, l)
+		}
+	}
+	return out
+}
