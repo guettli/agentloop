@@ -142,11 +142,17 @@ func newDaemonCmd() *cobra.Command {
 				log.Printf("daemon: AGENTLOOP_TOKEN_ENC_KEY unset; forge-identity UI actions disabled")
 			}
 
+			// The Web UI read path enriches each IssueView with the issue's
+			// current labels + body from the loop's forge mirror, so the SPA can
+			// show state-appropriate action buttons and render the plan body.
+			uiData := webui.NewData(loopDir, resolvedData)
+			uiData.IssueMirror = mirrors.issueLabelsBody
+
 			s, err := webui.New(webui.Config{
 				RPID:                 rpID,
 				RPDisplayName:        rpName,
 				Origins:              originList,
-				Data:                 webui.NewData(loopDir, resolvedData),
+				Data:                 uiData,
 				Store:                store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:            wake,
 				OnWebhookDirty:       markDirty,

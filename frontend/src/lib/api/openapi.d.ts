@@ -496,6 +496,18 @@ export interface components {
             codePRNumber: number;
             codePRURL: string;
             hasSession: boolean;
+            /**
+             * @description The issue's current label set, mirrored from the forge. Empty when
+             *     no forge mirror is available (e.g. `agentloop serve`, or a fresh
+             *     pod before the first sync). The SPA reads it to show
+             *     state-appropriate action buttons.
+             */
+            labels: string[];
+            /**
+             * @description The issue's current body markdown (the plan lives here). Empty when
+             *     no forge mirror is available.
+             */
+            body: string;
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the

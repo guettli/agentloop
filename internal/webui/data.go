@@ -46,10 +46,22 @@ type LoopView struct {
 	Prompts []string
 }
 
-// IssueView is the on-disk state of one issue's NNNN.meta directory.
+// IssueView is the on-disk state of one issue's NNNN.meta directory, enriched
+// with the issue's current forge-mirrored labels and body when a mirror is
+// available (see Data.IssueMirror).
 type IssueView struct {
-	Number          int
-	Prompt          string
+	Number int
+	Prompt string
+
+	// Labels is the issue's current label set as mirrored from the forge, or
+	// nil when no mirror is wired (e.g. `agentloop serve`, or a fresh pod
+	// before the first ColdSync). The SPA uses it to show state-appropriate
+	// action buttons instead of offering every transition.
+	Labels []string
+
+	// Body is the issue's current body markdown (the plan lives here), or empty
+	// when no mirror is available. Sourced from the same mirror as Labels.
+	Body            string
 	HasLock         bool
 	LockLive        bool
 	LockPID         int
@@ -365,6 +377,13 @@ type Data struct {
 	// (callers pass the full path so this package does not need to repeat
 	// main's globalLockFile constant).
 	GlobalLockFile string
+
+	// IssueMirror, when set, returns the forge-mirrored labels and body for an
+	// issue so IssueView can carry the issue's current state. nil leaves
+	// IssueView.Labels/Body empty. The daemon backs this with its live
+	// per-loop forge mirror; the read-only `serve` command leaves it nil. ok is
+	// false when the loop has no mirror yet or the issue is not mirrored.
+	IssueMirror func(loop string, number int) (labels []string, body string, ok bool)
 }
 
 // NewData constructs a Data with the conventional global-lock path.
@@ -640,6 +659,16 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// package; see internal/loop/locks.go for the authoritative names.
 	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
+	// Enrich with the issue's current label set and body from the forge mirror
+	// when one is wired. Failures (no mirror, issue not yet mirrored) leave the
+	// fields empty rather than failing the read — the rest of the view comes
+	// from local meta and stays useful.
+	if d.IssueMirror != nil {
+		if labels, body, ok := d.IssueMirror(loopName, n); ok {
+			v.Labels = labels
+			v.Body = body
+		}
+	}
 	return v, nil
 }
 

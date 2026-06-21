@@ -4,6 +4,7 @@
   import { on, type FeedbackReceived } from "../lib/sse";
   import { links } from "../lib/router";
   import { forgeConnected } from "../lib/state.svelte";
+  import { renderMarkdown } from "../lib/markdown";
 
   let { loop, number }: { loop: string; number: number } = $props();
 
@@ -12,8 +13,16 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let comment = $state("");
+  let commentBox = $state<HTMLTextAreaElement | null>(null);
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // The single loop/* label drives the contextual primary actions; "Urgent"
+  // toggles the queue-jump label.
+  let labels = $derived(detail?.issue.labels ?? []);
+  let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
+  let isUrgent = $derived(labels.includes("Urgent"));
+  let canApprovePlan = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
 
   async function load() {
     try {
@@ -56,6 +65,11 @@
     toast = msg;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => (toast = null), 4000);
+  }
+
+  function focusComment() {
+    commentBox?.focus();
+    commentBox?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
   // Whether a live agent currently owns this issue — actions that move the
@@ -124,7 +138,11 @@
   {@const iv = detail.issue}
   <div class="row" style="justify-content:space-between;align-items:flex-start">
     <h2 style="margin:0">#{iv.number} <span class="muted">({iv.prompt || "no prompt"})</span></h2>
-    {#if running}<span class="badge accent">agent running</span>{/if}
+    <div class="row" style="gap:0.5rem">
+      {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
+      {#if isUrgent}<span class="badge amber">Urgent</span>{/if}
+      {#if running}<span class="badge accent">agent running</span>{/if}
+    </div>
   </div>
 
   <div class="row" style="gap:1rem;flex-wrap:wrap;margin:0.5rem 0 1rem">
@@ -144,23 +162,47 @@
 
   <div class="card">
     <h3>Actions</h3>
-    <div class="muted" style="margin-bottom:0.4rem">Move to state:</div>
+    {#if canApprovePlan}
+      <!-- Contextual primary action when the plan is done. -->
+      <div class="actions">
+        <button class="primary" onclick={doTransition("code")} disabled={busy || running}>
+          Approve → start coding
+        </button>
+        <button onclick={focusComment} disabled={busy}>Request changes</button>
+      </div>
+    {/if}
+    <div class="muted" style="margin:0.4rem 0">Move to state:</div>
     <div class="actions">
       {#each prompts as p (p)}
-        <button onclick={doTransition(p)} disabled={busy || running}>{p}</button>
+        {@const active = loopLabel === `loop/${p}`}
+        <button onclick={doTransition(p)} disabled={busy || running || active} title={active ? "current state" : ""}>
+          {p}{active ? " ✓" : ""}
+        </button>
       {/each}
       {#if prompts.length === 0}<span class="muted">no prompts configured</span>{/if}
     </div>
     <div class="actions">
-      <button onclick={doUrgent} disabled={busy}>Mark urgent</button>
-      <button onclick={doClearUrgent} disabled={busy}>Clear urgent</button>
-      <button onclick={doAbandon} disabled={busy || running}>Abandon (strip loop state)</button>
+      {#if isUrgent}
+        <button onclick={doClearUrgent} disabled={busy}>Clear urgent</button>
+      {:else}
+        <button onclick={doUrgent} disabled={busy}>Mark urgent</button>
+      {/if}
+      <button onclick={doAbandon} disabled={busy || running || !loopLabel} title={loopLabel ? "" : "no loop state to strip"}>
+        Abandon (strip loop state)
+      </button>
     </div>
   </div>
 
+  {#if iv.body}
+    <div class="card" style="margin-top:1rem">
+      <h3>Issue body</h3>
+      <div class="md">{@html renderMarkdown(iv.body)}</div>
+    </div>
+  {/if}
+
   <div class="card" style="margin-top:1rem">
     <h3>Feedback</h3>
-    <textarea bind:value={comment} placeholder="Comment as your forge user…" disabled={busy}></textarea>
+    <textarea bind:this={commentBox} bind:value={comment} placeholder="Comment as your forge user…" disabled={busy}></textarea>
     <div class="actions">
       <button class="primary" onclick={doComment} disabled={busy || !comment.trim()}>
         Post comment
