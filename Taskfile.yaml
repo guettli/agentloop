@@ -41,6 +41,23 @@ tasks:
           exit 1
         fi
 
+  build:spa:
+    desc: Build the Web UI SPA bundle into internal/webui/spa/dist (embedded by Go)
+    cmds:
+      - pnpm install --frozen-lockfile
+      - pnpm run build:spa
+
+  spa-check:
+    desc: Fail if the committed SPA bundle differs from a fresh build
+    cmds:
+      - task: build:spa
+      - |
+        if ! git diff --quiet -- internal/webui/spa/dist; then
+          echo "::error::SPA bundle is out of date; run 'task build:spa' and commit internal/webui/spa/dist" >&2
+          git --no-pager diff --stat -- internal/webui/spa/dist >&2
+          exit 1
+        fi
+
   pre-commit:
     desc: Run all pre-commit hooks against all files
     cmds:
