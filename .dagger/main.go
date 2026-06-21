@@ -109,6 +109,28 @@ exit $fail
 		Stdout(ctx)
 }
 
+// SPADrift rebuilds the Web UI SPA bundle and fails if the committed
+// internal/webui/spa/dist differs. This keeps the embedded bundle (shipped in
+// the Go binary) in lockstep with frontend/src — the same contract CodegenDrift
+// enforces for the API clients. Vite output is content-hashed and
+// deterministic, so a same-input rebuild reproduces identical filenames.
+func (m *Agentloop) SPADrift(ctx context.Context, source *dagger.Directory) (string, error) {
+	const script = `
+set -eu
+rm -rf /tmp/spa-before
+cp -r internal/webui/spa/dist /tmp/spa-before
+pnpm install --frozen-lockfile
+pnpm run build:spa
+if ! diff -r /tmp/spa-before internal/webui/spa/dist; then
+  echo "::error::SPA bundle is out of date; run 'task build:spa' and commit internal/webui/spa/dist" >&2
+  exit 1
+fi
+`
+	return m.base(source).
+		WithExec([]string{"sh", "-c", script}).
+		Stdout(ctx)
+}
+
 // Build runs `go build ./...`.
 func (m *Agentloop) Build(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
@@ -153,6 +175,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"lint", m.Lint},
 		{"openapi-lint", m.OpenAPILint},
 		{"codegen-drift", m.CodegenDrift},
+		{"spa-drift", m.SPADrift},
 		{"build", m.Build},
 		{"test", m.Test},
 		{"echo-dummy-secret", m.EchoDummySecret},

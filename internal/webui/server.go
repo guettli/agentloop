@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"strings"
 	"time"
@@ -97,6 +98,12 @@ type Config struct {
 	// URL and the caller's decrypted PAT. nil installs a tracker.NewWithToken
 	// wrapper; tests inject a fake so no network is touched.
 	NewForgeClient ForgeClientFactory
+
+	// SPA, when non-nil, is the built single-page app served from `/` and
+	// `/assets/*` (issue #448). The daemon sets it from internal/webui/spa.FS
+	// only when AGENTLOOP_SPA=on, so the feature stays gated for one release.
+	// nil leaves `/` unrouted (404), preserving the API-only surface.
+	SPA fs.FS
 }
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
@@ -212,6 +219,34 @@ func (s *Server) routes() {
 
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
+
+	// Static SPA, gated by the daemon behind AGENTLOOP_SPA=on. Registered last
+	// and with exact-root / subtree patterns so it never shadows the API,
+	// /auth, /metrics or /webhooks routes above. The app uses hash routing, so
+	// only `/` (index) and `/assets/*` are ever requested.
+	if s.cfg.SPA != nil {
+		fileServer := http.FileServerFS(s.cfg.SPA)
+		s.mux.HandleFunc("GET /{$}", s.handleSPAIndex)
+		s.mux.Handle("GET /assets/", fileServer)
+		s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "not found", http.StatusNotFound)
+		})
+	}
+}
+
+// handleSPAIndex serves the SPA entrypoint at `/`. index.html is served with no
+// cache (it references content-hashed assets that ARE cacheable), so a redeploy
+// is picked up on the next load.
+func (s *Server) handleSPAIndex(w http.ResponseWriter, r *http.Request) {
+	b, err := fs.ReadFile(s.cfg.SPA, "index.html")
+	if err != nil {
+		http.Error(w, "SPA index not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(b)
+	_ = r
 }
 
 // handleMetrics serves the Prometheus text-format exposition. Returns 503 when
