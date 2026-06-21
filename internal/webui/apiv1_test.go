@@ -106,6 +106,14 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 		{http.MethodGet, "/api/v1/tokens"},
 		{http.MethodPost, "/api/v1/tokens"},
 		{http.MethodDelete, "/api/v1/tokens/abc"},
+		{http.MethodGet, "/api/v1/me"},
+		{http.MethodPut, "/api/v1/me/forge"},
+		{http.MethodDelete, "/api/v1/me/forge"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/transition"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/urgent"},
+		{http.MethodDelete, "/api/v1/loops/demo/issues/1/urgent"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/comments"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/abandon"},
 	}
 	for _, e := range endpoints {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {
@@ -216,6 +224,13 @@ func TestAPIv1ReadTokenForbiddenOnActionEndpoint(t *testing.T) {
 		{http.MethodGet, "/api/v1/tokens"},
 		{http.MethodPost, "/api/v1/tokens"},
 		{http.MethodDelete, "/api/v1/tokens/abc"},
+		{http.MethodPut, "/api/v1/me/forge"},
+		{http.MethodDelete, "/api/v1/me/forge"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/transition"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/urgent"},
+		{http.MethodDelete, "/api/v1/loops/demo/issues/1/urgent"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/comments"},
+		{http.MethodPost, "/api/v1/loops/demo/issues/1/abandon"},
 	}
 	for _, e := range actEndpoints {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {
