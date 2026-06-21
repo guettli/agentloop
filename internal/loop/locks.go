@@ -156,6 +156,16 @@ const retargetAttemptsKey = "retarget-attempts"
 // (e.g. branch protection forbidding the new base) escalates promptly.
 const maxRetargetAttempts = 3
 
+// cooldownNotifiedUntilKey is the per-issue meta key recording the RFC3339
+// timestamp of the loop-wide cooldown the issue was most recently notified
+// about. Used as the idempotency key by noteCooldownPause so that an issue
+// blocked by the cooldown receives at most one explanatory comment per
+// cooldown event (a fresh cooldown with a different until-time triggers a
+// new comment). Intentionally NOT reset by cleanup: a harmless stale value
+// after the cooldown expires costs nothing and a fresh cooldown will
+// overwrite it.
+const cooldownNotifiedUntilKey = "cooldown-notified-until"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
