@@ -1,0 +1,72 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { api, type DashboardView, type LoopView } from "../lib/api/client";
+  import { on } from "../lib/sse";
+  import { links } from "../lib/router";
+
+  let dashboard = $state<DashboardView | null>(null);
+  let loops = $state<LoopView[]>([]);
+  let error = $state<string | null>(null);
+
+  async function load() {
+    try {
+      [dashboard, loops] = await Promise.all([api.getDashboard(), api.listLoops()]);
+      error = null;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  onMount(() => {
+    load();
+    // The dashboard event carries a fresh DashboardView snapshot; the loops
+    // list rarely changes so we keep the initial fetch.
+    return on("dashboard", (data) => {
+      dashboard = data as DashboardView;
+    });
+  });
+
+  function badgeClass(health: string): string {
+    return health === "red" ? "red" : health === "amber" ? "amber" : "green";
+  }
+</script>
+
+<h2>Dashboard</h2>
+{#if error}
+  <p class="error">{error}</p>
+{/if}
+
+{#if dashboard}
+  <div class="card" style="margin-bottom:1rem">
+    <h3>All loops</h3>
+    <div class="row" style="gap:1rem;flex-wrap:wrap">
+      <span class="badge {badgeClass(dashboard.total.health)}">{dashboard.total.health}</span>
+      <span>total <b>{dashboard.total.total}</b></span>
+      <span>running <b>{dashboard.total.running}</b></span>
+      <span>awaiting CI <b>{dashboard.total.awaitingCI}</b></span>
+      <span>failed 24h <b>{dashboard.total.failed24h}</b></span>
+      <span>done <b>{dashboard.total.done}</b></span>
+    </div>
+  </div>
+{/if}
+
+<div class="grid">
+  {#each loops as loop (loop.name)}
+    {@const s = dashboard?.perLoop[loop.name]}
+    <a class="card" href={links.loop(loop.name)} style="display:block">
+      <h3>{loop.name}</h3>
+      <div class="muted" style="word-break:break-all">{loop.repoURL}</div>
+      {#if s}
+        <div class="row" style="margin-top:0.5rem;gap:0.75rem;flex-wrap:wrap">
+          <span class="badge {badgeClass(s.health)}">{s.health}</span>
+          <span class="muted">{s.total} issues</span>
+          {#if s.running}<span class="badge accent">{s.running} running</span>{/if}
+          {#if s.failed24h}<span class="badge red">{s.failed24h} failed</span>{/if}
+        </div>
+      {/if}
+    </a>
+  {/each}
+</div>
+{#if loops.length === 0 && !error}
+  <p class="muted">No loops configured.</p>
+{/if}

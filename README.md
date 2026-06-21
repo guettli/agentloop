@@ -1422,15 +1422,33 @@ goes through `clientcmd` (see #269).
 
 ## Web UI: `agentloop serve` + `agentloop passkey`
 
-`agentloop serve` runs a small HTTP server. As of #255 the server-rendered
-HTML UI has been removed; what remains are the JSON `/auth/*` endpoints used
-by the WebAuthn flow, the `/webhooks/<loop>` receiver, and the `/metrics`
-exposition. A new single-page UI is being built on top of these endpoints
-under #254.
+`agentloop serve` runs a small HTTP server: the JSON `/auth/*` endpoints used
+by the WebAuthn flow, the `/api/v1` surface, the `/webhooks/<loop>` receiver,
+and the `/metrics` exposition.
 
 ```
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
 ```
+
+### Single-page app (`AGENTLOOP_SPA=on`)
+
+A Svelte single-page app is embedded in the binary and served from `/` (with
+content-hashed assets at `/assets/*`) when `AGENTLOOP_SPA=on` is set on
+`agentloop serve` or `agentloop daemon`. It is gated behind the flag for one
+release of soak; with the flag unset the server keeps its API-only surface.
+
+The app gives a dashboard (loop health, live over the SSE stream), a per-loop
+issue list, and an issue detail page where common transitions (move to a
+prompt's state, mark/clear urgent, abandon) and feedback comments are buttons
+— each executed with the user's connected forge token (see "Connect your
+forge account" above). A "picked up — agent is on it" toast appears the
+instant a comment is accepted.
+
+Developing it: `pnpm install` then `pnpm run build:spa` rebuilds the bundle
+into `internal/webui/spa/dist` (committed, so a plain `go build` ships it);
+`task build:spa` wraps both, and CI fails if the committed bundle drifts from
+source. For a live dev loop, run `agentloop serve` on `:8080` and
+`pnpm exec vite` (the dev server proxies `/api` and `/auth` to it).
 
 ### Authentication: passkeys, approved out-of-band
 

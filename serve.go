@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,8 +16,26 @@ import (
 
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui"
+	"github.com/guettli/agentloop/internal/webui/spa"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
+
+// resolveSPA returns the embedded single-page app to serve, or nil when the
+// SPA is disabled. It is gated behind AGENTLOOP_SPA=on for one release of
+// soak (issue #448); with the flag unset the server keeps its API-only
+// surface. A flag set but an empty/missing bundle logs a warning rather than
+// serving a blank page.
+func resolveSPA(role string) fs.FS {
+	if os.Getenv("AGENTLOOP_SPA") != "on" {
+		return nil
+	}
+	if !spa.HasIndex() {
+		log.Printf("%s: AGENTLOOP_SPA=on but no SPA bundle is embedded; / stays unrouted", role)
+		return nil
+	}
+	log.Printf("%s: AGENTLOOP_SPA=on; serving embedded Web UI at /", role)
+	return spa.FS()
+}
 
 // webuiStoreDirName is the subdirectory of loop-data/ that holds Web UI
 // state: approved users, pending registrations, sessions, and in-flight
@@ -64,6 +84,7 @@ func newServeCmd() *cobra.Command {
 				Data:          webui.NewData(loopDir, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				Metrics:       metrics.NewRegistry(),
+				SPA:           resolveSPA("serve"),
 			})
 			if err != nil {
 				return err
