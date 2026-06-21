@@ -1175,6 +1175,14 @@ func TestRunRestartsCrashedAgent(t *testing.T) {
 	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart 1/") {
 		t.Fatalf("expected a restart-N/CAP comment, got %v", f.comments[1])
 	}
+	// The restart comment names the root cause under a "Reason:" heading so
+	// the operator can see why the run did not complete (issue #460). A
+	// truncated stream has no error message and no stop reason, so failNote
+	// falls back to the "no result was produced" wording.
+	if !strings.Contains(f.comments[1][0], "Reason:") ||
+		!strings.Contains(f.comments[1][0], "no result was produced") {
+		t.Fatalf("restart comment must include the failure reason, got %q", f.comments[1][0])
+	}
 }
 
 // TestRunCrashedWithoutSessionFails: a legacy lock (no session meta) cannot
@@ -1311,6 +1319,13 @@ func TestRunRetriesMissingOutput(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
 		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
 	}
+	// The restart comment names the root cause: a missing output.json reads
+	// as "could not read the agent output" (issue #460).
+	if len(f.comments[1]) == 0 ||
+		!strings.Contains(f.comments[1][0], "Reason:") ||
+		!strings.Contains(f.comments[1][0], "could not read the agent output") {
+		t.Fatalf("restart comment must include the missing-output reason, got %v", f.comments[1])
+	}
 }
 
 // TestRunRetriesTransientError: a run that failed with a transient API error
@@ -1351,6 +1366,14 @@ func TestRunRetriesTransientError(t *testing.T) {
 	}
 	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
 		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// The restart comment names the root cause: the transient API error text
+	// is surfaced under "Reason:" so the operator does not have to read
+	// run-stats.json to find out why the run did not complete (issue #460).
+	if len(f.comments[1]) == 0 ||
+		!strings.Contains(f.comments[1][0], "Reason:") ||
+		!strings.Contains(f.comments[1][0], "Stream idle timeout") {
+		t.Fatalf("restart comment must include the transient-error reason, got %v", f.comments[1])
 	}
 }
 
