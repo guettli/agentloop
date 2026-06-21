@@ -107,7 +107,7 @@ func (v *Verifier) verifyGitHub(ctx context.Context, domain, token string) (*Ide
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if err := checkStatus(resp); err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (v *Verifier) verifyGitea(ctx context.Context, domain, token string) (*Iden
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if err := checkStatus(resp); err != nil {
 		return nil, err
 	}
@@ -165,7 +165,7 @@ func (v *Verifier) verifyGitLab(ctx context.Context, domain, token string) (*Ide
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if err := checkStatus(resp); err != nil {
 		return nil, err
 	}
