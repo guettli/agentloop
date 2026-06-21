@@ -133,6 +133,15 @@ type Runner struct {
 	// single coherent snapshot.
 	Metrics *metrics.Registry
 
+	// PriorityIssues is the per-tick wake-hint set: issue numbers the daemon was
+	// just asked to act on (a UI comment/transition, or a webhook). They are
+	// prioritised like Urgent-labelled issues for this tick — sorted to the
+	// front of each prompt's input queue and allowed to bypass the Concurrency
+	// cap — so a just-touched issue does not wait behind the rest of the queue
+	// (issue #448). nil/empty means no hints (the periodic safety-net tick).
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	PriorityIssues map[int]bool
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
@@ -2619,19 +2628,20 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		return err
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
-	sortByPriority(inputs)
+	sortByPriority(inputs, r.PriorityIssues)
 	// Process every eligible issue; collect per-issue errors so one issue that
 	// fails to start does not block the rest. A failed start still consumed a
 	// concurrency slot (the issue was moved to InProcessLabel, or its state is
 	// now uncertain), so count it as active.
 	//
-	// Urgent-labelled issues bypass the per-prompt Concurrency cap (issue #330):
-	// they start immediately even when active >= p.Concurrency. sortByPriority
-	// puts them first, so once we see a non-urgent issue at the cap we know no
-	// later issue can be urgent either and we can stop scanning.
+	// Urgent-labelled issues — and per-tick wake-hinted issues (issue #448) —
+	// bypass the per-prompt Concurrency cap (issue #330): they start immediately
+	// even when active >= p.Concurrency. sortByPriority puts every prioritised
+	// issue first, so once we see a non-prioritised issue at the cap we know no
+	// later issue can be prioritised either and we can stop scanning.
 	var errs []error
 	for _, issue := range inputs {
-		if active >= p.Concurrency && !hasLabel(issue, UrgentLabel) {
+		if active >= p.Concurrency && !prioritised(issue, r.PriorityIssues) {
 			break
 		}
 		ok, reason, err := r.eligible(issue)

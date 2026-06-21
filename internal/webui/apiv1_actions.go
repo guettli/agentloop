@@ -149,6 +149,7 @@ func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loo
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -182,6 +183,7 @@ func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopNa
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -206,6 +208,7 @@ func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loop
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
 	_ = h.s.broker.Publish(EventFeedback, apiv1.FeedbackReceived{Loop: loopName, Number: int32(number)})
 	w.WriteHeader(http.StatusAccepted)
 }
@@ -225,6 +228,7 @@ func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopNa
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -247,6 +251,15 @@ func (h *apiHandler) getIssueOrError(w http.ResponseWriter, r *http.Request, fc 
 func (h *apiHandler) markIdentityUsed(fi *store.ForgeIdentity) {
 	fi.LastUsedAt = h.s.now()
 	_ = h.s.cfg.Store.PutForgeIdentity(fi)
+}
+
+// notifyActivity records a per-issue wake hint so the daemon prioritises this
+// issue on the next tick (issue #448). No-op when the daemon did not wire a
+// callback (e.g. `agentloop serve`).
+func (h *apiHandler) notifyActivity(loop string, number int) {
+	if h.s.cfg.OnIssueActivity != nil {
+		h.s.cfg.OnIssueActivity(loop, number)
+	}
 }
 
 // inputLabelForPrompt returns the InputLabel of the prompt named name on the
