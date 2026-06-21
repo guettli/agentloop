@@ -546,7 +546,10 @@ CI gate, since the agent has deliberately redirected the issue.
 
 PR discovery uses the agent's branch naming convention (`issue-<N>-…`): agentloop looks for the
 first open PR whose head branch starts with `issue-<N>-`. If no PR has been opened yet, the gate
-keeps waiting. CI status folds together two sources on the PR's head commit — GitHub Actions (and
+keeps waiting. If a code PR was opened earlier but is now **closed without merging**, the gate has
+nothing left to wait for — the issue is escalated to `NeedSupervisor` rather than waiting forever
+(if it was merged out from under the gate, e.g. a human merged it directly, the issue advances as
+a CI pass instead). CI status folds together two sources on the PR's head commit — GitHub Actions (and
 equivalent) **workflow runs**, which the legacy commit-status API does *not* include, plus any
 legacy **commit statuses** — and reduces them: any failure wins, then any pending, otherwise
 success. A head commit with no CI signal at all is treated as pending, so the gate keeps waiting.

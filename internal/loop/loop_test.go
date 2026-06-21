@@ -2581,6 +2581,77 @@ func TestCIGateNoPRYetWaits(t *testing.T) {
 	}
 }
 
+// TestCIGateClosedPREscalates: when no open PR exists but the recorded code PR
+// was closed without merging, the gate has nothing left to wait for and the
+// issue is escalated to NeedSupervisor instead of waiting forever (issue #458).
+func TestCIGateClosedPREscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No open PR for the prefix, but a code PR was recorded earlier and is
+	// now closed (not merged).
+	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "closed", Merged: false}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("closed-without-merge PR should escalate: %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "closed without merging") {
+		t.Fatalf("expected a closed-without-merge comment, got %v", f.comments[1])
+	}
+}
+
+// TestCIGateMergedPRAdvances: when no open PR exists but the recorded code PR
+// was merged out from under the gate (e.g. a human merged it directly), the
+// issue advances through the normal CI-pass path rather than stranding.
+func TestCIGateMergedPRAdvances(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "merged", Merged: true}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-done") || contains(got, SupervisorLabel) {
+		t.Fatalf("merged PR should advance to OutputLabel: %v", got)
+	}
+}
+
+// TestCIGateClosedPRWithoutRecordWaits: when no open PR exists and no code PR
+// was ever recorded, the agent may still be opening one — the issue stays in
+// the gate (the benign no-PR-yet case must not be escalated).
+func TestCIGateClosedPRWithoutRecordWaits(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// A closed PR exists on the forge but was never recorded for this issue,
+	// so the gate cannot attribute it — treat as "not opened yet".
+	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "closed", Merged: false}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("no recorded PR should leave issue in gate: %v", got)
+	}
+}
+
 // TestCIGateFailRelaunches: a failing CI run resumes the same acpx session,
 // bumps ciFixAttemptsKey and moves the issue back to InProcessLabel.
 func TestCIGateFailRelaunches(t *testing.T) {
