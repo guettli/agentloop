@@ -156,6 +156,43 @@ func TestAbandonStripsLoopLabels(t *testing.T) {
 	}
 }
 
+func TestActionsQueueWakeHint(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/plan-done")
+	act := activityFor(s)
+
+	// A successful transition records a per-issue wake hint (loop, issue).
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/transition", `{"to":"code"}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("transition status %d — body=%s", w.Code, w.Body.String())
+	}
+	if act.len() != 1 {
+		t.Fatalf("activity hits = %d, want 1", act.len())
+	}
+
+	// A comment also records one.
+	w2 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/comments", `{"body":"hi"}`)
+	if w2.Code != http.StatusAccepted {
+		t.Fatalf("comment status %d", w2.Code)
+	}
+	if act.len() != 2 {
+		t.Fatalf("activity hits = %d, want 2", act.len())
+	}
+}
+
+func TestFailedActionDoesNotQueueWakeHint(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	// No forge connected → 409 before any mutation; no hint should be recorded.
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/comments", `{"body":"hi"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409", w.Code)
+	}
+	if act := activityFor(s); act.len() != 0 {
+		t.Fatalf("activity hits = %d, want 0 (action failed)", act.len())
+	}
+}
+
 func TestActionForgeClientErrorMapsTo502(t *testing.T) {
 	s, ff, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")

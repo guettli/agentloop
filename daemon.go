@@ -69,14 +69,29 @@ func newDaemonCmd() *cobra.Command {
 			// of webhooks (or a ticker collision with an in-flight tick) into
 			// at most one queued follow-up tick.
 			tickChan := make(chan struct{}, 1)
-			wake := func(loopName string) {
-				log.Printf("daemon: webhook for loop %s; queueing tick", loopName)
+			queueTick := func() {
 				select {
 				case tickChan <- struct{}{}:
 				default:
 					// A tick is already queued; the in-flight one will
-					// reconcile any state this webhook reports.
+					// reconcile any state this webhook / action reports.
 				}
+			}
+			wake := func(loopName string) {
+				log.Printf("daemon: webhook for loop %s; queueing tick", loopName)
+				queueTick()
+			}
+
+			// Per-issue wake hints (issue #448): a UI action (or any caller with
+			// a specific issue in hand) records the affected (loop, issue) so the
+			// next tick prioritises it instead of letting it wait behind the
+			// queue. Webhooks use the loop-only wake above; the body decode that
+			// would yield the issue number lives in markDirty, not here.
+			hints := newTickHints()
+			wakeIssue := func(loopName string, issue int) {
+				log.Printf("daemon: UI action on loop %s issue %d; queueing prioritised tick", loopName, issue)
+				hints.add(loopName, issue)
+				queueTick()
 			}
 
 			// One registry per process is shared between the tick worker and
@@ -155,6 +170,7 @@ func newDaemonCmd() *cobra.Command {
 				Data:                 uiData,
 				Store:                store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:            wake,
+				OnIssueActivity:      wakeIssue,
 				OnWebhookDirty:       markDirty,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
@@ -235,7 +251,7 @@ func newDaemonCmd() *cobra.Command {
 						return
 					case <-tickChan:
 						log.Printf("daemon: starting agent loop tick")
-						if err := tickOnce(ctx, schedOpts, factory); err != nil {
+						if err := tickOnce(ctx, schedOpts, factory, hints.drain()); err != nil {
 							log.Printf("daemon: agent loop tick error: %v", err)
 						} else {
 							log.Printf("daemon: agent loop tick completed successfully")

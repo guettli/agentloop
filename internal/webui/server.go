@@ -59,6 +59,14 @@ type Config struct {
 	// be a non-blocking "wake the tick loop" channel send).
 	OnWebhook func(loopName string)
 
+	// OnIssueActivity, if set, is invoked after a Web UI action mutates an
+	// issue (transition, urgent toggle, comment, abandon) with the loop name and
+	// issue number. The daemon records it as a per-issue wake hint and queues a
+	// prioritised tick so the just-touched issue is processed first instead of
+	// waiting behind the queue (issue #448). nil disables the fast path —
+	// actions still take effect on the next periodic tick. Must not block.
+	OnIssueActivity func(loopName string, issue int)
+
 	// OnWebhookDirty, if set, is invoked with the verified event and raw body
 	// just before OnWebhook, so the daemon can mark the affected forgemirror
 	// resource(s) dirty. The handler does not decode the body itself — it hands
