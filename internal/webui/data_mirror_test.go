@@ -1,0 +1,90 @@
+package webui
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// writeDemoLoop creates a minimal one-prompt loop so Data.FindLoop succeeds.
+func writeDemoLoop(t *testing.T, loopDir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIssueViewEnrichedFromMirror(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan", runStart: now.Add(-time.Hour), runOutput: stopReasonResult("end_turn")})
+
+	d := NewData(loopDir, dataDir)
+	var gotLoop string
+	var gotN int
+	d.IssueMirror = func(loop string, n int) ([]string, string, bool) {
+		gotLoop, gotN = loop, n
+		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", true
+	}
+
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if gotLoop != "demo" || gotN != 7 {
+		t.Errorf("IssueMirror called with (%q,%d), want (demo,7)", gotLoop, gotN)
+	}
+	if len(det.Labels) != 2 || det.Labels[0] != "loop/plan-done" {
+		t.Errorf("labels = %v", det.Labels)
+	}
+	if det.Body != "## Plan\n\ndo the thing" {
+		t.Errorf("body = %q", det.Body)
+	}
+}
+
+func TestIssueViewNoMirrorLeavesEmpty(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
+
+	d := NewData(loopDir, dataDir) // no IssueMirror wired
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if len(det.Labels) != 0 || det.Body != "" {
+		t.Errorf("expected empty labels/body without a mirror, got labels=%v body=%q", det.Labels, det.Body)
+	}
+}
+
+func TestIssueViewMirrorMissNotFatal(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
+
+	d := NewData(loopDir, dataDir)
+	// Mirror present but the issue is not mirrored yet (ok=false).
+	d.IssueMirror = func(string, int) ([]string, string, bool) { return nil, "", false }
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if len(det.Labels) != 0 || det.Body != "" {
+		t.Errorf("miss should leave fields empty, got labels=%v body=%q", det.Labels, det.Body)
+	}
+}

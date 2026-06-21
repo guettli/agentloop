@@ -439,9 +439,15 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 }
 
 func toAPIIssueView(v IssueView) apiv1.IssueView {
+	labels := v.Labels
+	if labels == nil {
+		labels = []string{}
+	}
 	return apiv1.IssueView{
 		Number:                 int32(v.Number),
 		Prompt:                 v.Prompt,
+		Labels:                 labels,
+		Body:                   v.Body,
 		HasLock:                v.HasLock,
 		LockLive:               v.LockLive,
 		LockPID:                int32(v.LockPID),
