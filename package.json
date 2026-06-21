@@ -1,15 +1,26 @@
 {
   "name": "agentloop-tools",
   "private": true,
-  "description": "Pins the acpx CLI used to launch coding agents, plus the openapi-typescript tool the API codegen pipeline shells out to. Materialized to node_modules/.bin by `pnpm install --frozen-lockfile`.",
+  "description": "Pins the acpx CLI used to launch coding agents, the openapi-typescript tool the API codegen pipeline shells out to, and the Svelte/Vite toolchain that builds the Web UI SPA. Materialized to node_modules/.bin by `pnpm install --frozen-lockfile`.",
   "packageManager": "pnpm@10.33.2",
+  "type": "module",
   "dependencies": {
     "acpx": "0.10.0"
   },
   "devDependencies": {
-    "openapi-typescript": "7.13.0"
+    "@sveltejs/vite-plugin-svelte": "6.2.4",
+    "openapi-typescript": "7.13.0",
+    "svelte": "5.56.3",
+    "svelte-check": "4.6.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.5"
   },
   "scripts": {
-    "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts"
+    "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts",
+    "build:spa": "vite build",
+    "check:spa": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
   }
 }
