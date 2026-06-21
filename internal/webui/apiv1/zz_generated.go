@@ -29,6 +29,13 @@ const (
 	CookieAuthScopes = "cookieAuth.Scopes"
 )
 
+// Defines values for ForgeProvider.
+const (
+	Gitea  ForgeProvider = "gitea"
+	Github ForgeProvider = "github"
+	Gitlab ForgeProvider = "gitlab"
+)
+
 // Defines values for LoopBadgeKind.
 const (
 	Active  LoopBadgeKind = "active"
@@ -39,10 +46,11 @@ const (
 
 // Defines values for SSEEventEvent.
 const (
-	Dashboard SSEEventEvent = "dashboard"
-	Issue     SSEEventEvent = "issue"
-	Lock      SSEEventEvent = "lock"
-	Run       SSEEventEvent = "run"
+	SSEEventEventDashboard        SSEEventEvent = "dashboard"
+	SSEEventEventFeedbackReceived SSEEventEvent = "feedback-received"
+	SSEEventEventIssue            SSEEventEvent = "issue"
+	SSEEventEventLock             SSEEventEvent = "lock"
+	SSEEventEventRun              SSEEventEvent = "run"
 )
 
 // Defines values for SummaryViewHealth.
@@ -98,8 +106,62 @@ type DashboardView struct {
 
 // Error Plain-text error wrapped as JSON for machine clients.
 type Error struct {
-	Error string `json:"error"`
+	// Code Optional machine-readable error code so a client can branch
+	// without parsing the human `error` string. For example
+	// `forge-not-connected` (HTTP 409) tells the SPA to open the
+	// connect-token panel.
+	Code  *string `json:"code,omitempty"`
+	Error string  `json:"error"`
 }
+
+// FeedbackReceived Payload of the `feedback-received` SSE event: emitted the instant a
+// comment is posted through the UI so every open tab can show a
+// "picked up — agent is on it" badge without waiting for the next poll.
+type FeedbackReceived struct {
+	Loop   string `json:"loop"`
+	Number int32  `json:"number"`
+}
+
+// ForgeConnectRequest Body for `PUT /api/v1/me/forge`.
+type ForgeConnectRequest struct {
+	// Domain Forge host (e.g. `github.com`, `codeberg.org`).
+	Domain string `json:"domain"`
+
+	// Provider Forge API dialect a stored token speaks.
+	Provider ForgeProvider `json:"provider"`
+
+	// Token The Personal Access Token. Verified, then stored encrypted.
+	Token string `json:"token"`
+}
+
+// ForgeIdentityView A connected forge identity. The Personal Access Token itself is never
+// included — only the resolved login and metadata.
+type ForgeIdentityView struct {
+	AddedAt time.Time `json:"addedAt"`
+
+	// Domain Forge host the token authenticates against.
+	Domain string `json:"domain"`
+
+	// LastUsedAt Last time the token drove a forge mutation. Omitted if never.
+	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+
+	// LastVerifiedAt Last time the token was confirmed live against the forge.
+	LastVerifiedAt time.Time `json:"lastVerifiedAt"`
+
+	// Login The forge username the token resolved to. Authorization checks
+	// this against the target loop's configured usernames.
+	Login string `json:"login"`
+
+	// Provider Forge API dialect a stored token speaks.
+	Provider ForgeProvider `json:"provider"`
+
+	// Scopes Token scopes the forge reported at connect time (best effort;
+	// empty when the forge does not expose them).
+	Scopes *[]string `json:"scopes,omitempty"`
+}
+
+// ForgeProvider Forge API dialect a stored token speaks.
+type ForgeProvider string
 
 // GlobalLockView State of the global `agentloop.lock` file.
 type GlobalLockView struct {
@@ -107,6 +169,12 @@ type GlobalLockView struct {
 	Live  bool   `json:"live"`
 	Match string `json:"match"`
 	Pid   int32  `json:"pid"`
+}
+
+// IssueCommentRequest Body for `POST .../comments`.
+type IssueCommentRequest struct {
+	// Body Comment markdown, posted as the caller's forge user.
+	Body string `json:"body"`
 }
 
 // IssueDetail `IssueView` plus a windowed list of runs (the first paint of the
@@ -119,6 +187,13 @@ type IssueDetail struct {
 	Issue     IssueView `json:"issue"`
 	Runs      []RunView `json:"runs"`
 	TotalRuns int32     `json:"totalRuns"`
+}
+
+// IssueTransitionRequest Body for `POST .../transition`.
+type IssueTransitionRequest struct {
+	// To Target prompt name (e.g. `code`). Resolved to that prompt's input
+	// label; the issue's existing `loop/*` label is replaced with it.
+	To string `json:"to"`
 }
 
 // IssueView On-disk state of one issue's `NNNN.meta` directory. Mirrors
@@ -178,6 +253,14 @@ type LoopView struct {
 	// is reported in place of the URL when the loop's `config.yaml`
 	// failed to parse.
 	RepoURL string `json:"repoURL"`
+}
+
+// MeView The authenticated principal (`GET /api/v1/me`). `forge` is null until
+// the user connects a Personal Access Token.
+type MeView struct {
+	// AgentloopUser The passkey / session username.
+	AgentloopUser string             `json:"agentloopUser"`
+	Forge         *ForgeIdentityView `json:"forge"`
 }
 
 // PendingPasskey A passkey registration awaiting operator approval.
@@ -396,6 +479,9 @@ type Username = string
 // Forbidden Plain-text error wrapped as JSON for machine clients.
 type Forbidden = Error
 
+// ForgeNotConnected Plain-text error wrapped as JSON for machine clients.
+type ForgeNotConnected = Error
+
 // NotFound Plain-text error wrapped as JSON for machine clients.
 type NotFound = Error
 
@@ -413,6 +499,15 @@ type ListIssueRunsParams struct {
 
 // GetRunFileParamsFile defines parameters for GetRunFile.
 type GetRunFileParamsFile string
+
+// CommentOnIssueJSONRequestBody defines body for CommentOnIssue for application/json ContentType.
+type CommentOnIssueJSONRequestBody = IssueCommentRequest
+
+// TransitionIssueJSONRequestBody defines body for TransitionIssue for application/json ContentType.
+type TransitionIssueJSONRequestBody = IssueTransitionRequest
+
+// ConnectForgeJSONRequestBody defines body for ConnectForge for application/json ContentType.
+type ConnectForgeJSONRequestBody = ForgeConnectRequest
 
 // CreateTokenJSONRequestBody defines body for CreateToken for application/json ContentType.
 type CreateTokenJSONRequestBody = TokenCreateRequest
@@ -521,6 +616,32 @@ func (t *SSEEvent_Data) MergeGlobalLockView(v GlobalLockView) error {
 	return err
 }
 
+// AsFeedbackReceived returns the union data inside the SSEEvent_Data as a FeedbackReceived
+func (t SSEEvent_Data) AsFeedbackReceived() (FeedbackReceived, error) {
+	var body FeedbackReceived
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromFeedbackReceived overwrites any union data inside the SSEEvent_Data as the provided FeedbackReceived
+func (t *SSEEvent_Data) FromFeedbackReceived(v FeedbackReceived) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeFeedbackReceived performs a merge with any union data inside the SSEEvent_Data, using the provided FeedbackReceived
+func (t *SSEEvent_Data) MergeFeedbackReceived(v FeedbackReceived) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 func (t SSEEvent_Data) MarshalJSON() ([]byte, error) {
 	b, err := t.union.MarshalJSON()
 	return b, err
@@ -551,6 +672,12 @@ type ServerInterface interface {
 	// One issue's detail, including the most recent runs.
 	// (GET /api/v1/loops/{loop}/issues/{number})
 	GetIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
+	// Strip the issue's loop/* state so the loop stops working it.
+	// (POST /api/v1/loops/{loop}/issues/{number}/abandon)
+	AbandonIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
+	// Post a comment on an issue as the caller's forge user.
+	// (POST /api/v1/loops/{loop}/issues/{number}/comments)
+	CommentOnIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
 	// Page through an issue's runs newest-first.
 	// (GET /api/v1/loops/{loop}/issues/{number}/runs)
 	ListIssueRuns(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber, params ListIssueRunsParams)
@@ -560,6 +687,24 @@ type ServerInterface interface {
 	// Download one whitelisted raw file from a run.
 	// (GET /api/v1/loops/{loop}/issues/{number}/runs/{run}/files/{file})
 	GetRunFile(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber, run RunName, file GetRunFileParamsFile)
+	// Move an issue to another loop state (relabel).
+	// (POST /api/v1/loops/{loop}/issues/{number}/transition)
+	TransitionIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
+	// Remove the Urgent label from an issue.
+	// (DELETE /api/v1/loops/{loop}/issues/{number}/urgent)
+	ClearIssueUrgent(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
+	// Add the Urgent label to an issue.
+	// (POST /api/v1/loops/{loop}/issues/{number}/urgent)
+	MarkIssueUrgent(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber)
+	// The authenticated principal and its connected forge identity.
+	// (GET /api/v1/me)
+	GetMe(w http.ResponseWriter, r *http.Request)
+	// Disconnect the caller's forge identity (wipe the stored token).
+	// (DELETE /api/v1/me/forge)
+	DisconnectForge(w http.ResponseWriter, r *http.Request)
+	// Connect (or replace) the caller's forge Personal Access Token.
+	// (PUT /api/v1/me/forge)
+	ConnectForge(w http.ResponseWriter, r *http.Request)
 	// List approved Web UI users.
 	// (GET /api/v1/passkeys)
 	ListApprovedPasskeys(w http.ResponseWriter, r *http.Request)
@@ -755,6 +900,90 @@ func (siw *ServerInterfaceWrapper) GetIssue(w http.ResponseWriter, r *http.Reque
 	handler.ServeHTTP(w, r)
 }
 
+// AbandonIssue operation middleware
+func (siw *ServerInterfaceWrapper) AbandonIssue(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "loop" -------------
+	var loop LoopName
+
+	err = runtime.BindStyledParameterWithOptions("simple", "loop", r.PathValue("loop"), &loop, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "loop", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "number" -------------
+	var number IssueNumber
+
+	err = runtime.BindStyledParameterWithOptions("simple", "number", r.PathValue("number"), &number, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "number", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.AbandonIssue(w, r, loop, number)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CommentOnIssue operation middleware
+func (siw *ServerInterfaceWrapper) CommentOnIssue(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "loop" -------------
+	var loop LoopName
+
+	err = runtime.BindStyledParameterWithOptions("simple", "loop", r.PathValue("loop"), &loop, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "loop", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "number" -------------
+	var number IssueNumber
+
+	err = runtime.BindStyledParameterWithOptions("simple", "number", r.PathValue("number"), &number, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "number", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CommentOnIssue(w, r, loop, number)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListIssueRuns operation middleware
 func (siw *ServerInterfaceWrapper) ListIssueRuns(w http.ResponseWriter, r *http.Request) {
 
@@ -918,6 +1147,198 @@ func (siw *ServerInterfaceWrapper) GetRunFile(w http.ResponseWriter, r *http.Req
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetRunFile(w, r, loop, number, run, file)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// TransitionIssue operation middleware
+func (siw *ServerInterfaceWrapper) TransitionIssue(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "loop" -------------
+	var loop LoopName
+
+	err = runtime.BindStyledParameterWithOptions("simple", "loop", r.PathValue("loop"), &loop, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "loop", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "number" -------------
+	var number IssueNumber
+
+	err = runtime.BindStyledParameterWithOptions("simple", "number", r.PathValue("number"), &number, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "number", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.TransitionIssue(w, r, loop, number)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ClearIssueUrgent operation middleware
+func (siw *ServerInterfaceWrapper) ClearIssueUrgent(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "loop" -------------
+	var loop LoopName
+
+	err = runtime.BindStyledParameterWithOptions("simple", "loop", r.PathValue("loop"), &loop, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "loop", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "number" -------------
+	var number IssueNumber
+
+	err = runtime.BindStyledParameterWithOptions("simple", "number", r.PathValue("number"), &number, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "number", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ClearIssueUrgent(w, r, loop, number)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// MarkIssueUrgent operation middleware
+func (siw *ServerInterfaceWrapper) MarkIssueUrgent(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "loop" -------------
+	var loop LoopName
+
+	err = runtime.BindStyledParameterWithOptions("simple", "loop", r.PathValue("loop"), &loop, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "loop", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "number" -------------
+	var number IssueNumber
+
+	err = runtime.BindStyledParameterWithOptions("simple", "number", r.PathValue("number"), &number, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "number", Err: err})
+		return
+	}
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.MarkIssueUrgent(w, r, loop, number)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetMe operation middleware
+func (siw *ServerInterfaceWrapper) GetMe(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"read"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetMe(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DisconnectForge operation middleware
+func (siw *ServerInterfaceWrapper) DisconnectForge(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DisconnectForge(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ConnectForge operation middleware
+func (siw *ServerInterfaceWrapper) ConnectForge(w http.ResponseWriter, r *http.Request) {
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, CookieAuthScopes, []string{})
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{"act"})
+
+	r = r.WithContext(ctx)
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ConnectForge(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -1240,9 +1661,17 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops", wrapper.ListLoops)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues", wrapper.ListLoopIssues)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}", wrapper.GetIssue)
+	m.HandleFunc("POST "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/abandon", wrapper.AbandonIssue)
+	m.HandleFunc("POST "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/comments", wrapper.CommentOnIssue)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/runs", wrapper.ListIssueRuns)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/runs/{run}", wrapper.GetRun)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/runs/{run}/files/{file}", wrapper.GetRunFile)
+	m.HandleFunc("POST "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/transition", wrapper.TransitionIssue)
+	m.HandleFunc("DELETE "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/urgent", wrapper.ClearIssueUrgent)
+	m.HandleFunc("POST "+options.BaseURL+"/api/v1/loops/{loop}/issues/{number}/urgent", wrapper.MarkIssueUrgent)
+	m.HandleFunc("GET "+options.BaseURL+"/api/v1/me", wrapper.GetMe)
+	m.HandleFunc("DELETE "+options.BaseURL+"/api/v1/me/forge", wrapper.DisconnectForge)
+	m.HandleFunc("PUT "+options.BaseURL+"/api/v1/me/forge", wrapper.ConnectForge)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/passkeys", wrapper.ListApprovedPasskeys)
 	m.HandleFunc("GET "+options.BaseURL+"/api/v1/passkeys/pending", wrapper.ListPendingPasskeys)
 	m.HandleFunc("POST "+options.BaseURL+"/api/v1/passkeys/pending/{username}/approve", wrapper.ApprovePendingPasskey)
@@ -1255,6 +1684,8 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 }
 
 type ForbiddenJSONResponse Error
+
+type ForgeNotConnectedJSONResponse Error
 
 type NotFoundJSONResponse Error
 
@@ -1441,6 +1872,122 @@ func (response GetIssue404JSONResponse) VisitGetIssueResponse(w http.ResponseWri
 	return json.NewEncoder(w).Encode(response)
 }
 
+type AbandonIssueRequestObject struct {
+	Loop   LoopName    `json:"loop"`
+	Number IssueNumber `json:"number"`
+}
+
+type AbandonIssueResponseObject interface {
+	VisitAbandonIssueResponse(w http.ResponseWriter) error
+}
+
+type AbandonIssue204Response struct {
+}
+
+func (response AbandonIssue204Response) VisitAbandonIssueResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type AbandonIssue401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response AbandonIssue401JSONResponse) VisitAbandonIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type AbandonIssue403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response AbandonIssue403JSONResponse) VisitAbandonIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type AbandonIssue404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response AbandonIssue404JSONResponse) VisitAbandonIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type AbandonIssue409JSONResponse struct{ ForgeNotConnectedJSONResponse }
+
+func (response AbandonIssue409JSONResponse) VisitAbandonIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CommentOnIssueRequestObject struct {
+	Loop   LoopName    `json:"loop"`
+	Number IssueNumber `json:"number"`
+	Body   *CommentOnIssueJSONRequestBody
+}
+
+type CommentOnIssueResponseObject interface {
+	VisitCommentOnIssueResponse(w http.ResponseWriter) error
+}
+
+type CommentOnIssue202Response struct {
+}
+
+func (response CommentOnIssue202Response) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.WriteHeader(202)
+	return nil
+}
+
+type CommentOnIssue400JSONResponse Error
+
+func (response CommentOnIssue400JSONResponse) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CommentOnIssue401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response CommentOnIssue401JSONResponse) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CommentOnIssue403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response CommentOnIssue403JSONResponse) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CommentOnIssue404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response CommentOnIssue404JSONResponse) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type CommentOnIssue409JSONResponse struct{ ForgeNotConnectedJSONResponse }
+
+func (response CommentOnIssue409JSONResponse) VisitCommentOnIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
 type ListIssueRunsRequestObject struct {
 	Loop   LoopName    `json:"loop"`
 	Number IssueNumber `json:"number"`
@@ -1559,6 +2106,277 @@ type GetRunFile404JSONResponse struct{ NotFoundJSONResponse }
 func (response GetRunFile404JSONResponse) VisitGetRunFileResponse(w http.ResponseWriter) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type TransitionIssueRequestObject struct {
+	Loop   LoopName    `json:"loop"`
+	Number IssueNumber `json:"number"`
+	Body   *TransitionIssueJSONRequestBody
+}
+
+type TransitionIssueResponseObject interface {
+	VisitTransitionIssueResponse(w http.ResponseWriter) error
+}
+
+type TransitionIssue204Response struct {
+}
+
+func (response TransitionIssue204Response) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type TransitionIssue400JSONResponse Error
+
+func (response TransitionIssue400JSONResponse) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type TransitionIssue401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response TransitionIssue401JSONResponse) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type TransitionIssue403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response TransitionIssue403JSONResponse) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type TransitionIssue404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response TransitionIssue404JSONResponse) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type TransitionIssue409JSONResponse struct{ ForgeNotConnectedJSONResponse }
+
+func (response TransitionIssue409JSONResponse) VisitTransitionIssueResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ClearIssueUrgentRequestObject struct {
+	Loop   LoopName    `json:"loop"`
+	Number IssueNumber `json:"number"`
+}
+
+type ClearIssueUrgentResponseObject interface {
+	VisitClearIssueUrgentResponse(w http.ResponseWriter) error
+}
+
+type ClearIssueUrgent204Response struct {
+}
+
+func (response ClearIssueUrgent204Response) VisitClearIssueUrgentResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type ClearIssueUrgent401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response ClearIssueUrgent401JSONResponse) VisitClearIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ClearIssueUrgent403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response ClearIssueUrgent403JSONResponse) VisitClearIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ClearIssueUrgent404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response ClearIssueUrgent404JSONResponse) VisitClearIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ClearIssueUrgent409JSONResponse struct{ ForgeNotConnectedJSONResponse }
+
+func (response ClearIssueUrgent409JSONResponse) VisitClearIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type MarkIssueUrgentRequestObject struct {
+	Loop   LoopName    `json:"loop"`
+	Number IssueNumber `json:"number"`
+}
+
+type MarkIssueUrgentResponseObject interface {
+	VisitMarkIssueUrgentResponse(w http.ResponseWriter) error
+}
+
+type MarkIssueUrgent204Response struct {
+}
+
+func (response MarkIssueUrgent204Response) VisitMarkIssueUrgentResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type MarkIssueUrgent401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response MarkIssueUrgent401JSONResponse) VisitMarkIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type MarkIssueUrgent403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response MarkIssueUrgent403JSONResponse) VisitMarkIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type MarkIssueUrgent404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response MarkIssueUrgent404JSONResponse) VisitMarkIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type MarkIssueUrgent409JSONResponse struct{ ForgeNotConnectedJSONResponse }
+
+func (response MarkIssueUrgent409JSONResponse) VisitMarkIssueUrgentResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type GetMeRequestObject struct {
+}
+
+type GetMeResponseObject interface {
+	VisitGetMeResponse(w http.ResponseWriter) error
+}
+
+type GetMe200JSONResponse MeView
+
+func (response GetMe200JSONResponse) VisitGetMeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type GetMe401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response GetMe401JSONResponse) VisitGetMeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type DisconnectForgeRequestObject struct {
+}
+
+type DisconnectForgeResponseObject interface {
+	VisitDisconnectForgeResponse(w http.ResponseWriter) error
+}
+
+type DisconnectForge204Response struct {
+}
+
+func (response DisconnectForge204Response) VisitDisconnectForgeResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DisconnectForge401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response DisconnectForge401JSONResponse) VisitDisconnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type DisconnectForge403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response DisconnectForge403JSONResponse) VisitDisconnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ConnectForgeRequestObject struct {
+	Body *ConnectForgeJSONRequestBody
+}
+
+type ConnectForgeResponseObject interface {
+	VisitConnectForgeResponse(w http.ResponseWriter) error
+}
+
+type ConnectForge200JSONResponse ForgeIdentityView
+
+func (response ConnectForge200JSONResponse) VisitConnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ConnectForge400JSONResponse Error
+
+func (response ConnectForge400JSONResponse) VisitConnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ConnectForge401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response ConnectForge401JSONResponse) VisitConnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+
+	return json.NewEncoder(w).Encode(response)
+}
+
+type ConnectForge403JSONResponse struct{ ForbiddenJSONResponse }
+
+func (response ConnectForge403JSONResponse) VisitConnectForgeResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
 
 	return json.NewEncoder(w).Encode(response)
 }
@@ -1850,6 +2668,12 @@ type StrictServerInterface interface {
 	// One issue's detail, including the most recent runs.
 	// (GET /api/v1/loops/{loop}/issues/{number})
 	GetIssue(ctx context.Context, request GetIssueRequestObject) (GetIssueResponseObject, error)
+	// Strip the issue's loop/* state so the loop stops working it.
+	// (POST /api/v1/loops/{loop}/issues/{number}/abandon)
+	AbandonIssue(ctx context.Context, request AbandonIssueRequestObject) (AbandonIssueResponseObject, error)
+	// Post a comment on an issue as the caller's forge user.
+	// (POST /api/v1/loops/{loop}/issues/{number}/comments)
+	CommentOnIssue(ctx context.Context, request CommentOnIssueRequestObject) (CommentOnIssueResponseObject, error)
 	// Page through an issue's runs newest-first.
 	// (GET /api/v1/loops/{loop}/issues/{number}/runs)
 	ListIssueRuns(ctx context.Context, request ListIssueRunsRequestObject) (ListIssueRunsResponseObject, error)
@@ -1859,6 +2683,24 @@ type StrictServerInterface interface {
 	// Download one whitelisted raw file from a run.
 	// (GET /api/v1/loops/{loop}/issues/{number}/runs/{run}/files/{file})
 	GetRunFile(ctx context.Context, request GetRunFileRequestObject) (GetRunFileResponseObject, error)
+	// Move an issue to another loop state (relabel).
+	// (POST /api/v1/loops/{loop}/issues/{number}/transition)
+	TransitionIssue(ctx context.Context, request TransitionIssueRequestObject) (TransitionIssueResponseObject, error)
+	// Remove the Urgent label from an issue.
+	// (DELETE /api/v1/loops/{loop}/issues/{number}/urgent)
+	ClearIssueUrgent(ctx context.Context, request ClearIssueUrgentRequestObject) (ClearIssueUrgentResponseObject, error)
+	// Add the Urgent label to an issue.
+	// (POST /api/v1/loops/{loop}/issues/{number}/urgent)
+	MarkIssueUrgent(ctx context.Context, request MarkIssueUrgentRequestObject) (MarkIssueUrgentResponseObject, error)
+	// The authenticated principal and its connected forge identity.
+	// (GET /api/v1/me)
+	GetMe(ctx context.Context, request GetMeRequestObject) (GetMeResponseObject, error)
+	// Disconnect the caller's forge identity (wipe the stored token).
+	// (DELETE /api/v1/me/forge)
+	DisconnectForge(ctx context.Context, request DisconnectForgeRequestObject) (DisconnectForgeResponseObject, error)
+	// Connect (or replace) the caller's forge Personal Access Token.
+	// (PUT /api/v1/me/forge)
+	ConnectForge(ctx context.Context, request ConnectForgeRequestObject) (ConnectForgeResponseObject, error)
 	// List approved Web UI users.
 	// (GET /api/v1/passkeys)
 	ListApprovedPasskeys(ctx context.Context, request ListApprovedPasskeysRequestObject) (ListApprovedPasskeysResponseObject, error)
@@ -2060,6 +2902,67 @@ func (sh *strictHandler) GetIssue(w http.ResponseWriter, r *http.Request, loop L
 	}
 }
 
+// AbandonIssue operation middleware
+func (sh *strictHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber) {
+	var request AbandonIssueRequestObject
+
+	request.Loop = loop
+	request.Number = number
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.AbandonIssue(ctx, request.(AbandonIssueRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "AbandonIssue")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(AbandonIssueResponseObject); ok {
+		if err := validResponse.VisitAbandonIssueResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CommentOnIssue operation middleware
+func (sh *strictHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber) {
+	var request CommentOnIssueRequestObject
+
+	request.Loop = loop
+	request.Number = number
+
+	var body CommentOnIssueJSONRequestBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.CommentOnIssue(ctx, request.(CommentOnIssueRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CommentOnIssue")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CommentOnIssueResponseObject); ok {
+		if err := validResponse.VisitCommentOnIssueResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // ListIssueRuns operation middleware
 func (sh *strictHandler) ListIssueRuns(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber, params ListIssueRunsParams) {
 	var request ListIssueRunsRequestObject
@@ -2138,6 +3041,173 @@ func (sh *strictHandler) GetRunFile(w http.ResponseWriter, r *http.Request, loop
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetRunFileResponseObject); ok {
 		if err := validResponse.VisitGetRunFileResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// TransitionIssue operation middleware
+func (sh *strictHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber) {
+	var request TransitionIssueRequestObject
+
+	request.Loop = loop
+	request.Number = number
+
+	var body TransitionIssueJSONRequestBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.TransitionIssue(ctx, request.(TransitionIssueRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "TransitionIssue")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(TransitionIssueResponseObject); ok {
+		if err := validResponse.VisitTransitionIssueResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ClearIssueUrgent operation middleware
+func (sh *strictHandler) ClearIssueUrgent(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber) {
+	var request ClearIssueUrgentRequestObject
+
+	request.Loop = loop
+	request.Number = number
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ClearIssueUrgent(ctx, request.(ClearIssueUrgentRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ClearIssueUrgent")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ClearIssueUrgentResponseObject); ok {
+		if err := validResponse.VisitClearIssueUrgentResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// MarkIssueUrgent operation middleware
+func (sh *strictHandler) MarkIssueUrgent(w http.ResponseWriter, r *http.Request, loop LoopName, number IssueNumber) {
+	var request MarkIssueUrgentRequestObject
+
+	request.Loop = loop
+	request.Number = number
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.MarkIssueUrgent(ctx, request.(MarkIssueUrgentRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "MarkIssueUrgent")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(MarkIssueUrgentResponseObject); ok {
+		if err := validResponse.VisitMarkIssueUrgentResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetMe operation middleware
+func (sh *strictHandler) GetMe(w http.ResponseWriter, r *http.Request) {
+	var request GetMeRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetMe(ctx, request.(GetMeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetMe")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetMeResponseObject); ok {
+		if err := validResponse.VisitGetMeResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DisconnectForge operation middleware
+func (sh *strictHandler) DisconnectForge(w http.ResponseWriter, r *http.Request) {
+	var request DisconnectForgeRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.DisconnectForge(ctx, request.(DisconnectForgeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DisconnectForge")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(DisconnectForgeResponseObject); ok {
+		if err := validResponse.VisitDisconnectForgeResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ConnectForge operation middleware
+func (sh *strictHandler) ConnectForge(w http.ResponseWriter, r *http.Request) {
+	var request ConnectForgeRequestObject
+
+	var body ConnectForgeJSONRequestBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.ConnectForge(ctx, request.(ConnectForgeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ConnectForge")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ConnectForgeResponseObject); ok {
+		if err := validResponse.VisitConnectForgeResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {
@@ -2329,119 +3399,152 @@ func (sh *strictHandler) RevokeToken(w http.ResponseWriter, r *http.Request, id 
 // Base64 encoded, gzipped, json marshaled Swagger object
 var swaggerSpec = []string{
 
-	"H4sIAAAAAAAC/+R963LcRrLmq2TgnIghd/tCyrLGpn7RkjzDPZTEIKkzDhtaoxrIbtQQqIKrCmy1FYw4",
-	"77D7hPMkG5lVQAPdaJItW77s+SWSAOqSlZcvb6WPUarLSitUzkYnH6NKGFGiQ8O/nVlb45u6nKGhXzO0",
-	"qZGVk1pFJ9G32ixwbGWGIOk9UPziJBpFkp5XwuXRKFKixOgk8g+jUWTwp1oazKITZ2ocRTbNsRQ0/Fyb",
-	"UrjoJJLKffEkGkWlVLKsy+jkeBS5VYX+ES7QRHd3o+hc6+oNj765NHoCmTSYOm1WQEuAg1K4NEcLSaF1",
-	"ZadxfXT0RUo/8084TbWay8VkJcoiOdyxC3r93j2UUp2jWri8u2jrjFQLXvNlrYaXfFmrzopnwqJfNU4W",
-	"E0hMrcZPjp48O3p29Nfr46+O/vrll5PjZ1/89auvjr9+9v3O5Zpa3bvaSjiHhr773zTDD0fjr99//Oru",
-	"2v/w7C6OJ/7Hr+++//doaD/vLBo1uKF/4AzenUEdXtixwubxY5f5gxj/fDr+/mj89eTH8fuPx6NnT++G",
-	"VnZH49lKK4vMyd9qM5NZhop+SbVyqBz9KKqqkKmgNU//aTU/Xk/87wbn0Un0b9O1kEz9Uzt9ZYw2fqb+",
-	"xq9zBFG7HJWjkTGDykiVykoUIC2U0lqpFiCg2TDYVFcIB3NtAD+IsioQRKwMimysVbGCGQqDBpy+QQWp",
-	"KAr+XoFIaUpAlVVaKnc4iVV0N4reaPetrlX222yVdoGWtknCMfK6YASmVqANzGWBkGm0oLQD/CCtm9Aa",
-	"3ykikTbyZ/wN1vk60FwbkOpWFDIDi9YS8VKtbyTCtEfkCfN2GJZmPa0qo28xuxDW3uCKl5llkoYXxYXR",
-	"FRonidPmorC4Of0pdIQBDkQYDAwupHWGt8oiXHVG+hilBol9Tl1POWbC4dhJFpkNrh/RJxnxnShe6NqT",
-	"s78Ur8xBz8PkSPz3D5yd1i5XsP7cAnGjy5HXTGvb0s6bGnkUZdJWhVg1Cm5rdXVHWWyrkrX8/9BVC91B",
-	"Rx2abG/2fbsmPfsnpo6mfClsPtPCZP8pcbnnsV3ralzgLRZQiVWhRcY0Sf726hqmopLT2+Np1gyfTCCp",
-	"0JDhSUjKb3CFGcxWsSKpYAv0HBKnnSj4OVFWLBYGF6whbiUuQaRGWwt4i2bFwkTyvMkUYZLdW7lfRK7q",
-	"shRmxdS4G6AXr3CvQTZOrllfM9TQoXg53e8wLgoh1djhBwdIn8PSiKrCDISF/3X19g2fTSnSXCqEtJC0",
-	"4G2Rwmbm+9nPvza09L8VeiaKc53efAJDXTnhkGSPTn/BI0EiFqgcn3ah05uENeb2wnMsss66Z1oXKFjb",
-	"F/IWh58w4BkUxEpmg4BrAGR1ycKLCDP6QZpJhkjF4PElOiGLPemU8KdE4ASqorYgYClVppdkZKR1rL5q",
-	"ZeGACDmXxjqohFQu0DZWFZqxB6WVWODhJIjeZa1sAgYrbZyXwVrNyFRiBinpELCa/3x1cRqrVCjIMCWA",
-	"u8zR5WwdQM/naEBAHNlcL0EXGRpeTRzBrHZOqyGx5cU8JFfttol8NCR/6bB8UKwva7Uh0sIYsWol+jIM",
-	"tu+J+2WHxXTH2nngnyAWb9U4k/YGbCMeWgWX4i8Wkjdv3ryZlOhEssbHE3gtSURtrBJaulGimC5xVstJ",
-	"h3WYOxhykO3PhBNQiBWd4qpCexjOOlbBOLcoJRe3SCftjFC2EA6HDjTVGV5crn2jR5hH/8m7y/NBmcyF",
-	"PRcOrbus1bA80xs6vdn58MpDmuHnTM9dcxfdifuH803jiQS15V9leNcex4iAFZaVW4Gcg9KKFdjuWa6c",
-	"MHuAGtKL5zu1HD19vVPT0dOLs5ePPCG1z3FWhVB7coD/ZNcpVEaXlRt8ZITDc1lK18K6R8zWfvRafNj3",
-	"k3+wvr3CVKvMbnPFVSEzqRZjr5bByp/Rg6P+QpMRSAXWjzKBV4pEgEx2rMIfwQivWHPyZyCrPRoGv3US",
-	"0QUqNAySrq8aww4LdLESUBEogMQfW+LFtLvLZ0+Hd4m2LtwjdOqlf3FTK7axjHBia9HsMOua97o82pW1",
-	"LYnYUAJbx75xpDuPqyPtG2zaZcFRX4d19VNPnQypeoJ434hsgfsiIKkWBY5J09cWZjQCkBlVoAjZOQ2C",
-	"kS9oxdqmxdeTWF0YTAnwp3gCyVxI8oIT8MEbSMgXvsX17zIrOr9ZJwpMhvX44wXqRnqnGlVdEh+ERUSj",
-	"yM9OhM8K+ofn61BuB87kAUdhDbvo/EkWFXeFuTpWlKAzEfndGVhEC9Jt4061y5fzrD+gGshRs421CG8R",
-	"jCoEuZqEtbxfyZCXKNbgm60pNpEM4bagOwcikfD369fnYLR2retKU/zFMt6zknfM4bRYJblzlT2ZThfS",
-	"5fVskuoyEEovFZoQEPR/oa8D6Q4ncJ1jo5uSgyaW4COHh0mspA3oEjPSfFUh0tZyvrs8JxypuktLukHH",
-	"WBFDYUZiUAljA+64n4Xa4JmnzfpghtjpAhWp7U+NYlT+u17cAsRSSAZY9Llw2oCPb4jiV4loPBRTMFhq",
-	"h6dZNhChfsHWAs4uyLw4IB1fIB0NncA66IE0hloNYpZfOWTRWe3Q+VzW6pMcJpJ3U6u/WM83mYeu/IJ3",
-	"oLwsoiXtyd6TWLKjOeAi58K+rV1Vu50482ITp2zAUJehMfeg0DekPR+lcItOhH/raNRultjTvLO+3geR",
-	"rsn70CzX6zc3GabdXIcso0aebQAEnZlGnaPpnkOX6DuY6rKlyD7hLzSlVKIAXbtUl61nxgELYrdRw21z",
-	"o0tINC9t8k+rVTLooPGHE7+WBP71X/8XRFHAXGKRWRAGOwHxLuwLmM/74waLFYEDQd7irCD0ICqEg8Bj",
-	"ZGnmoi4YSvhdBXVt6S9xFEeHgyjACJvjjggLR4P+I9j+LV7gp6/RWrEYZkepqtpd6xt8pAs+ijwl9/rE",
-	"6NoNT2+dri5R2J5j2HlcpylaO7xzhx/cw5qvGaI31wZhulQM4zaLHrXU79Nqgw47WPtT0ZGp1fi77777",
-	"bronIMIPlVCZZ5UNeTE1NriV3ONlri2CSFNtMjKUM52tmuASgd66yEgnj3WFKlYHnOmx6JohOo52ABBN",
-	"oGuBhz1k0NWvA+t6cXU1tmKOcCuMFD5IlpCaSeAg086ygFQVZoeDFvD/C5U9DJo4gNlo2mF13B73Dvaz",
-	"F2JvJ+hCLKQSIXV3i4WucJ1ZmEwmU1Mrm2yz3h8iIvioSODV1atXt0067/GEedWlBpkai+YWzdiSwUEa",
-	"sBGOXhKGn9gkVtYZFOUEEv5LAk3Gn4Xu6lX4+0nibQ4IlUEmaQFk5xzaWPHYmXDiJGmSPiNY5jLNm6QN",
-	"5xpQpTpjzBvizak2Pt3Mf03+hw9A+rMYsjc0Bf2rFb6dRyc/3H+W/STW3ejxUeTH8sj9720kPe7ek9lr",
-	"zrd/hC/X9OR8jEtzosjwCRCLN7506+k38uejziF48rAr7dcz8pQd5MlO0mpPeUUz5qDEAXHMOmt3CLM6",
-	"vUHnUwc2BDK2IhfwSqQ5uYa2RnIVnZGz2iEDkiYjyCAdP4jUMbxpfcZbaSWhHJ4BjR3FSnMWQq1fKkHO",
-	"QTpiUJkVg8Hqxkd7cfZILT5rYjv3scU6CER+mlb4yMG9l/vkaf7I93MUhcsHgpA+mJTqQtcGjC6KcV1N",
-	"4BIzmKFwFgTnuv3PC4OoCFgKsPyd97Zrg0Q4hbdoIOcKEZitQMCSsKmeQwA3aD1dG3Y1DFdEiJzx4AM8",
-	"+ukxb1MrRT8+jkIcbiL5fCxcbNO8+6p//+F6fb25R11G655zYI+hgKc/24bjhgSX8d8LdqIvfa3JnvL7",
-	"DQEvNrAXb6/WZoMrPYbsLH6opEF7pnaGv99Wfmq4vj6fwPdo9FSX0pG3UrIXQrLry3U8Z4Uhn4NQq1hx",
-	"OEreEiIrauY/kWU+7kMfeqsHKSk++luGRt5irJIwyqnbFepuC+aOBrMbg3Vab0PYZkwfZFCIGRYTOP7X",
-	"f/2f4ydfQZoLI1JSPYPgkCuXBgh02RYF+TcmkBgUGZc+iGIpViSQQjnMnnNUCZIf4kikLo7eJ3CgTayk",
-	"Sos6Qwh/BlFoteBiwziioeLokGhTSuVABFr7KI/wNVKxKmsnODLVFEiRytWedI/CUMx5V7SBbRg1hCgf",
-	"4N5sT769DAVs3nPYzcAclEw4F0KOVQNvPGCJFTsWpGe6zGXwFkXhGTVUPoWwJvnlqa5WZFKUXgIdhsFb",
-	"fYMdriZD6ONaIJR2OZrBWpVmSQPO0npeLwROg0XFUdPkNJSGMUY+gW/8ez4c244ZYrKTWH2DC6ksLKXL",
-	"IRGL4sdkAm+0gwqNlcyEwSb7vQ9GVUkl3vjqwAc5YrDuxX8+6ux5Jzd4jtoiSZCQVN+iaaqA2G8jrKsV",
-	"JOHck+ec7UiC3gjcVKzomEL8hHhFqBVsScAE3uDSn2EriEHSYuUX8JxJ1QZzdeXoFQYrNOumGRSZT38M",
-	"Wr81ufbj/NfoBOfrG0dgfZSnF2ehRo/ZviX32opjmmvMiI8b3s8RcmEZwlunDWYjZmB+mHQFNAFbm7lI",
-	"sREdIxccAuuLyIFWKY6AlA19x9V7g0GlvaPdrYbfZo/TmdVF7dDbktUE3gaLc6AN/IxGH66zCwOmJ1a0",
-	"5bK2DmYIXqAzeljIVLpitWFR7l3lUJThbSV+qhGqelbIFCQX5s0lGs9Owizqkvw3p8PcOyoErHtnG5Jt",
-	"aAxZonWirNaVCNY18GxeF92aW6nVCOoq4/hhIX6WvL+GYBtkyoUv+1ghkQYV1BazfcjxeLsayrnjKJUg",
-	"1QKti6PDBwzrL7ZU/STG8CJhmeug0LM1aSYPBlI4gtLJfDTRa7/6bu5jUBv2wuh76IdvawLnJuPqVTqW",
-	"Qqo2Pu0TIf1w9JZszlYO7SVprw0QvKNkAMlt2+dA2q29Us6shk7lzxBW/kXBY1OrtIE9m483vfdA3nsj",
-	"wI+PL68j0utFjDpnfj8z+hPbP6aMBZadGFUnB9ew6DYf8nYHabtZbMDZkx/Ldr/+d5frepG7IIWdx07r",
-	"4kfCwQ1pojbKOmSp9WbKr5tAEK7ekaEfzg+MIiddMcy2tK6dD3yh1qNqJkIKgYdr19iO0qwg8FPLSQMn",
-	"TzvEtDbSra5IeIN+YINPQHT927eNvGi2ddFWnMjohRFlKZxMxz5r1e8qgOsAvAyy48KF3yJWg7AeDhoM",
-	"xk0ghwxZGrvtP3v56vzV9auND6cfZXaXbKIjjnL3MPJzkI4LFnzYKvieLe5bB6NS7CKdNXKSzsbq6u+n",
-	"4ydfPmvxVQvU2s2mwpgQ0zJQaoPBJTxpACcciKJgkNv6aX6zHuUebLtxAW2xrmWtwkReK7DcucoXXOob",
-	"ic0h9g/r79fXF+OQc+l1goSDma1ab6t2+bTQC6mmc6mkzRMQc4cGRKw68GO7ngBehlxkIefIDtiTp5AH",
-	"/5PW4GdcN0O1peA/hjWttyQq+R+48r0tUs31sEd1e9wAWO8LhzqH8bszTjr5+KVaAXtsIbF6CKlWti45",
-	"whWr/6QD1IroTccpXD6eCYvZSfBIPIMQvQp5izYU9LS+yQTeqhRjxTjQ5gS1k9tj9lXmRv+Myud91Qpm",
-	"BsUNTZPmQnEZmKwsCNuM9STh9dC2OGgqUtfE4K2uTairMbXLT+BvuvFrubSXuYdevF5VeMU0ilUQSJ9n",
-	"XmeXOXftclqfLJAECxItKjlOdUavJTRYrBJdoaI/8wQ8ZDKBF2cwF7KwIOe9Qb2ygUzeolmg9ZMsc+EF",
-	"LtWlR6J+g0u9AV193gC9nuDsuScR57u1CgfRazGLVXsuXvJnRi8tGp9rRJXZTqNBw10JUVsoaEUhVp4j",
-	"n0PVUWVt0eXBi/OzEc2rS+/0eI9dQOI99CQAaq+cek580EeiziSXoEgLTVmAF8IDi00b6b89+fLp4QQu",
-	"2JOI1Tp4Q5yzxFmu9Q0YTFFWbgQXRpfocqyJcUp0RqY2GYGX126h0shnd4xYgq0wJZ3WcO00HO7kI6HF",
-	"0UqUxV3SMlGmU8sNOiTyLlbtV/TA1zFY6ejMOTzlttr/GpFk6TMYq0yn7A35IrGExqExJ2Xmef6bjtHY",
-	"rUDbmBpH0gYiBuul7goZrCsunOag2XbEwMbqQKiV4zQOKcSptzqHE3jhFWbgpk2ztlaILEAh2OA3M9Mu",
-	"b3fBbguU0jbpOoOuNgqSp0dfQNu3mTyPVWidHAWfNiOCNBax27q2HuAYuo2GIXhhfSYoOomuKkzHPq3e",
-	"6pimePCUxIUbiUN/AInJ/+T03+nF2aSFGCfR1pu3x9EouvWKNDqJjidHkyMGWZ7NopPoi8nx5IjAoHA5",
-	"442thjL64wLdUGiVNhcUod+Jz+Bzh8MJM0rSSXYlZJN9Ue1AU9qoabBpMlFNeotbTIuCP7Q+h+Xlk5RE",
-	"L4e1kbZKQmoggSkk63wA/9pmBJJYTYnxFSbcPDCU0WpzWa1qO8uik+hv6F52coW9Lt8nR0e/WjPpRtJ1",
-	"u6k00JhVA/e0Pj063jVou8ppr/G1Cz45C9xFLD+8vxv1gegP7+/ed9m3TUw2fBASkW3JX6fDkI+XuVYs",
-	"bD/h+p6W0U+m7+S+c60WY7L8GSQELP37Y595T6DZp4cfVW1Jnj1HhpKAhJuzQq+Pt2veNmS9zHHwoQay",
-	"9tLGDask6/bLESTMnfSDqVVCTJVwQ50PQDVJ/fUYu5L566R12/VpdBmrZLgVstlWC1YCEMFSEt7O0Ufh",
-	"BFS6KCBDh6kjecvkfI6GjaFYCKmsC51rBm+lri1YJSqba9dKaIVG6kymkJzcIFai4Hp3AhOEazgCYnWs",
-	"SG5Imynk7nBL5udW3nLMD43FcWX0B58QIJM1gRfBvJdixQY9Vsm5sG7M+xqfvUzoMAyGIT0509oYmlWW",
-	"lXd6g2+Qpli5QNwcBUHDGQGhprXKYFWIFffAY+ZLOrxdbzCGr4uKFfGTAyStMzdoc7D1rOVDxi0wr4sC",
-	"DPLjHYrilWfmB7XEFif31cRWF6fKhBkWgLkRpVSLoDB9zYo/GiQMKoyRaCGRzLGhTIV9HeLPwJ72ORAa",
-	"6opMY5RCwWXDmVz8OFwlvq2utmppQrnM76K6rvxxzrBxPImbx35dJPTN2tb6KiimnrIqQjtcUFVb578u",
-	"XPmclmKzPGab9vTMq7zfidr7NB43BPd1N31y68rupPe5tIyC7C+l9aMCrG1nzHZmdoD8urLcOfz7kJ8o",
-	"E+C57/eoTbguo09vot02wacf6Z+7Kdu3h8l/5l8b9a7y2VFgtn5l2l6mQ0v//MfXa3V+6Pz8lnptPSOw",
-	"vstmturdPgTCpr7J5VOPmj56+vBH7SUrvx5v+H0ctA3P68Lkw97et5kmlMw9zD3Tj55MdzsB3pnPBttO",
-	"xXES4liXtboQC7ySP2MCpbaOvXDfC0D+PEe44Z3FWPXqM+9bh6919R1PC4R5bTg0NRPpzQ6bfhaKAz+V",
-	"vUcPvtu99eoXS8ODQhAafnaxPUFGIYs/CTe/7XTu+4WPQn1BUwW6yTddZt6XiadNRfROhcgkvPQly78R",
-	"w4x2X7mjcBlK+tlxtjeymsAb9rabYjAfRUkLUVY+KnPUXpz1U41mtQ4W6/ncootGPZzKcsrlX7svUzsa",
-	"KvLbXPRr8YHebrRqc+EGp+9dbRS5De0ak9fiQ1c57FpyIUu5Y8Vfjva8/u1zymVb1z8glL7TuiVI62qv",
-	"LxIJnvafQl5pl+Byo+tFDkK1sst78+zq42MDYhpuBdlPWqcfTa3u7sPsvvP9txPWB15vLuz73Ay32wzw",
-	"zYB/NiNwbzeqdCHb0rakzgux6JmCT2atKbe1Tj/SP7tRTkKPORzug85ZG4QRygc0QRSFXo75uqGDXjHJ",
-	"KFaJb7KeuA+O/HjLzZeTQi+SwwmcNtFyLCwGdWnh6dHTHYDmslbfygL/kEy/ZRdOW6pgxmd4z92Oc7+r",
-	"3fc6NqUNHeq2DexEW07sN6QdagHZTyZ16nA4wNOanplUgi3Wg+GUS7EELihpMogYHOg/hYi+1EvFESSt",
-	"EJa5dBiOtGkM97sSJMf3i2W4E+B+GLZxfeJvEyHYvLPxEY5m8wlfemi7Pub6GtPfLYDQXhvZuUyypzPb",
-	"oxg8oGnl/eJ7D6p/QcRvc04bl1I84pjCF717KP5opzV0V4Z94LKM/Q5y+rHZ5t008AYX3Ws7cLiBszdo",
-	"va/JaW/7/axoaEtwhy+e5cB/sVrLhb+p9NP17xcPf7S+Rnh/jU0ffP3577o9VX2K+JovrnDhe9xEYVBk",
-	"K38xnp3szey+2L/P8eHEOEnlRXOI/X8Zixvker2dHH7Jzz8jgz/dhpFDiggMlkT8PzAn/gon7qkNBxkW",
-	"6PDwF5+8a6uS7y168IHSdTcIfzbqe6o7+kJitW4MgeRc65u64hLF9j5eLkRaipWPcnAfTnsDsu8YkS60",
-	"lCy1ubGNZCG0fSLttENYn+xCW8r8+e1qp1fpYZPq19Xa0L7r/1sx8q/Alx4pFcW6T6gHkQKbvb8btVpk",
-	"d3VNY2BCTVOn62hXsx34KrpHN9tt9Fpxd06qq1Ws2uY7eHTvXZ/ZfEfTdehKC5e0f6Oz1a9mgQb6cu/6",
-	"xdrk791tsfrx51hB9hBKaJtbmIZtGEIr39fTkVzPuUef31KfhevjwuFwm+efSthe++ZbhctOW96QtG0p",
-	"ei5S99JH9mPImhPXN+y7YcS3T5lH/YsFX5kPZy93hCRktv9/NHHv/zPxKJjA2/jvggtYW61xgXqINXhS",
-	"UpNDZ3slShx76zpqL1EMVe3kA0vrdawv0qIJalNEJ9GUAVyYbCuGtXHvvq9V00s0NjQWNkhmwaGtwDvr",
-	"grntsNiLflq/rUCXxofU7aT/f8jYgTG6uTMdrsTup4G7uTRSXk3+rGFuH5cfHrm576pz25Uv3W+i/pPe",
-	"fxszNIyvc4F+3UhT1tLZXnoz8PHF4N2RwfmFn2qsQ4F08F3G7Lv4mo127BY7bo/va6bHXr3ThgT36Bbh",
-	"9u+meSZt8WgYMjDi9oDdeqlOcZIPHwY0aME3d7b1WF7ld4YPVUt37+/+XwAAAP//6KMTOWppAAA=",
+	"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",
+	"Oon81vD+2Pbdm7v/FwAA//+QNLyk1JAAAA==",
 }
 
 // GetSwagger returns the content of the embedded swagger specification file
