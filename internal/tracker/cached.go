@@ -37,6 +37,15 @@ type CachedClient struct {
 	// labelEnsureBackstop; on expiry the next call forwards and re-stamps.
 	labelMu      sync.Mutex
 	labelEnsured map[string]time.Time
+
+	// accessChecked memoises the write-access preflight (issue #468). A
+	// successful check is served from cache for accessCheckBackstop; the
+	// last-seen ErrNoWriteAccess is replayed for the same window so the
+	// failure is logged once per backstop window instead of every tick.
+	accessMu      sync.Mutex
+	accessAt      time.Time
+	accessErr     error
+	accessHasSeen bool
 	// now is the clock used by the label-ensure cache; tests override it to
 	// drive the backstop without sleeping. Defaults to time.Now.
 	now func() time.Time
@@ -47,6 +56,12 @@ type CachedClient struct {
 // Labels are effectively constant at runtime, but a label deleted out of band
 // must be recreated within this window rather than only on daemon restart.
 const labelEnsureBackstop = time.Hour
+
+// accessCheckBackstop bounds how long a write-access verdict is cached before
+// the underlying client is re-consulted. Permissions change rarely; a longer
+// window keeps the per-tick forge load bounded, and on failure replays the
+// same actionable line once per window instead of per tick (issue #468).
+const accessCheckBackstop = 10 * time.Minute
 
 // NewCachedClient wraps under with mirror.
 func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
@@ -297,6 +312,35 @@ func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string
 	c.labelEnsured[key] = c.now()
 	c.labelMu.Unlock()
 	return nil
+}
+
+// CheckRepoWriteAccess forwards to the underlying client and caches the
+// verdict for accessCheckBackstop, so the loop's per-tick preflight does not
+// burn a forge GET on a permission state that effectively never changes. On a
+// missing-access verdict the same ErrNoWriteAccess-wrapped error is replayed
+// for the window, which means the loop logs the actionable line once per
+// backstop window instead of every tick (issue #468).
+func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
+	c.accessMu.Lock()
+	if c.accessHasSeen && c.now().Sub(c.accessAt) < accessCheckBackstop {
+		err := c.accessErr
+		c.accessMu.Unlock()
+		return err
+	}
+	c.accessMu.Unlock()
+	err := c.under.CheckRepoWriteAccess(ctx)
+	// Only cache definite verdicts: nil (push access) and ErrNoWriteAccess (no
+	// push access). A transient probe failure must not be replayed for the
+	// whole backstop window — it returns through, and the next tick re-probes.
+	if err != nil && !errors.Is(err, ErrNoWriteAccess) {
+		return err
+	}
+	c.accessMu.Lock()
+	c.accessAt = c.now()
+	c.accessErr = err
+	c.accessHasSeen = true
+	c.accessMu.Unlock()
+	return err
 }
 
 func (c *CachedClient) SetLabels(ctx context.Context, number int, labels []string) error {
