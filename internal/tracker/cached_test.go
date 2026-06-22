@@ -37,6 +37,9 @@ type countingTracker struct {
 
 	ensureLabelCalls int32
 	ensureLabelErr   error
+
+	checkAccessCalls int32
+	checkAccessErr   error
 }
 
 func newCountingTracker() *countingTracker {
@@ -83,6 +86,11 @@ func (c *countingTracker) SetLabels(_ context.Context, _ int, _ []string) error 
 func (c *countingTracker) EnsureLabel(context.Context, string, string) error {
 	atomic.AddInt32(&c.ensureLabelCalls, 1)
 	return c.ensureLabelErr
+}
+
+func (c *countingTracker) CheckRepoWriteAccess(context.Context) error {
+	atomic.AddInt32(&c.checkAccessCalls, 1)
+	return c.checkAccessErr
 }
 func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
 func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { return nil }

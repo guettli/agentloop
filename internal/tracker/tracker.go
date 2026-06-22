@@ -131,6 +131,14 @@ type Tracker interface {
 	// description when an existing label's description has drifted.
 	EnsureLabel(ctx context.Context, name, description string) error
 
+	// CheckRepoWriteAccess probes whether the authenticated identity can write
+	// to the bound repository. It returns nil when push access is present (or
+	// the check is not implemented for the bound forge type). It returns an
+	// ErrNoWriteAccess-wrapped error when the identity can only read, so the
+	// loop can fail one tick fast with an actionable message instead of every
+	// write deeper down failing with a misleading "not found" (issue #468).
+	CheckRepoWriteAccess(ctx context.Context) error
+
 	// SetLabels replaces the issue's full label set with labels.
 	SetLabels(ctx context.Context, number int, labels []string) error
 
@@ -456,7 +464,7 @@ func (c *Client) EnsureLabel(ctx context.Context, name, description string) erro
 		if _, err := c.forge.Labels().Update(ctx, c.owner, c.repo, name, forges.UpdateLabelOpts{
 			Description: &desc,
 		}); err != nil {
-			return fmt.Errorf("update label %q description: %w", name, err)
+			return wrapWriteNotFound(err, fmt.Sprintf("update label %q description", name))
 		}
 		return nil
 	}
@@ -468,7 +476,7 @@ func (c *Client) EnsureLabel(ctx context.Context, name, description string) erro
 		Color:       labelColor,
 		Description: description,
 	}); err != nil {
-		return fmt.Errorf("create label %q: %w", name, err)
+		return wrapWriteNotFound(err, fmt.Sprintf("create label %q", name))
 	}
 	return nil
 }
@@ -494,12 +502,12 @@ func (c *Client) SetLabels(ctx context.Context, number int, labels []string) err
 	_, err := c.forge.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
 		Labels: labels,
 	})
-	return err
+	return wrapWriteNotFound(err, fmt.Sprintf("set labels on issue #%d", number))
 }
 
 func (c *Client) CreateComment(ctx context.Context, number int, body string) error {
 	_, err := c.forge.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
-	return err
+	return wrapWriteNotFound(err, fmt.Sprintf("create comment on issue #%d", number))
 }
 
 func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) error {
