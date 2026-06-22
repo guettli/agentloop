@@ -294,3 +294,36 @@ func TestReconcilerLabelEventsUnsupported(t *testing.T) {
 		t.Fatalf("unsupported label timing stored %d events, want 0", n)
 	}
 }
+
+func TestReconcilerDeletedIssue(t *testing.T) {
+	m := liveMirror(t)
+	// Seed the issue in the mirror database
+	if _, err := m.UpsertIssue(IssueRow{
+		Number:    42,
+		Title:     "original",
+		State:     "open",
+		UpdatedAt: time.Unix(1000, 0).UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertIssue: %v", err)
+	}
+
+	f := &fakeFetcher{
+		failIssueN: 42,
+		issueErr:   ErrDeleted,
+	}
+	r := NewReconciler(m, f, fastConfig())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	if err := m.MarkDirty(IssueKey(42)); err != nil {
+		t.Fatalf("MarkDirty: %v", err)
+	}
+
+	// Verify that the dirty key was cleared and the issue was deleted
+	waitFor(t, func() bool { d, _ := m.DirtyDepth(); return d == 0 })
+
+	if _, err := m.GetIssue(42); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetIssue(42) error = %v, want %v", err, ErrNotFound)
+	}
+}

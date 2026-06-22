@@ -170,6 +170,9 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 	case kindIssue:
 		row, err := r.f.FetchIssue(ctx, n)
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeleteIssue(n)
+			}
 			return err
 		}
 		_, err = r.m.UpsertIssue(row)
@@ -177,6 +180,9 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 	case kindPR:
 		row, err := r.f.FetchPR(ctx, n)
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeletePR(n)
+			}
 			return err
 		}
 		_, err = r.m.UpsertPR(row)
@@ -184,18 +190,27 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 	case kindIssueComments:
 		comments, err := r.f.FetchComments(ctx, "issue", n)
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeleteIssue(n)
+			}
 			return err
 		}
 		return r.m.ReplaceComments("issue", n, comments)
 	case kindPRComments:
 		comments, err := r.f.FetchComments(ctx, "pr", n)
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeletePR(n)
+			}
 			return err
 		}
 		return r.m.ReplaceComments("pr", n, comments)
 	case kindPRCI:
 		headSHA, branch, status, err := r.f.FetchCI(ctx, n)
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeletePR(n)
+			}
 			return err
 		}
 		if headSHA == "" {
@@ -208,6 +223,9 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 			return nil // nothing to mirror on non-GitHub forges
 		}
 		if err != nil {
+			if errors.Is(err, ErrDeleted) {
+				return r.m.DeleteIssue(n)
+			}
 			return err
 		}
 		return r.m.AppendLabelEvents(n, events)
