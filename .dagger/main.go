@@ -31,7 +31,7 @@ type Agentloop struct{}
 // underlying image build across a parallel Check fan-out.
 func (m *Agentloop) base(source *dagger.Directory) *dagger.Container {
 	devcontainer := source.Directory(".devcontainer")
-	img := dag.Container().Build(devcontainer)
+	img := devcontainer.DockerBuild()
 	return img.
 		WithMountedCache("/root/.cache/go-build", dag.CacheVolume("agentloop-go-build")).
 		WithMountedCache("/root/go/pkg/mod", dag.CacheVolume("agentloop-go-mod")).

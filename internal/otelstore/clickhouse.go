@@ -147,9 +147,9 @@ ORDER BY Timestamp`, c.logsTable)
 }
 
 // ListTraces implements Store. The contrib schema does not carry a "is root"
-// flag, so the query filters on ParentSpanId = ''. This is a full scan today
-// — acceptable while CI volume is small; a materialised view is the upgrade
-// path once it stops being.
+// flag, so the query filters for rows whose ParentSpanId is the empty string.
+// This is a full scan today — acceptable while CI volume is small; a
+// materialised view is the upgrade path once it stops being.
 func (c *ClickHouseStore) ListTraces(ctx context.Context, limit int) ([]TraceSummary, error) {
 	if limit <= 0 {
 		limit = 100

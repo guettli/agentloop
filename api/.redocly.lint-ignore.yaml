@@ -1,0 +1,11 @@
+# Explicit Redocly waivers — see https://redocly.com/docs/cli/.
+#
+# openapi.yaml is declared as OpenAPI 3.1.0, but oapi-codegen (v2.4.1) does
+# not yet support OpenAPI 3.1 (oapi-codegen/oapi-codegen#373), so the spec
+# keeps the 3.0-era `nullable: true` + `allOf: [$ref]` pattern that the Go
+# code generator handles as a pointer field. Until the codegen catches up,
+# waive the structural lint for that single property rather than disabling
+# the `struct` rule wholesale.
+openapi.yaml:
+  struct:
+    - '#/components/schemas/MeView/properties/forge/nullable'
