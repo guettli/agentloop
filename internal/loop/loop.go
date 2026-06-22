@@ -1107,6 +1107,12 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 				return err
 			}
+			// Mark the originating issue as already notified about this
+			// cooldown so the per-issue start() notification does not post
+			// a duplicate comment on subsequent ticks (issue #469).
+			if err := r.store(issue.Number).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
+				return err
+			}
 			r.stats.rateLimited++
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
@@ -2743,6 +2749,17 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 					errs = append(errs, fmt.Errorf("issue %d: annotate author skip: %w", issue.Number, err))
 				}
 			}
+			// Post a one-time comment on input issues blocked by the
+			// loop-wide cooldown so their owner sees why the loop has paused
+			// and when to expect it to resume (issue #469). Idempotent per
+			// cooldown event.
+			if until, err := r.getCooldown(); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: get cooldown: %w", issue.Number, err))
+			} else if !until.IsZero() && r.now().Before(until) {
+				if err := r.noteCooldownPause(ctx, issue.Number, until); err != nil {
+					errs = append(errs, fmt.Errorf("issue %d: cooldown notification: %w", issue.Number, err))
+				}
+			}
 			continue
 		}
 		state, err := r.dependencyState(ctx, issue)
@@ -3130,6 +3147,32 @@ func (r *Runner) setCooldown(until time.Time) error {
 		return err
 	}
 	return os.WriteFile(path, data, 0o644)
+}
+
+// noteCooldownPause posts a comment on the issue explaining that the loop is
+// paused because the Anthropic API rate limit was hit and naming the time it
+// will resume. The persisted cooldown-until timestamp acts as the idempotency
+// key, so an issue blocked for many ticks during the same cooldown event
+// receives at most one comment; a fresh cooldown (different until-time) does
+// trigger a new comment. Callers are expected to have already verified that
+// the loop is in cooldown.
+func (r *Runner) noteCooldownPause(ctx context.Context, n int, until time.Time) error {
+	st := r.store(n)
+	want := until.UTC().Format(time.RFC3339)
+	have, _, err := st.Get(cooldownNotifiedUntilKey)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(have) == want {
+		return nil
+	}
+	note := fmt.Sprintf(
+		"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
+		until.Format(time.RFC3339))
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		return err
+	}
+	return st.Set(cooldownNotifiedUntilKey, want)
 }
 
 func (r *Runner) now() time.Time {

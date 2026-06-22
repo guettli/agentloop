@@ -1,8 +1,10 @@
 package loop
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,5 +99,89 @@ func TestRunnerCooldown(t *testing.T) {
 	}
 	if !got.Equal(cooldownTime) {
 		t.Errorf("got %v, want %v", got, cooldownTime)
+	}
+}
+
+// TestStartCommentsOnCooldownSkip is the issue #469 regression test: an input
+// issue blocked by the loop-wide cooldown receives a one-time comment naming
+// the rate-limit pause and when the loop will resume, so its owner is not
+// left wondering why nothing is happening. The comment is idempotent per
+// cooldown event — repeated ticks during the same cooldown do not spam the
+// issue.
+func TestStartCommentsOnCooldownSkip(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+
+	until := now().Add(2 * time.Hour)
+	if err := r.setCooldown(until); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one cooldown comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(c, "rate limit") {
+		t.Errorf("comment does not name the rate limit: %q", c)
+	}
+	if !strings.Contains(c, until.Format(time.RFC3339)) {
+		t.Errorf("comment does not name the resume time %s: %q", until.Format(time.RFC3339), c)
+	}
+
+	// A second tick in the same cooldown must not add another comment.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #2: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected exactly one cooldown comment after two ticks, got %v", f.comments[1])
+	}
+
+	// A fresh cooldown event with a different until-time must trigger a new
+	// comment — the resume time has changed and the owner needs to know.
+	fresh := until.Add(time.Hour)
+	if err := r.setCooldown(fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run #3: %v", err)
+	}
+	if len(f.comments[1]) != 2 {
+		t.Fatalf("expected a second comment for the fresh cooldown event, got %v", f.comments[1])
+	}
+	if !strings.Contains(f.comments[1][1], fresh.Format(time.RFC3339)) {
+		t.Errorf("fresh-cooldown comment does not name the new resume time: %q", f.comments[1][1])
+	}
+}
+
+// TestStartCooldownSkipNoCommentForOriginator is the other half of the issue
+// #469 invariant: the issue whose own run hit the Anthropic quota already
+// received the explanatory comment in finishOne, so start() must not post a
+// duplicate cooldown comment on subsequent ticks while the cooldown is still
+// in effect. finishOne records the issue as already-notified by writing the
+// idempotency key; this test exercises that contract directly.
+func TestStartCooldownSkipNoCommentForOriginator(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+
+	until := now().Add(2 * time.Hour)
+	if err := r.setCooldown(until); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate finishOne having already commented on this issue and recorded
+	// the notification key — no further comment expected from start().
+	if err := r.store(1).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("expected no cooldown comment when the issue was pre-notified, got %v", f.comments[1])
 	}
 }
