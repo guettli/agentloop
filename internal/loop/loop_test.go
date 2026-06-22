@@ -2175,6 +2175,22 @@ func TestEnsureLabelsCreatesAll(t *testing.T) {
 	}
 }
 
+// TestEnsureLabelsDoesNotCreatePlanPRLabel is the regression guard for issue
+// #480: the do-not-merge label was retired by #432 when the plan flow moved
+// from a separate review-only PR into the issue body. ensureLabels must not
+// re-create it, even though the constant remains for the code-PR reaper's
+// legacy-plan-PR skip.
+func TestEnsureLabelsDoesNotCreatePlanPRLabel(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	if err := r.ensureLabels(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.ensured[PlanPRLabel] {
+		t.Errorf("ensureLabels must not create %q (issue #480)", PlanPRLabel)
+	}
+}
+
 // ensureLabels must attach a description to every label so a reader in the
 // forge UI knows what each label triggers. The descriptions distinguish
 // built-in prompts (body lives in the binary, override at prompts/<name>.md)
