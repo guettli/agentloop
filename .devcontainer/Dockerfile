@@ -43,9 +43,24 @@ RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
     && corepack enable \
     && corepack prepare pnpm@${PNPM_VERSION} --activate
 
-# golangci-lint v2.x must match `version: "2"` in .golangci.yaml.
-RUN curl -fsSL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh \
-    | sh -s -- -b /usr/local/bin v${GOLANGCI_VERSION}
+# golangci-lint v2.x must match `version: "2"` in .golangci.yaml. The upstream
+# install.sh uses `curl -sL` without `-f`, so when GitHub release downloads
+# return an error body (rate-limiting, transient 5xx, signed-URL expiry) it
+# silently writes the HTML page to the tarball, which then fails checksum
+# verification. Fetch the tarball and checksums directly with `curl --fail`
+# plus retries, then verify with sha256sum.
+RUN set -eux; \
+    arch="${TARGETARCH:-amd64}"; \
+    name="golangci-lint-${GOLANGCI_VERSION}-linux-${arch}"; \
+    base="https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_VERSION}"; \
+    tmp="$(mktemp -d)"; \
+    cd "$tmp"; \
+    curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 -o "${name}.tar.gz" "${base}/${name}.tar.gz"; \
+    curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 -o checksums.txt "${base}/golangci-lint-${GOLANGCI_VERSION}-checksums.txt"; \
+    grep "  ${name}.tar.gz$" checksums.txt | sha256sum -c -; \
+    tar -xzf "${name}.tar.gz"; \
+    install -m 0755 "${name}/golangci-lint" /usr/local/bin/golangci-lint; \
+    cd /; rm -rf "$tmp"
 
 # Redocly CLI for `redocly lint api/openapi.yaml`. Installing globally via
 # pnpm keeps the binary on PATH without each Dagger call paying for `pnpm dlx`.
