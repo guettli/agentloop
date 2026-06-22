@@ -48,18 +48,27 @@ jobs:
       # invokes `docker pull` with a 15s timeout and no retry, so a brief
       # registry hiccup fails the whole run (see #462). Pulling here lets the
       # engine's own `docker image inspect` short-circuit, and gives us a
-      # retry loop for transient registry.dagger.io timeouts.
+      # retry loop for transient registry.dagger.io timeouts. The budget
+      # below absorbs registry outages of up to ~7 minutes (see #474).
       - name: pre-pull dagger engine image
         run: |
           image="registry.dagger.io/engine:v${DAGGER_VERSION}"
-          for attempt in 1 2 3 4 5; do
+          attempts=8
+          for attempt in $(seq 1 "$attempts"); do
             if docker pull "$image"; then
               exit 0
             fi
-            echo "pull attempt ${attempt} for ${image} failed; retrying in $((attempt * 10))s..." >&2
-            sleep $((attempt * 10))
+            if [ "$attempt" -eq "$attempts" ]; then
+              break
+            fi
+            delay=$((attempt * 10))
+            if [ "$delay" -gt 60 ]; then
+              delay=60
+            fi
+            echo "pull attempt ${attempt} for ${image} failed; retrying in ${delay}s..." >&2
+            sleep "$delay"
           done
-          echo "failed to pull ${image} after 5 attempts" >&2
+          echo "failed to pull ${image} after ${attempts} attempts" >&2
           exit 1
 
       # `args:` (not `call:`) carries the function and its flags through to
