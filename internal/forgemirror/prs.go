@@ -113,3 +113,39 @@ func (m *Mirror) FindPRByBranchPrefix(prefix string) (PRRow, error) {
 	}
 	return PRRow{}, ErrNotFound
 }
+
+// DeletePR removes the PR and all its associated comments, etags, and dirty queue
+// items from the mirror database.
+func (m *Mirror) DeletePR(n int) error {
+	tx, err := m.db.Begin()
+	if err != nil {
+		return fmt.Errorf("forgemirror: begin DeletePR: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM prs WHERE number=?`, n); err != nil {
+		return fmt.Errorf("forgemirror: delete pr %d: %w", n, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind='pr' AND parent_num=?`, n); err != nil {
+		return fmt.Errorf("forgemirror: delete comments for pr %d: %w", n, err)
+	}
+
+	keys := []string{
+		PRKey(n).String(),
+		CommentsKey("pr", n).String(),
+		PRCIKey(n).String(),
+	}
+	for _, k := range keys {
+		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, k); err != nil {
+			return fmt.Errorf("forgemirror: delete etag %s: %w", k, err)
+		}
+		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE resource_key=?`, k); err != nil {
+			return fmt.Errorf("forgemirror: delete dirty_queue %s: %w", k, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("forgemirror: commit DeletePR: %w", err)
+	}
+	return nil
+}

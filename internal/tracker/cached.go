@@ -458,6 +458,9 @@ func (c *CachedClient) CreateIssue(ctx context.Context, title, body string, labe
 func (c *CachedClient) FetchIssue(ctx context.Context, n int) (forgemirror.IssueRow, error) {
 	i, err := c.under.GetIssue(ctx, n)
 	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return forgemirror.IssueRow{}, forgemirror.ErrDeleted
+		}
 		return forgemirror.IssueRow{}, err
 	}
 	return issueRowFromForge(i), nil
@@ -466,6 +469,9 @@ func (c *CachedClient) FetchIssue(ctx context.Context, n int) (forgemirror.Issue
 func (c *CachedClient) FetchPR(ctx context.Context, n int) (forgemirror.PRRow, error) {
 	d, err := c.under.GetPR(ctx, n)
 	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return forgemirror.PRRow{}, forgemirror.ErrDeleted
+		}
 		return forgemirror.PRRow{}, err
 	}
 	return prRowFromDetail(d), nil
@@ -482,6 +488,9 @@ func (c *CachedClient) FetchComments(ctx context.Context, kind string, n int) ([
 		cs, err = c.under.ListIssueComments(ctx, n)
 	}
 	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return nil, forgemirror.ErrDeleted
+		}
 		return nil, err
 	}
 	return commentRowsFromForge(cs), nil
@@ -498,6 +507,9 @@ func (c *CachedClient) FetchCI(ctx context.Context, n int) (headSHA, branch, sta
 	}
 	status, err = c.under.GetCIStatus(ctx, row.HeadBranch, row.HeadSHA)
 	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return "", "", "", forgemirror.ErrDeleted
+		}
 		return "", "", "", err
 	}
 	return row.HeadSHA, row.HeadBranch, status, nil
@@ -509,6 +521,9 @@ func (c *CachedClient) FetchLabelEvents(ctx context.Context, n int) ([]forgemirr
 		return nil, forgemirror.ErrLabelTimingUnsupported
 	}
 	if err != nil {
+		if errors.Is(err, forges.ErrNotFound) {
+			return nil, forgemirror.ErrDeleted
+		}
 		return nil, err
 	}
 	return labelEventRowsFromTracker(events), nil

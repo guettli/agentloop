@@ -11,6 +11,10 @@ import (
 // Callers (CachedClient) treat it as a cache miss, not a hard error.
 var ErrNotFound = errors.New("forgemirror: row not found")
 
+// ErrDeleted is returned by the Fetcher when the issue or PR has been deleted
+// from the upstream forge.
+var ErrDeleted = errors.New("forgemirror: resource deleted on forge")
+
 // UpsertIssue writes row, stamping fetched_at with the mirror clock. It honours
 // the updated_at monotonic guard: a row whose incoming updated_at is older than
 // the stored one is left unchanged, so a slow out-of-order forge GET cannot
@@ -141,4 +145,43 @@ func (m *Mirror) ListIssues(openOnly bool) ([]IssueRow, error) {
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// DeleteIssue removes the issue and all its associated comments, label events,
+// etags and dirty queue items from the mirror database.
+func (m *Mirror) DeleteIssue(n int) error {
+	tx, err := m.db.Begin()
+	if err != nil {
+		return fmt.Errorf("forgemirror: begin DeleteIssue: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM issues WHERE number=?`, n); err != nil {
+		return fmt.Errorf("forgemirror: delete issue %d: %w", n, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind='issue' AND parent_num=?`, n); err != nil {
+		return fmt.Errorf("forgemirror: delete comments for issue %d: %w", n, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM label_events WHERE issue_num=?`, n); err != nil {
+		return fmt.Errorf("forgemirror: delete label events for issue %d: %w", n, err)
+	}
+
+	keys := []string{
+		IssueKey(n).String(),
+		CommentsKey("issue", n).String(),
+		LabelEventsKey(n).String(),
+	}
+	for _, k := range keys {
+		if _, err := tx.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, k); err != nil {
+			return fmt.Errorf("forgemirror: delete etag %s: %w", k, err)
+		}
+		if _, err := tx.Exec(`DELETE FROM dirty_queue WHERE resource_key=?`, k); err != nil {
+			return fmt.Errorf("forgemirror: delete dirty_queue %s: %w", k, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("forgemirror: commit DeleteIssue: %w", err)
+	}
+	return nil
 }
