@@ -268,6 +268,19 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		end := r.now()
 		r.Metrics.RecordTick(r.Loop.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
+	// Preflight: a loop whose forge identity lacks push access to its repo
+	// cannot make progress, and every write deeper down comes back as a
+	// misleading 404 "not found" from GitHub (issue #468). Detect the missing
+	// permission once per backstop window and skip the rest of the tick with
+	// one clear, actionable line — instead of every ensureLabels write
+	// failing forever with a cryptic per-tick error.
+	if err := r.Tracker.CheckRepoWriteAccess(ctx); err != nil {
+		if errors.Is(err, tracker.ErrNoWriteAccess) {
+			log.Printf("loop %s: %v", r.Loop.Name, err)
+			return nil
+		}
+		return fmt.Errorf("check repo write access: %w", err)
+	}
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {

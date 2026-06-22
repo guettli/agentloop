@@ -196,6 +196,15 @@ type fakeTracker struct {
 
 	// branchHeadSHAErr, when non-nil, is the error BranchHeadSHA returns.
 	branchHeadSHAErr error
+
+	// checkRepoWriteAccessErr, when non-nil, is the error
+	// CheckRepoWriteAccess returns. Tests set it to a
+	// tracker.ErrNoWriteAccess-wrapped error to exercise the loop preflight
+	// (issue #468); a generic error models a transient probe failure.
+	checkRepoWriteAccessErr error
+	// checkRepoWriteAccessCalls counts invocations so the preflight tests
+	// can assert ensureLabels was reached (or not) for a given verdict.
+	checkRepoWriteAccessCalls int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -318,6 +327,14 @@ func (f *fakeTracker) EnsureLabel(_ context.Context, name, description string) e
 	f.ensured[name] = true
 	f.labelDesc[name] = description
 	return nil
+}
+
+// CheckRepoWriteAccess is a no-op for most tests (push access is the default).
+// Tests that exercise the preflight set checkRepoWriteAccessErr to model a
+// missing-write-access verdict or a transient probe failure.
+func (f *fakeTracker) CheckRepoWriteAccess(_ context.Context) error {
+	f.checkRepoWriteAccessCalls++
+	return f.checkRepoWriteAccessErr
 }
 
 func (f *fakeTracker) SetLabels(_ context.Context, number int, labels []string) error {
