@@ -48,27 +48,46 @@ jobs:
       # invokes `docker pull` with a 15s timeout and no retry, so a brief
       # registry hiccup fails the whole run (see #462). Pulling here lets the
       # engine's own `docker image inspect` short-circuit, and gives us a
-      # retry loop for transient registry.dagger.io timeouts. The budget
-      # below absorbs registry outages of up to ~7 minutes (see #474).
+      # retry loop for transient registry.dagger.io timeouts.
+      #
+      # registry.dagger.io is a token-auth proxy in front of ghcr.io (see the
+      # `service=ghcr.io` in its 401 token URL). When the proxy is down for
+      # longer than our retry budget (#474) we fall back to pulling directly
+      # from ghcr.io and re-tag the image so the engine's local `docker image
+      # inspect registry.dagger.io/engine:v...` still hits.
       - name: pre-pull dagger engine image
         run: |
           image="registry.dagger.io/engine:v${DAGGER_VERSION}"
-          attempts=8
-          for attempt in $(seq 1 "$attempts"); do
-            if docker pull "$image"; then
-              exit 0
-            fi
-            if [ "$attempt" -eq "$attempts" ]; then
-              break
-            fi
-            delay=$((attempt * 10))
-            if [ "$delay" -gt 60 ]; then
-              delay=60
-            fi
-            echo "pull attempt ${attempt} for ${image} failed; retrying in ${delay}s..." >&2
-            sleep "$delay"
-          done
-          echo "failed to pull ${image} after ${attempts} attempts" >&2
+          fallback="ghcr.io/dagger/engine:v${DAGGER_VERSION}"
+
+          pull_with_retries() {
+            target="$1"
+            attempts=5
+            for attempt in $(seq 1 "$attempts"); do
+              if docker pull "$target"; then
+                return 0
+              fi
+              if [ "$attempt" -eq "$attempts" ]; then
+                return 1
+              fi
+              delay=$((attempt * 10))
+              if [ "$delay" -gt 60 ]; then
+                delay=60
+              fi
+              echo "pull attempt ${attempt} for ${target} failed; retrying in ${delay}s..." >&2
+              sleep "$delay"
+            done
+          }
+
+          if pull_with_retries "$image"; then
+            exit 0
+          fi
+          echo "${image} unreachable after retries; falling back to ${fallback}" >&2
+          if pull_with_retries "$fallback"; then
+            docker tag "$fallback" "$image"
+            exit 0
+          fi
+          echo "failed to pull engine image from both ${image} and ${fallback}" >&2
           exit 1
 
       # `args:` (not `call:`) carries the function and its flags through to
