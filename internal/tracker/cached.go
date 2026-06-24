@@ -46,6 +46,16 @@ type CachedClient struct {
 	accessAt      time.Time
 	accessErr     error
 	accessHasSeen bool
+
+	// workflowRunsAt and workflowRuns memoise the most recent ListWorkflowRuns
+	// result. checkCIWorkflows polls them once per tick — on a busy daemon a
+	// webhook-driven cascade of ticks would otherwise re-issue a 100-run
+	// listing each time (issue #487). The TTL is workflowRunsTTL.
+	workflowRunsMu      sync.Mutex
+	workflowRunsAt      time.Time
+	workflowRuns        []WorkflowRun
+	workflowRunsHasSeen bool
+
 	// now is the clock used by the label-ensure cache; tests override it to
 	// drive the backstop without sleeping. Defaults to time.Now.
 	now func() time.Time
@@ -62,6 +72,14 @@ const labelEnsureBackstop = time.Hour
 // window keeps the per-tick forge load bounded, and on failure replays the
 // same actionable line once per window instead of per tick (issue #468).
 const accessCheckBackstop = 10 * time.Minute
+
+// workflowRunsTTL bounds how long a ListWorkflowRuns result is served from the
+// in-memory cache before re-fetching live. The poll runs once per tick from
+// checkCIWorkflows; on a busy webhook-driven daemon the same 100-run listing
+// would otherwise be issued many times per minute. A short window keeps the
+// gate responsive when a workflow finishes mid-tick while still cutting the
+// per-hour call count for the steady state by an order of magnitude.
+const workflowRunsTTL = time.Minute
 
 // NewCachedClient wraps under with mirror.
 func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
@@ -267,9 +285,29 @@ func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (str
 	return status, nil
 }
 
-// ListWorkflowRuns passes through to the live client (repo-wide, sha-less).
+// ListWorkflowRuns serves the most recent result from a short in-memory cache
+// (workflowRunsTTL) and forwards to the live client on a miss. checkCIWorkflows
+// polls this once per tick; the cache cuts the per-hour API cost from "one
+// listing per tick" to "one listing per TTL" on a webhook-driven busy daemon
+// (issue #487). A live-client error is returned through and not cached.
 func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
-	return c.under.ListWorkflowRuns(ctx)
+	c.workflowRunsMu.Lock()
+	if c.workflowRunsHasSeen && c.now().Sub(c.workflowRunsAt) < workflowRunsTTL {
+		runs := c.workflowRuns
+		c.workflowRunsMu.Unlock()
+		return runs, nil
+	}
+	c.workflowRunsMu.Unlock()
+	runs, err := c.under.ListWorkflowRuns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.workflowRunsMu.Lock()
+	c.workflowRunsAt = c.now()
+	c.workflowRuns = runs
+	c.workflowRunsHasSeen = true
+	c.workflowRunsMu.Unlock()
+	return runs, nil
 }
 
 // ListIssueLabelEvents passes through to the live client so resolveMultiLoop

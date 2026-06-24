@@ -21,6 +21,7 @@ import (
 	gtforge "github.com/git-pkgs/forge/gitea"
 	ghforge "github.com/git-pkgs/forge/github"
 	glforge "github.com/git-pkgs/forge/gitlab"
+	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/auth"
 )
@@ -323,6 +324,10 @@ type Client struct {
 	// GitHub raw API call in githubMergeability. Used by tests to point
 	// the call at an httptest server.
 	apiBase string
+	// gh is the go-github client used by ListWorkflowRuns. It is built once
+	// at construction time and reused for every call: a fresh client per
+	// poll was allocating an http.Client + TLS dial backlog on each tick.
+	gh *gogithub.Client
 }
 
 var _ Tracker = (*Client)(nil)
@@ -386,10 +391,23 @@ func newWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
 	// unknown/no distinction but preserves the legacy behaviour.
 	forgeType, _ := forges.DetectForgeType(ctx, domain)
 	c := &Client{forge: forge, owner: owner, repo: repo, domain: domain, token: token, forgeType: forgeType}
+	c.gh = newGitHubClient(token)
 	if err := probeRepoHost(ctx, forge, domain, owner, repo); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// newGitHubClient returns a go-github client authenticated with token. It is
+// used for endpoints not exposed by the forge abstraction (currently: GitHub
+// Actions workflow runs). One instance is built per Client and reused for the
+// Client's lifetime.
+func newGitHubClient(token string) *gogithub.Client {
+	gc := gogithub.NewClient(nil)
+	if token != "" {
+		gc = gc.WithAuthToken(token)
+	}
+	return gc
 }
 
 // probeRepoHost asks the bound forge whether the named repository exists. A
