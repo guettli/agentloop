@@ -173,9 +173,13 @@ func formatNumber(n int) string {
 	return strings.Join(parts, " ")
 }
 
-func renderSummarySection(runs []runSummary) string {
+func renderSummarySection(runs []runSummary, rateLimitNote string) string {
 	var sb strings.Builder
 	sb.WriteString("<!-- agentloop-summary -->\n")
+	if rateLimitNote != "" {
+		sb.WriteString(rateLimitNote)
+		sb.WriteString("\n")
+	}
 	sb.WriteString("**Agentloop runs**\n")
 	sb.WriteString("| # | Started (UTC) | Ended (UTC) | Status | Tokens in | Tokens out |\n")
 	sb.WriteString("|---|---------------------|---------------------|---------|-----------|------------|\n")
@@ -198,6 +202,33 @@ func renderSummarySection(runs []runSummary) string {
 	return sb.String()
 }
 
+// renderForgeRateLimitNote returns a one-line indicator for the agentloop
+// summary block when the issue is currently waiting on a GitHub API rate-limit
+// cooldown (issue #486). The reset timestamp is stored under
+// forgeRateLimitUntilKey by noteForgeRateLimit; an absent, unparseable or
+// already-expired value returns "" (and the stale key is deleted so the next
+// refresh removes the line). The line embeds an HTML marker so this block can
+// be located inside the managed summary section without re-parsing the table.
+func (r *Runner) renderForgeRateLimitNote(issueNumber int, now time.Time) string {
+	st := r.store(issueNumber)
+	v, ok, err := st.Get(forgeRateLimitUntilKey)
+	if err != nil || !ok {
+		return ""
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	until, err := time.Parse(time.RFC3339, v)
+	if err != nil || !until.After(now) {
+		_ = st.Delete(forgeRateLimitUntilKey)
+		return ""
+	}
+	return fmt.Sprintf(
+		"<!-- agentloop-forge-ratelimit -->\n> ⏸ Waiting on GitHub API rate limit; resumes at %s.",
+		until.UTC().Format("2006-01-02 15:04:05 UTC"))
+}
+
 func (r *Runner) updateIssueSummary(ctx context.Context, issue forges.Issue) error {
 	info, live, _ := r.isHeldLive(r.lockPath(issue.Number))
 	livePID := 0
@@ -209,7 +240,8 @@ func (r *Runner) updateIssueSummary(ctx context.Context, issue forges.Issue) err
 	if err != nil {
 		return err
 	}
-	if len(runs) == 0 {
+	rateLimitNote := r.renderForgeRateLimitNote(issue.Number, r.now())
+	if len(runs) == 0 && rateLimitNote == "" {
 		return nil
 	}
 
@@ -220,7 +252,7 @@ func (r *Runner) updateIssueSummary(ctx context.Context, issue forges.Issue) err
 
 	userBody = prependManagedSection(userBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
 
-	newBody := userBody + summaryDelimiter + renderSummarySection(runs)
+	newBody := userBody + summaryDelimiter + renderSummarySection(runs, rateLimitNote)
 	if newBody == issue.Body {
 		return nil
 	}

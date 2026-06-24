@@ -166,6 +166,15 @@ const maxRetargetAttempts = 3
 // overwrite it.
 const cooldownNotifiedUntilKey = "cooldown-notified-until"
 
+// forgeRateLimitUntilKey is the per-issue meta key recording the RFC3339
+// timestamp at which the most recent forge (GitHub) API rate-limit on this
+// issue's poll path is expected to reset. Written by noteForgeRateLimit and
+// surfaced inside the agentloop summary block in the issue body so a user
+// can tell that progress is paused on a quota wait rather than stuck on a
+// silent failure (issue #486). Intentionally NOT reset by cleanup: the
+// renderer expires stale values lazily on the next summary refresh.
+const forgeRateLimitUntilKey = "forge-rate-limit-until"
+
 // liveLock is one per-issue agent lock whose owner process is currently alive.
 type liveLock struct {
 	number int
