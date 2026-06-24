@@ -141,3 +141,95 @@ func TestUpdateIssueSummary(t *testing.T) {
 		t.Errorf("Summary table does not contain expected running run row. Got:\n%s", updatedIssue.Body)
 	}
 }
+
+// TestUpdateIssueSummaryForgeRateLimitNote verifies the agentloop summary
+// block surfaces a forge (GitHub) rate-limit cooldown when one is recorded
+// for the issue (issue #486). A future reset timestamp produces an indicator
+// line above the runs table; an expired timestamp is cleared lazily so the
+// next refresh removes the line.
+func TestUpdateIssueSummaryForgeRateLimitNote(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	f := &fakeTracker{
+		issues:    map[int]*forges.Issue{},
+		comments:  map[int][]string{},
+		ensured:   map[string]bool{},
+		labelDesc: map[string]string{},
+	}
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.issues[1].Body = "Original body."
+
+	now := time.Date(2026, 6, 7, 10, 0, 0, 0, time.UTC)
+	runner := &Runner{
+		Loop:       &config.Loop{Name: "r"},
+		IssuesDir:  tmpDir,
+		Tracker:    f,
+		Now:        func() time.Time { return now },
+		Dispatcher: localTestDispatcher{},
+	}
+
+	// One completed run so the summary block exists in both passes — otherwise
+	// the expired-pass write would short-circuit and leave the stale indicator
+	// from the future-pass body in place.
+	runDir := filepath.Join(runner.metaDir(1), "run-20260607T093000.000000000Z")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRunStats(runDir, agent.Result{InputTokens: 10, OutputTokens: 20}, true,
+		time.Date(2026, 6, 7, 9, 31, 0, 0, time.UTC))
+
+	// Future reset: indicator must appear inside the managed summary block.
+	reset := now.Add(15 * time.Minute)
+	if err := runner.store(1).Set(forgeRateLimitUntilKey, reset.UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	issue, err := f.GetIssue(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.updateIssueSummary(ctx, issue); err != nil {
+		t.Fatalf("updateIssueSummary: %v", err)
+	}
+	updated, err := f.GetIssue(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(updated.Body, "Waiting on GitHub API rate limit") {
+		t.Errorf("summary missing rate-limit indicator. Body:\n%s", updated.Body)
+	}
+	if !strings.Contains(updated.Body, reset.UTC().Format("2006-01-02 15:04:05 UTC")) {
+		t.Errorf("summary missing reset timestamp %s. Body:\n%s",
+			reset.UTC().Format("2006-01-02 15:04:05 UTC"), updated.Body)
+	}
+	if !strings.Contains(updated.Body, "<!-- agentloop-forge-ratelimit -->") {
+		t.Errorf("summary missing forge-ratelimit marker. Body:\n%s", updated.Body)
+	}
+	if !strings.Contains(updated.Body, "<!-- agentloop-summary -->") {
+		t.Errorf("forge-ratelimit indicator must live inside the agentloop-summary block. Body:\n%s", updated.Body)
+	}
+
+	// Expired reset: indicator must disappear and the key must be cleared.
+	past := now.Add(-time.Minute)
+	if err := runner.store(1).Set(forgeRateLimitUntilKey, past.UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	issue, err = f.GetIssue(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.updateIssueSummary(ctx, issue); err != nil {
+		t.Fatalf("updateIssueSummary (expired): %v", err)
+	}
+	updated, err = f.GetIssue(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(updated.Body, "Waiting on GitHub API rate limit") {
+		t.Errorf("expired reset must not render indicator. Body:\n%s", updated.Body)
+	}
+	if v, ok, _ := runner.store(1).Get(forgeRateLimitUntilKey); ok && strings.TrimSpace(v) != "" {
+		t.Errorf("expired forgeRateLimitUntilKey not cleared, got %q", v)
+	}
+}

@@ -1836,6 +1836,10 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
 			if limited, reset := tracker.IsRateLimit(err); limited {
 				r.noteForgeRateLimit(p.Name, issue.Number, "CI-gate poll", reset)
+				// Surface the wait inside the agentloop summary block so the
+				// issue owner can tell that progress is paused on a quota
+				// wait rather than a silent failure (issue #486).
+				r.refreshAndSummarize(ctx, issue.Number)
 				// Forge rate-limit is process-global; skip the remaining
 				// issues this tick rather than re-hitting it on each one.
 				break
@@ -3187,12 +3191,22 @@ func (r *Runner) now() time.Time {
 // this is the only place the event is observable to operators. A single
 // structured log line per prompt is enough — the reset time is advisory.
 //
+// When the hit is associated with a specific issue, the reset time is also
+// persisted to that issue's meta store under forgeRateLimitUntilKey so the
+// agentloop summary block can render a "waiting on rate limit" indicator on
+// the next refresh (issue #486).
+//
 // The hook is also used by tests to assert the rate-limit branch fired without
 // touching log output.
 func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time) {
 	r.stats.forgeRateLimited++
 	if r.OnForgeRateLimit != nil {
 		r.OnForgeRateLimit(promptName, issue, op, resetAt)
+	}
+	if issue != 0 && !resetAt.IsZero() && resetAt.After(r.now()) {
+		if err := r.store(issue).Set(forgeRateLimitUntilKey, resetAt.UTC().Format(time.RFC3339)); err != nil {
+			log.Printf("loop %s: issue %d: record forge rate-limit reset: %v", r.Loop.Name, issue, err)
+		}
 	}
 	var when string
 	if resetAt.IsZero() {
