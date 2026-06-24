@@ -40,6 +40,10 @@ type countingTracker struct {
 
 	checkAccessCalls int32
 	checkAccessErr   error
+
+	workflowRuns        []WorkflowRun
+	workflowRunsErr     error
+	listWorkflowRunsHit int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -118,7 +122,13 @@ func (c *countingTracker) ListPRComments(context.Context, int) ([]forges.Comment
 	atomic.AddInt32(&c.listPRCommentsHit, 1)
 	return c.prComments, nil
 }
-func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, error) { return nil, nil }
+func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, error) {
+	atomic.AddInt32(&c.listWorkflowRunsHit, 1)
+	if c.workflowRunsErr != nil {
+		return nil, c.workflowRunsErr
+	}
+	return c.workflowRuns, nil
+}
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
 	return forges.Issue{}, nil
 }
@@ -487,6 +497,80 @@ func TestCachedEnsureLabelReforwardsAfterBackstop(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 2 {
 		t.Fatalf("post-backstop call must forward; calls=%d, want 2", n)
+	}
+}
+
+// TestCachedListWorkflowRunsCachedWithinTTL is the regression guard for issue
+// #487: checkCIWorkflows polls the underlying ListWorkflowRuns once per tick,
+// and a webhook-driven busy daemon would otherwise issue the 100-run listing
+// many times per minute. The CachedClient must serve a repeat call within
+// workflowRunsTTL from the in-memory cache and re-fetch once the TTL elapses.
+func TestCachedListWorkflowRunsCachedWithinTTL(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	under.workflowRuns = []WorkflowRun{{WorkflowName: "build", RunID: 1, Conclusion: "success"}}
+
+	// First call forwards.
+	got, err := c.ListWorkflowRuns(context.Background())
+	if err != nil {
+		t.Fatalf("first ListWorkflowRuns: %v", err)
+	}
+	if len(got) != 1 || got[0].WorkflowName != "build" {
+		t.Fatalf("first result wrong: %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listWorkflowRunsHit); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	// Repeated calls within the TTL are served from the cache, and a change
+	// to the underlying source is not yet visible.
+	under.workflowRuns = []WorkflowRun{{WorkflowName: "build", RunID: 2, Conclusion: "failure"}}
+	c.now = func() time.Time { return base.Add(workflowRunsTTL - time.Second) }
+	for i := 0; i < 5; i++ {
+		got, err = c.ListWorkflowRuns(context.Background())
+		if err != nil {
+			t.Fatalf("cached ListWorkflowRuns[%d]: %v", i, err)
+		}
+		if len(got) != 1 || got[0].RunID != 1 {
+			t.Fatalf("cached call %d returned %+v; want RunID=1", i, got)
+		}
+	}
+	if n := atomic.LoadInt32(&under.listWorkflowRunsHit); n != 1 {
+		t.Fatalf("cached calls must not forward; calls=%d, want 1", n)
+	}
+	// Past the TTL: re-fetch and observe the new run.
+	c.now = func() time.Time { return base.Add(workflowRunsTTL + time.Second) }
+	got, err = c.ListWorkflowRuns(context.Background())
+	if err != nil {
+		t.Fatalf("post-TTL ListWorkflowRuns: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listWorkflowRunsHit); n != 2 {
+		t.Fatalf("post-TTL call must forward; calls=%d, want 2", n)
+	}
+	if len(got) != 1 || got[0].RunID != 2 {
+		t.Fatalf("post-TTL result = %+v; want RunID=2", got)
+	}
+}
+
+// TestCachedListWorkflowRunsDoesNotCacheFailures verifies that a forwarded
+// call that errors does not stamp the cache, so the next tick retries instead
+// of silently replaying the failure.
+func TestCachedListWorkflowRunsDoesNotCacheFailures(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.workflowRunsErr = forges.ErrNotFound
+	if _, err := c.ListWorkflowRuns(context.Background()); err == nil {
+		t.Fatal("ListWorkflowRuns: want error from under, got nil")
+	}
+	if n := atomic.LoadInt32(&under.listWorkflowRunsHit); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	under.workflowRunsErr = nil
+	under.workflowRuns = []WorkflowRun{{WorkflowName: "build"}}
+	if _, err := c.ListWorkflowRuns(context.Background()); err != nil {
+		t.Fatalf("retry ListWorkflowRuns: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listWorkflowRunsHit); n != 2 {
+		t.Fatalf("retry after failure must forward; calls=%d, want 2", n)
 	}
 }
 
