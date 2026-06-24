@@ -39,8 +39,7 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 	if !c.isGitHub() {
 		return nil, nil
 	}
-	gc := c.newGitHubClient()
-	runs, resp, err := gc.Actions.ListRepositoryWorkflowRuns(ctx, c.owner, c.repo, &gogithub.ListWorkflowRunsOptions{
+	runs, resp, err := c.gh.Actions.ListRepositoryWorkflowRuns(ctx, c.owner, c.repo, &gogithub.ListWorkflowRunsOptions{
 		ListOptions: gogithub.ListOptions{PerPage: 100},
 	})
 	if err != nil {
@@ -77,15 +76,4 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 // because the forge backend type is not consulted here.
 func (c *Client) isGitHub() bool {
 	return c.domain == "github.com"
-}
-
-// newGitHubClient returns a go-github client authenticated with the same
-// token resolved at New time. It is used for endpoints not exposed by the
-// forge abstraction (currently: GitHub Actions workflow runs).
-func (c *Client) newGitHubClient() *gogithub.Client {
-	gc := gogithub.NewClient(nil)
-	if c.token != "" {
-		gc = gc.WithAuthToken(c.token)
-	}
-	return gc
 }
