@@ -44,6 +44,10 @@ type countingTracker struct {
 	workflowRuns        []WorkflowRun
 	workflowRunsErr     error
 	listWorkflowRunsHit int32
+
+	openPRs        []PR
+	openPRsErr     error
+	listOpenPRsHit int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -136,9 +140,15 @@ func (c *countingTracker) MergePR(context.Context, int, string) error           
 func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
 func (c *countingTracker) ClosePR(context.Context, int) error                   { return nil }
 func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error) { return nil, nil }
-func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error)            { return nil, nil }
-func (c *countingTracker) DeleteBranch(context.Context, string) error           { return nil }
-func (c *countingTracker) SetPRLabels(context.Context, int, []string) error     { return nil }
+func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error) {
+	atomic.AddInt32(&c.listOpenPRsHit, 1)
+	if c.openPRsErr != nil {
+		return nil, c.openPRsErr
+	}
+	return c.openPRs, nil
+}
+func (c *countingTracker) DeleteBranch(context.Context, string) error       { return nil }
+func (c *countingTracker) SetPRLabels(context.Context, int, []string) error { return nil }
 func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEvent, error) {
 	return nil, ErrLabelTimingUnsupported
 }
@@ -593,5 +603,114 @@ func TestCachedEnsureLabelDoesNotCacheFailures(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.ensureLabelCalls); n != 2 {
 		t.Fatalf("retry after failure must forward; calls=%d, want 2", n)
+	}
+}
+
+// TestCachedListOpenPRsCachedWithinTTL is the regression guard for #422's
+// residual rate-limit pressure: reconcileCodePRs and pollPRFeedback both call
+// ListOpenPRs once per tick, so a webhook-driven busy daemon would re-issue the
+// open-PR listing many times per minute. The CachedClient must serve a repeat
+// call within openPRsTTL from the in-memory cache and re-fetch once it elapses.
+func TestCachedListOpenPRsCachedWithinTTL(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	under.openPRs = []PR{{Number: 1, Head: "issue-1-foo"}}
+
+	got, err := c.ListOpenPRs(context.Background())
+	if err != nil {
+		t.Fatalf("first ListOpenPRs: %v", err)
+	}
+	if len(got) != 1 || got[0].Number != 1 {
+		t.Fatalf("first result wrong: %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	// Repeated calls within the TTL are served from the cache; a change to the
+	// underlying source is not yet visible.
+	under.openPRs = []PR{{Number: 2, Head: "issue-2-bar"}}
+	c.now = func() time.Time { return base.Add(openPRsTTL - time.Second) }
+	for i := 0; i < 5; i++ {
+		got, err = c.ListOpenPRs(context.Background())
+		if err != nil {
+			t.Fatalf("cached ListOpenPRs[%d]: %v", i, err)
+		}
+		if len(got) != 1 || got[0].Number != 1 {
+			t.Fatalf("cached call %d returned %+v; want Number=1", i, got)
+		}
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 1 {
+		t.Fatalf("cached calls must not forward; calls=%d, want 1", n)
+	}
+	// Past the TTL: re-fetch and observe the new list.
+	c.now = func() time.Time { return base.Add(openPRsTTL + time.Second) }
+	got, err = c.ListOpenPRs(context.Background())
+	if err != nil {
+		t.Fatalf("post-TTL ListOpenPRs: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 2 {
+		t.Fatalf("post-TTL call must forward; calls=%d, want 2", n)
+	}
+	if len(got) != 1 || got[0].Number != 2 {
+		t.Fatalf("post-TTL result = %+v; want Number=2", got)
+	}
+}
+
+// TestCachedListOpenPRsDoesNotCacheFailures verifies a forwarded call that
+// errors does not stamp the cache, so the next tick retries instead of
+// replaying the failure.
+func TestCachedListOpenPRsDoesNotCacheFailures(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	under.openPRsErr = forges.ErrNotFound
+	if _, err := c.ListOpenPRs(context.Background()); err == nil {
+		t.Fatal("ListOpenPRs: want error from under, got nil")
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	under.openPRsErr = nil
+	under.openPRs = []PR{{Number: 1}}
+	if _, err := c.ListOpenPRs(context.Background()); err != nil {
+		t.Fatalf("retry ListOpenPRs: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 2 {
+		t.Fatalf("retry after failure must forward; calls=%d, want 2", n)
+	}
+}
+
+// TestCachedListOpenPRsInvalidatedByClosePR guards the double-reap concern: the
+// code-PR reaper closes an orphan PR, then runs again on the next tick. Without
+// cache invalidation a stale list within openPRsTTL would still show the
+// just-closed PR and the reaper would re-close (and re-comment on) it. ClosePR
+// must drop the cache so the next ListOpenPRs re-fetches live.
+func TestCachedListOpenPRsInvalidatedByClosePR(t *testing.T) {
+	c, under, _ := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	under.openPRs = []PR{{Number: 7, Head: "issue-7-x"}}
+
+	if _, err := c.ListOpenPRs(context.Background()); err != nil {
+		t.Fatalf("first ListOpenPRs: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 1 {
+		t.Fatalf("first call should forward once; calls=%d, want 1", n)
+	}
+	// Reap PR #7; the forge no longer lists it open.
+	if err := c.ClosePR(context.Background(), 7); err != nil {
+		t.Fatalf("ClosePR: %v", err)
+	}
+	under.openPRs = nil
+	// Same tick window (cache would still be fresh), but the close invalidated
+	// it, so this re-fetches and sees the now-empty list.
+	got, err := c.ListOpenPRs(context.Background())
+	if err != nil {
+		t.Fatalf("post-close ListOpenPRs: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("post-close result = %+v; want empty (PR was closed)", got)
+	}
+	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 2 {
+		t.Fatalf("close must invalidate the cache and force a re-fetch; calls=%d, want 2", n)
 	}
 }

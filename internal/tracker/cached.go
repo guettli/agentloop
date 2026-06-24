@@ -56,6 +56,19 @@ type CachedClient struct {
 	workflowRuns        []WorkflowRun
 	workflowRunsHasSeen bool
 
+	// openPRsAt and openPRs memoise the most recent ListOpenPRs result.
+	// reconcileCodePRs and pollPRFeedback both call it once per tick, so a
+	// webhook-driven cascade of ticks would otherwise re-issue an open-PR
+	// listing each time and add to the same 5000/hr pressure as the
+	// label-ensure storm (issue #422 covered ensureLabels, not this call).
+	// The TTL is openPRsTTL; a PR write through this client (ClosePR /
+	// CreatePR) drops the cache so a loop-driven mutation is reflected
+	// immediately rather than after the TTL.
+	openPRsMu      sync.Mutex
+	openPRsAt      time.Time
+	openPRs        []PR
+	openPRsHasSeen bool
+
 	// now is the clock used by the label-ensure cache; tests override it to
 	// drive the backstop without sleeping. Defaults to time.Now.
 	now func() time.Time
@@ -80,6 +93,15 @@ const accessCheckBackstop = 10 * time.Minute
 // gate responsive when a workflow finishes mid-tick while still cutting the
 // per-hour call count for the steady state by an order of magnitude.
 const workflowRunsTTL = time.Minute
+
+// openPRsTTL bounds how long a ListOpenPRs result is served from the in-memory
+// cache before re-fetching live. It is short for the same reason as
+// workflowRunsTTL: the consumers (the code-PR reaper and the PR-feedback poll)
+// run once per tick, and a brief staleness only delays acting on a
+// just-opened/closed PR by at most one window — acceptable for both. Loop-driven
+// PR writes invalidate the cache, so the staleness applies only to out-of-band
+// changes (a human or an agent's own `gh pr` call).
+const openPRsTTL = time.Minute
 
 // NewCachedClient wraps under with mirror.
 func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
@@ -249,13 +271,43 @@ func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, 
 	return out, nil
 }
 
-// ListOpenPRs passes through to the live client. The mirror's PR list is seeded
-// from per-label cold-syncs (ColdSync calls FetchPRsByLabel) so an open PR that
-// carries no label tracked by the loop config is not in the mirror; the
-// code-PR reaper needs every open PR — including human-opened ones — so it
-// goes live.
+// ListOpenPRs goes to the live client (the mirror's PR list is seeded from
+// per-label cold-syncs, so an open PR carrying no loop-tracked label is absent,
+// and the code-PR reaper needs every open PR including human-opened ones), but
+// serves the most recent result from a short in-memory cache (openPRsTTL) so a
+// webhook-driven cascade of ticks does not re-issue the listing every few
+// seconds (issue #422's residual rate-limit pressure). A live-client error is
+// returned through and not cached. ClosePR / CreatePR invalidate the cache so a
+// loop-driven mutation is visible on the next call.
 func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
-	return c.under.ListOpenPRs(ctx)
+	c.openPRsMu.Lock()
+	if c.openPRsHasSeen && c.now().Sub(c.openPRsAt) < openPRsTTL {
+		prs := c.openPRs
+		c.openPRsMu.Unlock()
+		return prs, nil
+	}
+	c.openPRsMu.Unlock()
+	prs, err := c.under.ListOpenPRs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.openPRsMu.Lock()
+	c.openPRsAt = c.now()
+	c.openPRs = prs
+	c.openPRsHasSeen = true
+	c.openPRsMu.Unlock()
+	return prs, nil
+}
+
+// invalidateOpenPRs drops the ListOpenPRs cache so the next call re-fetches
+// live. Called from the PR-write paths (ClosePR / CreatePR) so a loop-driven
+// open/close is reflected immediately rather than after openPRsTTL — which also
+// stops the code-PR reaper from re-closing (and re-commenting on) a PR it
+// already closed earlier in the same TTL window.
+func (c *CachedClient) invalidateOpenPRs() {
+	c.openPRsMu.Lock()
+	c.openPRsHasSeen = false
+	c.openPRsMu.Unlock()
 }
 
 // ciCacheTTL bounds how long a terminal CI verdict is served from the mirror
@@ -455,6 +507,7 @@ func (c *CachedClient) ClosePR(ctx context.Context, number int) error {
 	}
 	_ = c.mirror.SetPRState(number, "closed", false)
 	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	c.invalidateOpenPRs()
 	return nil
 }
 
@@ -479,6 +532,7 @@ func (c *CachedClient) CreatePR(ctx context.Context, opts CreatePROpts) (int, st
 		return number, url, err
 	}
 	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	c.invalidateOpenPRs()
 	return number, url, nil
 }
 
