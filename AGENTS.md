@@ -12,3 +12,6 @@
   (`forge issue list`, `forge issue view N`, `forge label ...`, `forge comment ...`, etc.)
 - For manual end-to-end testing use this repo itself (guettli/agentloop).
 - See README.md for the design (label state machine, locking, loop steps).
+- Kubernetes is the only deployment target: agentloop ships only the k8s JobDispatcher, no local fallback.
+- Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod (docs-only pushes don't roll).
+- The per-loop Tracker (`internal/tracker/cached.go`) is long-lived across ticks; cache repeated forge calls (label ensures, list calls) there behind a TTL/backstop + write-through invalidation so the shared GitHub 5000/hr limit isn't re-hit every tick.
