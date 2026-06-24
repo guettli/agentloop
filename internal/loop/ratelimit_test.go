@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,6 +187,43 @@ func TestPollCIGateSwallowsRateLimit(t *testing.T) {
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") {
 		t.Errorf("rate-limit must leave issue at loop/code-ci-pending, got %v", got)
+	}
+}
+
+// TestPollAutoMergeRateLimitSurfacesInSummary verifies that a per-issue forge
+// rate-limit hit during pollAutoMerge persists the reset time onto the
+// issue's meta store and surfaces a visible indicator in the agentloop
+// summary block on the issue body (issue #486).
+func TestPollAutoMergeRateLimitSurfacesInSummary(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.issues[1].Body = "Original body."
+	f.prefixErr["issue-1-"] = newGitHubRateLimitErr(t, 90*time.Second)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	v, ok, err := r.store(1).Get(forgeRateLimitUntilKey)
+	if err != nil {
+		t.Fatalf("get forgeRateLimitUntilKey: %v", err)
+	}
+	if !ok || strings.TrimSpace(v) == "" {
+		t.Fatalf("forgeRateLimitUntilKey not persisted after rate-limit hit")
+	}
+	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(v)); err != nil {
+		t.Errorf("forgeRateLimitUntilKey %q is not RFC3339: %v", v, err)
+	}
+
+	body := f.issues[1].Body
+	if !strings.Contains(body, "<!-- agentloop-summary -->") {
+		t.Errorf("issue body missing summary block. Body:\n%s", body)
+	}
+	if !strings.Contains(body, "Waiting on GitHub API rate limit") {
+		t.Errorf("issue body missing rate-limit indicator. Body:\n%s", body)
 	}
 }
 

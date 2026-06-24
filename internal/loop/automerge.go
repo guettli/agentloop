@@ -61,6 +61,10 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 		if err := r.pollAutoMergeOne(ctx, p, issue); err != nil {
 			if limited, reset := tracker.IsRateLimit(err); limited {
 				r.noteForgeRateLimit(p.Name, issue.Number, "auto-merge poll", reset)
+				// Surface the wait inside the agentloop summary block so the
+				// issue owner can tell that progress is paused on a quota
+				// wait rather than a silent failure (issue #486).
+				r.refreshAndSummarize(ctx, issue.Number)
 				// Skip the rest of this prompt's issues this tick:
 				// rate-limit is process-global, not per-issue, so the next
 				// FindPRByBranchPrefix / GetPR call will hit it too.
