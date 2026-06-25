@@ -861,7 +861,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 	if issue.State == "closed" || hasLabel(issue, SupervisorLabel) {
 		r.killOrphan(lk.info)
 		if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
-			writeRunStats(runDir, agent.Result{}, false, r.now())
+			writeRunStatsClosed(runDir, r.now())
 		}
 		_ = lock.Release(r.lockPath(lk.number))
 		r.cleanup(lk.number)
@@ -991,7 +991,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
-		writeRunStats(runDir, agent.Result{}, false, r.now())
+		writeRunStatsHung(runDir, p.Timeout, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1063,11 +1063,9 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		} else {
 			switch kind {
 			case "infra":
-				writeRunStats(runDir, agent.Result{}, false, r.now())
-				return r.handleInfraFailure(ctx, p, issue, sf)
+				return r.handleInfraFailure(ctx, p, issue, sf, runDir)
 			case "timeout":
-				writeRunStatsTimedOut(runDir, agent.Result{}, r.now())
-				return r.handleTimeout(ctx, p, issue, sf, runDir)
+				return r.handleTimeout(ctx, p, issue, sf, runDir, agent.Result{})
 			default:
 				writeRunStats(runDir, agent.Result{}, false, r.now())
 			}
@@ -1086,8 +1084,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
 		} else if kind == "timeout" {
-			writeRunStatsTimedOut(runDir, res, r.now())
-			return r.handleTimeout(ctx, p, issue, sf, runDir)
+			return r.handleTimeout(ctx, p, issue, sf, runDir, res)
 		}
 	}
 	writeRunStats(runDir, res, res.Success, r.now())
@@ -1538,7 +1535,7 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 // infra-retry budget is exhausted — escalate to NeedSupervisor with a clear
 // "infra failure" diagnostic note (issue #216). The agent-restart counter is
 // NOT touched; an infra failure must not deplete the agent's retry budget.
-func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure) error {
+func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string) error {
 	n := issue.Number
 	st := r.store(n)
 	count, _ := readCounter(st, infraRetriesKey)
@@ -1548,6 +1545,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	_ = lock.Release(r.lockPath(n))
 
 	if p.MaxInfraRetries <= 0 || count >= p.MaxInfraRetries {
+		writeRunStatsInfra(runDir, sf, count, p.MaxInfraRetries, true, r.now())
 		r.stats.infraEscalated++
 		note := fmt.Sprintf(
 			"agentloop: worker Pod failed to start (%s): %s\n\n"+
@@ -1558,6 +1556,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	}
 
 	next := count + 1
+	writeRunStatsInfra(runDir, sf, next, p.MaxInfraRetries, false, r.now())
 	delay := infraBackoff(next)
 	resumeAt := r.now().Add(delay)
 	if err := st.Set(infraRetriesKey, strconv.Itoa(next)); err != nil {
@@ -1599,8 +1598,11 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 // crash and must not deplete that budget (issue #298).
 //
 // runDir names the directory that holds the killed run's output.json /
-// stderr so the resume comment can quote a stderr tail to the operator.
-func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string) error {
+// stderr so the resume comment can quote a stderr tail to the operator. res
+// carries any partial tokens the killed run accumulated before SIGTERM so
+// the per-run stats row reflects what the agent did manage to do (issue
+// #496); pass agent.Result{} when no stream output was produced.
+func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string, res agent.Result) error {
 	n := issue.Number
 	st := r.store(n)
 	count, _ := readCounter(st, timeoutsKey)
@@ -1608,6 +1610,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
 	if p.MaxTimeouts <= 0 || count >= p.MaxTimeouts {
+		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
 		r.stats.timedOut++
 		note := fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
@@ -1627,6 +1630,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	if !hasSession {
 		// Legacy run (or the session bookkeeping was cleared by a prior
 		// path): there is no acpx session to resume, so escalate.
+		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -1638,6 +1642,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		return err
 	}
 	if !ok {
+		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -1654,10 +1659,14 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// (typically a merge conflict on the agent's branch) needs a human, so
 	// escalate instead of resuming on a stale or conflicted tree.
 	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
+		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: cannot resume acpx session after a mid-flight timeout — syncing the local branch failed: %v", err))
 	}
+
+	next := count + 1
+	writeRunStatsTimedOut(runDir, res, sf, next, p.MaxTimeouts, false, r.now())
 
 	newRunDir, err := st.CreateRun(r.now())
 	if err != nil {
@@ -1688,7 +1697,6 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
-	next := count + 1
 	if err := st.Set(timeoutsKey, strconv.Itoa(next)); err != nil {
 		return err
 	}
