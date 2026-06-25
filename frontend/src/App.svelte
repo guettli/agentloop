@@ -6,6 +6,7 @@
   import Dashboard from "./routes/Dashboard.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
+  import Login from "./routes/Login.svelte";
 
   let showConnect = $state(false);
 
@@ -48,15 +49,7 @@
 
 <main>
   {#if meState.loaded && !meState.me}
-    <div class="card">
-      <h3>Sign in required</h3>
-      <p class="muted">
-        This UI needs a passkey session. Register and sign in via the
-        <code>/auth/*</code> endpoints, then have an operator approve your
-        passkey (<code>agentloop passkey approve &lt;you&gt;</code>).
-      </p>
-      {#if meState.error}<p class="error">{meState.error}</p>{/if}
-    </div>
+    <Login />
   {:else if $route.name === "dashboard"}
     <Dashboard />
   {:else if $route.name === "loop"}
