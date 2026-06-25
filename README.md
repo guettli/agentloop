@@ -1459,12 +1459,12 @@ Sign-in uses WebAuthn passkeys (FIDO2). Registration is split across two
 steps to keep an attacker from creating an account just because they can
 reach the server:
 
-1. The user runs the WebAuthn registration ceremony against
-   `POST /auth/register/begin` and `POST /auth/register/finish`, picks a
-   username and creates a passkey in their browser. The server stores it
-   under `loop-data/webui/pending/<username>.json` — the passkey cannot log
-   in yet. (Until the SPA from #254 lands, this ceremony has no built-in
-   UI; the JSON endpoints can be exercised directly.)
+1. The user opens the SPA, picks a username on the **Register** tab and
+   creates a passkey in their browser. (Under the hood the page runs the
+   WebAuthn ceremony against `POST /auth/register/begin` and
+   `POST /auth/register/finish`.) The server stores the result under
+   `loop-data/webui/pending/<username>.json` — the passkey cannot log in
+   yet.
 2. The operator approves the registration on the same machine:
 
    ```
@@ -1473,9 +1473,9 @@ reach the server:
    ```
 
    That moves the record to `loop-data/webui/users/<username>.json`.
-3. The user signs in via `POST /auth/login/begin` and
-   `POST /auth/login/finish`; the server then sets the
-   `agentloop_session` cookie.
+3. The user returns to the SPA's **Sign in** tab and authenticates with the
+   passkey (`POST /auth/login/begin` + `POST /auth/login/finish`); the
+   server then sets the `agentloop_session` cookie.
 
 Sub-commands:
 

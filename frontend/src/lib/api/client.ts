@@ -79,4 +79,65 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
 
   logout: () => request<void>("POST", "/logout"),
+
+  // WebAuthn passkey endpoints. The begin/finish payloads are the standard
+  // PublicKeyCredentialCreationOptions / RequestOptions JSON shape (binary
+  // fields base64url-encoded); the ceremony glue lives in routes/Login.svelte.
+  registerBegin: (req: { username: string; displayName: string }) =>
+    request<{ publicKey: PublicKeyCredentialCreationOptionsJSON }>(
+      "POST", "/auth/register/begin", req),
+  registerFinish: (cred: PublicKeyCredentialAttestationJSON) =>
+    request<{ status: string }>("POST", "/auth/register/finish", cred),
+  loginBegin: () =>
+    request<{ publicKey: PublicKeyCredentialRequestOptionsJSON }>(
+      "POST", "/auth/login/begin", {}),
+  loginFinish: (cred: PublicKeyCredentialAssertionJSON) =>
+    request<{ status: string }>("POST", "/auth/login/finish", cred),
 };
+
+// PublicKeyCredentialCreationOptionsJSON mirrors what /auth/register/begin
+// returns. Only the fields the SPA actually touches are typed; the rest are
+// passed through to navigator.credentials.create() unchanged.
+export interface PublicKeyCredentialCreationOptionsJSON {
+  challenge: string;
+  user: { id: string; name: string; displayName: string };
+  rp: { id?: string; name: string };
+  pubKeyCredParams: { type: "public-key"; alg: number }[];
+  timeout?: number;
+  excludeCredentials?: { type: "public-key"; id: string; transports?: string[] }[];
+  authenticatorSelection?: Record<string, unknown>;
+  attestation?: string;
+  extensions?: Record<string, unknown>;
+}
+
+export interface PublicKeyCredentialRequestOptionsJSON {
+  challenge: string;
+  timeout?: number;
+  rpId?: string;
+  allowCredentials?: { type: "public-key"; id: string; transports?: string[] }[];
+  userVerification?: string;
+  extensions?: Record<string, unknown>;
+}
+
+export interface PublicKeyCredentialAttestationJSON {
+  id: string;
+  rawId: string;
+  type: "public-key";
+  response: { clientDataJSON: string; attestationObject: string };
+  authenticatorAttachment?: string;
+  clientExtensionResults?: Record<string, unknown>;
+}
+
+export interface PublicKeyCredentialAssertionJSON {
+  id: string;
+  rawId: string;
+  type: "public-key";
+  response: {
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+    userHandle?: string;
+  };
+  authenticatorAttachment?: string;
+  clientExtensionResults?: Record<string, unknown>;
+}
