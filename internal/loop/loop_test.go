@@ -4977,3 +4977,221 @@ func TestRunInfraStartFailureNotMisroutedAsTimeout(t *testing.T) {
 		t.Errorf("timedOut = %d, want 0 (infra start-failure must not count as a timeout)", r.stats.timedOut)
 	}
 }
+
+// TestRunManualRestartRoutesBackToInputLabel: an issue that fail() previously
+// escalated to NeedSupervisor still carries its loop/*-in-process label
+// (withExtraLabel preserves it as a breadcrumb). When a human clears the
+// NeedSupervisor label, the manual-restart pass detects the marker fail()
+// armed (manualRestartPendingKey), drops the in-process label and restores
+// the matching InputLabel so start() picks the issue up fresh on the next
+// tick. Without this, finish() would re-process the stale failed run on the
+// next tick and re-escalate immediately (issue #515).
+//
+// The test invokes adoptManualRestart directly so it asserts on the pass's
+// own output without start()'s same-tick redispatch overwriting the label.
+func TestRunManualRestartRoutesBackToInputLabel(t *testing.T) {
+	f := newFake()
+	// Simulate the post-supervisor-removal state: issue still carries the
+	// loop/*-in-process label that fail() preserved, NeedSupervisor has just
+	// been removed by a human, and no lock is present (cleanup ran inside
+	// the prior fail()).
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	if err := r.store(1).Set(manualRestartPendingKey, "2026-05-30T11:59:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.adoptManualRestart(context.Background()); err != nil {
+		t.Fatalf("adoptManualRestart: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan") {
+		t.Fatalf("manual restart must restore the InputLabel; labels = %v", got)
+	}
+	if contains(got, "loop/plan-in-process") {
+		t.Fatalf("manual restart must drop the InProcessLabel; labels = %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("manual restart must not re-escalate; labels = %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(manualRestartPendingKey); ok {
+		t.Fatalf("manualRestartPendingKey must be cleared after the pass consumes it")
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "NeedSupervisor") {
+		t.Fatalf("expected a NeedSupervisor-cleared restart comment, got %v", f.comments[1])
+	}
+}
+
+// TestRunManualRestartIgnoresIssueWithoutPendingMarker: an issue carrying an
+// InProcessLabel but with no manualRestartPendingKey must be left alone —
+// it is an in-flight run whose state finish()/reconcile/watchdog owns.
+func TestRunManualRestartIgnoresIssueWithoutPendingMarker(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	// No manualRestartPendingKey set.
+
+	if err := r.adoptManualRestart(context.Background()); err != nil {
+		t.Fatalf("adoptManualRestart: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
+		t.Fatalf("issue without manualRestartPendingKey must stay in InProcessLabel; labels = %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("manual-restart pass must not comment on issues it does not own, got %v", f.comments[1])
+	}
+}
+
+// TestRunManualRestartPassSkipsStillEscalatedIssues: an issue that still
+// carries NeedSupervisor must NOT be touched by the manual-restart pass —
+// the supervisor has not signalled "retry" yet. Guards against the pass
+// racing the supervisor's own decision to keep the label set.
+func TestRunManualRestartPassSkipsStillEscalatedIssues(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
+	r := newRunner(t, f, "")
+	if err := r.store(1).Set(manualRestartPendingKey, "2026-05-30T11:59:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.adoptManualRestart(context.Background()); err != nil {
+		t.Fatalf("adoptManualRestart: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) || !contains(got, "loop/plan-in-process") {
+		t.Fatalf("still-escalated issue must keep both labels untouched; labels = %v", got)
+	}
+	if contains(got, "loop/plan") {
+		t.Fatalf("still-escalated issue must not be routed back to InputLabel; labels = %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(manualRestartPendingKey); !ok {
+		t.Fatalf("manualRestartPendingKey must be preserved while the issue is still escalated")
+	}
+}
+
+// TestRunEscalationCommentIncludesRestartFooter: every escalation comment
+// posted by fail() ends with the standard "remove the NeedSupervisor label"
+// footer so the user sees the supported retry action right next to the
+// failure reason (issue #515).
+func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Loop.Prompts[0].MaxRestarts = 0 // force fail() on a crashed run
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("expected NeedSupervisor escalation, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("expected an escalation comment, got none")
+	}
+	last := f.comments[1][len(f.comments[1])-1]
+	if !strings.Contains(last, "remove the `NeedSupervisor` label") {
+		t.Fatalf("escalation comment must include the restart footer, got %q", last)
+	}
+	if _, ok, _ := r.store(1).Get(manualRestartPendingKey); !ok {
+		t.Fatalf("fail() must arm manualRestartPendingKey so the next tick can detect a manual restart")
+	}
+}
+
+// TestRunSameSignatureStreakEscalatesEarly: when two consecutive crashes
+// share the same cause signature, maybeRestart escalates after only one
+// restart instead of burning through MaxRestarts. The escalation comment
+// names the same-error reason so the supervisor sees the real diagnostic
+// rather than a generic cap-reached note (issue #515).
+func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	// Three would be plenty for the cap; the same-signature streak must
+	// fire first.
+	r.Loop.Prompts[0].MaxRestarts = 3
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed the same-signature streak as if this is the second crash
+	// in a row with the same cause. The signature is normalised, so it is
+	// stable across runs; we lift it directly from the helper to avoid
+	// re-deriving the exact failNote+stderrTail wording inside the test.
+	prevSig := crashSignature(failNote(agent.Result{}))
+	if err := r.store(1).Set(crashSignatureKey, prevSig); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sameCrashStreakKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("expected same-signature streak to escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "same error") {
+		t.Fatalf("expected a same-error escalation comment, got %v", f.comments[1])
+	}
+	// Crucially, the restart budget was NOT consumed — the streak check
+	// fires before maybeRestart writes restartsKey, so the supervisor sees
+	// the real diagnostic rather than a cap-reached generic.
+	if v, ok, _ := r.store(1).Get(restartsKey); ok && v != "" {
+		t.Fatalf("restartsKey must not be bumped by the same-signature short-circuit, got %q", v)
+	}
+}
+
+// TestCrashSignatureStable: two cause strings that only differ in
+// whitespace / letter case hash to the same signature; truly different
+// causes hash to different signatures; an empty cause hashes to "" so the
+// caller treats it as "no signature available".
+func TestCrashSignatureStable(t *testing.T) {
+	a := crashSignature("agentloop: the agent run failed: connection reset")
+	b := crashSignature("Agentloop:   the   AGENT   run failed:\nconnection reset\n")
+	if a == "" {
+		t.Fatalf("non-empty cause must produce a non-empty signature")
+	}
+	if a != b {
+		t.Fatalf("normalised causes must hash the same, got %q vs %q", a, b)
+	}
+	c := crashSignature("agentloop: the agent run failed: disk full")
+	if a == c {
+		t.Fatalf("different causes must hash to different signatures")
+	}
+	if got := crashSignature(""); got != "" {
+		t.Fatalf("empty cause must hash to empty signature, got %q", got)
+	}
+}
