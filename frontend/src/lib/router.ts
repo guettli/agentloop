@@ -1,6 +1,7 @@
-// Tiny hash-based router. Hash routing keeps the SPA a single static file with
-// no server-side route config: every navigable URL is `/#/...`, so the Go
-// embed only ever serves `/` and `/assets/*`.
+// Tiny History API router. Clean URLs like `/loops/agentloop` keep `#` free for
+// in-page anchors; the Go server (internal/webui/server.go) routes the SPA's
+// owned prefixes to handleSPAIndex so a deep link or refresh always boots the
+// SPA at the right view.
 
 import { writable } from "svelte/store";
 
@@ -9,9 +10,8 @@ export type Route =
   | { name: "loop"; loop: string }
   | { name: "issue"; loop: string; number: number };
 
-function parse(hash: string): Route {
-  const path = hash.replace(/^#/, "").replace(/^\/+/, "");
-  const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+function parse(pathname: string): Route {
+  const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "loops" && parts[1]) {
     return { name: "loop", loop: parts[1] };
   }
@@ -22,17 +22,28 @@ function parse(hash: string): Route {
   return { name: "dashboard" };
 }
 
-export const route = writable<Route>(parse(location.hash));
+// Redirect bookmarks from the old hash-based URLs (e.g. `/#/loops/foo`) to the
+// clean History API equivalent so existing links keep working. Done before the
+// store is initialised so the first read sees the rewritten pathname.
+if (location.hash.startsWith("#/")) {
+  history.replaceState({}, "", location.hash.slice(1) || "/");
+}
 
-window.addEventListener("hashchange", () => route.set(parse(location.hash)));
+export const route = writable<Route>(parse(location.pathname));
 
-// navigate writes the hash; the hashchange listener updates the store.
+// Back/forward navigation fires popstate; hashchange would only fire for the
+// in-page anchor case we now leave to the browser.
+window.addEventListener("popstate", () => route.set(parse(location.pathname)));
+
+// navigate pushes a new history entry and updates the store. pushState does not
+// fire popstate, so the store is updated manually.
 export function navigate(to: string) {
-  location.hash = to;
+  history.pushState({}, "", to);
+  route.set(parse(location.pathname));
 }
 
 export const links = {
-  dashboard: () => "#/",
-  loop: (loop: string) => `#/loops/${encodeURIComponent(loop)}`,
-  issue: (loop: string, n: number) => `#/issues/${encodeURIComponent(loop)}/${n}`,
+  dashboard: () => "/",
+  loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
+  issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
 };

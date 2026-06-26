@@ -185,21 +185,21 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 	return nil
 }
 
-// issueLabelsBody returns the mirrored label set and body for an issue, for the
-// Web UI's read path (webui.Data.IssueMirror). ok is false when the loop has no
-// open mirror yet or the issue is not mirrored, in which case IssueView leaves
-// the fields empty. It never issues a forge GET — the mirror is the read source
-// of truth (see internal/forgemirror).
-func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []string, body string, ok bool) {
+// issueLabelsBody returns the mirrored label set, body and title for an issue,
+// for the Web UI's read path (webui.Data.IssueMirror). ok is false when the
+// loop has no open mirror yet or the issue is not mirrored, in which case
+// IssueView leaves the fields empty. It never issues a forge GET — the mirror
+// is the read source of truth (see internal/forgemirror).
+func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []string, body, title string, ok bool) {
 	m := r.mirrorFor(loop)
 	if m == nil {
-		return nil, "", false
+		return nil, "", "", false
 	}
 	row, err := m.GetIssue(number)
 	if err != nil {
-		return nil, "", false
+		return nil, "", "", false
 	}
-	return row.Labels, row.Body, true
+	return row.Labels, row.Body, row.Title, true
 }
 
 // resyncInterval is the hourly lost-hint backstop cadence: re-list every open
