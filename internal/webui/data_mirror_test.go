@@ -33,9 +33,9 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	d := NewData(loopDir, dataDir)
 	var gotLoop string
 	var gotN int
-	d.IssueMirror = func(loop string, n int) ([]string, string, bool) {
+	d.IssueMirror = func(loop string, n int) ([]string, string, string, bool) {
 		gotLoop, gotN = loop, n
-		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", true
+		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", "Add the thing", true
 	}
 
 	det, err := d.Issue("demo", 7, now)
@@ -51,6 +51,9 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	if det.Body != "## Plan\n\ndo the thing" {
 		t.Errorf("body = %q", det.Body)
 	}
+	if det.Title != "Add the thing" {
+		t.Errorf("title = %q", det.Title)
+	}
 }
 
 func TestIssueViewNoMirrorLeavesEmpty(t *testing.T) {
@@ -65,8 +68,8 @@ func TestIssueViewNoMirrorLeavesEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if len(det.Labels) != 0 || det.Body != "" {
-		t.Errorf("expected empty labels/body without a mirror, got labels=%v body=%q", det.Labels, det.Body)
+	if len(det.Labels) != 0 || det.Body != "" || det.Title != "" {
+		t.Errorf("expected empty fields without a mirror, got labels=%v body=%q title=%q", det.Labels, det.Body, det.Title)
 	}
 }
 
@@ -79,12 +82,12 @@ func TestIssueViewMirrorMissNotFatal(t *testing.T) {
 
 	d := NewData(loopDir, dataDir)
 	// Mirror present but the issue is not mirrored yet (ok=false).
-	d.IssueMirror = func(string, int) ([]string, string, bool) { return nil, "", false }
+	d.IssueMirror = func(string, int) ([]string, string, string, bool) { return nil, "", "", false }
 	det, err := d.Issue("demo", 7, now)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if len(det.Labels) != 0 || det.Body != "" {
-		t.Errorf("miss should leave fields empty, got labels=%v body=%q", det.Labels, det.Body)
+	if len(det.Labels) != 0 || det.Body != "" || det.Title != "" {
+		t.Errorf("miss should leave fields empty, got labels=%v body=%q title=%q", det.Labels, det.Body, det.Title)
 	}
 }

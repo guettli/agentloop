@@ -163,9 +163,17 @@ func (h *apiHandler) ListLoops(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// ListLoopIssues returns every issue (NNNN.meta directory) for the loop.
-func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName) {
-	issues, err := h.s.cfg.Data.Issues(loop, h.s.now())
+// ListLoopIssues pages through one loop's issues newest-activity-first.
+func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, params apiv1.ListLoopIssuesParams) {
+	offset := 0
+	limit := DefaultIssuePageSize
+	if params.Offset != nil {
+		offset = int(*params.Offset)
+	}
+	if params.Limit != nil {
+		limit = int(*params.Limit)
+	}
+	issues, total, err := h.s.cfg.Data.IssuesWindow(loop, offset, limit, h.s.now())
 	if errors.Is(err, fs.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loop))
 		return
@@ -178,7 +186,10 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 	for _, iv := range issues {
 		out = append(out, toAPIIssueView(iv))
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, apiv1.IssuesPage{
+		Issues:      out,
+		TotalIssues: int32(total),
+	})
 }
 
 // GetIssue returns one issue's detail plus the first page of runs.
@@ -451,6 +462,7 @@ func toAPIIssueView(v IssueView) apiv1.IssueView {
 	return apiv1.IssueView{
 		Number:                 int32(v.Number),
 		Prompt:                 v.Prompt,
+		Title:                  v.Title,
 		Labels:                 labels,
 		Body:                   v.Body,
 		HasLock:                v.HasLock,
