@@ -6,14 +6,24 @@
 
   let { loop }: { loop: string } = $props();
 
+  // Page size matches DefaultIssuePageSize on the server; first paint stays
+  // light even on loops with hundreds of issues. Older issues come in via
+  // "Load more" so the user is never blocked on a long list they don't care
+  // about.
+  const PAGE_SIZE = 50;
+
   let issues = $state<IssueView[]>([]);
+  let total = $state(0);
   let error = $state<string | null>(null);
   let loading = $state(true);
+  let appending = $state(false);
 
-  async function load() {
+  async function loadFirstPage() {
     loading = true;
     try {
-      issues = await api.listIssues(loop);
+      const page = await api.listIssues(loop, { offset: 0, limit: PAGE_SIZE });
+      issues = page.issues;
+      total = page.totalIssues;
       error = null;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -22,16 +32,54 @@
     }
   }
 
+  async function loadMore() {
+    if (appending) return;
+    appending = true;
+    try {
+      const page = await api.listIssues(loop, {
+        offset: issues.length,
+        limit: PAGE_SIZE,
+      });
+      // Deduplicate against the head we already hold — an SSE refresh might
+      // have shifted things while the user clicked.
+      const seen = new Set(issues.map((iv) => iv.number));
+      const append = page.issues.filter((iv) => !seen.has(iv.number));
+      issues = issues.concat(append);
+      total = page.totalIssues;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      appending = false;
+    }
+  }
+
   // Reload whenever the route's loop changes.
   $effect(() => {
     void loop;
-    load();
+    loadFirstPage();
   });
 
   onMount(() =>
-    // Any issue change refreshes the list; cheap enough for a single loop view.
-    on("issue", () => load()),
+    // Issue changes refresh the first page in place. We do not re-fetch the
+    // tail — the user explicitly asked for older issues via "Load more", so
+    // a running issue floats to the top without forcing a full reload.
+    on("issue", () => refreshHead()),
   );
+
+  async function refreshHead() {
+    // Match what is already loaded so an issue moving up doesn't strand the
+    // user mid-scroll. If the user hasn't paged at all we just reload the
+    // first page.
+    const limit = Math.max(issues.length, PAGE_SIZE);
+    try {
+      const page = await api.listIssues(loop, { offset: 0, limit });
+      issues = page.issues;
+      total = page.totalIssues;
+      error = null;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
 
   function statusOf(iv: IssueView): { label: string; cls: string } {
     if (iv.hasLock && iv.lockLive) return { label: "running", cls: "accent" };
@@ -39,6 +87,21 @@
     if (iv.result && !iv.result.success) return { label: "failed", cls: "red" };
     if (iv.result && iv.result.success) return { label: "done", cls: "green" };
     return { label: "idle", cls: "grey" };
+  }
+
+  // bodyPreview returns a single-line snippet of the issue body so each row
+  // has some prose context beyond labels/prompt. Leading markdown decoration
+  // is stripped; the result is truncated so a long opening paragraph does not
+  // dominate the row.
+  function bodyPreview(body: string): string {
+    if (!body) return "";
+    const line = body
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !l.startsWith("<!--"));
+    if (!line) return "";
+    const stripped = line.replace(/^[#>\-*]+\s*/, "");
+    return stripped.length > 140 ? stripped.slice(0, 137) + "…" : stripped;
   }
 </script>
 
@@ -53,17 +116,25 @@
 {#if issues.length > 0}
   <table>
     <thead>
-      <tr><th>#</th><th>State</th><th>Status</th><th>Latest run</th></tr>
+      <tr><th>#</th><th>Issue</th><th>Status</th><th>Latest run</th></tr>
     </thead>
     <tbody>
       {#each issues as iv (iv.number)}
         {@const st = statusOf(iv)}
         {@const loopLabel = iv.labels.find((l) => l.startsWith("loop/"))}
-        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number).slice(1))}>
+        {@const preview = bodyPreview(iv.body)}
+        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number))}>
           <td>{iv.number}</td>
           <td>
-            {#if loopLabel}<span class="badge accent">{loopLabel}</span>{:else}<span class="muted">{iv.prompt || "—"}</span>{/if}
-            {#if iv.labels.includes("Urgent")}<span class="badge amber">Urgent</span>{/if}
+            <div class="title">{iv.title || iv.prompt || `Issue #${iv.number}`}</div>
+            <div class="row meta">
+              {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
+              {#if iv.labels.includes("Urgent")}<span class="badge amber">Urgent</span>{/if}
+              {#if iv.prompt && iv.title}<span class="muted">{iv.prompt}</span>{/if}
+              {#if iv.planPRNumber}<span class="badge grey">plan PR #{iv.planPRNumber}</span>{/if}
+              {#if iv.codePRNumber}<span class="badge grey">code PR #{iv.codePRNumber}</span>{/if}
+            </div>
+            {#if preview}<div class="preview muted">{preview}</div>{/if}
           </td>
           <td><span class="badge {st.cls}">{st.label}</span></td>
           <td class="muted">
@@ -73,6 +144,28 @@
       {/each}
     </tbody>
   </table>
+  {#if issues.length < total}
+    <div class="row" style="justify-content:center;margin-top:0.75rem">
+      <button onclick={loadMore} disabled={appending}>
+        {appending ? "Loading…" : `Load more (${total - issues.length} older)`}
+      </button>
+    </div>
+  {/if}
 {:else if !loading}
   <p class="muted">No issues tracked in this loop yet.</p>
 {/if}
+
+<style>
+  .title {
+    font-weight: 600;
+  }
+  .meta {
+    margin-top: 0.25rem;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .preview {
+    margin-top: 0.25rem;
+    font-size: 0.9em;
+  }
+</style>
