@@ -98,21 +98,42 @@ paths:
     get:
       operationId: listLoopIssues
       tags: [loops, issues]
-      summary: List every issue (NNNN.meta directory) for the loop.
+      summary: Page through a loop's issues newest-activity-first.
+      description: |
+        Issues are sorted by `latestRunStart` descending (issues with no run
+        sink to the bottom), with the issue number as the tiebreaker
+        (descending). `offset`/`limit` page through the result so the SPA
+        does not have to load every issue at once.
       security:
         - cookieAuth: []
         - bearerAuth: []
       parameters:
         - $ref: "#/components/parameters/LoopName"
+        - name: offset
+          in: query
+          description: Number of newest issues to skip. Negative values are clamped to 0.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          description: Maximum number of issues to return. Clamped to `MaxIssuePageSize`.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            default: 50
       responses:
         "200":
-          description: Issues for the loop, sorted by issue number ascending.
+          description: Window of issues plus the unbounded total.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: "#/components/schemas/IssueView"
+                $ref: "#/components/schemas/IssuesPage"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -852,12 +873,20 @@ components:
         - hasSession
         - labels
         - body
+        - title
       properties:
         number:
           type: integer
           format: int32
         prompt:
           type: string
+        title:
+          type: string
+          description: |
+            The issue's title as mirrored from the forge. Empty when no
+            forge mirror is available (e.g. `agentloop serve`, or a fresh
+            pod before the first sync). Surfaced in the loop view so each
+            row has a human-readable identity beyond the issue number.
         hasLock:
           type: boolean
         lockLive:
@@ -1018,6 +1047,20 @@ components:
           items:
             $ref: "#/components/schemas/RunView"
         totalRuns:
+          type: integer
+          format: int32
+
+    IssuesPage:
+      type: object
+      description: Pagination envelope for `GET /api/v1/loops/{loop}/issues`.
+      additionalProperties: false
+      required: [issues, totalIssues]
+      properties:
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/IssueView"
+        totalIssues:
           type: integer
           format: int32
 

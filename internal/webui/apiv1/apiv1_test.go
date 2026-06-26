@@ -36,7 +36,7 @@ type stubServer struct{}
 
 func (stubServer) GetDashboard(http.ResponseWriter, *http.Request) {}
 func (stubServer) ListLoops(http.ResponseWriter, *http.Request)    {}
-func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string) {
+func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string, apiv1.ListLoopIssuesParams) {
 }
 func (stubServer) GetIssue(http.ResponseWriter, *http.Request, string, int32) {
 }

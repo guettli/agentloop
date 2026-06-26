@@ -309,16 +309,98 @@ func TestAPIv1ListLoopIssues(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
 	}
-	var issues []apiv1.IssueView
-	decode(t, w, &issues)
-	if len(issues) != 1 || issues[0].Number != 7 {
-		t.Fatalf("issues=%+v", issues)
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if page.TotalIssues != 1 {
+		t.Errorf("TotalIssues=%d, want 1", page.TotalIssues)
 	}
-	if issues[0].Prompt != "plan" {
-		t.Errorf("Prompt=%q, want plan", issues[0].Prompt)
+	if len(page.Issues) != 1 || page.Issues[0].Number != 7 {
+		t.Fatalf("issues=%+v", page.Issues)
 	}
-	if issues[0].IssueURL != "https://example.com/x/y/issues/7" {
-		t.Errorf("IssueURL=%q", issues[0].IssueURL)
+	if page.Issues[0].Prompt != "plan" {
+		t.Errorf("Prompt=%q, want plan", page.Issues[0].Prompt)
+	}
+	if page.Issues[0].IssueURL != "https://example.com/x/y/issues/7" {
+		t.Errorf("IssueURL=%q", page.Issues[0].IssueURL)
+	}
+}
+
+// TestAPIv1ListLoopIssuesNewestFirst seeds three issues with distinct latest-
+// run times and asserts that the response orders them newest-first. The loop
+// view leans on this to keep recent activity at the top.
+func TestAPIv1ListLoopIssuesNewestFirst(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 1, "plan", base)
+	writeAPITestIssue(t, dataDir, "demo", 2, "plan", base.Add(2*time.Hour))
+	writeAPITestIssue(t, dataDir, "demo", 3, "plan", base.Add(time.Hour))
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if page.TotalIssues != 3 {
+		t.Errorf("TotalIssues=%d, want 3", page.TotalIssues)
+	}
+	got := []int32{page.Issues[0].Number, page.Issues[1].Number, page.Issues[2].Number}
+	want := []int32{2, 3, 1}
+	if got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("order=%v, want %v (newest activity first)", got, want)
+	}
+}
+
+// TestAPIv1ListLoopIssuesTitleFromMirror asserts that the title threaded
+// through from the forge mirror reaches the JSON response, so each row in the
+// loop view can show something readable.
+func TestAPIv1ListLoopIssuesTitleFromMirror(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, bool) {
+		return []string{"loop/plan"}, "## Plan\n", "Fix the loop view sort order", true
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if len(page.Issues) != 1 {
+		t.Fatalf("issues=%+v", page.Issues)
+	}
+	if page.Issues[0].Title != "Fix the loop view sort order" {
+		t.Errorf("Title=%q, want the mirrored title", page.Issues[0].Title)
+	}
+}
+
+// TestAPIv1ListLoopIssuesPagination asserts the offset/limit window over a
+// seeded set, including the unbounded TotalIssues so the SPA can decide
+// whether to offer "load more".
+func TestAPIv1ListLoopIssuesPagination(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// Seed five issues with strictly-decreasing latest-run times so the loop-
+	// view ordering is the input order 5,4,3,2,1.
+	for i := 1; i <= 5; i++ {
+		writeAPITestIssue(t, dataDir, "demo", i, "plan", base.Add(time.Duration(i)*time.Hour))
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues?offset=2&limit=2", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if page.TotalIssues != 5 {
+		t.Errorf("TotalIssues=%d, want 5", page.TotalIssues)
+	}
+	if len(page.Issues) != 2 || page.Issues[0].Number != 3 || page.Issues[1].Number != 2 {
+		t.Errorf("page=%+v, want issues [3,2]", page.Issues)
 	}
 }
 
