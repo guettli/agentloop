@@ -7,6 +7,7 @@
   let dashboard = $state<DashboardView | null>(null);
   let loops = $state<LoopView[]>([]);
   let error = $state<string | null>(null);
+  let loading = $state(true);
 
   async function load() {
     try {
@@ -14,6 +15,8 @@
       error = null;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+    } finally {
+      loading = false;
     }
   }
 
@@ -67,6 +70,8 @@
     </a>
   {/each}
 </div>
-{#if loops.length === 0 && !error}
+{#if loading && loops.length === 0}
+  <p class="muted">Loading…</p>
+{:else if loops.length === 0 && !error}
   <p class="muted">No loops configured.</p>
 {/if}
