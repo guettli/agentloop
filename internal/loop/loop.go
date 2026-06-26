@@ -2458,6 +2458,29 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
+	// For plan prompts only: persist the exact feedback comments forwarded
+	// to the agent + the plan-block text currently in the issue body, so
+	// publishPlanPR can post a follow-up comment quoting that feedback
+	// (more comments may arrive in the meantime, and the agent did not see
+	// those) and link to a before/after view in the AgentLoop Web UI once
+	// the revised plan is written. Best-effort: a forge / disk hiccup here
+	// must not block the resume itself, so failures are logged and the
+	// resume proceeds without the follow-up. Issue #516.
+	if p.UpdateIssueBody {
+		forwarded := append(append([]forges.Comment(nil), prNewComments...), issueNewComments...)
+		if encoded, err := encodePendingFeedback(forwarded); err != nil {
+			log.Printf("issue %d: encode pending plan feedback: %v", n, err)
+		} else if encoded != "" {
+			if err := st.Set(pendingPlanFeedbackKey, encoded); err != nil {
+				log.Printf("issue %d: persist %s: %v", n, pendingPlanFeedbackKey, err)
+			}
+		}
+		prevPlan := extractManagedSection(issue.Body, planSectionMarker(p.Name))
+		if err := st.Set(pendingPlanPrevKey, prevPlan); err != nil {
+			log.Printf("issue %d: persist %s: %v", n, pendingPlanPrevKey, err)
+		}
+	}
+
 	note := fmt.Sprintf(
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)

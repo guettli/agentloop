@@ -123,6 +123,26 @@ const prFeedbackLastIDKey = "pr-feedback-last-id"
 // "new feedback" on the first poll.
 const issueFeedbackLastIDKey = "issue-feedback-last-id"
 
+// pendingPlanFeedbackKey is the per-issue meta key carrying — across the
+// resumed plan-prompt agent run — the JSON-encoded list of feedback
+// comments that triggered the resume. publishPlanPR reads it after the
+// revised plan has been written into the issue body so the follow-up
+// comment can quote *exactly* the feedback the agent worked on (more
+// comments may have arrived in the meantime, and the agent did not see
+// those). Written by pollPRFeedbackOne for plan prompts only; deleted by
+// publishPlanPR after the comment is posted (or skipped). Issue #516.
+const pendingPlanFeedbackKey = "pending-plan-feedback"
+
+// pendingPlanPrevKey is the per-issue meta key carrying — across the
+// resumed plan-prompt agent run — the plan-block text that was in the
+// issue body when the resume launched. publishPlanPR diffs it against the
+// freshly written plan so the follow-up comment can link to a before/after
+// view in the AgentLoop Web UI and skip posting when the two are byte-equal
+// (a re-emitted plan that did not actually change is not worth announcing).
+// Written by pollPRFeedbackOne for plan prompts only; deleted by
+// publishPlanPR after the comment is posted (or skipped). Issue #516.
+const pendingPlanPrevKey = "pending-plan-prev"
+
 // codePRNumberKey is the per-issue meta key storing the code PR's number.
 // Code PRs are opened by the agent and discovered by FindPRByBranchPrefix.
 // The loop persists the number here so the Web UI can link to the PR
