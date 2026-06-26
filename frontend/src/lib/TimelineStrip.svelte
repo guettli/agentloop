@@ -26,16 +26,20 @@
     }
   }
 
+  // Every idle reason leads with 💤 so a reader can tell at a glance which
+  // rows are passive (the issue is parked, somebody else has to move) versus
+  // active (an agent run is in flight). Only agent-running keeps an action
+  // glyph. Kept in sync with renderWaitReason in internal/loop/timeline_render.go.
   function reasonLabel(reason: TimelineSegment["reason"]): string {
     switch (reason) {
       case "waiting-for-decision":
-        return "🧑 decision";
+        return "💤 waiting for human";
       case "waiting-for-ci":
-        return "🟡 CI";
+        return "💤 waiting for CI";
       case "waiting-for-agent":
-        return "🤖 agent";
+        return "💤 waiting for agent";
       case "agent-running":
-        return "▶️ agent running";
+        return "▶️ agent working";
       default:
         return reason;
     }

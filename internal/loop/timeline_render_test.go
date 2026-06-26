@@ -49,7 +49,7 @@ func TestRenderTimelineSectionContainsHeaderAndRows(t *testing.T) {
 	if !strings.Contains(out, "agent run started") || !strings.Contains(out, "agent run succeeded") {
 		t.Errorf("expected run-start / run-success rows, got:\n%s", out)
 	}
-	if !strings.Contains(out, "🟡 CI") {
+	if !strings.Contains(out, "💤 waiting for CI") {
 		t.Errorf("expected the CI wait chip, got:\n%s", out)
 	}
 }
