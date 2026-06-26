@@ -142,6 +142,43 @@ func TestDiffSnapshotDetectsEditedComment(t *testing.T) {
 	}
 }
 
+// TestDiffSnapshotIgnoresTimelineChurn guards against issue #166: the
+// server-rendered "<!-- agentloop:timeline -->" block grows a row on every
+// run and the ui-link / summary blocks are bot-managed too. None of them is a
+// user edit, so a body that differs only in those managed sections must diff
+// to empty — otherwise each finished run re-triggers the issue-updated resume
+// loop and spams "resuming (attempt N/M)" comments until the budget is spent.
+func TestDiffSnapshotIgnoresTimelineChurn(t *testing.T) {
+	body := func(timeline string) string {
+		return "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/#/issues/x/166)\n<!-- /agentloop:ui-link -->\n\n" +
+			"The Linux Build is a tgz: Better solutions?\n\n" +
+			"<!-- agentloop:timeline -->\n" + timeline + "\n<!-- /agentloop:timeline -->\n\n" +
+			summaryDelimiter + "<!-- agentloop-summary -->\nruns table v"
+	}
+	prev := issueSnapshot{Title: "T", Body: body("| 10:37 | started |")}
+	curr := issueSnapshot{Title: "T", Body: body("| 10:37 | started |\n| 10:40 | succeeded |")}
+	if d := diffSnapshot(prev, curr); d != "" {
+		t.Errorf("timeline/summary churn must not diff, got:\n%s", d)
+	}
+}
+
+// A real edit to the user's own text (outside any managed block) must still be
+// detected even when managed blocks surround it.
+func TestDiffSnapshotDetectsUserEditAmongManagedBlocks(t *testing.T) {
+	body := func(text string) string {
+		return "<!-- agentloop:ui-link -->\nlink\n<!-- /agentloop:ui-link -->\n\n" +
+			text + "\n\n<!-- agentloop:timeline -->\nrow\n<!-- /agentloop:timeline -->"
+	}
+	prev := issueSnapshot{Title: "T", Body: body("please build a .deb")}
+	curr := issueSnapshot{Title: "T", Body: body("please build a .deb and an AppImage")}
+	d := diffSnapshot(prev, curr)
+	for _, s := range []string{"Body changed", "AppImage"} {
+		if !strings.Contains(d, s) {
+			t.Errorf("diff missing %q, got:\n%s", s, d)
+		}
+	}
+}
+
 func TestWriteReadSnapshotRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	want := issueSnapshot{

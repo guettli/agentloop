@@ -128,30 +128,51 @@ func deleteSnapshot(metaDir string) error {
 	return err
 }
 
+// cleanBody strips every agentloop-managed section from an issue body before
+// the snapshot diff compares it, so bot-rewritten content never reads as a
+// user edit. This covers all blocks in the "agentloop:" marker namespace —
+// the plan, the ui-link, and the server-rendered timeline (which grows a row
+// on every run) — plus the trailing summary section. Without the timeline
+// being stripped, each finished run saw a "body changed" diff and re-triggered
+// the issue-updated resume loop until MaxIssueUpdates was spent, spamming the
+// issue with "resuming (attempt N/M)" notes (issue #166).
 func cleanBody(body string) string {
-	const (
-		planOpen  = "<!-- agentloop:plan -->"
-		planClose = "<!-- /agentloop:plan -->"
-	)
-	for {
-		startIdx := strings.Index(body, planOpen)
-		if startIdx < 0 {
-			break
-		}
-		endIdx := strings.Index(body[startIdx:], planClose)
-		if endIdx < 0 {
-			body = body[:startIdx]
-			break
-		}
-		endIdx += startIdx + len(planClose)
-		body = body[:startIdx] + body[endIdx:]
-	}
+	body = stripManagedBlocks(body)
 
 	if idx := strings.Index(body, summaryDelimiter); idx >= 0 {
 		body = body[:idx]
 	}
 
 	return strings.TrimSpace(body)
+}
+
+// stripManagedBlocks removes every "<!-- agentloop:<name> -->" /
+// "<!-- /agentloop:<name> -->" block from body. An unterminated block (an
+// open tag with no matching close tag) drops everything from the open tag
+// onward, matching the prior plan-only behaviour for a truncated block.
+func stripManagedBlocks(body string) string {
+	const openPrefix = "<!-- agentloop:"
+	for {
+		start := strings.Index(body, openPrefix)
+		if start < 0 {
+			break
+		}
+		nameEnd := strings.Index(body[start:], " -->")
+		if nameEnd < 0 {
+			body = body[:start] // malformed open tag: drop the rest
+			break
+		}
+		marker := body[start+len("<!-- ") : start+nameEnd]
+		closeTag := "<!-- /" + marker + " -->"
+		rel := strings.Index(body[start:], closeTag)
+		if rel < 0 {
+			body = body[:start] // unterminated block: drop the rest
+			break
+		}
+		end := start + rel + len(closeTag)
+		body = body[:start] + body[end:]
+	}
+	return body
 }
 
 // diffSnapshot returns a human-readable summary of how curr differs from
