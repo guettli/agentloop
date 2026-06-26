@@ -555,7 +555,7 @@ export interface components {
              */
             durationSeconds: number;
             /** @enum {string} */
-            reason: "waiting-for-decision" | "waiting-for-agent" | "waiting-for-ci" | "agent-running";
+            reason: "waiting-for-decision" | "waiting-for-agent" | "waiting-for-ci" | "agent-ran-ok" | "agent-ran-failed" | "agent-running";
             fromEvent: components["schemas"]["TimelineEvent"];
             toEvent: components["schemas"]["TimelineEvent"];
         };

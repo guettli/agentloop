@@ -7,7 +7,7 @@ import (
 )
 
 // sampleSegments returns a minimal-but-realistic segment list the render
-// tests can share. One agent-running stretch and one CI wait covers the two
+// tests can share. One completed-run stretch and one CI wait covers the two
 // rendering shapes (sub-minute + multi-minute) and the two interesting
 // WaitReasons.
 func sampleSegments() []Segment {
@@ -16,7 +16,7 @@ func sampleSegments() []Segment {
 		{
 			From:      t0,
 			To:        t0.Add(2 * time.Minute),
-			Reason:    AgentRunning,
+			Reason:    AgentRanOk,
 			FromEvent: Event{Kind: EventRunStart, At: t0, RunName: "run-1"},
 			ToEvent:   Event{Kind: EventRunEnd, At: t0.Add(2 * time.Minute), RunName: "run-1", Success: true},
 		},
@@ -105,6 +105,25 @@ func TestApplyTimelineSectionIdempotent(t *testing.T) {
 	second := applyTimelineSection(first, sampleSegments())
 	if first != second {
 		t.Errorf("re-applying the same segments should be byte-identical\nfirst:\n%q\nsecond:\n%q", first, second)
+	}
+}
+
+func TestRenderWaitReason(t *testing.T) {
+	cases := []struct {
+		reason WaitReason
+		want   string
+	}{
+		{WaitForDecision, "🧑 decision"},
+		{WaitForAgent, "🤖 agent"},
+		{WaitForCI, "🟡 CI"},
+		{AgentRanOk, "✅ agent ran"},
+		{AgentRanFailed, "❌ agent failed"},
+		{AgentRunning, "▶️ agent running"},
+	}
+	for _, c := range cases {
+		if got := renderWaitReason(c.reason); got != c.want {
+			t.Errorf("renderWaitReason(%q) = %q, want %q", c.reason, got, c.want)
+		}
 	}
 }
 

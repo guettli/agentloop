@@ -10,7 +10,10 @@
   let { segments }: { segments: TimelineSegment[] } = $props();
 
   // CSS class per reason — the dashboard's existing badge palette already
-  // covers the four colours so we reuse it instead of inventing one.
+  // covers these colours so we reuse it instead of inventing one. A
+  // completed run reports its outcome (ran-ok / ran-failed) instead of the
+  // live "running" chip so a reader does not mistake a finished run for an
+  // in-flight one (issue #514).
   function reasonClass(reason: TimelineSegment["reason"]): string {
     switch (reason) {
       case "waiting-for-decision":
@@ -19,8 +22,12 @@
         return "badge accent";
       case "waiting-for-agent":
         return "badge muted";
-      case "agent-running":
+      case "agent-ran-ok":
         return "badge green";
+      case "agent-ran-failed":
+        return "badge red";
+      case "agent-running":
+        return "badge accent";
       default:
         return "badge";
     }
@@ -34,6 +41,10 @@
         return "🟡 CI";
       case "waiting-for-agent":
         return "🤖 agent";
+      case "agent-ran-ok":
+        return "✅ agent ran";
+      case "agent-ran-failed":
+        return "❌ agent failed";
       case "agent-running":
         return "▶️ agent running";
       default:
