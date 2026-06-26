@@ -3,7 +3,7 @@
   import { api, ApiError, type IssueDetail, type LoopView } from "../lib/api/client";
   import { on, type FeedbackReceived } from "../lib/sse";
   import { links } from "../lib/router";
-  import { forgeConnected } from "../lib/state.svelte";
+  import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
 
@@ -24,6 +24,11 @@
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
   let canApprovePlan = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
+  let commentPlaceholder = $derived(
+    meState.me?.forge?.login
+      ? `Comment as forge user ${meState.me.forge.login}…`
+      : "Comment as forge user…",
+  );
 
   async function load() {
     try {
@@ -203,7 +208,7 @@
 
   <div class="card" style="margin-top:1rem">
     <h3>Feedback</h3>
-    <textarea bind:this={commentBox} bind:value={comment} placeholder="Comment as your forge user…" disabled={busy}></textarea>
+    <textarea bind:this={commentBox} bind:value={comment} placeholder={commentPlaceholder} disabled={busy}></textarea>
     <div class="actions">
       <button class="primary" onclick={doComment} disabled={busy || !comment.trim()}>
         Post comment
