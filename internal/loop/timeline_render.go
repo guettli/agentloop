@@ -130,6 +130,10 @@ func renderWaitReason(r WaitReason) string {
 		return "🤖 agent"
 	case WaitForCI:
 		return "🟡 CI"
+	case AgentRanOk:
+		return "✅ agent ran"
+	case AgentRanFailed:
+		return "❌ agent failed"
 	case AgentRunning:
 		return "▶️ agent running"
 	}

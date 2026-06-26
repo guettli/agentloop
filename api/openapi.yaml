@@ -1002,6 +1002,8 @@ components:
             - waiting-for-decision
             - waiting-for-agent
             - waiting-for-ci
+            - agent-ran-ok
+            - agent-ran-failed
             - agent-running
         fromEvent:
           $ref: "#/components/schemas/TimelineEvent"
