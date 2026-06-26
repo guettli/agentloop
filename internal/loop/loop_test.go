@@ -181,12 +181,10 @@ type fakeTracker struct {
 	// return. Tests use this to model an already-deleted branch
 	// (forges.ErrNotFound) — the reaper must treat that as success.
 	deleteBranchErr map[string]error
-
 	// prBodyUpdates counts UpdatePRBody calls per PR number. Tests assert
 	// this to prove the issue-link reconciler (issue #321) does not rewrite
 	// the PR description when the managed section is already up to date.
 	prBodyUpdates map[int]int
-
 	// branchHeadSHA maps a branch name to the SHA BranchHeadSHA should return.
 	// Tests use this to simulate the forge reporting a head commit the local
 	// clone does not have (mirror lag — issue #449). An empty map and nil
