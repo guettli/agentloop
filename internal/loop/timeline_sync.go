@@ -1,0 +1,62 @@
+package loop
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	forges "github.com/git-pkgs/forge"
+)
+
+// syncTimelineSection upserts (or removes) the agentloop:timeline block on
+// issue so its body reflects the current label-and-run history (#502). It is
+// the single point that calls UpdateIssueBody for the timeline flow and
+// never writes when nothing changed:
+//
+//   - The common no-events case (no events AND no existing block on the
+//     already-loaded issue.Body) short-circuits without re-fetching.
+//   - Otherwise the issue is re-fetched so a concurrent body edit since the
+//     tick started is not clobbered, and the write is skipped when the
+//     desired body is byte-identical to the current one.
+//
+// A non-nil error is returned so callers can attach it to their per-issue
+// error set; today refreshAndSummarize swallows it because the timeline is
+// best-effort, but the contract leaves the choice to the caller.
+func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) error {
+	events, err := r.collectTimelineEvents(ctx, *issue)
+	if err != nil {
+		return fmt.Errorf("collect timeline events: %w", err)
+	}
+	segs := BuildTimeline(events, r.timelineNow(*issue))
+	if err := writeTimelineCache(r.metaDir(issue.Number), segs); err != nil {
+		return fmt.Errorf("write timeline cache: %w", err)
+	}
+	if len(segs) == 0 && !strings.Contains(issue.Body, "<!-- "+timelineMarker+" -->") {
+		return nil
+	}
+	newBody := applyTimelineSection(issue.Body, segs)
+	if newBody == issue.Body {
+		return nil
+	}
+	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, newBody); err != nil {
+		return err
+	}
+	issue.Body = newBody
+	return nil
+}
+
+// timelineNow returns the "now" the trailing segment should terminate at.
+// Closed issues pin to their ClosedAt so the timeline does not keep growing
+// after the issue is done; open issues use the runner's clock so the trailing
+// segment keeps extending until something happens.
+func (r *Runner) timelineNow(issue forges.Issue) time.Time {
+	if issue.ClosedAt != nil && !issue.ClosedAt.IsZero() {
+		// BuildTimeline already terminates on the EventIssueClosed inside
+		// the event slice, so a zero "now" suppresses the (redundant)
+		// synthetic terminator — using the explicit close time twice would
+		// just duplicate the last segment.
+		return time.Time{}
+	}
+	return r.now()
+}

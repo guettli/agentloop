@@ -101,11 +101,15 @@ type IssueView struct {
 // per-issue page). Runs is bounded by DefaultRunPageSize so the first paint
 // stays fast even for issues with dozens of retries; TotalRuns carries the
 // unbounded count so the SPA can decide whether to offer a "load older runs"
-// affordance and page through the rest via IssueRuns.
+// affordance and page through the rest via IssueRuns. Timeline carries the
+// per-issue history of label and run events, classified by what the issue
+// was waiting on at each step (issue #502); it is empty when the daemon has
+// not yet written the on-disk cache for this issue.
 type IssueDetail struct {
 	IssueView
 	Runs      []RunView
 	TotalRuns int
+	Timeline  []TimelineSegment
 }
 
 // RunView is one run-XXXX/ directory.
@@ -539,7 +543,11 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 	if len(runs) > 0 {
 		runs[0].Expanded = true
 	}
-	return &IssueDetail{IssueView: base, Runs: runs, TotalRuns: total}, nil
+	timeline, err := readTimelineCache(metaDir)
+	if err != nil {
+		return nil, err
+	}
+	return &IssueDetail{IssueView: base, Runs: runs, TotalRuns: total, Timeline: timeline}, nil
 }
 
 // IssueRuns returns the slice of runs starting at offset (newest-first),
