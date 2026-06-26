@@ -39,6 +39,16 @@ const DefaultRunPageSize = 5
 // number of run directories.
 const MaxRunPageSize = 50
 
+// DefaultIssuePageSize is how many issues the loop view loads on first paint.
+// Loops with hundreds of issues otherwise blow out the first request and the
+// initial render — older entries are reachable via "load more". See #508.
+const DefaultIssuePageSize = 50
+
+// MaxIssuePageSize bounds how many issues a single /issues request may return,
+// so a hand-crafted URL cannot make the server materialise an unbounded number
+// of NNNN.meta directories.
+const MaxIssuePageSize = 200
+
 // LoopView is one loops/REPO-NAME directory as the UI sees it.
 type LoopView struct {
 	Name    string
@@ -47,11 +57,16 @@ type LoopView struct {
 }
 
 // IssueView is the on-disk state of one issue's NNNN.meta directory, enriched
-// with the issue's current forge-mirrored labels and body when a mirror is
-// available (see Data.IssueMirror).
+// with the issue's current forge-mirrored labels, title and body when a mirror
+// is available (see Data.IssueMirror).
 type IssueView struct {
 	Number int
 	Prompt string
+
+	// Title is the issue's title as mirrored from the forge, or empty when no
+	// mirror is available. The loop view surfaces it so each row is
+	// identifiable without an extra click into the issue.
+	Title string
 
 	// Labels is the issue's current label set as mirrored from the forge, or
 	// nil when no mirror is wired (e.g. `agentloop serve`, or a fresh pod
@@ -382,12 +397,12 @@ type Data struct {
 	// main's globalLockFile constant).
 	GlobalLockFile string
 
-	// IssueMirror, when set, returns the forge-mirrored labels and body for an
-	// issue so IssueView can carry the issue's current state. nil leaves
-	// IssueView.Labels/Body empty. The daemon backs this with its live
+	// IssueMirror, when set, returns the forge-mirrored labels, body and title
+	// for an issue so IssueView can carry the issue's current state. nil leaves
+	// IssueView.Labels/Body/Title empty. The daemon backs this with its live
 	// per-loop forge mirror; the read-only `serve` command leaves it nil. ok is
 	// false when the loop has no mirror yet or the issue is not mirrored.
-	IssueMirror func(loop string, number int) (labels []string, body string, ok bool)
+	IssueMirror func(loop string, number int) (labels []string, body, title string, ok bool)
 }
 
 // NewData constructs a Data with the conventional global-lock path.
@@ -479,21 +494,62 @@ func (d *Data) FindLoop(name string) (*config.Loop, error) {
 	return config.LoadLoop(dir)
 }
 
-// Issues lists every NNNN.meta directory for the given loop.
+// Issues lists every NNNN.meta directory for the given loop, sorted with the
+// most recent activity at the top. Primary key: LatestRunStart desc (issues
+// with no run sink to the bottom); tiebreaker: issue number desc. The loop
+// view loads only a window at a time via IssuesWindow — this method stays for
+// callers (mainly tests and Summaries) that need the full slice.
 func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
+	out, _, err := d.issues(loopName, now)
+	return out, err
+}
+
+// IssuesWindow returns the issues at [offset, offset+limit) of the
+// newest-activity-first ordering, plus the unbounded total so the SPA knows
+// whether more remain. limit is clamped to MaxIssuePageSize so a hand-crafted
+// URL cannot force an unbounded read.
+func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time) ([]IssueView, int, error) {
+	all, _, err := d.issues(loopName, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = DefaultIssuePageSize
+	}
+	if limit > MaxIssuePageSize {
+		limit = MaxIssuePageSize
+	}
+	total := len(all)
+	if offset >= total {
+		return nil, total, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return all[offset:end], total, nil
+}
+
+// issues is the shared read path. It materialises every IssueView for the
+// loop and applies the loop-view sort. The two callers differ only in whether
+// they take the full slice or a window of it.
+func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) {
 	l, err := d.FindLoop(loopName)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	issuesDir := filepath.Join(d.DataDir, loopName, "issues")
 	entries, err := os.ReadDir(issuesDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var nums []int
+	out := make([]IssueView, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -502,18 +558,26 @@ func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 		if !ok {
 			continue
 		}
-		nums = append(nums, n)
-	}
-	sort.Ints(nums)
-	out := make([]IssueView, 0, len(nums))
-	for _, n := range nums {
 		v, err := d.readIssue(loopName, n, l.Config, now)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, v)
 	}
-	return out, nil
+	sort.SliceStable(out, func(i, j int) bool {
+		// Primary: LatestRunStart desc, with no-run issues sinking to the
+		// bottom. Tiebreaker: issue number desc, so the newest issue still
+		// floats to the top when neither side has a run.
+		a, b := out[i], out[j]
+		if a.HasLatestRun != b.HasLatestRun {
+			return a.HasLatestRun
+		}
+		if a.HasLatestRun && !a.LatestRunStart.Equal(b.LatestRunStart) {
+			return a.LatestRunStart.After(b.LatestRunStart)
+		}
+		return a.Number > b.Number
+	})
+	return out, len(out), nil
 }
 
 // Issue returns the detailed view of one issue. Only the first
@@ -667,14 +731,15 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// package; see internal/loop/locks.go for the authoritative names.
 	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
-	// Enrich with the issue's current label set and body from the forge mirror
-	// when one is wired. Failures (no mirror, issue not yet mirrored) leave the
-	// fields empty rather than failing the read — the rest of the view comes
-	// from local meta and stays useful.
+	// Enrich with the issue's current label set, body and title from the forge
+	// mirror when one is wired. Failures (no mirror, issue not yet mirrored)
+	// leave the fields empty rather than failing the read — the rest of the
+	// view comes from local meta and stays useful.
 	if d.IssueMirror != nil {
-		if labels, body, ok := d.IssueMirror(loopName, n); ok {
+		if labels, body, title, ok := d.IssueMirror(loopName, n); ok {
 			v.Labels = labels
 			v.Body = body
+			v.Title = title
 		}
 	}
 	return v, nil

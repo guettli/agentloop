@@ -51,7 +51,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List every issue (NNNN.meta directory) for the loop. */
+        /**
+         * Page through a loop's issues newest-activity-first.
+         * @description Issues are sorted by `latestRunStart` descending (issues with no run
+         *     sink to the bottom), with the issue number as the tiebreaker
+         *     (descending). `offset`/`limit` page through the result so the SPA
+         *     does not have to load every issue at once.
+         */
         get: operations["listLoopIssues"];
         put?: never;
         post?: never;
@@ -466,6 +472,13 @@ export interface components {
             /** Format: int32 */
             number: number;
             prompt: string;
+            /**
+             * @description The issue's title as mirrored from the forge. Empty when no
+             *     forge mirror is available (e.g. `agentloop serve`, or a fresh
+             *     pod before the first sync). Surfaced in the loop view so each
+             *     row has a human-readable identity beyond the issue number.
+             */
+            title: string;
             hasLock: boolean;
             lockLive: boolean;
             /** Format: int32 */
@@ -566,6 +579,12 @@ export interface components {
             runs: components["schemas"]["RunView"][];
             /** Format: int32 */
             totalRuns: number;
+        };
+        /** @description Pagination envelope for `GET /api/v1/loops/{loop}/issues`. */
+        IssuesPage: {
+            issues: components["schemas"]["IssueView"][];
+            /** Format: int32 */
+            totalIssues: number;
         };
         /**
          * @description Terminal outcome of one agent run, parsed from `output.json`. Mirrors
@@ -982,7 +1001,12 @@ export interface operations {
     };
     listLoopIssues: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Number of newest issues to skip. Negative values are clamped to 0. */
+                offset?: number;
+                /** @description Maximum number of issues to return. Clamped to `MaxIssuePageSize`. */
+                limit?: number;
+            };
             header?: never;
             path: {
                 /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
@@ -992,13 +1016,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Issues for the loop, sorted by issue number ascending. */
+            /** @description Window of issues plus the unbounded total. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["IssueView"][];
+                    "application/json": components["schemas"]["IssuesPage"];
                 };
             };
             401: components["responses"]["Unauthorized"];

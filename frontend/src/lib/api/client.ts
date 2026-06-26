@@ -12,6 +12,7 @@ export type ForgeConnectRequest = Schemas["ForgeConnectRequest"];
 export type DashboardView = Schemas["DashboardView"];
 export type LoopView = Schemas["LoopView"];
 export type IssueView = Schemas["IssueView"];
+export type IssuesPage = Schemas["IssuesPage"];
 export type IssueDetail = Schemas["IssueDetail"];
 export type TimelineSegment = Schemas["TimelineSegment"];
 export type TimelineEvent = Schemas["TimelineEvent"];
@@ -64,8 +65,16 @@ export const api = {
 
   getDashboard: () => request<DashboardView>("GET", "/api/v1/dashboard"),
   listLoops: () => request<LoopView[]>("GET", "/api/v1/loops"),
-  listIssues: (loop: string) =>
-    request<IssueView[]>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues`),
+  listIssues: (loop: string, opts?: { offset?: number; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.offset != null) params.set("offset", String(opts.offset));
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return request<IssuesPage>(
+      "GET",
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues${qs ? `?${qs}` : ""}`,
+    );
+  },
   getIssue: (loop: string, n: number) =>
     request<IssueDetail>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}`),
 
