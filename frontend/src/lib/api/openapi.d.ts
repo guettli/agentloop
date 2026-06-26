@@ -512,13 +512,54 @@ export interface components {
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the
          *     per-issue page). `totalRuns` reports the unbounded count so the SPA
-         *     can decide whether to offer a "show older runs" button.
+         *     can decide whether to offer a "show older runs" button. `timeline`
+         *     is the per-issue history of label and run events, classified by what
+         *     the issue was waiting on at each step (issue #502).
          */
         IssueDetail: {
             issue: components["schemas"]["IssueView"];
             runs: components["schemas"]["RunView"][];
             /** Format: int32 */
             totalRuns: number;
+            timeline: components["schemas"]["TimelineSegment"][];
+        };
+        /**
+         * @description One stretch between two consecutive lifecycle events for an issue
+         *     (label change, run start/end, or close). `reason` classifies what
+         *     the issue was waiting on during this segment so the UI can render
+         *     a coloured chip without re-deriving the bucket. See
+         *     `internal/loop.BuildTimeline` for the authoritative classifier.
+         */
+        TimelineSegment: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /**
+             * Format: int64
+             * @description `to - from` in whole seconds, exposed so the SPA does not have
+             *     to repeat the arithmetic.
+             */
+            durationSeconds: number;
+            /** @enum {string} */
+            reason: "waiting-for-decision" | "waiting-for-agent" | "waiting-for-ci" | "agent-running";
+            fromEvent: components["schemas"]["TimelineEvent"];
+            toEvent: components["schemas"]["TimelineEvent"];
+        };
+        /**
+         * @description One lifecycle event on the issue. Only the fields meaningful for the
+         *     kind are populated; consumers must check `kind` first. `label` is set
+         *     for label add/remove events; `runName` (and `success` on run-end) for
+         *     the run kinds.
+         */
+        TimelineEvent: {
+            /** @enum {string} */
+            kind: "label-added" | "label-removed" | "run-start" | "run-end" | "issue-closed";
+            /** Format: date-time */
+            at: string;
+            label: string;
+            runName: string;
+            success: boolean;
         };
         /** @description Pagination envelope for `GET .../runs`. */
         RunsPage: {

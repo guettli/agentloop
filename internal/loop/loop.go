@@ -3059,13 +3059,20 @@ func issueToAgent(issue forges.Issue) agent.Issue {
 	}
 }
 
-// refreshAndSummarize re-reads issue n and updates its on-disk summary.
-// A GetIssue failure is swallowed: the caller has already committed the
-// state transition, and the summary refresh is best-effort bookkeeping.
+// refreshAndSummarize re-reads issue n and updates its on-disk summary plus
+// the timeline managed block. A GetIssue failure is swallowed: the caller
+// has already committed the state transition, and the on-issue refresh is
+// best-effort bookkeeping. The timeline is synced first so its block lives
+// above the summary delimiter — updateIssueSummary preserves only that
+// portion of the body, so a timeline appended afterwards would be wiped on
+// the next refresh.
 func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
-	if refreshed, err := r.Tracker.GetIssue(ctx, n); err == nil {
-		_ = r.updateIssueSummary(ctx, refreshed)
+	refreshed, err := r.Tracker.GetIssue(ctx, n)
+	if err != nil {
+		return
 	}
+	_ = r.syncTimelineSection(ctx, &refreshed)
+	_ = r.updateIssueSummary(ctx, refreshed)
 }
 
 // writeRunPrompt renders body + issue into a prompt, writes it under runDir

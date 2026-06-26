@@ -13,6 +13,8 @@ export type DashboardView = Schemas["DashboardView"];
 export type LoopView = Schemas["LoopView"];
 export type IssueView = Schemas["IssueView"];
 export type IssueDetail = Schemas["IssueDetail"];
+export type TimelineSegment = Schemas["TimelineSegment"];
+export type TimelineEvent = Schemas["TimelineEvent"];
 export type SummaryView = Schemas["SummaryView"];
 export type FeedbackReceived = Schemas["FeedbackReceived"];
 

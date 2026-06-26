@@ -196,10 +196,15 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 	for _, rv := range d.Runs {
 		runs = append(runs, toAPIRunView(rv))
 	}
+	timeline := make([]apiv1.TimelineSegment, 0, len(d.Timeline))
+	for _, ts := range d.Timeline {
+		timeline = append(timeline, toAPITimelineSegment(ts))
+	}
 	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
 		Issue:     toAPIIssueView(d.IssueView),
 		Runs:      runs,
 		TotalRuns: int32(d.TotalRuns),
+		Timeline:  timeline,
 	})
 }
 
@@ -494,6 +499,27 @@ func toAPIRunView(v RunView) apiv1.RunView {
 		LoopName: v.LoopName,
 		IssueNum: int32(v.IssueNum),
 		Expanded: v.Expanded,
+	}
+}
+
+func toAPITimelineSegment(s TimelineSegment) apiv1.TimelineSegment {
+	return apiv1.TimelineSegment{
+		From:            s.From,
+		To:              s.To,
+		DurationSeconds: s.DurationSeconds,
+		Reason:          apiv1.TimelineSegmentReason(s.Reason),
+		FromEvent:       toAPITimelineEvent(s.FromEvent),
+		ToEvent:         toAPITimelineEvent(s.ToEvent),
+	}
+}
+
+func toAPITimelineEvent(e TimelineEvent) apiv1.TimelineEvent {
+	return apiv1.TimelineEvent{
+		Kind:    apiv1.TimelineEventKind(e.Kind),
+		At:      e.At,
+		Label:   e.Label,
+		RunName: e.RunName,
+		Success: e.Success,
 	}
 }
 

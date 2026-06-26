@@ -5,6 +5,7 @@
   import { links } from "../lib/router";
   import { forgeConnected } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
+  import TimelineStrip from "../lib/TimelineStrip.svelte";
 
   let { loop, number }: { loop: string; number: number } = $props();
 
@@ -208,6 +209,11 @@
         Post comment
       </button>
     </div>
+  </div>
+
+  <div class="card" style="margin-top:1rem">
+    <h3>Timeline</h3>
+    <TimelineStrip segments={detail.timeline ?? []} />
   </div>
 
   <div class="card" style="margin-top:1rem">
