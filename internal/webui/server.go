@@ -230,12 +230,18 @@ func (s *Server) routes() {
 
 	// Static SPA, gated by the daemon behind AGENTLOOP_SPA=on. Registered last
 	// and with exact-root / subtree patterns so it never shadows the API,
-	// /auth, /metrics or /webhooks routes above. The app uses hash routing, so
-	// only `/` (index) and `/assets/*` are ever requested.
+	// /auth, /metrics or /webhooks routes above. The app uses History API
+	// routing (issue #510), so every navigable URL is an actual server path:
+	// `/` (index), `/assets/*` (bundle), and the SPA-owned prefixes
+	// `/loops/...` and `/issues/...` which fall through to handleSPAIndex so
+	// deep links and refreshes boot the SPA at the correct view. Adding a new
+	// top-level SPA route means registering it here.
 	if s.cfg.SPA != nil {
 		fileServer := http.FileServerFS(s.cfg.SPA)
 		s.mux.HandleFunc("GET /{$}", s.handleSPAIndex)
 		s.mux.Handle("GET /assets/", fileServer)
+		s.mux.HandleFunc("GET /loops/{loop}", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /issues/{loop}/{number}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
 		})

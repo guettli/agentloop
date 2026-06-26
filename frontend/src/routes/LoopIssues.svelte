@@ -59,7 +59,7 @@
       {#each issues as iv (iv.number)}
         {@const st = statusOf(iv)}
         {@const loopLabel = iv.labels.find((l) => l.startsWith("loop/"))}
-        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number).slice(1))}>
+        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number))}>
           <td>{iv.number}</td>
           <td>
             {#if loopLabel}<span class="badge accent">{loopLabel}</span>{:else}<span class="muted">{iv.prompt || "—"}</span>{/if}
