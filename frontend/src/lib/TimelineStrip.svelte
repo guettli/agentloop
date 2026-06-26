@@ -1,0 +1,121 @@
+<script lang="ts">
+  // TimelineStrip renders the per-issue history block (issue #502): one row
+  // per wait segment, each tagged with the reason the issue was waiting.
+  // The list is wrapped in a <details> so it stays collapsed until the user
+  // expands it — same UX the issue body's agentloop:timeline managed block
+  // provides on the forge side.
+
+  import type { TimelineSegment } from "./api/client";
+
+  let { segments }: { segments: TimelineSegment[] } = $props();
+
+  // CSS class per reason — the dashboard's existing badge palette already
+  // covers the four colours so we reuse it instead of inventing one.
+  function reasonClass(reason: TimelineSegment["reason"]): string {
+    switch (reason) {
+      case "waiting-for-decision":
+        return "badge amber";
+      case "waiting-for-ci":
+        return "badge accent";
+      case "waiting-for-agent":
+        return "badge muted";
+      case "agent-running":
+        return "badge green";
+      default:
+        return "badge";
+    }
+  }
+
+  function reasonLabel(reason: TimelineSegment["reason"]): string {
+    switch (reason) {
+      case "waiting-for-decision":
+        return "🧑 decision";
+      case "waiting-for-ci":
+        return "🟡 CI";
+      case "waiting-for-agent":
+        return "🤖 agent";
+      case "agent-running":
+        return "▶️ agent running";
+      default:
+        return reason;
+    }
+  }
+
+  function eventLabel(e: TimelineSegment["fromEvent"]): string {
+    switch (e.kind) {
+      case "label-added":
+        return e.label ? `label \`${e.label}\` set` : "issue opened";
+      case "label-removed":
+        return e.label ? `label \`${e.label}\` cleared` : "label removed";
+      case "run-start":
+        return "agent run started";
+      case "run-end":
+        return e.success ? "agent run succeeded" : "agent run failed";
+      case "issue-closed":
+        return "issue closed";
+      default:
+        return e.kind;
+    }
+  }
+
+  function formatDuration(secs: number): string {
+    if (secs < 60) return `${secs}s`;
+    if (secs < 3600) {
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      return s === 0 ? `${m}m` : `${m}m${s}s`;
+    }
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    return m === 0 ? `${h}h` : `${h}h${m}m`;
+  }
+
+  function formatWhen(at: string): string {
+    // The API ships ISO-8601 strings already in UTC, so a literal slice is
+    // enough. Going through new Date() would re-normalise into the viewer's
+    // locale and de-sync with the on-issue managed block.
+    return at.replace("T", " ").slice(0, 19);
+  }
+</script>
+
+<details class="timeline">
+  <summary>⏱ Timeline ({segments.length} step{segments.length === 1 ? "" : "s"})</summary>
+  {#if segments.length === 0}
+    <p class="muted">No history recorded yet.</p>
+  {:else}
+    <table>
+      <thead>
+        <tr>
+          <th>When (UTC)</th>
+          <th>Event</th>
+          <th>Duration</th>
+          <th>Waiting on</th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each segments as seg (seg.from + ':' + seg.fromEvent.kind)}
+          <tr>
+            <td class="muted">{formatWhen(seg.from)}</td>
+            <td>{eventLabel(seg.fromEvent)}</td>
+            <td>{formatDuration(seg.durationSeconds)}</td>
+            <td><span class={reasonClass(seg.reason)}>{reasonLabel(seg.reason)}</span></td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  {/if}
+</details>
+
+<style>
+  .timeline {
+    margin-top: 1rem;
+  }
+  .timeline > summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .timeline table {
+    width: 100%;
+    margin-top: 0.5rem;
+  }
+</style>

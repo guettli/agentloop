@@ -924,9 +924,11 @@ components:
       description: |
         `IssueView` plus a windowed list of runs (the first paint of the
         per-issue page). `totalRuns` reports the unbounded count so the SPA
-        can decide whether to offer a "show older runs" button.
+        can decide whether to offer a "show older runs" button. `timeline`
+        is the per-issue history of label and run events, classified by what
+        the issue was waiting on at each step (issue #502).
       additionalProperties: false
-      required: [issue, runs, totalRuns]
+      required: [issue, runs, totalRuns, timeline]
       properties:
         issue:
           $ref: "#/components/schemas/IssueView"
@@ -937,6 +939,73 @@ components:
         totalRuns:
           type: integer
           format: int32
+        timeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/TimelineSegment"
+
+    TimelineSegment:
+      type: object
+      description: |
+        One stretch between two consecutive lifecycle events for an issue
+        (label change, run start/end, or close). `reason` classifies what
+        the issue was waiting on during this segment so the UI can render
+        a coloured chip without re-deriving the bucket. See
+        `internal/loop.BuildTimeline` for the authoritative classifier.
+      additionalProperties: false
+      required: [from, to, durationSeconds, reason, fromEvent, toEvent]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        durationSeconds:
+          type: integer
+          format: int64
+          description: |
+            `to - from` in whole seconds, exposed so the SPA does not have
+            to repeat the arithmetic.
+        reason:
+          type: string
+          enum:
+            - waiting-for-decision
+            - waiting-for-agent
+            - waiting-for-ci
+            - agent-running
+        fromEvent:
+          $ref: "#/components/schemas/TimelineEvent"
+        toEvent:
+          $ref: "#/components/schemas/TimelineEvent"
+
+    TimelineEvent:
+      type: object
+      description: |
+        One lifecycle event on the issue. Only the fields meaningful for the
+        kind are populated; consumers must check `kind` first. `label` is set
+        for label add/remove events; `runName` (and `success` on run-end) for
+        the run kinds.
+      additionalProperties: false
+      required: [kind, at, label, runName, success]
+      properties:
+        kind:
+          type: string
+          enum:
+            - label-added
+            - label-removed
+            - run-start
+            - run-end
+            - issue-closed
+        at:
+          type: string
+          format: date-time
+        label:
+          type: string
+        runName:
+          type: string
+        success:
+          type: boolean
 
     RunsPage:
       type: object
