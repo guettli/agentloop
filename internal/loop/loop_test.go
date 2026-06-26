@@ -4239,6 +4239,67 @@ func TestFeedbackForwardsIssueCommentForPlanPrompt(t *testing.T) {
 	}
 }
 
+// TestFeedbackPersistsPendingPlanFeedbackForPlanPrompt: when the resume is
+// driven by a plan-prompt feedback round, pollPRFeedbackOne stores the
+// forwarded comments and the pre-resume plan-block text in per-issue meta
+// so publishPlanPR can post a follow-up comment quoting that feedback and
+// linking to the diff once the revised plan is written. Issue #516.
+func TestFeedbackPersistsPendingPlanFeedbackForPlanPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-done")
+	f.issues[1].Body = "<!-- agentloop:plan -->\nplan v1\n<!-- /agentloop:plan -->"
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 77, Author: forges.User{Login: "guettli"}, Body: "Tighten step 2"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	v, ok, _ := r.store(1).Get(pendingPlanFeedbackKey)
+	if !ok {
+		t.Fatal("pendingPlanFeedbackKey should be set after a plan-prompt feedback resume")
+	}
+	forwarded, err := decodePendingFeedback(v)
+	if err != nil {
+		t.Fatalf("decode pending feedback: %v", err)
+	}
+	if len(forwarded) != 1 || forwarded[0].ID != 77 || forwarded[0].Body != "Tighten step 2" {
+		t.Errorf("pending feedback = %+v", forwarded)
+	}
+	if prev, ok, _ := r.store(1).Get(pendingPlanPrevKey); !ok || prev != "plan v1" {
+		t.Errorf("pendingPlanPrev = (%q, %v), want (\"plan v1\", true)", prev, ok)
+	}
+}
+
+// TestFeedbackSkipsPendingPlanFeedbackForCodePrompt: the same pending-feedback
+// meta keys must NOT be written for code prompts, because the publishPlanPR
+// follow-up comment is plan-specific (code prompts already post the agent's
+// summary on success). Otherwise stale plan meta would linger on code
+// issues forever. Issue #516.
+func TestFeedbackSkipsPendingPlanFeedbackForCodePrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
+	f.prComments[7] = []forges.Comment{
+		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "rename foo to bar"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(pendingPlanFeedbackKey); ok {
+		t.Error("pendingPlanFeedbackKey must not be set for a code-prompt feedback resume")
+	}
+	if _, ok, _ := r.store(1).Get(pendingPlanPrevKey); ok {
+		t.Error("pendingPlanPrevKey must not be set for a code-prompt feedback resume")
+	}
+}
+
 // TestFeedbackForwardsBothSources: one new PR comment and one new issue
 // comment in the same tick produce a single resumed run (budget +1) and
 // advance both per-source last-ID counters.

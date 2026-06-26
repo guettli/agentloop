@@ -1,7 +1,11 @@
 package loop
 
 import (
+	"context"
+	"strings"
 	"testing"
+
+	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/meta"
 )
@@ -36,5 +40,224 @@ func TestRecordCodePR(t *testing.T) {
 	}
 	if got, _, _ := st.Get(codePRURLKey); got != "https://example.com/x/y/pull/333" {
 		t.Errorf("codePRURLKey after update = %q, want updated URL", got)
+	}
+}
+
+// TestExtractManagedSection covers the marker round-trip used to snapshot
+// the current plan-block before a feedback resume: prependManagedSection
+// writes a section, extractManagedSection reads it back out — with leading
+// and trailing newlines trimmed so the round-tripped text equals the input.
+func TestExtractManagedSection(t *testing.T) {
+	const marker = "agentloop:plan"
+
+	t.Run("round trip preserves content", func(t *testing.T) {
+		body := prependManagedSection("Issue text.\n", marker, ensureTrailingNewline("hello plan"))
+		if got := extractManagedSection(body, marker); got != "hello plan" {
+			t.Errorf("got %q, want %q", got, "hello plan")
+		}
+	})
+
+	t.Run("missing marker returns empty", func(t *testing.T) {
+		if got := extractManagedSection("just the issue text", marker); got != "" {
+			t.Errorf("got %q, want \"\"", got)
+		}
+	})
+
+	t.Run("unterminated section returns empty", func(t *testing.T) {
+		if got := extractManagedSection("<!-- "+marker+" -->\nno close", marker); got != "" {
+			t.Errorf("got %q, want \"\"", got)
+		}
+	})
+}
+
+// TestEncodeDecodePendingFeedback round-trips the JSON form persisted under
+// pendingPlanFeedbackKey so the publishPlanPR follow-up can quote the exact
+// comments forwarded — even though the in-memory forges.Comment slice does
+// not survive the agent process boundary.
+func TestEncodeDecodePendingFeedback(t *testing.T) {
+	in := []forges.Comment{
+		{ID: 1, Author: forges.User{Login: "alice"}, Body: "rename foo", HTMLURL: "https://example/c/1"},
+		{ID: 2, Author: forges.User{Login: "bob"}, Body: "also docs"},
+	}
+	enc, err := encodePendingFeedback(in)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	out, err := decodePendingFeedback(enc)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("got %d entries, want 2", len(out))
+	}
+	if out[0].ID != 1 || out[0].Author != "alice" || out[0].Body != "rename foo" || out[0].HTMLURL != "https://example/c/1" {
+		t.Errorf("entry 0 = %+v", out[0])
+	}
+	if out[1].HTMLURL != "" {
+		t.Errorf("missing HTMLURL should round-trip as empty; got %q", out[1].HTMLURL)
+	}
+
+	if enc, _ := encodePendingFeedback(nil); enc != "" {
+		t.Errorf("empty input should encode to empty string; got %q", enc)
+	}
+	if out, _ := decodePendingFeedback(""); out != nil {
+		t.Errorf("empty input should decode to nil; got %+v", out)
+	}
+}
+
+// TestRenderPlanFeedbackComment asserts the comment body shape: it starts
+// with agentloopCommentPrefix (so filterCommentsByAuthor drops it on the
+// next tick and the loop does not self-trigger), embeds the AgentLoop UI
+// deep-link to the plan-diff page, and renders one blockquote per quoted
+// feedback comment with a clickable link back to the source when
+// HTMLURL is known.
+func TestRenderPlanFeedbackComment(t *testing.T) {
+	body := renderPlanFeedbackComment("demo", 7, []pendingFeedbackComment{
+		{ID: 100, Author: "alice", Body: "first feedback line\nsecond line", HTMLURL: "https://example/issuecomment/100"},
+		{ID: 101, Author: "bob", Body: "later feedback"},
+	})
+	if !strings.HasPrefix(body, agentloopCommentPrefix) {
+		t.Errorf("body must start with %q so it self-filters on the next tick; got:\n%s", agentloopCommentPrefix, body)
+	}
+	for _, want := range []string{
+		uiLinkBaseURL + "/#/issues/demo/7/plan-diff",
+		"### Feedback addressed",
+		"> @alice ([comment 100](https://example/issuecomment/100)):",
+		"> first feedback line",
+		"> second line",
+		"> @bob (comment 101):",
+		"> later feedback",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q; got:\n%s", want, body)
+		}
+	}
+}
+
+// TestRenderPlanFeedbackCommentTruncates: a comment longer than the cap
+// is truncated and the marker points back to the source so the reader can
+// still find the full text. Without the cap a megabyte-long comment would
+// blow past the forge's comment-body limit.
+func TestRenderPlanFeedbackCommentTruncates(t *testing.T) {
+	long := strings.Repeat("z", maxQuotedFeedbackBytes+200)
+	body := renderPlanFeedbackComment("demo", 1, []pendingFeedbackComment{
+		{ID: 9, Author: "alice", Body: long, HTMLURL: "https://example/c/9"},
+	})
+	if got := strings.Count(body, "z"); got != maxQuotedFeedbackBytes {
+		t.Errorf("quoted body should be capped at %d bytes; got %d", maxQuotedFeedbackBytes, got)
+	}
+	if !strings.Contains(body, "…(truncated, see [comment 9](https://example/c/9))") {
+		t.Errorf("truncation marker missing; got:\n%s", body)
+	}
+}
+
+// TestPublishPlanPRPostsFeedbackComment: when pollPRFeedbackOne persisted
+// pending feedback + the prev plan, a successful publishPlanPR follows the
+// body write with a CreateComment that quotes the feedback and clears the
+// pending keys.
+func TestPublishPlanPRPostsFeedbackComment(t *testing.T) {
+	f := newFake()
+	const old = "<!-- agentloop:plan -->\nold plan body\n<!-- /agentloop:plan -->"
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.issues[1].Body = old
+	r := newRunner(t, f, "")
+
+	st := r.store(1)
+	enc, err := encodePendingFeedback([]forges.Comment{
+		{ID: 42, Author: forges.User{Login: "guettli"}, Body: "address the empty case"},
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := st.Set(pendingPlanFeedbackKey, enc); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(pendingPlanPrevKey, "old plan body"); err != nil {
+		t.Fatal(err)
+	}
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "new plan body"); err != nil {
+		t.Fatalf("publishPlanPR: %v", err)
+	}
+
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected 1 follow-up comment; got %d: %v", len(f.comments[1]), f.comments[1])
+	}
+	got := f.comments[1][0]
+	for _, want := range []string{
+		"agentloop: revised the plan",
+		"address the empty case",
+		"@guettli",
+		"plan-diff",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("comment missing %q; got:\n%s", want, got)
+		}
+	}
+	if _, ok, _ := st.Get(pendingPlanFeedbackKey); ok {
+		t.Errorf("pendingPlanFeedbackKey should be wiped after posting")
+	}
+	if _, ok, _ := st.Get(pendingPlanPrevKey); ok {
+		t.Errorf("pendingPlanPrevKey should be wiped after posting")
+	}
+}
+
+// TestPublishPlanPRSkipsCommentWithoutPendingMeta: a plain plan run with no
+// pending-feedback meta (the first-ever plan, or a re-trigger that was not
+// driven by user feedback) updates the body but does NOT post a follow-up
+// comment.
+func TestPublishPlanPRSkipsCommentWithoutPendingMeta(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "first plan"); err != nil {
+		t.Fatalf("publishPlanPR: %v", err)
+	}
+	if got := len(f.comments[1]); got != 0 {
+		t.Errorf("expected 0 comments without pending meta; got %d: %v", got, f.comments[1])
+	}
+}
+
+// TestPublishPlanPRSkipsCommentWhenPlanUnchanged: a re-emitted plan that
+// is byte-equal to the pre-resume plan has nothing useful to announce, so
+// no comment is posted — but the pending keys are still wiped so a later
+// distinct feedback round starts clean.
+func TestPublishPlanPRSkipsCommentWhenPlanUnchanged(t *testing.T) {
+	f := newFake()
+	const same = "plan stayed the same"
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.issues[1].Body = "<!-- agentloop:plan -->\n" + same + "\n<!-- /agentloop:plan -->"
+	r := newRunner(t, f, "")
+
+	st := r.store(1)
+	enc, _ := encodePendingFeedback([]forges.Comment{
+		{ID: 1, Author: forges.User{Login: "guettli"}, Body: "no actual change needed"},
+	})
+	if err := st.Set(pendingPlanFeedbackKey, enc); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(pendingPlanPrevKey, same); err != nil {
+		t.Fatal(err)
+	}
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], same); err != nil {
+		t.Fatalf("publishPlanPR: %v", err)
+	}
+
+	if got := len(f.comments[1]); got != 0 {
+		t.Errorf("unchanged plan must not post a comment; got %d: %v", got, f.comments[1])
+	}
+	if _, ok, _ := st.Get(pendingPlanFeedbackKey); ok {
+		t.Errorf("pendingPlanFeedbackKey should still be wiped")
+	}
+	if _, ok, _ := st.Get(pendingPlanPrevKey); ok {
+		t.Errorf("pendingPlanPrevKey should still be wiped")
 	}
 }
