@@ -123,7 +123,7 @@
         {@const st = statusOf(iv)}
         {@const loopLabel = iv.labels.find((l) => l.startsWith("loop/"))}
         {@const preview = bodyPreview(iv.body)}
-        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number).slice(1))}>
+        <tr class="clickable" onclick={() => navigate(links.issue(loop, iv.number))}>
           <td>{iv.number}</td>
           <td>
             <div class="title">{iv.title || iv.prompt || `Issue #${iv.number}`}</div>
