@@ -83,3 +83,30 @@ func TestSPADoesNotShadowAPI(t *testing.T) {
 		t.Fatalf("GET /api/v1/dashboard status %d, want 401 — body=%s", w.Code, w.Body.String())
 	}
 }
+
+// TestSPAServesDeepLinks covers issue #510: with History API routing, a deep
+// link or refresh on a SPA-owned path must boot the SPA at the right view
+// instead of 404ing. The server serves index.html for every SPA-owned path; the
+// JS router parses location.pathname client-side.
+func TestSPAServesDeepLinks(t *testing.T) {
+	const indexBody = "<!doctype html><div id=app></div>"
+	spaFS := &fstest.MapFS{"index.html": {Data: []byte(indexBody)}}
+	s := newSPAServer(t, spaFS)
+
+	for _, path := range []string{
+		"/loops/agentloop",
+		"/issues/agentloop/123",
+	} {
+		w := get(t, s, path)
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s status %d, want 200 — body=%s", path, w.Code, w.Body.String())
+			continue
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Errorf("GET %s content-type = %q", path, ct)
+		}
+		if w.Body.String() != indexBody {
+			t.Errorf("GET %s body = %q, want SPA index", path, w.Body.String())
+		}
+	}
+}

@@ -6,6 +6,8 @@ package loop
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -319,6 +321,16 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// concurrency slot is usable in this same tick.
 	if err := r.watchdog(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("watchdog: %w", err))
+	}
+	// Detect manual restarts: an issue that fail() left in InProcessLabel +
+	// NeedSupervisor, and whose NeedSupervisor a human then cleared, is
+	// expected to start fresh. Without this pass the issue still carries the
+	// InProcessLabel, so finish() picks it up on no lock, finds the previous
+	// failed run and re-fails immediately — looking, to the user, like
+	// "restart cap was hit again" (issue #515). The pass restores the prompt's
+	// InputLabel so the next start() dispatches a fresh agent.
+	if err := r.adoptManualRestart(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("adopt manual restart: %w", err))
 	}
 	for _, p := range r.Loop.Prompts {
 		if err := r.finish(ctx, p); err != nil {
@@ -1171,6 +1183,17 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// so the supervisor sees the state the run failed from) and just
 		// add NeedSupervisor.
 		next = withExtraLabel(issue, SupervisorLabel)
+		// The agent's result text was just posted by postResult above;
+		// follow it with the standard "how to restart" footer and arm
+		// the manual-restart marker so a human clearing NeedSupervisor
+		// gets the same fresh-restart treatment as a fail() escalation
+		// (issue #515).
+		if err := r.Tracker.CreateComment(ctx, issue.Number, withRestartFooter("agentloop: routed to NeedSupervisor by the agent.")); err != nil {
+			return err
+		}
+		if err := r.store(issue.Number).Set(manualRestartPendingKey, r.now().UTC().Format(time.RFC3339)); err != nil {
+			log.Printf("issue %d: set %s: %v", issue.Number, manualRestartPendingKey, err)
+		}
 	}
 	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
 	// pollPRFeedback's very next tick does not re-feed pre-existing comments
@@ -1212,6 +1235,12 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	st := r.store(issue.Number)
 	_ = st.Delete(promptKey)
 	_ = st.Delete(restartsKey)
+	// Clear the same-crash-signature accounting alongside restartsKey: the
+	// next attempt is a CI fix, not a crash retry, so a pre-CI crash trace
+	// must not deplete the same-signature streak for a future crash on a
+	// fresh run.
+	_ = st.Delete(crashSignatureKey)
+	_ = st.Delete(sameCrashStreakKey)
 	// Release the merge-fix lane: the resumed healing run has finished and
 	// the issue is no longer occupying the InProcessLabel slot for it.
 	_ = st.Delete(mergeFixActiveKey)
@@ -1230,7 +1259,11 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 //   - the per-issue meta carries a session name (a legacy lock from before
 //     this feature has none, so there is no acpx-side session to resume);
 //   - the per-issue restart counter is below p.MaxRestarts;
-//   - the per-issue rate-limit window still has budget.
+//   - the per-issue rate-limit window still has budget;
+//   - the current crash's signature does not match the previous one for the
+//     maxSameCrashStreak'th time in a row (issue #515) — a deterministic
+//     crash that keeps recurring would just burn the full restart budget,
+//     so escalate early with a clear "same error N times" note instead.
 //
 // cause is the failure note built by the caller (transient API error, missing
 // output, stop reason, plus a stderr tail when present). It is surfaced in
@@ -1264,6 +1297,45 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	}
 	if !ok {
 		return false, nil
+	}
+
+	// Same-signature streak check: if this crash matches the previous one,
+	// further restarts are very unlikely to succeed (the agent will hit the
+	// same deterministic error). Escalate with a tailored note instead of
+	// silently consuming the MaxRestarts budget on an unrecoverable error
+	// (issue #515). The signature is the hash of the normalised cause —
+	// stderr tail dominates it so the same panic / TLS handshake error /
+	// missing file lookup produces the same signature across attempts.
+	sig := crashSignature(cause)
+	prevSig, _, err := st.Get(crashSignatureKey)
+	if err != nil {
+		return false, err
+	}
+	streak, err := readCounter(st, sameCrashStreakKey)
+	if err != nil {
+		return false, err
+	}
+	if sig != "" && sig == prevSig {
+		streak++
+	} else {
+		streak = 1
+	}
+	if sig != "" && streak >= maxSameCrashStreak {
+		note := fmt.Sprintf(
+			"agentloop: the agent crashed %d times in a row with the same error; "+
+				"further automatic restarts would just hit the same failure, so escalating. "+
+				"Investigate the cause below before clearing this label.",
+			streak)
+		if c := strings.TrimSpace(cause); c != "" {
+			note = note + "\n\nReason:\n" + c
+		}
+		return true, r.fail(ctx, issue, note)
+	}
+	if err := st.Set(crashSignatureKey, sig); err != nil {
+		return false, err
+	}
+	if err := st.Set(sameCrashStreakKey, strconv.Itoa(streak)); err != nil {
+		return false, err
 	}
 
 	// Refresh the local branch before resuming so the agent picks up commits
@@ -1778,19 +1850,54 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 // supervisor sees which step the issue failed at; finish/start/pollCIGates
 // each skip any issue already carrying SupervisorLabel so the preserved
 // loop/* label cannot cause a re-trigger on the next tick.
+//
+// The note is the supervisor-facing failure reason; fail appends a fixed
+// "How to restart" footer so the user sees the supported action (remove the
+// NeedSupervisor label) on every escalation, regardless of the underlying
+// cause (issue #515).
+//
+// fail also writes manualRestartPendingKey before cleanup so the
+// manual-restart pass on the next tick can recognise an issue whose
+// NeedSupervisor was cleared by a human — without this marker, finish()
+// would re-process the stale failed run on its next tick (no lock present)
+// and immediately re-escalate.
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
-		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+		if err := r.Tracker.CreateComment(ctx, issue.Number, withRestartFooter(note)); err != nil {
 			return err
 		}
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withExtraLabel(issue, SupervisorLabel)); err != nil {
 		return err
 	}
+	// Set the manual-restart marker BEFORE cleanup so a downstream cleanup
+	// that touched manualRestartPendingKey could not race the marker away.
+	// cleanup() does not delete this key (see manualRestartPendingKey docs).
+	if err := r.store(issue.Number).Set(manualRestartPendingKey, r.now().UTC().Format(time.RFC3339)); err != nil {
+		log.Printf("issue %d: set %s: %v", issue.Number, manualRestartPendingKey, err)
+	}
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
+}
+
+// restartFooter is the fixed instruction line appended to every escalation
+// comment so a user reading the issue knows the supported way to retry. The
+// wording is stable so the same line appears on every failure mode (crash,
+// hung, timeout, infra exhaustion, multi-loop quarantine, …).
+const restartFooter = "_To retry: remove the `NeedSupervisor` label. " +
+	"agentloop will reset its per-issue budgets and dispatch a fresh agent on the next tick._"
+
+// withRestartFooter appends restartFooter to note. The marker line is
+// idempotent: if note already ends with the footer (because a caller built
+// the note from another wrapped note), no second copy is added.
+func withRestartFooter(note string) string {
+	trimmed := strings.TrimRight(note, "\n")
+	if strings.Contains(trimmed, restartFooter) {
+		return note
+	}
+	return trimmed + "\n\n" + restartFooter
 }
 
 // cleanup bounds disk usage after a terminal transition (success or failure):
@@ -1813,6 +1920,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
+	_ = r.store(n).Delete(crashSignatureKey)
+	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
@@ -2458,6 +2567,29 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
+	// For plan prompts only: persist the exact feedback comments forwarded
+	// to the agent + the plan-block text currently in the issue body, so
+	// publishPlanPR can post a follow-up comment quoting that feedback
+	// (more comments may arrive in the meantime, and the agent did not see
+	// those) and link to a before/after view in the AgentLoop Web UI once
+	// the revised plan is written. Best-effort: a forge / disk hiccup here
+	// must not block the resume itself, so failures are logged and the
+	// resume proceeds without the follow-up. Issue #516.
+	if p.UpdateIssueBody {
+		forwarded := append(append([]forges.Comment(nil), prNewComments...), issueNewComments...)
+		if encoded, err := encodePendingFeedback(forwarded); err != nil {
+			log.Printf("issue %d: encode pending plan feedback: %v", n, err)
+		} else if encoded != "" {
+			if err := st.Set(pendingPlanFeedbackKey, encoded); err != nil {
+				log.Printf("issue %d: persist %s: %v", n, pendingPlanFeedbackKey, err)
+			}
+		}
+		prevPlan := extractManagedSection(issue.Body, planSectionMarker(p.Name))
+		if err := st.Set(pendingPlanPrevKey, prevPlan); err != nil {
+			log.Printf("issue %d: persist %s: %v", n, pendingPlanPrevKey, err)
+		}
+	}
+
 	note := fmt.Sprintf(
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)
@@ -2654,6 +2786,23 @@ func failNote(res agent.Result) string {
 		return fmt.Sprintf("agentloop: the agent run ended without success (stopReason: %s).\n\n%s", res.StopReason, res.Text)
 	}
 	return "agentloop: the agent run did not complete (no result was produced)."
+}
+
+// crashSignature returns a stable short hash of cause, used by maybeRestart
+// to detect a "same crash N times in a row" loop and escalate early instead
+// of burning the full MaxRestarts budget on an unrecoverable error
+// (issue #515). Whitespace is collapsed and the string lower-cased so two
+// crashes whose stderr only differs in trailing newlines or letter case
+// still hash to the same signature. Returns "" for an empty cause so the
+// caller treats it as "no signature available" and falls back to the normal
+// MaxRestarts budget.
+func crashSignature(cause string) string {
+	normalized := strings.ToLower(strings.Join(strings.Fields(cause), " "))
+	if normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:8])
 }
 
 // stderrTail reads runDir/StderrFile and returns its tail formatted as a fenced
