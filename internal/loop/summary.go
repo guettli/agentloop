@@ -407,7 +407,7 @@ func (r *Runner) updateIssueSummary(ctx context.Context, issue forges.Issue) err
 		userBody = userBody[:idx]
 	}
 
-	userBody = prependManagedSection(userBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
+	userBody = forceTopManagedSection(userBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
 
 	newBody := userBody + summaryDelimiter + renderSummarySection(runs, rateLimitNote)
 	if newBody == issue.Body {

@@ -31,8 +31,11 @@ func renderIssueLinkSection(issue forges.Issue) string {
 // managed sections has drifted (the agent's initial body had no links, the
 // issue title changed, a marker was deleted, ...).
 //
-// The agentloop:ui-link block is prepended last so it sits at the very top
-// of the description; the agentloop:issue-link block follows below it.
+// The agentloop:ui-link block is force-anchored to the very top of the
+// description via forceTopManagedSection so it stays at the top of the PR
+// even after another managed block has been prepended above an
+// already-installed UI link block (issue #538); the agentloop:issue-link
+// block follows below it.
 //
 // Idempotent: a second tick on a body that already carries the up-to-date
 // blocks leaves the PR untouched. Plan PRs are excluded — their body is
@@ -46,7 +49,7 @@ func (r *Runner) syncCodePRIssueLink(ctx context.Context, issue forges.Issue, pr
 		return fmt.Errorf("get PR #%d body: %w", prNumber, err)
 	}
 	newBody := prependManagedSection(body, issueLinkMarker, renderIssueLinkSection(issue))
-	newBody = prependManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
+	newBody = forceTopManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
 	if newBody == body {
 		return nil
 	}

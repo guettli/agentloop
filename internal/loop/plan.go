@@ -260,6 +260,19 @@ func prependManagedSection(body, marker, content string) string {
 	return body[:start] + section + body[end:]
 }
 
+// forceTopManagedSection rewrites the "<!-- <marker> -->"/"<!-- /<marker> -->"
+// block so it always sits at the very top of body. Unlike
+// prependManagedSection — which preserves an existing block's position so a
+// maintainer who deliberately moved it keeps the repositioning — this helper
+// first strips any existing instance, then prepends a fresh one. Used by the
+// AgentLoop UI-link reconciler so the deep-link to the agent's per-issue
+// view stays at the top of the issue even after another managed block (the
+// plan section is the common case) has been prepended above it on a later
+// tick (issue #538).
+func forceTopManagedSection(body, marker, content string) string {
+	return prependManagedSection(stripManagedSection(body, marker), marker, content)
+}
+
 // prependBody inserts section above body, separated by a blank line. An
 // empty body becomes just the section. Leading newlines in body are
 // trimmed so the section always appears at line 0.
