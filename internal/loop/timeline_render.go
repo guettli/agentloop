@@ -122,16 +122,24 @@ func renderTimelineEvent(e Event) string {
 // renderWaitReason maps a WaitReason to its Markdown chip. The chip is a
 // short emoji + text combo so the table reads at a glance even without CSS;
 // the Web UI uses the bare reason string and applies its own styling.
+//
+// Every idle reason leads with 💤 so a reader can tell at a glance which rows
+// are passive (the issue is parked, somebody else has to move) versus active
+// (an agent run is in flight). Only AgentRunning keeps an action glyph.
 func renderWaitReason(r WaitReason) string {
 	switch r {
 	case WaitForDecision:
-		return "🧑 decision"
+		return "💤 waiting for human"
 	case WaitForAgent:
-		return "🤖 agent"
+		return "💤 waiting for agent"
 	case WaitForCI:
 		return "🟡 CI"
+	case AgentRanOk:
+		return "✅ agent ran"
+	case AgentRanFailed:
+		return "❌ agent failed"
 	case AgentRunning:
-		return "▶️ agent running"
+		return "▶️ agent working"
 	}
 	return string(r)
 }

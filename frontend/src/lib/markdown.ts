@@ -3,8 +3,8 @@
 // Safety first: the entire input is HTML-escaped BEFORE any markup is applied,
 // so a forge issue body can never inject elements or attributes. Only a small,
 // well-known subset is then re-introduced — headings, fenced/inline code,
-// bold/italic, links (http/https only), and unordered lists — which keeps the
-// bundle tiny and the output safe without a parser dependency.
+// bold/italic, links (http/https only), unordered lists, and GFM tables —
+// which keeps the bundle tiny and the output safe without a parser dependency.
 
 function escapeHtml(s: string): string {
   return s
@@ -24,6 +24,27 @@ function inline(s: string): string {
     return `<a href="${href}" target="_blank" rel="noreferrer">${text}</a>`;
   });
   return s;
+}
+
+// A GFM table separator row: pipes and dash runs, with optional ":" alignment
+// markers. We accept one-or-more dashes per cell to stay permissive.
+const tableSepRe = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/;
+
+// Splits a table row into trimmed cell strings, stripping the optional
+// leading/trailing pipes that GFM allows.
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+function renderTable(header: string[], rows: string[][]): string {
+  const thead = `<thead><tr>${header.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead>`;
+  const tbody = `<tbody>${rows
+    .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`)
+    .join("")}</tbody>`;
+  return `<table>${thead}${tbody}</table>`;
 }
 
 // renderMarkdown returns a sanitized HTML string for the {@html} directive.
@@ -50,7 +71,8 @@ export function renderMarkdown(src: string): string {
     }
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (line.trim().startsWith("```")) {
       if (inCode) {
         out.push(`<pre class="pre"><code>${codeBuf.join("\n")}</code></pre>`);
@@ -79,6 +101,27 @@ export function renderMarkdown(src: string): string {
     if (li) {
       flushPara();
       listBuf.push(li[1]);
+      continue;
+    }
+    // GFM table: a header row whose successor is the separator. Detect by
+    // lookahead so a row of cells that happens to live inside a paragraph
+    // (no separator following) keeps its original prose rendering.
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      tableSepRe.test(lines[i + 1])
+    ) {
+      flushPara();
+      flushList();
+      const header = splitTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      i--; // counteract the for-loop increment
+      out.push(renderTable(header, rows));
       continue;
     }
     if (line.trim() === "") {
