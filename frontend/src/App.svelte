@@ -5,6 +5,7 @@
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
+  import LoopTokens from "./routes/LoopTokens.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
   import Login from "./routes/Login.svelte";
 
@@ -74,6 +75,8 @@
     <Dashboard />
   {:else if $route.name === "loop"}
     <LoopIssues loop={$route.loop} />
+  {:else if $route.name === "loop-tokens"}
+    <LoopTokens loop={$route.loop} />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
   {/if}

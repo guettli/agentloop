@@ -106,7 +106,10 @@
 </script>
 
 <div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / {loop}</div>
-<h2>{loop}</h2>
+<div class="row" style="align-items:baseline;gap:1rem">
+  <h2 style="margin-right:auto">{loop}</h2>
+  <a href={links.loopTokens(loop)}>Token spend overview →</a>
+</div>
 
 {#if error}<p class="error">{error}</p>{/if}
 {#if loading && issues.length === 0}

@@ -49,6 +49,20 @@ const DefaultIssuePageSize = 50
 // of NNNN.meta directories.
 const MaxIssuePageSize = 200
 
+// DefaultTokenStatsDays is the default look-back window for the per-loop token
+// overview (issue #525). The timeline is zero-filled to this many UTC days so
+// the chart always renders a full strip even on quiet loops.
+const DefaultTokenStatsDays = 30
+
+// MaxTokenStatsDays caps the per-loop token overview look-back so a
+// hand-crafted URL cannot make the server bucket an unbounded number of days.
+const MaxTokenStatsDays = 365
+
+// MaxTopTokenIssues caps the "which issue used the most tokens" table on the
+// per-loop token overview. Twenty rows fits one screen without scrolling and
+// matches the issue-listing precedent.
+const MaxTopTokenIssues = 20
+
 // LoopView is one loops/REPO-NAME directory as the UI sees it.
 type LoopView struct {
 	Name    string
@@ -228,6 +242,53 @@ type SummaryView struct {
 	// of Badge — a loop with no recent activity stands out in grey so the
 	// dashboard makes it easy to spot loops the scheduler has stopped feeding.
 	LatestRunStart time.Time
+}
+
+// TokenStatsView is the per-loop "Token Spent" overview (issue #525): which
+// issues used the most tokens, and how token spend distributes across the look-
+// back window. Counts are aggregated from each run's run-stats.json so the
+// numbers are a sum over completed runs only — an in-flight run that has not
+// yet written its stats file contributes nothing.
+type TokenStatsView struct {
+	// DaysWindow is the look-back the timeline was zero-filled over, so the
+	// SPA can render axis labels without re-deriving the range.
+	DaysWindow int
+
+	// TotalInput and TotalOutput sum every run within DaysWindow.
+	TotalInput  int64
+	TotalOutput int64
+
+	// TotalRuns is the count of runs that contributed token data within the
+	// window (i.e. runs whose stats file recorded a non-zero token count).
+	TotalRuns int
+
+	// TopIssues lists the heaviest issues by Input+Output, capped at
+	// MaxTopTokenIssues so the table fits one screen.
+	TopIssues []TokenIssueRow
+
+	// Timeline holds one bucket per UTC day in [now-DaysWindow, now], sorted
+	// oldest-first so the chart can iterate directly.
+	Timeline []TokenDayBucket
+}
+
+// TokenIssueRow is one row of the "which issue used the most tokens" table.
+// Title is populated from the forge mirror when one is wired and the issue is
+// mirrored; otherwise it is empty (the SPA falls back to "#N").
+type TokenIssueRow struct {
+	Number       int
+	Title        string
+	InputTokens  int64
+	OutputTokens int64
+	RunCount     int
+}
+
+// TokenDayBucket carries the per-day input/output token total for one UTC day.
+// Date is the bucket key formatted as YYYY-MM-DD so the SPA can render axis
+// labels without re-parsing a timestamp.
+type TokenDayBucket struct {
+	Date         string
+	InputTokens  int64
+	OutputTokens int64
 }
 
 // Health classifies the summary into a traffic-light state used to colour the
@@ -502,6 +563,161 @@ func (d *Data) FindLoop(name string) (*config.Loop, error) {
 func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 	out, _, err := d.issues(loopName, now)
 	return out, err
+}
+
+// runStatsOnDisk decodes only the fields of the per-run stats file (written by
+// internal/loop) that the token-overview cares about. Kept private so the
+// read-only viewer does not import the loop package; the on-disk format is the
+// stable contract.
+type runStatsOnDisk struct {
+	EndTime      time.Time `json:"endTime"`
+	InputTokens  int       `json:"inputTokens"`
+	OutputTokens int       `json:"outputTokens"`
+}
+
+// TokenStats aggregates per-issue and per-day token spend for one loop over
+// the last `days` UTC days (clamped to [1, MaxTokenStatsDays]; non-positive
+// values fall back to DefaultTokenStatsDays). Runs are bucketed by the EndTime
+// recorded in their `run-stats.json`; a missing file (in-flight run) or zero
+// EndTime is silently skipped. Issues with zero tokens never appear in
+// TopIssues so the table stays signal-dense.
+func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsView, error) {
+	if days <= 0 {
+		days = DefaultTokenStatsDays
+	}
+	if days > MaxTokenStatsDays {
+		days = MaxTokenStatsDays
+	}
+	if _, err := d.FindLoop(loopName); err != nil {
+		return TokenStatsView{}, err
+	}
+
+	// Bucket boundaries: today's UTC midnight is the most recent bucket; we
+	// zero-fill `days` buckets ending there so the chart axis is dense even on
+	// a quiet loop.
+	endDay := now.UTC().Truncate(24 * time.Hour)
+	startDay := endDay.AddDate(0, 0, -(days - 1))
+	buckets := make([]TokenDayBucket, days)
+	for i := range buckets {
+		buckets[i].Date = startDay.AddDate(0, 0, i).Format("2006-01-02")
+	}
+	startUTC := startDay
+	endUTC := endDay.Add(24 * time.Hour)
+
+	issuesDir := filepath.Join(d.DataDir, loopName, "issues")
+	entries, err := os.ReadDir(issuesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return TokenStatsView{DaysWindow: days, Timeline: buckets}, nil
+	}
+	if err != nil {
+		return TokenStatsView{}, err
+	}
+
+	type issueAccum struct {
+		number   int
+		in, out  int64
+		runCount int
+	}
+	perIssue := make(map[int]*issueAccum, len(entries))
+	var totalIn, totalOut int64
+	var totalRuns int
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		n, ok := metaDirNumber(e.Name())
+		if !ok {
+			continue
+		}
+		metaDir := filepath.Join(issuesDir, e.Name())
+		runEntries, err := os.ReadDir(metaDir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return TokenStatsView{}, err
+		}
+		for _, re := range runEntries {
+			if !re.IsDir() || !strings.HasPrefix(re.Name(), "run-") {
+				continue
+			}
+			statsPath := filepath.Join(metaDir, re.Name(), "run-stats.json")
+			data, err := os.ReadFile(statsPath)
+			if err != nil {
+				continue // missing or unreadable stats file: skip
+			}
+			var st runStatsOnDisk
+			if json.Unmarshal(data, &st) != nil {
+				continue
+			}
+			if st.InputTokens == 0 && st.OutputTokens == 0 {
+				continue
+			}
+			if st.EndTime.IsZero() {
+				continue
+			}
+			endUTCRun := st.EndTime.UTC()
+			if endUTCRun.Before(startUTC) || !endUTCRun.Before(endUTC) {
+				continue
+			}
+			acc, ok := perIssue[n]
+			if !ok {
+				acc = &issueAccum{number: n}
+				perIssue[n] = acc
+			}
+			acc.in += int64(st.InputTokens)
+			acc.out += int64(st.OutputTokens)
+			acc.runCount++
+			totalIn += int64(st.InputTokens)
+			totalOut += int64(st.OutputTokens)
+			totalRuns++
+			dayIdx := int(endUTCRun.Truncate(24*time.Hour).Sub(startDay) / (24 * time.Hour))
+			if dayIdx >= 0 && dayIdx < days {
+				buckets[dayIdx].InputTokens += int64(st.InputTokens)
+				buckets[dayIdx].OutputTokens += int64(st.OutputTokens)
+			}
+		}
+	}
+
+	rows := make([]TokenIssueRow, 0, len(perIssue))
+	for _, acc := range perIssue {
+		rows = append(rows, TokenIssueRow{
+			Number:       acc.number,
+			InputTokens:  acc.in,
+			OutputTokens: acc.out,
+			RunCount:     acc.runCount,
+		})
+	}
+	// Heaviest first; tiebreak on issue number desc so the table is
+	// deterministic when two issues tie (the newer number wins).
+	sort.Slice(rows, func(i, j int) bool {
+		ti := rows[i].InputTokens + rows[i].OutputTokens
+		tj := rows[j].InputTokens + rows[j].OutputTokens
+		if ti != tj {
+			return ti > tj
+		}
+		return rows[i].Number > rows[j].Number
+	})
+	if len(rows) > MaxTopTokenIssues {
+		rows = rows[:MaxTopTokenIssues]
+	}
+	if d.IssueMirror != nil {
+		for i := range rows {
+			if _, _, title, ok := d.IssueMirror(loopName, rows[i].Number); ok {
+				rows[i].Title = title
+			}
+		}
+	}
+
+	return TokenStatsView{
+		DaysWindow:  days,
+		TotalInput:  totalIn,
+		TotalOutput: totalOut,
+		TotalRuns:   totalRuns,
+		TopIssues:   rows,
+		Timeline:    buckets,
+	}, nil
 }
 
 // IssuesWindow returns the issues at [offset, offset+limit) of the

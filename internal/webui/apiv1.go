@@ -131,6 +131,25 @@ func writeJSONErrorCode(w http.ResponseWriter, status int, msg, code string) {
 	writeJSON(w, status, apiv1.Error{Error: msg, Code: &c})
 }
 
+// GetLoopTokenStats returns the per-loop "Token Spent" overview: top issues
+// by total tokens plus a zero-filled per-UTC-day timeline (issue #525).
+func (h *apiHandler) GetLoopTokenStats(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, params apiv1.GetLoopTokenStatsParams) {
+	days := 0
+	if params.Days != nil {
+		days = int(*params.Days)
+	}
+	stats, err := h.s.cfg.Data.TokenStats(loop, days, h.s.now())
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loop))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPITokenStatsView(stats))
+}
+
 // GetDashboard returns the summary strip data (per-loop + aggregated).
 func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 	now := h.s.now()
@@ -591,6 +610,35 @@ func toAPISummaryView(s SummaryView, now time.Time) apiv1.SummaryView {
 			Kind:  apiv1.LoopBadgeKind(badge.Kind),
 			Count: int32(badge.Count),
 		},
+	}
+}
+
+func toAPITokenStatsView(s TokenStatsView) apiv1.TokenStatsView {
+	rows := make([]apiv1.TokenIssueRow, 0, len(s.TopIssues))
+	for _, r := range s.TopIssues {
+		rows = append(rows, apiv1.TokenIssueRow{
+			Number:       int32(r.Number),
+			Title:        r.Title,
+			InputTokens:  r.InputTokens,
+			OutputTokens: r.OutputTokens,
+			RunCount:     int32(r.RunCount),
+		})
+	}
+	tl := make([]apiv1.TokenDayBucket, 0, len(s.Timeline))
+	for _, b := range s.Timeline {
+		tl = append(tl, apiv1.TokenDayBucket{
+			Date:         b.Date,
+			InputTokens:  b.InputTokens,
+			OutputTokens: b.OutputTokens,
+		})
+	}
+	return apiv1.TokenStatsView{
+		DaysWindow:  int32(s.DaysWindow),
+		TotalInput:  s.TotalInput,
+		TotalOutput: s.TotalOutput,
+		TotalRuns:   int32(s.TotalRuns),
+		TopIssues:   rows,
+		Timeline:    tl,
 	}
 }
 
