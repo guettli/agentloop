@@ -162,6 +162,45 @@ func TestDiffSnapshotIgnoresTimelineChurn(t *testing.T) {
 	}
 }
 
+// TestDiffSnapshotIgnoresManagedBlockInsertion is the asymmetric counterpart
+// to TestDiffSnapshotIgnoresTimelineChurn: prev has only the user's body, and
+// curr is that same body with one agentloop-managed block prepended (or
+// appended). This is the exact pattern that re-triggered the issue-updated
+// resume loop in issue #497 — refreshAndSummarize prepends the ui-link block
+// after startOne captured its snapshot, and the post-run snapshot then saw
+// the insertion as a fresh user edit. Every "agentloop:<name>" marker the
+// loop writes back into the issue body must be filtered, not just the ones
+// existing tests happened to cover.
+func TestDiffSnapshotIgnoresManagedBlockInsertion(t *testing.T) {
+	user := "please build a .deb"
+	block := func(marker, content string) string {
+		return "<!-- " + marker + " -->\n" + content + "\n<!-- /" + marker + " -->"
+	}
+	cases := []struct {
+		name   string
+		marker string
+		body   string
+	}{
+		{"ui-link", "agentloop:ui-link", "[Open in AgentLoop UI](https://example/#/issues/x/497)"},
+		{"timeline", "agentloop:timeline", "| 10:37 | started |"},
+		{"waiting", "agentloop:waiting", "## agentloop\n\n- #1 (open)"},
+		{"reverse-deps", "agentloop:reverse-deps", "## agentloop: reverse-dependencies\n\n- #2"},
+		{"issue-link", "agentloop:issue-link", "Closes #1 — Title"},
+		// planSectionMarker(name) is "agentloop:<name>", so a non-"plan"
+		// prompt name like "codegen" still has to be stripped.
+		{"prompt-named-plan", "agentloop:codegen", "plan body"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := issueSnapshot{Title: "T", Body: user}
+			curr := issueSnapshot{Title: "T", Body: block(tc.marker, tc.body) + "\n\n" + user}
+			if d := diffSnapshot(prev, curr); d != "" {
+				t.Errorf("inserting %s block must not diff, got:\n%s", tc.marker, d)
+			}
+		})
+	}
+}
+
 // A real edit to the user's own text (outside any managed block) must still be
 // detected even when managed blocks surround it.
 func TestDiffSnapshotDetectsUserEditAmongManagedBlocks(t *testing.T) {
