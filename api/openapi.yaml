@@ -49,6 +49,8 @@ tags:
     description: Bearer-token issuance, listing and revocation.
   - name: events
     description: Server-sent live-event stream and its typed payload schemas.
+  - name: stats
+    description: Aggregated counters over a loop's on-disk run history.
 
 paths:
   /api/v1/dashboard:
@@ -260,6 +262,46 @@ paths:
               schema:
                 type: string
                 format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/loops/{loop}/stats/tokens:
+    get:
+      operationId: getLoopTokenStats
+      tags: [stats, loops]
+      summary: Token-spent overview for one loop.
+      description: |
+        Returns aggregated token counts for the loop: a top-N table of the
+        heaviest issues over the look-back window, plus a per-UTC-day timeline
+        so the SPA can render a stacked-bar chart of input/output tokens over
+        time. Each run's contribution is sourced from its `run-stats.json`;
+        runs with no recorded `endTime` or zero token counts are skipped, so
+        an in-flight run does not pollute the totals.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - name: days
+          in: query
+          description: |
+            Look-back window in UTC days (zero-filled). Clamped to the
+            server-side maximum.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            default: 30
+      responses:
+        "200":
+          description: Token statistics view.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenStatsView"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -1329,6 +1371,94 @@ components:
             $ref: "#/components/schemas/SummaryView"
         total:
           $ref: "#/components/schemas/SummaryView"
+
+    TokenStatsView:
+      type: object
+      description: |
+        Per-loop "Token Spent" overview (issue #525). `topIssues` answers
+        "which issue used the most tokens"; `timeline` answers "tokens over
+        time" with one bucket per UTC day in the look-back window.
+      additionalProperties: false
+      required:
+        - daysWindow
+        - totalInput
+        - totalOutput
+        - totalRuns
+        - topIssues
+        - timeline
+      properties:
+        daysWindow:
+          type: integer
+          format: int32
+          description: Look-back window the timeline was zero-filled over.
+        totalInput:
+          type: integer
+          format: int64
+        totalOutput:
+          type: integer
+          format: int64
+        totalRuns:
+          type: integer
+          format: int32
+          description: |
+            Number of runs that contributed token data (non-zero token count,
+            non-zero endTime) within the look-back window.
+        topIssues:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenIssueRow"
+          description: |
+            Heaviest issues by `inputTokens + outputTokens`, sorted descending.
+            Capped server-side so the table fits one screen.
+        timeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenDayBucket"
+          description: |
+            Per-UTC-day bucket, oldest-first. Always exactly `daysWindow`
+            entries so the chart axis renders even on a quiet loop.
+
+    TokenIssueRow:
+      type: object
+      description: |
+        One row of the "which issue used the most tokens" table.
+      additionalProperties: false
+      required: [number, title, inputTokens, outputTokens, runCount]
+      properties:
+        number:
+          type: integer
+          format: int32
+        title:
+          type: string
+          description: |
+            The issue's title as mirrored from the forge, or empty when no
+            forge mirror is available. The SPA falls back to "#N".
+        inputTokens:
+          type: integer
+          format: int64
+        outputTokens:
+          type: integer
+          format: int64
+        runCount:
+          type: integer
+          format: int32
+          description: Number of runs that contributed to this row's totals.
+
+    TokenDayBucket:
+      type: object
+      description: One UTC day's worth of token spend.
+      additionalProperties: false
+      required: [date, inputTokens, outputTokens]
+      properties:
+        date:
+          type: string
+          description: UTC date formatted as `YYYY-MM-DD`.
+        inputTokens:
+          type: integer
+          format: int64
+        outputTokens:
+          type: integer
+          format: int64
 
     PendingPasskey:
       type: object

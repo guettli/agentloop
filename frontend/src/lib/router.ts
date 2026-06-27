@@ -8,10 +8,14 @@ import { writable } from "svelte/store";
 export type Route =
   | { name: "dashboard" }
   | { name: "loop"; loop: string }
+  | { name: "loop-tokens"; loop: string }
   | { name: "issue"; loop: string; number: number };
 
 function parse(pathname: string): Route {
   const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  if (parts[0] === "loops" && parts[1] && parts[2] === "tokens") {
+    return { name: "loop-tokens", loop: parts[1] };
+  }
   if (parts[0] === "loops" && parts[1]) {
     return { name: "loop", loop: parts[1] };
   }
@@ -45,5 +49,6 @@ export function navigate(to: string) {
 export const links = {
   dashboard: () => "/",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
+  loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
 };

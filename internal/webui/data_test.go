@@ -354,3 +354,160 @@ func liveLockInfo(t *testing.T) *lock.Info {
 func stopReasonResult(reason string) string {
 	return `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"` + reason + `"}}` + "\n"
 }
+
+// writeRunStatsFile is a tiny test helper that writes the same on-disk
+// run-stats.json layout that internal/loop writes. Kept here rather than
+// importing the loop package so the data layer's tests stay free of the
+// loop dependency.
+func writeRunStatsFile(t *testing.T, dataDir, loopName string, issueNum int, start, end time.Time, inTokens, outTokens int) {
+	t.Helper()
+	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(issueNum)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	runDir, err := store.CreateRun(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"endTime":"` + end.UTC().Format(time.RFC3339Nano) +
+		`","inputTokens":` + strconv.Itoa(inTokens) +
+		`,"outputTokens":` + strconv.Itoa(outTokens) + `}`
+	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTokenStats walks a synthetic loop with three issues whose runs span a
+// few days, plus one out-of-window run that must be excluded. It asserts the
+// totals, the top-N ordering, the zero-filled timeline and the IssueMirror
+// title enrichment (issue #525).
+func TestTokenStats(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+
+	// Issue 1: two runs over two days, heavy spender.
+	writeRunStatsFile(t, dataDir, "demo", 1, now.Add(-72*time.Hour), now.Add(-72*time.Hour+5*time.Minute), 1000, 200)
+	writeRunStatsFile(t, dataDir, "demo", 1, now.Add(-24*time.Hour), now.Add(-24*time.Hour+5*time.Minute), 500, 100)
+	// Issue 2: one cheap run today.
+	writeRunStatsFile(t, dataDir, "demo", 2, now.Add(-1*time.Hour), now.Add(-30*time.Minute), 100, 50)
+	// Issue 3: a fat run outside the 30-day window — must be excluded.
+	writeRunStatsFile(t, dataDir, "demo", 3, now.Add(-60*24*time.Hour), now.Add(-60*24*time.Hour+5*time.Minute), 99999, 99999)
+	// Issue 4: a zero-token run (in-flight or infra failure) — must be excluded.
+	writeRunStatsFile(t, dataDir, "demo", 4, now.Add(-2*time.Hour), now.Add(-time.Hour), 0, 0)
+
+	d := NewData(loopDir, dataDir)
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, bool) {
+		if n == 1 {
+			return nil, "", "Optimize the planner", true
+		}
+		return nil, "", "", false
+	}
+
+	got, err := d.TokenStats("demo", 0, now)
+	if err != nil {
+		t.Fatalf("TokenStats: %v", err)
+	}
+
+	if got.DaysWindow != DefaultTokenStatsDays {
+		t.Errorf("DaysWindow = %d, want %d", got.DaysWindow, DefaultTokenStatsDays)
+	}
+	if got.TotalInput != 1600 || got.TotalOutput != 350 {
+		t.Errorf("totals = (in=%d, out=%d), want (1600, 350)", got.TotalInput, got.TotalOutput)
+	}
+	if got.TotalRuns != 3 {
+		t.Errorf("TotalRuns = %d, want 3", got.TotalRuns)
+	}
+
+	if len(got.TopIssues) != 2 {
+		t.Fatalf("TopIssues len = %d, want 2 (issues 3 and 4 must be excluded); got=%+v", len(got.TopIssues), got.TopIssues)
+	}
+	if got.TopIssues[0].Number != 1 {
+		t.Errorf("TopIssues[0].Number = %d, want 1", got.TopIssues[0].Number)
+	}
+	if got.TopIssues[0].Title != "Optimize the planner" {
+		t.Errorf("TopIssues[0].Title = %q, want enrichment from IssueMirror", got.TopIssues[0].Title)
+	}
+	if got.TopIssues[0].InputTokens != 1500 || got.TopIssues[0].OutputTokens != 300 {
+		t.Errorf("TopIssues[0] tokens = (in=%d, out=%d), want (1500, 300)",
+			got.TopIssues[0].InputTokens, got.TopIssues[0].OutputTokens)
+	}
+	if got.TopIssues[0].RunCount != 2 {
+		t.Errorf("TopIssues[0].RunCount = %d, want 2", got.TopIssues[0].RunCount)
+	}
+	if got.TopIssues[1].Number != 2 {
+		t.Errorf("TopIssues[1].Number = %d, want 2", got.TopIssues[1].Number)
+	}
+
+	if len(got.Timeline) != DefaultTokenStatsDays {
+		t.Fatalf("Timeline len = %d, want %d (zero-filled)", len(got.Timeline), DefaultTokenStatsDays)
+	}
+	// Most recent bucket is today (UTC). Index from the end so the test does
+	// not depend on the precise calendar arithmetic for the 30-day window.
+	today := got.Timeline[len(got.Timeline)-1]
+	if today.Date != now.UTC().Format("2006-01-02") {
+		t.Errorf("last bucket date = %q, want %q", today.Date, now.UTC().Format("2006-01-02"))
+	}
+	if today.InputTokens != 100 || today.OutputTokens != 50 {
+		t.Errorf("today bucket = (in=%d, out=%d), want (100, 50)", today.InputTokens, today.OutputTokens)
+	}
+	day1 := got.Timeline[len(got.Timeline)-2] // yesterday
+	if day1.InputTokens != 500 || day1.OutputTokens != 100 {
+		t.Errorf("yesterday bucket = (in=%d, out=%d), want (500, 100)", day1.InputTokens, day1.OutputTokens)
+	}
+	day3 := got.Timeline[len(got.Timeline)-4]
+	if day3.InputTokens != 1000 || day3.OutputTokens != 200 {
+		t.Errorf("3-days-ago bucket = (in=%d, out=%d), want (1000, 200)", day3.InputTokens, day3.OutputTokens)
+	}
+	// A day with no runs must still be present with zero tokens.
+	day2 := got.Timeline[len(got.Timeline)-3]
+	if day2.InputTokens != 0 || day2.OutputTokens != 0 {
+		t.Errorf("2-days-ago bucket should be zero-filled, got (in=%d, out=%d)", day2.InputTokens, day2.OutputTokens)
+	}
+}
+
+// TestTokenStatsClampsDays asserts that hand-crafted day windows are clamped
+// to MaxTokenStatsDays so the server cannot be tricked into bucketing an
+// unbounded range.
+func TestTokenStatsClampsDays(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	got, err := d.TokenStats("demo", 99999, now)
+	if err != nil {
+		t.Fatalf("TokenStats: %v", err)
+	}
+	if got.DaysWindow != MaxTokenStatsDays {
+		t.Errorf("DaysWindow = %d, want clamp to %d", got.DaysWindow, MaxTokenStatsDays)
+	}
+	if len(got.Timeline) != MaxTokenStatsDays {
+		t.Errorf("Timeline len = %d, want %d", len(got.Timeline), MaxTokenStatsDays)
+	}
+}

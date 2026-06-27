@@ -143,6 +143,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/stats/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Token-spent overview for one loop.
+         * @description Returns aggregated token counts for the loop: a top-N table of the
+         *     heaviest issues over the look-back window, plus a per-UTC-day timeline
+         *     so the SPA can render a stacked-bar chart of input/output tokens over
+         *     time. Each run's contribution is sourced from its `run-stats.json`;
+         *     runs with no recorded `endTime` or zero token counts are skipped, so
+         *     an in-flight run does not pollute the totals.
+         */
+        get: operations["getLoopTokenStats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/lock": {
         parameters: {
             query?: never;
@@ -718,6 +743,66 @@ export interface components {
             };
             total: components["schemas"]["SummaryView"];
         };
+        /**
+         * @description Per-loop "Token Spent" overview (issue #525). `topIssues` answers
+         *     "which issue used the most tokens"; `timeline` answers "tokens over
+         *     time" with one bucket per UTC day in the look-back window.
+         */
+        TokenStatsView: {
+            /**
+             * Format: int32
+             * @description Look-back window the timeline was zero-filled over.
+             */
+            daysWindow: number;
+            /** Format: int64 */
+            totalInput: number;
+            /** Format: int64 */
+            totalOutput: number;
+            /**
+             * Format: int32
+             * @description Number of runs that contributed token data (non-zero token count,
+             *     non-zero endTime) within the look-back window.
+             */
+            totalRuns: number;
+            /**
+             * @description Heaviest issues by `inputTokens + outputTokens`, sorted descending.
+             *     Capped server-side so the table fits one screen.
+             */
+            topIssues: components["schemas"]["TokenIssueRow"][];
+            /**
+             * @description Per-UTC-day bucket, oldest-first. Always exactly `daysWindow`
+             *     entries so the chart axis renders even on a quiet loop.
+             */
+            timeline: components["schemas"]["TokenDayBucket"][];
+        };
+        /** @description One row of the "which issue used the most tokens" table. */
+        TokenIssueRow: {
+            /** Format: int32 */
+            number: number;
+            /**
+             * @description The issue's title as mirrored from the forge, or empty when no
+             *     forge mirror is available. The SPA falls back to "#N".
+             */
+            title: string;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+            /**
+             * Format: int32
+             * @description Number of runs that contributed to this row's totals.
+             */
+            runCount: number;
+        };
+        /** @description One UTC day's worth of token spend. */
+        TokenDayBucket: {
+            /** @description UTC date formatted as `YYYY-MM-DD`. */
+            date: string;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+        };
         /** @description A passkey registration awaiting operator approval. */
         PendingPasskey: {
             username: string;
@@ -1142,6 +1227,37 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getLoopTokenStats: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Look-back window in UTC days (zero-filled). Clamped to the
+                 *     server-side maximum.
+                 */
+                days?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Token statistics view. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenStatsView"];
                 };
             };
             401: components["responses"]["Unauthorized"];

@@ -787,6 +787,84 @@ func TestAPIv1CreateTokenRejectsEmptyName(t *testing.T) {
 	}
 }
 
+// TestAPIv1GetLoopTokenStats asserts the token-overview endpoint returns the
+// expected totals, top-issues table and zero-filled per-day timeline. The
+// fixture seeds two runs across two days for one issue plus one zero-token
+// run that must be excluded (issue #525).
+func TestAPIv1GetLoopTokenStats(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	now := s.now()
+
+	writeAPITestRunStats(t, dataDir, "demo", 11, now.Add(-25*time.Hour), now.Add(-25*time.Hour+time.Minute), 800, 200)
+	writeAPITestRunStats(t, dataDir, "demo", 11, now.Add(-1*time.Hour), now.Add(-30*time.Minute), 200, 50)
+	// Zero-token row (e.g. infra pod-start failure) — must not appear in the
+	// top-issues table.
+	writeAPITestRunStats(t, dataDir, "demo", 12, now.Add(-2*time.Hour), now.Add(-time.Hour), 0, 0)
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/stats/tokens", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.TokenStatsView
+	decode(t, w, &got)
+	if got.DaysWindow != 30 {
+		t.Errorf("DaysWindow=%d, want 30 (default)", got.DaysWindow)
+	}
+	if got.TotalInput != 1000 || got.TotalOutput != 250 {
+		t.Errorf("totals = (in=%d, out=%d), want (1000, 250)", got.TotalInput, got.TotalOutput)
+	}
+	if got.TotalRuns != 2 {
+		t.Errorf("TotalRuns=%d, want 2", got.TotalRuns)
+	}
+	if len(got.TopIssues) != 1 || got.TopIssues[0].Number != 11 {
+		t.Fatalf("TopIssues=%+v, want one row for issue 11", got.TopIssues)
+	}
+	if got.TopIssues[0].RunCount != 2 {
+		t.Errorf("TopIssues[0].RunCount=%d, want 2", got.TopIssues[0].RunCount)
+	}
+	if len(got.Timeline) != 30 {
+		t.Fatalf("Timeline len=%d, want 30", len(got.Timeline))
+	}
+	// Today's bucket holds the -1h run; yesterday's holds the -25h run.
+	today := got.Timeline[len(got.Timeline)-1]
+	if today.InputTokens != 200 || today.OutputTokens != 50 {
+		t.Errorf("today bucket = (in=%d, out=%d), want (200, 50)", today.InputTokens, today.OutputTokens)
+	}
+}
+
+// TestAPIv1GetLoopTokenStatsNotFound asserts an unknown loop is a 404 so
+// hand-crafted URLs surface a structured error.
+func TestAPIv1GetLoopTokenStatsNotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/nope/stats/tokens", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// writeAPITestRunStats seeds one run-XXXX/run-stats.json under the named issue
+// so the token-overview tests can drive aggregation without going through the
+// loop runner's writer.
+func writeAPITestRunStats(t *testing.T, dataDir, loopName string, n int, start, end time.Time, inTokens, outTokens int) {
+	t.Helper()
+	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := meta.New(metaDir)
+	runDir, err := st.CreateRun(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"endTime":"` + end.UTC().Format(time.RFC3339Nano) +
+		`","inputTokens":` + strconv.Itoa(inTokens) +
+		`,"outputTokens":` + strconv.Itoa(outTokens) + `}`
+	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // writeAPITestIssue seeds one issue NNNN.meta directory with a single
 // successful run. Mirrors data_test.go's writeIssue but keeps the API tests
 // self-contained.
