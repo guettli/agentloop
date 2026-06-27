@@ -113,12 +113,12 @@ func TestRenderWaitReason(t *testing.T) {
 		reason WaitReason
 		want   string
 	}{
-		{WaitForDecision, "🧑 decision"},
-		{WaitForAgent, "🤖 agent"},
+		{WaitForDecision, "💤 waiting for human"},
+		{WaitForAgent, "💤 waiting for agent"},
 		{WaitForCI, "🟡 CI"},
 		{AgentRanOk, "✅ agent ran"},
 		{AgentRanFailed, "❌ agent failed"},
-		{AgentRunning, "▶️ agent running"},
+		{AgentRunning, "▶️ agent working"},
 	}
 	for _, c := range cases {
 		if got := renderWaitReason(c.reason); got != c.want {

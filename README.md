@@ -291,6 +291,19 @@ deep-dive section and only cross-referenced here.
   for the issue until a human moves it back to an `InputLabel`. A
   one-line notification is fanned out per `supervisorNotifyURLs` the first
   time the label is observed (see "Supervisor notifications").
+
+  **Restarting an escalated issue.** Remove the `NeedSupervisor` label and
+  agentloop will, on its next tick, drop the issue's `loop/<prompt>-in-process`
+  label (which `fail()` preserved as a breadcrumb), restore the matching
+  `loop/<prompt>` `InputLabel` and post a short note saying so. `start()`
+  then dispatches a fresh agent — new acpx session, new clone, fresh
+  per-issue budgets (`maxRestarts`, `maxInfraRetries`, `maxTimeouts`,
+  `maxCIFixes`, `maxIssueUpdates`). The `loop/code-feedback`-style budgets
+  that intentionally survive across `OutputLabel` re-entries
+  (`prFeedbackAttemptsKey`, `conflictFixAttemptsKey`) are NOT reset, since
+  they describe iterating on a PR rather than re-running the prompt. No
+  other label edit is required; you do not need to also flip the loop label
+  back yourself (issue #515).
 - **Supervisor** — the human on the receiving end of `NeedSupervisor`. Not a
   role configured in AgentLoop, just the operator notified via
   `supervisorNotifyURLs` when an issue needs attention.
@@ -430,6 +443,11 @@ The restart is bounded by:
 - The per-issue rate-limit (10 starts/hour) — every restart counts as a start, so a flapping agent
   cannot loop forever within an hour.
 - The watchdog (`timeout`) — a session that never finishes is still killed and escalated.
+- **Same-crash-signature streak** (default 2) — when two consecutive crashes hash to the same
+  normalised stderr/error signature, agentloop stops resuming and escalates with a tailored
+  "agent crashed N times in a row with the same error" note. This caps how fast `maxRestarts` can be
+  burned by a deterministic crash and gives the supervisor the real crash trace instead of just the
+  cap-reached message (issue #515).
 
 A clean failure (the agent emitted an error message, or finished with a non-success stopReason) is
 **not** a crash: relaunching against the same session would just hit the same error, so those still

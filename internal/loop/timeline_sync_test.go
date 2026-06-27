@@ -39,7 +39,7 @@ func TestSyncTimelineSectionUpsertsBlock(t *testing.T) {
 	if !strings.Contains(body, "<details>") || !strings.Contains(body, "<summary>") {
 		t.Errorf("timeline block should be a collapsed <details>, got:\n%s", body)
 	}
-	if !strings.Contains(body, "🧑 decision") {
+	if !strings.Contains(body, "💤 waiting for human") {
 		t.Errorf("expected the plan-done → code WaitForDecision row, got:\n%s", body)
 	}
 }
