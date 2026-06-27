@@ -266,6 +266,12 @@ type Prompt struct {
 	// resolve conflicts before escalating to NeedSupervisor. Only
 	// consulted when AutoMergeLabel is set. Defaults to
 	// DefaultMaxConflictFixes. Zero disables conflict-fix retry entirely.
+	//
+	// The budget is counted per conflict streak, not over the lifetime of
+	// the PR: as soon as the loop observes the PR as MergeableYes the
+	// counter is cleared, so a later base-branch advance that creates a
+	// fresh conflict gets its own MaxConflictFixes attempts instead of
+	// inheriting the count of the previous conflict (issue #524).
 	MaxConflictFixes int
 
 	// MergeFixConcurrency caps how many post-PR healing relaunches

@@ -2163,6 +2163,12 @@ func (r *Runner) handleCIGateMergeability(ctx context.Context, p *config.Prompt,
 		return true, r.relaunchForConflictFix(ctx, p, issue, pr, detail.Base)
 	case tracker.MergeableYes:
 		_ = st.Delete(unknownMergeabilityCountKey)
+		// The PR has reached a mergeable state, so any previous conflict has
+		// been resolved successfully. Clear the conflict-fix budget so a
+		// future base-branch advance that creates a fresh conflict gets its
+		// own MaxConflictFixes attempts instead of inheriting the lifetime
+		// count from the previous conflict (issue #524).
+		_ = st.Delete(conflictFixAttemptsKey)
 		return false, nil
 	default:
 		// Unrecognised / empty mergeability: do nothing, fall through.

@@ -69,7 +69,11 @@ const ciPendingSinceKey = "ci-pending-since"
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each
 // failure mode has its own bounded budget. Intentionally NOT reset by
-// cleanup so the budget accumulates across OutputLabel re-entries.
+// cleanup so the budget accumulates across OutputLabel re-entries — but
+// it IS reset whenever pollAutoMerge / pollCIGate observes the PR as
+// MergeableYes, because reaching mergeable again proves the previous
+// conflict was actually resolved and a new conflict from a later base
+// advance deserves its own fresh budget (issue #524).
 const conflictFixAttemptsKey = "conflict-fix-attempts"
 
 // mergeFixActiveKey is the per-issue meta marker recording that the

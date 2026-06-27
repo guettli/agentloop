@@ -186,6 +186,37 @@ func TestAutoMergeReviewModeSetsWaitingForReview(t *testing.T) {
 	}
 }
 
+// TestAutoMergeMergeableYesResetsConflictFixBudget: when pollAutoMerge
+// observes a PR as MergeableYes, any previously-burned conflict-fix attempts
+// are cleared so the next conflict caused by a later base-branch advance gets
+// its own fresh MaxConflictFixes budget instead of inheriting the lifetime
+// count of the previous conflict (issue #524). Without this reset a PR that
+// merges through several base advances exhausts the budget and is escalated
+// to NeedSupervisor even though each individual conflict was resolved.
+func TestAutoMergeMergeableYesResetsConflictFixBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	// Two prior conflict-fix attempts (out of the default 3) have already
+	// been burned by an earlier base-advance conflict; the agent resolved
+	// that conflict, the PR is mergeable again, and a later base advance
+	// must NOT find this counter sitting at 2.
+	if err := r.store(1).Set(conflictFixAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); ok && v != "" && v != "0" {
+		t.Fatalf("conflictFixAttempts should be cleared on MergeableYes, got %q", v)
+	}
+}
+
 // TestAutoMergeReviewModeClearsWaitingWhenCIBreaks: a stale
 // waiting-for-review label is removed as soon as the loop re-engages to heal
 // a failing CI on a done PR.
