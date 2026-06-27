@@ -15,6 +15,7 @@ import (
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -99,6 +100,11 @@ func newDaemonCmd() *cobra.Command {
 			// observe the same numbers.
 			reg := metrics.NewRegistry()
 
+			// One rate-limit tracker per process, shared the same way so
+			// every loop reports into it and the Web UI banner + per-loop
+			// detail observe a single coherent snapshot (issue #511).
+			rateLimits := ratelimits.New()
+
 			ctx := cmd.Context()
 
 			// CI viewer backend. The daemon no longer accepts OTLP itself —
@@ -174,6 +180,7 @@ func newDaemonCmd() *cobra.Command {
 				OnWebhookDirty:       markDirty,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
+				RateLimits:           rateLimits,
 				OTelStore:            otelStore,
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
@@ -236,6 +243,7 @@ func newDaemonCmd() *cobra.Command {
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
+				RateLimits:   rateLimits,
 				Mirrors:      mirrors,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)

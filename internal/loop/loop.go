@@ -30,6 +30,7 @@ import (
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
+	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -160,6 +161,36 @@ type Runner struct {
 	// rate-limit response. nil disables the hook — production code leaves
 	// it unset; tests inject one to assert the rate-limit branch fired.
 	OnForgeRateLimit func(promptName string, issue int, op string, resetAt time.Time)
+
+	// RateLimits, when non-nil, receives one entry per observed forge
+	// rate-limit hit so the Web UI can render a global banner and a
+	// per-loop detail without going through the forge (issue #511). The
+	// daemon shares one tracker across every loop so the banner sees a
+	// single coherent snapshot; tests usually leave it unset.
+	RateLimits RateLimitReporter
+}
+
+// RateLimitReporter is the subset of *ratelimits.Tracker the loop runner
+// uses to publish observed forge throttles. It is kept as an interface so
+// the loop package does not have to import ratelimits at all when the
+// daemon does not wire it (tests, `agentloop serve`).
+type RateLimitReporter interface {
+	Note(state ratelimits.State)
+}
+
+// toRateLimitsKind maps the tracker package's RateLimitKind into the
+// ratelimits package's Kind alias. The two enums are kept identical in
+// values so the conversion is a string copy; the wrapper exists so the
+// loop package isolates ratelimits from tracker.
+func toRateLimitsKind(k tracker.RateLimitKind) ratelimits.Kind {
+	switch k {
+	case tracker.RateLimitPrimary:
+		return ratelimits.KindPrimary
+	case tracker.RateLimitSecondary:
+		return ratelimits.KindSecondary
+	default:
+		return ratelimits.KindUnknown
+	}
 }
 
 // dispatcher returns r.Dispatcher. It panics if no dispatcher was wired so
@@ -567,8 +598,8 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 	for _, l := range managed {
 		issues, err := r.Tracker.ListIssuesByLabel(ctx, l, false)
 		if err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit("multi-loop", 0, fmt.Sprintf("list %q", l), reset)
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("multi-loop", 0, fmt.Sprintf("list %q", l), reset, kind)
 				// Re-scanning labels under rate-limit is pointless; abort
 				// the whole scan and let the next tick try again.
 				return nil
@@ -1957,8 +1988,8 @@ func (r *Runner) cleanup(n int) {
 func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.CIGateLabel, false)
 	if err != nil {
-		if limited, reset := tracker.IsRateLimit(err); limited {
-			r.noteForgeRateLimit(p.Name, 0, "list issues", reset)
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list issues", reset, kind)
 			return nil
 		}
 		return err
@@ -1972,8 +2003,8 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 			continue
 		}
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit(p.Name, issue.Number, "CI-gate poll", reset)
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "CI-gate poll", reset, kind)
 				// Surface the wait inside the agentloop summary block so the
 				// issue owner can tell that progress is paused on a quota
 				// wait rather than a silent failure (issue #486).
@@ -3401,9 +3432,13 @@ func (r *Runner) now() time.Time {
 // agentloop summary block can render a "waiting on rate limit" indicator on
 // the next refresh (issue #486).
 //
-// The hook is also used by tests to assert the rate-limit branch fired without
-// touching log output.
-func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time) {
+// When r.RateLimits is wired, the hit is also published to the daemon-wide
+// in-memory tracker so the Web UI banner + per-loop detail render without
+// requiring any forge write (issue #511).
+//
+// The OnForgeRateLimit hook is used by tests to assert the rate-limit branch
+// fired without touching log output.
+func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time, kind tracker.RateLimitKind) {
 	r.stats.forgeRateLimited++
 	if r.OnForgeRateLimit != nil {
 		r.OnForgeRateLimit(promptName, issue, op, resetAt)
@@ -3412,6 +3447,15 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 		if err := r.store(issue).Set(forgeRateLimitUntilKey, resetAt.UTC().Format(time.RFC3339)); err != nil {
 			log.Printf("loop %s: issue %d: record forge rate-limit reset: %v", r.Loop.Name, issue, err)
 		}
+	}
+	if r.RateLimits != nil {
+		r.RateLimits.Note(ratelimits.State{
+			Loop:         r.Loop.Name,
+			Repo:         r.Loop.Config.RepoURL,
+			Kind:         toRateLimitsKind(kind),
+			LimitedUntil: resetAt,
+			ObservedAt:   r.now(),
+		})
 	}
 	var when string
 	if resetAt.IsZero() {

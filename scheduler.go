@@ -18,6 +18,7 @@ import (
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
+	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -106,6 +107,13 @@ type schedulerOpts struct {
 	// recording — the `agentloop scheduler` mode leaves this unset because it
 	// does not serve HTTP.
 	Metrics *metrics.Registry
+
+	// RateLimits is the shared in-memory tracker each Runner publishes
+	// observed forge rate-limit hits into, so the Web UI banner (issue
+	// #511) reflects the current daemon-wide throttle state. nil disables
+	// publishing — the standalone `agentloop scheduler` mode leaves it
+	// unset because there is no Web UI in that process.
+	RateLimits *ratelimits.Tracker
 
 	// Mirrors owns the per-loop forgemirror.Mirror + Reconciler for the daemon's
 	// lifetime. When set, runLoopWithDispatcher fetches the loop's Tracker from
@@ -261,7 +269,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		wg.Add(1)
 		go func(configDir string, loopHints map[int]bool) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.Mirrors, loopHints); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHints); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
@@ -276,8 +284,10 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 
 // runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
 // produced by the supplied factory. The shared metrics registry (nil-tolerant)
-// receives the loop's per-tick counters so /metrics can expose them.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, mirrors *mirrorRegistry, hints map[int]bool) error {
+// receives the loop's per-tick counters so /metrics can expose them. The
+// shared rate-limit tracker (also nil-tolerant) receives any forge 403s the
+// runner observes so the Web UI banner reflects them (issue #511).
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints map[int]bool) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -324,6 +334,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		HelperCmd:      helperCmd(),
 		Dispatcher:     dispatcher,
 		Metrics:        reg,
+		RateLimits:     rateLimits,
 		PriorityIssues: hints,
 	}
 	return r.Run(ctx)

@@ -47,6 +47,11 @@ const (
 	// instant a comment is posted through the UI so open tabs can show a
 	// "picked up" badge without waiting for the next poll (issue #448).
 	EventFeedback EventName = "feedback-received"
+	// EventRateLimits carries an apiv1.RateLimitsView payload — emitted
+	// whenever the daemon's set of active forge rate-limit cooldowns
+	// changes so the SPA's global banner appears (and clears) within one
+	// poll interval (issue #511).
+	EventRateLimits EventName = "rate-limits"
 )
 
 // Event is one broker-side SSE event ready to be framed onto the wire.
@@ -147,10 +152,22 @@ type Poller struct {
 	Now      func() time.Time
 	Interval time.Duration
 
-	lastDashboard []byte
-	lastLock      []byte
-	lastIssues    map[string][]byte
-	lastRuns      map[string][]byte
+	// RateLimits, when non-nil, is polled alongside Data so the SPA's
+	// global rate-limit banner appears (and clears) within one poll
+	// interval of the daemon noting a 403 (issue #511).
+	RateLimits RateLimitsSnapshotter
+
+	lastDashboard  []byte
+	lastLock       []byte
+	lastIssues     map[string][]byte
+	lastRuns       map[string][]byte
+	lastRateLimits []byte
+}
+
+// RateLimitsSnapshotter is the read-only subset of *ratelimits.Tracker the
+// Poller depends on; tests can fake it without depending on the package.
+type RateLimitsSnapshotter interface {
+	View(now time.Time) apiv1.RateLimitsView
 }
 
 // Run blocks until ctx is cancelled, polling the data layer every Interval
@@ -194,6 +211,31 @@ func (p *Poller) tick() {
 	p.tickDashboard(now)
 	p.tickLock()
 	p.tickIssuesAndRuns(now)
+	p.tickRateLimits(now)
+}
+
+// tickRateLimits emits a "rate-limits" event whenever the daemon's set of
+// active forge rate-limit cooldowns changes its rendered JSON. Returning an
+// empty `active` list when no loop is throttled (vs. silently swallowing
+// the event) lets the SPA hide the banner the moment the last cooldown
+// clears.
+func (p *Poller) tickRateLimits(now time.Time) {
+	if p.RateLimits == nil {
+		return
+	}
+	v := p.RateLimits.View(now)
+	if v.Active == nil {
+		v.Active = []apiv1.RateLimitEntry{}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	if bytes.Equal(b, p.lastRateLimits) {
+		return
+	}
+	p.lastRateLimits = b
+	p.Broker.publishRaw(EventRateLimits, b)
 }
 
 // tickDashboard rebuilds the DashboardView, emits a "dashboard" event when
