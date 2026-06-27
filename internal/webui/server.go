@@ -242,6 +242,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /{$}", s.handleSPAIndex)
 		s.mux.Handle("GET /assets/", fileServer)
 		s.mux.HandleFunc("GET /loops/{loop}", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /loops/{loop}/tokens", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /issues/{loop}/{number}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
