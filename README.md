@@ -1451,12 +1451,13 @@ and the `/metrics` exposition.
 agentloop serve --addr 127.0.0.1:8080 --rp-id localhost
 ```
 
-### Single-page app (`AGENTLOOP_SPA=on`)
+### Single-page app
 
 A Svelte single-page app is embedded in the binary and served from `/` (with
-content-hashed assets at `/assets/*`) when `AGENTLOOP_SPA=on` is set on
-`agentloop serve` or `agentloop daemon`. It is gated behind the flag for one
-release of soak; with the flag unset the server keeps its API-only surface.
+content-hashed assets at `/assets/*`) by `agentloop serve` and
+`agentloop daemon` whenever a bundle is embedded. No flag or env var gates
+it any more (issue #477); a developer `go build` without first running the
+Vite build leaves `/` unrouted and logs a warning at startup.
 
 The app gives a dashboard (loop health, live over the SSE stream), a per-loop
 issue list, and an issue detail page where common transitions (move to a

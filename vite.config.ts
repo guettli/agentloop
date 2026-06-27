@@ -6,7 +6,8 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 // Bundler-only: no SvelteKit, no SSR. The output is written into the Go
 // package internal/webui/spa/dist so it can be `//go:embed`-ed there (Go embed
 // cannot reach across directories with "..", so the bundle lives with its
-// embed). It is served from `/` gated behind AGENTLOOP_SPA=on for one release.
+// embed). The daemon serves it from `/` whenever a bundle is embedded; see
+// issue #477 for the removal of the original AGENTLOOP_SPA=on soak gate.
 // `base: "/"` keeps the hashed asset references absolute so they resolve at
 // /assets/* regardless of the hash route the browser is on.
 export default defineConfig({
