@@ -3,8 +3,8 @@
 // dist/ subdirectory and committed, so a plain `go build` ships a working UI
 // without a Node toolchain on the build host.
 //
-// The daemon mounts this behind AGENTLOOP_SPA=on for one release of soak; see
-// internal/webui.Server.routes.
+// The daemon mounts this from internal/webui.Server.routes whenever a bundle
+// is embedded; the original AGENTLOOP_SPA=on soak gate was removed in #477.
 package spa
 
 import (
