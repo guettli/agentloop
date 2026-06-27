@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { route, links } from "./lib/router";
+  import { route, links, navigate } from "./lib/router";
   import { meState, refreshMe, forgeConnected } from "./lib/state.svelte";
   import { api } from "./lib/api/client";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
@@ -20,11 +20,31 @@
     return () => window.removeEventListener("open-forge-connect", open);
   });
 
+  // Intercept same-origin anchor clicks so clean URLs don't trigger a full page
+  // reload. Modifier-click, target=_blank, and external links are left alone.
+  function onWindowClick(e: MouseEvent) {
+    if (e.defaultPrevented) return;
+    if (e.button !== 0) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = (e.target as Element | null)?.closest("a");
+    if (!a) return;
+    if (a.target && a.target !== "_self") return;
+    if (a.hasAttribute("download")) return;
+    const href = a.getAttribute("href");
+    if (!href || href.startsWith("#")) return;
+    const url = new URL(a.href);
+    if (url.origin !== location.origin) return;
+    e.preventDefault();
+    navigate(url.pathname + url.search + url.hash);
+  }
+
   async function logout() {
     await api.logout();
     location.reload();
   }
 </script>
+
+<svelte:window onclick={onWindowClick} />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>

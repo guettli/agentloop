@@ -2,12 +2,17 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 
+	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/tracker"
 )
 
 // adoptWorkers re-attaches to worker agent runs the dispatcher knows about
@@ -54,5 +59,100 @@ func (r *Runner) adoptWorkers(ctx context.Context) error {
 				n, info.Match)
 		}
 	}
+	return nil
+}
+
+// adoptManualRestart routes issues whose NeedSupervisor label was cleared by
+// a human back to the matching InputLabel so start() picks them up fresh on
+// the next tick. fail() preserves the issue's loop/* label alongside
+// SupervisorLabel (see withExtraLabel) so the supervisor sees which step
+// broke; removing NeedSupervisor alone therefore leaves the issue in
+// InProcessLabel. finish() would then re-process the stale failed run (no
+// lock present) and re-escalate within the same tick — which is exactly the
+// "restart did not work" symptom from issue #515.
+//
+// The pass identifies a manual-restart candidate by three conditions:
+//   - the issue carries one of this loop's InProcessLabels;
+//   - no live per-issue lock is present (otherwise an agent is still running);
+//   - the per-issue meta carries manualRestartPendingKey (written by fail()
+//     when the previous escalation happened, so we know this is a
+//     post-escalation state rather than e.g. a tampered label).
+//
+// For each candidate it drops the InProcessLabel, restores the matching
+// prompt's InputLabel, and consumes the marker. Per-issue budgets and
+// session state were already reset by cleanup() inside fail(), so start()
+// dispatches a genuinely fresh run.
+func (r *Runner) adoptManualRestart(ctx context.Context) error {
+	byInProcess := map[string]*config.Prompt{}
+	for _, p := range r.Loop.Prompts {
+		byInProcess[p.InProcessLabel] = p
+	}
+	seen := map[int]bool{}
+	var errs []error
+	for label, prompt := range byInProcess {
+		issues, err := r.Tracker.ListIssuesByLabel(ctx, label, false)
+		if err != nil {
+			if limited, reset := tracker.IsRateLimit(err); limited {
+				r.noteForgeRateLimit("manual-restart", 0, fmt.Sprintf("list %q", label), reset)
+				return nil
+			}
+			errs = append(errs, fmt.Errorf("list %q: %w", label, err))
+			continue
+		}
+		for _, issue := range issues {
+			if seen[issue.Number] {
+				continue
+			}
+			seen[issue.Number] = true
+			if err := r.adoptManualRestartOne(ctx, prompt, issue); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// A still-escalated issue is not a manual-restart candidate; the
+	// supervisor has not signalled "retry" yet.
+	if hasLabel(issue, SupervisorLabel) {
+		return nil
+	}
+	// A live lock means an agent is still running for this issue. Leave it
+	// to finish()/watchdog/reconcile.
+	if _, live, err := r.isHeldLive(r.lockPath(issue.Number)); err != nil {
+		return err
+	} else if live {
+		return nil
+	}
+	st := r.store(issue.Number)
+	_, pending, err := st.Get(manualRestartPendingKey)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return nil
+	}
+	// Restore the matching InputLabel and drop the InProcessLabel: this is
+	// the same shape as handleInfraFailure's re-route to InputLabel, so
+	// start() picks it up on the next tick (its OpenOnly + concurrency
+	// gates still apply). The clone and per-issue budgets were already
+	// cleared by cleanup() inside the prior fail(), so start() dispatches a
+	// genuinely fresh run.
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	if err := st.Delete(manualRestartPendingKey); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: `NeedSupervisor` was cleared; restoring `%s` so a fresh agent run is dispatched on the next tick.",
+		p.InputLabel)
+	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+		return err
+	}
+	log.Printf("manual-restart: issue %d: restored %s after %s was cleared",
+		issue.Number, p.InputLabel, SupervisorLabel)
+	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
