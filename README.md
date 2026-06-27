@@ -177,7 +177,11 @@ loop/REPO-NAME/prompts/some-name.md:
   auto-merge fires (`squash`, `merge` or `rebase`).
 - `maxConflictFixes` (front-matter, integer, default `3`) caps how many times the same acpx
   session may be resumed to merge the base branch into the PR branch and resolve a conflict
-  before the issue is escalated to `NeedSupervisor`. Only consulted when `autoMergeLabel` is set.
+  before the issue is escalated to `NeedSupervisor`. The budget is counted **per conflict
+  streak**, not over the lifetime of the PR: as soon as agentloop observes the PR as
+  mergeable again (the previous conflict was resolved successfully) the counter resets, so
+  a later base-branch advance that creates a fresh conflict gets its own `maxConflictFixes`
+  attempts. Only consulted when `autoMergeLabel` is set.
 - `mergeFixConcurrency` (front-matter, integer, default `1`) caps how many post-PR healing
   relaunches (conflict-fix and CI-fix resumes that move an `OutputLabel`/`CIGateLabel` issue
   back to `InProcessLabel`) may run concurrently. Counted independently from `concurrency`
@@ -630,7 +634,11 @@ The `autoMergeLabel` is intentionally **non-namespaced** (it lives outside
 state-machine transition until the PR is merged. The matching budget
 counter (`maxConflictFixes`) is tracked alongside `maxCIFixes` and
 `maxRestarts` — each failure mode has its own bounded retries and they do
-not deplete each other.
+not deplete each other. The conflict-fix counter is also reset every
+time the PR is observed as mergeable, so a PR that needs to merge
+through several base-branch advances gets a fresh `maxConflictFixes`
+budget for each independent conflict instead of exhausting one lifetime
+cap and being stranded at `NeedSupervisor`.
 
 Post-PR healing relaunches run on a **dedicated merge-fix lane** capped by
 `mergeFixConcurrency` (default 1), counted independently from the coding
