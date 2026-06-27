@@ -21,6 +21,8 @@ export type FeedbackReceived = Schemas["FeedbackReceived"];
 export type TokenStatsView = Schemas["TokenStatsView"];
 export type TokenIssueRow = Schemas["TokenIssueRow"];
 export type TokenDayBucket = Schemas["TokenDayBucket"];
+export type RateLimitsView = Schemas["RateLimitsView"];
+export type RateLimitEntry = Schemas["RateLimitEntry"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
@@ -89,6 +91,8 @@ export const api = {
       `/api/v1/loops/${encodeURIComponent(loop)}/stats/tokens${qs ? `?${qs}` : ""}`,
     );
   },
+
+  listRateLimits: () => request<RateLimitsView>("GET", "/api/v1/rate-limits"),
 
   transition: (loop: string, n: number, to: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/transition`, { to }),

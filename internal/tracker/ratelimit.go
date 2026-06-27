@@ -12,6 +12,25 @@ import (
 	gogithub "github.com/google/go-github/v82/github"
 )
 
+// RateLimitKind classifies a forge rate-limit hit. The Web UI surfaces it so
+// an operator can tell a long primary-quota wait apart from a short
+// secondary / anti-abuse cooldown (issue #511).
+type RateLimitKind string
+
+const (
+	// RateLimitPrimary is GitHub's per-token hourly quota (X-RateLimit-Reset
+	// in the response). On exhaustion it surfaces as a 403 with a typed
+	// *RateLimitError from go-github.
+	RateLimitPrimary RateLimitKind = "primary"
+	// RateLimitSecondary is GitHub's anti-abuse / burst throttle, surfaced
+	// as a 403 with a typed *AbuseRateLimitError carrying Retry-After.
+	RateLimitSecondary RateLimitKind = "secondary"
+	// RateLimitUnknown is the fallback for backends whose plain-text errors
+	// do not let us distinguish primary from secondary (Gitea/Forgejo,
+	// GitLab) — the Web UI still shows the cooldown but as kind "unknown".
+	RateLimitUnknown RateLimitKind = "unknown"
+)
+
 // httpRateLimitError carries a forge response that callers should treat as a
 // rate-limit hit. It is what the per-backend single-branch helpers raise when
 // the forge returns 403 (rate exhausted) or 429 (too many requests) so the
@@ -21,6 +40,7 @@ type httpRateLimitError struct {
 	statusCode int
 	resource   string
 	resetAt    time.Time
+	kind       RateLimitKind
 }
 
 func (e *httpRateLimitError) Error() string {
@@ -33,11 +53,15 @@ func (e *httpRateLimitError) Error() string {
 
 // newHTTPRateLimitError builds an httpRateLimitError from a forge response,
 // honouring X-RateLimit-Reset (epoch) and Retry-After (seconds) when present.
+// A reset hint on X-RateLimit-Reset is classified as a primary 5k/h quota
+// hit; a Retry-After-only response (the secondary anti-abuse signal) is
+// classified accordingly so the UI can label it as such (issue #511).
 func newHTTPRateLimitError(resp *http.Response, resource string) error {
-	e := &httpRateLimitError{statusCode: resp.StatusCode, resource: resource}
+	e := &httpRateLimitError{statusCode: resp.StatusCode, resource: resource, kind: RateLimitUnknown}
 	if v := resp.Header.Get("X-RateLimit-Reset"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			e.resetAt = time.Unix(n, 0)
+			e.kind = RateLimitPrimary
 			return e
 		}
 	}
@@ -45,12 +69,14 @@ func newHTTPRateLimitError(resp *http.Response, resource string) error {
 		// GitLab-style (RFC 7240): seconds-until-reset.
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			e.resetAt = time.Now().Add(time.Duration(n) * time.Second)
+			e.kind = RateLimitPrimary
 			return e
 		}
 	}
 	if v := resp.Header.Get("Retry-After"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			e.resetAt = time.Now().Add(time.Duration(n) * time.Second)
+			e.kind = RateLimitSecondary
 		}
 	}
 	return e
@@ -68,30 +94,46 @@ func newHTTPRateLimitError(resp *http.Response, resource string) error {
 //     library do not wrap responses in typed errors; we match on the canonical
 //     "rate limit" / "too many requests" / "429" strings and parse a
 //     "[rate reset in Ns]" hint when present.
+//
+// See IsRateLimitDetail for the same detection plus a Kind classification
+// (primary/secondary/unknown) used by the Web UI banner (issue #511).
 func IsRateLimit(err error) (bool, time.Time) {
+	ok, at, _ := IsRateLimitDetail(err)
+	return ok, at
+}
+
+// IsRateLimitDetail is IsRateLimit plus a Kind classification for the Web UI
+// rate-limit indicator (issue #511): primary (5k/h quota), secondary
+// (anti-abuse burst throttle) or unknown when the backend's error shape does
+// not let us tell them apart.
+func IsRateLimitDetail(err error) (bool, time.Time, RateLimitKind) {
 	if err == nil {
-		return false, time.Time{}
+		return false, time.Time{}, ""
 	}
 	var hrl *httpRateLimitError
 	if errors.As(err, &hrl) {
-		return true, hrl.resetAt
+		kind := hrl.kind
+		if kind == "" {
+			kind = RateLimitUnknown
+		}
+		return true, hrl.resetAt, kind
 	}
 	var rle *gogithub.RateLimitError
 	if errors.As(err, &rle) {
-		return true, rle.Rate.Reset.Time
+		return true, rle.Rate.Reset.Time, RateLimitPrimary
 	}
 	var arle *gogithub.AbuseRateLimitError
 	if errors.As(err, &arle) {
 		if arle.RetryAfter != nil {
-			return true, time.Now().Add(*arle.RetryAfter)
+			return true, time.Now().Add(*arle.RetryAfter), RateLimitSecondary
 		}
-		return true, time.Time{}
+		return true, time.Time{}, RateLimitSecondary
 	}
 	msg := strings.ToLower(err.Error())
 	if !isRateLimitMessage(msg) {
-		return false, time.Time{}
+		return false, time.Time{}, ""
 	}
-	return true, parseResetIn(msg)
+	return true, parseResetIn(msg), RateLimitUnknown
 }
 
 func isRateLimitMessage(msg string) bool {

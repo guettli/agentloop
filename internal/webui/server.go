@@ -16,7 +16,9 @@ import (
 	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/webhook"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -83,6 +85,13 @@ type Config struct {
 	// Metrics is the shared in-memory metrics registry the daemon's tick
 	// worker feeds. nil disables /metrics (the endpoint returns 503).
 	Metrics *metrics.Registry
+
+	// RateLimits is the daemon-wide in-memory tracker of active forge
+	// rate-limit cooldowns (issue #511). The Web UI serves it via
+	// GET /api/v1/rate-limits and emits SSE `rate-limits` events when the
+	// snapshot changes. nil leaves the endpoint returning an empty list and
+	// no SSE updates — equivalent to a healthy/never-throttled daemon.
+	RateLimits *ratelimits.Tracker
 
 	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
 	// nil disables the viewer routes — requests then 404. OTLP ingestion is
@@ -172,11 +181,48 @@ func (s *Server) Broker() *Broker { return s.broker }
 // has change events to emit without requiring per-state hooks in the data
 // layer (the "first cut" described in #259).
 func (s *Server) RunEventPoller(ctx context.Context) {
-	(&Poller{
+	p := &Poller{
 		Data:   s.cfg.Data,
 		Broker: s.broker,
 		Now:    s.now,
-	}).Run(ctx)
+	}
+	if s.cfg.RateLimits != nil {
+		p.RateLimits = rateLimitsAdapter{tracker: s.cfg.RateLimits, mapper: s.rateLimitsView}
+	}
+	p.Run(ctx)
+}
+
+// rateLimitsAdapter bridges *ratelimits.Tracker into the Poller's
+// RateLimitsSnapshotter interface, going through the same View helper that
+// serves GET /api/v1/rate-limits so both surfaces stay in sync.
+type rateLimitsAdapter struct {
+	tracker *ratelimits.Tracker
+	mapper  func(now time.Time) apiv1.RateLimitsView
+}
+
+func (a rateLimitsAdapter) View(now time.Time) apiv1.RateLimitsView {
+	return a.mapper(now)
+}
+
+// rateLimitsView renders the daemon's rate-limit snapshot in the same shape
+// the API exposes. Lives on Server (not apiHandler) so the Poller can call
+// it without owning an apiHandler instance.
+func (s *Server) rateLimitsView(now time.Time) apiv1.RateLimitsView {
+	if s.cfg.RateLimits == nil {
+		return apiv1.RateLimitsView{Active: []apiv1.RateLimitEntry{}}
+	}
+	entries := s.cfg.RateLimits.Active(now)
+	out := apiv1.RateLimitsView{Active: make([]apiv1.RateLimitEntry, 0, len(entries))}
+	for _, st := range entries {
+		out.Active = append(out.Active, apiv1.RateLimitEntry{
+			Loop:         st.Loop,
+			Repo:         st.Repo,
+			Kind:         apiv1.RateLimitEntryKind(st.Kind),
+			LimitedUntil: st.LimitedUntil,
+			ObservedAt:   st.ObservedAt,
+		})
+	}
+	return out
 }
 
 // SetClock overrides time.Now for tests.

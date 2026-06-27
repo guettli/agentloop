@@ -325,6 +325,35 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/rate-limits:
+    get:
+      operationId: listRateLimits
+      tags: [ratelimits]
+      summary: Active forge rate-limit cooldowns observed by the daemon.
+      description: |
+        Returns every (loop, repo) pair currently waiting on a forge
+        rate-limit cooldown, served from in-memory daemon state so it works
+        while the forge is unreachable. The SPA renders a global banner
+        whenever the list is non-empty and a per-loop detail in the loop
+        view.
+
+        Entries expire once `limitedUntil` passes; an empty list means no
+        loop is currently throttled. Backends that surface only plain-text
+        errors (Gitea/Forgejo/GitLab) classify as `kind: "unknown"` — the
+        cooldown is still visible, just without a primary/secondary label.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Snapshot of currently-active rate-limit cooldowns.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RateLimitsView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/events:
     get:
       operationId: getEvents
@@ -1294,6 +1323,55 @@ components:
         match:
           type: string
 
+    RateLimitsView:
+      type: object
+      description: |
+        Snapshot of every forge rate-limit cooldown the daemon is currently
+        observing. The `active` array is empty when no loop is throttled.
+      additionalProperties: false
+      required: [active]
+      properties:
+        active:
+          type: array
+          items:
+            $ref: "#/components/schemas/RateLimitEntry"
+
+    RateLimitEntry:
+      type: object
+      description: One active (loop, repo, kind) forge rate-limit cooldown.
+      additionalProperties: false
+      required: [loop, repo, kind, limitedUntil, observedAt]
+      properties:
+        loop:
+          type: string
+          description: Loop name (matches `LoopView.name`).
+        repo:
+          type: string
+          description: The loop's configured `repoURL`.
+        kind:
+          type: string
+          enum: [primary, secondary, unknown]
+          description: |
+            `primary` is the per-token hourly forge quota (e.g. GitHub
+            5000/h); `secondary` is GitHub's anti-abuse / burst throttle;
+            `unknown` is the fallback when the backend's error shape does
+            not let us distinguish them.
+        limitedUntil:
+          type: string
+          format: date-time
+          description: |
+            Moment the forge says the cooldown lifts (parsed from
+            `X-RateLimit-Reset` / `Retry-After`). May be the zero time when
+            the forge did not surface a reset hint — the SPA treats that as
+            "wait the next tick".
+        observedAt:
+          type: string
+          format: date-time
+          description: |
+            When the daemon last observed a 403 for this entry. Lets the UI
+            tell a freshly-fired limit from a stale one being held on by an
+            aggressive `Retry-After`.
+
     SummaryView:
       type: object
       description: |
@@ -1704,6 +1782,7 @@ components:
             - run
             - lock
             - feedback-received
+            - rate-limits
           description: Discriminator matching the SSE `event:` field.
         data:
           oneOf:
@@ -1712,6 +1791,7 @@ components:
             - $ref: "#/components/schemas/RunView"
             - $ref: "#/components/schemas/GlobalLockView"
             - $ref: "#/components/schemas/FeedbackReceived"
+            - $ref: "#/components/schemas/RateLimitsView"
 
     FeedbackReceived:
       type: object

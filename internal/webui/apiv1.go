@@ -297,6 +297,15 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 	_, _ = w.Write(b)
 }
 
+// ListRateLimits returns the snapshot of currently-active forge rate-limit
+// cooldowns the daemon is tracking (issue #511). Served from daemon memory
+// so it keeps working while the forge is unreachable — that is the whole
+// point of the indicator. An unwired tracker returns an empty list rather
+// than 503 so the SPA's banner can always render off this endpoint.
+func (h *apiHandler) ListRateLimits(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.s.rateLimitsView(h.s.now()))
+}
+
 // GetGlobalLock returns the state of the global agentloop.lock file.
 func (h *apiHandler) GetGlobalLock(w http.ResponseWriter, _ *http.Request) {
 	gl, err := h.s.cfg.Data.GlobalLock()

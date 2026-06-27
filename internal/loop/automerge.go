@@ -47,8 +47,8 @@ import (
 func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.OutputLabel, false)
 	if err != nil {
-		if limited, reset := tracker.IsRateLimit(err); limited {
-			r.noteForgeRateLimit(p.Name, 0, "list issues", reset)
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list issues", reset, kind)
 			return nil
 		}
 		return err
@@ -59,8 +59,8 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 			continue
 		}
 		if err := r.pollAutoMergeOne(ctx, p, issue); err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit(p.Name, issue.Number, "auto-merge poll", reset)
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "auto-merge poll", reset, kind)
 				// Surface the wait inside the agentloop summary block so the
 				// issue owner can tell that progress is paused on a quota
 				// wait rather than a silent failure (issue #486).

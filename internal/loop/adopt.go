@@ -92,8 +92,8 @@ func (r *Runner) adoptManualRestart(ctx context.Context) error {
 	for label, prompt := range byInProcess {
 		issues, err := r.Tracker.ListIssuesByLabel(ctx, label, false)
 		if err != nil {
-			if limited, reset := tracker.IsRateLimit(err); limited {
-				r.noteForgeRateLimit("manual-restart", 0, fmt.Sprintf("list %q", label), reset)
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("manual-restart", 0, fmt.Sprintf("list %q", label), reset, kind)
 				return nil
 			}
 			errs = append(errs, fmt.Errorf("list %q: %w", label, err))

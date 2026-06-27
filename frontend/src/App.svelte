@@ -1,8 +1,14 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { route, links, navigate } from "./lib/router";
   import { meState, refreshMe, forgeConnected } from "./lib/state.svelte";
+  import {
+    refreshRateLimits,
+    startRateLimitsSubscription,
+  } from "./lib/rateLimits.svelte";
   import { api } from "./lib/api/client";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
+  import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
@@ -12,6 +18,14 @@
   let showConnect = $state(false);
 
   refreshMe();
+
+  // The forge rate-limit banner is daemon-wide, so it lives in the shell —
+  // every authenticated view sees it. The SSE subscription stays open for
+  // the app's lifetime; the initial refresh seeds the snapshot.
+  onMount(() => {
+    refreshRateLimits();
+    return startRateLimitsSubscription();
+  });
 
   // Action views (IssueDetail) ask the shell to open the connect modal when the
   // user tries to act without a connected forge identity.
@@ -46,6 +60,8 @@
 </script>
 
 <svelte:window onclick={onWindowClick} />
+
+<RateLimitBanner />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>
