@@ -137,7 +137,11 @@ loop/REPO-NAME/prompts/some-name.md:
 - `maxRestarts` (front-matter, integer) caps how many times a crashed acpx process may be
   relaunched against the same acpx session before the issue is escalated to `NeedSupervisor`.
   Defaults to `3`; set to `0` to disable restart entirely (a crash escalates immediately). See
-  "Locking and crash recovery" below for what counts as a crash.
+  "Locking and crash recovery" below for what counts as a crash. The crash budget is **reset**
+  whenever an allowlisted user comment or issue update causes the loop to resume the agent (issue
+  #479) — the previous crashes ran against an obsolete prompt context, so the feedback-informed
+  attempt starts with a full budget. The independent `maxIssueUpdates` budget still bounds the
+  total number of feedback-driven resumes.
 - `maxInfraRetries` (front-matter, integer) caps how many times the worker may be re-dispatched
   after an **infrastructure-side** failure: a Pod that never reached the agent (`ImagePullBackOff`,
   `FailedMount`, Job `DeadlineExceeded` before the container started, `Evicted`, `Unschedulable`).
@@ -439,7 +443,10 @@ The issue stays in its `InProcessLabel`; the per-issue lock is rewritten with th
 The restart is bounded by:
 
 - `maxRestarts` (per-prompt front-matter, default 3) — once exceeded, the issue is escalated to
-  `NeedSupervisor`.
+  `NeedSupervisor`. The counter (and the same-signature streak tracker below) is **reset** whenever
+  an allowlisted user comment or issue update triggers a feedback resume, so prior crashes against
+  an obsolete prompt context do not deplete the budget of the fresh attempt (issue #479). The
+  independent `maxIssueUpdates` budget still bounds the total number of feedback-driven resumes.
 - The per-issue rate-limit (10 starts/hour) — every restart counts as a start, so a flapping agent
   cannot loop forever within an hour.
 - The watchdog (`timeout`) — a session that never finishes is still killed and escalated.

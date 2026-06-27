@@ -1437,6 +1437,13 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if count >= p.MaxIssueUpdates {
 		return false, nil // budget exhausted: fall through to OutputLabel
 	}
+	// Read the pre-resume process-crash counter so the resume comment can
+	// mention that the budget is being refreshed by this feedback (issue
+	// #479). The reset itself happens after the dispatch succeeds.
+	priorRestarts, err := readRestartCount(st)
+	if err != nil {
+		return false, err
+	}
 	ok, err = st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
 	if err != nil {
 		return false, err
@@ -1488,6 +1495,15 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err := st.Set(issueUpdateAttemptsKey, strconv.Itoa(next)); err != nil {
 		return false, err
 	}
+	// Reset the process-crash budget: the user's feedback supersedes the
+	// previous run's context, so prior crashes (against an obsolete prompt)
+	// must not deplete the restart budget of this fresh attempt (issue
+	// #479). Clear the same-signature streak tracker alongside it for the
+	// same reason — a recurring crash on the old prompt tells us nothing
+	// about the new one.
+	_ = st.Delete(restartsKey)
+	_ = st.Delete(crashSignatureKey)
+	_ = st.Delete(sameCrashStreakKey)
 	// Re-baseline the snapshot so a second update during this resumed
 	// run diffs against the post-update state, not the original.
 	if err := writeSnapshot(r.metaDir(n), curr); err != nil {
@@ -1497,6 +1513,11 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	note := fmt.Sprintf(
 		"agentloop: the issue was updated while the agent was working; resuming acpx session to adapt (attempt %d/%d).",
 		next, p.MaxIssueUpdates)
+	if priorRestarts > 0 {
+		note = note + fmt.Sprintf(
+			" The process-crash restart budget has been reset (was %d/%d) because your feedback supersedes the previous run.",
+			priorRestarts, p.MaxRestarts)
+	}
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
