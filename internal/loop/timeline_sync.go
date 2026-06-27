@@ -32,10 +32,23 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	if err := writeTimelineCache(r.metaDir(issue.Number), segs); err != nil {
 		return fmt.Errorf("write timeline cache: %w", err)
 	}
-	if len(segs) == 0 && !strings.Contains(issue.Body, "<!-- "+timelineMarker+" -->") {
+	// The wait-state note (#537) and the timeline table share their input
+	// (segs) and their chip vocabulary (renderWaitReason). Both are written
+	// in the same UpdateIssueBody call so a reader never sees one without
+	// the other.
+	hasTimelineBlock := strings.Contains(issue.Body, "<!-- "+timelineMarker+" -->")
+	hasWaitStateBlock := strings.Contains(issue.Body, "<!-- "+waitStateMarker+" -->")
+	if len(segs) == 0 && !hasTimelineBlock && !hasWaitStateBlock {
 		return nil
 	}
-	newBody := applyTimelineSection(issue.Body, segs)
+	// The agentloop:waiting block (waiting.go) is upserted earlier in the
+	// tick when a "Depends on" link is unmet. Its presence is the cheap
+	// signal we use to specialise the generic WaitForAgent chip into the
+	// "waiting for depends-on issue" wording listed in #537, without the
+	// timeline classifier having to know about cross-issue state.
+	waitingOnDeps := strings.Contains(issue.Body, "<!-- "+waitingMarker+" -->")
+	newBody := applyWaitStateNote(issue.Body, segs, waitingOnDeps)
+	newBody = applyTimelineSection(newBody, segs)
 	if newBody == issue.Body {
 		return nil
 	}
