@@ -75,7 +75,7 @@ func (c *Client) listGitHubLabelEvents(ctx context.Context, number int) ([]Label
 		if c.token != "" {
 			req.Header.Set("Authorization", "Bearer "+c.token)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.http().Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("list issue events: %w", err)
 		}

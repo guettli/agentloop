@@ -68,7 +68,7 @@ func (c *Client) githubRepoPush(ctx context.Context) (bool, error) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return false, fmt.Errorf("get repo: %w", err)
 	}
@@ -104,7 +104,7 @@ func (c *Client) githubAuthenticatedLogin(ctx context.Context) (string, error) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +150,7 @@ func (c *Client) githubPendingInvitation(ctx context.Context) (int64, bool) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return 0, false
 	}
