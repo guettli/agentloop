@@ -302,7 +302,10 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if mirrors != nil {
 		tr, err = mirrors.trackerFor(ctx, l)
 	} else {
-		tr, err = tracker.New(ctx, l.Config.RepoURL)
+		tr, err = tracker.New(ctx, l.Config.RepoURL,
+			tracker.WithLoopName(l.Name),
+			tracker.WithObserver(reg),
+		)
 	}
 	if err != nil {
 		// A repo-host mismatch is a config error: the configured repoURL

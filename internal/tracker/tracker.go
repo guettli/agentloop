@@ -24,6 +24,7 @@ import (
 	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/auth"
+	"github.com/guettli/agentloop/internal/forgeapi"
 )
 
 // labelColor is used when agentloop creates a missing label.
@@ -328,6 +329,35 @@ type Client struct {
 	// at construction time and reused for every call: a fresh client per
 	// poll was allocating an http.Client + TLS dial backlog on each tick.
 	gh *gogithub.Client
+	// httpClient is the instrumented client for the package's direct REST
+	// calls (githubBranchSHA, giteaBranchSHA, githubMergeability, the
+	// access.go probes, the label_events.go pager). It funnels through
+	// forgeapi.Transport so every call lands in the metrics registry
+	// (issue #512). nil falls back to http.DefaultClient via http().
+	httpClient *http.Client
+}
+
+// Option configures a Client built by New / NewWithToken. Options are
+// additive: each one tweaks the Client without breaking existing callers.
+type Option func(*clientOptions)
+
+type clientOptions struct {
+	loop     string
+	observer forgeapi.Observer
+}
+
+// WithLoopName labels every forge call this Client issues with loop, so the
+// /metrics counters split by loop without the caller having to thread
+// forgeapi.WithLoop through every request context.
+func WithLoopName(loop string) Option {
+	return func(o *clientOptions) { o.loop = loop }
+}
+
+// WithObserver routes the Client's forge-API counters, histograms and
+// rate-limit gauges through obs. A nil observer (the default) disables the
+// instrumentation.
+func WithObserver(obs forgeapi.Observer) Option {
+	return func(o *clientOptions) { o.observer = obs }
 }
 
 var _ Tracker = (*Client)(nil)
@@ -347,7 +377,7 @@ var ErrRepoHostMismatch = errors.New("repoURL is not a live repository on its ow
 // daemon refuses to dispatch agents against a mirror (issue #449). Errors
 // other than NotFound are returned as-is and treated as transient, matching
 // the existing scheduler behaviour for forge outages.
-func New(ctx context.Context, repoURL string) (*Client, error) {
+func New(ctx context.Context, repoURL string, opts ...Option) (*Client, error) {
 	domain, _, _, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
 		return nil, err
@@ -356,7 +386,7 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no forge token for %s: set GITHUB_TOKEN/GITLAB_TOKEN/... or FORGE_TOKEN, or add it to forge's config", domain)
 	}
-	return newWithToken(ctx, repoURL, token)
+	return newWithToken(ctx, repoURL, token, opts)
 }
 
 // NewWithToken binds a Client to repoURL using the supplied token instead of
@@ -364,20 +394,25 @@ func New(ctx context.Context, repoURL string) (*Client, error) {
 // uses it to act as a specific end user: every mutation made through the
 // returned client is attributed to whoever the PAT belongs to, not the daemon's
 // bot identity (issue #448).
-func NewWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
+func NewWithToken(ctx context.Context, repoURL, token string, opts ...Option) (*Client, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
-	return newWithToken(ctx, repoURL, token)
+	return newWithToken(ctx, repoURL, token, opts)
 }
 
 // newWithToken is the shared constructor body for New and NewWithToken.
-func newWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
+func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*Client, error) {
 	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
 		return nil, err
 	}
-	forgeClient := forges.NewClient()
+	co := clientOptions{}
+	for _, opt := range opts {
+		opt(&co)
+	}
+	hc := instrumentedHTTPClient(co.observer, co.loop, owner+"/"+repo)
+	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
 	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
 		return nil, err
 	}
@@ -390,20 +425,52 @@ func newWithToken(ctx context.Context, repoURL, token string) (*Client, error) {
 	// detection fails GetPR falls back to the forge bool, which loses the
 	// unknown/no distinction but preserves the legacy behaviour.
 	forgeType, _ := forges.DetectForgeType(ctx, domain)
-	c := &Client{forge: forge, owner: owner, repo: repo, domain: domain, token: token, forgeType: forgeType}
-	c.gh = newGitHubClient(token)
+	c := &Client{
+		forge:      forge,
+		owner:      owner,
+		repo:       repo,
+		domain:     domain,
+		token:      token,
+		forgeType:  forgeType,
+		httpClient: hc,
+	}
+	c.gh = newGitHubClient(token, hc)
 	if err := probeRepoHost(ctx, forge, domain, owner, repo); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
+// instrumentedHTTPClient returns an http.Client whose transport reports every
+// request to obs (issue #512). The returned client is shared by the forge
+// library, the go-github client and the direct REST helpers so every forge
+// call funnels through one observation point. When obs is nil the returned
+// client uses an unwrapped transport — production callers always pass a
+// registry; tests that don't care leave it nil.
+func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Client {
+	if obs == nil {
+		// http.DefaultClient is the same shape; returning a fresh client
+		// keeps the field non-nil so call sites can use c.httpClient.Do
+		// uniformly.
+		return &http.Client{}
+	}
+	return &http.Client{
+		Transport: &forgeapi.Transport{
+			Next:        http.DefaultTransport,
+			Observer:    obs,
+			DefaultLoop: loop,
+			DefaultRepo: repo,
+		},
+	}
+}
+
 // newGitHubClient returns a go-github client authenticated with token. It is
 // used for endpoints not exposed by the forge abstraction (currently: GitHub
 // Actions workflow runs). One instance is built per Client and reused for the
-// Client's lifetime.
-func newGitHubClient(token string) *gogithub.Client {
-	gc := gogithub.NewClient(nil)
+// Client's lifetime. The hc parameter is the instrumented http.Client; passing
+// nil falls back to the go-github default.
+func newGitHubClient(token string, hc *http.Client) *gogithub.Client {
+	gc := gogithub.NewClient(hc)
 	if token != "" {
 		gc = gc.WithAuthToken(token)
 	}
@@ -427,6 +494,17 @@ func probeRepoHost(ctx context.Context, forge forges.Forge, domain, owner, repo 
 
 // Repo returns the bound owner and repository name.
 func (c *Client) Repo() (owner, repo string) { return c.owner, c.repo }
+
+// http returns c.httpClient, falling back to http.DefaultClient when callers
+// constructed Client by-field (tests in this package) and did not run through
+// newWithToken. Production paths always go through newWithToken and therefore
+// see the instrumented client.
+func (c *Client) http() *http.Client {
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return http.DefaultClient
+}
 
 // githubAPIBase returns the GitHub REST API base URL for this client: an
 // explicit apiBase override (set by tests pointing at an httptest server)
@@ -615,7 +693,7 @@ func (c *Client) githubBranchSHA(ctx context.Context, name string) (string, erro
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("get branch %q: %w", name, err)
 	}
@@ -662,7 +740,7 @@ func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error
 	if c.token != "" {
 		req.Header.Set("Authorization", "token "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("get branch %q: %w", name, err)
 	}
@@ -899,7 +977,7 @@ func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeabili
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.http().Do(req)
 	if err != nil {
 		return "", false
 	}

@@ -9,6 +9,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/forgeapi"
 	"github.com/guettli/agentloop/internal/forgemirror"
 )
 
@@ -72,6 +73,22 @@ type CachedClient struct {
 	// now is the clock used by the label-ensure cache; tests override it to
 	// drive the backstop without sleeping. Defaults to time.Now.
 	now func() time.Time
+
+	// observer receives cache hit/miss events so the /metrics endpoint can
+	// expose a per-cache hit ratio (issue #512). nil disables recording so
+	// existing tests do not need an observer to construct a CachedClient.
+	observer forgeapi.Observer
+}
+
+// CachedOption configures a CachedClient. Options are additive; see
+// WithCacheObserver.
+type CachedOption func(*CachedClient)
+
+// WithCacheObserver routes cache hit/miss counts through obs. Production code
+// passes the shared metrics.Registry so the same series shows up under
+// `agentloop_forge_api_cache_total{cache,result}`.
+func WithCacheObserver(obs forgeapi.Observer) CachedOption {
+	return func(c *CachedClient) { c.observer = obs }
 }
 
 // labelEnsureBackstop bounds how long a successfully-ensured label is served
@@ -103,14 +120,33 @@ const workflowRunsTTL = time.Minute
 // changes (a human or an agent's own `gh pr` call).
 const openPRsTTL = time.Minute
 
-// NewCachedClient wraps under with mirror.
-func NewCachedClient(under Tracker, mirror *forgemirror.Mirror) *CachedClient {
-	return &CachedClient{
+// NewCachedClient wraps under with mirror. Pass WithCacheObserver to feed
+// cache hit/miss into the metrics registry.
+func NewCachedClient(under Tracker, mirror *forgemirror.Mirror, opts ...CachedOption) *CachedClient {
+	c := &CachedClient{
 		under:        under,
 		mirror:       mirror,
 		labelEnsured: map[string]time.Time{},
 		now:          time.Now,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// recordCache reports a cache lookup to the configured observer. Names are
+// intentionally short and stable — they become a Prometheus label value, so
+// the cardinality is bounded by the number of distinct caches.
+func (c *CachedClient) recordCache(name string, hit bool) {
+	if c.observer == nil {
+		return
+	}
+	result := "miss"
+	if hit {
+		result = "hit"
+	}
+	c.observer.RecordCache(name, result)
 }
 
 var (
@@ -284,9 +320,11 @@ func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
 	if c.openPRsHasSeen && c.now().Sub(c.openPRsAt) < openPRsTTL {
 		prs := c.openPRs
 		c.openPRsMu.Unlock()
+		c.recordCache("list_open_prs", true)
 		return prs, nil
 	}
 	c.openPRsMu.Unlock()
+	c.recordCache("list_open_prs", false)
 	prs, err := c.under.ListOpenPRs(ctx)
 	if err != nil {
 		return nil, err
@@ -347,9 +385,11 @@ func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, err
 	if c.workflowRunsHasSeen && c.now().Sub(c.workflowRunsAt) < workflowRunsTTL {
 		runs := c.workflowRuns
 		c.workflowRunsMu.Unlock()
+		c.recordCache("list_workflow_runs", true)
 		return runs, nil
 	}
 	c.workflowRunsMu.Unlock()
+	c.recordCache("list_workflow_runs", false)
 	runs, err := c.under.ListWorkflowRuns(ctx)
 	if err != nil {
 		return nil, err
@@ -393,8 +433,10 @@ func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string
 	fresh := ok && c.now().Sub(last) < labelEnsureBackstop
 	c.labelMu.Unlock()
 	if fresh {
+		c.recordCache("ensure_label", true)
 		return nil
 	}
+	c.recordCache("ensure_label", false)
 	if err := c.under.EnsureLabel(ctx, name, description); err != nil {
 		return err
 	}
@@ -415,9 +457,11 @@ func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
 	if c.accessHasSeen && c.now().Sub(c.accessAt) < accessCheckBackstop {
 		err := c.accessErr
 		c.accessMu.Unlock()
+		c.recordCache("check_write_access", true)
 		return err
 	}
 	c.accessMu.Unlock()
+	c.recordCache("check_write_access", false)
 	err := c.under.CheckRepoWriteAccess(ctx)
 	// Only cache definite verdicts: nil (push access) and ErrNoWriteAccess (no
 	// push access). A transient probe failure must not be replayed for the
