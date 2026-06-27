@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,20 +19,16 @@ import (
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
-// resolveSPA returns the embedded single-page app to serve, or nil when the
-// SPA is disabled. It is gated behind AGENTLOOP_SPA=on for one release of
-// soak (issue #448); with the flag unset the server keeps its API-only
-// surface. A flag set but an empty/missing bundle logs a warning rather than
-// serving a blank page.
+// resolveSPA returns the embedded single-page app to serve, or nil when no
+// bundle is embedded (e.g. a developer `go build` without first running the
+// Vite build). The SPA is always served when present; the original
+// AGENTLOOP_SPA=on soak gate from issue #448 was removed in issue #477.
 func resolveSPA(role string) fs.FS {
-	if os.Getenv("AGENTLOOP_SPA") != "on" {
-		return nil
-	}
 	if !spa.HasIndex() {
-		log.Printf("%s: AGENTLOOP_SPA=on but no SPA bundle is embedded; / stays unrouted", role)
+		log.Printf("%s: no SPA bundle is embedded; / stays unrouted (run `task build:spa` to rebuild)", role)
 		return nil
 	}
-	log.Printf("%s: AGENTLOOP_SPA=on; serving embedded Web UI at /", role)
+	log.Printf("%s: serving embedded Web UI at /", role)
 	return spa.FS()
 }
 

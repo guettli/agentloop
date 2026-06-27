@@ -109,8 +109,9 @@ type Config struct {
 
 	// SPA, when non-nil, is the built single-page app served from `/` and
 	// `/assets/*` (issue #448). The daemon sets it from internal/webui/spa.FS
-	// only when AGENTLOOP_SPA=on, so the feature stays gated for one release.
-	// nil leaves `/` unrouted (404), preserving the API-only surface.
+	// whenever a bundle is embedded; nil leaves `/` unrouted (404),
+	// preserving the API-only surface for developer builds that skipped the
+	// Vite step.
 	SPA fs.FS
 }
 
@@ -228,8 +229,8 @@ func (s *Server) routes() {
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
 
-	// Static SPA, gated by the daemon behind AGENTLOOP_SPA=on. Registered last
-	// and with exact-root / subtree patterns so it never shadows the API,
+	// Static SPA, mounted whenever a bundle is embedded. Registered last and
+	// with exact-root / subtree patterns so it never shadows the API,
 	// /auth, /metrics or /webhooks routes above. The app uses History API
 	// routing (issue #510), so every navigable URL is an actual server path:
 	// `/` (index), `/assets/*` (bundle), and the SPA-owned prefixes
