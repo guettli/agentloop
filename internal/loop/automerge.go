@@ -211,6 +211,12 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		})
 	case tracker.MergeableYes:
 		_ = st.Delete(unknownMergeabilityCountKey)
+		// The PR has reached a mergeable state, so any previous conflict has
+		// been resolved successfully. Clear the conflict-fix budget so a
+		// future base-branch advance that creates a fresh conflict gets its
+		// own MaxConflictFixes attempts instead of inheriting the lifetime
+		// count from the previous conflict (issue #524).
+		_ = st.Delete(conflictFixAttemptsKey)
 		// fall through to the merge / set-waiting-for-review decision
 	default:
 		return fmt.Errorf("unknown mergeability %q for PR #%d", detail.Mergeability, found.Number)

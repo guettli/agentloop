@@ -3095,6 +3095,39 @@ func TestCIGateMergeableYesPropagatesToCI(t *testing.T) {
 	}
 }
 
+// TestCIGateMergeableYesResetsConflictFixBudget: when handleCIGateMergeability
+// observes a PR as MergeableYes, any previously-burned conflict-fix attempts
+// are cleared so the next conflict caused by a later base-branch advance gets
+// its own fresh MaxConflictFixes budget instead of inheriting the lifetime
+// count of the previous conflict (issue #524). Mirrors the equivalent reset
+// in pollAutoMerge.
+func TestCIGateMergeableYesResetsConflictFixBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableYes,
+		Head: "issue-1-foo", Base: "main", HTMLURL: "u",
+	}
+	f.ciStatus["abc123"] = tracker.CIStatusPending
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Two prior conflict-fix attempts (out of the default 3) have already
+	// been burned by an earlier base-advance conflict.
+	if err := r.store(1).Set(conflictFixAttemptsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); ok && v != "" && v != "0" {
+		t.Fatalf("conflictFixAttempts should be cleared on MergeableYes, got %q", v)
+	}
+}
+
 // TestCIGateLabelEnsured: the CI gate label is created at run start, the
 // same way the other managed labels are.
 func TestCIGateLabelEnsured(t *testing.T) {
