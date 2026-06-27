@@ -84,10 +84,21 @@ const (
 	// WaitForCI: a code run succeeded and the prompt holds the issue in a CI
 	// gate until the PR's CI lands.
 	WaitForCI WaitReason = "waiting-for-ci"
-	// AgentRunning: an agent run is in flight between EventRunStart and the
-	// matching EventRunEnd. Strictly speaking this is not a "wait" — it is the
-	// agent doing work — but rendering it as its own reason makes the gap
-	// readable alongside the wait segments.
+	// AgentRanOk: a completed run that ended in EventRunEnd with Success=true.
+	// Distinct from AgentRunning so a closed historical row reads "✅ agent
+	// ran" instead of the live "▶️ agent running" chip, which used to apply
+	// to both shapes and led readers to think a finished run was still in
+	// flight (issue #514).
+	AgentRanOk WaitReason = "agent-ran-ok"
+	// AgentRanFailed: a completed run that ended in EventRunEnd with
+	// Success=false. Same motivation as AgentRanOk — the next row tells the
+	// truth via "agent run failed", but the chip on the run-start row should
+	// reflect the outcome so a reader is not misled by the running indicator.
+	AgentRanFailed WaitReason = "agent-ran-failed"
+	// AgentRunning: an agent run is in flight — the trailing segment after
+	// an EventRunStart that has no matching EventRunEnd recorded yet. The
+	// timeline shows this gap as live work up to "now". Completed runs use
+	// AgentRanOk / AgentRanFailed instead.
 	AgentRunning WaitReason = "agent-running"
 )
 
@@ -292,15 +303,20 @@ func applyLabelEvent(active map[string]bool, e Event) {
 // "loop/code-ci-pending is currently set" is a sufficient condition without
 // having to look back through the event history.
 func classifySegment(prev, next Event, active map[string]bool) WaitReason {
-	// A run that is actively running occupies the entire span between its
-	// start and its matching end, regardless of what labels are present.
+	// A completed run (start → matching end) reports its outcome instead of
+	// the live "running" chip: the chip on a closed historical row used to
+	// read identically to an in-flight one, which misled readers into
+	// thinking a finished run was still active (issue #514).
 	if prev.Kind == EventRunStart && next.Kind == EventRunEnd {
-		return AgentRunning
+		if next.Success {
+			return AgentRanOk
+		}
+		return AgentRanFailed
 	}
 
-	// While an agent is presumed to be running (the previous event was a
-	// run-start without a recorded end yet), the trailing segment is also
-	// "agent-running" — the timeline shows the run in flight up to "now".
+	// Genuinely in-flight run: a run-start with no recorded end yet. The
+	// trailing segment runs up to "now" and is the only shape that still
+	// renders as "agent-running".
 	if prev.Kind == EventRunStart {
 		return AgentRunning
 	}

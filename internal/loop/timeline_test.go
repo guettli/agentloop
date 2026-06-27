@@ -43,7 +43,7 @@ func TestBuildTimelinePlanDoneToCode(t *testing.T) {
 	}
 }
 
-func TestBuildTimelineAgentRunningAndRetry(t *testing.T) {
+func TestBuildTimelineRunOutcomesAndRetry(t *testing.T) {
 	events := []Event{
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
 		{Kind: EventRunStart, At: at(2), RunName: "run-1"},
@@ -54,14 +54,19 @@ func TestBuildTimelineAgentRunningAndRetry(t *testing.T) {
 	}
 	segs := BuildTimeline(events, time.Time{})
 
-	var sawRunning, sawRetryBackoff, sawDispatchWait bool
+	var sawFailedRun, sawOkRun, sawRetryBackoff, sawDispatchWait bool
 	for _, s := range segs {
 		switch {
-		case s.FromEvent.Kind == EventRunStart && s.ToEvent.Kind == EventRunEnd:
-			if s.Reason != AgentRunning {
-				t.Errorf("run-start → run-end reason = %q, want %q", s.Reason, AgentRunning)
+		case s.FromEvent.Kind == EventRunStart && s.ToEvent.Kind == EventRunEnd && !s.ToEvent.Success:
+			if s.Reason != AgentRanFailed {
+				t.Errorf("run-start → failed run-end reason = %q, want %q", s.Reason, AgentRanFailed)
 			}
-			sawRunning = true
+			sawFailedRun = true
+		case s.FromEvent.Kind == EventRunStart && s.ToEvent.Kind == EventRunEnd && s.ToEvent.Success:
+			if s.Reason != AgentRanOk {
+				t.Errorf("run-start → successful run-end reason = %q, want %q", s.Reason, AgentRanOk)
+			}
+			sawOkRun = true
 		case s.FromEvent.Kind == EventRunEnd && !s.FromEvent.Success && s.ToEvent.Kind == EventRunStart:
 			if s.Reason != WaitForAgent {
 				t.Errorf("failed-run → retry reason = %q, want %q", s.Reason, WaitForAgent)
@@ -74,14 +79,39 @@ func TestBuildTimelineAgentRunningAndRetry(t *testing.T) {
 			sawDispatchWait = true
 		}
 	}
-	if !sawRunning {
-		t.Errorf("expected an agent-running segment")
+	if !sawFailedRun {
+		t.Errorf("expected an agent-ran-failed segment")
+	}
+	if !sawOkRun {
+		t.Errorf("expected an agent-ran-ok segment")
 	}
 	if !sawRetryBackoff {
 		t.Errorf("expected a retry backoff segment")
 	}
 	if !sawDispatchWait {
 		t.Errorf("expected a dispatch-wait segment")
+	}
+}
+
+func TestBuildTimelineRunStartWithoutEndIsAgentRunning(t *testing.T) {
+	// A run-start with no matching run-end is the only shape that should
+	// classify as the live "agent-running" chip — a closed historical run
+	// must report its outcome instead so the badge does not mislead readers
+	// of a finished run (issue #514).
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+	}
+	segs := BuildTimeline(events, at(8))
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.FromEvent.Kind != EventRunStart {
+		t.Fatalf("trailing FromEvent.Kind = %s, want %s", last.FromEvent.Kind, EventRunStart)
+	}
+	if last.Reason != AgentRunning {
+		t.Errorf("trailing in-flight reason = %q, want %q", last.Reason, AgentRunning)
 	}
 }
 

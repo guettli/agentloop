@@ -2,7 +2,9 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 
@@ -10,6 +12,77 @@ import (
 
 	"github.com/guettli/agentloop/internal/config"
 )
+
+// pendingFeedbackComment is the on-disk representation of one feedback
+// comment carried across the resumed plan-prompt run. Only the fields the
+// follow-up comment needs are persisted (author login, comment body, the
+// numeric ID and HTML URL for the back-link). See pendingPlanFeedbackKey.
+type pendingFeedbackComment struct {
+	ID      int64  `json:"id"`
+	Author  string `json:"author"`
+	Body    string `json:"body"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
+
+// encodePendingFeedback returns the JSON form of cs persisted under
+// pendingPlanFeedbackKey. Returns "" for an empty input so the caller can
+// skip the write — there is no pending feedback to remember in that case.
+func encodePendingFeedback(cs []forges.Comment) (string, error) {
+	if len(cs) == 0 {
+		return "", nil
+	}
+	out := make([]pendingFeedbackComment, 0, len(cs))
+	for _, c := range cs {
+		out = append(out, pendingFeedbackComment{
+			ID:      c.ID,
+			Author:  c.Author.Login,
+			Body:    c.Body,
+			HTMLURL: c.HTMLURL,
+		})
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// decodePendingFeedback parses the JSON written by encodePendingFeedback.
+// Returns (nil, nil) for the empty / absent case so the caller treats a
+// missing key the same as "no pending feedback".
+func decodePendingFeedback(s string) ([]pendingFeedbackComment, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	var out []pendingFeedbackComment
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// extractManagedSection returns the body text between the
+// "<!-- <marker> -->" and "<!-- /<marker> -->" tags, with the leading/
+// trailing newline (added by prependManagedSection) trimmed. Returns ""
+// when the section is absent or malformed (open without close). Used to
+// snapshot the current plan-block before a resume so publishPlanPR can
+// diff it against the agent's revised plan.
+func extractManagedSection(body, marker string) string {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+	start := strings.Index(body, openTag)
+	if start < 0 {
+		return ""
+	}
+	contentStart := start + len(openTag)
+	rel := strings.Index(body[contentStart:], closeTag)
+	if rel < 0 {
+		return ""
+	}
+	inner := body[contentStart : contentStart+rel]
+	return strings.Trim(inner, "\n")
+}
 
 // publishPlanPR is the plan-prompt path for postResult: it upserts the plan
 // markdown into a managed block inside the issue body itself. Re-running the
@@ -19,13 +92,136 @@ import (
 // Idempotent: a re-trigger overwrites the same block; an unchanged plan
 // produces an unchanged body. No PR is opened — feedback is collected from
 // issue comments by pollPRFeedbackOne.
+//
+// When the run was a feedback-resume (pollPRFeedbackOne wrote
+// pendingPlanFeedbackKey + pendingPlanPrevKey), the loop also posts a
+// follow-up issue comment quoting the addressed feedback and linking to a
+// before/after view in the AgentLoop Web UI — so the user sees that their
+// feedback was processed, knows *which* comments were processed (more may
+// have arrived in the meantime) and can jump straight to the diff
+// (issue #516).
 func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
 	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
 	if err != nil {
 		return fmt.Errorf("get issue for body update: %w", err)
 	}
 	body := prependManagedSection(fresh.Body, planSectionMarker(p.Name), ensureTrailingNewline(text))
-	return r.Tracker.UpdateIssueBody(ctx, issue.Number, body)
+	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, body); err != nil {
+		return err
+	}
+	// Best-effort: a failure to post the feedback-addressed comment must not
+	// fail the plan update itself — the plan body is already written.
+	r.maybePostPlanFeedbackComment(ctx, issue.Number, text)
+	return nil
+}
+
+// maybePostPlanFeedbackComment posts a follow-up comment quoting the
+// feedback the just-completed plan resume worked on, links to a diff view
+// in the AgentLoop Web UI, and wipes the pending-feedback meta keys. A
+// no-op when the keys are absent (e.g. the first-ever plan run, or a
+// non-feedback re-trigger) or when the revised plan is byte-equal to the
+// pre-resume plan (nothing useful to announce, but still wipe the keys so
+// the next round starts clean). Best-effort: every failure is logged, not
+// returned, because the plan body update has already succeeded by the
+// time this is called.
+func (r *Runner) maybePostPlanFeedbackComment(ctx context.Context, number int, newPlan string) {
+	st := r.store(number)
+	rawFeedback, hasFeedback, err := st.Get(pendingPlanFeedbackKey)
+	if err != nil {
+		log.Printf("issue %d: read %s: %v", number, pendingPlanFeedbackKey, err)
+		return
+	}
+	prevPlan, hasPrev, err := st.Get(pendingPlanPrevKey)
+	if err != nil {
+		log.Printf("issue %d: read %s: %v", number, pendingPlanPrevKey, err)
+		return
+	}
+	if !hasFeedback || !hasPrev {
+		return
+	}
+	// Wipe the pending keys up-front so a subsequent failure (forge error
+	// on CreateComment, malformed JSON) does not leave stale state behind
+	// that could trigger a duplicate comment on a later, unrelated, plan
+	// re-trigger.
+	defer func() {
+		_ = st.Delete(pendingPlanFeedbackKey)
+		_ = st.Delete(pendingPlanPrevKey)
+	}()
+
+	if strings.TrimSpace(prevPlan) == strings.TrimSpace(newPlan) {
+		return // no observable change; nothing to announce
+	}
+
+	forwarded, err := decodePendingFeedback(rawFeedback)
+	if err != nil {
+		log.Printf("issue %d: decode %s: %v", number, pendingPlanFeedbackKey, err)
+		return
+	}
+	body := renderPlanFeedbackComment(r.Loop.Name, number, forwarded)
+	if err := r.Tracker.CreateComment(ctx, number, body); err != nil {
+		log.Printf("issue %d: post plan-feedback comment: %v", number, err)
+	}
+}
+
+// maxQuotedFeedbackBytes caps each quoted comment body so a user pasting
+// a very long comment cannot push the follow-up note past forge body
+// limits. Two kilobytes is enough to read the gist of even multi-paragraph
+// review feedback in-place; longer comments are truncated with a marker
+// pointing back to the source.
+const maxQuotedFeedbackBytes = 2048
+
+// renderPlanFeedbackComment formats the follow-up comment posted by
+// publishPlanPR after a feedback-resume succeeded. The body starts with
+// agentloopCommentPrefix so filterCommentsByAuthor and
+// filterNewFeedbackComments drop it from snapshot diffs and from the
+// feedback-forwarding pipeline — otherwise the comment we just posted
+// would itself look like new maintainer feedback on the next tick and
+// re-launch the loop. The "Open plan diff" link uses uiLinkBaseURL so all
+// AgentLoop UI deep-links share one base.
+func renderPlanFeedbackComment(loopName string, number int, forwarded []pendingFeedbackComment) string {
+	var sb strings.Builder
+	sb.WriteString(agentloopCommentPrefix)
+	sb.WriteString(" revised the plan in response to your feedback.\n\n")
+	fmt.Fprintf(&sb, "[Open plan diff in AgentLoop UI](%s/#/issues/%s/%d/plan-diff)\n\n",
+		uiLinkBaseURL, loopName, number)
+	sb.WriteString("### Feedback addressed\n\n")
+	for i, c := range forwarded {
+		if i > 0 {
+			sb.WriteString("\n")
+		}
+		writeQuotedFeedback(&sb, c)
+	}
+	return sb.String()
+}
+
+// writeQuotedFeedback renders one feedback comment as a markdown blockquote
+// with an attribution header. A multi-line comment body is prefixed line-by-
+// line with "> " so the blockquote stays a single block; long bodies are
+// truncated at maxQuotedFeedbackBytes with a marker pointing back to the
+// source comment. The header links back to the comment when an HTMLURL is
+// known; otherwise it falls back to "comment <ID>".
+func writeQuotedFeedback(sb *strings.Builder, c pendingFeedbackComment) {
+	header := fmt.Sprintf("@%s (comment %d)", c.Author, c.ID)
+	if c.HTMLURL != "" {
+		header = fmt.Sprintf("@%s ([comment %d](%s))", c.Author, c.ID, c.HTMLURL)
+	}
+	fmt.Fprintf(sb, "> %s:\n", header)
+	body := c.Body
+	truncated := false
+	if len(body) > maxQuotedFeedbackBytes {
+		body = body[:maxQuotedFeedbackBytes]
+		truncated = true
+	}
+	for _, line := range strings.Split(body, "\n") {
+		fmt.Fprintf(sb, "> %s\n", line)
+	}
+	if truncated {
+		ref := fmt.Sprintf("comment %d", c.ID)
+		if c.HTMLURL != "" {
+			ref = fmt.Sprintf("[comment %d](%s)", c.ID, c.HTMLURL)
+		}
+		fmt.Fprintf(sb, "> …(truncated, see %s)\n", ref)
+	}
 }
 
 // ensureTrailingNewline guarantees the managed-block content ends with one
