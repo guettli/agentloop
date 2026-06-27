@@ -12,6 +12,7 @@ import (
 	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -224,6 +225,42 @@ func TestPollAutoMergeRateLimitSurfacesInSummary(t *testing.T) {
 	}
 	if !strings.Contains(body, "Waiting on GitHub API rate limit") {
 		t.Errorf("issue body missing rate-limit indicator. Body:\n%s", body)
+	}
+}
+
+// TestRateLimitsReporterReceivesPrimary: a primary rate-limit hit during
+// pollAutoMerge is published to the daemon-wide ratelimits.Tracker with the
+// loop name, repo URL and kind so the Web UI banner can render without going
+// through the forge (issue #511).
+func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.prefixErr["issue-1-"] = newGitHubRateLimitErr(t, 90*time.Second)
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Loop.Config.RepoURL = "https://github.com/guettli/agentloop"
+	rl := ratelimits.New()
+	r.RateLimits = rl
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := rl.Active(time.Now())
+	if len(got) != 1 {
+		t.Fatalf("rate-limits tracker has %d entries, want 1", len(got))
+	}
+	if got[0].Loop != r.Loop.Name {
+		t.Errorf("loop = %q, want %q", got[0].Loop, r.Loop.Name)
+	}
+	if got[0].Repo != "https://github.com/guettli/agentloop" {
+		t.Errorf("repo = %q, want the loop's repoURL", got[0].Repo)
+	}
+	if got[0].Kind != ratelimits.KindPrimary {
+		t.Errorf("kind = %q, want %q", got[0].Kind, ratelimits.KindPrimary)
+	}
+	if got[0].LimitedUntil.IsZero() {
+		t.Error("LimitedUntil is zero; expected the parsed reset timestamp")
 	}
 }
 

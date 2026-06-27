@@ -5,7 +5,7 @@
 
 import type { FeedbackReceived } from "./api/client";
 
-export type EventName = "dashboard" | "issue" | "run" | "lock" | "feedback-received";
+export type EventName = "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits";
 
 type Handler = (data: unknown) => void;
 
@@ -15,7 +15,7 @@ let source: EventSource | null = null;
 function ensureOpen() {
   if (source) return;
   source = new EventSource("/api/v1/events", { withCredentials: true });
-  const names: EventName[] = ["dashboard", "issue", "run", "lock", "feedback-received"];
+  const names: EventName[] = ["dashboard", "issue", "run", "lock", "feedback-received", "rate-limits"];
   for (const name of names) {
     source.addEventListener(name, (ev) => {
       const set = handlers.get(name);

@@ -3,6 +3,7 @@
   import { api, type IssueView } from "../lib/api/client";
   import { on } from "../lib/sse";
   import { links, navigate } from "../lib/router";
+  import { rateLimitState, formatCountdown } from "../lib/rateLimits.svelte";
 
   let { loop }: { loop: string } = $props();
 
@@ -89,6 +90,18 @@
     return { label: "idle", cls: "grey" };
   }
 
+  // Per-loop forge rate-limit detail (issue #511). When this loop's repo is
+  // currently throttled the view shows the kind (primary/secondary) and a
+  // live countdown so the operator can tell the loop apart from "stuck".
+  const loopRateLimits = $derived(
+    rateLimitState.view.active.filter((e) => e.loop === loop),
+  );
+  let now = $state(new Date());
+  onMount(() => {
+    const id = window.setInterval(() => (now = new Date()), 1000);
+    return () => window.clearInterval(id);
+  });
+
   // bodyPreview returns a single-line snippet of the issue body so each row
   // has some prose context beyond labels/prompt. Leading markdown decoration
   // is stripped; the result is truncated so a long opening paragraph does not
@@ -110,6 +123,19 @@
   <h2 style="margin-right:auto">{loop}</h2>
   <a href={links.loopTokens(loop)}>Token spend overview →</a>
 </div>
+
+{#if loopRateLimits.length > 0}
+  <div class="loop-rate-limit" role="status" aria-live="polite">
+    <strong>Forge rate-limited</strong>
+    {#each loopRateLimits as e (e.kind + e.repo)}
+      <span class="entry">
+        kind: <b>{e.kind}</b> &middot; reset in
+        <span class="countdown">{formatCountdown(e.limitedUntil, now)}</span>
+        <span class="muted">({e.repo})</span>
+      </span>
+    {/each}
+  </div>
+{/if}
 
 {#if error}<p class="error">{error}</p>{/if}
 {#if loading && issues.length === 0}
@@ -170,5 +196,30 @@
   .preview {
     margin-top: 0.25rem;
     font-size: 0.9em;
+  }
+  .loop-rate-limit {
+    background: #fff7e0;
+    color: #5a3d00;
+    border: 1px solid #e3c870;
+    border-radius: 4px;
+    padding: 0.5rem 0.75rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.9rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: center;
+  }
+  .loop-rate-limit .entry {
+    display: inline-flex;
+    gap: 0.4rem;
+    align-items: baseline;
+  }
+  .loop-rate-limit .countdown {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+  .loop-rate-limit .muted {
+    opacity: 0.75;
   }
 </style>

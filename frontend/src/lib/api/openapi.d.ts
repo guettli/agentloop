@@ -185,6 +185,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rate-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Active forge rate-limit cooldowns observed by the daemon.
+         * @description Returns every (loop, repo) pair currently waiting on a forge
+         *     rate-limit cooldown, served from in-memory daemon state so it works
+         *     while the forge is unreachable. The SPA renders a global banner
+         *     whenever the list is non-empty and a per-loop detail in the loop
+         *     view.
+         *
+         *     Entries expire once `limitedUntil` passes; an empty list means no
+         *     loop is currently throttled. Backends that surface only plain-text
+         *     errors (Gitea/Forgejo/GitLab) classify as `kind: "unknown"` — the
+         *     cooldown is still visible, just without a primary/secondary label.
+         */
+        get: operations["listRateLimits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -696,6 +725,43 @@ export interface components {
             match: string;
         };
         /**
+         * @description Snapshot of every forge rate-limit cooldown the daemon is currently
+         *     observing. The `active` array is empty when no loop is throttled.
+         */
+        RateLimitsView: {
+            active: components["schemas"]["RateLimitEntry"][];
+        };
+        /** @description One active (loop, repo, kind) forge rate-limit cooldown. */
+        RateLimitEntry: {
+            /** @description Loop name (matches `LoopView.name`). */
+            loop: string;
+            /** @description The loop's configured `repoURL`. */
+            repo: string;
+            /**
+             * @description `primary` is the per-token hourly forge quota (e.g. GitHub
+             *     5000/h); `secondary` is GitHub's anti-abuse / burst throttle;
+             *     `unknown` is the fallback when the backend's error shape does
+             *     not let us distinguish them.
+             * @enum {string}
+             */
+            kind: "primary" | "secondary" | "unknown";
+            /**
+             * Format: date-time
+             * @description Moment the forge says the cooldown lifts (parsed from
+             *     `X-RateLimit-Reset` / `Retry-After`). May be the zero time when
+             *     the forge did not surface a reset hint — the SPA treats that as
+             *     "wait the next tick".
+             */
+            limitedUntil: string;
+            /**
+             * Format: date-time
+             * @description When the daemon last observed a 403 for this entry. Lets the UI
+             *     tell a freshly-fired limit from a stale one being held on by an
+             *     aggressive `Retry-After`.
+             */
+            observedAt: string;
+        };
+        /**
          * @description Per-loop (and aggregated) bucket counts shown on the dashboard. Each
          *     issue contributes to `total` plus exactly one of the visible counters,
          *     or to none of them if it is idle.
@@ -967,8 +1033,8 @@ export interface components {
              * @description Discriminator matching the SSE `event:` field.
              * @enum {string}
              */
-            event: "dashboard" | "issue" | "run" | "lock" | "feedback-received";
-            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"] | components["schemas"]["FeedbackReceived"];
+            event: "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits";
+            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"] | components["schemas"]["FeedbackReceived"] | components["schemas"]["RateLimitsView"];
         };
         /**
          * @description Payload of the `feedback-received` SSE event: emitted the instant a
@@ -1280,6 +1346,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GlobalLockView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listRateLimits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot of currently-active rate-limit cooldowns. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RateLimitsView"];
                 };
             };
             401: components["responses"]["Unauthorized"];

@@ -121,6 +121,42 @@ func TestIsRateLimitParsesResetIn(t *testing.T) {
 	}
 }
 
+// TestIsRateLimitDetailClassifiesKind locks in the kind classification the
+// Web UI banner needs (issue #511): primary on X-RateLimit-Reset / typed
+// *RateLimitError, secondary on Retry-After / typed *AbuseRateLimitError,
+// unknown on the text-only fallback.
+func TestIsRateLimitDetailClassifiesKind(t *testing.T) {
+	t.Run("primary typed", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/x", nil)
+		rle := &gogithub.RateLimitError{
+			Rate:     gogithub.Rate{Reset: gogithub.Timestamp{Time: time.Now().Add(time.Minute)}},
+			Response: &http.Response{Request: req, StatusCode: http.StatusForbidden},
+		}
+		ok, _, k := IsRateLimitDetail(rle)
+		if !ok || k != RateLimitPrimary {
+			t.Errorf("got kind=%q ok=%v, want primary/true", k, ok)
+		}
+	})
+	t.Run("secondary typed", func(t *testing.T) {
+		d := 30 * time.Second
+		u, _ := url.Parse("https://api.github.com/x")
+		arle := &gogithub.AbuseRateLimitError{
+			RetryAfter: &d,
+			Response:   &http.Response{Request: &http.Request{Method: http.MethodGet, URL: u}, StatusCode: http.StatusForbidden},
+		}
+		ok, _, k := IsRateLimitDetail(arle)
+		if !ok || k != RateLimitSecondary {
+			t.Errorf("got kind=%q ok=%v, want secondary/true", k, ok)
+		}
+	})
+	t.Run("text fallback unknown", func(t *testing.T) {
+		ok, _, k := IsRateLimitDetail(errors.New("GET /x: 429 too many requests"))
+		if !ok || k != RateLimitUnknown {
+			t.Errorf("got kind=%q ok=%v, want unknown/true", k, ok)
+		}
+	})
+}
+
 func TestIsRateLimitParseMinutesAndHours(t *testing.T) {
 	cases := []struct {
 		msg string
