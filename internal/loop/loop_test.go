@@ -3539,10 +3539,139 @@ func TestIssueUpdateTriggersResume(t *testing.T) {
 	if len(snap.Comments) != 1 || snap.Comments[0].Body != "Also handle the empty case" {
 		t.Errorf("re-baselined snapshot mismatch: %+v", snap)
 	}
-	// Other counters (restartsKey, ciFixAttemptsKey) must stay untouched
-	// — the three failure-mode budgets are independent.
+	// The CI-fix counter must stay untouched — the three failure-mode
+	// budgets are independent. The process-crash counter (restartsKey) is
+	// reset by feedback (issue #479; covered explicitly below); it was not
+	// set here so the key is simply absent.
 	if v, ok, _ := r.store(1).Get(restartsKey); ok {
-		t.Errorf("restartsKey should stay untouched, got %q", v)
+		t.Errorf("restartsKey should be absent, got %q", v)
+	}
+	if v, ok, _ := r.store(1).Get(ciFixAttemptsKey); ok {
+		t.Errorf("ciFixAttemptsKey should stay untouched, got %q", v)
+	}
+}
+
+// TestIssueUpdateResetsRestartCount: a redo triggered by allowlisted user
+// feedback resets the process-crash restart budget (issue #479). The
+// previous crashes ran against an obsolete prompt context, so they must
+// not deplete the budget for the fresh, feedback-informed attempt. The
+// resume comment surfaces the reset so the operator can see what
+// happened.
+func TestIssueUpdateResetsRestartCount(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "please also handle the empty case"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Loop.Prompts[0].MaxRestarts = config.DefaultMaxRestarts
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+	// Pre-seed the process-crash counter and the same-signature streak
+	// tracker to simulate two crashes on the original prompt context.
+	if err := r.store(1).Set(restartsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(crashSignatureKey, "deadbeef"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sameCrashStreakKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// The crash budget is reset (all three crash-tracking keys cleared) so
+	// the fresh, feedback-informed attempt starts with a full budget.
+	if v, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restartsKey should be cleared after feedback resume, got %q", v)
+	}
+	if v, ok, _ := r.store(1).Get(crashSignatureKey); ok {
+		t.Errorf("crashSignatureKey should be cleared after feedback resume, got %q", v)
+	}
+	if v, ok, _ := r.store(1).Get(sameCrashStreakKey); ok {
+		t.Errorf("sameCrashStreakKey should be cleared after feedback resume, got %q", v)
+	}
+	// The issue-update counter still advanced (orthogonal budget).
+	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); !ok || v != "1" {
+		t.Fatalf("issueUpdateAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	// The resume comment names the reset because the prior counter was
+	// non-zero — operators can see the budget refresh, not just the
+	// attempt count.
+	if len(f.comments[1]) == 0 ||
+		!strings.Contains(f.comments[1][0], "process-crash restart budget has been reset") {
+		t.Fatalf("expected reset-budget mention in resume comment, got %v", f.comments[1])
+	}
+}
+
+// TestIssueUpdateResetDoesNotTouchCIOrInfra: the reset of the crash
+// budget on user feedback only clears the crash-tracking keys; CI-fix
+// and infra-retry budgets are orthogonal failure modes and must keep
+// their independent semantics.
+func TestIssueUpdateResetDoesNotTouchCIOrInfra(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "more context"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+	if err := r.store(1).Set(ciFixAttemptsKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(infraRetriesKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if v, ok, _ := r.store(1).Get(ciFixAttemptsKey); !ok || v != "1" {
+		t.Errorf("ciFixAttemptsKey should be untouched, got (%q, %v)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); !ok || v != "1" {
+		t.Errorf("infraRetriesKey should be untouched, got (%q, %v)", v, ok)
+	}
+}
+
+// TestIssueUpdateAtRestartCapStillResumes: a previously at-cap crash
+// counter does not gate the feedback resume — that was the entire point
+// of issue #479. The user comment must give the agent a fresh chance
+// even when prior crashes had exhausted MaxRestarts.
+func TestIssueUpdateAtRestartCapStillResumes(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.authoredComments[1] = []forges.Comment{
+		{Author: forges.User{Login: "guettli"}, Body: "try this hint"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Loop.Prompts[0].MaxRestarts = 3
+
+	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
+	if err := r.store(1).Set(restartsKey, "3"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// The redo happened — the at-cap counter did not block it.
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("at-cap restart counter must not block feedback resume, labels = %v", got)
+	}
+	// The counter was cleared, so the next crash will get a fresh budget
+	// instead of immediately escalating.
+	if v, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restartsKey should be cleared after feedback resume, got %q", v)
 	}
 }
 
