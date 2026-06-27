@@ -37,9 +37,7 @@ func TestListLiveLocksFiltersStaleAndNonMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Issue 1: live lock with a prompt recorded.
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +45,7 @@ func TestListLiveLocksFiltersStaleAndNonMeta(t *testing.T) {
 	if err := lock.Write(r.lockPath(2), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
 	}
+	ageLockfile(t, r.lockPath(2))
 	// A clone directory (no .meta suffix) -> ignored.
 	if err := os.MkdirAll(filepath.Join(r.IssuesDir, "1"), 0o755); err != nil {
 		t.Fatal(err)
