@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/guettli/agentloop/internal/lock"
 )
@@ -258,7 +259,13 @@ func (r *Runner) listLiveLocks() ([]liveLock, error) {
 		if !ok {
 			continue
 		}
-		info, live, err := r.isHeldLive(r.lockPath(n))
+		lockPath := r.lockPath(n)
+		if fi, err := os.Stat(lockPath); err == nil {
+			if time.Since(fi.ModTime()) < 30*time.Second {
+				continue
+			}
+		}
+		info, live, err := r.isHeldLive(lockPath)
 		if err != nil {
 			return nil, err
 		}

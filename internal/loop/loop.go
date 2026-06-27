@@ -2295,6 +2295,20 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	// it to the conflict-fix relaunch so the agent can resolve it itself
 	// (issue #294). A non-conflict error (network/fetch/etc.) leaves the
 	// CI-fix attempt unburned so the next tick can retry.
+	if err := r.ensureCloneAtSHA(ctx, n, pr.HeadSHA); err != nil {
+		if isMirrorLag(err) {
+			return nil
+		}
+		return err
+	}
+	if r.HelperCmd != "" {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+			return err
+		}
+	}
+	if err := clone.ActivatePreCommit(ctx, r.cloneDir(n)); err != nil {
+		return err
+	}
 	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
 		unmerged, _ := r.hasUnmergedPaths(r.cloneDir(n))
 		if unmerged {
