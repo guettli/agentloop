@@ -42,6 +42,67 @@ func TestSyncTimelineSectionUpsertsBlock(t *testing.T) {
 	if !strings.Contains(body, "💤 waiting for human") {
 		t.Errorf("expected the plan-done → code WaitForDecision row, got:\n%s", body)
 	}
+	// The same sync call writes the wait-state note at the top of the body
+	// (#537). Both blocks are upserted together so a reader never sees the
+	// timeline table without the matching one-line summary, and vice versa.
+	if !strings.Contains(body, "<!-- agentloop:waitstate -->") {
+		t.Errorf("wait-state marker missing from body:\n%s", body)
+	}
+	if !strings.Contains(body, "**Current state:**") {
+		t.Errorf("expected the Current state note alongside the timeline table, got:\n%s", body)
+	}
+	i := strings.Index(body, "<!-- agentloop:waitstate -->")
+	j := strings.Index(body, "<!-- agentloop:timeline -->")
+	if i < 0 || j < 0 || i >= j {
+		t.Errorf("expected wait-state block above timeline block, got positions wait=%d timeline=%d", i, j)
+	}
+}
+
+// TestSyncTimelineSectionRemovesStaleWaitStateBlock: an issue that
+// previously had a wait-state note but now reports no events (e.g. the
+// loop was reset) has the note stripped on the next sync, matching the
+// behaviour for the timeline block.
+func TestSyncTimelineSectionRemovesStaleWaitStateBlock(t *testing.T) {
+	f := newFake()
+	f.add(17, "guettli", "open")
+	f.issues[17].Body = "feature\n\n<!-- agentloop:waitstate -->\nstale\n<!-- /agentloop:waitstate -->\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
+	if err := r.syncTimelineSection(context.Background(), f.issues[17]); err != nil {
+		t.Fatalf("syncTimelineSection: %v", err)
+	}
+	body := f.issues[17].Body
+	if strings.Contains(body, "<!-- agentloop:waitstate -->") {
+		t.Errorf("stale wait-state block should have been stripped, got:\n%s", body)
+	}
+}
+
+// TestSyncTimelineSectionWaitForDependsOn covers the specialisation
+// listed in #537: when the agentloop:waiting block is already present on
+// the body (the dependency-waiting flow upserts it earlier in the tick)
+// and the trailing segment classifies as WaitForAgent, the top-of-issue
+// note reads "waiting for depends-on issue" instead of the generic
+// "waiting for agent" chip.
+func TestSyncTimelineSectionWaitForDependsOn(t *testing.T) {
+	f := newFake()
+	f.add(19, "guettli", "open", "loop/plan")
+	f.issues[19].Body = "Feature.\n\n<!-- agentloop:waiting -->\n## agentloop\n\n⏳ blocked\n<!-- /agentloop:waiting -->\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+	f.labelEvents[19] = []tracker.LabelEvent{
+		{Name: "loop/plan", Action: tracker.LabelActionLabeled, CreatedAt: time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)},
+	}
+
+	if err := r.syncTimelineSection(context.Background(), f.issues[19]); err != nil {
+		t.Fatalf("syncTimelineSection: %v", err)
+	}
+	body := f.issues[19].Body
+	if !strings.Contains(body, "💤 waiting for depends-on issue") {
+		t.Errorf("expected the depends-on specialisation alongside the agentloop:waiting block, got:\n%s", body)
+	}
 }
 
 // TestSyncTimelineSectionNoOpWhenEmpty: an issue with no events and no
