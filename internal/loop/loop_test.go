@@ -1732,9 +1732,7 @@ func TestRunAutoResolvesStaleOutputLabel(t *testing.T) {
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	// Keep an agent "live" for issue 2 so start/finish do not act on it.
-	if err := lock.Write(r.lockPath(2), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(2))
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1828,6 +1826,30 @@ func liveProc(t *testing.T) lock.Info {
 	return info
 }
 
+// writeLiveLockAged writes a lock owned by a real live process and back-dates
+// the lockfile past listLiveLocks' freshness grace (30s) so reconcile and the
+// watchdog see it. Tests that simulate an established agent lock — as opposed
+// to one freshly written by a just-dispatched worker — use this helper instead
+// of calling lock.Write directly so the grace window introduced for the
+// first-run webhook race does not hide the lock.
+func writeLiveLockAged(t *testing.T, path string) {
+	t.Helper()
+	if err := lock.Write(path, liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, path)
+}
+
+// ageLockfile back-dates the lockfile at path so it appears older than
+// listLiveLocks' freshness grace.
+func ageLockfile(t *testing.T, path string) {
+	t.Helper()
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestReconcileFlagsOrphanWhenLabelRemoved: a live agent lock whose issue lost
 // its InProcessLabel (removed by hand) is flagged NeedSupervisor and its lock
 // is released.
@@ -1835,9 +1857,7 @@ func TestReconcileFlagsOrphanWhenLabelRemoved(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open") // InProcessLabel removed externally
 	r := newRunner(t, f, "")
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -1865,9 +1885,7 @@ func TestReconcileLeavesHealthyAgentAlone(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -1892,9 +1910,7 @@ func TestReconcileFallbackWithoutPromptMeta(t *testing.T) {
 	f.add(2, "guettli", "open", "loop/plan-in-process") // still in-process -> healthy
 	r := newRunner(t, f, "")
 	for _, n := range []int{1, 2} {
-		if err := lock.Write(r.lockPath(n), liveProc(t)); err != nil {
-			t.Fatal(err)
-		}
+		writeLiveLockAged(t, r.lockPath(n))
 		// Deliberately do not set promptKey.
 	}
 
@@ -1914,9 +1930,7 @@ func TestReconcileFallbackWithoutPromptMeta(t *testing.T) {
 func TestReconcileHandlesDeletedIssue(t *testing.T) {
 	f := newFake() // issue 1 intentionally absent
 	r := newRunner(t, f, "")
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -1933,9 +1947,7 @@ func TestReconcileStopsAgentWhenIssueClosed(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "closed", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -1955,9 +1967,7 @@ func TestReconcileStopsAgentWhenSupervisorLabelSet(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process", SupervisorLabel)
 	r := newRunner(t, f, "")
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -1984,9 +1994,7 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	if _, err := r.store(1).CreateRun(now().Add(-30 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -2021,9 +2029,7 @@ func TestWatchdogLeavesRecentAgent(t *testing.T) {
 	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
-		t.Fatal(err)
-	}
+	writeLiveLockAged(t, r.lockPath(1))
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
