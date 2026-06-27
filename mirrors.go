@@ -84,7 +84,10 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 	r.mu.Unlock()
 
 	if !ok {
-		under, err := tracker.New(ctx, l.Config.RepoURL)
+		under, err := tracker.New(ctx, l.Config.RepoURL,
+			tracker.WithLoopName(l.Name),
+			tracker.WithObserver(r.reg),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +161,7 @@ func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirro
 		return &loopMirror{tr: under, metrics: mm}
 	}
 	m.AttachMetrics(mm)
-	cached := tracker.NewCachedClient(under, m)
+	cached := tracker.NewCachedClient(under, m, tracker.WithCacheObserver(r.reg))
 	rec := forgemirror.NewReconciler(m, cached, r.recCfg)
 	go rec.Run(r.ctx)
 

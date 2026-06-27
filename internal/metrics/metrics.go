@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/forgeapi"
 )
 
 // Snapshot is the per-tick delta the loop hands to the registry at the end of
@@ -137,11 +138,33 @@ type Registry struct {
 	// counters these are incremented continuously by the Reconciler / mirror,
 	// not folded in from a tick Snapshot.
 	forge map[string]uint64
+
+	// forgeAPI counts every forge HTTP call observed by forgeapi.Transport
+	// (issue #512), keyed by the rendered series suffix so the same map can
+	// hold the call counter and the cache counters without splaying into
+	// typed maps.
+	forgeAPI map[string]uint64
+
+	// forgeAPIDuration accumulates per-route duration histogram counts. Each
+	// key is the bucket series ("agentloop_forge_api_duration_seconds_bucket{…,le=\"X\"}").
+	// Sum and Count are tracked separately under their own keys.
+	forgeAPIDuration map[string]uint64
+
+	// forgeAPILimits is the live rate-limit gauge keyed by series suffix. A
+	// gauge tracks the most recent value, not a sum, so this map is
+	// overwritten rather than incremented.
+	forgeAPILimits map[string]int64
 }
 
 // NewRegistry returns a fresh Registry.
 func NewRegistry() *Registry {
-	return &Registry{loops: make(map[string]*loopState), forge: make(map[string]uint64)}
+	return &Registry{
+		loops:            make(map[string]*loopState),
+		forge:            make(map[string]uint64),
+		forgeAPI:         make(map[string]uint64),
+		forgeAPIDuration: make(map[string]uint64),
+		forgeAPILimits:   make(map[string]int64),
+	}
 }
 
 // forgemirror counter metric names.
@@ -176,6 +199,152 @@ func (r *Registry) incForge(series string) {
 	}
 	r.forge[series]++
 	r.mu.Unlock()
+}
+
+// ---- forge API instrumentation (issue #512) -------------------------------
+
+// forgeAPI metric names.
+const (
+	forgeAPICallsMetric         = "agentloop_forge_api_requests_total"
+	forgeAPIDurationMetric      = "agentloop_forge_api_duration_seconds"
+	forgeAPIRateLimitMetric     = "agentloop_forge_api_ratelimit_remaining"
+	forgeAPIRateLimitMaxMetric  = "agentloop_forge_api_ratelimit_limit"
+	forgeAPIRateLimitUsedMetric = "agentloop_forge_api_ratelimit_used"
+	forgeAPICacheMetric         = "agentloop_forge_api_cache_total"
+)
+
+// forgeAPIDurationBuckets is the histogram bucket boundaries (in seconds) for
+// per-call latency. Picked to span the realistic spread of GitHub REST calls
+// — a few ms for a cached 304 response up to multi-second large list calls —
+// while keeping the series count per route bounded.
+var forgeAPIDurationBuckets = []float64{
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+}
+
+var _ forgeapi.Observer = (*Registry)(nil)
+
+// RecordCall implements forgeapi.Observer.
+func (r *Registry) RecordCall(c forgeapi.CallEvent) {
+	if r == nil {
+		return
+	}
+	status := strconv.Itoa(c.StatusCode)
+	if c.StatusCode == 0 {
+		status = "error"
+	}
+	labels := forgeAPICallLabels(c.Loop, c.Repo, c.Method, c.Route, status)
+	r.mu.Lock()
+	if r.forgeAPI == nil {
+		r.forgeAPI = make(map[string]uint64)
+	}
+	r.forgeAPI[forgeAPICallsMetric+labels]++
+	r.observeDurationLocked(c.Loop, c.Repo, c.Method, c.Route, c.Duration.Seconds())
+	r.mu.Unlock()
+}
+
+// observeDurationLocked increments the histogram buckets, sum and count for
+// one call. Must be called with r.mu held.
+func (r *Registry) observeDurationLocked(loop, repo, method, route string, sec float64) {
+	if r.forgeAPIDuration == nil {
+		r.forgeAPIDuration = make(map[string]uint64)
+	}
+	base := forgeAPIDurationLabels(loop, repo, method, route)
+	for _, b := range forgeAPIDurationBuckets {
+		if sec <= b {
+			key := forgeAPIDurationMetric + "_bucket" + bucketLabel(base, strconv.FormatFloat(b, 'f', -1, 64))
+			r.forgeAPIDuration[key]++
+		}
+	}
+	// +Inf bucket always increments.
+	r.forgeAPIDuration[forgeAPIDurationMetric+"_bucket"+bucketLabel(base, "+Inf")]++
+	r.forgeAPIDuration[forgeAPIDurationMetric+"_count"+base]++
+	// Sum is tracked as a uint64 of microseconds to avoid storing a float
+	// here; the renderer converts back to seconds.
+	r.forgeAPIDuration[forgeAPIDurationMetric+"_sum_micros"+base] += uint64(sec * 1e6)
+}
+
+// RecordRateLimit implements forgeapi.Observer.
+func (r *Registry) RecordRateLimit(e forgeapi.RateLimitEvent) {
+	if r == nil || !e.HasBudget() {
+		return
+	}
+	labels := forgeAPIRateLimitLabels(e.Loop, e.Repo, e.Resource)
+	r.mu.Lock()
+	if r.forgeAPILimits == nil {
+		r.forgeAPILimits = make(map[string]int64)
+	}
+	r.forgeAPILimits[forgeAPIRateLimitMetric+labels] = e.Remaining
+	r.forgeAPILimits[forgeAPIRateLimitMaxMetric+labels] = e.Limit
+	r.forgeAPILimits[forgeAPIRateLimitUsedMetric+labels] = e.Used
+	r.mu.Unlock()
+}
+
+// RecordCache implements forgeapi.Observer.
+func (r *Registry) RecordCache(cache, result string) {
+	if r == nil {
+		return
+	}
+	labels := `{cache=` + quoteLabel(cache) + `,result=` + quoteLabel(result) + `}`
+	r.mu.Lock()
+	if r.forgeAPI == nil {
+		r.forgeAPI = make(map[string]uint64)
+	}
+	r.forgeAPI[forgeAPICacheMetric+labels]++
+	r.mu.Unlock()
+}
+
+func forgeAPICallLabels(loop, repo, method, route, status string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(`loop=`)
+	b.WriteString(quoteLabel(loop))
+	b.WriteString(`,repo=`)
+	b.WriteString(quoteLabel(repo))
+	b.WriteString(`,method=`)
+	b.WriteString(quoteLabel(method))
+	b.WriteString(`,route=`)
+	b.WriteString(quoteLabel(route))
+	b.WriteString(`,status=`)
+	b.WriteString(quoteLabel(status))
+	b.WriteByte('}')
+	return b.String()
+}
+
+func forgeAPIDurationLabels(loop, repo, method, route string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(`loop=`)
+	b.WriteString(quoteLabel(loop))
+	b.WriteString(`,repo=`)
+	b.WriteString(quoteLabel(repo))
+	b.WriteString(`,method=`)
+	b.WriteString(quoteLabel(method))
+	b.WriteString(`,route=`)
+	b.WriteString(quoteLabel(route))
+	b.WriteByte('}')
+	return b.String()
+}
+
+func forgeAPIRateLimitLabels(loop, repo, resource string) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(`loop=`)
+	b.WriteString(quoteLabel(loop))
+	b.WriteString(`,repo=`)
+	b.WriteString(quoteLabel(repo))
+	b.WriteString(`,resource=`)
+	b.WriteString(quoteLabel(resource))
+	b.WriteByte('}')
+	return b.String()
+}
+
+// bucketLabel rewrites the trailing "}" of base to ",le=\"X\"}" so the
+// histogram bucket suffix shares the route/method/loop labels of its parent.
+func bucketLabel(base, le string) string {
+	if !strings.HasSuffix(base, "}") {
+		return base
+	}
+	return base[:len(base)-1] + `,le=` + quoteLabel(le) + `}`
 }
 
 // RecordTick adds one tick's deltas to the cumulative counters for loopName.
@@ -324,6 +493,7 @@ func (r *Registry) Render(w io.Writer) error {
 	}
 
 	r.renderForge(&b)
+	r.renderForgeAPI(&b)
 
 	bi := buildinfo.Get()
 	b.WriteString("# HELP agentloop_build_info Build metadata of the running agentloop binary.\n")
@@ -354,6 +524,15 @@ var forgeHelp = map[string]string{
 	forgeResyncMetric:      "Total ResyncLists runs by trigger (startup|periodic).",
 }
 
+// forgeAPIHelp maps each forge-API metric name to its HELP text.
+var forgeAPIHelp = map[string]string{
+	forgeAPICallsMetric:         "Total number of forge HTTP requests by loop, repo, method, normalized route and status (issue #512).",
+	forgeAPICacheMetric:         "Total number of forge cache lookups by cache name and result (hit|miss).",
+	forgeAPIRateLimitMetric:     "Most recent X-RateLimit-Remaining observed on a forge response, per loop/repo/resource.",
+	forgeAPIRateLimitMaxMetric:  "Most recent X-RateLimit-Limit observed on a forge response, per loop/repo/resource.",
+	forgeAPIRateLimitUsedMetric: "Most recent X-RateLimit-Used observed on a forge response, per loop/repo/resource.",
+}
+
 // renderForge writes the forgemirror counters in stable order: grouped by
 // metric name (with one HELP/TYPE header each), series sorted alphabetically.
 func (r *Registry) renderForge(b *strings.Builder) {
@@ -382,6 +561,115 @@ func (r *Registry) renderForge(b *strings.Builder) {
 			emittedHeader[name] = true
 		}
 		fmt.Fprintf(b, "%s %d\n", s, vals[s])
+	}
+}
+
+// renderForgeAPI writes the forge HTTP counters, the latency histogram and
+// the rate-limit gauges in stable order (counter series, then histogram series,
+// then cache-result counter, then gauges). Each metric name emits one
+// HELP/TYPE header and its series are sorted alphabetically inside the block
+// so a diff against last tick's scrape stays comprehensible.
+func (r *Registry) renderForgeAPI(b *strings.Builder) {
+	r.mu.Lock()
+	counts := copyUint64Map(r.forgeAPI)
+	durations := copyUint64Map(r.forgeAPIDuration)
+	limits := make(map[string]int64, len(r.forgeAPILimits))
+	for k, v := range r.forgeAPILimits {
+		limits[k] = v
+	}
+	r.mu.Unlock()
+
+	renderCounterBlock(b, counts, forgeAPIHelp, []string{forgeAPICallsMetric, forgeAPICacheMetric})
+
+	// Histogram block: bucket/count series are counters, sum is a counter in
+	// seconds. The internal _sum_micros storage is converted back to seconds
+	// here so the exposed metric matches Prometheus convention.
+	hasHistogram := false
+	for k := range durations {
+		if strings.HasPrefix(k, forgeAPIDurationMetric) {
+			hasHistogram = true
+			break
+		}
+	}
+	if hasHistogram {
+		fmt.Fprintf(b, "# HELP %s Per-call latency distribution of forge HTTP requests, in seconds.\n", forgeAPIDurationMetric)
+		fmt.Fprintf(b, "# TYPE %s histogram\n", forgeAPIDurationMetric)
+		keys := make([]string, 0, len(durations))
+		for k := range durations {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := durations[k]
+			if strings.Contains(k, "_sum_micros") {
+				// Convert to seconds for the exposed _sum series.
+				sec := float64(v) / 1e6
+				out := strings.Replace(k, "_sum_micros", "_sum", 1)
+				fmt.Fprintf(b, "%s %s\n", out, strconv.FormatFloat(sec, 'f', -1, 64))
+				continue
+			}
+			fmt.Fprintf(b, "%s %d\n", k, v)
+		}
+	}
+
+	if len(limits) > 0 {
+		renderGaugeBlock(b, limits, forgeAPIHelp, []string{
+			forgeAPIRateLimitMetric,
+			forgeAPIRateLimitMaxMetric,
+			forgeAPIRateLimitUsedMetric,
+		})
+	}
+}
+
+func copyUint64Map(in map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// renderCounterBlock writes one HELP/TYPE header per metric name in order,
+// then all matching series sorted alphabetically. Metrics with no recorded
+// series are skipped silently.
+func renderCounterBlock(b *strings.Builder, series map[string]uint64, help map[string]string, names []string) {
+	for _, name := range names {
+		matching := make([]string, 0)
+		for k := range series {
+			if strings.HasPrefix(k, name+"{") || k == name {
+				matching = append(matching, k)
+			}
+		}
+		if len(matching) == 0 {
+			continue
+		}
+		sort.Strings(matching)
+		fmt.Fprintf(b, "# HELP %s %s\n", name, help[name])
+		fmt.Fprintf(b, "# TYPE %s counter\n", name)
+		for _, s := range matching {
+			fmt.Fprintf(b, "%s %d\n", s, series[s])
+		}
+	}
+}
+
+// renderGaugeBlock is the gauge analogue of renderCounterBlock.
+func renderGaugeBlock(b *strings.Builder, series map[string]int64, help map[string]string, names []string) {
+	for _, name := range names {
+		matching := make([]string, 0)
+		for k := range series {
+			if strings.HasPrefix(k, name+"{") || k == name {
+				matching = append(matching, k)
+			}
+		}
+		if len(matching) == 0 {
+			continue
+		}
+		sort.Strings(matching)
+		fmt.Fprintf(b, "# HELP %s %s\n", name, help[name])
+		fmt.Fprintf(b, "# TYPE %s gauge\n", name)
+		for _, s := range matching {
+			fmt.Fprintf(b, "%s %d\n", s, series[s])
+		}
 	}
 }
 
