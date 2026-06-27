@@ -832,10 +832,12 @@ Two prompts in one repo, each with its own label triple:
 
 A human adds `loop/plan` to an issue. agentloop runs the plan agent → upserts the plan markdown into
 a managed block (`<!-- agentloop:plan --> … <!-- /agentloop:plan -->`) at the top of the issue body,
-overwriting the previous block on every re-trigger → moves the issue to `loop/plan-done`. A human
-reviews the plan in the issue description and leaves comments on the issue; agentloop forwards them
-to the planning agent on the next tick so it can revise the plan. When the plan is right, the human
-adds `loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code
+overwriting the previous block on every re-trigger → moves the issue to `loop/plan-done`. When the
+issue is ambiguous the plan opens with a numbered `## Questions` section so the human can clear
+those up before any code is written. A human reviews the plan in the issue description and leaves
+comments on the issue (answering any questions by number); agentloop forwards them to the planning
+agent on the next tick so it can revise the plan and drop the resolved questions. When the plan is
+right, the human adds `loop/code` to the same issue (moving it out of `loop/plan-done`). agentloop runs the code
 agent, which opens its own PR and exits. Because the `code` prompt declares a `ciGateLabel`, the
 issue is then held in `loop/code-ci-pending` until CI on that PR passes: a failure resumes the agent
 to fix it (up to `maxCIFixes` times, then `NeedSupervisor`); CI that stays pending past
