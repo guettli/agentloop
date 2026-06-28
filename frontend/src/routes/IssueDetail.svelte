@@ -226,8 +226,16 @@
     {#if detail.runs.length === 0}
       <p class="muted">No runs yet.</p>
     {:else}
+      {@const showAccount = detail.runs.some((r) => !!r.account)}
       <table>
-        <thead><tr><th>Run</th><th>Started</th><th>Result</th></tr></thead>
+        <thead>
+          <tr>
+            <th>Run</th>
+            <th>Started</th>
+            <th>Result</th>
+            {#if showAccount}<th>Account</th>{/if}
+          </tr>
+        </thead>
         <tbody>
           {#each detail.runs as run (run.id)}
             <tr>
@@ -242,6 +250,11 @@
                   <span class="muted">—</span>
                 {/if}
               </td>
+              {#if showAccount}
+                <td class="muted" title="Operator-supplied account label from the loop's acpx-config">
+                  {run.account || "—"}
+                </td>
+              {/if}
             </tr>
           {/each}
         </tbody>

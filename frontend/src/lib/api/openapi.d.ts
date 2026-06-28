@@ -674,6 +674,14 @@ export interface components {
              *     (only set on the latest run of the first page).
              */
             expanded: boolean;
+            /**
+             * @description Operator-supplied account label from the loop's `acpx-config`
+             *     (`agent.Config.Account`). Empty when the field was left blank or
+             *     the run predates the dispatcher staging the file. Surfaced so a
+             *     user with several agent logins can see which one a given run
+             *     used (issue #543).
+             */
+            account: string;
         };
         /** @description One run's parsed transcript plus the presence of raw files. */
         RunDetail: {

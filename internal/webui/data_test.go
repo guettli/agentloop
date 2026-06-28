@@ -282,6 +282,7 @@ type issueFixture struct {
 	session   string
 	runStart  time.Time
 	runOutput string
+	runConfig *agent.Config // staged as acpx-config in the run dir when non-nil
 	lock      *lock.Info
 }
 
@@ -309,6 +310,11 @@ func writeIssue(t *testing.T, dataDir, loopName string, n int, f issueFixture) {
 		}
 		if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(f.runOutput), 0o644); err != nil {
 			t.Fatal(err)
+		}
+		if f.runConfig != nil {
+			if _, err := agent.WriteConfig(runDir, f.runConfig); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if f.lock != nil {
@@ -375,6 +381,57 @@ func writeRunStatsFile(t *testing.T, dataDir, loopName string, issueNum int, sta
 		`,"outputTokens":` + strconv.Itoa(outTokens) + `}`
 	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestIssueRunsAccount asserts the account label from a run's staged
+// acpx-config flows into RunView.Account, and that runs without that file
+// (older runs, malformed config) report an empty string instead of failing
+// the listing. Drives the UI surfacing requested in issue #543.
+func TestIssueRunsAccount(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	// Newest run carries acpx-config with an account label.
+	writeIssue(t, dataDir, "demo", 7, issueFixture{
+		prompt:    "plan",
+		runStart:  now,
+		runOutput: stopReasonResult("end_turn"),
+		runConfig: &agent.Config{Agent: "claude", Account: "work@acme"},
+	})
+	// Append an older run with no acpx-config — the listing must still
+	// succeed, with an empty Account.
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	if _, err := meta.New(metaDir).CreateRun(now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	runs, total, err := d.IssueRuns("demo", 7, 0, 10)
+	if err != nil {
+		t.Fatalf("IssueRuns: %v", err)
+	}
+	if total != 2 || len(runs) != 2 {
+		t.Fatalf("got total=%d runs=%d, want both 2", total, len(runs))
+	}
+	// runsWindow returns newest-first.
+	if got := runs[0].Account; got != "work@acme" {
+		t.Errorf("runs[0].Account = %q, want %q", got, "work@acme")
+	}
+	if got := runs[1].Account; got != "" {
+		t.Errorf("runs[1].Account = %q, want empty (no acpx-config)", got)
 	}
 }
 

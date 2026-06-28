@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -314,6 +315,8 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 			if !iv.HasLatestRun || iv.LatestRun == "" {
 				continue
 			}
+			runDir := filepath.Join(p.Data.DataDir, lv.Name, "issues",
+				strconv.Itoa(iv.Number)+MetaSuffix, iv.LatestRun)
 			rv := apiv1.RunView{
 				Name:     iv.LatestRun,
 				Id:       runDirID(iv.LatestRun),
@@ -321,6 +324,7 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 				Result:   toAPIRunResult(iv.Result),
 				LoopName: lv.Name,
 				IssueNum: int32(iv.Number),
+				Account:  readRunAccount(runDir),
 			}
 			rb, err := json.Marshal(rv)
 			if err != nil {

@@ -149,6 +149,12 @@ type RunView struct {
 	Result   *agent.Result
 	LoopName string
 	IssueNum int
+	// Account is the free-text operator label copied from the run's
+	// acpx-config (see agent.Config.Account). Empty when the run dir has no
+	// acpx-config (older runs predating the dispatcher writing it) or when
+	// the operator left the field blank. Surfaced so the curious user can
+	// verify which login the agent ran under (issue #543).
+	Account string
 	// Expanded is true on the run the SPA should render pre-opened. The server
 	// only sets this on the latest run of the initial page; lazily-loaded older
 	// batches all stay collapsed.
@@ -892,9 +898,24 @@ func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset,
 			Result:   res,
 			LoopName: loopName,
 			IssueNum: issueNum,
+			Account:  readRunAccount(runDir),
 		})
 	}
 	return runs, total, nil
+}
+
+// readRunAccount returns the operator-supplied account label stored in the
+// run directory's acpx-config, or "" when the file is missing/malformed.
+// The dispatcher writes the loop's acpx-config (which carries
+// agent.Config.Account) next to the rendered prompt for every dispatched
+// run, so newly-launched runs always have it; older runs predating that
+// staging step do not, and the empty string is the silent fallback.
+func readRunAccount(runDir string) string {
+	cfg, err := agent.LoadConfig(filepath.Join(runDir, agent.AcpxConfigFile))
+	if err != nil {
+		return ""
+	}
+	return cfg.Account
 }
 
 // runDirID returns a dot-free id derived from a run directory name. The raw
