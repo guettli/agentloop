@@ -87,6 +87,15 @@ type Config struct {
 	// not block.
 	OnWebhookDirty func(loopName string, ev webhook.Event, body []byte)
 
+	// OnWebhookHint, if set, is invoked with the verified event and raw body
+	// just before OnWebhook, so the daemon can extract the affected issue /
+	// PR number and record a targeted hint for the next tick (issue #556).
+	// The handler does not decode the body itself — it hands the verified
+	// envelope back out. Must not block. nil disables targeted hints: the
+	// tick still fires (OnWebhook), it just scans every loop's per-prompt
+	// polls as a broad wake.
+	OnWebhookHint func(loopName string, ev webhook.Event, body []byte)
+
 	// DefaultWebhookSecret is the daemon-wide webhook secret used to verify a
 	// delivery when a loop's config does not set its own webhookSecret. It is
 	// the secret auto-installed hooks are registered with. Empty leaves loops
