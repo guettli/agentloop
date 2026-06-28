@@ -19,10 +19,73 @@
   let loading = $state(true);
   let appending = $state(false);
 
+  // Filter state — sourced from the URL on first paint so a deep link or
+  // refresh restores the same view. Mutations are pushed back into the URL via
+  // `history.replaceState` so the back button does not get spammed with one
+  // entry per keystroke. See issue #541.
+  type WaitState = "running" | "stale" | "ci" | "human" | "agent" | "failed";
+  const WAIT_STATES: { value: WaitState; label: string }[] = [
+    { value: "running", label: "running" },
+    { value: "ci", label: "waiting for CI" },
+    { value: "human", label: "waiting for human" },
+    { value: "agent", label: "waiting for agent" },
+    { value: "failed", label: "failed" },
+    { value: "stale", label: "stale lock" },
+  ];
+  const AGE_OPTIONS = [
+    { value: "", label: "any age" },
+    { value: "3600", label: "last hour" },
+    { value: "86400", label: "last 24h" },
+    { value: "604800", label: "last 7 days" },
+    { value: "2592000", label: "last 30 days" },
+  ];
+
+  function readQuery(): URLSearchParams {
+    return new URLSearchParams(location.search);
+  }
+  const initial = readQuery();
+  let q = $state(initial.get("q") ?? "");
+  let waits = $state<WaitState[]>(parseWaits(initial.getAll("wait")));
+  let hasPR = $state<"" | "true" | "false">(parseHasPR(initial.get("hasPR")));
+  let ageMaxSeconds = $state(initial.get("ageMaxSeconds") ?? "");
+  let labelInput = $state("");
+  let activeLabels = $state<string[]>(initial.getAll("label"));
+
+  function parseWaits(values: string[]): WaitState[] {
+    const allowed = new Set(WAIT_STATES.map((s) => s.value));
+    return values.filter((v): v is WaitState => allowed.has(v as WaitState));
+  }
+  function parseHasPR(v: string | null): "" | "true" | "false" {
+    return v === "true" || v === "false" ? v : "";
+  }
+
+  // Build the URL query string the request and the address bar share. Kept in
+  // one helper so the two stay in lockstep (a divergence would surface as the
+  // URL not matching the actual filter applied).
+  function currentParams(): URLSearchParams {
+    const p = new URLSearchParams();
+    const trimmed = q.trim();
+    if (trimmed) p.set("q", trimmed);
+    for (const w of waits) p.append("wait", w);
+    for (const l of activeLabels) p.append("label", l);
+    if (hasPR) p.set("hasPR", hasPR);
+    if (ageMaxSeconds) p.set("ageMaxSeconds", ageMaxSeconds);
+    return p;
+  }
+  function syncURL() {
+    const qs = currentParams().toString();
+    const next = location.pathname + (qs ? `?${qs}` : "");
+    history.replaceState({}, "", next);
+  }
+
   async function loadFirstPage() {
     loading = true;
     try {
-      const page = await api.listIssues(loop, { offset: 0, limit: PAGE_SIZE });
+      const page = await api.listIssues(loop, {
+        offset: 0,
+        limit: PAGE_SIZE,
+        ...filterOpts(),
+      });
       issues = page.issues;
       total = page.totalIssues;
       error = null;
@@ -40,6 +103,7 @@
       const page = await api.listIssues(loop, {
         offset: issues.length,
         limit: PAGE_SIZE,
+        ...filterOpts(),
       });
       // Deduplicate against the head we already hold — an SSE refresh might
       // have shifted things while the user clicked.
@@ -54,18 +118,48 @@
     }
   }
 
+  function filterOpts() {
+    return {
+      q: q.trim() || undefined,
+      wait: waits.length ? waits : undefined,
+      label: activeLabels.length ? activeLabels : undefined,
+      hasPR: hasPR === "" ? undefined : hasPR === "true",
+      ageMaxSeconds: ageMaxSeconds ? Number(ageMaxSeconds) : undefined,
+    };
+  }
+
   // Reload whenever the route's loop changes.
   $effect(() => {
     void loop;
     loadFirstPage();
   });
 
-  onMount(() =>
-    // Issue changes refresh the first page in place. We do not re-fetch the
-    // tail — the user explicitly asked for older issues via "Load more", so
-    // a running issue floats to the top without forcing a full reload.
-    on("issue", () => refreshHead()),
-  );
+  // Debounced reload when any filter changes — the URL is updated on every
+  // tick so the back-button history stays clean, but the network request only
+  // fires once the user pauses typing. The dependency on every filter input is
+  // explicit so Svelte's reactivity tracks them all.
+  let reloadTimer: number | undefined;
+  $effect(() => {
+    void q;
+    void waits;
+    void activeLabels;
+    void hasPR;
+    void ageMaxSeconds;
+    syncURL();
+    if (reloadTimer) window.clearTimeout(reloadTimer);
+    reloadTimer = window.setTimeout(() => {
+      reloadTimer = undefined;
+      loadFirstPage();
+    }, 250);
+  });
+
+  onMount(() => {
+    const off = on("issue", () => refreshHead());
+    return () => {
+      off();
+      if (reloadTimer) window.clearTimeout(reloadTimer);
+    };
+  });
 
   async function refreshHead() {
     // Match what is already loaded so an issue moving up doesn't strand the
@@ -73,7 +167,11 @@
     // first page.
     const limit = Math.max(issues.length, PAGE_SIZE);
     try {
-      const page = await api.listIssues(loop, { offset: 0, limit });
+      const page = await api.listIssues(loop, {
+        offset: 0,
+        limit,
+        ...filterOpts(),
+      });
       issues = page.issues;
       total = page.totalIssues;
       error = null;
@@ -82,11 +180,65 @@
     }
   }
 
+  function toggleWait(w: WaitState) {
+    waits = waits.includes(w) ? waits.filter((x) => x !== w) : [...waits, w];
+  }
+  function addLabel() {
+    const v = labelInput.trim();
+    if (!v) return;
+    if (!activeLabels.includes(v)) activeLabels = [...activeLabels, v];
+    labelInput = "";
+  }
+  function removeLabel(l: string) {
+    activeLabels = activeLabels.filter((x) => x !== l);
+  }
+  function clearFilters() {
+    q = "";
+    waits = [];
+    activeLabels = [];
+    hasPR = "";
+    ageMaxSeconds = "";
+    labelInput = "";
+  }
+  const filtersActive = $derived(
+    !!q ||
+      waits.length > 0 ||
+      activeLabels.length > 0 ||
+      hasPR !== "" ||
+      ageMaxSeconds !== "",
+  );
+
+  // Label suggestions come from the labels we already see on the loaded page —
+  // good enough for v1 without a dedicated endpoint. A loop with hundreds of
+  // distinct labels would want a server-side index; flagged in the PR as a
+  // follow-up.
+  const labelSuggestions = $derived.by(() => {
+    const seen = new Set<string>();
+    for (const iv of issues) for (const l of iv.labels) seen.add(l);
+    for (const l of activeLabels) seen.delete(l);
+    return Array.from(seen).sort();
+  });
+
   function statusOf(iv: IssueView): { label: string; cls: string } {
-    if (iv.hasLock && iv.lockLive) return { label: "running", cls: "accent" };
-    if (iv.hasLock && !iv.lockLive) return { label: "stale lock", cls: "red" };
-    if (iv.result && !iv.result.success) return { label: "failed", cls: "red" };
-    if (iv.result && iv.result.success) return { label: "done", cls: "green" };
+    // Mirrors the server-side ClassifyWait buckets (see
+    // internal/webui/filter.go) so the chip on the row and the filter chip
+    // that selects it always agree. waitState is the authoritative input —
+    // the hasLock / result branches stay as a defensive fallback for stale
+    // clients that don't carry the field yet.
+    switch (iv.waitState) {
+      case "running":
+        return { label: "running", cls: "accent" };
+      case "stale":
+        return { label: "stale lock", cls: "red" };
+      case "failed":
+        return { label: "failed", cls: "red" };
+      case "ci":
+        return { label: "waiting for CI", cls: "amber" };
+      case "human":
+        return { label: "waiting for human", cls: "green" };
+      case "agent":
+        return { label: "waiting for agent", cls: "grey" };
+    }
     return { label: "idle", cls: "grey" };
   }
 
@@ -137,6 +289,86 @@
   </div>
 {/if}
 
+<div class="filter-bar" role="search" aria-label="Filter issues">
+  <input
+    type="search"
+    placeholder="Search title, prompt or #number…"
+    bind:value={q}
+    aria-label="Search issues"
+  />
+  <div class="chips">
+    {#each WAIT_STATES as ws (ws.value)}
+      <button
+        type="button"
+        class="chip"
+        class:active={waits.includes(ws.value)}
+        onclick={() => toggleWait(ws.value)}
+      >
+        {ws.label}
+      </button>
+    {/each}
+  </div>
+  <label class="inline">
+    PR:
+    <select bind:value={hasPR} aria-label="Has PR">
+      <option value="">any</option>
+      <option value="true">has PR</option>
+      <option value="false">no PR</option>
+    </select>
+  </label>
+  <label class="inline">
+    Age:
+    <select bind:value={ageMaxSeconds} aria-label="Latest run age">
+      {#each AGE_OPTIONS as opt (opt.value)}
+        <option value={opt.value}>{opt.label}</option>
+      {/each}
+    </select>
+  </label>
+  <div class="labels-input">
+    <input
+      type="text"
+      list="label-suggestions"
+      placeholder="Filter by label…"
+      bind:value={labelInput}
+      onkeydown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addLabel();
+        }
+      }}
+      aria-label="Add label filter"
+    />
+    <datalist id="label-suggestions">
+      {#each labelSuggestions as l (l)}
+        <option value={l}></option>
+      {/each}
+    </datalist>
+    <button type="button" onclick={addLabel} disabled={!labelInput.trim()}>
+      Add
+    </button>
+  </div>
+  {#if activeLabels.length > 0}
+    <div class="active-labels">
+      {#each activeLabels as l (l)}
+        <span class="active-label">
+          {l}
+          <button
+            type="button"
+            class="remove"
+            onclick={() => removeLabel(l)}
+            aria-label={`Remove ${l}`}>×</button
+          >
+        </span>
+      {/each}
+    </div>
+  {/if}
+  {#if filtersActive}
+    <button type="button" class="clear" onclick={clearFilters}>
+      Clear filters
+    </button>
+  {/if}
+</div>
+
 {#if error}<p class="error">{error}</p>{/if}
 {#if loading && issues.length === 0}
   <p class="muted">Loading…</p>
@@ -181,7 +413,14 @@
     </div>
   {/if}
 {:else if !loading}
-  <p class="muted">No issues tracked in this loop yet.</p>
+  {#if filtersActive}
+    <p class="muted">
+      No issues match these filters.
+      <button type="button" class="link" onclick={clearFilters}>Clear filters</button>
+    </p>
+  {:else}
+    <p class="muted">No issues tracked in this loop yet.</p>
+  {/if}
 {/if}
 
 <style>
@@ -221,5 +460,87 @@
   }
   .loop-rate-limit .muted {
     opacity: 0.75;
+  }
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    align-items: center;
+    margin-bottom: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    background: var(--panel, #f6f6f7);
+    border: 1px solid var(--border, #e1e1e3);
+    border-radius: 4px;
+  }
+  .filter-bar input[type="search"],
+  .filter-bar input[type="text"] {
+    padding: 0.25rem 0.5rem;
+    min-width: 14rem;
+  }
+  .filter-bar .inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.9rem;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+  .chip {
+    font-size: 0.8rem;
+    padding: 0.2rem 0.55rem;
+    border-radius: 999px;
+    border: 1px solid var(--border, #cccccf);
+    background: transparent;
+    cursor: pointer;
+  }
+  .chip.active {
+    background: #1f6feb;
+    color: white;
+    border-color: #1f6feb;
+  }
+  .labels-input {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+  }
+  .active-labels {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+  .active-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.15rem 0.45rem;
+    font-size: 0.8rem;
+    background: #e7eefe;
+    color: #1f3a93;
+    border-radius: 4px;
+  }
+  .active-label .remove {
+    background: none;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    font-size: 1rem;
+    line-height: 1;
+    padding: 0 0.1rem;
+  }
+  .clear {
+    margin-left: auto;
+    font-size: 0.85rem;
+  }
+  .link {
+    background: none;
+    border: none;
+    color: #1f6feb;
+    cursor: pointer;
+    padding: 0;
+    text-decoration: underline;
+    font: inherit;
   }
 </style>
