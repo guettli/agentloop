@@ -568,3 +568,159 @@ func TestTokenStatsClampsDays(t *testing.T) {
 		t.Errorf("Timeline len = %d, want %d", len(got.Timeline), MaxTokenStatsDays)
 	}
 }
+
+// minimalLoop writes the smallest valid loop config the data layer accepts: a
+// repo URL, a passkey allowlist and one prompt declaring `loop/plan` as its
+// input label. Used by the #552 tests where the surface under test is webhook
+// stub adoption / blocked.json rendering rather than the loop config itself.
+func minimalLoop(t *testing.T, loopDir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(loopDir, name, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, name, "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\ndefaultPrompts: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, name, "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEnsureIssueStubCreatesPendingRow covers the webhook-driven visibility
+// fix from #552: a stub-only meta dir surfaces as a pending row in IssuesWindow,
+// so a freshly-opened ticket is visible even when the forge API is rate-limited
+// and the regular ListIssuesByLabel discovery path cannot run this tick.
+func TestEnsureIssueStubCreatesPendingRow(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	d := NewData(loopDir, dataDir)
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	if err := d.EnsureIssueStub("demo", 99, "fresh ticket", []string{"loop/plan"}, now); err != nil {
+		t.Fatalf("EnsureIssueStub: %v", err)
+	}
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("issues = %d, want 1 (stub row)", len(issues))
+	}
+	iv := issues[0]
+	if iv.Number != 99 {
+		t.Errorf("Number = %d, want 99", iv.Number)
+	}
+	if !iv.Stub {
+		t.Error("Stub = false, want true for webhook-only row")
+	}
+	if iv.Title != "fresh ticket" {
+		t.Errorf("Title = %q, want fresh ticket (from stub)", iv.Title)
+	}
+	if iv.HasLock || iv.HasLatestRun {
+		t.Errorf("stub row should have no lock/run: HasLock=%v HasLatestRun=%v", iv.HasLock, iv.HasLatestRun)
+	}
+}
+
+// TestEnsureIssueStubSkipsIssueWithoutInputLabel guards the policy that the
+// webhook handler will not pollute the meta dir with unrelated activity in
+// the repo: an issue carrying no configured InputLabel is silently ignored.
+func TestEnsureIssueStubSkipsIssueWithoutInputLabel(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	d := NewData(loopDir, dataDir)
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	if err := d.EnsureIssueStub("demo", 17, "unrelated", []string{"question"}, now); err != nil {
+		t.Fatalf("EnsureIssueStub: %v", err)
+	}
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Errorf("issues = %d, want 0 (no InputLabel match)", len(issues))
+	}
+}
+
+// TestEnsureIssueStubDoesNotOverwriteAdoptedIssue verifies that a re-delivered
+// webhook for an issue the loop has already adopted is a no-op: the stub
+// helper must not clobber an in-flight run (#552).
+func TestEnsureIssueStubDoesNotOverwriteAdoptedIssue(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	// An already-adopted issue: prompt key set, one run dir.
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 5, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-time.Minute),
+		runOutput: stopReasonResult("end_turn"),
+	})
+
+	d := NewData(loopDir, dataDir)
+	if err := d.EnsureIssueStub("demo", 5, "stale-replay", []string{"loop/plan"}, now); err != nil {
+		t.Fatalf("EnsureIssueStub: %v", err)
+	}
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("issues = %d, want 1", len(issues))
+	}
+	iv := issues[0]
+	if iv.Stub {
+		t.Error("Stub = true, want false for an already-adopted issue")
+	}
+	if iv.Prompt != "plan" {
+		t.Errorf("Prompt = %q, want plan (adoption state must survive a re-delivered webhook)", iv.Prompt)
+	}
+}
+
+// TestReadIssueSurfacesBlocked verifies the loop-written blocked.json is
+// exposed on IssueView so the SPA can render the per-issue badge that
+// explains why an idle row is held back (#552).
+func TestReadIssueSurfacesBlocked(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "8"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := meta.New(metaDir)
+	if err := st.WriteBlocked(meta.Blocked{
+		Reason:     "rate-limited",
+		Detail:     "forge rate-limited while listing loop/plan",
+		Until:      now.Add(10 * time.Minute),
+		ObservedAt: now,
+	}); err != nil {
+		t.Fatalf("WriteBlocked: %v", err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("issues = %d, want 1", len(issues))
+	}
+	iv := issues[0]
+	if iv.BlockedReason != "rate-limited" {
+		t.Errorf("BlockedReason = %q, want rate-limited", iv.BlockedReason)
+	}
+	if iv.BlockedDetail == "" {
+		t.Error("BlockedDetail empty; expected the loop's listing detail")
+	}
+	if !iv.BlockedUntil.Equal(now.Add(10 * time.Minute)) {
+		t.Errorf("BlockedUntil = %v, want %v", iv.BlockedUntil, now.Add(10*time.Minute))
+	}
+}

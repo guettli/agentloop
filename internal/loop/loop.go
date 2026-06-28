@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -2951,6 +2952,11 @@ func stderrTail(runDir string) string {
 func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	inProcess, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list in-process", reset, kind)
+			r.markIssuesBlocked("rate-limited", fmt.Sprintf("forge rate-limited while listing %s", p.InProcessLabel), reset)
+			return nil
+		}
 		return err
 	}
 	// Count coding-lane occupants only — issues whose in-process run is a
@@ -2971,6 +2977,11 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	}
 	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list inputs", reset, kind)
+			r.markIssuesBlocked("rate-limited", fmt.Sprintf("forge rate-limited while listing %s", p.InputLabel), reset)
+			return nil
+		}
 		return err
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
@@ -3237,6 +3248,10 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	if err != nil {
 		return err
 	}
+	// Drop any stale "rate-limited" / "forge-error" badge: we are starting a
+	// run on this issue so the UI's per-issue block reason no longer applies.
+	// A no-op when no block was recorded (#552).
+	_ = st.ClearBlocked()
 	// Snapshot the issue's current state so finishOne can detect updates
 	// the user posts while the agent is working (issue #83). Failure is
 	// non-fatal: a missing snapshot just skips the diff check on finish.
@@ -3548,6 +3563,40 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 	} else {
 		log.Printf("forge rate-limited (prompt=%s op=%s reset=%s); waiting until next tick",
 			promptName, op, when)
+	}
+}
+
+// markIssuesBlocked records a per-issue "why is nothing happening" reason on
+// every existing NNNN.meta directory in the loop's issues dir (#552). Called
+// when a tick-wide failure (notably a forge rate-limit on the input-label
+// ListIssuesByLabel call) prevents the loop from making progress on any
+// issue. The Web UI surfaces this as a per-row status badge so the operator
+// can tell a stuck loop apart from an idle one — the per-loop rate-limit
+// banner already explains the cause, but the badge anchors the explanation
+// to each individual row (including issues that were only stubbed by the
+// webhook layer and never adopted by a tick).
+//
+// until is the wall-clock time at which the block is expected to lift, or
+// the zero value when unknown. Errors are logged and otherwise ignored:
+// failure to record the block reason must not gate the loop's recovery.
+func (r *Runner) markIssuesBlocked(reason, detail string, until time.Time) {
+	entries, err := os.ReadDir(r.IssuesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		log.Printf("loop %s: mark issues blocked (read %s): %v", r.Loop.Name, r.IssuesDir, err)
+		return
+	}
+	b := meta.Blocked{Reason: reason, Detail: detail, Until: until, ObservedAt: r.now()}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasSuffix(e.Name(), metaSuffix) {
+			continue
+		}
+		st := meta.New(filepath.Join(r.IssuesDir, e.Name()))
+		if err := st.WriteBlocked(b); err != nil {
+			log.Printf("loop %s: write blocked.json in %s: %v", r.Loop.Name, e.Name(), err)
+		}
 	}
 }
 

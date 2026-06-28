@@ -124,6 +124,22 @@ type IssueView struct {
 	// successful run with a lingering session is the signal that the issue is
 	// being held in a CI-gate or awaiting another async transition.
 	HasSession bool
+
+	// Stub is true when this entry was first written by the webhook layer
+	// (#552) and no tick has yet adopted the issue (no agent.lock, no runs,
+	// no prompt key). The SPA renders these rows as "pending" so a freshly-
+	// opened ticket is visible even while the forge API is rate-limited.
+	Stub bool
+
+	// BlockedReason is the short kind of the per-issue block currently
+	// preventing progress (e.g. "rate-limited"), or empty when the loop is
+	// not holding the issue back. BlockedDetail carries a human-readable
+	// elaboration the SPA shows in the row's tooltip / countdown text.
+	// BlockedUntil is the wall-clock time the block is expected to lift
+	// (zero when unknown). Sourced from blocked.json written by the loop.
+	BlockedReason string
+	BlockedDetail string
+	BlockedUntil  time.Time
 }
 
 // IssueDetail extends IssueView with a windowed list of runs (for the
@@ -479,6 +495,50 @@ func NewData(loopDir, dataDir string) *Data {
 		DataDir:        dataDir,
 		GlobalLockFile: filepath.Join(dataDir, "agentloop.lock"),
 	}
+}
+
+// EnsureIssueStub records that the webhook layer saw the issue exist, so a
+// freshly-opened ticket shows up in the loop view immediately — even when the
+// forge API is rate-limited and the regular ListIssuesByLabel discovery path
+// cannot run this tick (#552). Writes loop-data/<loop>/issues/NNNN.meta/stub.json
+// if not already present and is a no-op once any tick has adopted the issue
+// (the meta dir already has an agent.lock, runs or prompt key). Stubs are
+// only ever written for issues whose label set overlaps one of the loop's
+// prompt InputLabels, so the meta directory does not accumulate entries for
+// unrelated activity in the repo.
+func (d *Data) EnsureIssueStub(loopName string, number int, title string, labels []string, now time.Time) error {
+	if number <= 0 {
+		return nil
+	}
+	l, err := d.FindLoop(loopName)
+	if err != nil {
+		return err
+	}
+	if !labelMatchesInputLabel(labels, l.Prompts) {
+		return nil
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	return meta.New(metaDir).EnsureStub(meta.Stub{
+		Number:    number,
+		Title:     title,
+		Labels:    labels,
+		Source:    "webhook",
+		CreatedAt: now.UTC(),
+	})
+}
+
+// labelMatchesInputLabel reports whether any of issueLabels is the configured
+// InputLabel of any prompt in the loop. Loops generally have a small (<10)
+// prompt count and issues a small label set, so a nested loop is fine.
+func labelMatchesInputLabel(issueLabels []string, prompts []*config.Prompt) bool {
+	for _, lbl := range issueLabels {
+		for _, p := range prompts {
+			if p.InputLabel != "" && lbl == p.InputLabel {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Loops lists every loop directory under LoopDir.
@@ -968,6 +1028,29 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// package; see internal/loop/locks.go for the authoritative names.
 	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
+	// Read the per-issue "why is nothing happening" record written by the
+	// loop. Surfaced in the UI as a status badge so a rate-limited issue is
+	// distinguishable from idle. A read error is treated as "no block"; the
+	// rest of the view is still useful.
+	if b, ok, err := store.ReadBlocked(); err == nil && ok {
+		v.BlockedReason = b.Reason
+		v.BlockedDetail = b.Detail
+		v.BlockedUntil = b.Until
+	}
+	// Recognise stub-only rows (created from a webhook before any tick
+	// adopted the issue). The title from the stub fills in when the forge
+	// mirror has not seen the issue yet.
+	if !v.HasLock && !v.HasLatestRun && v.Prompt == "" {
+		if st, ok, err := store.ReadStub(); err == nil && ok {
+			v.Stub = true
+			if v.Title == "" {
+				v.Title = st.Title
+			}
+			if len(v.Labels) == 0 {
+				v.Labels = st.Labels
+			}
+		}
+	}
 	// Enrich with the issue's current label set, body and title from the forge
 	// mirror when one is wired. Failures (no mirror, issue not yet mirrored)
 	// leave the fields empty rather than failing the read — the rest of the

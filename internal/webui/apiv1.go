@@ -487,6 +487,11 @@ func toAPIIssueView(v IssueView) apiv1.IssueView {
 	if labels == nil {
 		labels = []string{}
 	}
+	var blockedUntil *time.Time
+	if !v.BlockedUntil.IsZero() {
+		t := v.BlockedUntil.UTC()
+		blockedUntil = &t
+	}
 	return apiv1.IssueView{
 		Number:                 int32(v.Number),
 		Prompt:                 v.Prompt,
@@ -510,6 +515,10 @@ func toAPIIssueView(v IssueView) apiv1.IssueView {
 		CodePRNumber:           int32(v.CodePRNumber),
 		CodePRURL:              v.CodePRURL,
 		HasSession:             v.HasSession,
+		Stub:                   v.Stub,
+		BlockedReason:          v.BlockedReason,
+		BlockedDetail:          v.BlockedDetail,
+		BlockedUntil:           blockedUntil,
 	}
 }
 

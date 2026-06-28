@@ -575,6 +575,31 @@ export interface components {
              *     no forge mirror is available.
              */
             body: string;
+            /**
+             * @description True when this row was first written by the webhook layer before
+             *     any tick adopted the issue (no agent.lock, no runs, no prompt).
+             *     The SPA renders these as "pending" so a freshly-opened ticket is
+             *     visible even while the forge API is rate-limited (#552).
+             */
+            stub: boolean;
+            /**
+             * @description Short kind of the per-issue block currently preventing progress
+             *     (e.g. `rate-limited`), or empty when the loop is not holding the
+             *     issue back. Sourced from `blocked.json` written by the loop runner
+             *     when a tick cannot start an agent for the issue (#552).
+             */
+            blockedReason: string;
+            /**
+             * @description Human-readable elaboration of `blockedReason` (e.g. the failing
+             *     forge operation), shown in the row's tooltip alongside the badge.
+             */
+            blockedDetail: string;
+            /**
+             * Format: date-time
+             * @description Wall-clock time the block is expected to lift, when known. Omitted
+             *     when the block has no countdown (e.g. a generic forge error).
+             */
+            blockedUntil?: string;
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the

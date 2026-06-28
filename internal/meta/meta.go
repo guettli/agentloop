@@ -7,6 +7,7 @@
 package meta
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -29,6 +30,19 @@ const (
 	// override rateLimitWindow / rateLimitMax.
 	DefaultRateLimitWindow = time.Hour
 	DefaultRateLimitMax    = 10
+
+	// stubFile names the per-issue "I have seen this issue exist" record
+	// written by the webhook handler before the loop tick has a chance to
+	// adopt the issue via ListIssuesByLabel (#552). The Web UI reads it so a
+	// freshly-opened issue is visible immediately even when the forge API is
+	// rate-limited and the regular discovery path cannot run.
+	stubFile = "stub.json"
+
+	// blockedFile names the per-issue "why is nothing happening" record the
+	// loop writes when it cannot make progress on an issue this tick (#552).
+	// The Web UI surfaces it as a status badge so the operator can tell a
+	// rate-limited issue from an idle one.
+	blockedFile = "blocked.json"
 )
 
 // Store is the NNNN.meta/ directory of one issue.
@@ -244,4 +258,107 @@ func (s *Store) RateLimitOK(window time.Duration, max int, now time.Time) (bool,
 		return false, err
 	}
 	return n < max, nil
+}
+
+// Stub records that the webhook layer saw an issue exist before the loop tick
+// had a chance to adopt it via ListIssuesByLabel. The Web UI lists stubs as
+// pending issues so a freshly-opened ticket is visible immediately even when
+// the forge API is rate-limited (#552).
+type Stub struct {
+	Number    int       `json:"number"`
+	Title     string    `json:"title,omitempty"`
+	Labels    []string  `json:"labels,omitempty"`
+	Source    string    `json:"source,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// EnsureStub writes stub.json if it does not already exist. The call is
+// idempotent: an existing stub (or any live state — agent.lock, run dirs, the
+// prompt key) is left untouched so a later tick that adopts the issue is never
+// clobbered by a stale webhook re-delivery.
+func (s *Store) EnsureStub(stub Stub) error {
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	p := filepath.Join(s.dir, stubFile)
+	if _, err := os.Stat(p); err == nil {
+		return nil // already recorded
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	b, err := json.Marshal(stub)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(p, b, 0o644)
+}
+
+// ReadStub returns the stored stub, or (zero, false, nil) when none was
+// written.
+func (s *Store) ReadStub() (Stub, bool, error) {
+	b, err := os.ReadFile(filepath.Join(s.dir, stubFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Stub{}, false, nil
+	}
+	if err != nil {
+		return Stub{}, false, err
+	}
+	var st Stub
+	if err := json.Unmarshal(b, &st); err != nil {
+		return Stub{}, false, fmt.Errorf("parse %s: %w", stubFile, err)
+	}
+	return st, true, nil
+}
+
+// Blocked records why the loop could not make progress on this issue. The Web
+// UI renders Reason as a status badge so a per-issue rate-limit (or any
+// non-progressing condition) is distinguishable from "idle". Until carries the
+// wall-clock time the operator can expect the block to lift; the zero value
+// means "unknown / no countdown".
+type Blocked struct {
+	Reason     string    `json:"reason"`
+	Detail     string    `json:"detail,omitempty"`
+	Until      time.Time `json:"until,omitempty"`
+	ObservedAt time.Time `json:"observedAt"`
+}
+
+// WriteBlocked persists why this issue is currently held. Successive calls
+// overwrite the previous reason so the file always describes the latest tick.
+func (s *Store) WriteBlocked(b Blocked) error {
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(s.dir, blockedFile), raw, 0o644)
+}
+
+// ReadBlocked returns the stored block, or (zero, false, nil) when none was
+// recorded.
+func (s *Store) ReadBlocked() (Blocked, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(s.dir, blockedFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Blocked{}, false, nil
+	}
+	if err != nil {
+		return Blocked{}, false, err
+	}
+	var b Blocked
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return Blocked{}, false, fmt.Errorf("parse %s: %w", blockedFile, err)
+	}
+	return b, true, nil
+}
+
+// ClearBlocked removes blocked.json. Removing a missing file is not an error
+// so the caller can call this on every successful transition without first
+// checking whether one was written.
+func (s *Store) ClearBlocked() error {
+	err := os.Remove(filepath.Join(s.dir, blockedFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }

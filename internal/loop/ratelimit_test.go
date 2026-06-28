@@ -11,6 +11,7 @@ import (
 	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/tracker"
 )
@@ -223,6 +224,74 @@ func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
 	}
 	if got[0].LimitedUntil.IsZero() {
 		t.Error("LimitedUntil is zero; expected the parsed reset timestamp")
+	}
+}
+
+// TestStartRateLimitMarksKnownIssuesBlocked covers the per-issue badge from
+// #552: when the forge rate-limits the InputLabel ListIssuesByLabel call (so
+// the loop cannot discover or progress any input issue this tick), every
+// already-known NNNN.meta directory under the loop's issues dir gains a
+// blocked.json reading "rate-limited". The Web UI surfaces this as a row
+// badge so a freshly-stubbed ticket explains why nothing is happening.
+func TestStartRateLimitMarksKnownIssuesBlocked(t *testing.T) {
+	f := newFake()
+	// One pre-existing issue stub the webhook layer would have written.
+	f.listIssuesByLabelErr["loop/plan"] = newGitHubRateLimitErr(t, 90*time.Second)
+
+	r := newRunner(t, f, "")
+	// Pre-create a stub-only meta dir for issue 1729 — the same shape the
+	// webhook handler writes (#552).
+	st := r.store(1729)
+	if err := st.EnsureStub(stubFixture()); err != nil {
+		t.Fatalf("EnsureStub: %v", err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got, ok, err := st.ReadBlocked()
+	if err != nil || !ok {
+		t.Fatalf("ReadBlocked = (_, %v, %v)", ok, err)
+	}
+	if got.Reason != "rate-limited" {
+		t.Errorf("Reason = %q, want rate-limited", got.Reason)
+	}
+	if got.Until.IsZero() {
+		t.Error("Until is zero; expected the forge's reset timestamp")
+	}
+}
+
+// stubFixture builds the same stub.json the webhook handler would write so
+// the test mirrors the production shape exactly.
+func stubFixture() meta.Stub {
+	return meta.Stub{
+		Number:    1729,
+		Title:     "fresh ticket",
+		Labels:    []string{"loop/plan"},
+		Source:    "webhook",
+		CreatedAt: now(),
+	}
+}
+
+// TestStartOneClearsBlocked covers the recovery side of #552: once a tick
+// can dispatch an agent for the issue, the per-issue blocked.json is removed
+// so the UI badge disappears instead of lingering after the block lifted.
+func TestStartOneClearsBlocked(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+
+	r := newRunner(t, f, "")
+	// Pre-seed a blocked.json that a previous rate-limited tick would have
+	// written for issue 1.
+	if err := r.store(1).WriteBlocked(meta.Blocked{Reason: "rate-limited", ObservedAt: now()}); err != nil {
+		t.Fatalf("WriteBlocked: %v", err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).ReadBlocked(); ok {
+		t.Error("blocked.json should be cleared once the tick starts a run")
 	}
 }
 

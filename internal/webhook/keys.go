@@ -44,7 +44,11 @@ type githubEnvelope struct {
 	Action string `json:"action"`
 	Issue  *struct {
 		Number      int       `json:"number"`
+		Title       string    `json:"title"`
 		PullRequest *struct{} `json:"pull_request"` // present iff the issue is a PR
+		Labels      []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
 	} `json:"issue"`
 	PullRequest *struct {
 		Number int `json:"number"`
@@ -124,6 +128,7 @@ func githubKeys(name string, body []byte, resolve PRResolver) []forgemirror.Reso
 type gitlabEnvelope struct {
 	ObjectAttributes *struct {
 		IID          int    `json:"iid"`
+		Title        string `json:"title"`
 		SHA          string `json:"sha"`
 		Ref          string `json:"ref"`
 		NoteableType string `json:"noteable_type"` // "Issue" | "MergeRequest" for notes
@@ -138,6 +143,9 @@ type gitlabEnvelope struct {
 	MergeRequest *struct {
 		IID int `json:"iid"`
 	} `json:"merge_request"`
+	Labels []struct {
+		Title string `json:"title"`
+	} `json:"labels"`
 }
 
 func gitlabKeys(name string, body []byte, resolve PRResolver) []forgemirror.ResourceKey {
@@ -192,6 +200,96 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+// IssueWebhookInfo carries the per-issue identity the webhook layer can hand
+// to a downstream "I have seen this issue exist" recorder. It is populated
+// only for the issue lifecycle actions that should make the Web UI's loop
+// page show the issue immediately even when the forge API is rate-limited
+// (#552): an issue created, reopened, or freshly labelled. Number is always
+// >0 when ok; Title and Labels may be empty when the payload omits them.
+type IssueWebhookInfo struct {
+	// Action is the verbatim webhook action, normalised across forges. One
+	// of "opened", "reopened", or "labeled" — the only actions for which the
+	// helper returns ok=true.
+	Action string
+	Number int
+	Title  string
+	Labels []string
+}
+
+// IssueWebhook classifies an incoming issue-event delivery for the stub-
+// adoption path (#552). Returns ok=true with the issue's identity when the
+// delivery is one of:
+//   - GitHub/Gitea "issues" event with action opened / reopened / labeled
+//   - GitLab "issue" event with action open / reopen / update (carrying labels)
+//
+// The PR sub-form of GitHub's "issues" event is dropped (issue.pull_request
+// is present iff the underlying issue is actually a PR). Other event types,
+// other actions, unparseable bodies, or missing issue numbers return ok=false
+// so the caller skips the stub write.
+func IssueWebhook(ev Event, body []byte) (IssueWebhookInfo, bool) {
+	if !ev.Relevant || len(body) == 0 {
+		return IssueWebhookInfo{}, false
+	}
+	switch ev.Provider {
+	case GitLab:
+		if ev.Name != "issue" {
+			return IssueWebhookInfo{}, false
+		}
+		var e gitlabEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return IssueWebhookInfo{}, false
+		}
+		if e.ObjectAttributes == nil || e.ObjectAttributes.IID <= 0 {
+			return IssueWebhookInfo{}, false
+		}
+		switch e.ObjectAttributes.Action {
+		case "open", "reopen", "update":
+		default:
+			return IssueWebhookInfo{}, false
+		}
+		labels := make([]string, 0, len(e.Labels))
+		for _, l := range e.Labels {
+			if l.Title != "" {
+				labels = append(labels, l.Title)
+			}
+		}
+		return IssueWebhookInfo{
+			Action: e.ObjectAttributes.Action,
+			Number: e.ObjectAttributes.IID,
+			Title:  e.ObjectAttributes.Title,
+			Labels: labels,
+		}, true
+	default: // GitHub and Gitea/Forgejo share envelope shapes
+		if ev.Name != "issues" {
+			return IssueWebhookInfo{}, false
+		}
+		var e githubEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return IssueWebhookInfo{}, false
+		}
+		switch e.Action {
+		case "opened", "reopened", "labeled":
+		default:
+			return IssueWebhookInfo{}, false
+		}
+		if e.Issue == nil || e.Issue.Number <= 0 || e.Issue.PullRequest != nil {
+			return IssueWebhookInfo{}, false
+		}
+		labels := make([]string, 0, len(e.Issue.Labels))
+		for _, l := range e.Issue.Labels {
+			if l.Name != "" {
+				labels = append(labels, l.Name)
+			}
+		}
+		return IssueWebhookInfo{
+			Action: e.Action,
+			Number: e.Issue.Number,
+			Title:  e.Issue.Title,
+			Labels: labels,
+		}, true
+	}
 }
 
 // IssueOpenedNumber returns the freshly-opened issue's number when ev

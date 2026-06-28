@@ -82,11 +82,21 @@
     }
   }
 
-  function statusOf(iv: IssueView): { label: string; cls: string } {
+  function statusOf(iv: IssueView): { label: string; cls: string; detail?: string } {
     if (iv.hasLock && iv.lockLive) return { label: "running", cls: "accent" };
     if (iv.hasLock && !iv.lockLive) return { label: "stale lock", cls: "red" };
     if (iv.result && !iv.result.success) return { label: "failed", cls: "red" };
     if (iv.result && iv.result.success) return { label: "done", cls: "green" };
+    // A loop-reported block (rate-limited, forge-error, ...) on an otherwise
+    // idle issue replaces the generic "idle" badge so the operator can tell
+    // why nothing is happening on this row (#552).
+    if (iv.blockedReason) {
+      return { label: iv.blockedReason, cls: "amber", detail: iv.blockedDetail };
+    }
+    // Stub-only rows are issues the webhook saw but the tick has not yet
+    // adopted (#552). Surface them as "pending" rather than "idle" so a
+    // freshly-opened ticket is visibly new while the loop is rate-limited.
+    if (iv.stub) return { label: "pending", cls: "amber" };
     return { label: "idle", cls: "grey" };
   }
 
@@ -165,7 +175,14 @@
             </div>
             {#if preview}<div class="preview muted">{preview}</div>{/if}
           </td>
-          <td><span class="badge {st.cls}">{st.label}</span></td>
+          <td>
+            <span class="badge {st.cls}" title={st.detail || ""}>{st.label}</span>
+            {#if iv.blockedUntil}
+              <span class="muted countdown" title="Block expected to lift at {new Date(iv.blockedUntil).toLocaleString()}">
+                {formatCountdown(iv.blockedUntil, now)}
+              </span>
+            {/if}
+          </td>
           <td class="muted">
             {iv.hasLatestRun ? new Date(iv.latestRunStart).toLocaleString() : "—"}
           </td>
@@ -196,6 +213,11 @@
   .preview {
     margin-top: 0.25rem;
     font-size: 0.9em;
+  }
+  .countdown {
+    font-variant-numeric: tabular-nums;
+    margin-left: 0.4rem;
+    font-size: 0.85em;
   }
   .loop-rate-limit {
     background: #fff7e0;

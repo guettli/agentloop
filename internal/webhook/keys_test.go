@@ -209,6 +209,99 @@ func TestIssueOpenedNumber(t *testing.T) {
 	}
 }
 
+// TestIssueWebhook covers the helper the webhook handler uses to extract a
+// stub-able issue identity from a delivery (#552). It must fire for the
+// three lifecycle actions that introduce a new visible issue (opened,
+// labeled, reopened) and skip everything else (other actions, other event
+// types, PR sub-form).
+func TestIssueWebhook(t *testing.T) {
+	cases := []struct {
+		name       string
+		ev         Event
+		body       string
+		wantOK     bool
+		wantNum    int
+		wantAction string
+		wantLabels []string
+		wantTitle  string
+	}{
+		{
+			name:   "github issues opened",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"opened","issue":{"number":17,"title":"hi","labels":[{"name":"loop/plan"},{"name":"bug"}]}}`,
+			wantOK: true, wantNum: 17, wantAction: "opened",
+			wantTitle: "hi", wantLabels: []string{"loop/plan", "bug"},
+		},
+		{
+			name:   "github issues labeled",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":4,"labels":[{"name":"loop/code"}]}}`,
+			wantOK: true, wantNum: 4, wantAction: "labeled",
+			wantLabels: []string{"loop/code"},
+		},
+		{
+			name:   "github issues reopened",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"reopened","issue":{"number":9}}`,
+			wantOK: true, wantNum: 9, wantAction: "reopened", wantLabels: []string{},
+		},
+		{
+			name:   "github issues edited skipped",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"edited","issue":{"number":12}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github issues opened with PR sub-form skipped",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"opened","issue":{"number":7,"pull_request":{}}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github pull_request opened skipped",
+			ev:     evt(GitHub, "pull_request"),
+			body:   `{"action":"opened","pull_request":{"number":3}}`,
+			wantOK: false,
+		},
+		{
+			name:   "gitlab issue open",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":21,"title":"gl","action":"open"},"labels":[{"title":"loop/plan"}]}`,
+			wantOK: true, wantNum: 21, wantAction: "open",
+			wantTitle: "gl", wantLabels: []string{"loop/plan"},
+		},
+		{
+			name:   "gitlab issue close skipped",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":21,"action":"close"}}`,
+			wantOK: false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			info, ok := IssueWebhook(c.ev, []byte(c.body))
+			if ok != c.wantOK {
+				t.Fatalf("ok = %v, want %v (info=%+v)", ok, c.wantOK, info)
+			}
+			if !ok {
+				return
+			}
+			if info.Number != c.wantNum {
+				t.Errorf("Number = %d, want %d", info.Number, c.wantNum)
+			}
+			if info.Action != c.wantAction {
+				t.Errorf("Action = %q, want %q", info.Action, c.wantAction)
+			}
+			if c.wantTitle != "" && info.Title != c.wantTitle {
+				t.Errorf("Title = %q, want %q", info.Title, c.wantTitle)
+			}
+			if !equalStrings(info.Labels, c.wantLabels) {
+				t.Errorf("Labels = %v, want %v", info.Labels, c.wantLabels)
+			}
+		})
+	}
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
