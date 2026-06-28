@@ -145,6 +145,16 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityIssues map[int]bool
 
+	// WebhookOK is true when the loop's forge webhook is wired (auto-install
+	// succeeded). When false, every input issue start() touches is annotated
+	// with a visible managed block warning that it was found by periodic
+	// search rather than a real-time event — see annotateWebhookMissing.
+	// WebhookReason is a short human-readable hint shown inside that block
+	// (e.g. "AGENTLOOP_WEBHOOK_SECRET unset on the daemon" or
+	// "auto-install failed: HTTP 403 …"). Issue #540.
+	WebhookOK     bool
+	WebhookReason string
+
 	// stats accumulates the counters emitted as a one-line structured summary
 	// at the end of each Run. It is reset on every Run call.
 	stats *tickStats
@@ -2958,6 +2968,17 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		if active >= p.Concurrency && !prioritised(issue, r.PriorityIssues) {
 			break
 		}
+		// Warn the issue owner when the loop has no working forge webhook:
+		// every event reaches agentloop via the periodic safety-net tick only,
+		// so reaction latency is minutes-to-hours rather than seconds. The
+		// block self-heals (strips) once a webhook becomes wired. Issue #540.
+		// Refresh issue.Body so subsequent body-writing annotations
+		// (e.g. annotateAuthorSkip) build on top of the warning.
+		if newBody, err := r.annotateWebhookMissing(ctx, issue); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: annotate webhook-missing: %w", issue.Number, err))
+		} else {
+			issue.Body = newBody
+		}
 		ok, reason, err := r.eligible(issue)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
@@ -3095,6 +3116,52 @@ func (r *Runner) annotateAuthorSkip(ctx context.Context, issue forges.Issue) err
 		return nil
 	}
 	return r.Tracker.UpdateIssueBody(ctx, issue.Number, newBody)
+}
+
+// webhookMissingMarker delimits the managed block agentloop appends to an
+// input issue when the loop has no working forge webhook. The marker makes the
+// block idempotent: a later tick replaces it in place instead of appending a
+// duplicate, and the heal path strips it when the webhook is later wired.
+const webhookMissingMarker = "agentloop-webhook-missing"
+
+// annotateWebhookMissing appends, refreshes or (when WebhookOK is true) strips
+// the managed warning block on issue. The block tells the issue's owner that
+// agentloop only reacts to changes on the periodic safety-net tick because no
+// webhook is wired — so they understand why latency may be minutes-to-hours
+// rather than seconds. It returns the issue body that is now on the forge, so
+// the caller can refresh its local copy before subsequent annotations (e.g.
+// annotateAuthorSkip) build on top. The write is idempotent: if the rendered
+// body matches what is already there, no forge call is made. Issue #540.
+func (r *Runner) annotateWebhookMissing(ctx context.Context, issue forges.Issue) (string, error) {
+	var newBody string
+	if r.WebhookOK {
+		newBody = stripManagedSection(issue.Body, webhookMissingMarker)
+	} else {
+		reason := r.WebhookReason
+		if reason == "" {
+			reason = "no webhook configured"
+		}
+		content := fmt.Sprintf(
+			"⚠️ **agentloop is running without a webhook for this loop.**\n\n"+
+				"This issue was found by the periodic poll, not by a real-time forge event. "+
+				"New issues, comments, label changes and PR/CI events are only discovered on "+
+				"the periodic safety-net tick (plus an hourly mirror resync), so expect "+
+				"minutes-to-hours of delay before agentloop reacts.\n\n"+
+				"Reason: %s\n\n"+
+				"Fix: set `AGENTLOOP_WEBHOOK_SECRET` on the daemon (or `webhookSecret` / "+
+				"`webhookSecretEnv` in the loop config) and ensure the forge admin token has "+
+				"webhook scope. Run `agentloop webhook info <loop>` for the URL/secret to "+
+				"paste into the forge UI on providers without auto-install.",
+			reason)
+		newBody = appendManagedSection(issue.Body, webhookMissingMarker, content)
+	}
+	if newBody == issue.Body {
+		return issue.Body, nil
+	}
+	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, newBody); err != nil {
+		return issue.Body, err
+	}
+	return newBody, nil
 }
 
 // infraNextAttempt returns the persisted "earliest next retry" timestamp for

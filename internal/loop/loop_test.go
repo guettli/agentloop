@@ -657,6 +657,10 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 		// exercise the lock/crash-recovery machinery against real PIDs.
 		// Production code only ever uses k8s.JobDispatcher.
 		Dispatcher: localTestDispatcher{},
+		// Default to "webhook wired" so the bodies-and-snapshots tests are
+		// not affected by the issue #540 warning annotation. Tests that
+		// exercise the warning explicitly set WebhookOK=false.
+		WebhookOK: true,
 	}
 }
 
@@ -815,6 +819,90 @@ func TestRunSkipsBotAuthorWhenNotConfigured(t *testing.T) {
 		!strings.Contains(body, "botUsernames") ||
 		!strings.Contains(body, "forgejo-actions") {
 		t.Fatalf("issue body missing bot-aware skip block: %q", body)
+	}
+}
+
+// When the loop has no working forge webhook (WebhookOK=false), every input
+// issue start() touches gets a managed warning block explaining that it was
+// discovered by the periodic safety-net tick — and the warning carries the
+// configured reason so the operator knows what to fix. The skip-path (an
+// author outside the allowlist) is used so the agent never starts and other
+// body writes (summary, timeline) cannot confound the assertions. Idempotent:
+// a second tick replaces the block in place rather than appending a duplicate.
+// Issue #540.
+func TestRunAnnotatesWebhookMissing(t *testing.T) {
+	f := newFake()
+	f.add(1, "stranger", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+	r.WebhookOK = false
+	r.WebhookReason = "AGENTLOOP_WEBHOOK_SECRET unset on the daemon"
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	body := f.issues[1].Body
+	if !strings.Contains(body, "<!-- "+webhookMissingMarker+" -->") ||
+		!strings.Contains(body, "running without a webhook") ||
+		!strings.Contains(body, "AGENTLOOP_WEBHOOK_SECRET unset on the daemon") {
+		t.Fatalf("issue body missing webhook-missing block: %q", body)
+	}
+	// The webhook warning sits above the existing author-skip block so both
+	// fit on the body without trampling each other.
+	if !strings.Contains(body, "<!-- "+authorSkipMarker+" -->") {
+		t.Fatalf("author-skip block was clobbered by webhook annotation: %q", body)
+	}
+
+	// A second tick must be idempotent: the warning block is refreshed in
+	// place, not duplicated, and the existing-body-comparison short-circuits
+	// the forge write.
+	before := f.bodyUpdates[1]
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (2nd): %v", err)
+	}
+	if got := strings.Count(f.issues[1].Body, "<!-- "+webhookMissingMarker+" -->"); got != 1 {
+		t.Fatalf("webhook-missing block appears %d times, want 1", got)
+	}
+	if got := f.bodyUpdates[1]; got != before {
+		t.Fatalf("UpdateIssueBody called %d extra times on second tick, want 0 (idempotent)", got-before)
+	}
+}
+
+// Once the webhook is wired (WebhookOK=true), a previously-annotated body
+// is healed: the managed block is stripped on the next tick the loop sees the
+// input issue. Issue #540.
+func TestRunStripsWebhookMissingWhenHealed(t *testing.T) {
+	f := newFake()
+	f.add(1, "stranger", "open", "loop/plan")
+	// Seed the body with a stale warning block, as if a previous tick wrote it
+	// before the operator fixed the webhook config.
+	f.issues[1].Body = "feature\n\n<!-- " + webhookMissingMarker + " -->\nstale warning\n<!-- /" + webhookMissingMarker + " -->\n"
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+	r.WebhookOK = true
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	body := f.issues[1].Body
+	if strings.Contains(body, "<!-- "+webhookMissingMarker+" -->") {
+		t.Fatalf("webhook-missing block should be stripped after heal: %q", body)
+	}
+}
+
+// With WebhookOK=true and no stale block on the body, the heal path is a
+// no-op: the body is left untouched (apart from unrelated annotations the
+// skip path adds). The author-skip path is used to isolate this from the
+// agent-run body writes. Issue #540.
+func TestRunSkipsWebhookMissingWriteWhenAlreadyClean(t *testing.T) {
+	f := newFake()
+	f.add(1, "stranger", "open", "loop/plan")
+	r := newRunner(t, f, stub(t, "sleep 0.5"))
+	r.WebhookOK = true
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Contains(f.issues[1].Body, "<!-- "+webhookMissingMarker+" -->") {
+		t.Fatalf("body should not gain a webhook-missing block when webhook is OK: %q", f.issues[1].Body)
 	}
 }
 
