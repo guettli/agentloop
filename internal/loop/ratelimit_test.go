@@ -280,9 +280,12 @@ func TestStartOneClearsBlocked(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 
-	r := newRunner(t, f, "")
-	// Pre-seed a blocked.json that a previous rate-limited tick would have
-	// written for issue 1.
+	// Provide a stub acpx binary so startOne can actually dispatch an agent
+	// (CI containers do not have the real acpx on PATH). The "true" body
+	// exits immediately, but we don't care about the run outcome — the
+	// assertion is on the blocked.json file, written before the dispatch
+	// and cleared once CreateRun succeeds.
+	r := newRunner(t, f, stub(t, "true"))
 	if err := r.store(1).WriteBlocked(meta.Blocked{Reason: "rate-limited", ObservedAt: now()}); err != nil {
 		t.Fatalf("WriteBlocked: %v", err)
 	}
