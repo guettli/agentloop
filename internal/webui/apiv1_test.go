@@ -438,15 +438,23 @@ func TestAPIv1ListIssueRunsPagination(t *testing.T) {
 	dataDir := s.cfg.Data.DataDir
 	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", base)
-	// Append two more runs so the issue has three in total.
+	// Append two more runs so the issue has three in total. Stage an
+	// acpx-config on the newest one so the test also asserts the account
+	// label round-trips through the API (issue #543).
 	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
 	st := meta.New(metaDir)
 	for _, off := range []time.Duration{time.Hour, 2 * time.Hour} {
-		if _, err := st.CreateRun(base.Add(off)); err != nil {
+		runDir, err := st.CreateRun(base.Add(off))
+		if err != nil {
 			t.Fatal(err)
 		}
+		if off == 2*time.Hour {
+			if _, err := agent.WriteConfig(runDir, &agent.Config{Agent: "claude", Account: "personal"}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/runs?offset=1&limit=1", "")
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/runs?offset=0&limit=1", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
 	}
@@ -457,6 +465,9 @@ func TestAPIv1ListIssueRunsPagination(t *testing.T) {
 	}
 	if len(page.Runs) != 1 {
 		t.Fatalf("Runs len=%d, want 1", len(page.Runs))
+	}
+	if got := page.Runs[0].Account; got != "personal" {
+		t.Errorf("Runs[0].Account = %q, want %q", got, "personal")
 	}
 }
 
