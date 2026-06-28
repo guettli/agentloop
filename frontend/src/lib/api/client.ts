@@ -70,10 +70,30 @@ export const api = {
 
   getDashboard: () => request<DashboardView>("GET", "/api/v1/dashboard"),
   listLoops: () => request<LoopView[]>("GET", "/api/v1/loops"),
-  listIssues: (loop: string, opts?: { offset?: number; limit?: number }) => {
+  listIssues: (
+    loop: string,
+    opts?: {
+      offset?: number;
+      limit?: number;
+      q?: string;
+      wait?: string[];
+      label?: string[];
+      hasPR?: boolean;
+      ageMinSeconds?: number;
+      ageMaxSeconds?: number;
+    },
+  ) => {
     const params = new URLSearchParams();
     if (opts?.offset != null) params.set("offset", String(opts.offset));
     if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.q) params.set("q", opts.q);
+    for (const w of opts?.wait ?? []) params.append("wait", w);
+    for (const l of opts?.label ?? []) params.append("label", l);
+    if (opts?.hasPR !== undefined) params.set("hasPR", String(opts.hasPR));
+    if (opts?.ageMinSeconds != null)
+      params.set("ageMinSeconds", String(opts.ageMinSeconds));
+    if (opts?.ageMaxSeconds != null)
+      params.set("ageMaxSeconds", String(opts.ageMaxSeconds));
     const qs = params.toString();
     return request<IssuesPage>(
       "GET",

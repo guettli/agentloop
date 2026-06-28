@@ -1,0 +1,198 @@
+package webui
+
+import (
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
+)
+
+// TestClassifyWait pins the loop-view chip → filter chip vocabulary mapping
+// from data.go's classify() into ClassifyWait's coarser six-bucket form. The
+// frontend renders off this same vocabulary so the chip on a row and the
+// filter chip that selects it must always agree.
+func TestClassifyWait(t *testing.T) {
+	cases := []struct {
+		name        string
+		iv          IssueView
+		ciGateLabel string
+		want        WaitState
+	}{
+		{
+			name: "live lock dominates everything",
+			iv:   IssueView{HasLock: true, LockLive: true, Result: &agent.Result{Success: true}},
+			want: WaitStateRunning,
+		},
+		{
+			name: "stale lock surfaces even with a successful prior run",
+			iv:   IssueView{HasLock: true, LockLive: false, Result: &agent.Result{Success: true}},
+			want: WaitStateStale,
+		},
+		{
+			name: "no runs yet falls into waiting-for-agent",
+			iv:   IssueView{},
+			want: WaitStateAgent,
+		},
+		{
+			name:        "success with CI gate and live session is waiting on CI",
+			iv:          IssueView{HasSession: true, Result: &agent.Result{Success: true}},
+			ciGateLabel: "loop/code-ci-pending",
+			want:        WaitStateCI,
+		},
+		{
+			name: "success without a CI gate is waiting on a human",
+			iv:   IssueView{HasSession: true, Result: &agent.Result{Success: true}},
+			want: WaitStateHuman,
+		},
+		{
+			name:        "success with CI gate but cleared session is waiting on a human",
+			iv:          IssueView{HasSession: false, Result: &agent.Result{Success: true}},
+			ciGateLabel: "loop/code-ci-pending",
+			want:        WaitStateHuman,
+		},
+		{
+			name: "failure surfaces as failed",
+			iv:   IssueView{Result: &agent.Result{ErrorMessage: "boom"}},
+			want: WaitStateFailed,
+		},
+		{
+			name: "crashed run surfaces as failed",
+			iv:   IssueView{Result: &agent.Result{Crashed: true}},
+			want: WaitStateFailed,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyWait(c.iv, c.ciGateLabel); got != c.want {
+				t.Errorf("ClassifyWait = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestParseWaitState asserts the parser accepts every documented enum value
+// and rejects anything else, since the API handler relies on it to reject
+// bad ?wait= values with 400 instead of silently dropping them.
+func TestParseWaitState(t *testing.T) {
+	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed"} {
+		if _, ok := ParseWaitState(s); !ok {
+			t.Errorf("ParseWaitState(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "RUNNING", "unknown", "waiting-for-human"} {
+		if _, ok := ParseWaitState(s); ok {
+			t.Errorf("ParseWaitState(%q) = true, want false", s)
+		}
+	}
+}
+
+// TestIssueFilterMatches walks one IssueFilter predicate per case and asserts
+// both the positive and negative answer, so a future refactor cannot silently
+// turn a filter into a no-op (or vice versa). The fixture issue is constructed
+// so every predicate has a distinct on/off state to flip.
+func TestIssueFilterMatches(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	iv := IssueView{
+		Number:         42,
+		Prompt:         "plan",
+		Title:          "Investigate flaky upload",
+		Labels:         []string{"area/infra", "Urgent"},
+		HasLatestRun:   true,
+		LatestRunStart: now.Add(-2 * time.Hour),
+		Result:         &agent.Result{Success: true},
+		PlanPRNumber:   17,
+	}
+	cases := []struct {
+		name   string
+		filter IssueFilter
+		want   bool
+	}{
+		{"zero filter matches everything", IssueFilter{}, true},
+
+		{"q matches title fragment", IssueFilter{Query: "flaky"}, true},
+		{"q matches case-insensitively", IssueFilter{Query: "FLAKY"}, true},
+		{"q matches issue number", IssueFilter{Query: "42"}, true},
+		{"q matches prompt name", IssueFilter{Query: "plan"}, true},
+		{"q misses unrelated text", IssueFilter{Query: "rocket"}, false},
+
+		{"wait matches the bucket", IssueFilter{Waits: []WaitState{WaitStateHuman}}, true},
+		{"wait OR includes the bucket", IssueFilter{Waits: []WaitState{WaitStateFailed, WaitStateHuman}}, true},
+		{"wait excludes a different bucket", IssueFilter{Waits: []WaitState{WaitStateFailed}}, false},
+
+		{"label AND-match passes when every label is present", IssueFilter{Labels: []string{"area/infra", "Urgent"}}, true},
+		{"label AND-match fails when one label is missing", IssueFilter{Labels: []string{"area/infra", "blocked"}}, false},
+
+		{"hasPR true matches an issue with a plan PR", IssueFilter{HasPR: boolPtr(true)}, true},
+		{"hasPR false rejects an issue with a plan PR", IssueFilter{HasPR: boolPtr(false)}, false},
+
+		{"ageMin matches a run older than the threshold", IssueFilter{AgeMin: 30 * time.Minute}, true},
+		{"ageMin rejects a run younger than the threshold", IssueFilter{AgeMin: 12 * time.Hour}, false},
+		{"ageMax matches a run younger than the threshold", IssueFilter{AgeMax: 24 * time.Hour}, true},
+		{"ageMax rejects a run older than the threshold", IssueFilter{AgeMax: 30 * time.Minute}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.filter.matches(iv, "", now); got != c.want {
+				t.Errorf("matches = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestIssueFilterMatchesAgeRequiresRun guards the rule that age predicates
+// exclude issues without a recorded run — otherwise a brand-new issue with no
+// run would silently slip past an "older than 7 days" filter as zero age.
+func TestIssueFilterMatchesAgeRequiresRun(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	iv := IssueView{Number: 99}
+	if (IssueFilter{AgeMin: time.Hour}).matches(iv, "", now) {
+		t.Errorf("AgeMin matched an issue with no recorded run")
+	}
+	if (IssueFilter{AgeMax: time.Hour}).matches(iv, "", now) {
+		t.Errorf("AgeMax matched an issue with no recorded run")
+	}
+}
+
+// TestIssueFilterWaitUsesCIGateLabel pins the rule that the wait filter sees
+// the same CI-gate awareness the dashboard summary uses — without the gate
+// label a parked-on-CI issue would be misclassified as "waiting on a human"
+// and a CI-bucket filter would silently drop it.
+func TestIssueFilterWaitUsesCIGateLabel(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	iv := IssueView{
+		Prompt:     "code",
+		HasSession: true,
+		Result:     &agent.Result{Success: true},
+	}
+	f := IssueFilter{Waits: []WaitState{WaitStateCI}}
+	if !f.matches(iv, "loop/code-ci-pending", now) {
+		t.Errorf("ci-bucket filter did not match a parked-on-CI issue")
+	}
+	if f.matches(iv, "", now) {
+		t.Errorf("ci-bucket filter matched without a gate label — should bucket as human")
+	}
+}
+
+// TestIssueFilterIsZero pins the fast-path branch in applyFilter: the zero
+// filter never enters the per-issue predicate loop, so issues are returned
+// without a copy. Any new predicate field on IssueFilter must be added here.
+func TestIssueFilterIsZero(t *testing.T) {
+	if !(IssueFilter{}).isZero() {
+		t.Errorf("the zero IssueFilter must report isZero()=true")
+	}
+	cases := map[string]IssueFilter{
+		"Query":  {Query: "x"},
+		"Waits":  {Waits: []WaitState{WaitStateHuman}},
+		"Labels": {Labels: []string{"bug"}},
+		"HasPR":  {HasPR: boolPtr(true)},
+		"AgeMin": {AgeMin: time.Hour},
+		"AgeMax": {AgeMax: time.Hour},
+	}
+	for name, f := range cases {
+		if f.isZero() {
+			t.Errorf("filter with %s set reported isZero()=true", name)
+		}
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }

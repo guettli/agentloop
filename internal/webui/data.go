@@ -730,7 +730,13 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 // newest-activity-first ordering, plus the unbounded total so the SPA knows
 // whether more remain. limit is clamped to MaxIssuePageSize so a hand-crafted
 // URL cannot force an unbounded read.
-func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time) ([]IssueView, int, error) {
+//
+// When filter has any predicate set the result set is narrowed first (issue
+// #541): total then reports the count of *matching* issues, not the unbounded
+// loop size, so the SPA's "X of Y" and "Load more" maths stay correct under a
+// filter. The zero IssueFilter matches everything and preserves the legacy
+// behaviour.
+func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, filter IssueFilter) ([]IssueView, int, error) {
 	all, _, err := d.issues(loopName, now)
 	if err != nil {
 		return nil, 0, err
@@ -744,7 +750,8 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time) (
 	if limit > MaxIssuePageSize {
 		limit = MaxIssuePageSize
 	}
-	total := len(all)
+	matched := applyFilter(all, filter, d.ciGatesFor(loopName), now)
+	total := len(matched)
 	if offset >= total {
 		return nil, total, nil
 	}
@@ -752,7 +759,43 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time) (
 	if end > total {
 		end = total
 	}
-	return all[offset:end], total, nil
+	return matched[offset:end], total, nil
+}
+
+// ciGatesFor returns the CIGateLabel-by-prompt map for one loop. Returns nil
+// when the loop fails to load (its issues already came back from issues(),
+// so the failure here only affects wait classification — a nil map means
+// every prompt looks gate-less, which is the safest fallback for filtering).
+func (d *Data) ciGatesFor(loopName string) map[string]string {
+	l, err := d.FindLoop(loopName)
+	if err != nil {
+		return nil
+	}
+	return ciGateByPrompt(l.Prompts)
+}
+
+// applyFilter returns a new slice containing the issues that pass every
+// predicate in filter, preserving the loop-view ordering. A zero IssueFilter
+// returns the input slice unchanged so the common no-filter path stays
+// allocation-free.
+func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string, now time.Time) []IssueView {
+	if filter.isZero() {
+		return all
+	}
+	out := make([]IssueView, 0, len(all))
+	for _, iv := range all {
+		if filter.matches(iv, ciGates[iv.Prompt], now) {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+// isZero reports whether no predicate is set — used as a fast path in
+// applyFilter so the common "no filter" call does not allocate a new slice.
+func (f IssueFilter) isZero() bool {
+	return f.Query == "" && len(f.Waits) == 0 && len(f.Labels) == 0 &&
+		f.HasPR == nil && f.AgeMin == 0 && f.AgeMax == 0
 }
 
 // issues is the shared read path. It materialises every IssueView for the
