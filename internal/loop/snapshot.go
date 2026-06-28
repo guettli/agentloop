@@ -132,7 +132,8 @@ func deleteSnapshot(metaDir string) error {
 // the snapshot diff compares it, so bot-rewritten content never reads as a
 // user edit. This covers all blocks in the "agentloop:" marker namespace —
 // the plan, the ui-link, and the server-rendered timeline (which grows a row
-// on every run) — plus the trailing summary section. Without the timeline
+// on every run) — plus any trailing legacy "Agentloop runs" summary content
+// (still seen on issues written by older loop versions). Without the timeline
 // being stripped, each finished run saw a "body changed" diff and re-triggered
 // the issue-updated resume loop until MaxIssueUpdates was spent, spamming the
 // issue with "resuming (attempt N/M)" notes (issue #166).

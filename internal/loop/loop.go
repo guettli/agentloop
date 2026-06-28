@@ -904,7 +904,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 	if issue.State == "closed" || hasLabel(issue, SupervisorLabel) {
 		r.killOrphan(lk.info)
 		if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
-			writeRunStatsClosed(runDir, r.now())
+			writeRunStats(runDir, agent.Result{}, false, r.now())
 		}
 		_ = lock.Release(r.lockPath(lk.number))
 		r.cleanup(lk.number)
@@ -1034,7 +1034,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
-		writeRunStatsHung(runDir, p.Timeout, r.now())
+		writeRunStats(runDir, agent.Result{}, false, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1669,7 +1669,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	_ = lock.Release(r.lockPath(n))
 
 	if p.MaxInfraRetries <= 0 || count >= p.MaxInfraRetries {
-		writeRunStatsInfra(runDir, sf, count, p.MaxInfraRetries, true, r.now())
+		writeRunStats(runDir, agent.Result{}, false, r.now())
 		r.stats.infraEscalated++
 		note := fmt.Sprintf(
 			"agentloop: worker Pod failed to start (%s): %s\n\n"+
@@ -1680,7 +1680,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	}
 
 	next := count + 1
-	writeRunStatsInfra(runDir, sf, next, p.MaxInfraRetries, false, r.now())
+	writeRunStats(runDir, agent.Result{}, false, r.now())
 	delay := infraBackoff(next)
 	resumeAt := r.now().Add(delay)
 	if err := st.Set(infraRetriesKey, strconv.Itoa(next)); err != nil {
@@ -1734,7 +1734,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
 	if p.MaxTimeouts <= 0 || count >= p.MaxTimeouts {
-		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
+		writeRunStats(runDir, res, false, r.now())
 		r.stats.timedOut++
 		note := fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
@@ -1754,7 +1754,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	if !hasSession {
 		// Legacy run (or the session bookkeeping was cleared by a prior
 		// path): there is no acpx session to resume, so escalate.
-		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
+		writeRunStats(runDir, res, false, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -1766,7 +1766,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		return err
 	}
 	if !ok {
-		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
+		writeRunStats(runDir, res, false, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -1783,14 +1783,14 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// (typically a merge conflict on the agent's branch) needs a human, so
 	// escalate instead of resuming on a stale or conflicted tree.
 	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
-		writeRunStatsTimedOut(runDir, res, sf, count, p.MaxTimeouts, true, r.now())
+		writeRunStats(runDir, res, false, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: cannot resume acpx session after a mid-flight timeout — syncing the local branch failed: %v", err))
 	}
 
 	next := count + 1
-	writeRunStatsTimedOut(runDir, res, sf, next, p.MaxTimeouts, false, r.now())
+	writeRunStats(runDir, res, false, r.now())
 
 	newRunDir, err := st.CreateRun(r.now())
 	if err != nil {
@@ -3280,20 +3280,18 @@ func issueToAgent(issue forges.Issue) agent.Issue {
 	}
 }
 
-// refreshAndSummarize re-reads issue n and updates its on-disk summary plus
-// the timeline managed block. A GetIssue failure is swallowed: the caller
-// has already committed the state transition, and the on-issue refresh is
-// best-effort bookkeeping. The timeline is synced first so its block lives
-// above the summary delimiter — updateIssueSummary preserves only that
-// portion of the body, so a timeline appended afterwards would be wiped on
-// the next refresh.
+// refreshAndSummarize re-reads issue n and refreshes the managed blocks on
+// its body: the collapsed agentloop:timeline block and the AgentLoop UI link
+// at the very top. A GetIssue failure is swallowed: the caller has already
+// committed the state transition, and the on-issue refresh is best-effort
+// bookkeeping.
 func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
 	refreshed, err := r.Tracker.GetIssue(ctx, n)
 	if err != nil {
 		return
 	}
 	_ = r.syncTimelineSection(ctx, &refreshed)
-	_ = r.updateIssueSummary(ctx, refreshed)
+	_ = r.syncIssueUILink(ctx, refreshed)
 }
 
 // writeRunPrompt renders body + issue into a prompt, writes it under runDir
@@ -3427,11 +3425,6 @@ func (r *Runner) now() time.Time {
 // this is the only place the event is observable to operators. A single
 // structured log line per prompt is enough — the reset time is advisory.
 //
-// When the hit is associated with a specific issue, the reset time is also
-// persisted to that issue's meta store under forgeRateLimitUntilKey so the
-// agentloop summary block can render a "waiting on rate limit" indicator on
-// the next refresh (issue #486).
-//
 // When r.RateLimits is wired, the hit is also published to the daemon-wide
 // in-memory tracker so the Web UI banner + per-loop detail render without
 // requiring any forge write (issue #511).
@@ -3442,11 +3435,6 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 	r.stats.forgeRateLimited++
 	if r.OnForgeRateLimit != nil {
 		r.OnForgeRateLimit(promptName, issue, op, resetAt)
-	}
-	if issue != 0 && !resetAt.IsZero() && resetAt.After(r.now()) {
-		if err := r.store(issue).Set(forgeRateLimitUntilKey, resetAt.UTC().Format(time.RFC3339)); err != nil {
-			log.Printf("loop %s: issue %d: record forge rate-limit reset: %v", r.Loop.Name, issue, err)
-		}
 	}
 	if r.RateLimits != nil {
 		r.RateLimits.Note(ratelimits.State{

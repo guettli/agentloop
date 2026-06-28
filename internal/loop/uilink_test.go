@@ -2,13 +2,8 @@ package loop
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/guettli/agentloop/internal/agent"
 )
 
 // TestRenderUILinkSection asserts the formatted markdown matches the
@@ -25,9 +20,9 @@ func TestRenderUILinkSection(t *testing.T) {
 // PRs: the reconciler must move the agentloop:ui-link block to the very top
 // even when the PR body already carries the block below the issue-link block.
 // This is the asymmetric companion to
-// TestUpdateIssueSummaryMovesUILinkAboveExistingManagedBlocks — the same
-// rule applies to code PR descriptions, so a developer reading the PR finds
-// the link in the first paragraph.
+// TestSyncIssueUILinkMovesUILinkAboveExistingManagedBlocks — the same rule
+// applies to code PR descriptions, so a developer reading the PR finds the
+// link in the first paragraph.
 func TestSyncCodePRIssueLinkForcesUILinkToTop(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code")
@@ -103,25 +98,16 @@ func TestSyncCodePRIssueLinkPrependsUILink(t *testing.T) {
 	}
 }
 
-// TestUpdateIssueSummaryPrependsUILink: once a run has been recorded for an
-// issue, refreshing its summary must also prepend the AgentLoop UI link at
-// the top of the issue body so a developer reading the issue in the forge
-// can jump straight to the agent's per-issue view.
-func TestUpdateIssueSummaryPrependsUILink(t *testing.T) {
+// TestSyncIssueUILinkPrependsUILink: refreshing the managed blocks on an
+// issue must prepend the AgentLoop UI link at the top of the issue body so a
+// developer reading the issue in the forge can jump straight to the agent's
+// per-issue view.
+func TestSyncIssueUILinkPrependsUILink(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 	f.issues[1].Body = "Original issue body text."
 
 	r := newRunner(t, f, "")
-
-	// Seed a single completed run so updateIssueSummary does not short-circuit
-	// on len(runs) == 0.
-	runDir := filepath.Join(r.metaDir(1), "run-20260607T094000.000000000Z")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeRunStats(runDir, agent.Result{InputTokens: 10, OutputTokens: 20}, true,
-		time.Date(2026, 6, 7, 9, 41, 0, 0, time.UTC))
 
 	ctx := context.Background()
 	issue, err := f.GetIssue(ctx, 1)
@@ -129,8 +115,8 @@ func TestUpdateIssueSummaryPrependsUILink(t *testing.T) {
 		t.Fatalf("GetIssue: %v", err)
 	}
 
-	if err := r.updateIssueSummary(ctx, issue); err != nil {
-		t.Fatalf("updateIssueSummary: %v", err)
+	if err := r.syncIssueUILink(ctx, issue); err != nil {
+		t.Fatalf("syncIssueUILink: %v", err)
 	}
 
 	updated, err := f.GetIssue(ctx, 1)
@@ -152,22 +138,19 @@ func TestUpdateIssueSummaryPrependsUILink(t *testing.T) {
 	if !strings.Contains(updated.Body, "Original issue body text.") {
 		t.Errorf("original body should be preserved, got %q", updated.Body)
 	}
-	if !strings.Contains(updated.Body, "<!-- agentloop-summary -->") {
-		t.Errorf("summary section should still be appended, got %q", updated.Body)
-	}
 }
 
-// TestUpdateIssueSummaryMovesUILinkAboveExistingManagedBlocks guards the
+// TestSyncIssueUILinkMovesUILinkAboveExistingManagedBlocks guards the
 // contract spelled out in issue #538: the AgentLoop UI link must sit at the
 // very top of the issue body, even when another managed block (the plan
 // section is the common case) was prepended above an already-installed UI
 // link block. publishPlanPR prepends the plan section to fresh.Body without
 // re-locating the UI link, which would otherwise be left below the plan
 // after this reconciler runs — prependManagedSection preserves the existing
-// block's position. updateIssueSummary therefore re-anchors the UI link to
-// the top so a developer reading the forge issue still finds the deep link
-// in the first paragraph.
-func TestUpdateIssueSummaryMovesUILinkAboveExistingManagedBlocks(t *testing.T) {
+// block's position. syncIssueUILink therefore re-anchors the UI link to the
+// top so a developer reading the forge issue still finds the deep link in
+// the first paragraph.
+func TestSyncIssueUILinkMovesUILinkAboveExistingManagedBlocks(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 
@@ -183,20 +166,13 @@ func TestUpdateIssueSummaryMovesUILinkAboveExistingManagedBlocks(t *testing.T) {
 
 	r := newRunner(t, f, "")
 
-	runDir := filepath.Join(r.metaDir(1), "run-20260607T094000.000000000Z")
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeRunStats(runDir, agent.Result{InputTokens: 10, OutputTokens: 20}, true,
-		time.Date(2026, 6, 7, 9, 41, 0, 0, time.UTC))
-
 	ctx := context.Background()
 	issue, err := f.GetIssue(ctx, 1)
 	if err != nil {
 		t.Fatalf("GetIssue: %v", err)
 	}
-	if err := r.updateIssueSummary(ctx, issue); err != nil {
-		t.Fatalf("updateIssueSummary: %v", err)
+	if err := r.syncIssueUILink(ctx, issue); err != nil {
+		t.Fatalf("syncIssueUILink: %v", err)
 	}
 
 	updated, err := f.GetIssue(ctx, 1)

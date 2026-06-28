@@ -144,10 +144,10 @@ func TestSyncTimelineSectionRemovesStaleBlock(t *testing.T) {
 }
 
 // TestRefreshAndSummarizePreservesTimeline: the timeline block must
-// survive the summary refresh, i.e. it must live above the summary
-// delimiter so updateIssueSummary's "userBody = body[:idx]" keeps it
-// across ticks. Regression cover for the ordering decision in
-// refreshAndSummarize (issue #502).
+// survive repeated refresh calls — neither the second syncTimelineSection
+// pass nor the syncIssueUILink that runs alongside it may wipe the block.
+// Regression cover for the ordering decision in refreshAndSummarize (issue
+// #502).
 func TestRefreshAndSummarizePreservesTimeline(t *testing.T) {
 	f := newFake()
 	f.add(9, "guettli", "open", "loop/code")

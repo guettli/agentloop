@@ -191,15 +191,6 @@ const maxRetargetAttempts = 3
 // overwrite it.
 const cooldownNotifiedUntilKey = "cooldown-notified-until"
 
-// forgeRateLimitUntilKey is the per-issue meta key recording the RFC3339
-// timestamp at which the most recent forge (GitHub) API rate-limit on this
-// issue's poll path is expected to reset. Written by noteForgeRateLimit and
-// surfaced inside the agentloop summary block in the issue body so a user
-// can tell that progress is paused on a quota wait rather than stuck on a
-// silent failure (issue #486). Intentionally NOT reset by cleanup: the
-// renderer expires stale values lazily on the next summary refresh.
-const forgeRateLimitUntilKey = "forge-rate-limit-until"
-
 // manualRestartPendingKey is the per-issue meta marker recording that this
 // issue was just escalated to NeedSupervisor. It is set by fail() right after
 // the SupervisorLabel transition succeeds. The manual-restart pass
