@@ -59,6 +59,16 @@ type loopMirror struct {
 	issueLabels []string
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
+
+	// webhookOK is true once installWebhookOnce has confirmed delivery is
+	// wired (auto-install succeeded). webhookReason carries a short
+	// human-readable explanation when delivery is NOT wired: the daemon
+	// secret/base URL is unset, the install attempt failed, or the forge
+	// type is not supported for auto-install. It is surfaced through the
+	// loop runner so input issues can carry a visible warning that they
+	// are being discovered by the periodic poll only (issue #540).
+	webhookOK     bool
+	webhookReason string
 }
 
 func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registry, webhookBaseURL, webhookSecret string) *mirrorRegistry {
@@ -123,9 +133,21 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 
 // installWebhookOnce registers the loop's forge webhook exactly once per
 // process. Non-fatal: the periodic tick + hourly resync keep the loop working
-// without a webhook.
+// without a webhook. The install outcome is recorded on lm so the loop runner
+// can warn on issues discovered by periodic polling alone (issue #540).
 func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Loop) {
 	if r.webhookSecret == "" || r.webhookBaseURL == "" {
+		r.mu.Lock()
+		lm.webhookOK = false
+		switch {
+		case r.webhookSecret == "" && r.webhookBaseURL == "":
+			lm.webhookReason = "AGENTLOOP_WEBHOOK_SECRET unset and no webhook-base-url configured on the daemon"
+		case r.webhookSecret == "":
+			lm.webhookReason = "AGENTLOOP_WEBHOOK_SECRET unset on the daemon"
+		default:
+			lm.webhookReason = "no webhook-base-url configured on the daemon"
+		}
+		r.mu.Unlock()
 		return
 	}
 	lm.webhookOnce.Do(func() {
@@ -136,10 +158,32 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 		delivery := r.webhookBaseURL + "/webhooks/" + l.Name
 		if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret); err != nil {
 			log.Printf("daemon: webhook install for loop %s (%s -> %s): %v", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery), err)
+			r.mu.Lock()
+			lm.webhookOK = false
+			lm.webhookReason = "auto-install failed: " + err.Error()
+			r.mu.Unlock()
 			return
 		}
 		log.Printf("daemon: webhook installed for loop %s: %s -> %s", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery))
+		r.mu.Lock()
+		lm.webhookOK = true
+		lm.webhookReason = ""
+		r.mu.Unlock()
 	})
+}
+
+// webhookStatusFor reports whether the loop's forge webhook is wired and, when
+// it is not, a short human-readable reason. Returns ok=false reason="" for an
+// unknown loop name (no mirror built yet) so the runner can still annotate
+// from the very first tick.
+func (r *mirrorRegistry) webhookStatusFor(name string) (ok bool, reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lm, found := r.loops[name]
+	if !found {
+		return false, ""
+	}
+	return lm.webhookOK, lm.webhookReason
 }
 
 // build opens the mirror for a loop and starts its Reconciler. It must be
