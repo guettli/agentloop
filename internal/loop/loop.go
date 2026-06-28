@@ -145,6 +145,17 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityIssues map[int]bool
 
+	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
+	// the webhook layer reported as issues/opened since the previous tick.
+	// acknowledgeOpenedIssues runs at the very start of Run() and prepends the
+	// agentloop:seen block to each of these issues' bodies, so the reporter
+	// sees an immediate "received" acknowledgement (#539) even before the
+	// label-state-machine has classified the issue. nil/empty disables the
+	// fast ack — a freshly-opened issue then receives the regular per-tick
+	// managed blocks once a later tick picks it up. A fresh Runner is built
+	// per tick, so this naturally resets each round.
+	OpenedIssues map[int]bool
+
 	// WebhookOK is true when the loop's forge webhook is wired (auto-install
 	// succeeded). When false, every input issue start() touches is annotated
 	// with a visible managed block warning that it was found by periodic
@@ -330,6 +341,17 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
+	// Prepend the agentloop:seen "received" acknowledgement on every issue
+	// the webhook layer reported as freshly-opened since the previous tick
+	// (#539). Runs before the slower label-state-machine pass so the
+	// reporter sees confirmation that AgentLoop received the issue even if
+	// the rest of the tick takes a while or skips the issue (no input
+	// label, dependency wait). Per-issue failures are collected and joined
+	// with the rest of the tick's errors so one stuck ack does not block
+	// the others.
+	if err := r.acknowledgeOpenedIssues(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("acknowledge opened issues: %w", err))
+	}
 	// Re-attach to worker Jobs the previous leader (or this Pod before a
 	// crash) started but whose per-issue lockfile is missing or stale. Runs
 	// before resolveMultiLoop / reconcile / finish so the rest of the tick

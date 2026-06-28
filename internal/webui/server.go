@@ -69,6 +69,17 @@ type Config struct {
 	// actions still take effect on the next periodic tick. Must not block.
 	OnIssueActivity func(loopName string, issue int)
 
+	// OnIssueOpened, if set, is invoked when a verified webhook reports a
+	// freshly-created issue (issues/opened on GitHub/Gitea, issue/open on
+	// GitLab). The daemon records the issue number so the next tick prepends
+	// the agentloop:seen acknowledgement at the top of the body — giving the
+	// reporter immediate visible confirmation that AgentLoop received the
+	// issue, before the slower label-state-machine pass classifies it
+	// (#539). nil disables the fast ack — the issue still receives the
+	// regular per-tick managed blocks once the tick picks it up. Must not
+	// block.
+	OnIssueOpened func(loopName string, issue int)
+
 	// OnWebhookDirty, if set, is invoked with the verified event and raw body
 	// just before OnWebhook, so the daemon can mark the affected forgemirror
 	// resource(s) dirty. The handler does not decode the body itself — it hands

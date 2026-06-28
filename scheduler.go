@@ -227,7 +227,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
 	// The standalone scheduler command has no Web UI / webhook receiver, so it
 	// never accumulates per-issue wake hints — every tick is un-hinted.
-	if err := tickOnce(ctx, opts, factory, nil); err != nil {
+	if err := tickOnce(ctx, opts, factory, nil, nil); err != nil {
 		log.Printf("scheduler: tick: %v", err)
 	}
 	t := time.NewTicker(opts.Interval)
@@ -237,7 +237,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			if err := tickOnce(ctx, opts, factory, nil); err != nil {
+			if err := tickOnce(ctx, opts, factory, nil, nil); err != nil {
 				log.Printf("scheduler: tick: %v", err)
 			}
 		}
@@ -253,7 +253,13 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 // by loop name then issue number: issues a webhook or UI action just touched,
 // which the loop prioritises so they do not wait behind the queue (issue #448).
 // nil means an un-hinted tick (the periodic safety net).
-func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints map[string]map[int]bool) error {
+//
+// openedHints carries the freshly-opened issues the webhook layer reported
+// since the last tick, keyed the same way (#539). The loop runner prepends
+// the agentloop:seen acknowledgement on each of these at the start of Run().
+// nil leaves the fast ack disabled — those issues still receive the regular
+// per-tick managed blocks once the tick picks them up.
+func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints, openedHints map[string]map[int]bool) error {
 	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
 	if err != nil {
 		return err
@@ -265,18 +271,20 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 	)
 	for _, cfgPath := range configs {
 		configDir := filepath.Dir(cfgPath)
-		loopHints := hints[filepath.Base(configDir)]
+		loopName := filepath.Base(configDir)
+		loopHints := hints[loopName]
+		loopOpened := openedHints[loopName]
 		wg.Add(1)
-		go func(configDir string, loopHints map[int]bool) {
+		go func(configDir string, loopHints, loopOpened map[int]bool) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHints); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHints, loopOpened); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
 				mu.Unlock()
 			}
-		}(configDir, loopHints)
+		}(configDir, loopHints, loopOpened)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -287,7 +295,12 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 // receives the loop's per-tick counters so /metrics can expose them. The
 // shared rate-limit tracker (also nil-tolerant) receives any forge 403s the
 // runner observes so the Web UI banner reflects them (issue #511).
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints map[int]bool) error {
+//
+// hints carries the issue numbers prioritised this tick (issue #448). opened
+// carries the issue numbers reported as freshly-opened by the webhook layer
+// (#539); the runner prepends the agentloop:seen acknowledgement on each at
+// the start of Run(). nil for either disables the corresponding fast path.
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened map[int]bool) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -352,6 +365,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		Metrics:        reg,
 		RateLimits:     rateLimits,
 		PriorityIssues: hints,
+		OpenedIssues:   opened,
 		WebhookOK:      webhookOK,
 		WebhookReason:  webhookReason,
 	}
