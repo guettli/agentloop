@@ -1392,6 +1392,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		if c := strings.TrimSpace(cause); c != "" {
 			note = note + "\n\nReason:\n" + c
 		}
+		if runDir, ok, _ := st.LatestRunDir(); ok {
+			note += runningCommandNote(runDir)
+		}
 		return true, r.fail(ctx, issue, note)
 	}
 	if err := st.Set(crashSignatureKey, sig); err != nil {
@@ -1772,6 +1775,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
 				"The agent has repeatedly timed out (%d/%d); escalating.",
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
+		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
 		return r.fail(ctx, issue, note)
 	}
@@ -2907,6 +2911,62 @@ func crashSignature(cause string) string {
 	}
 	sum := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(sum[:8])
+}
+
+// runningCommandNote names the in-flight command at the moment the run was
+// stopped (mid-flight timeout or crash) — the single most useful fact for
+// triage. Returns "" when no run dir is supplied so callers can append the
+// result unconditionally; when a run dir exists but the agent was not
+// running a tool (it was generating a response), it says so explicitly
+// rather than leaving the supervisor guessing. See issue #559.
+//
+// The command body is fenced and capped (runningCommandMaxLines /
+// runningCommandMaxChars) so a giant heredoc cannot push the comment past
+// the tracker's per-comment length limit.
+func runningCommandNote(runDir string) string {
+	if runDir == "" {
+		return ""
+	}
+	cmd, tool, ok := agent.LastRunningCommand(runDir)
+	if !ok {
+		return "\n\nNo command was running when the run was stopped (the agent was generating a response)."
+	}
+	cmd = truncateRunningCommand(cmd)
+	// Pick a fence longer than any backtick run in the body so a command
+	// that happens to contain "```" cannot terminate the code block early.
+	fence := "```"
+	for strings.Contains(cmd, fence) {
+		fence += "`"
+	}
+	header := "Last command still running when the run was stopped"
+	if tool != "" {
+		header += " (" + tool + ")"
+	}
+	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, cmd, fence)
+}
+
+const (
+	runningCommandMaxLines = 40
+	runningCommandMaxChars = 4 * 1024
+)
+
+// truncateRunningCommand caps a command body to keep the escalation comment
+// inside the tracker's per-comment length limit. Truncation appends a
+// "... (truncated)" marker so the supervisor knows there was more.
+func truncateRunningCommand(s string) string {
+	truncated := false
+	if lines := strings.Split(s, "\n"); len(lines) > runningCommandMaxLines {
+		s = strings.Join(lines[:runningCommandMaxLines], "\n")
+		truncated = true
+	}
+	if len(s) > runningCommandMaxChars {
+		s = s[:runningCommandMaxChars]
+		truncated = true
+	}
+	if truncated {
+		s = strings.TrimRight(s, "\n") + "\n... (truncated)"
+	}
+	return s
 }
 
 // stderrTail reads runDir/StderrFile and returns its tail formatted as a fenced

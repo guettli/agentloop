@@ -3,6 +3,7 @@ package loop
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -5488,6 +5489,165 @@ func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
 	// the real diagnostic rather than a cap-reached generic.
 	if v, ok, _ := r.store(1).Get(restartsKey); ok && v != "" {
 		t.Fatalf("restartsKey must not be bumped by the same-signature short-circuit, got %q", v)
+	}
+}
+
+// transcriptWithPendingBash is one of acpx's mid-flight signatures: a leading
+// agent narration chunk (so ParseResult registers sawJSON=true and reports
+// Crashed=true on the result-less stream), then a Bash tool_call announced
+// as "pending" with the command in rawInput and no matching tool_call_update
+// to mark it completed. The stream simply ends here — i.e. the run was
+// stopped while this command was still running (issue #559).
+const transcriptWithPendingBash = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"running e2e..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"task test-e2e-dagger"},"status":"pending","title":"task test-e2e-dagger","kind":"execute"}}}
+`
+
+// TestRunSameSignatureEscalationCommentNamesInFlightCommand: when the
+// same-signature streak escalates a crashed run, the comment must name the
+// command the agent was running when its process died (issue #559). The
+// motivating case was #36: two heavy Dagger E2E timeouts escalated with
+// "agent: exit / crashed 2× with the same error" and nothing the supervisor
+// could triage from.
+func TestRunSameSignatureEscalationCommentNamesInFlightCommand(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxRestarts = 3
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(transcriptWithPendingBash), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	prevSig := crashSignature(failNote(agent.Result{Crashed: true}))
+	if err := r.store(1).Set(crashSignatureKey, prevSig); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sameCrashStreakKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("expected same-signature streak to escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no escalation comment posted")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"Last command still running", "task test-e2e-dagger", "(Bash)"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("escalation comment missing %q in %q", want, c)
+		}
+	}
+}
+
+// TestRunRepeatedTimeoutsEscalationCommentNamesInFlightCommand: the
+// MaxTimeouts escalation comment must also name the in-flight command. The
+// k8s activeDeadlineSeconds path was the second one the issue called out.
+func TestRunRepeatedTimeoutsEscalationCommentNamesInFlightCommand(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	r.Loop.Prompts[0].MaxTimeouts = 2
+	stageTimeoutMissingOutput(t, r, 1)
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v / ok=%v", err, ok)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(transcriptWithPendingBash), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(timeoutsKey, "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("budget-exhausted timeout should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no escalation comment posted")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"Last command still running", "task test-e2e-dagger", "(Bash)"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("escalation comment missing %q in %q", want, c)
+		}
+	}
+}
+
+// TestRunningCommandNoteWithoutRunningTool: a transcript whose last tool
+// call completed (the agent was thinking when the wall hit) does not yield
+// a code-fenced quote — instead it says so explicitly so the supervisor is
+// not left guessing.
+func TestRunningCommandNoteWithoutRunningTool(t *testing.T) {
+	tmp := t.TempDir()
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"ls"},"status":"pending","title":"ls","kind":"execute","content":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","status":"completed","content":[{"type":"content","content":{"type":"text","text":"out"}}]}}}
+`
+	if err := os.WriteFile(filepath.Join(tmp, agent.OutputFile), []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	note := runningCommandNote(tmp)
+	if !strings.Contains(note, "No command was running") {
+		t.Errorf("expected 'No command was running' note, got %q", note)
+	}
+	if strings.Contains(note, "```") {
+		t.Errorf("note should not fence anything when no tool was in flight: %q", note)
+	}
+}
+
+// TestRunningCommandNoteTruncatesLongCommand: a very long command body
+// (e.g. an inlined heredoc) is capped so the escalation comment cannot
+// exceed the tracker's per-comment length limit. The cap leaves a clear
+// "... (truncated)" marker so the supervisor knows there was more.
+func TestRunningCommandNoteTruncatesLongCommand(t *testing.T) {
+	tmp := t.TempDir()
+	// Build a Bash rawInput whose .command field is much larger than the
+	// runningCommandMaxChars cap.
+	bigCmd := strings.Repeat("x", runningCommandMaxChars*2)
+	rawInput, err := json.Marshal(map[string]string{"command": bigCmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":` + string(rawInput) + `,"status":"pending","title":"big","kind":"execute","content":[]}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(tmp, agent.OutputFile), []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	note := runningCommandNote(tmp)
+	if !strings.Contains(note, "... (truncated)") {
+		t.Errorf("expected truncation marker, got %q", note[:min(len(note), 200)])
+	}
+	if len(note) > runningCommandMaxChars+512 {
+		t.Errorf("note unexpectedly large: %d bytes", len(note))
 	}
 }
 

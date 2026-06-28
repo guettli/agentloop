@@ -379,3 +379,59 @@ func ReadTranscript(runDir string) (Transcript, error) {
 	}
 	return ParseTranscript(data), nil
 }
+
+// LastRunningTool returns the tool call still in flight when the stream
+// ended (the command that ran into the timeout / crash). ok=false when the
+// agent was generating a response rather than running a tool — the most
+// recent tool call already reached a terminal status ("completed" or
+// "failed"), or no tool was ever called.
+func (t Transcript) LastRunningTool() (Entry, bool) {
+	for i := len(t.Entries) - 1; i >= 0; i-- {
+		e := t.Entries[i]
+		if e.Kind != EntryToolCall {
+			continue
+		}
+		if e.Status == "completed" || e.Status == "failed" {
+			return Entry{}, false
+		}
+		return e, true
+	}
+	return Entry{}, false
+}
+
+// ToolCommand returns the human-readable command line for a tool-call Entry:
+// the .command field of Entry.Input for Bash-style invocations, falling back
+// to Entry.Title for other tools (Read, Edit, etc.). Returns "" when neither
+// is present.
+func ToolCommand(e Entry) string {
+	if e.Input != "" {
+		var m struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal([]byte(e.Input), &m); err == nil && m.Command != "" {
+			return m.Command
+		}
+	}
+	return e.Title
+}
+
+// LastRunningCommand reads runDir/OutputFile and returns the command (plus
+// tool name) for the tool call that was still in flight when the stream
+// ended — i.e. the thing the agent was busy on when the run was stopped.
+// ok=false when the transcript cannot be read, the agent was generating a
+// response (no tool running), or the tool's command is empty.
+func LastRunningCommand(runDir string) (cmd, tool string, ok bool) {
+	t, err := ReadTranscript(runDir)
+	if err != nil {
+		return "", "", false
+	}
+	e, ok := t.LastRunningTool()
+	if !ok {
+		return "", "", false
+	}
+	cmd = ToolCommand(e)
+	if cmd == "" {
+		return "", "", false
+	}
+	return cmd, e.Tool, true
+}
