@@ -209,6 +209,99 @@ func TestWebhookHappyPathCallsOnWebhook(t *testing.T) {
 	}
 }
 
+// TestWebhookCallsOnIssueOpenedForOpenedAction wires an OnIssueOpened sink
+// alongside OnWebhook and verifies the webhook layer dispatches to the new
+// callback whenever it sees an issues/opened delivery (#539). Other shapes
+// — different action, different event, PR sub-form — must not fire it.
+func TestWebhookCallsOnIssueOpenedForOpenedAction(t *testing.T) {
+	s, calls, _ := newTestServerForWebhook(t, true)
+	openedCalls := new(atomic.Int32)
+	openedIssue := new(atomic.Int32)
+	openedLoop := new(atomic.Value)
+	openedLoop.Store("")
+	s.cfg.OnIssueOpened = func(name string, n int) {
+		openedCalls.Add(1)
+		openedIssue.Store(int32(n))
+		openedLoop.Store(name)
+	}
+
+	cases := []struct {
+		name        string
+		event       string
+		body        string
+		wantOpened  bool
+		wantWebhook bool
+		wantIssue   int32
+	}{
+		{
+			name:        "issues/opened fires OnIssueOpened",
+			event:       "issues",
+			body:        `{"action":"opened","issue":{"number":142},"repository":{"full_name":"guettli/agentloop"}}`,
+			wantOpened:  true,
+			wantWebhook: true,
+			wantIssue:   142,
+		},
+		{
+			name:        "issues/edited does not fire",
+			event:       "issues",
+			body:        `{"action":"edited","issue":{"number":142},"repository":{"full_name":"guettli/agentloop"}}`,
+			wantWebhook: true,
+		},
+		{
+			name:        "issues/labeled does not fire",
+			event:       "issues",
+			body:        `{"action":"labeled","issue":{"number":142},"repository":{"full_name":"guettli/agentloop"}}`,
+			wantWebhook: true,
+		},
+		{
+			name:        "pull_request opened does not fire",
+			event:       "pull_request",
+			body:        `{"action":"opened","pull_request":{"number":3,"head":{"sha":"abc","ref":"f"}},"repository":{"full_name":"guettli/agentloop"}}`,
+			wantWebhook: true,
+		},
+		{
+			name:        "issues/opened with PR sub-form does not fire",
+			event:       "issues",
+			body:        `{"action":"opened","issue":{"number":7,"pull_request":{}},"repository":{"full_name":"guettli/agentloop"}}`,
+			wantWebhook: true,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			before := openedCalls.Load()
+			beforeWake := calls.Load()
+			body := []byte(c.body)
+			r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+			r.Header.Set("X-GitHub-Event", c.event)
+			r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202", w.Code)
+			}
+			if c.wantWebhook && calls.Load() != beforeWake+1 {
+				t.Errorf("OnWebhook calls delta = %d, want 1", calls.Load()-beforeWake)
+			}
+			delta := openedCalls.Load() - before
+			if c.wantOpened && delta != 1 {
+				t.Errorf("OnIssueOpened calls delta = %d, want 1", delta)
+			}
+			if !c.wantOpened && delta != 0 {
+				t.Errorf("OnIssueOpened calls delta = %d, want 0", delta)
+			}
+			if c.wantOpened {
+				if got := openedIssue.Load(); got != c.wantIssue {
+					t.Errorf("OnIssueOpened issue = %d, want %d", got, c.wantIssue)
+				}
+				if got, _ := openedLoop.Load().(string); got != "demo" {
+					t.Errorf("OnIssueOpened loop = %q, want %q", got, "demo")
+				}
+			}
+		})
+	}
+}
+
 func TestWebhookAcceptsEventWithoutRepoField(t *testing.T) {
 	s, calls, _ := newTestServerForWebhook(t, true)
 	body := []byte(`{"action":"opened"}`)

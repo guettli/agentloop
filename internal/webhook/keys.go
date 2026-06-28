@@ -37,7 +37,12 @@ func ResourceKeys(ev Event, body []byte, resolve PRResolver) []forgemirror.Resou
 
 // githubEnvelope is the subset of a GitHub/Gitea webhook body we read.
 type githubEnvelope struct {
-	Issue *struct {
+	// Action distinguishes the sub-events the forge multiplexes onto one
+	// event header — e.g. "issues" carries action "opened" / "edited" /
+	// "labeled" / "closed". IssueOpenedNumber reads this to recognise a
+	// freshly-created issue (#539).
+	Action string `json:"action"`
+	Issue  *struct {
 		Number      int       `json:"number"`
 		PullRequest *struct{} `json:"pull_request"` // present iff the issue is a PR
 	} `json:"issue"`
@@ -122,6 +127,10 @@ type gitlabEnvelope struct {
 		SHA          string `json:"sha"`
 		Ref          string `json:"ref"`
 		NoteableType string `json:"noteable_type"` // "Issue" | "MergeRequest" for notes
+		// Action distinguishes the sub-events on the "issue" hook ("open" /
+		// "update" / "close" / "reopen"). Used by IssueOpenedNumber to
+		// recognise a freshly-created issue (#539).
+		Action string `json:"action"`
 	} `json:"object_attributes"`
 	Issue *struct {
 		IID int `json:"iid"`
@@ -183,4 +192,60 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+// IssueOpenedNumber returns the freshly-opened issue's number when ev
+// describes an issues/opened (or GitLab "issue"/"open") webhook delivery, so
+// the caller can immediately acknowledge receipt on the issue body (#539).
+// The returned ok is false for any other event/action combination, an
+// unparseable body, or a payload missing the issue number — in which case
+// the caller skips the ack and lets the regular tick handle the event.
+//
+// The PR sub-form of GitHub's "issues" event is also dropped: GitHub
+// duplicates PR openings as "issues" deliveries with an `issue.pull_request`
+// sub-object, but PRs are not the surface the reporter is reading.
+func IssueOpenedNumber(ev Event, body []byte) (int, bool) {
+	if !ev.Relevant || len(body) == 0 {
+		return 0, false
+	}
+	switch ev.Provider {
+	case GitLab:
+		if ev.Name != "issue" {
+			return 0, false
+		}
+		var e gitlabEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return 0, false
+		}
+		if e.ObjectAttributes == nil || e.ObjectAttributes.IID <= 0 {
+			return 0, false
+		}
+		// GitLab issue-hook actions: "open" on first creation, "reopen"
+		// on a state flip. Only the former is a fresh creation event.
+		if e.ObjectAttributes.Action != "open" {
+			return 0, false
+		}
+		return e.ObjectAttributes.IID, true
+	default: // GitHub and Gitea/Forgejo share envelope shapes
+		if ev.Name != "issues" {
+			return 0, false
+		}
+		var e githubEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return 0, false
+		}
+		if e.Action != "opened" {
+			return 0, false
+		}
+		if e.Issue == nil || e.Issue.Number <= 0 {
+			return 0, false
+		}
+		if e.Issue.PullRequest != nil {
+			// GitHub multiplexes PR openings as "issues" deliveries with an
+			// issue.pull_request sub-object. Skip: PRs are not the surface
+			// the reporter is reading.
+			return 0, false
+		}
+		return e.Issue.Number, true
+	}
 }

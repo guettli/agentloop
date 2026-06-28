@@ -92,6 +92,123 @@ func TestResourceKeysMalformedAndIrrelevant(t *testing.T) {
 	}
 }
 
+// TestIssueOpenedNumber covers the helper the webhook handler uses to
+// recognise issues/opened deliveries (#539). Only the exact (event, action)
+// combinations the issue acknowledgement flow cares about must return a
+// non-zero number — every other shape must report ok=false so the caller
+// stays on the regular tick path.
+func TestIssueOpenedNumber(t *testing.T) {
+	cases := []struct {
+		name    string
+		ev      Event
+		body    string
+		wantNum int
+		wantOK  bool
+	}{
+		{
+			name:    "github issues opened",
+			ev:      evt(GitHub, "issues"),
+			body:    `{"action":"opened","issue":{"number":142}}`,
+			wantNum: 142, wantOK: true,
+		},
+		{
+			name:    "gitea issues opened",
+			ev:      evt(Gitea, "issues"),
+			body:    `{"action":"opened","issue":{"number":17}}`,
+			wantNum: 17, wantOK: true,
+		},
+		{
+			name:    "gitlab issue open",
+			ev:      evt(GitLab, "issue"),
+			body:    `{"object_attributes":{"iid":12,"action":"open"}}`,
+			wantNum: 12, wantOK: true,
+		},
+		{
+			name:   "github issues edited is not opened",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"edited","issue":{"number":142}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github issues labeled is not opened",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":142}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github issues closed is not opened",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"closed","issue":{"number":142}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github PR-as-issue sub-form dropped",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"opened","issue":{"number":142,"pull_request":{}}}`,
+			wantOK: false,
+		},
+		{
+			name:   "github other event ignored",
+			ev:     evt(GitHub, "pull_request"),
+			body:   `{"action":"opened","pull_request":{"number":42}}`,
+			wantOK: false,
+		},
+		{
+			name:   "gitlab issue update is not open",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":12,"action":"update"}}`,
+			wantOK: false,
+		},
+		{
+			name:   "gitlab issue reopen is not open",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":12,"action":"reopen"}}`,
+			wantOK: false,
+		},
+		{
+			name:   "irrelevant event short-circuits",
+			ev:     Event{Provider: GitHub, Name: "issues"},
+			body:   `{"action":"opened","issue":{"number":1}}`,
+			wantOK: false,
+		},
+		{
+			name:   "ping does not match",
+			ev:     Event{Provider: GitHub, Name: EventPing},
+			body:   `{"action":"opened","issue":{"number":1}}`,
+			wantOK: false,
+		},
+		{
+			name:   "malformed body refused",
+			ev:     evt(GitHub, "issues"),
+			body:   `{not-json`,
+			wantOK: false,
+		},
+		{
+			name:   "empty body refused",
+			ev:     evt(GitHub, "issues"),
+			body:   ``,
+			wantOK: false,
+		},
+		{
+			name:   "missing issue number refused",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"opened"}`,
+			wantOK: false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			n, ok := IssueOpenedNumber(c.ev, []byte(c.body))
+			if ok != c.wantOK {
+				t.Fatalf("ok = %v, want %v (n=%d)", ok, c.wantOK, n)
+			}
+			if ok && n != c.wantNum {
+				t.Errorf("number = %d, want %d", n, c.wantNum)
+			}
+		})
+	}
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
