@@ -30,8 +30,7 @@
   onMount(load);
 
   // Group-thousand formatting so 1234567 reads as "1 234 567" instead of an
-  // unreadable wall of digits. Matches the per-issue summary table written by
-  // internal/loop (see formatNumber).
+  // unreadable wall of digits.
   function fmt(n: number): string {
     return n.toLocaleString("en-US").replace(/,/g, " ");
   }

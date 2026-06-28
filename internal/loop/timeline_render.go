@@ -57,9 +57,7 @@ func applyTimelineSection(body string, segs []Segment) string {
 	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs))
 }
 
-// formatTimelineWhen renders a segment start as a compact UTC stamp. Same
-// format as the agentloop-summary table (see summary.go) so a user scanning
-// both can correlate.
+// formatTimelineWhen renders a segment start as a compact UTC stamp.
 func formatTimelineWhen(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05")
 }
