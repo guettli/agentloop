@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/guettli/agentloop/internal/tracker"
 )
 
 // seenMarker delimits the agentloop-managed section that pins a one-line
@@ -81,6 +83,10 @@ func (r *Runner) acknowledgeOpenedIssues(ctx context.Context) error {
 			continue
 		}
 		if err := r.syncSeenSection(ctx, n); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("preflight", n, "ack opened", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: ack opened: %w", n, err))
 		}
 	}
