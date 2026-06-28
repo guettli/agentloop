@@ -1180,7 +1180,7 @@ components:
       type: object
       description: One `run-XXXX/` directory as the UI sees it.
       additionalProperties: false
-      required: [name, id, start, loopName, issueNum, expanded]
+      required: [name, id, start, loopName, issueNum, expanded, account]
       properties:
         name:
           type: string
@@ -1202,6 +1202,14 @@ components:
           description: |
             True on the run whose accordion body the SPA should pre-open
             (only set on the latest run of the first page).
+        account:
+          type: string
+          description: |
+            Operator-supplied account label from the loop's `acpx-config`
+            (`agent.Config.Account`). Empty when the field was left blank or
+            the run predates the dispatcher staging the file. Surfaced so a
+            user with several agent logins can see which one a given run
+            used (issue #543).
 
     RunDetail:
       type: object

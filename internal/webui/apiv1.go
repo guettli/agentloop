@@ -539,6 +539,7 @@ func toAPIRunView(v RunView) apiv1.RunView {
 		LoopName: v.LoopName,
 		IssueNum: int32(v.IssueNum),
 		Expanded: v.Expanded,
+		Account:  v.Account,
 	}
 }
 
