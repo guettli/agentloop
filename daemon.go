@@ -78,17 +78,18 @@ func newDaemonCmd() *cobra.Command {
 					// reconcile any state this webhook / action reports.
 				}
 			}
+			// Per-loop wake hints. A UI action (issue #448) records the affected
+			// (loop, issue) so the next tick prioritises it. A webhook delivery
+			// (issue #556) records the affected (loop, issue|PR) AND marks the
+			// loop as the only one the scheduler should touch on this tick — so
+			// a single comment on one repo no longer triggers a full pass over
+			// every configured loop.
+			hints := newTickHints()
 			wake := func(loopName string) {
 				log.Printf("daemon: webhook for loop %s; queueing tick", loopName)
+				hints.markLoopOnly(loopName)
 				queueTick()
 			}
-
-			// Per-issue wake hints (issue #448): a UI action (or any caller with
-			// a specific issue in hand) records the affected (loop, issue) so the
-			// next tick prioritises it instead of letting it wait behind the
-			// queue. Webhooks use the loop-only wake above; the body decode that
-			// would yield the issue number lives in markDirty, not here.
-			hints := newTickHints()
 			wakeIssue := func(loopName string, issue int) {
 				log.Printf("daemon: UI action on loop %s issue %d; queueing prioritised tick", loopName, issue)
 				hints.add(loopName, issue)
@@ -168,6 +169,30 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}
 
+			// webhookHint extracts the affected issue / PR number from a
+			// verified webhook envelope and records it on the per-loop hint
+			// accumulator so the next tick can short-circuit the per-prompt
+			// PR-feedback / CI-gate / auto-merge polls. Resolving a CI head
+			// SHA to a PR goes through the same mirror lookup the dirty path
+			// uses, so an unmirrored CI event simply yields no targeted hint
+			// (the loop wake above still fires).
+			webhookHint := func(loopName string, ev webhook.Event, body []byte) {
+				var resolve webhook.PRResolver
+				if m := mirrors.mirrorFor(loopName); m != nil {
+					resolve = m.ResolvePR
+				}
+				h, ok := webhook.WebhookHint(ev, body, resolve)
+				if !ok {
+					return
+				}
+				if h.Issue > 0 {
+					hints.add(loopName, h.Issue)
+				}
+				if h.PR > 0 {
+					hints.addPR(loopName, h.PR)
+				}
+			}
+
 			// Per-user forge PATs are sealed at rest with this daemon-wide
 			// AES-256 key (issue #448). Unset leaves the forge-identity
 			// endpoints inert (PUT /api/v1/me/forge returns 400); a malformed
@@ -196,6 +221,7 @@ func newDaemonCmd() *cobra.Command {
 				OnIssueActivity:      wakeIssue,
 				OnIssueOpened:        ackOpened,
 				OnWebhookDirty:       markDirty,
+				OnWebhookHint:        webhookHint,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
 				RateLimits:           rateLimits,
@@ -277,7 +303,9 @@ func newDaemonCmd() *cobra.Command {
 						return
 					case <-tickChan:
 						log.Printf("daemon: starting agent loop tick")
-						if err := tickOnce(ctx, schedOpts, factory, hints.drain(), openedHints.drain()); err != nil {
+						drained, loopOnly := hints.drain()
+						opened, _ := openedHints.drain()
+						if err := tickOnce(ctx, schedOpts, factory, drained, loopOnly, opened); err != nil {
 							log.Printf("daemon: agent loop tick error: %v", err)
 						} else {
 							log.Printf("daemon: agent loop tick completed successfully")

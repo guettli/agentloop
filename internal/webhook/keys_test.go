@@ -209,6 +209,156 @@ func TestIssueOpenedNumber(t *testing.T) {
 	}
 }
 
+// TestWebhookHint covers the helper that turns a verified webhook envelope
+// into a (loop, issue|PR) hint the daemon feeds to tickHints (issue #556).
+// At most one of Issue / PR is populated per event; ok=false means the caller
+// falls back to a broad wake.
+func TestWebhookHint(t *testing.T) {
+	resolve := func(sha, branch string) (int, bool) {
+		if sha == "abc123" || branch == "feature" {
+			return 77, true
+		}
+		return 0, false
+	}
+	cases := []struct {
+		name      string
+		ev        Event
+		body      string
+		resolve   PRResolver
+		wantOK    bool
+		wantIssue int
+		wantPR    int
+	}{
+		{
+			name:   "github issues",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":142}}`,
+			wantOK: true, wantIssue: 142,
+		},
+		{
+			name:   "github issue_comment on issue",
+			ev:     evt(GitHub, "issue_comment"),
+			body:   `{"issue":{"number":142}}`,
+			wantOK: true, wantIssue: 142,
+		},
+		{
+			name:   "github issue_comment on PR",
+			ev:     evt(GitHub, "issue_comment"),
+			body:   `{"issue":{"number":77,"pull_request":{}}}`,
+			wantOK: true, wantPR: 77,
+		},
+		{
+			name:   "github pull_request",
+			ev:     evt(GitHub, "pull_request"),
+			body:   `{"pull_request":{"number":77,"head":{"sha":"abc","ref":"f"}}}`,
+			wantOK: true, wantPR: 77,
+		},
+		{
+			name:   "github check_run with pull_requests[]",
+			ev:     evt(GitHub, "check_run"),
+			body:   `{"check_run":{"head_sha":"zzz","pull_requests":[{"number":12}]}}`,
+			wantOK: true, wantPR: 12,
+		},
+		{
+			name:    "github check_run via SHA resolver",
+			ev:      evt(GitHub, "check_run"),
+			body:    `{"check_run":{"head_sha":"abc123"}}`,
+			resolve: resolve, wantOK: true, wantPR: 77,
+		},
+		{
+			name:   "github check_suite with pull_requests[]",
+			ev:     evt(GitHub, "check_suite"),
+			body:   `{"check_suite":{"head_sha":"zzz","pull_requests":[{"number":3}]}}`,
+			wantOK: true, wantPR: 3,
+		},
+		{
+			name:   "github workflow_run with pull_requests[]",
+			ev:     evt(GitHub, "workflow_run"),
+			body:   `{"workflow_run":{"head_sha":"zzz","pull_requests":[{"number":21}]}}`,
+			wantOK: true, wantPR: 21,
+		},
+		{
+			name:    "github workflow_run via branch resolver",
+			ev:      evt(GitHub, "workflow_run"),
+			body:    `{"workflow_run":{"head_sha":"x","head_branch":"feature"}}`,
+			resolve: resolve, wantOK: true, wantPR: 77,
+		},
+		{
+			name:    "github status no PR found",
+			ev:      evt(GitHub, "status"),
+			body:    `{"sha":"nope","branches":[{"name":"x"}]}`,
+			resolve: resolve, wantOK: false,
+		},
+		{
+			name:   "github issues opened with PR sub-form -> PR hint",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"opened","issue":{"number":7,"pull_request":{}}}`,
+			wantOK: true, wantPR: 7,
+		},
+		{
+			name:   "gitlab issue open",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":12,"action":"open"}}`,
+			wantOK: true, wantIssue: 12,
+		},
+		{
+			name:   "gitlab merge_request",
+			ev:     evt(GitLab, "merge_request"),
+			body:   `{"object_attributes":{"iid":9}}`,
+			wantOK: true, wantPR: 9,
+		},
+		{
+			name:   "gitlab note on MR",
+			ev:     evt(GitLab, "note"),
+			body:   `{"object_attributes":{"noteable_type":"MergeRequest"},"merge_request":{"iid":9}}`,
+			wantOK: true, wantPR: 9,
+		},
+		{
+			name:   "gitlab note on issue",
+			ev:     evt(GitLab, "note"),
+			body:   `{"object_attributes":{"noteable_type":"Issue"},"issue":{"iid":12}}`,
+			wantOK: true, wantIssue: 12,
+		},
+		{
+			name: "irrelevant event",
+			ev:   Event{Provider: GitHub, Name: "push"},
+			body: `{}`, wantOK: false,
+		},
+		{
+			name: "empty body",
+			ev:   evt(GitHub, "issues"),
+			body: ``, wantOK: false,
+		},
+		{
+			name: "malformed body",
+			ev:   evt(GitHub, "issues"),
+			body: `{not-json`, wantOK: false,
+		},
+		{
+			name: "github issues missing number",
+			ev:   evt(GitHub, "issues"),
+			body: `{"action":"opened"}`, wantOK: false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h, ok := WebhookHint(c.ev, []byte(c.body), c.resolve)
+			if ok != c.wantOK {
+				t.Fatalf("ok = %v, want %v (hint=%+v)", ok, c.wantOK, h)
+			}
+			if !ok {
+				return
+			}
+			if h.Issue != c.wantIssue {
+				t.Errorf("Issue = %d, want %d", h.Issue, c.wantIssue)
+			}
+			if h.PR != c.wantPR {
+				t.Errorf("PR = %d, want %d", h.PR, c.wantPR)
+			}
+		})
+	}
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

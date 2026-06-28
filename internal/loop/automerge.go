@@ -53,6 +53,7 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 		}
 		return err
 	}
+	issues = r.filterByPRHints(issues)
 	var errs []error
 	for _, issue := range issues {
 		if hasLabel(issue, SupervisorLabel) {

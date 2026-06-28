@@ -227,7 +227,7 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
 	// The standalone scheduler command has no Web UI / webhook receiver, so it
 	// never accumulates per-issue wake hints — every tick is un-hinted.
-	if err := tickOnce(ctx, opts, factory, nil, nil); err != nil {
+	if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
 		log.Printf("scheduler: tick: %v", err)
 	}
 	t := time.NewTicker(opts.Interval)
@@ -237,7 +237,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			if err := tickOnce(ctx, opts, factory, nil, nil); err != nil {
+			if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
 				log.Printf("scheduler: tick: %v", err)
 			}
 		}
@@ -249,17 +249,24 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 // is not used (running it on a shared RWX volume risks "live" PIDs that
 // belong to a different Pod's namespace).
 //
-// hints carries the per-tick wake hints accumulated since the last tick, keyed
-// by loop name then issue number: issues a webhook or UI action just touched,
-// which the loop prioritises so they do not wait behind the queue (issue #448).
-// nil means an un-hinted tick (the periodic safety net).
+// hints carries the per-tick wake state accumulated since the last tick, keyed
+// by loop name: prioritised issue numbers (issue #448), the affected PR number
+// (issue #556), and a LoopOnly bit set by the webhook receiver to say "this
+// tick is for me, please skip the other loops". nil means an un-hinted tick
+// (the periodic safety net).
+//
+// loopOnly is true when every entry in hints came from a webhook-style wake
+// (i.e. every entry sets LoopOnly). In that case loops not named in hints are
+// skipped entirely — a single comment on one repo no longer triggers a full
+// pass over the others. false (the default, including the safety-net tick and
+// any tick that mixed in a UI / opened-ack wake) keeps the scan-all behaviour.
 //
 // openedHints carries the freshly-opened issues the webhook layer reported
-// since the last tick, keyed the same way (#539). The loop runner prepends
-// the agentloop:seen acknowledgement on each of these at the start of Run().
-// nil leaves the fast ack disabled — those issues still receive the regular
-// per-tick managed blocks once the tick picks them up.
-func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints, openedHints map[string]map[int]bool) error {
+// since the last tick (#539). The loop runner prepends the agentloop:seen
+// acknowledgement on each of these at the start of Run(). nil leaves the
+// fast ack disabled — those issues still receive the regular per-tick managed
+// blocks once the tick picks them up.
+func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints map[string]*loopHints, loopOnly bool, openedHints map[string]*loopHints) error {
 	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
 	if err != nil {
 		return err
@@ -272,19 +279,26 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 	for _, cfgPath := range configs {
 		configDir := filepath.Dir(cfgPath)
 		loopName := filepath.Base(configDir)
-		loopHints := hints[loopName]
+		loopHint := hints[loopName]
+		if loopOnly && loopHint == nil {
+			// Webhook-only tick for a different loop — skip this one so a
+			// delivery for repo A no longer triggers a full per-prompt pass
+			// on repos B..E (issue #556). The periodic safety-net tick keeps
+			// scanning everything.
+			continue
+		}
 		loopOpened := openedHints[loopName]
 		wg.Add(1)
-		go func(configDir string, loopHints, loopOpened map[int]bool) {
+		go func(configDir string, loopHint, loopOpened *loopHints) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHints, loopOpened); err != nil {
+			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHint, loopOpened); err != nil {
 				name := filepath.Base(configDir)
 				log.Printf("loop %s: %v", name, err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
 				mu.Unlock()
 			}
-		}(configDir, loopHints, loopOpened)
+		}(configDir, loopHint, loopOpened)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -296,11 +310,12 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 // shared rate-limit tracker (also nil-tolerant) receives any forge 403s the
 // runner observes so the Web UI banner reflects them (issue #511).
 //
-// hints carries the issue numbers prioritised this tick (issue #448). opened
-// carries the issue numbers reported as freshly-opened by the webhook layer
-// (#539); the runner prepends the agentloop:seen acknowledgement on each at
-// the start of Run(). nil for either disables the corresponding fast path.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened map[int]bool) error {
+// hints carries the per-loop wake state for this tick: prioritised issue
+// numbers (issue #448) and the affected PR number (issue #556). opened carries
+// the issue numbers reported as freshly-opened by the webhook layer (#539);
+// the runner prepends the agentloop:seen acknowledgement on each at the start
+// of Run(). nil for either disables the corresponding fast path.
+func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
@@ -369,19 +384,24 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		webhookReason = "scheduler mode does not install webhooks"
 	}
 	r := &loop.Runner{
-		Loop:           l,
-		Acpx:           acpxConfig,
-		Tracker:        tr,
-		Notifier:       notifier,
-		IssuesDir:      filepath.Join(dataDir, l.Name, "issues"),
-		HelperCmd:      helperCmd(),
-		Dispatcher:     dispatcher,
-		Metrics:        reg,
-		RateLimits:     rateLimits,
-		PriorityIssues: hints,
-		OpenedIssues:   opened,
-		WebhookOK:      webhookOK,
-		WebhookReason:  webhookReason,
+		Loop:          l,
+		Acpx:          acpxConfig,
+		Tracker:       tr,
+		Notifier:      notifier,
+		IssuesDir:     filepath.Join(dataDir, l.Name, "issues"),
+		HelperCmd:     helperCmd(),
+		Dispatcher:    dispatcher,
+		Metrics:       reg,
+		RateLimits:    rateLimits,
+		WebhookOK:     webhookOK,
+		WebhookReason: webhookReason,
+	}
+	if hints != nil {
+		r.PriorityIssues = hints.Issues
+		r.PriorityPRs = hints.PRs
+	}
+	if opened != nil {
+		r.OpenedIssues = opened.Issues
 	}
 	return r.Run(ctx)
 }

@@ -145,6 +145,16 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityIssues map[int]bool
 
+	// PriorityPRs is the per-tick "this PR is the one that just changed" hint
+	// set the daemon fills from a verified webhook (issue #556). When non-empty
+	// the per-prompt pollPRFeedback / pollCIGates / pollAutoMerge passes
+	// short-circuit to just the listed PRs instead of iterating every issue
+	// carrying the prompt's OutputLabel / CIGateLabel — turning a single
+	// PR-comment delivery into a single PR-feedback fetch, not a full scan.
+	// nil/empty leaves the broad scan behaviour (the periodic safety-net tick).
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	PriorityPRs map[int]bool
+
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
 	// acknowledgeOpenedIssues runs at the very start of Run() and prepends the
@@ -2015,6 +2025,37 @@ func (r *Runner) cleanup(n int) {
 	}
 }
 
+// filterByPRHints narrows the per-prompt poll's issue list to the issues
+// whose recorded code PR appears in r.PriorityPRs (issue #556). Returns the
+// input slice unchanged when no PR hints are set — that is the periodic
+// safety-net tick, which scans everything.
+//
+// The recorded mapping comes from per-issue meta (codePRNumberKey, written
+// by recordCodePR each time a poll resolves an open PR for the issue); a
+// missing or unparseable record drops the issue from a hinted tick because
+// without a known PR number there is no way to tell whether it is the one
+// the webhook is about. The next safety-net tick still picks it up.
+func (r *Runner) filterByPRHints(issues []forges.Issue) []forges.Issue {
+	if len(r.PriorityPRs) == 0 {
+		return issues
+	}
+	out := make([]forges.Issue, 0, len(r.PriorityPRs))
+	for _, issue := range issues {
+		v, ok, err := r.store(issue.Number).Get(codePRNumberKey)
+		if err != nil || !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n <= 0 {
+			continue
+		}
+		if r.PriorityPRs[n] {
+			out = append(out, issue)
+		}
+	}
+	return out
+}
+
 // pollCIGates walks every issue in the prompt's CIGateLabel and routes it
 // based on the latest CI conclusion on the open PR.
 func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
@@ -2026,6 +2067,7 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		}
 		return err
 	}
+	issues = r.filterByPRHints(issues)
 	var errs []error
 	for _, issue := range issues {
 		// fail() preserves the CIGateLabel alongside SupervisorLabel.
@@ -2481,6 +2523,7 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	issues = r.filterByPRHints(issues)
 	var errs []error
 	for _, issue := range issues {
 		if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
