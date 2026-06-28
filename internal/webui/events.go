@@ -302,9 +302,10 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 		if err != nil {
 			continue
 		}
+		ciGates := p.Data.ciGatesFor(lv.Name)
 		for _, iv := range issues {
 			key := fmt.Sprintf("%s/%d", lv.Name, iv.Number)
-			b, err := json.Marshal(toAPIIssueView(iv))
+			b, err := json.Marshal(toAPIIssueView(iv, ciGates[iv.Prompt]))
 			if err != nil {
 				continue
 			}

@@ -182,7 +182,10 @@ func (h *apiHandler) ListLoops(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// ListLoopIssues pages through one loop's issues newest-activity-first.
+// ListLoopIssues pages through one loop's issues newest-activity-first. When
+// filter query params are set the page is narrowed *before* pagination, so
+// totalIssues reports the matching count (not the unbounded loop size) and
+// the SPA's "load more" maths continues to work under a filter (issue #541).
 func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, params apiv1.ListLoopIssuesParams) {
 	offset := 0
 	limit := DefaultIssuePageSize
@@ -192,7 +195,13 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 	if params.Limit != nil {
 		limit = int(*params.Limit)
 	}
-	issues, total, err := h.s.cfg.Data.IssuesWindow(loop, offset, limit, h.s.now())
+	filter, err := issueFilterFromParams(params)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	now := h.s.now()
+	issues, total, err := h.s.cfg.Data.IssuesWindow(loop, offset, limit, now, filter)
 	if errors.Is(err, fs.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loop))
 		return
@@ -201,14 +210,53 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	ciGates := h.s.cfg.Data.ciGatesFor(loop)
 	out := make([]apiv1.IssueView, 0, len(issues))
 	for _, iv := range issues {
-		out = append(out, toAPIIssueView(iv))
+		out = append(out, toAPIIssueView(iv, ciGates[iv.Prompt]))
 	}
 	writeJSON(w, http.StatusOK, apiv1.IssuesPage{
 		Issues:      out,
 		TotalIssues: int32(total),
 	})
+}
+
+// issueFilterFromParams maps the parsed query parameters onto an IssueFilter,
+// rejecting bad wait-state values with a 400 so the SPA can surface the
+// offending input instead of seeing it silently dropped.
+func issueFilterFromParams(params apiv1.ListLoopIssuesParams) (IssueFilter, error) {
+	f := IssueFilter{}
+	if params.Q != nil {
+		f.Query = strings.TrimSpace(*params.Q)
+	}
+	if params.Wait != nil {
+		for _, raw := range *params.Wait {
+			w, ok := ParseWaitState(string(raw))
+			if !ok {
+				return IssueFilter{}, fmt.Errorf("unknown wait state %q", raw)
+			}
+			f.Waits = append(f.Waits, w)
+		}
+	}
+	if params.Label != nil {
+		for _, l := range *params.Label {
+			if l == "" {
+				continue
+			}
+			f.Labels = append(f.Labels, l)
+		}
+	}
+	if params.HasPR != nil {
+		b := *params.HasPR
+		f.HasPR = &b
+	}
+	if params.AgeMinSeconds != nil && *params.AgeMinSeconds > 0 {
+		f.AgeMin = time.Duration(*params.AgeMinSeconds) * time.Second
+	}
+	if params.AgeMaxSeconds != nil && *params.AgeMaxSeconds > 0 {
+		f.AgeMax = time.Duration(*params.AgeMaxSeconds) * time.Second
+	}
+	return f, nil
 }
 
 // GetIssue returns one issue's detail plus the first page of runs.
@@ -230,8 +278,9 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 	for _, ts := range d.Timeline {
 		timeline = append(timeline, toAPITimelineSegment(ts))
 	}
+	ciGates := h.s.cfg.Data.ciGatesFor(loop)
 	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
-		Issue:     toAPIIssueView(d.IssueView),
+		Issue:     toAPIIssueView(d.IssueView, ciGates[d.Prompt]),
 		Runs:      runs,
 		TotalRuns: int32(d.TotalRuns),
 		Timeline:  timeline,
@@ -482,7 +531,7 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 	}
 }
 
-func toAPIIssueView(v IssueView) apiv1.IssueView {
+func toAPIIssueView(v IssueView, ciGateLabel string) apiv1.IssueView {
 	labels := v.Labels
 	if labels == nil {
 		labels = []string{}
@@ -510,6 +559,7 @@ func toAPIIssueView(v IssueView) apiv1.IssueView {
 		CodePRNumber:           int32(v.CodePRNumber),
 		CodePRURL:              v.CodePRURL,
 		HasSession:             v.HasSession,
+		WaitState:              apiv1.IssueViewWaitState(ClassifyWait(v, ciGateLabel)),
 	}
 }
 
