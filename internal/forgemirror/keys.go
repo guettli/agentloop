@@ -47,6 +47,23 @@ func CommentsKey(kind string, n int) ResourceKey {
 // own key rather than riding every issue reconcile. See questions.md #6.
 func LabelEventsKey(n int) ResourceKey { return ResourceKey(fmt.Sprintf("issues/%d/labelevents", n)) }
 
+// WorkflowRunsKey is the synthetic key for the GET .../actions/runs listing
+// the per-tick CI check polls. It is stored in forge_etags so the
+// conditional-request path can carry If-None-Match across ticks and pay
+// near-zero quota when the listing is unchanged (issue #555).
+func WorkflowRunsKey() ResourceKey { return ResourceKey("actions/runs") }
+
+// OpenPRsKey is the synthetic key for the GET .../pulls?state=open listing
+// the code-PR reaper polls. Stored in forge_etags for conditional requests
+// (issue #555).
+func OpenPRsKey() ResourceKey { return ResourceKey("pulls/open") }
+
+// RepoAccessKey is the synthetic key for the per-tick GET /repos/{owner}/{repo}
+// write-access probe. Stored in forge_etags so the probe revalidates with
+// If-None-Match instead of burning a fresh GET every backstop window
+// (issue #555).
+func RepoAccessKey() ResourceKey { return ResourceKey("repo/access") }
+
 // keyKind classifies a parsed ResourceKey so the Reconciler can dispatch it to
 // the right fetch method.
 type keyKind int

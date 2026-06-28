@@ -98,10 +98,15 @@ func WithCacheObserver(obs forgeapi.Observer) CachedOption {
 const labelEnsureBackstop = time.Hour
 
 // accessCheckBackstop bounds how long a write-access verdict is cached before
-// the underlying client is re-consulted. Permissions change rarely; a longer
+// the underlying client is re-consulted. Permissions change rarely; a long
 // window keeps the per-tick forge load bounded, and on failure replays the
 // same actionable line once per window instead of per tick (issue #468).
-const accessCheckBackstop = 10 * time.Minute
+// On a GitHub-backed Client the revalidation past the backstop also issues an
+// If-None-Match conditional request (issue #555), so the typical expiry costs
+// zero quota — the long window is set to once per shift rather than per
+// tick to balance "freshly-granted permission is observed promptly" against
+// "we never burn the budget on an immutable state".
+const accessCheckBackstop = 6 * time.Hour
 
 // workflowRunsTTL bounds how long a ListWorkflowRuns result is served from the
 // in-memory cache before re-fetching live. The poll runs once per tick from
@@ -324,17 +329,45 @@ func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
 		return prs, nil
 	}
 	c.openPRsMu.Unlock()
-	c.recordCache("list_open_prs", false)
-	prs, err := c.under.ListOpenPRs(ctx)
+	cond, ok := c.under.(conditionalTracker)
+	if !ok {
+		c.recordCache("list_open_prs", false)
+		prs, err := c.under.ListOpenPRs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.stashOpenPRs(prs)
+		return prs, nil
+	}
+	prevEtag, _, _, _ := c.mirror.GetETag(forgemirror.OpenPRsKey())
+	prs, notModified, etag, err := cond.ListOpenPRsConditional(ctx, prevEtag)
 	if err != nil {
 		return nil, err
 	}
+	if notModified {
+		c.recordCache("list_open_prs", true)
+		c.openPRsMu.Lock()
+		cached := c.openPRs
+		c.openPRsAt = c.now()
+		c.openPRsMu.Unlock()
+		_ = c.mirror.TouchFetchedAt(forgemirror.OpenPRsKey(), c.now())
+		return cached, nil
+	}
+	c.recordCache("list_open_prs", false)
+	c.stashOpenPRs(prs)
+	if etag != "" {
+		_ = c.mirror.SetETag(forgemirror.OpenPRsKey(), etag, c.now())
+	}
+	return prs, nil
+}
+
+// stashOpenPRs updates the in-memory ListOpenPRs cache slot under the mutex.
+func (c *CachedClient) stashOpenPRs(prs []PR) {
 	c.openPRsMu.Lock()
 	c.openPRsAt = c.now()
 	c.openPRs = prs
 	c.openPRsHasSeen = true
 	c.openPRsMu.Unlock()
-	return prs, nil
 }
 
 // invalidateOpenPRs drops the ListOpenPRs cache so the next call re-fetches
@@ -342,10 +375,15 @@ func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
 // open/close is reflected immediately rather than after openPRsTTL — which also
 // stops the code-PR reaper from re-closing (and re-commenting on) a PR it
 // already closed earlier in the same TTL window.
+//
+// It also drops the persisted ETag for OpenPRsKey so the next ListOpenPRs sends
+// an unconditional GET, not an If-None-Match revalidation that GitHub would
+// answer with 304 + the pre-mutation list (issue #555).
 func (c *CachedClient) invalidateOpenPRs() {
 	c.openPRsMu.Lock()
 	c.openPRsHasSeen = false
 	c.openPRsMu.Unlock()
+	_ = c.mirror.DeleteETag(forgemirror.OpenPRsKey())
 }
 
 // ciCacheTTL bounds how long a terminal CI verdict is served from the mirror
@@ -380,6 +418,11 @@ func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (str
 // polls this once per tick; the cache cuts the per-hour API cost from "one
 // listing per tick" to "one listing per TTL" on a webhook-driven busy daemon
 // (issue #487). A live-client error is returned through and not cached.
+//
+// On a GitHub-backed underlying client the miss path issues a conditional
+// GET (If-None-Match against the stored ETag), so an unchanged listing comes
+// back as 304 Not Modified and is served from the in-memory slot without
+// costing any rate-limit quota (issue #555).
 func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 	c.workflowRunsMu.Lock()
 	if c.workflowRunsHasSeen && c.now().Sub(c.workflowRunsAt) < workflowRunsTTL {
@@ -389,17 +432,48 @@ func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, err
 		return runs, nil
 	}
 	c.workflowRunsMu.Unlock()
-	c.recordCache("list_workflow_runs", false)
-	runs, err := c.under.ListWorkflowRuns(ctx)
+	cond, ok := c.under.(conditionalTracker)
+	if !ok {
+		c.recordCache("list_workflow_runs", false)
+		runs, err := c.under.ListWorkflowRuns(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.stashWorkflowRuns(runs)
+		return runs, nil
+	}
+	prevEtag, _, _, _ := c.mirror.GetETag(forgemirror.WorkflowRunsKey())
+	runs, notModified, etag, err := cond.ListWorkflowRunsConditional(ctx, prevEtag)
 	if err != nil {
 		return nil, err
 	}
+	if notModified {
+		c.recordCache("list_workflow_runs", true)
+		c.workflowRunsMu.Lock()
+		cached := c.workflowRuns
+		c.workflowRunsAt = c.now()
+		c.workflowRunsMu.Unlock()
+		_ = c.mirror.TouchFetchedAt(forgemirror.WorkflowRunsKey(), c.now())
+		return cached, nil
+	}
+	c.recordCache("list_workflow_runs", false)
+	c.stashWorkflowRuns(runs)
+	if etag != "" {
+		_ = c.mirror.SetETag(forgemirror.WorkflowRunsKey(), etag, c.now())
+	}
+	return runs, nil
+}
+
+// stashWorkflowRuns updates the in-memory ListWorkflowRuns cache slot under
+// the mutex; the 304 path serves the cached value, so the in-memory slot is
+// what we surface back to the caller when the conditional request comes back
+// as Not Modified.
+func (c *CachedClient) stashWorkflowRuns(runs []WorkflowRun) {
 	c.workflowRunsMu.Lock()
 	c.workflowRunsAt = c.now()
 	c.workflowRuns = runs
 	c.workflowRunsHasSeen = true
 	c.workflowRunsMu.Unlock()
-	return runs, nil
 }
 
 // ListIssueLabelEvents passes through to the live client so resolveMultiLoop
@@ -452,6 +526,11 @@ func (c *CachedClient) EnsureLabel(ctx context.Context, name, description string
 // missing-access verdict the same ErrNoWriteAccess-wrapped error is replayed
 // for the window, which means the loop logs the actionable line once per
 // backstop window instead of every tick (issue #468).
+//
+// Past the backstop, the revalidation goes through the conditional-request
+// path on GitHub-backed clients: If-None-Match against the stored ETag means
+// the typical revalidation is a 304 Not Modified and costs no quota (issue
+// #555). The cached verdict is replayed on 304 and replaced on 200.
 func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
 	c.accessMu.Lock()
 	if c.accessHasSeen && c.now().Sub(c.accessAt) < accessCheckBackstop {
@@ -461,11 +540,37 @@ func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
 		return err
 	}
 	c.accessMu.Unlock()
+	cond, ok := c.under.(conditionalTracker)
+	if !ok {
+		c.recordCache("check_write_access", false)
+		return c.cacheWriteAccessVerdict(c.under.CheckRepoWriteAccess(ctx))
+	}
+	prevEtag, _, _, _ := c.mirror.GetETag(forgemirror.RepoAccessKey())
+	notModified, etag, err := cond.CheckRepoWriteAccessConditional(ctx, prevEtag)
+	if notModified && c.accessHasSeen {
+		c.recordCache("check_write_access", true)
+		c.accessMu.Lock()
+		cachedErr := c.accessErr
+		c.accessAt = c.now()
+		c.accessMu.Unlock()
+		_ = c.mirror.TouchFetchedAt(forgemirror.RepoAccessKey(), c.now())
+		return cachedErr
+	}
 	c.recordCache("check_write_access", false)
-	err := c.under.CheckRepoWriteAccess(ctx)
-	// Only cache definite verdicts: nil (push access) and ErrNoWriteAccess (no
-	// push access). A transient probe failure must not be replayed for the
-	// whole backstop window — it returns through, and the next tick re-probes.
+	verdict := c.cacheWriteAccessVerdict(err)
+	// Only persist the ETag once we have a definite verdict cached, so a
+	// later 304 has a cached verdict to replay against.
+	if etag != "" && (err == nil || errors.Is(err, ErrNoWriteAccess)) {
+		_ = c.mirror.SetETag(forgemirror.RepoAccessKey(), etag, c.now())
+	}
+	return verdict
+}
+
+// cacheWriteAccessVerdict stamps the in-memory write-access cache with the
+// underlying verdict, returning the same error so callers can chain on it.
+// Transient probe failures (anything that is not nil or ErrNoWriteAccess) are
+// not cached: the next tick should re-probe immediately.
+func (c *CachedClient) cacheWriteAccessVerdict(err error) error {
 	if err != nil && !errors.Is(err, ErrNoWriteAccess) {
 		return err
 	}
