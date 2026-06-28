@@ -485,3 +485,139 @@ exit 1
 		t.Errorf("unexpected error: %v", err)
 	}
 }
+
+func TestLoadConfigFallback(t *testing.T) {
+	// Case 1: agent: claude, agents: empty
+	path1 := writeTemp(t, "acpx-config-1", "agent: claude\n")
+	c1, err := LoadConfig(path1)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(c1.Agents) != 2 || c1.Agents[0] != "claude" || c1.Agents[1] != "agy" {
+		t.Errorf("expected [claude, agy], got %v", c1.Agents)
+	}
+
+	// Case 2: agent: empty, agents: empty
+	path2 := writeTemp(t, "acpx-config-2", "account: personal\n")
+	c2, err := LoadConfig(path2)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(c2.Agents) != 2 || c2.Agents[0] != "claude" || c2.Agents[1] != "agy" {
+		t.Errorf("expected [claude, agy], got %v", c2.Agents)
+	}
+	if c2.Agent != "claude" {
+		t.Errorf("expected Agent to be defaulted to claude, got %q", c2.Agent)
+	}
+
+	// Case 3: agent: codex
+	path3 := writeTemp(t, "acpx-config-3", "agent: codex\n")
+	c3, err := LoadConfig(path3)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(c3.Agents) != 1 || c3.Agents[0] != "codex" {
+		t.Errorf("expected [codex], got %v", c3.Agents)
+	}
+
+	// Case 4: agents explicitly set
+	path4 := writeTemp(t, "acpx-config-4", "agents:\n  - claude\n")
+	c4, err := LoadConfig(path4)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(c4.Agents) != 1 || c4.Agents[0] != "claude" {
+		t.Errorf("expected [claude], got %v", c4.Agents)
+	}
+}
+
+func TestRunFallback(t *testing.T) {
+	dir := t.TempDir()
+	runDir := filepath.Join(dir, "run")
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.Mkdir(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(dir, "fakeacpx")
+	script := `#!/bin/sh
+is_claude=0
+is_agy=0
+is_sessions=0
+for arg in "$@"; do
+  if [ "$arg" = "claude" ]; then
+    is_claude=1
+  fi
+  if [ "$arg" = "agy" ]; then
+    is_agy=1
+  fi
+  if [ "$arg" = "sessions" ]; then
+    is_sessions=1
+  fi
+done
+
+if [ $is_sessions -eq 1 ]; then
+  exit 0
+fi
+
+if [ $is_claude -eq 1 ]; then
+  echo '{"jsonrpc":"2.0","error":{"message":"You'\''ve hit your limit · resets 9am (UTC)","data":{"errorKind":"rate_limit"}}}'
+  exit 1
+fi
+
+if [ $is_agy -eq 1 ]; then
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from agy"}}}}'
+  echo '{"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}'
+  exit 0
+fi
+
+exit 2
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude", Agents: []string{"claude", "agy"}},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-fallback",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	err = Run(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("expected successful fallback, got error: %v", err)
+	}
+
+	// Verify that output.json has agy result
+	res, err := ReadResult(runDir)
+	if err != nil {
+		t.Fatalf("failed to read result: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected successful result, got %+v", res)
+	}
+	if res.Text != "hello from agy" {
+		t.Errorf("result text = %q, want %q", res.Text, "hello from agy")
+	}
+
+	// Verify that staged acpx-config was updated to agy
+	cfg, err := LoadConfig(filepath.Join(runDir, AcpxConfigFile))
+	if err != nil {
+		t.Fatalf("failed to load staged config: %v", err)
+	}
+	if cfg.Agent != "agy" {
+		t.Errorf("expected staged config agent to be 'agy', got %q", cfg.Agent)
+	}
+}
