@@ -339,6 +339,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// one clear, actionable line — instead of every ensureLabels write
 	// failing forever with a cryptic per-tick error.
 	if err := r.Tracker.CheckRepoWriteAccess(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("preflight", 0, "check repo write access", reset, kind)
+			return nil
+		}
 		if errors.Is(err, tracker.ErrNoWriteAccess) {
 			log.Printf("loop %s: %v", r.Loop.Name, err)
 			return nil
@@ -348,6 +352,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("preflight", 0, "ensure labels", reset, kind)
+			return nil
+		}
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
@@ -665,6 +673,10 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 				continue
 			}
 			if err := r.resolveMultiLoopOne(ctx, issue, outputs); err != nil {
+				if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+					r.noteForgeRateLimit("multi-loop", issue.Number, "resolve multi-loop", reset, kind)
+					return nil
+				}
 				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			}
 		}
@@ -925,6 +937,10 @@ func (r *Runner) reconcile(ctx context.Context) error {
 	var errs []error
 	for _, lk := range locks {
 		if err := r.reconcileOne(ctx, lk, byName); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("reconcile", lk.number, "reconcile live lock", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
@@ -1036,6 +1052,10 @@ func (r *Runner) watchdog(ctx context.Context) error {
 	var errs []error
 	for _, lk := range locks {
 		if err := r.watchdogOne(ctx, lk, now); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("watchdog", lk.number, "watchdog check", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
@@ -1088,6 +1108,10 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list inprocess issues", reset, kind)
+			return nil
+		}
 		return err
 	}
 	// Process every issue; collect per-issue errors so one stuck issue does not
@@ -1114,6 +1138,10 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		// with a fresh dispatch under a new Job name — Cleanup deletes the
 		// dead one, not the resumed one.
 		if err := r.finishOneAndCleanup(ctx, p, issue, info); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "finish issue", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
@@ -3060,6 +3088,10 @@ func stderrTail(runDir string) string {
 func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	inProcess, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list inprocess issues", reset, kind)
+			return nil
+		}
 		return err
 	}
 	// Count coding-lane occupants only — issues whose in-process run is a
@@ -3080,6 +3112,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	}
 	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list input issues", reset, kind)
+			return nil
+		}
 		return err
 	}
 	r.stats.inputs[p.InputLabel] += len(inputs)
@@ -3170,6 +3206,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// opens its PR against the parent's branch instead of the configured
 		// base.
 		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "start issue", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 		active++
@@ -3630,7 +3670,9 @@ func (r *Runner) now() time.Time {
 // The OnForgeRateLimit hook is used by tests to assert the rate-limit branch
 // fired without touching log output.
 func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time, kind tracker.RateLimitKind) {
-	r.stats.forgeRateLimited++
+	if r.stats != nil {
+		r.stats.forgeRateLimited++
+	}
 	if r.OnForgeRateLimit != nil {
 		r.OnForgeRateLimit(promptName, issue, op, resetAt)
 	}

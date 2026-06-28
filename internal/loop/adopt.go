@@ -105,6 +105,10 @@ func (r *Runner) adoptManualRestart(ctx context.Context) error {
 			}
 			seen[issue.Number] = true
 			if err := r.adoptManualRestartOne(ctx, prompt, issue); err != nil {
+				if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+					r.noteForgeRateLimit("manual-restart", issue.Number, "adopt manual restart", reset, kind)
+					return nil
+				}
 				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			}
 		}

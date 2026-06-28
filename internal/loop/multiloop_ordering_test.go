@@ -160,7 +160,7 @@ func TestResolveMultiLoopUnsupportedFallback(t *testing.T) {
 func TestResolveMultiLoopTimelineErrorPropagates(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-done", "loop/code")
-	wantErr := errors.New("boom: rate limited")
+	wantErr := errors.New("boom: network error")
 	f.labelEventsErr[1] = wantErr
 	r := newRunner(t, f, "")
 	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
