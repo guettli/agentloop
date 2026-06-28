@@ -2898,7 +2898,13 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 // multiple agent logins can tell at a glance which one produced the output.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
 	body := text
-	if footer := runFooter(r.Acpx); footer != "" {
+	acpxCfg := r.Acpx
+	if runDir, ok, err := r.store(issue.Number).LatestRunDir(); err == nil && ok {
+		if cfg, err := agent.LoadConfig(filepath.Join(runDir, agent.AcpxConfigFile)); err == nil {
+			acpxCfg = cfg
+		}
+	}
+	if footer := runFooter(acpxCfg); footer != "" {
 		body = text + "\n\n" + footer
 	}
 	if !p.UpdateIssueBody {
