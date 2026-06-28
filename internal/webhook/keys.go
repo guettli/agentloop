@@ -35,6 +35,13 @@ func ResourceKeys(ev Event, body []byte, resolve PRResolver) []forgemirror.Resou
 	}
 }
 
+// prRef is the small shape GitHub/Gitea use to carry a PR cross-reference on
+// CI envelopes (check_run, check_suite, workflow_run all repeat the same
+// pull_requests[].number list — only the number matters here).
+type prRef struct {
+	Number int `json:"number"`
+}
+
 // githubEnvelope is the subset of a GitHub/Gitea webhook body we read.
 type githubEnvelope struct {
 	// Action distinguishes the sub-events the forge multiplexes onto one
@@ -54,19 +61,23 @@ type githubEnvelope struct {
 		} `json:"head"`
 	} `json:"pull_request"`
 	CheckRun *struct {
-		HeadSHA    string `json:"head_sha"`
-		CheckSuite struct {
-			HeadSHA    string `json:"head_sha"`
-			HeadBranch string `json:"head_branch"`
+		HeadSHA      string  `json:"head_sha"`
+		PullRequests []prRef `json:"pull_requests"`
+		CheckSuite   struct {
+			HeadSHA      string  `json:"head_sha"`
+			HeadBranch   string  `json:"head_branch"`
+			PullRequests []prRef `json:"pull_requests"`
 		} `json:"check_suite"`
 	} `json:"check_run"`
 	CheckSuite *struct {
-		HeadSHA    string `json:"head_sha"`
-		HeadBranch string `json:"head_branch"`
+		HeadSHA      string  `json:"head_sha"`
+		HeadBranch   string  `json:"head_branch"`
+		PullRequests []prRef `json:"pull_requests"`
 	} `json:"check_suite"`
 	WorkflowRun *struct {
-		HeadSHA    string `json:"head_sha"`
-		HeadBranch string `json:"head_branch"`
+		HeadSHA      string  `json:"head_sha"`
+		HeadBranch   string  `json:"head_branch"`
+		PullRequests []prRef `json:"pull_requests"`
 	} `json:"workflow_run"`
 	// status event: top-level sha + branches[].name
 	SHA      string `json:"sha"`
@@ -192,6 +203,173 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+// Hint identifies the issue and/or PR a webhook delivery is about, so the
+// daemon can wake just the affected loop and prioritise the affected work on
+// the next tick instead of running every per-loop poll (issue #556).
+//
+// At most one of Issue / PR is set per event:
+//
+//   - issues / issue_comment (on an issue) / GitLab issue / note-on-issue
+//     populate Issue.
+//   - pull_request / merge_request / issue_comment on a PR / note-on-MR
+//     populate PR.
+//   - check_run / check_suite / workflow_run / status / pipeline populate PR
+//     when the payload carries a pull_requests[] cross-reference or when the
+//     supplied PRResolver maps the head SHA/branch to an open PR. Otherwise
+//     the helper returns ok=false and the caller falls back to a broad wake.
+//
+// ok is false for irrelevant events, pings, unparseable bodies, and payloads
+// that simply don't name an issue/PR — in every case the caller should still
+// wake the loop, just without a targeted hint.
+type Hint struct {
+	Issue int
+	PR    int
+}
+
+// WebhookHint extracts the (issue, pr) hint from a verified webhook envelope.
+// See Hint for the per-event mapping. The implementation reads only identity
+// fields, so a payload-shape surprise degrades to ok=false rather than panic.
+func WebhookHint(ev Event, body []byte, resolve PRResolver) (Hint, bool) {
+	if !ev.Relevant || len(body) == 0 {
+		return Hint{}, false
+	}
+	switch ev.Provider {
+	case GitLab:
+		return gitlabHint(ev.Name, body, resolve)
+	default: // GitHub and Gitea/Forgejo share envelope shapes
+		return githubHint(ev.Name, body, resolve)
+	}
+}
+
+func githubHint(name string, body []byte, resolve PRResolver) (Hint, bool) {
+	var e githubEnvelope
+	if err := json.Unmarshal(body, &e); err != nil {
+		return Hint{}, false
+	}
+	switch name {
+	case "issues":
+		if e.Issue == nil || e.Issue.Number <= 0 {
+			return Hint{}, false
+		}
+		// GitHub multiplexes PR openings onto the "issues" event with an
+		// issue.pull_request sub-object. Route those to PR so the per-PR
+		// polls pick them up.
+		if e.Issue.PullRequest != nil {
+			return Hint{PR: e.Issue.Number}, true
+		}
+		return Hint{Issue: e.Issue.Number}, true
+	case "issue_comment":
+		if e.Issue == nil || e.Issue.Number <= 0 {
+			return Hint{}, false
+		}
+		if e.Issue.PullRequest != nil {
+			return Hint{PR: e.Issue.Number}, true
+		}
+		return Hint{Issue: e.Issue.Number}, true
+	case "pull_request":
+		if e.PullRequest == nil || e.PullRequest.Number <= 0 {
+			return Hint{}, false
+		}
+		return Hint{PR: e.PullRequest.Number}, true
+	case "check_run":
+		if e.CheckRun == nil {
+			return Hint{}, false
+		}
+		if n := firstPR(e.CheckRun.PullRequests, e.CheckRun.CheckSuite.PullRequests); n > 0 {
+			return Hint{PR: n}, true
+		}
+		sha := firstNonEmpty(e.CheckRun.HeadSHA, e.CheckRun.CheckSuite.HeadSHA)
+		return ciHint(sha, e.CheckRun.CheckSuite.HeadBranch, resolve)
+	case "check_suite":
+		if e.CheckSuite == nil {
+			return Hint{}, false
+		}
+		if n := firstPR(e.CheckSuite.PullRequests); n > 0 {
+			return Hint{PR: n}, true
+		}
+		return ciHint(e.CheckSuite.HeadSHA, e.CheckSuite.HeadBranch, resolve)
+	case "workflow_run":
+		if e.WorkflowRun == nil {
+			return Hint{}, false
+		}
+		if n := firstPR(e.WorkflowRun.PullRequests); n > 0 {
+			return Hint{PR: n}, true
+		}
+		return ciHint(e.WorkflowRun.HeadSHA, e.WorkflowRun.HeadBranch, resolve)
+	case "status":
+		branch := ""
+		if len(e.Branches) > 0 {
+			branch = e.Branches[0].Name
+		}
+		return ciHint(e.SHA, branch, resolve)
+	}
+	return Hint{}, false
+}
+
+func gitlabHint(name string, body []byte, resolve PRResolver) (Hint, bool) {
+	var e gitlabEnvelope
+	if err := json.Unmarshal(body, &e); err != nil {
+		return Hint{}, false
+	}
+	switch name {
+	case "issue":
+		if e.ObjectAttributes == nil || e.ObjectAttributes.IID <= 0 {
+			return Hint{}, false
+		}
+		return Hint{Issue: e.ObjectAttributes.IID}, true
+	case "merge_request":
+		if e.ObjectAttributes == nil || e.ObjectAttributes.IID <= 0 {
+			return Hint{}, false
+		}
+		return Hint{PR: e.ObjectAttributes.IID}, true
+	case "note":
+		if e.ObjectAttributes == nil {
+			return Hint{}, false
+		}
+		if e.ObjectAttributes.NoteableType == "MergeRequest" && e.MergeRequest != nil && e.MergeRequest.IID > 0 {
+			return Hint{PR: e.MergeRequest.IID}, true
+		}
+		if e.Issue != nil && e.Issue.IID > 0 {
+			return Hint{Issue: e.Issue.IID}, true
+		}
+	case "pipeline":
+		if e.ObjectAttributes == nil {
+			return Hint{}, false
+		}
+		return ciHint(e.ObjectAttributes.SHA, e.ObjectAttributes.Ref, resolve)
+	}
+	return Hint{}, false
+}
+
+// firstPR returns the first positive PR number across one or more
+// pull_requests[] cross-reference lists, or 0 when none is set. CI envelopes
+// sometimes repeat the list on a nested object, so the caller passes both
+// candidates in priority order.
+func firstPR(lists ...[]prRef) int {
+	for _, list := range lists {
+		for _, p := range list {
+			if p.Number > 0 {
+				return p.Number
+			}
+		}
+	}
+	return 0
+}
+
+// ciHint resolves a CI head SHA/branch to a PR via the supplied PRResolver. A
+// nil resolver or a miss returns ok=false — the caller still wakes the loop
+// but without a targeted hint.
+func ciHint(sha, branch string, resolve PRResolver) (Hint, bool) {
+	if resolve == nil || (sha == "" && branch == "") {
+		return Hint{}, false
+	}
+	n, ok := resolve(sha, branch)
+	if !ok || n <= 0 {
+		return Hint{}, false
+	}
+	return Hint{PR: n}, true
 }
 
 // IssueOpenedNumber returns the freshly-opened issue's number when ev

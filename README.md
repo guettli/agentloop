@@ -1282,17 +1282,20 @@ the routing visible without grepping logs.
 ## Webhooks: skip the wait between ticks
 
 The long-running modes (`agentloop daemon`, `agentloop scheduler`) tick on
-their own interval *and* on forge webhook delivery. A webhook is just a
-"wake the tick loop" signal — agentloop still reconciles every issue against
-the forge on each tick, so a missed or duplicate delivery is harmless and
-the safety-net interval (default `1h`) covers any gap.
+their own interval *and* on forge webhook delivery. A webhook is both a
+"wake the tick loop" signal and a "this is the loop / issue / PR that
+just changed" hint — so a single comment on one repo triggers a tick for
+that repo only, not a full scan over every configured loop (issue #556).
+The safety-net interval (default `1h`) still runs as a backstop, scanning
+every loop so a missed or duplicate delivery is harmless.
 
 The default scheduled interval was lowered from 5 minutes to 1 hour because
 webhooks now drive the responsive path: a labelled issue picks an agent
 within seconds of the label move, a CI status change advances a CI-gated PR
-right away, etc. Set `--interval=5m` to restore the historical cadence (for
-example in `scheduler` mode where webhook delivery is not yet wired — see
-[KUBERNETES.md](KUBERNETES.md)).
+right away, etc. Keep `--interval=1h` once webhooks are green — lowering it
+just burns API quota without changing responsiveness. `scheduler` mode
+(KUBERNETES.md) has no Web UI and therefore no webhook receiver; a busy
+install in that mode can still pass `--interval=5m` for cadence.
 
 To enable webhook receipt for a loop:
 
@@ -1313,11 +1316,22 @@ To enable webhook receipt for a loop:
    Content type: application/json
    Secret:       <secret>
    Events to enable in the forge UI:
-     - Issues (labeled / unlabeled / edited)
+     - Issues (opened / labeled / unlabeled / edited / closed / reopened)
      - Issue comments
      - Pull requests / Merge requests (opened, synced, labeled, closed, merged)
-     - Check runs / Statuses / Workflow runs (or Pipelines on GitLab)
+     - Check runs, Check suites, Statuses, Workflow runs
+       (Gitea / Forgejo: pick the equivalents your forge exposes;
+        GitLab: enable Issue, Note, Merge Request and Pipeline events)
    ```
+
+   You can also use `agentloop daemon`'s built-in auto-install: when
+   `AGENTLOOP_WEBHOOK_SECRET` is set (the same daemon-wide secret hooks
+   are signed with), the daemon registers a webhook against each loop's
+   repo at startup pointing at `<--webhook-base-url>/webhooks/<loop>`. The
+   `--webhook-base-url` flag defaults to the first `--origins` entry; the
+   PAT the loop uses must have hook-admin scope on the repo. Verify in
+   the forge UI under *Settings → Webhooks → Recent Deliveries* — a
+   successful tick wake responds 202.
 
 3. Register the webhook in the forge:
    - GitHub: *Settings → Webhooks → Add webhook*. Use the printed URL and
@@ -1331,8 +1345,7 @@ To enable webhook receipt for a loop:
 agentloop ignores `push` / `fork` / `watch` events and answers the forge's
 test "ping" delivery with HTTP 200 (no tick is queued) so the forge UI
 reports a green test. Deliveries for the wrong repository are rejected with
-HTTP 400. agentloop never installs webhooks itself — it would need
-repo-admin scope and an ownership model for deletion.
+HTTP 400.
 
 `agentloop serve` (the read-only Web UI) is *not* a webhook receiver: its
 `/webhooks/*` endpoint returns HTTP 503 because there is no tick loop to
