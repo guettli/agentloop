@@ -38,9 +38,15 @@ func renderWaitStateNote(segs []Segment, waitingOnDeps bool) string {
 // the TOP via prependManagedSection so the note sits above the issue's
 // own description — matching the prepend convention used by the plan
 // block.
+//
+// The lighter "agentloop:seen" acknowledgement (#539) is stripped in the
+// same write whenever a real wait state is being upserted: the wait-state
+// note is the richer message, so leaving the bare "received" line behind
+// would just stutter the same Current-state line twice in the body.
 func applyWaitStateNote(body string, segs []Segment, waitingOnDeps bool) string {
 	if len(segs) == 0 {
 		return stripManagedSection(body, waitStateMarker)
 	}
+	body = stripManagedSection(body, seenMarker)
 	return prependManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingOnDeps))
 }

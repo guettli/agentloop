@@ -95,6 +95,23 @@ func newDaemonCmd() *cobra.Command {
 				queueTick()
 			}
 
+			// Per-issue "fresh opened" ack hints (#539): the webhook layer
+			// reports issues/opened deliveries here so the next tick can
+			// prepend the agentloop:seen block on the body, giving the
+			// reporter an immediate "received" acknowledgement. Kept
+			// separate from priority hints because the semantics differ —
+			// a UI comment on an existing issue is a priority hint but not
+			// a fresh-opened ack, and a fresh-opened ack should fire even
+			// when the issue carries no input label yet (which would never
+			// reach the prioritised input-queue path).
+			openedHints := newTickHints()
+			ackOpened := func(loopName string, issue int) {
+				log.Printf("daemon: webhook reports loop %s issue %d opened; queueing ack", loopName, issue)
+				openedHints.add(loopName, issue)
+				hints.add(loopName, issue)
+				queueTick()
+			}
+
 			// One registry per process is shared between the tick worker and
 			// the Web UI handler, so /metrics and the dashboard health card
 			// observe the same numbers.
@@ -177,6 +194,7 @@ func newDaemonCmd() *cobra.Command {
 				Store:                store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:            wake,
 				OnIssueActivity:      wakeIssue,
+				OnIssueOpened:        ackOpened,
 				OnWebhookDirty:       markDirty,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
@@ -259,7 +277,7 @@ func newDaemonCmd() *cobra.Command {
 						return
 					case <-tickChan:
 						log.Printf("daemon: starting agent loop tick")
-						if err := tickOnce(ctx, schedOpts, factory, hints.drain()); err != nil {
+						if err := tickOnce(ctx, schedOpts, factory, hints.drain(), openedHints.drain()); err != nil {
 							log.Printf("daemon: agent loop tick error: %v", err)
 						} else {
 							log.Printf("daemon: agent loop tick completed successfully")
