@@ -328,6 +328,19 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return err
 	}
+	// Webhook delivery is only wired by the daemon (which owns the auto-install
+	// path on mirrorRegistry). In scheduler-only mode the loop relies entirely
+	// on the periodic safety-net tick; surface that to the runner so it can
+	// warn on every input issue (issue #540).
+	var (
+		webhookOK     bool
+		webhookReason string
+	)
+	if mirrors != nil {
+		webhookOK, webhookReason = mirrors.webhookStatusFor(l.Name)
+	} else {
+		webhookReason = "scheduler mode does not install webhooks"
+	}
 	r := &loop.Runner{
 		Loop:           l,
 		Acpx:           acpxConfig,
@@ -339,6 +352,8 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		Metrics:        reg,
 		RateLimits:     rateLimits,
 		PriorityIssues: hints,
+		WebhookOK:      webhookOK,
+		WebhookReason:  webhookReason,
 	}
 	return r.Run(ctx)
 }
