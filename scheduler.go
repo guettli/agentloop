@@ -305,6 +305,20 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	if err != nil {
 		return err
 	}
+	// Skip the whole tick when the loop's forge token is exhausted: every
+	// call this Runner would issue (write-access probe, list workflow runs,
+	// list open PRs, per-issue CI/auto-merge polls) would just spend the
+	// trickle of recovering quota on 403s and keep the budget pinned
+	// (issue #554). We let the next periodic tick or webhook wake retry
+	// after the advisory reset, and emit one clear log line instead of a
+	// wall of repeated 403s.
+	if rateLimits != nil {
+		if st, ok := rateLimits.ActiveFor(l.Name, l.Config.RepoURL, time.Now()); ok {
+			log.Printf("loop %s: forge primary rate-limit active until %s (kind=%s); skipping tick",
+				l.Name, st.LimitedUntil.Format(time.RFC3339), st.Kind)
+			return nil
+		}
+	}
 	acpxConfig, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
 	if err != nil {
 		return err
