@@ -224,6 +224,83 @@ func TestReadTranscriptReal(t *testing.T) {
 	}
 }
 
+// TestLastRunningToolPending: a stream that ends on a tool_call still in
+// the pending status reports the call as in-flight, and the command parses
+// out of the Bash rawInput. This is the "agent was running this when the
+// budget ran out" signal used by the timeout/crash escalation note.
+func TestLastRunningToolPending(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"sleep 9000"},"status":"pending","title":"sleep 9000","kind":"execute","content":[]}}}
+`
+	got := ParseTranscript([]byte(stream))
+	e, ok := got.LastRunningTool()
+	if !ok {
+		t.Fatalf("LastRunningTool ok=false, want true")
+	}
+	if e.Tool != "Bash" {
+		t.Errorf("tool = %q, want Bash", e.Tool)
+	}
+	if cmd := ToolCommand(e); cmd != "sleep 9000" {
+		t.Errorf("ToolCommand = %q, want %q", cmd, "sleep 9000")
+	}
+}
+
+// TestLastRunningToolCompleted: a stream whose last tool call already
+// reached "completed" means no tool was in flight when the stream ended
+// (the agent was generating a response after the call finished).
+func TestLastRunningToolCompleted(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"ls"},"status":"pending","title":"ls","kind":"execute","content":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call_update","status":"completed","content":[{"type":"content","content":{"type":"text","text":"out"}}]}}}
+`
+	got := ParseTranscript([]byte(stream))
+	if _, ok := got.LastRunningTool(); ok {
+		t.Errorf("LastRunningTool ok=true, want false (last tool completed)")
+	}
+}
+
+// TestLastRunningToolNoTools: an agent that never called a tool (only
+// thoughts/messages) has nothing in flight, so LastRunningTool reports
+// ok=false. Without it, the escalation note would surface a stray entry.
+func TestLastRunningToolNoTools(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}
+`
+	got := ParseTranscript([]byte(stream))
+	if _, ok := got.LastRunningTool(); ok {
+		t.Errorf("LastRunningTool ok=true, want false (no tool calls in stream)")
+	}
+}
+
+// TestToolCommandFallbackToTitle: non-Bash tools (Read, Edit) have no
+// .command field in rawInput, so ToolCommand falls back to the Entry's
+// Title — which acpx populates with the path/argument summary.
+func TestToolCommandFallbackToTitle(t *testing.T) {
+	e := Entry{Tool: "Read", Input: `{"file_path":"/foo/bar.go","limit":40}`, Title: "Read /foo/bar.go"}
+	if got := ToolCommand(e); got != "Read /foo/bar.go" {
+		t.Errorf("ToolCommand = %q, want %q", got, "Read /foo/bar.go")
+	}
+}
+
+// TestLastRunningCommandReadsTranscript covers the runDir-based convenience
+// wrapper that the loop escalation paths call directly: it reads output.json
+// and returns the in-flight Bash command (plus tool name) for a stream that
+// ended mid-call.
+func TestLastRunningCommandReadsTranscript(t *testing.T) {
+	tmp := t.TempDir()
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"task test"},"status":"pending","title":"task test","kind":"execute","content":[]}}}
+`
+	if err := os.WriteFile(filepath.Join(tmp, OutputFile), []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd, tool, ok := LastRunningCommand(tmp)
+	if !ok {
+		t.Fatalf("LastRunningCommand ok=false, want true")
+	}
+	if cmd != "task test" || tool != "Bash" {
+		t.Errorf("LastRunningCommand = (%q, %q), want (%q, %q)", cmd, tool, "task test", "Bash")
+	}
+}
+
 // itoa is a local minimal stand-in to avoid importing strconv just for tests.
 func itoa(i int) string {
 	if i == 0 {

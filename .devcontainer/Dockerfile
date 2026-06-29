@@ -49,14 +49,19 @@ RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
 # silently writes the HTML page to the tarball, which then fails checksum
 # verification. Fetch the tarball and checksums directly with `curl --fail`
 # plus retries, then verify with sha256sum.
+#
+# Retry budget is sized to ride out short GitHub Releases 502 outages: 10
+# retries with curl's default exponential backoff (1, 2, 4, … seconds) bounded
+# by --retry-max-time so the happy path stays fast but a multi-minute blip
+# does not fail the build.
 RUN set -eux; \
     arch="${TARGETARCH:-amd64}"; \
     name="golangci-lint-${GOLANGCI_VERSION}-linux-${arch}"; \
     base="https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_VERSION}"; \
     tmp="$(mktemp -d)"; \
     cd "$tmp"; \
-    curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 -o "${name}.tar.gz" "${base}/${name}.tar.gz"; \
-    curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 -o checksums.txt "${base}/golangci-lint-${GOLANGCI_VERSION}-checksums.txt"; \
+    curl --fail --silent --show-error --location --retry 10 --retry-all-errors --retry-max-time 300 -o "${name}.tar.gz" "${base}/${name}.tar.gz"; \
+    curl --fail --silent --show-error --location --retry 10 --retry-all-errors --retry-max-time 300 -o checksums.txt "${base}/golangci-lint-${GOLANGCI_VERSION}-checksums.txt"; \
     grep "  ${name}.tar.gz$" checksums.txt | sha256sum -c -; \
     tar -xzf "${name}.tar.gz"; \
     install -m 0755 "${name}/golangci-lint" /usr/local/bin/golangci-lint; \

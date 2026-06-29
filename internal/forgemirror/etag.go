@@ -47,3 +47,15 @@ func (m *Mirror) TouchFetchedAt(key ResourceKey, at time.Time) error {
 	}
 	return nil
 }
+
+// DeleteETag drops the stored ETag (and last-refresh time) for a key so the
+// next call issues an unconditional request. Write-through paths use it after
+// a mutation the loop just made, so a server-side 304 does not replay a stale
+// cached payload that no longer reflects the post-mutation state (issue #555).
+func (m *Mirror) DeleteETag(key ResourceKey) error {
+	_, err := m.db.Exec(`DELETE FROM forge_etags WHERE resource_key=?`, key.String())
+	if err != nil {
+		return fmt.Errorf("forgemirror: delete etag %s: %w", key, err)
+	}
+	return nil
+}

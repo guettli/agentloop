@@ -129,13 +129,82 @@ paths:
             format: int32
             minimum: 1
             default: 50
+        - name: q
+          in: query
+          description: |
+            Case-insensitive substring match against the issue number, title
+            and prompt name. Empty disables the filter. See issue #541.
+          required: false
+          schema:
+            type: string
+        - name: wait
+          in: query
+          description: |
+            Restrict the page to issues currently in one of the named wait
+            buckets (see `IssueView.waitState`). Repeat the parameter to
+            allow several buckets. Unknown values are rejected with 400.
+          required: false
+          explode: true
+          style: form
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [running, stale, ci, human, agent, failed]
+        - name: label
+          in: query
+          description: |
+            Require every named label to be present on the issue (AND-match).
+            Repeat the parameter to require several labels. Labels rely on
+            the forge mirror — issues without mirrored labels never match.
+          required: false
+          explode: true
+          style: form
+          schema:
+            type: array
+            items:
+              type: string
+        - name: hasPR
+          in: query
+          description: |
+            When set, restrict to issues that do (`true`) or do not (`false`)
+            have at least one of the plan PR or code PR linked.
+          required: false
+          schema:
+            type: boolean
+        - name: ageMinSeconds
+          in: query
+          description: |
+            Issue must have a recorded latest run at least this many seconds
+            old. Issues with no run are excluded when this is set.
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: ageMaxSeconds
+          in: query
+          description: |
+            Issue must have a recorded latest run no older than this many
+            seconds. Issues with no run are excluded when this is set.
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
       responses:
         "200":
-          description: Window of issues plus the unbounded total.
+          description: Window of issues plus the matching total.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/IssuesPage"
+        "400":
+          description: A filter value was not a recognised enum.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -948,6 +1017,7 @@ components:
         - stub
         - blockedReason
         - blockedDetail
+        - waitState
       properties:
         number:
           type: integer
@@ -1046,6 +1116,14 @@ components:
           description: |
             Wall-clock time the block is expected to lift, when known. Omitted
             when the block has no countdown (e.g. a generic forge error).
+        waitState:
+          type: string
+          enum: [running, stale, ci, human, agent, failed]
+          description: |
+            Coarse bucket describing what the issue is waiting on right now.
+            Computed server-side (see `internal/webui.ClassifyWait`) so the
+            chip on a loop-view row and the filter chip that selects it stay
+            consistent. Added by issue #541.
 
     IssueDetail:
       type: object

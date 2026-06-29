@@ -167,6 +167,46 @@ func (t *Tracker) Active(now time.Time) []State {
 	return out
 }
 
+// ActiveFor returns the still-in-the-future primary/unknown cooldown for
+// (loop, repo) with the latest LimitedUntil, or zero State and false if none.
+//
+// Used by the scheduler to skip a tick when the loop's forge token is already
+// exhausted — re-issuing the same doomed calls every interval keeps the budget
+// pinned and delays recovery (issue #554). Secondary cooldowns are deliberately
+// ignored: anti-abuse Retry-After windows are typically far shorter than the
+// safety-net tick and already short-circuited per-prompt, so gating on them
+// would needlessly stall recovery and webhook responsiveness.
+//
+// Expired entries are purged in the same pass, matching Active's contract.
+func (t *Tracker) ActiveFor(loop, repo string, now time.Time) (State, bool) {
+	if t == nil {
+		return State{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var (
+		best State
+		ok   bool
+	)
+	for k, st := range t.items {
+		if expired(st, now) {
+			delete(t.items, k)
+			continue
+		}
+		if k.loop != loop || k.repo != repo {
+			continue
+		}
+		if k.kind == KindSecondary {
+			continue
+		}
+		if !ok || st.LimitedUntil.After(best.LimitedUntil) {
+			best = st
+			ok = true
+		}
+	}
+	return best, ok
+}
+
 // unknownLimitGrace is how long a rate-limit hit with no reset hint stays
 // visible after the last observation. Picked to comfortably cover the
 // safety-net tick interval so a still-throttled forge keeps the banner up,

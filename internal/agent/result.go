@@ -278,3 +278,12 @@ func getClaudeAccount() string {
 	}
 	return config.OauthAccount.EmailAddress
 }
+
+// IsRateLimit reports whether the result represents a rate or quota limit error.
+func IsRateLimit(res Result) bool {
+	if res.ErrorKind == "rate_limit" {
+		return true
+	}
+	_, ok := RateLimitReset(res.ErrorMessage, time.Now())
+	return ok
+}

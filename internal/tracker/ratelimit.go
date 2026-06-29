@@ -140,6 +140,8 @@ func isRateLimitMessage(msg string) bool {
 	switch {
 	case strings.Contains(msg, "rate limit"):
 		return true
+	case strings.Contains(msg, "rate-limit"):
+		return true
 	case strings.Contains(msg, "ratelimited"):
 		return true
 	case strings.Contains(msg, "too many requests"):

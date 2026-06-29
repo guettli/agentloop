@@ -22,6 +22,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,6 +84,10 @@ type Config struct {
 	// Agent is the acpx agent name, e.g. "claude", "codex", "gemini".
 	Agent string `yaml:"agent"`
 
+	// Agents is the list of agents to try in order (configurable fallback).
+	// If empty, defaults to [Agent] or fallback sequence.
+	Agents []string `yaml:"agents"`
+
 	// GlobalArgs are acpx-global flags placed before the agent name.
 	GlobalArgs []string `yaml:"globalArgs"`
 
@@ -119,8 +124,15 @@ func LoadConfig(path string) (*Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	if c.Agent == "" {
-		return nil, fmt.Errorf("invalid %s: agent is required", path)
+	if len(c.Agents) == 0 {
+		if c.Agent == "" || c.Agent == "claude" {
+			c.Agents = []string{"claude", "agy"}
+		} else {
+			c.Agents = []string{c.Agent}
+		}
+	}
+	if c.Agent == "" && len(c.Agents) > 0 {
+		c.Agent = c.Agents[0]
 	}
 	if c.Timeout == 0 {
 		c.Timeout = defaultTimeout
@@ -239,31 +251,100 @@ func Run(ctx context.Context, spec StartSpec) error {
 	if err := runWorkspaceSetup(ctx, spec.CloneDir); err != nil {
 		return err
 	}
-	if err := ensureSession(ctx, bin, spec); err != nil {
-		return err
+
+	agents := spec.Config.Agents
+	if len(agents) == 0 {
+		agents = []string{spec.Config.Agent}
 	}
-	stdin, err := os.Open(os.DevNull)
-	if err != nil {
-		return err
+
+	var lastErr error
+	var succeededAgent string
+
+	for i, ag := range agents {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		cfgCopy := *spec.Config
+		cfgCopy.Agent = ag
+
+		runSpec := spec
+		runSpec.Config = &cfgCopy
+
+		if len(agents) > 1 {
+			log.Printf("Trying agent %q (%d/%d)...", ag, i+1, len(agents))
+		}
+
+		if err := ensureSession(ctx, bin, runSpec); err != nil {
+			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
+			log.Printf("Agent %q failed to ensure session: %v", ag, err)
+			break
+		}
+
+		runErr := func() error {
+			stdin, err := os.Open(os.DevNull)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = stdin.Close() }()
+
+			out, err := os.Create(spec.OutputPath)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = out.Close() }()
+
+			errf, err := os.Create(spec.StderrPath)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = errf.Close() }()
+
+			cmd := exec.CommandContext(ctx, bin, runSpec.args()...)
+			cmd.Dir = spec.CloneDir
+			cmd.Stdin = stdin
+			cmd.Stdout = out
+			cmd.Stderr = errf
+			setGracefulCancel(cmd)
+			return cmd.Run()
+		}()
+
+		res := Result{}
+		if outBytes, readErr := os.ReadFile(spec.OutputPath); readErr == nil {
+			res = ParseResult(outBytes)
+		}
+
+		if runErr != nil || !res.Success {
+			lastErr = runErr
+			if lastErr == nil && res.ErrorMessage != "" {
+				lastErr = fmt.Errorf("%s", res.ErrorMessage)
+			}
+
+			if i < len(agents)-1 && IsRateLimit(res) {
+				log.Printf("Agent %q failed with rate/quota limit, falling back: %v", ag, lastErr)
+				continue
+			}
+			break
+		}
+
+		succeededAgent = ag
+		lastErr = nil
+		break
 	}
-	defer func() { _ = stdin.Close() }()
-	out, err := os.Create(spec.OutputPath)
-	if err != nil {
-		return err
+
+	finalAgent := succeededAgent
+	if finalAgent == "" && len(agents) > 0 {
+		finalAgent = agents[len(agents)-1]
 	}
-	defer func() { _ = out.Close() }()
-	errf, err := os.Create(spec.StderrPath)
-	if err != nil {
-		return err
+	if finalAgent != "" {
+		spec.Config.Agent = finalAgent
+		runDir := filepath.Dir(spec.OutputPath)
+		if _, err := WriteConfig(runDir, spec.Config); err != nil {
+			log.Printf("Failed to write final acpx-config: %v", err)
+		}
 	}
-	defer func() { _ = errf.Close() }()
-	cmd := exec.CommandContext(ctx, bin, spec.args()...)
-	cmd.Dir = spec.CloneDir
-	cmd.Stdin = stdin
-	cmd.Stdout = out
-	cmd.Stderr = errf
-	setGracefulCancel(cmd)
-	return cmd.Run()
+
+	return lastErr
 }
 
 // setGracefulCancel wires Cmd.Cancel + Cmd.WaitDelay so a parent context

@@ -377,6 +377,161 @@ func TestAPIv1ListLoopIssuesTitleFromMirror(t *testing.T) {
 	}
 }
 
+// TestAPIv1ListLoopIssuesFilter walks the new ?q / ?wait / ?hasPR / ?label /
+// ?ageMaxSeconds query params end-to-end (issue #541). Each case picks one
+// predicate so a regression in the parsing or apply-before-pagination order
+// surfaces against the smallest possible fixture.
+func TestAPIv1ListLoopIssuesFilter(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	now := s.now()
+	// Three issues that differ on every filter dimension: 1 = fresh + has
+	// PR, 2 = old + no PR, 3 = brand new + no run.
+	writeAPITestIssue(t, dataDir, "demo", 1, "plan", now.Add(-30*time.Minute))
+	writeAPITestIssue(t, dataDir, "demo", 2, "plan", now.Add(-72*time.Hour))
+	// Issue 3: a "no run yet" entry — bare meta dir without a run dir.
+	metaDir := filepath.Join(dataDir, "demo", "issues", "3"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("prompt", "plan"); err != nil {
+		t.Fatal(err)
+	}
+	// Stage a plan PR on issue 1 only.
+	if err := meta.New(filepath.Join(dataDir, "demo", "issues", "1"+MetaSuffix)).
+		Set("plan-pr-number", "17"); err != nil {
+		t.Fatal(err)
+	}
+	// Mirror labels onto issue 2 only, so the label-filter case is unambiguous.
+	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, bool) {
+		if loop == "demo" && n == 2 {
+			return []string{"area/infra", "Urgent"}, "", "Fix flaky upload", true
+		}
+		return nil, "", "", false
+	}
+
+	cases := []struct {
+		name        string
+		query       string
+		wantNumbers []int32
+	}{
+		{"no filter returns every issue", "", []int32{1, 2, 3}},
+		{"q narrows by title via the mirror", "q=flaky", []int32{2}},
+		{"q narrows by issue number", "q=1", []int32{1}},
+		{"hasPR=true keeps only the issue with a plan PR", "hasPR=true", []int32{1}},
+		{"hasPR=false drops the issue with a plan PR", "hasPR=false", []int32{2, 3}},
+		{"ageMaxSeconds keeps only the freshly-run issue", "ageMaxSeconds=3600", []int32{1}},
+		{"ageMinSeconds keeps the older-than-1d issue", "ageMinSeconds=86400", []int32{2}},
+		{"label requires every named label to be on the issue", "label=area/infra&label=Urgent", []int32{2}},
+		{"label drops issues that do not have it", "label=blocked", nil},
+		{"wait=agent matches the no-run issue", "wait=agent", []int32{3}},
+		{"wait=human matches the recently-successful run", "wait=human", []int32{1, 2}},
+		{"wait honours an OR of buckets", "wait=human&wait=agent", []int32{1, 2, 3}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			target := "/api/v1/loops/demo/issues"
+			if c.query != "" {
+				target += "?" + c.query
+			}
+			w := authedAPI(t, s, http.MethodGet, target, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+			}
+			var page apiv1.IssuesPage
+			decode(t, w, &page)
+			if int(page.TotalIssues) != len(c.wantNumbers) {
+				t.Errorf("TotalIssues=%d, want %d", page.TotalIssues, len(c.wantNumbers))
+			}
+			got := make([]int32, 0, len(page.Issues))
+			for _, iv := range page.Issues {
+				got = append(got, iv.Number)
+			}
+			if !equalInt32Slices(got, c.wantNumbers) {
+				t.Errorf("issues=%v, want %v", got, c.wantNumbers)
+			}
+		})
+	}
+}
+
+// TestAPIv1ListLoopIssuesFilterRejectsBadWait pins the 400 behaviour for an
+// unrecognised ?wait= value, so an SPA bug surfaces loudly instead of the
+// server silently returning every issue.
+func TestAPIv1ListLoopIssuesFilterRejectsBadWait(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues?wait=nonsense", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1ListLoopIssuesFilterPaginatesAfterFilter pins the ordering of
+// filter-then-paginate: when both are set the page indices apply to the
+// filtered result, not the unbounded loop, so totalIssues reports the
+// matching count and the SPA's "load more" maths stays correct.
+func TestAPIv1ListLoopIssuesFilterPaginatesAfterFilter(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// Five issues; only the three with even numbers carry the staged PR.
+	for i := 1; i <= 5; i++ {
+		writeAPITestIssue(t, dataDir, "demo", i, "plan", base.Add(time.Duration(i)*time.Hour))
+		if i%2 == 0 {
+			if err := meta.New(filepath.Join(dataDir, "demo", "issues", strconv.Itoa(i)+MetaSuffix)).
+				Set("plan-pr-number", "9"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/loops/demo/issues?hasPR=true&offset=1&limit=1", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	// Issues 4 and 2 match (newest-first); offset=1 picks issue 2.
+	if page.TotalIssues != 2 {
+		t.Errorf("TotalIssues=%d, want 2 (matching, not unbounded)", page.TotalIssues)
+	}
+	if len(page.Issues) != 1 || page.Issues[0].Number != 2 {
+		t.Errorf("page=%+v, want [issue 2]", page.Issues)
+	}
+}
+
+// TestAPIv1ListLoopIssuesWaitStateField asserts the new computed waitState is
+// present on every IssueView in the response — the SPA renders the row chip
+// off it.
+func TestAPIv1ListLoopIssuesWaitStateField(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if len(page.Issues) != 1 {
+		t.Fatalf("issues=%+v", page.Issues)
+	}
+	if page.Issues[0].WaitState == "" {
+		t.Errorf("WaitState empty, want a populated bucket")
+	}
+}
+
+func equalInt32Slices(a, b []int32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // TestAPIv1ListLoopIssuesPagination asserts the offset/limit window over a
 // seeded set, including the unbounded TotalIssues so the SPA can decide
 // whether to offer "load more".

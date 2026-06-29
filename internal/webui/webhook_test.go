@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -394,5 +395,74 @@ func TestWebhookAcceptsEventWithoutRepoField(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Errorf("OnWebhook calls = %d, want 1", got)
+	}
+}
+
+// TestWebhookCallsOnWebhookHint wires an OnWebhookHint sink alongside
+// OnWebhook and verifies the webhook layer hands the verified envelope back
+// to the daemon for targeted-tick decoding (issue #556). The hint callback
+// fires for every relevant delivery — the daemon decodes the body itself
+// and may decline to record a hint (no issue/PR number found); the wake-up
+// always fires.
+func TestWebhookCallsOnWebhookHint(t *testing.T) {
+	s, calls, _ := newTestServerForWebhook(t, true)
+	hintCalls := new(atomic.Int32)
+	hintEvent := new(atomic.Value)
+	hintEvent.Store("")
+	hintLoop := new(atomic.Value)
+	hintLoop.Store("")
+	s.cfg.OnWebhookHint = func(name string, ev webhook.Event, body []byte) {
+		hintCalls.Add(1)
+		hintEvent.Store(ev.Name)
+		hintLoop.Store(name)
+		_ = body
+	}
+
+	body := []byte(`{"action":"opened","pull_request":{"number":42,"head":{"sha":"a","ref":"b"}},"repository":{"full_name":"guettli/agentloop"}}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "pull_request")
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("OnWebhook calls = %d, want 1", got)
+	}
+	if got := hintCalls.Load(); got != 1 {
+		t.Errorf("OnWebhookHint calls = %d, want 1", got)
+	}
+	if got, _ := hintEvent.Load().(string); got != "pull_request" {
+		t.Errorf("OnWebhookHint event = %q, want pull_request", got)
+	}
+	if got, _ := hintLoop.Load().(string); got != "demo" {
+		t.Errorf("OnWebhookHint loop = %q, want demo", got)
+	}
+}
+
+// TestWebhookHintNotCalledOnPing covers the ping short-circuit: a test
+// delivery must respond 200 without firing any of the wake/hint callbacks.
+func TestWebhookHintNotCalledOnPing(t *testing.T) {
+	s, calls, _ := newTestServerForWebhook(t, true)
+	hintCalls := new(atomic.Int32)
+	s.cfg.OnWebhookHint = func(string, webhook.Event, []byte) { hintCalls.Add(1) }
+
+	body := []byte(`{"zen":"non sibi sed patriae"}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "ping")
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("OnWebhook calls = %d, want 0 (ping)", got)
+	}
+	if got := hintCalls.Load(); got != 0 {
+		t.Errorf("OnWebhookHint calls = %d, want 0 (ping)", got)
 	}
 }

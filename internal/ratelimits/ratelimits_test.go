@@ -104,4 +104,80 @@ func TestNilTrackerSafe(t *testing.T) {
 	if got := tr.Active(time.Now()); got != nil {
 		t.Errorf("Active on nil tracker = %v, want nil", got)
 	}
+	if _, ok := tr.ActiveFor("a", "r", time.Now()); ok {
+		t.Error("ActiveFor on nil tracker = ok, want !ok")
+	}
+}
+
+func TestActiveFor(t *testing.T) {
+	now := time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
+
+	t.Run("empty tracker", func(t *testing.T) {
+		tr := New()
+		if _, ok := tr.ActiveFor("a", "r", now); ok {
+			t.Error("ActiveFor on empty tracker = ok, want !ok")
+		}
+	})
+
+	t.Run("primary in future", func(t *testing.T) {
+		tr := New()
+		until := now.Add(10 * time.Minute)
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindPrimary, LimitedUntil: until, ObservedAt: now})
+		st, ok := tr.ActiveFor("a", "r", now)
+		if !ok {
+			t.Fatal("ActiveFor = !ok, want ok")
+		}
+		if !st.LimitedUntil.Equal(until) {
+			t.Errorf("LimitedUntil = %s, want %s", st.LimitedUntil, until)
+		}
+		if st.Kind != KindPrimary {
+			t.Errorf("Kind = %s, want %s", st.Kind, KindPrimary)
+		}
+	})
+
+	t.Run("expired entry purged", func(t *testing.T) {
+		tr := New()
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindPrimary, LimitedUntil: now.Add(1 * time.Second), ObservedAt: now})
+		if _, ok := tr.ActiveFor("a", "r", now.Add(1*time.Minute)); ok {
+			t.Error("ActiveFor on expired entry = ok, want !ok")
+		}
+		// The same pass should have purged it.
+		if got := tr.Active(now); len(got) != 0 {
+			t.Errorf("Active after ActiveFor expiry-purge = %+v, want empty", got)
+		}
+	})
+
+	t.Run("secondary ignored", func(t *testing.T) {
+		tr := New()
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindSecondary, LimitedUntil: now.Add(30 * time.Second), ObservedAt: now})
+		if _, ok := tr.ActiveFor("a", "r", now); ok {
+			t.Error("ActiveFor returned a secondary cooldown; want it ignored")
+		}
+	})
+
+	t.Run("picks latest LimitedUntil across kinds", func(t *testing.T) {
+		tr := New()
+		primaryUntil := now.Add(2 * time.Minute)
+		unknownUntil := now.Add(5 * time.Minute)
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindPrimary, LimitedUntil: primaryUntil, ObservedAt: now})
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindUnknown, LimitedUntil: unknownUntil, ObservedAt: now})
+		st, ok := tr.ActiveFor("a", "r", now)
+		if !ok {
+			t.Fatal("ActiveFor = !ok, want ok")
+		}
+		if !st.LimitedUntil.Equal(unknownUntil) {
+			t.Errorf("LimitedUntil = %s, want latest %s", st.LimitedUntil, unknownUntil)
+		}
+	})
+
+	t.Run("mismatched loop or repo", func(t *testing.T) {
+		tr := New()
+		tr.Note(State{Loop: "a", Repo: "r", Kind: KindPrimary, LimitedUntil: now.Add(5 * time.Minute), ObservedAt: now})
+		if _, ok := tr.ActiveFor("b", "r", now); ok {
+			t.Error("ActiveFor matched wrong loop")
+		}
+		if _, ok := tr.ActiveFor("a", "other", now); ok {
+			t.Error("ActiveFor matched wrong repo")
+		}
+	})
 }

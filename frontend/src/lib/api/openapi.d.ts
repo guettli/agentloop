@@ -600,6 +600,14 @@ export interface components {
              *     when the block has no countdown (e.g. a generic forge error).
              */
             blockedUntil?: string;
+            /**
+             * @description Coarse bucket describing what the issue is waiting on right now.
+             *     Computed server-side (see `internal/webui.ClassifyWait`) so the
+             *     chip on a loop-view row and the filter chip that selects it stay
+             *     consistent. Added by issue #541.
+             * @enum {string}
+             */
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed";
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the
@@ -1190,6 +1198,38 @@ export interface operations {
                 offset?: number;
                 /** @description Maximum number of issues to return. Clamped to `MaxIssuePageSize`. */
                 limit?: number;
+                /**
+                 * @description Case-insensitive substring match against the issue number, title
+                 *     and prompt name. Empty disables the filter. See issue #541.
+                 */
+                q?: string;
+                /**
+                 * @description Restrict the page to issues currently in one of the named wait
+                 *     buckets (see `IssueView.waitState`). Repeat the parameter to
+                 *     allow several buckets. Unknown values are rejected with 400.
+                 */
+                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed")[];
+                /**
+                 * @description Require every named label to be present on the issue (AND-match).
+                 *     Repeat the parameter to require several labels. Labels rely on
+                 *     the forge mirror — issues without mirrored labels never match.
+                 */
+                label?: string[];
+                /**
+                 * @description When set, restrict to issues that do (`true`) or do not (`false`)
+                 *     have at least one of the plan PR or code PR linked.
+                 */
+                hasPR?: boolean;
+                /**
+                 * @description Issue must have a recorded latest run at least this many seconds
+                 *     old. Issues with no run are excluded when this is set.
+                 */
+                ageMinSeconds?: number;
+                /**
+                 * @description Issue must have a recorded latest run no older than this many
+                 *     seconds. Issues with no run are excluded when this is set.
+                 */
+                ageMaxSeconds?: number;
             };
             header?: never;
             path: {
@@ -1200,13 +1240,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Window of issues plus the unbounded total. */
+            /** @description Window of issues plus the matching total. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["IssuesPage"];
+                };
+            };
+            /** @description A filter value was not a recognised enum. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             401: components["responses"]["Unauthorized"];

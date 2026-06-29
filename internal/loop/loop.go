@@ -146,6 +146,16 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityIssues map[int]bool
 
+	// PriorityPRs is the per-tick "this PR is the one that just changed" hint
+	// set the daemon fills from a verified webhook (issue #556). When non-empty
+	// the per-prompt pollPRFeedback / pollCIGates / pollAutoMerge passes
+	// short-circuit to just the listed PRs instead of iterating every issue
+	// carrying the prompt's OutputLabel / CIGateLabel — turning a single
+	// PR-comment delivery into a single PR-feedback fetch, not a full scan.
+	// nil/empty leaves the broad scan behaviour (the periodic safety-net tick).
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	PriorityPRs map[int]bool
+
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
 	// acknowledgeOpenedIssues runs at the very start of Run() and prepends the
@@ -330,6 +340,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// one clear, actionable line — instead of every ensureLabels write
 	// failing forever with a cryptic per-tick error.
 	if err := r.Tracker.CheckRepoWriteAccess(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("preflight", 0, "check repo write access", reset, kind)
+			return nil
+		}
 		if errors.Is(err, tracker.ErrNoWriteAccess) {
 			log.Printf("loop %s: %v", r.Loop.Name, err)
 			return nil
@@ -339,6 +353,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit("preflight", 0, "ensure labels", reset, kind)
+			return nil
+		}
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
@@ -656,6 +674,10 @@ func (r *Runner) resolveMultiLoop(ctx context.Context) error {
 				continue
 			}
 			if err := r.resolveMultiLoopOne(ctx, issue, outputs); err != nil {
+				if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+					r.noteForgeRateLimit("multi-loop", issue.Number, "resolve multi-loop", reset, kind)
+					return nil
+				}
 				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			}
 		}
@@ -916,6 +938,10 @@ func (r *Runner) reconcile(ctx context.Context) error {
 	var errs []error
 	for _, lk := range locks {
 		if err := r.reconcileOne(ctx, lk, byName); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("reconcile", lk.number, "reconcile live lock", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
@@ -1027,6 +1053,10 @@ func (r *Runner) watchdog(ctx context.Context) error {
 	var errs []error
 	for _, lk := range locks {
 		if err := r.watchdogOne(ctx, lk, now); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit("watchdog", lk.number, "watchdog check", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", lk.number, err))
 		}
 	}
@@ -1079,6 +1109,10 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list inprocess issues", reset, kind)
+			return nil
+		}
 		return err
 	}
 	// Process every issue; collect per-issue errors so one stuck issue does not
@@ -1105,6 +1139,10 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 		// with a fresh dispatch under a new Job name — Cleanup deletes the
 		// dead one, not the resumed one.
 		if err := r.finishOneAndCleanup(ctx, p, issue, info); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "finish issue", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 	}
@@ -1392,6 +1430,9 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 			streak)
 		if c := strings.TrimSpace(cause); c != "" {
 			note = note + "\n\nReason:\n" + c
+		}
+		if runDir, ok, _ := st.LatestRunDir(); ok {
+			note += runningCommandNote(runDir)
 		}
 		return true, r.fail(ctx, issue, note)
 	}
@@ -1773,6 +1814,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
 				"The agent has repeatedly timed out (%d/%d); escalating.",
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
+		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
 		return r.fail(ctx, issue, note)
 	}
@@ -2016,6 +2058,37 @@ func (r *Runner) cleanup(n int) {
 	}
 }
 
+// filterByPRHints narrows the per-prompt poll's issue list to the issues
+// whose recorded code PR appears in r.PriorityPRs (issue #556). Returns the
+// input slice unchanged when no PR hints are set — that is the periodic
+// safety-net tick, which scans everything.
+//
+// The recorded mapping comes from per-issue meta (codePRNumberKey, written
+// by recordCodePR each time a poll resolves an open PR for the issue); a
+// missing or unparseable record drops the issue from a hinted tick because
+// without a known PR number there is no way to tell whether it is the one
+// the webhook is about. The next safety-net tick still picks it up.
+func (r *Runner) filterByPRHints(issues []forges.Issue) []forges.Issue {
+	if len(r.PriorityPRs) == 0 {
+		return issues
+	}
+	out := make([]forges.Issue, 0, len(r.PriorityPRs))
+	for _, issue := range issues {
+		v, ok, err := r.store(issue.Number).Get(codePRNumberKey)
+		if err != nil || !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n <= 0 {
+			continue
+		}
+		if r.PriorityPRs[n] {
+			out = append(out, issue)
+		}
+	}
+	return out
+}
+
 // pollCIGates walks every issue in the prompt's CIGateLabel and routes it
 // based on the latest CI conclusion on the open PR.
 func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
@@ -2027,6 +2100,7 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		}
 		return err
 	}
+	issues = r.filterByPRHints(issues)
 	var errs []error
 	for _, issue := range issues {
 		// fail() preserves the CIGateLabel alongside SupervisorLabel.
@@ -2482,6 +2556,7 @@ func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
 	if err != nil {
 		return err
 	}
+	issues = r.filterByPRHints(issues)
 	var errs []error
 	for _, issue := range issues {
 		if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
@@ -2852,7 +2927,13 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 // multiple agent logins can tell at a glance which one produced the output.
 func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
 	body := text
-	if footer := runFooter(r.Acpx); footer != "" {
+	acpxCfg := r.Acpx
+	if runDir, ok, err := r.store(issue.Number).LatestRunDir(); err == nil && ok {
+		if cfg, err := agent.LoadConfig(filepath.Join(runDir, agent.AcpxConfigFile)); err == nil {
+			acpxCfg = cfg
+		}
+	}
+	if footer := runFooter(acpxCfg); footer != "" {
 		body = text + "\n\n" + footer
 	}
 	if !p.UpdateIssueBody {
@@ -2910,6 +2991,62 @@ func crashSignature(cause string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// runningCommandNote names the in-flight command at the moment the run was
+// stopped (mid-flight timeout or crash) — the single most useful fact for
+// triage. Returns "" when no run dir is supplied so callers can append the
+// result unconditionally; when a run dir exists but the agent was not
+// running a tool (it was generating a response), it says so explicitly
+// rather than leaving the supervisor guessing. See issue #559.
+//
+// The command body is fenced and capped (runningCommandMaxLines /
+// runningCommandMaxChars) so a giant heredoc cannot push the comment past
+// the tracker's per-comment length limit.
+func runningCommandNote(runDir string) string {
+	if runDir == "" {
+		return ""
+	}
+	cmd, tool, ok := agent.LastRunningCommand(runDir)
+	if !ok {
+		return "\n\nNo command was running when the run was stopped (the agent was generating a response)."
+	}
+	cmd = truncateRunningCommand(cmd)
+	// Pick a fence longer than any backtick run in the body so a command
+	// that happens to contain "```" cannot terminate the code block early.
+	fence := "```"
+	for strings.Contains(cmd, fence) {
+		fence += "`"
+	}
+	header := "Last command still running when the run was stopped"
+	if tool != "" {
+		header += " (" + tool + ")"
+	}
+	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, cmd, fence)
+}
+
+const (
+	runningCommandMaxLines = 40
+	runningCommandMaxChars = 4 * 1024
+)
+
+// truncateRunningCommand caps a command body to keep the escalation comment
+// inside the tracker's per-comment length limit. Truncation appends a
+// "... (truncated)" marker so the supervisor knows there was more.
+func truncateRunningCommand(s string) string {
+	truncated := false
+	if lines := strings.Split(s, "\n"); len(lines) > runningCommandMaxLines {
+		s = strings.Join(lines[:runningCommandMaxLines], "\n")
+		truncated = true
+	}
+	if len(s) > runningCommandMaxChars {
+		s = s[:runningCommandMaxChars]
+		truncated = true
+	}
+	if truncated {
+		s = strings.TrimRight(s, "\n") + "\n... (truncated)"
+	}
+	return s
+}
+
 // stderrTail reads runDir/StderrFile and returns its tail formatted as a fenced
 // code block, suitable for appending to a failure note so a supervisor can
 // diagnose the crash from the issue alone instead of SSHing to read run files.
@@ -2953,7 +3090,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	inProcess, err := r.Tracker.ListIssuesByLabel(ctx, p.InProcessLabel, false)
 	if err != nil {
 		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
-			r.noteForgeRateLimit(p.Name, 0, "list in-process", reset, kind)
+			r.noteForgeRateLimit(p.Name, 0, "list inprocess issues", reset, kind)
 			r.markIssuesBlocked("rate-limited", fmt.Sprintf("forge rate-limited while listing %s", p.InProcessLabel), reset)
 			return nil
 		}
@@ -2978,7 +3115,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 	inputs, err := r.Tracker.ListIssuesByLabel(ctx, p.InputLabel, p.OpenOnly)
 	if err != nil {
 		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
-			r.noteForgeRateLimit(p.Name, 0, "list inputs", reset, kind)
+			r.noteForgeRateLimit(p.Name, 0, "list input issues", reset, kind)
 			r.markIssuesBlocked("rate-limited", fmt.Sprintf("forge rate-limited while listing %s", p.InputLabel), reset)
 			return nil
 		}
@@ -3072,6 +3209,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		// opens its PR against the parent's branch instead of the configured
 		// base.
 		if err := r.startOne(ctx, p, issue, state.StackParent); err != nil {
+			if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+				r.noteForgeRateLimit(p.Name, issue.Number, "start issue", reset, kind)
+				return nil
+			}
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 		}
 		active++
@@ -3536,7 +3677,9 @@ func (r *Runner) now() time.Time {
 // The OnForgeRateLimit hook is used by tests to assert the rate-limit branch
 // fired without touching log output.
 func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, resetAt time.Time, kind tracker.RateLimitKind) {
-	r.stats.forgeRateLimited++
+	if r.stats != nil {
+		r.stats.forgeRateLimited++
+	}
 	if r.OnForgeRateLimit != nil {
 		r.OnForgeRateLimit(promptName, issue, op, resetAt)
 	}

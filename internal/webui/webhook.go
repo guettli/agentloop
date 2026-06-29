@@ -115,6 +115,14 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		s.cfg.OnWebhookDirty(name, ev, body)
 	}
 
+	// Record a targeted (loop, issue|PR) wake hint so the resulting tick can
+	// short-circuit the per-prompt polls instead of scanning every loop's
+	// issues and PRs (issue #556). The daemon decodes the envelope; webui
+	// stays free of forgemirror.
+	if s.cfg.OnWebhookHint != nil {
+		s.cfg.OnWebhookHint(name, ev, body)
+	}
+
 	// A freshly-opened issue gets a separate "received" ack hint so the next
 	// tick prepends the agentloop:seen block on its body before the rest of
 	// the label-state-machine pass runs (#539). Wired only when the daemon
