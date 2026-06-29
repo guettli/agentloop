@@ -146,6 +146,79 @@ func TestCreateRunRoundTripsTimestamp(t *testing.T) {
 	}
 }
 
+// TestEnsureStubIsIdempotent verifies that the webhook-driven stub recorder
+// writes once and does not overwrite a stub already on disk (#552). A second
+// call with a different title must keep the first record so a re-delivered
+// webhook does not clobber whatever the loop has since adopted.
+func TestEnsureStubIsIdempotent(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	first := Stub{Number: 42, Title: "first", Labels: []string{"loop/plan"}, Source: "webhook", CreatedAt: now}
+	if err := s.EnsureStub(first); err != nil {
+		t.Fatalf("EnsureStub first: %v", err)
+	}
+	second := Stub{Number: 42, Title: "second-should-be-ignored", Source: "webhook", CreatedAt: now.Add(time.Minute)}
+	if err := s.EnsureStub(second); err != nil {
+		t.Fatalf("EnsureStub second: %v", err)
+	}
+	got, ok, err := s.ReadStub()
+	if err != nil || !ok {
+		t.Fatalf("ReadStub = (_, %v, %v)", ok, err)
+	}
+	if got.Title != "first" {
+		t.Errorf("title = %q, want %q (idempotent EnsureStub must not overwrite)", got.Title, "first")
+	}
+	if len(got.Labels) != 1 || got.Labels[0] != "loop/plan" {
+		t.Errorf("labels = %v, want [loop/plan]", got.Labels)
+	}
+}
+
+func TestReadStubMissing(t *testing.T) {
+	s := newStore(t)
+	if _, ok, err := s.ReadStub(); err != nil || ok {
+		t.Fatalf("ReadStub on empty store = (_, %v, %v)", ok, err)
+	}
+}
+
+// TestBlockedRoundTripAndClear verifies the per-issue blocked.json round-trips
+// the reason and clears cleanly so a loop that drops out of rate-limit can
+// remove the badge without first checking whether one was set.
+func TestBlockedRoundTripAndClear(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
+	b := Blocked{Reason: "rate-limited", Detail: "primary", Until: now.Add(10 * time.Minute), ObservedAt: now}
+	if err := s.WriteBlocked(b); err != nil {
+		t.Fatalf("WriteBlocked: %v", err)
+	}
+	got, ok, err := s.ReadBlocked()
+	if err != nil || !ok {
+		t.Fatalf("ReadBlocked = (_, %v, %v)", ok, err)
+	}
+	if got.Reason != "rate-limited" || got.Detail != "primary" || !got.Until.Equal(b.Until) {
+		t.Errorf("round-trip = %+v, want %+v", got, b)
+	}
+	// Overwriting works.
+	b2 := Blocked{Reason: "forge-error", ObservedAt: now.Add(time.Minute)}
+	if err := s.WriteBlocked(b2); err != nil {
+		t.Fatalf("WriteBlocked overwrite: %v", err)
+	}
+	got, _, _ = s.ReadBlocked()
+	if got.Reason != "forge-error" {
+		t.Errorf("after overwrite reason = %q, want forge-error", got.Reason)
+	}
+	// Clear removes it.
+	if err := s.ClearBlocked(); err != nil {
+		t.Fatalf("ClearBlocked: %v", err)
+	}
+	if _, ok, _ := s.ReadBlocked(); ok {
+		t.Fatal("Blocked should be gone after ClearBlocked")
+	}
+	// Clearing twice is fine.
+	if err := s.ClearBlocked(); err != nil {
+		t.Fatalf("ClearBlocked twice: %v", err)
+	}
+}
+
 func TestPruneRunsKeepsWindowAndLatest(t *testing.T) {
 	s := newStore(t)
 	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
