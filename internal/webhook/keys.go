@@ -469,6 +469,7 @@ func ciHint(sha, branch string, resolve PRResolver) (Hint, bool) {
 	}
 	return Hint{PR: n}, true
 }
+
 // IssueOpenedNumber returns the freshly-opened issue's number when ev
 // describes an issues/opened (or GitLab "issue"/"open") webhook delivery, so
 // the caller can immediately acknowledge receipt on the issue body (#539).

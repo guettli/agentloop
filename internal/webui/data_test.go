@@ -602,7 +602,7 @@ func TestEnsureIssueStubCreatesPendingRow(t *testing.T) {
 	if err := d.EnsureIssueStub("demo", 99, "fresh ticket", []string{"loop/plan"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
 	}
-	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
 	if err != nil {
 		t.Fatalf("IssuesWindow: %v", err)
 	}
@@ -637,7 +637,7 @@ func TestEnsureIssueStubSkipsIssueWithoutInputLabel(t *testing.T) {
 	if err := d.EnsureIssueStub("demo", 17, "unrelated", []string{"question"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
 	}
-	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
 	if err != nil {
 		t.Fatalf("IssuesWindow: %v", err)
 	}
@@ -666,7 +666,7 @@ func TestEnsureIssueStubDoesNotOverwriteAdoptedIssue(t *testing.T) {
 	if err := d.EnsureIssueStub("demo", 5, "stale-replay", []string{"loop/plan"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
 	}
-	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
 	if err != nil {
 		t.Fatalf("IssuesWindow: %v", err)
 	}
@@ -706,7 +706,7 @@ func TestReadIssueSurfacesBlocked(t *testing.T) {
 	}
 
 	d := NewData(loopDir, dataDir)
-	issues, _, err := d.IssuesWindow("demo", 0, 50, now)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
 	if err != nil {
 		t.Fatalf("IssuesWindow: %v", err)
 	}
