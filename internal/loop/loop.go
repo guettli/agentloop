@@ -3589,13 +3589,16 @@ func conflictFixBody(pr *tracker.PR, base string) string {
 // a transient quota event. See issue #126.
 func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
 	if t, ok := agent.RateLimitReset(res.ErrorMessage, now); ok {
+		if maxUntil := now.Add(30 * time.Minute); t.After(maxUntil) {
+			t = maxUntil
+		}
 		return t, true
 	}
 	if res.ErrorKind == "rate_limit" {
 		// Explicit classification but no parseable reset time: fall back to
-		// a conservative one-hour wait so the loop still pauses instead of
+		// a conservative 30-minute wait so the loop still pauses instead of
 		// escalating.
-		return now.Add(time.Hour), true
+		return now.Add(30 * time.Minute), true
 	}
 	return time.Time{}, false
 }
