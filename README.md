@@ -249,13 +249,24 @@ deep-dive section and only cross-referenced here.
   <name>` against an existing session transparently resumes it via
   `session/resume` or `session/load`. This is how a mid-run crash recovers
   without losing context.
-- **Issue ↔ session relationship** — one issue has exactly one session for
-  its lifetime. The session name is `agentloop-<repo>-issue-<NNNN>`, stable
-  per issue and unique per (repo, issue). A re-trigger of the same issue,
-  a CI-fix relaunch, and a crash-recovery restart all reuse this one session
-  so the agent keeps its prior context. The session is reset only when an
-  operator deletes it explicitly; cleanup of the clone directory does not
-  touch it.
+- **Issue ↔ session relationship** — one issue has exactly one *active* session
+  at a time. The session name is `agentloop-<repo>-issue-<NNNN>` (with a `-gN`
+  suffix once the session generation has been bumped, see below), stable per
+  issue and unique per (repo, issue). A re-trigger of the same issue, a CI-fix
+  relaunch, and a crash-recovery restart all reuse this one session so the
+  agent keeps its prior context. Cleanup of the clone directory does not touch
+  it.
+- **Session generation / fresh restart** — a *manual restart* (a human clears
+  the `NeedSupervisor` label) bumps the per-issue session generation, which
+  changes the session name and so starts a brand-new acpx session instead of
+  resuming the old one. This is the escape hatch for an unrecoverable session:
+  an escalation often happens precisely because resuming the existing session
+  keeps failing (e.g. acpx reports `agent needs reconnect`, where the persisted
+  session's agent process is gone and every resume of the stable name hits the
+  same wall). Because the name is otherwise deterministic, a plain re-dispatch
+  would resume the same broken session forever — the generation bump is what
+  makes a manual restart genuinely fresh. An operator can also reset a session
+  by deleting it explicitly.
 - **Run** — one launched agent process for one issue. Recorded under
   `NNNN.meta/run-XXXX/` (XXXX is the start time). Each run writes its
   `output.json` (the acpx JSON-RPC stream) and a stderr file; the result is
