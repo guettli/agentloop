@@ -303,6 +303,85 @@ func TestWebhookCallsOnIssueOpenedForOpenedAction(t *testing.T) {
 	}
 }
 
+// TestWebhookCreatesStubForNewIssueWithInputLabel verifies that a verified
+// "issues.opened" delivery carrying one of the loop's configured input labels
+// causes the webhook layer to write a NNNN.meta/stub.json record (#552). This
+// is the visibility fix the issue asks for: a freshly-opened ticket appears
+// in the loop view immediately, even when the forge API is rate-limited and
+// the regular ListIssuesByLabel discovery path cannot run.
+func TestWebhookCreatesStubForNewIssueWithInputLabel(t *testing.T) {
+	s, _, loopDir := newTestServerForWebhook(t, true)
+	dataDir := s.cfg.Data.DataDir
+	body := []byte(`{
+		"action":"opened",
+		"issue":{"number":1729,"title":"hello","labels":[{"name":"loop/plan"}]},
+		"repository":{"full_name":"guettli/agentloop"}
+	}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "issues")
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	stub := filepath.Join(dataDir, "demo", "issues", "1729.meta", "stub.json")
+	if _, err := os.Stat(stub); err != nil {
+		t.Fatalf("stub.json should exist after issues.opened: %v", err)
+	}
+	_ = loopDir
+}
+
+// TestWebhookSkipsStubWhenIssueLacksInputLabel guards against the meta dir
+// filling up with unrelated activity in the repo: an issue carrying no
+// configured input label is ignored (#552).
+func TestWebhookSkipsStubWhenIssueLacksInputLabel(t *testing.T) {
+	s, _, _ := newTestServerForWebhook(t, true)
+	dataDir := s.cfg.Data.DataDir
+	body := []byte(`{
+		"action":"opened",
+		"issue":{"number":17,"title":"unrelated","labels":[{"name":"question"}]},
+		"repository":{"full_name":"guettli/agentloop"}
+	}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "issues")
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	stub := filepath.Join(dataDir, "demo", "issues", "17.meta", "stub.json")
+	if _, err := os.Stat(stub); !os.IsNotExist(err) {
+		t.Fatalf("stub.json must not be created without an input label: stat err = %v", err)
+	}
+}
+
+// TestWebhookStubCreatedOnLabeled covers the case the reporter ran into: an
+// issue created without a label, then labelled `loop/plan`. The labeled
+// delivery should trigger the stub even when the opened delivery did not.
+func TestWebhookStubCreatedOnLabeled(t *testing.T) {
+	s, _, _ := newTestServerForWebhook(t, true)
+	dataDir := s.cfg.Data.DataDir
+	body := []byte(`{
+		"action":"labeled",
+		"issue":{"number":42,"title":"after-label","labels":[{"name":"loop/plan"}]},
+		"repository":{"full_name":"guettli/agentloop"}
+	}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "issues")
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	stub := filepath.Join(dataDir, "demo", "issues", "42.meta", "stub.json")
+	if _, err := os.Stat(stub); err != nil {
+		t.Fatalf("stub.json should exist after issues.labeled: %v", err)
+	}
+}
+
 func TestWebhookAcceptsEventWithoutRepoField(t *testing.T) {
 	s, calls, _ := newTestServerForWebhook(t, true)
 	body := []byte(`{"action":"opened"}`)

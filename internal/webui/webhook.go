@@ -134,6 +134,20 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Make the issue visible in the loop view immediately, before the next
+	// tick has a chance to discover it via ListIssuesByLabel (#552). The
+	// webhook payload carries everything the UI row needs (number, title,
+	// labels), so the stub lets a freshly-opened ticket appear even when the
+	// forge API is rate-limited and the regular discovery path cannot run.
+	// EnsureStub is idempotent and never overwrites live state, so a
+	// re-delivered webhook does not clobber a tick that has since adopted
+	// the issue.
+	if info, ok := webhook.IssueWebhook(ev, body); ok {
+		if err := s.cfg.Data.EnsureIssueStub(name, info.Number, info.Title, info.Labels, s.now()); err != nil {
+			log.Printf("webui: ensure issue stub loop=%s issue=%d: %v", name, info.Number, err)
+		}
+	}
+
 	s.cfg.OnWebhook(name)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = fmt.Fprintln(w, "tick queued")

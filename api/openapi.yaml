@@ -1014,6 +1014,9 @@ components:
         - labels
         - body
         - title
+        - stub
+        - blockedReason
+        - blockedDetail
         - waitState
       properties:
         number:
@@ -1088,6 +1091,31 @@ components:
           description: |
             The issue's current body markdown (the plan lives here). Empty when
             no forge mirror is available.
+        stub:
+          type: boolean
+          description: |
+            True when this row was first written by the webhook layer before
+            any tick adopted the issue (no agent.lock, no runs, no prompt).
+            The SPA renders these as "pending" so a freshly-opened ticket is
+            visible even while the forge API is rate-limited (#552).
+        blockedReason:
+          type: string
+          description: |
+            Short kind of the per-issue block currently preventing progress
+            (e.g. `rate-limited`), or empty when the loop is not holding the
+            issue back. Sourced from `blocked.json` written by the loop runner
+            when a tick cannot start an agent for the issue (#552).
+        blockedDetail:
+          type: string
+          description: |
+            Human-readable elaboration of `blockedReason` (e.g. the failing
+            forge operation), shown in the row's tooltip alongside the badge.
+        blockedUntil:
+          type: string
+          format: date-time
+          description: |
+            Wall-clock time the block is expected to lift, when known. Omitted
+            when the block has no countdown (e.g. a generic forge error).
         waitState:
           type: string
           enum: [running, stale, ci, human, agent, failed]

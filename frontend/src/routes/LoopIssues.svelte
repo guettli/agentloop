@@ -219,12 +219,11 @@
     return Array.from(seen).sort();
   });
 
-  function statusOf(iv: IssueView): { label: string; cls: string } {
-    // Mirrors the server-side ClassifyWait buckets (see
-    // internal/webui/filter.go) so the chip on the row and the filter chip
-    // that selects it always agree. waitState is the authoritative input —
-    // the hasLock / result branches stay as a defensive fallback for stale
-    // clients that don't carry the field yet.
+  function statusOf(iv: IssueView): { label: string; cls: string; detail?: string } {
+    if (iv.blockedReason) {
+      return { label: iv.blockedReason, cls: "amber", detail: iv.blockedDetail };
+    }
+    if (iv.stub) return { label: "pending", cls: "amber" };
     switch (iv.waitState) {
       case "running":
         return { label: "running", cls: "accent" };
@@ -397,7 +396,14 @@
             </div>
             {#if preview}<div class="preview muted">{preview}</div>{/if}
           </td>
-          <td><span class="badge {st.cls}">{st.label}</span></td>
+          <td>
+            <span class="badge {st.cls}" title={st.detail || ""}>{st.label}</span>
+            {#if iv.blockedUntil}
+              <span class="muted countdown" title="Block expected to lift at {new Date(iv.blockedUntil).toLocaleString()}">
+                {formatCountdown(iv.blockedUntil, now)}
+              </span>
+            {/if}
+          </td>
           <td class="muted">
             {iv.hasLatestRun ? new Date(iv.latestRunStart).toLocaleString() : "—"}
           </td>
@@ -435,6 +441,11 @@
   .preview {
     margin-top: 0.25rem;
     font-size: 0.9em;
+  }
+  .countdown {
+    font-variant-numeric: tabular-nums;
+    margin-left: 0.4rem;
+    font-size: 0.85em;
   }
   .loop-rate-limit {
     background: #fff7e0;

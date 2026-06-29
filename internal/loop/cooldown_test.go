@@ -19,27 +19,27 @@ import (
 func TestRateLimitWait(t *testing.T) {
 	now := time.Date(2026, 6, 7, 5, 0, 0, 0, time.UTC)
 
-	t.Run("message text alone (errorKind empty)", func(t *testing.T) {
+	t.Run("message text alone (errorKind empty) is capped at 30m", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 9am (UTC)"}
 		got, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true (message text alone must trigger detection)")
 		}
-		want := time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC)
+		want := now.Add(30 * time.Minute)
 		if !got.Equal(want) {
 			t.Errorf("until = %v, want %v", got, want)
 		}
 	})
 
-	t.Run("errorKind without parseable text falls back to one hour", func(t *testing.T) {
+	t.Run("errorKind without parseable text falls back to 30 minutes", func(t *testing.T) {
 		res := agent.Result{ErrorKind: "rate_limit", ErrorMessage: "Internal error"}
 		got, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true")
 		}
-		want := now.Add(time.Hour)
+		want := now.Add(30 * time.Minute)
 		if !got.Equal(want) {
-			t.Errorf("until = %v, want %v (one-hour fallback)", got, want)
+			t.Errorf("until = %v, want %v (30-minute fallback)", got, want)
 		}
 	})
 
@@ -50,7 +50,7 @@ func TestRateLimitWait(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit kind plus parseable text uses the parsed time", func(t *testing.T) {
+	t.Run("explicit kind plus parseable text is capped at 30m", func(t *testing.T) {
 		res := agent.Result{
 			ErrorKind:    "rate_limit",
 			ErrorMessage: "Internal error: You've hit your limit · resets 9:30pm (UTC)",
@@ -59,7 +59,19 @@ func TestRateLimitWait(t *testing.T) {
 		if !ok {
 			t.Fatal("ok = false")
 		}
-		want := time.Date(2026, 6, 7, 21, 30, 0, 0, time.UTC)
+		want := now.Add(30 * time.Minute)
+		if !got.Equal(want) {
+			t.Errorf("until = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("parsed reset time less than 30 minutes is preserved", func(t *testing.T) {
+		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 5:15am (UTC)"}
+		got, ok := rateLimitWait(res, now)
+		if !ok {
+			t.Fatal("ok = false")
+		}
+		want := time.Date(2026, 6, 7, 5, 15, 0, 0, time.UTC)
 		if !got.Equal(want) {
 			t.Errorf("until = %v, want %v", got, want)
 		}
