@@ -15,6 +15,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1212,9 +1213,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.cleanup(issue.Number)
+			errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
+			uiLink := fmt.Sprintf("%s/#/issues/%s/%d", uiLinkBaseURL, r.Loop.Name, issue.Number)
 			note := fmt.Sprintf(
-				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s)",
-				until.Format(time.RFC3339), res.ErrorMessage)
+				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s) See [AgentLoop UI](%s) for account details.",
+				until.Format(time.RFC3339), errMsg, uiLink)
 			if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 				return err
 			}
@@ -3578,6 +3581,14 @@ func conflictFixBody(pr *tracker.PR, base string) string {
 			"Exit when the push has landed.",
 		pr.HTMLURL, pr.Head, base)
 }
+
+// rateLimitAccountRE matches the " (account: <email>)" suffix that
+// ParseResult appends to a rate_limit ErrorMessage (see
+// internal/agent/result.go). The account email identifies the operator's
+// Claude account and must not appear in public issue comments — finishOne
+// strips it before posting the cooldown notification and links to the
+// AgentLoop UI for the operator-visible details instead. See issue #574.
+var rateLimitAccountRE = regexp.MustCompile(`\s*\(account: [^)]+\)`)
 
 // rateLimitWait classifies a failed agent result as an Anthropic quota error
 // and returns when the quota is expected to reset. It accepts both signals
