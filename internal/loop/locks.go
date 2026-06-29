@@ -22,6 +22,26 @@ const promptKey = "prompt"
 // a restart, since there is no session to resume.
 const sessionKey = "session"
 
+// sessionGenKey is the per-issue meta key holding a monotonic "session
+// generation" counter that is appended to the acpx session name (see
+// sessionName). Bumping it abandons the issue's previous, possibly
+// unrecoverable, acpx session and forces the next start()/resume to create a
+// brand-new one instead of resuming the old record.
+//
+// A manual restart (adoptManualRestart, after a human clears NeedSupervisor)
+// bumps it: the run escalated precisely because resuming the existing session
+// kept failing — the classic case is acpx reporting "agent needs reconnect",
+// where the persisted session's agent process is gone and every resume of that
+// stable session name hits the same wall (issue #36). Because the session name
+// is otherwise deterministic, a plain re-dispatch would resume the same broken
+// session forever; the generation bump is what makes "fresh run" actually fresh.
+//
+// Generation 0 (the default for a missing key) maps to the historical
+// un-suffixed name, so existing sessions keep resuming unchanged. Intentionally
+// NOT reset by cleanup: the bumped name must survive the cleanup() that fail()
+// performs and stick for all subsequent runs of the issue.
+const sessionGenKey = "session-generation"
+
 // restartsKey is the per-issue meta key counting how many times the crashed
 // acpx process has been relaunched against the same session. Reset by
 // cleanup on terminal transitions.

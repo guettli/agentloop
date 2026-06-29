@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -137,6 +138,21 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 	if !pending {
 		return nil
 	}
+	// Abandon the previous acpx session by bumping the session generation. The
+	// escalation that led here happened because resuming the existing session
+	// kept failing (e.g. acpx "agent needs reconnect", issue #36); since the
+	// session name is otherwise deterministic, a plain re-dispatch would resume
+	// that same broken session forever. Bumping the generation makes
+	// sessionName resolve to a brand-new session on the next start(), so the
+	// manual restart is genuinely fresh. cleanup() does not reset this counter,
+	// so the new name sticks for all subsequent runs of the issue.
+	gen, err := readCounter(st, sessionGenKey)
+	if err != nil {
+		return err
+	}
+	if err := st.Set(sessionGenKey, strconv.Itoa(gen+1)); err != nil {
+		return err
+	}
 	// Restore the matching InputLabel and drop the InProcessLabel: this is
 	// the same shape as handleInfraFailure's re-route to InputLabel, so
 	// start() picks it up on the next tick (its OpenOnly + concurrency
@@ -150,7 +166,8 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 		return err
 	}
 	note := fmt.Sprintf(
-		"agentloop: `NeedSupervisor` was cleared; restoring `%s` so a fresh agent run is dispatched on the next tick.",
+		"agentloop: `NeedSupervisor` was cleared; restoring `%s` so a fresh agent run is dispatched on the next tick. "+
+			"A brand-new acpx session is started (the previous one is abandoned), so a stuck session is not resumed again.",
 		p.InputLabel)
 	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 		return err

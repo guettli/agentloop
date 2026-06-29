@@ -5340,6 +5340,51 @@ func TestRunManualRestartRoutesBackToInputLabel(t *testing.T) {
 	}
 }
 
+// TestRunManualRestartBumpsSessionGeneration: a manual restart must abandon the
+// previous acpx session so an unrecoverable session (e.g. acpx "agent needs
+// reconnect", issue #36) is not resumed again. The session name is otherwise
+// deterministic, so the pass bumps the per-issue session generation, which
+// changes the name sessionName resolves to on the next start().
+func TestRunManualRestartBumpsSessionGeneration(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	if err := r.store(1).Set(manualRestartPendingKey, "2026-05-30T11:59:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	before := r.sessionName(1)
+
+	if err := r.adoptManualRestart(context.Background()); err != nil {
+		t.Fatalf("adoptManualRestart: %v", err)
+	}
+
+	gen, err := readCounter(r.store(1), sessionGenKey)
+	if err != nil {
+		t.Fatalf("read session generation: %v", err)
+	}
+	if gen != 1 {
+		t.Fatalf("manual restart must bump the session generation to 1, got %d", gen)
+	}
+	after := r.sessionName(1)
+	if after == before {
+		t.Fatalf("manual restart must change the session name so a fresh acpx session is started; still %q", after)
+	}
+	if want := before + "-g1"; after != want {
+		t.Fatalf("session name = %q, want %q", after, want)
+	}
+
+	// cleanup() must NOT reset the generation: the bumped name has to survive
+	// the cleanup() that the next fail() performs and stick for later runs.
+	r.cleanup(1)
+	if gen2, _ := readCounter(r.store(1), sessionGenKey); gen2 != 1 {
+		t.Fatalf("cleanup must preserve the session generation, got %d", gen2)
+	}
+	if r.sessionName(1) != before+"-g1" {
+		t.Fatalf("session name must stay generation-suffixed after cleanup; got %q", r.sessionName(1))
+	}
+}
+
 // TestRunManualRestartIgnoresIssueWithoutPendingMarker: an issue carrying an
 // InProcessLabel but with no manualRestartPendingKey must be left alone —
 // it is an in-flight run whose state finish()/reconcile/watchdog owns.
