@@ -3472,8 +3472,27 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 // sessionName is the stable acpx session name for an issue. It is unique per
 // repo+issue (so two issues never share a session) and stable across restarts
 // (so a relaunch resumes the same conversation rather than starting fresh).
+//
+// The name carries the issue's session generation (sessionGenKey) as a "-gN"
+// suffix when N > 0. Bumping the generation deliberately changes the name so
+// the next start()/resume creates a brand-new acpx session instead of resuming
+// the previous one — the escape hatch for an unrecoverable session (e.g. acpx
+// "agent needs reconnect", issue #36). Generation 0 keeps the historical
+// un-suffixed name so existing sessions resume unchanged.
 func (r *Runner) sessionName(n int) string {
-	return fmt.Sprintf("agentloop-%s-issue-%d", r.Loop.Name, n)
+	base := fmt.Sprintf("agentloop-%s-issue-%d", r.Loop.Name, n)
+	gen, err := readCounter(r.store(n), sessionGenKey)
+	if err != nil {
+		// A meta read failure is unexpected; fall back to the base name so the
+		// issue still gets a usable (if possibly stale) session rather than no
+		// session at all. The error is logged so the anomaly is observable.
+		log.Printf("issue %d: read session generation: %v", n, err)
+		gen = 0
+	}
+	if gen <= 0 {
+		return base
+	}
+	return fmt.Sprintf("%s-g%d", base, gen)
 }
 
 // watchStartup watches a freshly started agent for CrashWatch. If the agent
