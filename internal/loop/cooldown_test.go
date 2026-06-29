@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/lock"
 )
 
 // TestRateLimitWait covers the rate-limit classifier used in finishOne. It
@@ -166,6 +167,68 @@ func TestStartCommentsOnCooldownSkip(t *testing.T) {
 	}
 	if !strings.Contains(f.comments[1][1], fresh.Format(time.RFC3339)) {
 		t.Errorf("fresh-cooldown comment does not name the new resume time: %q", f.comments[1][1])
+	}
+}
+
+// TestRateLimitCommentOmitsAccountEmail is the issue #574 regression test:
+// when ParseResult tags a rate_limit ErrorMessage with the operator's Claude
+// account email (" (account: <email>)"), finishOne must strip that suffix
+// before posting the cooldown comment and link to the AgentLoop UI for the
+// operator-visible details instead — the account email is internal and must
+// not leak into the public issue comment.
+func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+
+	tmp, err := os.MkdirTemp("", "agentloop-test-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	_ = os.Setenv("HOME", tmp)
+
+	const email = "tilldu@googlemail.com"
+	mockConfig := `{"oauthAccount":{"emailAddress":"` + email + `"}}`
+	if err := os.WriteFile(filepath.Join(tmp, ".claude.json"), []byte(mockConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// errorKind=rate_limit triggers ParseResult's account-suffix injection.
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You're out of extra usage · resets 1pm (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one cooldown comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if strings.Contains(c, email) {
+		t.Errorf("cooldown comment must not contain the account email: %q", c)
+	}
+	if strings.Contains(c, "account:") {
+		t.Errorf("cooldown comment must not contain the \"account:\" suffix: %q", c)
+	}
+	wantLink := "https://agentloop.thomas-guettler.de/#/issues/r/1"
+	if !strings.Contains(c, wantLink) {
+		t.Errorf("cooldown comment must link to the AgentLoop UI (%s): %q", wantLink, c)
+	}
+	if !strings.Contains(c, "AgentLoop UI") {
+		t.Errorf("cooldown comment must name the AgentLoop UI: %q", c)
 	}
 }
 
