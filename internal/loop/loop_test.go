@@ -2971,26 +2971,41 @@ func TestCIGateFailEscalatesAtCap(t *testing.T) {
 	}
 }
 
-// TestCIGateFailWithoutSessionEscalates: a CI-pending issue with no
-// sessionKey (legacy state) cannot be relaunched, so a CI failure escalates.
-func TestCIGateFailWithoutSessionEscalates(t *testing.T) {
+// TestCIGateFailWithoutSessionRelaunches: a CI-pending issue with no stored
+// sessionKey (e.g. reached the CI-gate via adoption or a manual relabel
+// rather than via holdForCI) is still relaunched, because the acpx session
+// name is deterministic. The relaunch re-records sessionKey for downstream
+// code paths (issue #578).
+func TestCIGateFailWithoutSessionRelaunches(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
-	r := newRunner(t, f, "")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	// No sessionKey set.
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
-		t.Fatalf("CI failure without session should escalate: %v", got)
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-in-process") || contains(got, SupervisorLabel) {
+		t.Fatalf("CI failure without stored session should relaunch, not escalate: %v", got)
 	}
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "no acpx session") {
-		t.Fatalf("expected a no-session escalation comment, got %v", f.comments[1])
+	if v, ok, _ := r.store(1).Get(ciFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("ciFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Fatal("lock should be written for the relaunched agent")
+	}
+	want := r.sessionName(1)
+	if v, ok, _ := r.store(1).Get(sessionKey); !ok || v != want {
+		t.Fatalf("sessionKey = (%q, %v), want (%q, true)", v, ok, want)
 	}
 }
 
