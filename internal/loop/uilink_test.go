@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/config"
 )
 
 // TestRenderUILinkSection asserts the formatted markdown matches the
@@ -13,6 +15,50 @@ func TestRenderUILinkSection(t *testing.T) {
 	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/repo-name/42)"
 	if got != want {
 		t.Errorf("renderUILinkSection = %q, want %q", got, want)
+	}
+}
+
+// TestRenderRunUILink asserts the per-run deep-link format (issue #587):
+// /#/issues/{loop}/{number}/runs/{run}.
+func TestRenderRunUILink(t *testing.T) {
+	got := renderRunUILink("old run", "r", 7, "run-20260101T000000.000000000Z")
+	want := "[old run](https://agentloop.thomas-guettler.de/#/issues/r/7/runs/run-20260101T000000.000000000Z)"
+	if got != want {
+		t.Errorf("renderRunUILink = %q, want %q", got, want)
+	}
+}
+
+// TestAppendRunLinks covers the three shapes of the resume-comment footer
+// (issue #587): both an old and a new run, only a new run (no prior run), and
+// the no-op when there is no new run name at all.
+func TestAppendRunLinks(t *testing.T) {
+	r := &Runner{Loop: &config.Loop{Name: "r"}}
+	const prev = "run-20260101T000000.000000000Z"
+	const curr = "run-20260101T010000.000000000Z"
+
+	both := r.appendRunLinks("resuming.", prev, curr, 7)
+	if !strings.Contains(both, "resuming.") {
+		t.Errorf("note text should be preserved, got %q", both)
+	}
+	if !strings.Contains(both, "/runs/"+prev+")") || !strings.Contains(both, "[old run]") {
+		t.Errorf("expected an old-run link, got %q", both)
+	}
+	if !strings.Contains(both, "/runs/"+curr+")") || !strings.Contains(both, "[new run]") {
+		t.Errorf("expected a new-run link, got %q", both)
+	}
+
+	// No prior run: only the new-run link, no "old run" bullet.
+	first := r.appendRunLinks("resuming.", "", curr, 7)
+	if strings.Contains(first, "[old run]") {
+		t.Errorf("first attempt must not carry an old-run link, got %q", first)
+	}
+	if !strings.Contains(first, "[new run]") {
+		t.Errorf("expected a new-run link on the first attempt, got %q", first)
+	}
+
+	// No new run name → note returned unchanged.
+	if got := r.appendRunLinks("resuming.", prev, "", 7); got != "resuming." {
+		t.Errorf("empty currName must leave the note unchanged, got %q", got)
 	}
 }
 

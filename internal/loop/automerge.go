@@ -462,10 +462,12 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	// handle it — so a sync failure does NOT short-circuit to NeedSupervisor.
 	_ = r.syncBranch(ctx, r.cloneDir(n))
 
+	prevRun := latestRunName(st)
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return err
 	}
+	currRun := filepath.Base(runDir)
 	promptPath, err := writeRunPrompt(runDir, spec.body, issue)
 	if err != nil {
 		return err
@@ -514,6 +516,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 		spec.statBumpRelaunched()
 	}
 	note := fmt.Sprintf("%s (attempt %d/%d).", spec.noteTemplate, next, spec.budget)
+	note = r.appendRunLinks(note, prevRun, currRun, n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}

@@ -1369,6 +1369,21 @@ func TestRunRestartsCrashedAgent(t *testing.T) {
 		!strings.Contains(f.comments[1][0], "no result was produced") {
 		t.Fatalf("restart comment must include the failure reason, got %q", f.comments[1][0])
 	}
+	// The restart comment carries deep-links to both the run that crashed and
+	// the fresh run agentloop launched to recover (issue #587).
+	prevRun := filepath.Base(runDir)
+	if !strings.Contains(f.comments[1][0], "[old run]") ||
+		!strings.Contains(f.comments[1][0], "/runs/"+prevRun+")") {
+		t.Fatalf("restart comment must link the crashed run %q, got %q", prevRun, f.comments[1][0])
+	}
+	newRun, ok, _ := r.store(1).LatestRunDir()
+	if !ok {
+		t.Fatal("expected a fresh run dir after restart")
+	}
+	if !strings.Contains(f.comments[1][0], "[new run]") ||
+		!strings.Contains(f.comments[1][0], "/runs/"+filepath.Base(newRun)+")") {
+		t.Fatalf("restart comment must link the fresh run %q, got %q", filepath.Base(newRun), f.comments[1][0])
+	}
 }
 
 // TestRunCrashedWithoutSessionFails: a legacy lock (no session meta) cannot
