@@ -356,9 +356,13 @@ func liveLockInfo(t *testing.T) *lock.Info {
 }
 
 // stopReasonResult builds the minimal ACP JSON-RPC stream that ParseResult
-// treats as a successful run.
+// treats as a successful run: a terminal result with the given stopReason plus
+// the evidence of real work ParseResult now requires — an assistant message
+// and a non-zero output-token count (issue #590). A bare stopReason with no
+// message and 0 tokens is a hollow run and would classify as a failure.
 func stopReasonResult(reason string) string {
-	return `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"` + reason + `"}}` + "\n"
+	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"result":{"stopReason":"` + reason + `","usage":{"inputTokens":12,"outputTokens":8}}}` + "\n"
 }
 
 // writeRunStatsFile is a tiny test helper that writes the same on-disk

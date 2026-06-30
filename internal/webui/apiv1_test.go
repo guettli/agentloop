@@ -1048,7 +1048,12 @@ func writeAPITestIssue(t *testing.T, dataDir, loopName string, n int, prompt str
 	if err != nil {
 		t.Fatal(err)
 	}
-	output := `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}` + "\n"
+	// A genuine successful run: an assistant message plus a non-zero
+	// output-token count, the evidence ParseResult now requires before it
+	// reports Success (issue #590). A bare end_turn with no message and 0
+	// tokens would classify as a hollow failure.
+	output := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":8}}}` + "\n"
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(output), 0o644); err != nil {
 		t.Fatal(err)
 	}
