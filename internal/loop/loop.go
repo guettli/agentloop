@@ -3078,6 +3078,14 @@ func failNote(res agent.Result) string {
 	if res.ErrorMessage != "" {
 		return fmt.Sprintf("agentloop: the agent run failed: %s", res.ErrorMessage)
 	}
+	// Hollow terminal result: a clean stopReason but no assistant message and
+	// 0 output tokens (issue #590). Spell this out instead of the generic
+	// "ended without success (stopReason: end_turn)" line, which reads as if
+	// the run succeeded — the empty end_turn is exactly what confused the
+	// supervisor on #587.
+	if res.StopReason != "" && res.Text == "" && res.OutputTokens == 0 {
+		return fmt.Sprintf("agentloop: the agent run produced no output — it reported stopReason %q but emitted no message and consumed 0 output tokens, so it is treated as a failed run.", res.StopReason)
+	}
 	if res.StopReason != "" {
 		return fmt.Sprintf("agentloop: the agent run ended without success (stopReason: %s).\n\n%s", res.StopReason, res.Text)
 	}

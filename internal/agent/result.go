@@ -192,7 +192,14 @@ func ParseResult(data []byte) Result {
 		res.Route = res.Text[m[2]:m[3]]
 		res.Text = strings.TrimRight(res.Text[:m[0]], " \t\r\n")
 	}
-	res.Success = sawResult && res.ErrorMessage == ""
+	// A terminal result alone is not enough: an agent (or a wrapper such as the
+	// retired agy) can return a clean end_turn that carries no assistant message
+	// and consumes 0 output tokens — a hollow run that did no real work. Counting
+	// it as success advanced the label and published an empty managed block
+	// (issue #590). Require some evidence the agent actually produced output:
+	// a non-empty final message, or a non-zero output-token count (acpx reports
+	// usage on the prompt result, so a genuine run always trips one of these).
+	res.Success = sawResult && res.ErrorMessage == "" && (res.Text != "" || res.OutputTokens > 0)
 	// "Crashed" = some JSON was produced but the stream never reached a
 	// terminal state (no stopReason, no error). An empty stream (no JSON at
 	// all) is not Crashed: the agent never started, so there is no session to

@@ -308,18 +308,58 @@ func TestParseResultAgyTaskUpdateDropped(t *testing.T) {
 // TestParseResultAgyTaskUpdateOnly covers the worst-case agy stream: every
 // chunk is a "[Task Update]" transcript and there is no final summary chunk.
 // Result.Text must be empty so the loop never replaces an existing issue body
-// (or comment) with stdout/stderr noise.
+// (or comment) with stdout/stderr noise — and, per issue #590, a terminal
+// result with no message and 0 output tokens is NOT a success: the agent did
+// no real work, so the loop must route it through the retry/fail path instead
+// of advancing the label.
 func TestParseResultAgyTaskUpdateOnly(t *testing.T) {
 	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<strong>[Task Update]</strong> step 1"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[Task Update] step 2 (no <strong>)"}}}}
 {"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
 `
 	r := ParseResult([]byte(stream))
-	if !r.Success {
-		t.Errorf("Success = false, want true (%+v)", r)
+	if r.Success {
+		t.Errorf("Success = true, want false: an end_turn with no message and 0 output tokens is a hollow run (%+v)", r)
 	}
 	if r.Text != "" {
 		t.Errorf("Text = %q, want empty (all chunks were task-update transcripts)", r.Text)
+	}
+}
+
+// TestParseResultEmptyEndTurnNotSuccess is the issue #590 reproduction: a
+// clean terminal end_turn that carries a usage block of 0/0 and no assistant
+// message. The agent produced nothing, so the run must not count as a success
+// (which would advance the label and publish an empty managed block).
+func TestParseResultEmptyEndTurnNotSuccess(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":0,"outputTokens":0}}}` + "\n"
+	r := ParseResult([]byte(stream))
+	if r.Success {
+		t.Errorf("Success = true, want false for an empty 0-token end_turn (%+v)", r)
+	}
+	if r.StopReason != "end_turn" {
+		t.Errorf("StopReason = %q, want end_turn", r.StopReason)
+	}
+	if r.Crashed {
+		t.Errorf("a hollow-but-terminal result is not a crash (it has a stopReason) (%+v)", r)
+	}
+}
+
+// TestParseResultEndTurnWithTokensButNoText: a genuine run that did its work
+// via tool calls and ended on a tool call (no trailing summary text) still
+// counts as a success as long as it consumed output tokens — the non-zero
+// token count is the evidence the agent actually produced output, so #590's
+// guard must not regress this case into a false failure.
+func TestParseResultEndTurnWithTokensButNoText(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working..."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"open PR"}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":340}}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true: a tool-call-ending run with output tokens is genuine work (%+v)", r)
+	}
+	if r.Text != "" {
+		t.Errorf("Text = %q, want empty (narration dropped at the tool call)", r.Text)
 	}
 }
 
