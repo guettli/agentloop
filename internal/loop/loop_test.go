@@ -204,6 +204,23 @@ type fakeTracker struct {
 	// checkRepoWriteAccessCalls counts invocations so the preflight tests
 	// can assert ensureLabels was reached (or not) for a given verdict.
 	checkRepoWriteAccessCalls int
+
+	// batchPRStatusCalls counts BatchPRStatus invocations so the issue
+	// #557 prefetch tests can assert one batch call per scan instead of
+	// the per-issue fan-out into GetPR + GetCIStatus.
+	batchPRStatusCalls int
+
+	// batchPRStatusErr, when non-nil, is the error BatchPRStatus returns.
+	// Tests set it to model the degraded fallback path where the loop
+	// falls back to per-PR primitives.
+	batchPRStatusErr error
+
+	// getPRCalls counts GetPR invocations so the prefetch tests can
+	// assert per-PR REST round-trips drop to zero on the happy path.
+	getPRCalls int
+
+	// getCIStatusCalls counts GetCIStatus invocations for the same reason.
+	getCIStatusCalls int
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -461,6 +478,7 @@ func (f *fakeTracker) UpdatePRBase(_ context.Context, number int, base string) e
 }
 
 func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (string, error) {
+	f.getCIStatusCalls++
 	s, ok := f.ciStatus[sha]
 	if !ok {
 		return tracker.CIStatusPending, nil
@@ -473,6 +491,7 @@ func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun
 }
 
 func (f *fakeTracker) GetPR(_ context.Context, number int) (*tracker.PRDetail, error) {
+	f.getPRCalls++
 	d, ok := f.prDetails[number]
 	if !ok {
 		return nil, forges.ErrNotFound
@@ -481,6 +500,50 @@ func (f *fakeTracker) GetPR(_ context.Context, number int) (*tracker.PRDetail, e
 	cp := *d
 	cp.Labels = append([]string(nil), d.Labels...)
 	return &cp, nil
+}
+
+// BatchPRStatus returns the per-PR status for every requested number,
+// stitched together from the same fakeTracker fixtures that drive GetPR and
+// GetCIStatus. Unknown PR numbers are simply absent from the returned map,
+// matching the production contract. The call is counted in
+// batchPRStatusCalls so the issue-#557 prefetch tests can assert it ran
+// exactly once per tick instead of fanning out per issue.
+func (f *fakeTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*tracker.PRStatus, error) {
+	f.batchPRStatusCalls++
+	if f.batchPRStatusErr != nil {
+		return nil, f.batchPRStatusErr
+	}
+	out := make(map[int]*tracker.PRStatus, len(nums))
+	for _, n := range nums {
+		d, ok := f.prDetails[n]
+		if !ok {
+			continue
+		}
+		var sha string
+		if ref := f.findPRByNumberInPrefixes(n); ref != nil {
+			sha = ref.HeadSHA
+		}
+		status := tracker.CIStatusPending
+		if sha != "" {
+			if s, ok := f.ciStatus[sha]; ok {
+				status = s
+			}
+		}
+		out[n] = &tracker.PRStatus{
+			Number:       d.Number,
+			State:        d.State,
+			Mergeability: d.Mergeability,
+			Merged:       d.Merged,
+			Head:         d.Head,
+			Base:         d.Base,
+			HeadSHA:      sha,
+			HTMLURL:      d.HTMLURL,
+			Labels:       append([]string(nil), d.Labels...),
+			UpdatedAt:    d.UpdatedAt,
+			CIStatus:     status,
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
@@ -2474,6 +2537,65 @@ func TestCIGateHoldsAfterSuccess(t *testing.T) {
 	}
 	if len(f.comments[1]) == 0 || f.comments[1][0] != "PR opened\n\n<sub>agentloop · agent: claude</sub>" {
 		t.Fatalf("agent comment should be posted: %v", f.comments[1])
+	}
+}
+
+// TestCIGatePrefetchAvoidsPerPRCalls (issue #557): pollCIGates batches the
+// CI verdict + mergeability lookups for every issue in the scan via
+// BatchPRStatus, so the per-issue handlers (pollCIGateOne,
+// handleCIGateMergeability) do NOT fan out into GetPR + GetCIStatus per
+// issue. The gate decision must remain bit-identical to the existing CI-
+// gate tests while the per-PR call counts drop to zero.
+func TestCIGatePrefetchAvoidsPerPRCalls(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.add(2, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "sha-1", HTMLURL: "u1"}
+	f.prsByPrefix["issue-2-"] = &tracker.PR{Number: 8, Head: "issue-2-foo", HeadSHA: "sha-2", HTMLURL: "u2"}
+	f.ciStatus["sha-1"] = tracker.CIStatusSuccess
+	f.ciStatus["sha-2"] = tracker.CIStatusPending
+	// Mergeability fixtures are consulted by handleCIGateMergeability before
+	// the CI-status switch — without them the per-PR fallback path would
+	// fail to find the PR detail and skip the prefetch assertion.
+	f.prDetails[7] = &tracker.PRDetail{
+		Number: 7, State: "open", Mergeability: tracker.MergeableYes,
+		Head: "issue-1-foo", Base: "main",
+	}
+	f.prDetails[8] = &tracker.PRDetail{
+		Number: 8, State: "open", Mergeability: tracker.MergeableYes,
+		Head: "issue-2-foo", Base: "main",
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	// Per-issue meta drives the prefetch — without a recorded code-PR
+	// number the batch path falls back to per-issue scanning.
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(2).Set(codePRNumberKey, "8"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Issue #1: CI passed → advance to OutputLabel. Issue #2: still pending → leave alone.
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Errorf("issue 1 should advance after CI pass, got %v", got)
+	}
+	if got := labelsOf(f, 2); !contains(got, "loop/code-ci-pending") {
+		t.Errorf("issue 2 should remain in gate, got %v", got)
+	}
+	if f.batchPRStatusCalls < 1 {
+		t.Fatalf("BatchPRStatus calls = %d, want >= 1 (prefetch must have fired)", f.batchPRStatusCalls)
+	}
+	if f.getPRCalls != 0 {
+		t.Errorf("GetPR calls = %d, want 0 in the prefetched happy path", f.getPRCalls)
+	}
+	if f.getCIStatusCalls != 0 {
+		t.Errorf("GetCIStatus calls = %d, want 0 in the prefetched happy path", f.getCIStatusCalls)
 	}
 }
 

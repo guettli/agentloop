@@ -50,6 +50,114 @@ func seedReadyPR(f *fakeTracker, prNumber, headSHA, ciStatus string, mergeabilit
 	return d
 }
 
+// TestAutoMergePrefetchAvoidsPerPRCalls (issue #557): when pollAutoMerge
+// resolves an OutputLabel scan against a tracker that implements
+// BatchPRStatus, the per-issue handlers consume the prefetched view
+// instead of falling back to GetPR + GetCIStatus. The fake's BatchPRStatus
+// is stitched together from the same fixtures the per-PR primitives use,
+// so the merge decision must remain bit-identical to the existing tests
+// while the per-PR call counts drop to zero.
+func TestAutoMergePrefetchAvoidsPerPRCalls(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	f.add(2, "guettli", "open", "loop/code-done")
+	// Two ready-to-merge PRs on the same prompt: one mergeable + auto-merge
+	// opted-in (so MergePR fires), the other still CI-pending (so the auto-
+	// merge tick stops short of any write — isolates the prefetch behaviour
+	// from the rest of the flow).
+	seedReadyPR(f, "7", "sha-1", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	// Bypass seedReadyPR for the second issue so we can keep both fixtures
+	// active without colliding on prsByPrefix["issue-1-"].
+	f.prsByPrefix["issue-2-"] = &tracker.PR{
+		Number: 8, Head: "issue-2-foo", HeadSHA: "sha-2", HTMLURL: "https://fake.example/pr/8",
+	}
+	f.ciStatus["sha-2"] = tracker.CIStatusPending
+	f.prDetails[8] = &tracker.PRDetail{
+		Number:       8,
+		State:        "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-2-foo",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/8",
+	}
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	// Per-issue meta drives the prefetch — without a recorded code-PR
+	// number the batch path has nothing to collect for this issue.
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(2).Set(codePRNumberKey, "8"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Behaviour: PR #7 still merged via the auto-merge path; PR #8 left
+	// alone because CI is pending. The prefetch must not alter the
+	// decision.
+	if len(f.merged) != 1 || f.merged[0].Number != 7 {
+		t.Fatalf("expected one MergePR call on #7, got %+v", f.merged)
+	}
+	// Exactly one batch call per pollAutoMerge invocation, and per-PR
+	// GetPR / GetCIStatus must not be invoked from the auto-merge path.
+	if f.batchPRStatusCalls < 1 {
+		t.Fatalf("BatchPRStatus calls = %d, want >= 1 (prefetch must have fired)", f.batchPRStatusCalls)
+	}
+	if f.getPRCalls != 0 {
+		t.Errorf("GetPR calls = %d, want 0 (prefetched view should serve every issue in the scan)", f.getPRCalls)
+	}
+	if f.getCIStatusCalls != 0 {
+		t.Errorf("GetCIStatus calls = %d, want 0 (prefetched view should serve every issue in the scan)", f.getCIStatusCalls)
+	}
+}
+
+// TestAutoMergePrefetchFallbackOnBatchError: when BatchPRStatus errors
+// (transient forge hiccup, non-GitHub backend that has no batching path,
+// schema drift) the per-issue handlers fall through to the existing per-PR
+// GetPR + GetCIStatus pair so the scan still makes forward progress. The
+// merge decision must remain identical to the no-prefetch behaviour.
+func TestAutoMergePrefetchFallbackOnBatchError(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "sha-1", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
+	// Force BatchPRStatus to fail so the prefetch path returns nil; the per-
+	// issue handlers must then fall back to GetPR + GetCIStatus.
+	f.batchPRStatusErr = errBatchUnavailable
+
+	r := newRunner(t, f, "")
+	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 1 || f.merged[0].Number != 7 {
+		t.Fatalf("merge decision must survive a failed prefetch, got %+v", f.merged)
+	}
+	if f.getPRCalls == 0 {
+		t.Errorf("expected fallback to call GetPR, but it was not invoked")
+	}
+	if f.getCIStatusCalls == 0 {
+		t.Errorf("expected fallback to call GetCIStatus, but it was not invoked")
+	}
+}
+
+// errBatchUnavailable models an opaque transport / non-GitHub error so the
+// prefetch fallback path can be exercised without depending on a typed
+// rate-limit shape (those go through a different code path that surfaces a
+// rate-limit hint to the operator).
+var errBatchUnavailable = errBatchUnavailableSentinel{}
+
+type errBatchUnavailableSentinel struct{}
+
+func (errBatchUnavailableSentinel) Error() string { return "batch unavailable (test)" }
+
 // TestAutoMergeMergesWhenLabelPresent: the per-PR "automerge" marker plus
 // CI-green + mergeable triggers the loop to call MergePR with the configured
 // method.
