@@ -63,6 +63,11 @@ func writeRunStats(runDir string, res agent.Result, success bool, now time.Time)
 //
 // Idempotent: a body that already carries the UI-link block at the top and no
 // legacy summary content short-circuits without a forge write.
+//
+// The UI-link block is force-topped above the user's description and the plan
+// block (#538), but the per-tick wait-state sweep (syncWaitStateForOpenIssues,
+// #591) force-tops the agentloop:waitstate block above everything — including
+// this one — so the final committed order is wait-state first, UI link second.
 func (r *Runner) syncIssueUILink(ctx context.Context, issue forges.Issue) error {
 	newBody := issue.Body
 	if idx := strings.Index(newBody, summaryDelimiter); idx >= 0 {

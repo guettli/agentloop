@@ -355,8 +355,10 @@ func TestRunRemovesWaitingSectionWhenDepsMet(t *testing.T) {
 }
 
 // TestRunWaitingSectionIdempotent: re-running while the same dependency
-// stays open does not rewrite the issue body — UpdateIssueBody is called
-// at most once across the two ticks.
+// stays open does not rewrite the issue body. The first tick installs the
+// managed blocks (the agentloop:waiting block and, per #591, the top-of-body
+// agentloop:waitstate block), but a second tick against the now-settled body
+// makes no further UpdateIssueBody call.
 func TestRunWaitingSectionIdempotent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open")
@@ -368,8 +370,14 @@ func TestRunWaitingSectionIdempotent(t *testing.T) {
 		t.Fatalf("first Run: %v", err)
 	}
 	first := f.bodyUpdates[2]
-	if first != 1 {
-		t.Fatalf("expected exactly one body update on first tick, got %d", first)
+	if first == 0 {
+		t.Fatalf("expected the first tick to install the managed blocks, got 0 body updates")
+	}
+	if !strings.Contains(f.issues[2].Body, "<!-- agentloop:waiting -->") {
+		t.Fatalf("expected the waiting block on the first tick, body:\n%s", f.issues[2].Body)
+	}
+	if !strings.Contains(f.issues[2].Body, "<!-- agentloop:waitstate -->") {
+		t.Fatalf("expected the wait-state block on the first tick, body:\n%s", f.issues[2].Body)
 	}
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("second Run: %v", err)

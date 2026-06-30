@@ -71,13 +71,13 @@ type Config struct {
 
 	// OnIssueOpened, if set, is invoked when a verified webhook reports a
 	// freshly-created issue (issues/opened on GitHub/Gitea, issue/open on
-	// GitLab). The daemon records the issue number so the next tick prepends
-	// the agentloop:seen acknowledgement at the top of the body — giving the
-	// reporter immediate visible confirmation that AgentLoop received the
-	// issue, before the slower label-state-machine pass classifies it
-	// (#539). nil disables the fast ack — the issue still receives the
-	// regular per-tick managed blocks once the tick picks it up. Must not
-	// block.
+	// GitLab). The daemon records the issue number so the next tick's
+	// wait-state sweep visits it first and writes the "received, queued"
+	// acknowledgement at the top of the body (#591) — giving the reporter
+	// immediate visible confirmation that AgentLoop received the issue,
+	// before the slower label-state-machine pass classifies it. nil just
+	// drops the visit-first hint — the issue still receives the wait-state
+	// block once the per-tick sweep reaches it. Must not block.
 	OnIssueOpened func(loopName string, issue int)
 
 	// OnWebhookDirty, if set, is invoked with the verified event and raw body

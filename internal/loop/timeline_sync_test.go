@@ -58,11 +58,13 @@ func TestSyncTimelineSectionUpsertsBlock(t *testing.T) {
 	}
 }
 
-// TestSyncTimelineSectionRemovesStaleWaitStateBlock: an issue that
-// previously had a wait-state note but now reports no events (e.g. the
-// loop was reset) has the note stripped on the next sync, matching the
-// behaviour for the timeline block.
-func TestSyncTimelineSectionRemovesStaleWaitStateBlock(t *testing.T) {
+// TestSyncTimelineSectionRefreshesStaleWaitStateBlock: an open issue that
+// previously had a wait-state note but now reports no events (e.g. the loop
+// was reset) keeps the block — per the #591 contract an open issue always
+// carries the "Current state:" line — but its content is refreshed to the
+// "received, queued" early-state wording rather than the stale text, and the
+// block is force-topped to offset 0.
+func TestSyncTimelineSectionRefreshesStaleWaitStateBlock(t *testing.T) {
 	f := newFake()
 	f.add(17, "guettli", "open")
 	f.issues[17].Body = "feature\n\n<!-- agentloop:waitstate -->\nstale\n<!-- /agentloop:waitstate -->\n"
@@ -74,8 +76,14 @@ func TestSyncTimelineSectionRemovesStaleWaitStateBlock(t *testing.T) {
 		t.Fatalf("syncTimelineSection: %v", err)
 	}
 	body := f.issues[17].Body
-	if strings.Contains(body, "<!-- agentloop:waitstate -->") {
-		t.Errorf("stale wait-state block should have been stripped, got:\n%s", body)
+	if !strings.HasPrefix(body, "<!-- agentloop:waitstate -->") {
+		t.Errorf("wait-state block should remain at the top of an open issue, got:\n%s", body)
+	}
+	if strings.Contains(body, "stale") {
+		t.Errorf("stale content should have been refreshed, got:\n%s", body)
+	}
+	if !strings.Contains(body, "received") {
+		t.Errorf("expected the received/queued early-state wording, got:\n%s", body)
 	}
 }
 
@@ -105,21 +113,38 @@ func TestSyncTimelineSectionWaitForDependsOn(t *testing.T) {
 	}
 }
 
-// TestSyncTimelineSectionNoOpWhenEmpty: an issue with no events and no
-// existing block triggers neither a GetIssue nor an UpdateIssueBody so the
-// hot path stays cheap.
-func TestSyncTimelineSectionNoOpWhenEmpty(t *testing.T) {
+// TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue: an open issue with
+// no events and no existing block still gets the wait-state block written on
+// the first sync (the "received, queued" early-state chip, #591) — but a
+// second sync against the now byte-identical body makes no further write, so
+// the steady state stays cheap.
+func TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue(t *testing.T) {
 	f := newFake()
 	f.add(11, "guettli", "open")
 	f.issues[11].Body = "nothing to see"
 
 	r := newRunner(t, f, stub(t, "true"))
-	before := f.bodyUpdates[11]
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
 	if err := r.syncTimelineSection(context.Background(), f.issues[11]); err != nil {
 		t.Fatalf("syncTimelineSection: %v", err)
 	}
-	if got := f.bodyUpdates[11]; got != before {
-		t.Errorf("UpdateIssueBody should not have been called, before=%d after=%d", before, got)
+	body := f.issues[11].Body
+	if !strings.HasPrefix(body, "<!-- agentloop:waitstate -->") {
+		t.Errorf("open issue should get the wait-state block at the top, got:\n%s", body)
+	}
+	if !strings.Contains(body, "received") {
+		t.Errorf("expected the received/queued wording, got:\n%s", body)
+	}
+	if got := f.bodyUpdates[11]; got != 1 {
+		t.Fatalf("expected exactly one UpdateIssueBody call, got %d", got)
+	}
+	// Second sync: body is byte-identical, so no further write.
+	if err := r.syncTimelineSection(context.Background(), f.issues[11]); err != nil {
+		t.Fatalf("syncTimelineSection (second): %v", err)
+	}
+	if got := f.bodyUpdates[11]; got != 1 {
+		t.Errorf("second sync must not write again, got %d total", got)
 	}
 }
 
