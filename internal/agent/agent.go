@@ -125,13 +125,13 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if len(c.Agents) == 0 {
-		if c.Agent == "" || c.Agent == "claude" {
-			c.Agents = []string{"claude", "agy"}
+		if c.Agent == "" {
+			c.Agents = []string{"claude"}
 		} else {
 			c.Agents = []string{c.Agent}
 		}
 	}
-	if c.Agent == "" && len(c.Agents) > 0 {
+	if c.Agent == "" {
 		c.Agent = c.Agents[0]
 	}
 	if c.Timeout == 0 {
