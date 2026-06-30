@@ -54,6 +54,13 @@ func (r *Runner) pollAutoMerge(ctx context.Context, p *config.Prompt) error {
 		return err
 	}
 	issues = r.filterByPRHints(issues)
+	// Prefetch CI verdict + mergeability for every issue's recorded PR in
+	// one GraphQL call (issue #557). The per-issue handler consults the
+	// stash; a missing entry (PR opened mid-tick, non-GitHub forge, batch
+	// error) falls back to the per-PR GetPR + GetCIStatus pair so this
+	// broad scan stays correct.
+	r.prefetchedPRStatus = r.batchPrefetchPRStatus(ctx, p, issues)
+	defer func() { r.prefetchedPRStatus = nil }()
 	var errs []error
 	for _, issue := range issues {
 		if hasLabel(issue, SupervisorLabel) {
@@ -86,7 +93,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	if found == nil {
 		return nil // PR not opened yet, or already merged-and-closed: nothing to do
 	}
-	detail, err := r.Tracker.GetPR(ctx, found.Number)
+	detail, err := r.getPRDetailPrefetched(ctx, found.Number)
 	if err != nil {
 		return err
 	}
@@ -125,7 +132,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 
-	status, err := r.Tracker.GetCIStatus(ctx, found.Head, found.HeadSHA)
+	status, err := r.getCIStatusPrefetched(ctx, found.Number, found.Head, found.HeadSHA)
 	if err != nil {
 		return err
 	}
