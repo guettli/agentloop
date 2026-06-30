@@ -110,6 +110,24 @@ type PRDetail struct {
 	UpdatedAt time.Time
 }
 
+// PRStatus is the per-PR view BatchPRStatus returns: everything the auto-merge
+// and CI-gate flows would otherwise stitch together from per-PR GetPR and
+// GetCIStatus calls. CIStatus is the combined verdict (CIStatusSuccess /
+// CIStatusFailure / CIStatusPending); the remaining fields mirror PRDetail.
+type PRStatus struct {
+	Number       int
+	State        string
+	Mergeability Mergeability
+	Merged       bool
+	Head         string
+	Base         string
+	HeadSHA      string
+	HTMLURL      string
+	Labels       []string
+	UpdatedAt    time.Time
+	CIStatus     string
+}
+
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
 // the loop logic can be tested with a fake.
 type Tracker interface {
@@ -276,6 +294,19 @@ type Tracker interface {
 	// forge-reported HEAD: a stale mirror behind `repoURL` is rejected
 	// instead of silently feeding the agent an out-of-date checkout.
 	BranchHeadSHA(ctx context.Context, branch string) (string, error)
+
+	// BatchPRStatus returns the per-PR view (CI verdict + mergeability +
+	// state + labels + head/base/sha + updated_at) for every number in nums
+	// in a small constant number of forge calls. On GitHub this collapses
+	// what would be O(N) GetPR + GetCIStatus REST round-trips into one
+	// GraphQL query using aliased pullRequest(number:) selections (issue
+	// #557). Numbers that the forge does not know are simply absent from
+	// the returned map — that is not an error so the loop's missing-PR
+	// path keeps owning the "PR opened mid-tick" case. Other forges fall
+	// back to issuing the existing per-PR primitives so behaviour is
+	// identical there; the saving is GitHub-only until each backend grows
+	// its own batching story.
+	BatchPRStatus(ctx context.Context, nums []int) (map[int]*PRStatus, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.

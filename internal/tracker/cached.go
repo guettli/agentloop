@@ -490,6 +490,31 @@ func (c *CachedClient) BranchHeadSHA(ctx context.Context, branch string) (string
 	return c.under.BranchHeadSHA(ctx, branch)
 }
 
+// BatchPRStatus forwards to the underlying client and, on success, folds
+// every returned PRStatus into the mirror: the PR row is upserted (so an
+// incidental GetPR later in the same tick is served from the freshly
+// populated mirror) and the CI verdict is cached against the head SHA (so
+// any GetCIStatus that escapes the prefetch hits the same TTL window the
+// FetchCI reconciler maintains). On a forwarding error the cache is left
+// untouched and the error is propagated so the loop can degrade to the
+// per-PR path.
+func (c *CachedClient) BatchPRStatus(ctx context.Context, nums []int) (map[int]*PRStatus, error) {
+	out, err := c.under.BatchPRStatus(ctx, nums)
+	if err != nil {
+		return nil, err
+	}
+	for _, st := range out {
+		if st == nil {
+			continue
+		}
+		_, _ = c.mirror.UpsertPR(prRowFromStatus(st))
+		if st.HeadSHA != "" && st.CIStatus != "" {
+			_ = c.mirror.SetCIStatus(st.HeadSHA, st.Head, st.CIStatus)
+		}
+	}
+	return out, nil
+}
+
 // ---- writes (forward + write-through + MarkDirty) -------------------------
 
 // EnsureLabel forwards to the underlying client on the first call (per

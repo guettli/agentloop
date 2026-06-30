@@ -72,6 +72,25 @@ func prRowFromDetail(d *PRDetail) forgemirror.PRRow {
 	}
 }
 
+// prRowFromStatus converts a PRStatus into a mirror row. Unlike
+// prRowFromDetail, this path has a head SHA in hand (the GraphQL batch
+// returns headRefOid), so the row written to the mirror has a usable
+// head_sha column for a later FindPRByBranchPrefix mirror hit.
+func prRowFromStatus(s *PRStatus) forgemirror.PRRow {
+	return forgemirror.PRRow{
+		Number:       s.Number,
+		State:        s.State,
+		Merged:       s.Merged,
+		Mergeability: string(s.Mergeability),
+		HeadBranch:   s.Head,
+		HeadSHA:      s.HeadSHA,
+		BaseBranch:   s.Base,
+		HTMLURL:      s.HTMLURL,
+		Labels:       append([]string(nil), s.Labels...),
+		UpdatedAt:    s.UpdatedAt,
+	}
+}
+
 // prDetailFromRow reconstructs the PRDetail the auto-merge flow reads. An empty
 // mergeability (a row seeded by FindPRByBranchPrefix / FetchPRsByLabel before
 // any reconcile computed it) maps to MergeableUnknown — never the empty string,

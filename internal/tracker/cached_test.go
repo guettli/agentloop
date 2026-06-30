@@ -48,6 +48,10 @@ type countingTracker struct {
 	openPRs        []PR
 	openPRsErr     error
 	listOpenPRsHit int32
+
+	batchPRStatus      map[int]*PRStatus
+	batchPRStatusErr   error
+	batchPRStatusCalls int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -153,6 +157,19 @@ func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEve
 	return nil, ErrLabelTimingUnsupported
 }
 func (c *countingTracker) BranchHeadSHA(context.Context, string) (string, error) { return "", nil }
+func (c *countingTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*PRStatus, error) {
+	atomic.AddInt32(&c.batchPRStatusCalls, 1)
+	if c.batchPRStatusErr != nil {
+		return nil, c.batchPRStatusErr
+	}
+	out := make(map[int]*PRStatus, len(nums))
+	for _, n := range nums {
+		if st, ok := c.batchPRStatus[n]; ok {
+			out[n] = st
+		}
+	}
+	return out, nil
+}
 
 var _ Tracker = (*countingTracker)(nil)
 
@@ -437,6 +454,65 @@ func TestCachedListPRCommentsUnpopulatedDoesGetThenCaches(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.listPRCommentsHit); n != 1 {
 		t.Fatalf("only first call should GET; forge calls=%d, want 1", n)
+	}
+}
+
+// TestCachedBatchPRStatusWarmsMirror (issue #557): on success
+// CachedClient.BatchPRStatus forwards to the underlying tracker and
+// stamps each returned PRStatus into the mirror — both as a PR row and
+// as a CI verdict against the head SHA. Subsequent reads (GetPR,
+// GetCIStatus) then serve from the freshly warmed mirror with no extra
+// forge call.
+func TestCachedBatchPRStatusWarmsMirror(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	under.batchPRStatus = map[int]*PRStatus{
+		7: {
+			Number:       7,
+			State:        "open",
+			Mergeability: MergeableYes,
+			Head:         "issue-1-foo",
+			Base:         "main",
+			HeadSHA:      "sha-1",
+			HTMLURL:      "u/7",
+			Labels:       []string{"loop/code-done"},
+			UpdatedAt:    time.Date(2026, 6, 29, 10, 0, 0, 0, time.UTC),
+			CIStatus:     CIStatusSuccess,
+		},
+	}
+	got, err := c.BatchPRStatus(context.Background(), []int{7})
+	if err != nil {
+		t.Fatalf("BatchPRStatus: %v", err)
+	}
+	if got[7] == nil || got[7].CIStatus != CIStatusSuccess {
+		t.Fatalf("forward incorrect, got %+v", got)
+	}
+	// The mirror row should now serve GetPR without a forge call.
+	d, err := c.GetPR(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("GetPR after batch: %v", err)
+	}
+	if d.Mergeability != MergeableYes {
+		t.Errorf("GetPR Mergeability = %q, want %q", d.Mergeability, MergeableYes)
+	}
+	if n := atomic.LoadInt32(&under.getPRCalls); n != 0 {
+		t.Errorf("BatchPRStatus should warm the mirror; GetPR hit forge %d times", n)
+	}
+	// The CI verdict should also be cached against the head SHA, so a
+	// later GetCIStatus serves from the mirror without re-hitting the
+	// forge.
+	status, err := c.GetCIStatus(context.Background(), "issue-1-foo", "sha-1")
+	if err != nil {
+		t.Fatalf("GetCIStatus after batch: %v", err)
+	}
+	if status != CIStatusSuccess {
+		t.Errorf("GetCIStatus = %q, want success (warmed by batch)", status)
+	}
+	if n := atomic.LoadInt32(&under.ciCalls); n != 0 {
+		t.Errorf("GetCIStatus should be served from the warmed mirror; hit forge %d times", n)
+	}
+	// Sanity: mirror does carry the new row + verdict.
+	if row, err := m.GetPR(7); err != nil || row.HeadSHA != "sha-1" {
+		t.Errorf("mirror row not written: %+v err=%v", row, err)
 	}
 }
 

@@ -190,6 +190,19 @@ type Runner struct {
 	cloneCacheReady bool
 	cloneCacheErr   error
 
+	// prefetchedPRStatus is the per-prompt prefetch of BatchPRStatus filled
+	// in by pollCIGates / pollAutoMerge at the start of each scan. The
+	// per-issue handlers (pollCIGateOne, pollAutoMergeOne,
+	// handleCIGateMergeability) look up by PR number to avoid the per-PR
+	// GetPR + GetCIStatus REST round-trip the broad scan would otherwise
+	// fan out into (issue #557). A missing entry (PR opened mid-tick, batch
+	// error, non-GitHub forge) makes each handler fall back to the per-PR
+	// path so the broad-scan tick still makes forward progress. nil means
+	// "no prefetch for this scan" — every handler then hits the per-PR
+	// primitives directly, preserving today's behaviour. A fresh Runner is
+	// built per tick, so the slot naturally resets at tick boundaries.
+	prefetchedPRStatus map[int]*tracker.PRStatus
+
 	// OnForgeRateLimit is invoked whenever the poll loops observe a forge
 	// rate-limit response. nil disables the hook — production code leaves
 	// it unset; tests inject one to assert the rate-limit branch fired.
@@ -2061,6 +2074,92 @@ func (r *Runner) cleanup(n int) {
 	}
 }
 
+// batchPrefetchPRStatus collects every issue's recorded code-PR number from
+// per-issue meta (codePRNumberKey) and asks the tracker to fetch the per-PR
+// status (CI verdict + mergeability + labels + …) for the whole set in a
+// single forge call (issue #557). The returned map is keyed on PR number so
+// the per-issue handlers — pollCIGateOne / pollAutoMergeOne /
+// handleCIGateMergeability — can look up by the PR number returned from
+// FindPRByBranchPrefix.
+//
+// An empty input, no recorded PR numbers, a batch error, or a non-GitHub
+// forge backend all degrade to nil so the per-issue handlers fall through
+// to the existing per-PR primitives — i.e. on the degraded path this is a
+// no-op and behaviour matches today's scan exactly. The forge call is
+// best-effort: a rate-limited or transient failure is logged via the
+// existing rate-limit hook but does not abort the scan.
+func (r *Runner) batchPrefetchPRStatus(ctx context.Context, p *config.Prompt, issues []forges.Issue) map[int]*tracker.PRStatus {
+	if len(issues) == 0 {
+		return nil
+	}
+	nums := make([]int, 0, len(issues))
+	seen := make(map[int]bool, len(issues))
+	for _, issue := range issues {
+		v, ok, err := r.store(issue.Number).Get(codePRNumberKey)
+		if err != nil || !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n <= 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		nums = append(nums, n)
+	}
+	if len(nums) == 0 {
+		return nil
+	}
+	out, err := r.Tracker.BatchPRStatus(ctx, nums)
+	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "batch PR status", reset, kind)
+			return nil
+		}
+		log.Printf("loop %s: prompt %s: batch PR status: %v", r.Loop.Name, p.Name, err)
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// getPRDetailPrefetched returns the PRDetail for prNumber, consulting the
+// per-tick BatchPRStatus prefetch first so a broad CI-gate or auto-merge
+// scan does not re-issue a per-PR GetPR call when the batch has already
+// captured the same data (issue #557). A missing entry (PR opened mid-tick,
+// non-GitHub forge, batch error, no prefetch active) falls through to the
+// live GetPR so the per-issue handlers keep working unchanged.
+func (r *Runner) getPRDetailPrefetched(ctx context.Context, prNumber int) (*tracker.PRDetail, error) {
+	if st, ok := r.prefetchedPRStatus[prNumber]; ok && st != nil {
+		return &tracker.PRDetail{
+			Number:       st.Number,
+			State:        st.State,
+			Mergeability: st.Mergeability,
+			Merged:       st.Merged,
+			Head:         st.Head,
+			Base:         st.Base,
+			HTMLURL:      st.HTMLURL,
+			Labels:       append([]string(nil), st.Labels...),
+			UpdatedAt:    st.UpdatedAt,
+		}, nil
+	}
+	return r.Tracker.GetPR(ctx, prNumber)
+}
+
+// getCIStatusPrefetched returns the combined CI verdict for the PR, using
+// the per-tick prefetch when present so a broad scan does not re-issue the
+// GetCIStatus REST pair (workflow runs + commit statuses) on top of the
+// already-fetched GraphQL rollup (issue #557). A missing entry falls
+// through to the live GetCIStatus so the per-issue handlers keep working
+// unchanged.
+func (r *Runner) getCIStatusPrefetched(ctx context.Context, prNumber int, branch, sha string) (string, error) {
+	if st, ok := r.prefetchedPRStatus[prNumber]; ok && st != nil && st.CIStatus != "" {
+		return st.CIStatus, nil
+	}
+	return r.Tracker.GetCIStatus(ctx, branch, sha)
+}
+
 // filterByPRHints narrows the per-prompt poll's issue list to the issues
 // whose recorded code PR appears in r.PriorityPRs (issue #556). Returns the
 // input slice unchanged when no PR hints are set — that is the periodic
@@ -2104,6 +2203,14 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		return err
 	}
 	issues = r.filterByPRHints(issues)
+	// Prefetch (CI verdict + mergeability + labels + head/base/sha + …) for
+	// every PR these issues currently point at in one GraphQL call instead
+	// of fanning out into a GetPR + GetCIStatus REST pair per issue (issue
+	// #557). The per-issue handlers consult the stash; a missing entry
+	// (PR opened mid-tick, non-GitHub forge, batch error) falls back to the
+	// per-PR primitives so the scan stays correct.
+	r.prefetchedPRStatus = r.batchPrefetchPRStatus(ctx, p, issues)
+	defer func() { r.prefetchedPRStatus = nil }()
 	var errs []error
 	for _, issue := range issues {
 		// fail() preserves the CIGateLabel alongside SupervisorLabel.
@@ -2174,7 +2281,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if handled {
 		return nil
 	}
-	status, err := r.Tracker.GetCIStatus(ctx, pr.Head, pr.HeadSHA)
+	status, err := r.getCIStatusPrefetched(ctx, pr.Number, pr.Head, pr.HeadSHA)
 	if err != nil {
 		return err
 	}
@@ -2267,7 +2374,7 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 // The GetPR call is the only added forge round trip per CI-gate issue per
 // tick, which matches what pollAutoMerge already does for OutputLabel PRs.
 func (r *Runner) handleCIGateMergeability(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) (bool, error) {
-	detail, err := r.Tracker.GetPR(ctx, pr.Number)
+	detail, err := r.getPRDetailPrefetched(ctx, pr.Number)
 	if err != nil {
 		// A forge hiccup on GetPR must not block the rest of the tick —
 		// fall through to the CI-status path and try again next tick.
