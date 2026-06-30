@@ -124,10 +124,11 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A freshly-opened issue gets a separate "received" ack hint so the next
-	// tick prepends the agentloop:seen block on its body before the rest of
-	// the label-state-machine pass runs (#539). Wired only when the daemon
-	// configured an OnIssueOpened sink — webhook receipt is otherwise just
-	// the loop-wide wake below.
+	// tick's wait-state sweep visits it first and writes the "received,
+	// queued" line at the top of its body before the rest of the label-state-
+	// machine pass runs (#591). Wired only when the daemon configured an
+	// OnIssueOpened sink — webhook receipt is otherwise just the loop-wide
+	// wake below.
 	if s.cfg.OnIssueOpened != nil {
 		if n, ok := webhook.IssueOpenedNumber(ev, body); ok {
 			s.cfg.OnIssueOpened(name, n)
