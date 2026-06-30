@@ -1465,10 +1465,12 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 			"agentloop: cannot resume acpx session — syncing the local branch failed: %v", err))
 	}
 
+	prevRun := latestRunName(st)
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return false, err
 	}
+	currRun := filepath.Base(runDir)
 	resumeBody := "Your previous run did not complete (it was interrupted or hit a transient error). " +
 		"Continue from where you left off — any prior context is still loaded in this session."
 	promptPath, err := writeRunPrompt(runDir, resumeBody, issue)
@@ -1502,6 +1504,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if c := strings.TrimSpace(cause); c != "" {
 		note = note + "\n\nReason:\n" + c
 	}
+	note = r.appendRunLinks(note, prevRun, currRun, n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
@@ -1579,10 +1582,12 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 			"agentloop: cannot resume acpx session to react to a user issue update — syncing the local branch failed: %v", err))
 	}
 
+	prevRun := latestRunName(st)
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return false, err
 	}
+	currRun := filepath.Base(runDir)
 	body := "The issue was updated by an allowlisted user while you were working on it. " +
 		"Before this run is marked done, review the diff below and decide whether your previous answer " +
 		"(or the changes you have already made) needs to be adjusted. If yes, adapt and emit a new " +
@@ -1636,6 +1641,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 			" The process-crash restart budget has been reset (was %d/%d) because your feedback supersedes the previous run.",
 			priorRestarts, p.MaxRestarts)
 	}
+	note = r.appendRunLinks(note, prevRun, currRun, n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return false, err
 	}
@@ -1917,6 +1923,8 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
 			"resuming the same acpx session (timeout %d/%d).",
 		p.Timeout, sf.Reason, next, p.MaxTimeouts)
+	// The timed-out run is runDir (the parameter); newRunDir is the fresh run.
+	note = r.appendRunLinks(note, filepath.Base(runDir), filepath.Base(newRunDir), n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -2595,10 +2603,12 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return nil
 	}
 
+	prevRun := latestRunName(st)
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return err
 	}
+	currRun := filepath.Base(runDir)
 	promptPath, err := writeRunPrompt(runDir, ciFixBody(pr), issue)
 	if err != nil {
 		return err
@@ -2649,6 +2659,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	note := fmt.Sprintf(
 		"agentloop: CI failed on PR #%d; resuming acpx session to fix (attempt %d/%d).",
 		pr.Number, next, p.MaxCIFixes)
+	note = r.appendRunLinks(note, prevRun, currRun, n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -2802,10 +2813,12 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 
+	prevRun := latestRunName(st)
 	runDir, err := st.CreateRun(r.now())
 	if err != nil {
 		return err
 	}
+	currRun := filepath.Base(runDir)
 
 	body := buildPRFeedbackBody(p, pr, prNewComments, issueNewComments)
 	promptPath, err := writeRunPrompt(runDir, body, issue)
@@ -2883,6 +2896,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	note := fmt.Sprintf(
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)
+	note = r.appendRunLinks(note, prevRun, currRun, n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -3988,6 +4002,17 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 
 func (r *Runner) store(n int) *meta.Store {
 	return meta.New(r.metaDir(n))
+}
+
+// latestRunName returns the bare directory name of the most recent run under
+// st, or "" when there is none yet. The resume paths capture it BEFORE
+// CreateRun so the resume comment can link to the run that produced the state
+// being resumed alongside the fresh run it just created (issue #587).
+func latestRunName(st *meta.Store) string {
+	if dir, ok, _ := st.LatestRunDir(); ok {
+		return filepath.Base(dir)
+	}
+	return ""
 }
 
 // isMergeFixActive reports whether issue n carries the mergeFixActiveKey
