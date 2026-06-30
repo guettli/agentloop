@@ -204,6 +204,51 @@ func TestPublishPlanPRPostsFeedbackComment(t *testing.T) {
 	}
 }
 
+// TestPublishPlanPRLeavesBodyWhenTextEmpty is the issue #576 guardrail: a
+// plan run that produces no usable text (e.g. the parser dropped every chunk
+// as agy "[Task Update]" narration) must not overwrite an existing plan
+// block with an empty one. The body is left untouched and no comment is
+// posted so the previous plan stays visible until a retry succeeds.
+func TestPublishPlanPRLeavesBodyWhenTextEmpty(t *testing.T) {
+	f := newFake()
+	const original = "<!-- agentloop:plan -->\noriginal plan body\n<!-- /agentloop:plan -->"
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	f.issues[1].Body = original
+	r := newRunner(t, f, "")
+
+	st := r.store(1)
+	enc, _ := encodePendingFeedback([]forges.Comment{
+		{ID: 9, Author: forges.User{Login: "guettli"}, Body: "tweak it"},
+	})
+	if err := st.Set(pendingPlanFeedbackKey, enc); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set(pendingPlanPrevKey, "original plan body"); err != nil {
+		t.Fatal(err)
+	}
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "   \n\t  "); err != nil {
+		t.Fatalf("publishPlanPR: %v", err)
+	}
+	if f.issues[1].Body != original {
+		t.Errorf("body was overwritten with empty plan; got:\n%s", f.issues[1].Body)
+	}
+	if got := f.bodyUpdates[1]; got != 0 {
+		t.Errorf("UpdateIssueBody called %d times, want 0 for empty plan", got)
+	}
+	if got := len(f.comments[1]); got != 0 {
+		t.Errorf("expected 0 comments for empty plan; got %d: %v", got, f.comments[1])
+	}
+	// Empty-text guard returns before maybePostPlanFeedbackComment, so the
+	// pending keys are intentionally kept — a follow-up successful plan run
+	// will still announce that feedback once it produces a real plan.
+	if _, ok, _ := st.Get(pendingPlanFeedbackKey); !ok {
+		t.Errorf("pendingPlanFeedbackKey should be retained when text was empty")
+	}
+}
+
 // TestPublishPlanPRSkipsCommentWithoutPendingMeta: a plain plan run with no
 // pending-feedback meta (the first-ever plan, or a re-trigger that was not
 // driven by user feedback) updates the body but does NOT post a follow-up
