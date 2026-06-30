@@ -5,6 +5,13 @@
 // form (the git remote of at least one configured loop does), so any log or
 // format site that prints a repo / remote / clone / webhook-delivery URL must
 // run it through URLCredentials first to avoid leaking a token into the logs.
+//
+// Content covers the broader case of arbitrary text headed for an
+// operator-visible surface — issue/PR bodies, comments, anything the
+// loop posts back to a forge. It strips env-var secret values, in-band
+// URL userinfo and well-known token shapes. The tracker write path
+// (internal/tracker.Client) runs it on every body before it leaves the
+// process so a token never reaches a public issue or comment by accident.
 package redact
 
 import (

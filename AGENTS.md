@@ -13,3 +13,4 @@
 - Kubernetes is the only deployment target: agentloop ships only the k8s JobDispatcher, no local fallback.
 - Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod (docs-only pushes don't roll).
 - The per-loop Tracker (`internal/tracker/cached.go`) is long-lived across ticks; cache repeated forge calls (label ensures, list calls) there behind a TTL/backstop + write-through invalidation so the shared GitHub 5000/hr limit isn't re-hit every tick.
+- All outbound issue/PR/comment text is redacted at the `internal/tracker.Client` write boundary (`CreateComment`, `UpdateIssueBody`, `CreateIssue`, `CreatePR`, `UpdatePRBody`) via `internal/redact.Content` — do not bypass. Add new secret sources to `redact.SecretEnvVars` so they are scrubbed automatically.
