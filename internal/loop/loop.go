@@ -2517,22 +2517,20 @@ func (r *Runner) handleCIPass(ctx context.Context, p *config.Prompt, issue forge
 	return nil
 }
 
-// relaunchForCIFix resumes the same acpx session with a CI-fix prompt,
-// moving the issue back to InProcessLabel for the loop's normal lifecycle to
-// pick up. Modelled on maybeRestart, but counts against ciFixAttemptsKey
-// instead of restartsKey: CI fixes and process-crash restarts are independent
-// failure modes with their own budgets.
+// relaunchForCIFix resumes the acpx session with a CI-fix prompt, moving the
+// issue back to InProcessLabel for the loop's normal lifecycle to pick up.
+// Modelled on maybeRestart, but counts against ciFixAttemptsKey instead of
+// restartsKey: CI fixes and process-crash restarts are independent failure
+// modes with their own budgets. The session name is deterministic (see
+// sessionName), so the relaunch works even when the stored sessionKey is
+// absent — e.g. when the issue reached CIGateLabel via adoption / a manual
+// relabel / a legacy run that predates the bookkeeping rather than through
+// holdForCI. Matches the patterns in pollPRFeedbackOne and relaunchSession.
 func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue forges.Issue, pr *tracker.PR) error {
 	n := issue.Number
 	st := r.store(n)
 
-	session, hasSession, err := st.Get(sessionKey)
-	if err != nil {
-		return err
-	}
-	if !hasSession {
-		return r.fail(ctx, issue, "agentloop: CI failed on the open PR but no acpx session is recorded to resume; escalating.")
-	}
+	session := r.sessionName(n)
 	count, err := readCIFixCount(st)
 	if err != nil {
 		return err
@@ -2625,9 +2623,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	if err := lock.Write(r.lockPath(n), info); err != nil {
 		return err
 	}
-	// Re-record promptKey (cleared by holdForCI) so reconcile can resolve the
-	// new lock back to this prompt.
+	// Re-record promptKey (cleared by holdForCI) and sessionKey (may have
+	// been absent if this CI-gate issue did not reach the gate via holdForCI)
+	// so reconcile, maybeRestart and finishOne can resolve the new lock back
+	// to the correct prompt and resume the same acpx session on a crash.
 	if err := st.Set(promptKey, p.Name); err != nil {
+		return err
+	}
+	if err := st.Set(sessionKey, session); err != nil {
 		return err
 	}
 	next := count + 1
