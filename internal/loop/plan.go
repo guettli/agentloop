@@ -101,6 +101,14 @@ func extractManagedSection(body, marker string) string {
 // have arrived in the meantime) and can jump straight to the diff
 // (issue #516).
 func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+	// Empty text means the agent produced no usable plan (e.g. the parser
+	// dropped every chunk as tool-call narration). Never overwrite an
+	// existing plan block with an empty one — leave the previous plan in
+	// place so a retried run can revise it (issue #576).
+	if strings.TrimSpace(text) == "" {
+		log.Printf("issue %d: plan text is empty, leaving body unchanged", issue.Number)
+		return nil
+	}
 	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
 	if err != nil {
 		return fmt.Errorf("get issue for body update: %w", err)

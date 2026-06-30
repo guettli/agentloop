@@ -60,6 +60,15 @@ type Result struct {
 // mistaken for prose.
 var routeMarker = regexp.MustCompile(`(?s)\s*<!--\s*loop-route:\s*([A-Za-z0-9_-]+)\s*-->\s*$`)
 
+// taskUpdateMarker matches the leading "[Task Update]" header that the agy
+// wrapper prepends to every subprocess transcript it streams as an
+// agent_message_chunk (issue #576). agy narrates background-task stdout/stderr
+// as plain prose instead of emitting ACP tool_call notifications, so without
+// this match those transcripts would be concatenated with the agent's final
+// answer and survive into Result.Text. Treating the chunk as a tool-call
+// boundary drops the narration just like the existing tool_call reset does.
+var taskUpdateMarker = regexp.MustCompile(`^\s*(<strong>)?\[Task Update\]`)
+
 // rpcMsg is the subset of an ACP JSON-RPC message we care about.
 //
 // A session/update notification nests the discriminated update under
@@ -127,7 +136,19 @@ func ParseResult(data []byte) Result {
 			switch m.Params.Update.SessionUpdate {
 			case "agent_message_chunk":
 				if m.Params.Update.Content.Type == "text" {
-					text.WriteString(m.Params.Update.Content.Text)
+					chunk := m.Params.Update.Content.Text
+					if taskUpdateMarker.MatchString(chunk) {
+						// agy emits subprocess transcripts as prose chunks
+						// led by "[Task Update]" instead of ACP tool_call
+						// notifications. Treat them as a tool-call boundary
+						// so narration is dropped before the final answer
+						// is collected (issue #576).
+						if text.Len() > 0 {
+							text.Reset()
+						}
+						break
+					}
+					text.WriteString(chunk)
 				}
 			case "tool_call", "tool_call_update":
 				// A tool call after some narration means the accumulated
