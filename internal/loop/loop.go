@@ -159,13 +159,12 @@ type Runner struct {
 
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
-	// acknowledgeOpenedIssues runs at the very start of Run() and prepends the
-	// agentloop:seen block to each of these issues' bodies, so the reporter
-	// sees an immediate "received" acknowledgement (#539) even before the
-	// label-state-machine has classified the issue. nil/empty disables the
-	// fast ack — a freshly-opened issue then receives the regular per-tick
-	// managed blocks once a later tick picks it up. A fresh Runner is built
-	// per tick, so this naturally resets each round.
+	// syncWaitStateForOpenIssues visits these issues first when it sweeps the
+	// top-of-body "Current state:" line (#591), so a freshly-opened issue gets
+	// its "received, queued" acknowledgement as early in the tick as the old
+	// agentloop:seen fast-path used to provide it. nil/empty just leaves the
+	// sweep in plain numeric order — every open issue is still visited. A
+	// fresh Runner is built per tick, so this naturally resets each round.
 	OpenedIssues map[int]bool
 
 	// WebhookOK is true when the loop's forge webhook is wired (auto-install
@@ -374,17 +373,6 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("ensure labels: %w", err)
 	}
 	var errs []error
-	// Prepend the agentloop:seen "received" acknowledgement on every issue
-	// the webhook layer reported as freshly-opened since the previous tick
-	// (#539). Runs before the slower label-state-machine pass so the
-	// reporter sees confirmation that AgentLoop received the issue even if
-	// the rest of the tick takes a while or skips the issue (no input
-	// label, dependency wait). Per-issue failures are collected and joined
-	// with the rest of the tick's errors so one stuck ack does not block
-	// the others.
-	if err := r.acknowledgeOpenedIssues(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("acknowledge opened issues: %w", err))
-	}
 	// Re-attach to worker Jobs the previous leader (or this Pod before a
 	// crash) started but whose per-issue lockfile is missing or stale. Runs
 	// before resolveMultiLoop / reconcile / finish so the rest of the tick
@@ -481,6 +469,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// reflected in the issue list this scan reads.
 	if err := r.reconcileReverseDeps(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile reverse-deps: %w", err))
+	}
+	// Refresh the top-of-body "Current state:" line on every open issue
+	// (#591). Runs after every prompt's finish/start/poll so this tick's own
+	// label transitions are already reflected, and after reconcileReverseDeps
+	// so the body edits it makes are not clobbered. syncTimelineSection skips
+	// the forge write when the body is byte-identical, so steady-state ticks
+	// are no-ops; the first tick after rollout migrates each issue once.
+	if err := r.syncWaitStateForOpenIssues(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("sync wait-state: %w", err))
 	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
@@ -3658,10 +3655,15 @@ func issueToAgent(issue forges.Issue) agent.Issue {
 }
 
 // refreshAndSummarize re-reads issue n and refreshes the managed blocks on
-// its body: the collapsed agentloop:timeline block and the AgentLoop UI link
-// at the very top. A GetIssue failure is swallowed: the caller has already
-// committed the state transition, and the on-issue refresh is best-effort
-// bookkeeping.
+// its body: the collapsed agentloop:timeline block and the AgentLoop UI link.
+// A GetIssue failure is swallowed: the caller has already committed the state
+// transition, and the on-issue refresh is best-effort bookkeeping.
+//
+// This is a per-transition refresh; the final "wait-state block at the very
+// top" placement (#591) is owned by the per-tick syncWaitStateForOpenIssues
+// sweep, which force-tops the agentloop:waitstate block above the UI-link
+// block this call writes. The transient mid-tick ordering here does not
+// matter — the sweep runs once near the end of every tick and settles it.
 func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
 	refreshed, err := r.Tracker.GetIssue(ctx, n)
 	if err != nil {

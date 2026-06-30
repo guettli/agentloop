@@ -76,6 +76,16 @@ type fakeTracker struct {
 	// simulate a per-issue failure that must not block other issues.
 	failComment map[int]bool
 
+	// updateBodyErr[n] makes UpdateIssueBody for issue n return the given
+	// error, used to simulate a per-issue forge failure (e.g. a rate-limit
+	// hit) that the sweep must catch without failing the whole tick.
+	updateBodyErr map[int]error
+
+	// onUpdateIssueBody, if set, is invoked with the issue number on every
+	// successful UpdateIssueBody, so a test can observe the order in which a
+	// sweep visits issues.
+	onUpdateIssueBody func(number int)
+
 	// prsByPrefix maps a branch prefix (e.g. "issue-1-") to the PR the next
 	// FindPRByBranchPrefix call should return; nil means "no PR yet".
 	prsByPrefix map[string]*tracker.PR
@@ -260,6 +270,7 @@ func newFake() *fakeTracker {
 		ensured:                map[string]bool{},
 		labelDesc:              map[string]string{},
 		failComment:            map[int]bool{},
+		updateBodyErr:          map[int]error{},
 		prsByPrefix:            map[string]*tracker.PR{},
 		ciStatus:               map[string]string{},
 		prComments:             map[int][]forges.Comment{},
@@ -367,6 +378,11 @@ func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) 
 }
 
 func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string) error {
+	if f.updateBodyErr != nil {
+		if err := f.updateBodyErr[number]; err != nil {
+			return err
+		}
+	}
 	is, ok := f.issues[number]
 	if !ok {
 		return forges.ErrNotFound
@@ -374,6 +390,9 @@ func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string
 	is.Body = body
 	if f.bodyUpdates != nil {
 		f.bodyUpdates[number]++
+	}
+	if f.onUpdateIssueBody != nil {
+		f.onUpdateIssueBody(number)
 	}
 	return nil
 }
