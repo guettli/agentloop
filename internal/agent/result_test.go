@@ -283,6 +283,46 @@ func TestParseResultPlanningOnly(t *testing.T) {
 	}
 }
 
+// TestParseResultAgyTaskUpdateDropped is the issue #576 reproduction: the agy
+// wrapper streams subprocess transcripts as plain agent_message_chunk text led
+// by "<strong>[Task Update]</strong> ..." instead of ACP tool_call
+// notifications. Those chunks must be treated as a tool-call boundary so the
+// transcript is dropped and only the agent's final answer survives into
+// Result.Text — otherwise the noise ends up in the issue body / comment.
+func TestParseResultAgyTaskUpdateDropped(t *testing.T) {
+	const taskUpdate = `<strong>[Task Update]</strong> The background task ` + "`abc/task-1`" + ` has finished.\n**Exit Code**: 0\n**Stdout**:\n` + "```\nok  github.com/example/pkg\n```" + `\n**Stderr**:\n` + "```\n```" + `\n`
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + taskUpdate + `"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + taskUpdate + `"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I have successfully implemented the requested change."}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.Text != "I have successfully implemented the requested change." {
+		t.Errorf("Text = %q, want only the final summary", r.Text)
+	}
+}
+
+// TestParseResultAgyTaskUpdateOnly covers the worst-case agy stream: every
+// chunk is a "[Task Update]" transcript and there is no final summary chunk.
+// Result.Text must be empty so the loop never replaces an existing issue body
+// (or comment) with stdout/stderr noise.
+func TestParseResultAgyTaskUpdateOnly(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<strong>[Task Update]</strong> step 1"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[Task Update] step 2 (no <strong>)"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Errorf("Success = false, want true (%+v)", r)
+	}
+	if r.Text != "" {
+		t.Errorf("Text = %q, want empty (all chunks were task-update transcripts)", r.Text)
+	}
+}
+
 // TestParseResultToolCallBeforeAnyText: a tool call before any agent text
 // must not affect the buffer (nothing to reset), and the subsequent chunks
 // must be kept as the final message.
