@@ -25,6 +25,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/auth"
 	"github.com/guettli/agentloop/internal/forgeapi"
+	"github.com/guettli/agentloop/internal/redact"
 )
 
 // labelColor is used when agentloop creates a missing label.
@@ -633,11 +634,15 @@ func (c *Client) SetLabels(ctx context.Context, number int, labels []string) err
 }
 
 func (c *Client) CreateComment(ctx context.Context, number int, body string) error {
+	// Redaction is the last line of defense — do not bypass (issue #581).
+	body = redact.Content(body)
 	_, err := c.forge.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
 	return wrapWriteNotFound(err, fmt.Sprintf("create comment on issue #%d", number))
 }
 
 func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) error {
+	// Redaction is the last line of defense — do not bypass (issue #581).
+	body = redact.Content(body)
 	_, err := c.forge.Issues().Update(ctx, c.owner, c.repo, number, forges.UpdateIssueOpts{
 		Body: &body,
 	})
@@ -800,6 +805,8 @@ func (c *Client) giteaBranchSHA(ctx context.Context, name string) (string, error
 }
 
 func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, error) {
+	// Redaction is the last line of defense — do not bypass (issue #581).
+	opts.Body = redact.Content(opts.Body)
 	pr, err := c.forge.PullRequests().Create(ctx, c.owner, c.repo, forges.CreatePROpts{
 		Title:  opts.Title,
 		Body:   opts.Body,
@@ -814,6 +821,8 @@ func (c *Client) CreatePR(ctx context.Context, opts CreatePROpts) (int, string, 
 }
 
 func (c *Client) UpdatePRBody(ctx context.Context, number int, body string) error {
+	// Redaction is the last line of defense — do not bypass (issue #581).
+	body = redact.Content(body)
 	_, err := c.forge.PullRequests().Update(ctx, c.owner, c.repo, number, forges.UpdatePROpts{
 		Body: &body,
 	})
@@ -1115,6 +1124,8 @@ func (c *Client) SetPRLabels(ctx context.Context, number int, labels []string) e
 }
 
 func (c *Client) CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error) {
+	// Redaction is the last line of defense — do not bypass (issue #581).
+	body = redact.Content(body)
 	issue, err := c.forge.Issues().Create(ctx, c.owner, c.repo, forges.CreateIssueOpts{
 		Title:  title,
 		Body:   body,
