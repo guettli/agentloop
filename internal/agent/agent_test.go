@@ -493,8 +493,8 @@ func TestLoadConfigFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if len(c1.Agents) != 2 || c1.Agents[0] != "claude" || c1.Agents[1] != "agy" {
-		t.Errorf("expected [claude, agy], got %v", c1.Agents)
+	if len(c1.Agents) != 1 || c1.Agents[0] != "claude" {
+		t.Errorf("expected [claude], got %v", c1.Agents)
 	}
 
 	// Case 2: agent: empty, agents: empty
@@ -503,8 +503,8 @@ func TestLoadConfigFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if len(c2.Agents) != 2 || c2.Agents[0] != "claude" || c2.Agents[1] != "agy" {
-		t.Errorf("expected [claude, agy], got %v", c2.Agents)
+	if len(c2.Agents) != 1 || c2.Agents[0] != "claude" {
+		t.Errorf("expected [claude], got %v", c2.Agents)
 	}
 	if c2.Agent != "claude" {
 		t.Errorf("expected Agent to be defaulted to claude, got %q", c2.Agent)
@@ -520,7 +520,7 @@ func TestLoadConfigFallback(t *testing.T) {
 		t.Errorf("expected [codex], got %v", c3.Agents)
 	}
 
-	// Case 4: agents explicitly set
+	// Case 4: agents explicitly set (single entry)
 	path4 := writeTemp(t, "acpx-config-4", "agents:\n  - claude\n")
 	c4, err := LoadConfig(path4)
 	if err != nil {
@@ -528,6 +528,20 @@ func TestLoadConfigFallback(t *testing.T) {
 	}
 	if len(c4.Agents) != 1 || c4.Agents[0] != "claude" {
 		t.Errorf("expected [claude], got %v", c4.Agents)
+	}
+
+	// Case 5: agents explicitly set with multiple entries — operator-configured
+	// fallback chain must be preserved verbatim.
+	path5 := writeTemp(t, "acpx-config-5", "agents:\n  - claude\n  - codex\n")
+	c5, err := LoadConfig(path5)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(c5.Agents) != 2 || c5.Agents[0] != "claude" || c5.Agents[1] != "codex" {
+		t.Errorf("expected [claude, codex], got %v", c5.Agents)
+	}
+	if c5.Agent != "claude" {
+		t.Errorf("expected Agent to be defaulted to first agents entry, got %q", c5.Agent)
 	}
 }
 
@@ -545,14 +559,14 @@ func TestRunFallback(t *testing.T) {
 	stub := filepath.Join(dir, "fakeacpx")
 	script := `#!/bin/sh
 is_claude=0
-is_agy=0
+is_codex=0
 is_sessions=0
 for arg in "$@"; do
   if [ "$arg" = "claude" ]; then
     is_claude=1
   fi
-  if [ "$arg" = "agy" ]; then
-    is_agy=1
+  if [ "$arg" = "codex" ]; then
+    is_codex=1
   fi
   if [ "$arg" = "sessions" ]; then
     is_sessions=1
@@ -568,8 +582,8 @@ if [ $is_claude -eq 1 ]; then
   exit 1
 fi
 
-if [ $is_agy -eq 1 ]; then
-  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from agy"}}}}'
+if [ $is_codex -eq 1 ]; then
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from codex"}}}}'
   echo '{"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}'
   exit 0
 fi
@@ -587,7 +601,7 @@ exit 2
 
 	spec := StartSpec{
 		Bin:        stub,
-		Config:     &Config{Agent: "claude", Agents: []string{"claude", "agy"}},
+		Config:     &Config{Agent: "claude", Agents: []string{"claude", "codex"}},
 		CloneDir:   cloneDir,
 		Session:    "agentloop-test-fallback",
 		PromptPath: promptPath,
@@ -600,7 +614,7 @@ exit 2
 		t.Fatalf("expected successful fallback, got error: %v", err)
 	}
 
-	// Verify that output.json has agy result
+	// Verify that output.json has codex result
 	res, err := ReadResult(runDir)
 	if err != nil {
 		t.Fatalf("failed to read result: %v", err)
@@ -608,16 +622,16 @@ exit 2
 	if !res.Success {
 		t.Fatalf("expected successful result, got %+v", res)
 	}
-	if res.Text != "hello from agy" {
-		t.Errorf("result text = %q, want %q", res.Text, "hello from agy")
+	if res.Text != "hello from codex" {
+		t.Errorf("result text = %q, want %q", res.Text, "hello from codex")
 	}
 
-	// Verify that staged acpx-config was updated to agy
+	// Verify that staged acpx-config was updated to codex
 	cfg, err := LoadConfig(filepath.Join(runDir, AcpxConfigFile))
 	if err != nil {
 		t.Fatalf("failed to load staged config: %v", err)
 	}
-	if cfg.Agent != "agy" {
-		t.Errorf("expected staged config agent to be 'agy', got %q", cfg.Agent)
+	if cfg.Agent != "codex" {
+		t.Errorf("expected staged config agent to be 'codex', got %q", cfg.Agent)
 	}
 }
