@@ -479,6 +479,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.syncWaitStateForOpenIssues(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("sync wait-state: %w", err))
 	}
+	// Answer-lane: detect @<botUsername> mentions on open issues and PRs
+	// and either dispatch an agent to answer (allowlisted asker) or post a
+	// refusal (non-allowlisted asker). Runs alongside the existing prompts
+	// and is disabled when Config.BotUsername is empty (issue #597).
+	if err := r.scanMentions(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.

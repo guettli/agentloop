@@ -10,6 +10,10 @@
     ]
   },
   "properties": {
+    "botUsername": {
+      "description": "Forge login the loop's own PAT authenticates as. When set, the loop watches issue and PR comments for \"@\u003cbotUsername\u003e\" mentions and either answers (allowlisted asker) or posts a refusal (non-allowlisted asker). Empty disables the mention-answer feature.",
+      "type": "string"
+    },
     "botUsernames": {
       "description": "Optional second allowlist for trusted forge automation accounts (e.g. \"forgejo-actions\", \"github-actions[bot]\", \"gitea-actions\") that may task the loop the same way a human in usernames does. Must not overlap with usernames.",
       "examples": [
