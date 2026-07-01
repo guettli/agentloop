@@ -59,12 +59,17 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !ok {
 		repo = t.DefaultRepo
 	}
+	op := OpFromContext(req.Context())
+	if op == "" {
+		op = callerOp()
+	}
 
 	ev := CallEvent{
 		Method:   req.Method,
 		Route:    NormalizeRoute(req.URL.Path),
 		Repo:     repo,
 		Loop:     loop,
+		Op:       op,
 		Duration: elapsed,
 		BytesIn:  reqLen(req),
 	}

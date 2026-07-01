@@ -23,6 +23,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -58,11 +59,17 @@ type Observer interface {
 // Loop is the loop name extracted from the request context (LoopFromContext);
 // callers may set "" when no loop is attributed (e.g. an interactive WebUI
 // call).
+//
+// Op names the agentloop function that issued the call (e.g.
+// "tracker.ListOpenPRsConditional"), so `sum by (op)` ranks code paths by call
+// volume and disambiguates callers that share a route (issue #620). It is "" when
+// the issuer could not be attributed to an agentloop frame.
 type CallEvent struct {
 	Method     string
 	Route      string
 	Repo       string // "owner/repo", or "" when unknown (e.g. /user)
 	Loop       string
+	Op         string
 	StatusCode int
 	Duration   time.Duration
 	BytesIn    int64 // request body size, 0 when unknown
@@ -96,6 +103,7 @@ type ctxKey int
 
 const (
 	loopCtxKey ctxKey = iota + 1
+	opCtxKey
 )
 
 // WithLoop returns a copy of ctx that carries loop as the attribution label
@@ -116,6 +124,80 @@ func LoopFromContext(ctx context.Context) string {
 		return v
 	}
 	return ""
+}
+
+// WithOp returns a copy of ctx that carries op as the issuing-code attribution
+// for any forge call issued under it, overriding the stack-based auto-detection
+// (issue #620). Use it when the auto-detected function name is not the
+// meaningful caller. The empty string clears the override.
+func WithOp(ctx context.Context, op string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, opCtxKey, op)
+}
+
+// OpFromContext returns the op set by WithOp, or "" when none.
+func OpFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, _ := ctx.Value(opCtxKey).(string); v != "" {
+		return v
+	}
+	return ""
+}
+
+// agentloopModulePrefix is the import-path prefix of this module's packages;
+// callerOp uses it to find the first application frame in a call stack.
+const agentloopModulePrefix = "github.com/guettli/agentloop/"
+
+// callerOp walks the current call stack and returns a short identifier for the
+// first agentloop frame that issued the forge request — the function that
+// called into the forge library / go-github / the direct REST helpers. Frames
+// inside this package (the transport itself) and the runtime / net-http / forge
+// library are skipped, so the label lands on the meaningful issuer (e.g.
+// "tracker.ListOpenPRsConditional"), disambiguating callers that share a route.
+// Returns "" when no agentloop frame is found.
+func callerOp() string {
+	var pcs [40]uintptr
+	// Skip runtime.Callers and callerOp; RoundTrip and any other forgeapi frames
+	// are filtered by the package check below, so no meaningful caller is missed.
+	n := runtime.Callers(2, pcs[:])
+	if n == 0 {
+		return ""
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	// Skip frames in this package precisely (the trailing dot bounds the match to
+	// the forgeapi package itself, not a hypothetical forgeapi* sibling).
+	const selfPkg = agentloopModulePrefix + "internal/forgeapi."
+	for {
+		f, more := frames.Next()
+		if strings.HasPrefix(f.Function, agentloopModulePrefix) &&
+			!strings.HasPrefix(f.Function, selfPkg) {
+			return shortOp(f.Function)
+		}
+		if !more {
+			break
+		}
+	}
+	return ""
+}
+
+// shortOp trims a fully-qualified function name to a compact "pkg.Func" form:
+// it drops the module path and the internal/ prefix, and collapses the receiver
+// so both "tracker.(*Client).ListOpenPRs" and "tracker.(*CachedClient).X"
+// render as "tracker.ListOpenPRs" / "tracker.X".
+func shortOp(fn string) string {
+	fn = strings.TrimPrefix(fn, agentloopModulePrefix)
+	fn = strings.TrimPrefix(fn, "internal/")
+	// Collapse a "pkg.(*Recv).Method" receiver to "pkg.Method".
+	if i := strings.Index(fn, ".("); i >= 0 {
+		if j := strings.LastIndex(fn, ")."); j >= 0 && j > i {
+			fn = fn[:i] + "." + fn[j+2:]
+		}
+	}
+	return fn
 }
 
 // NormalizeRoute turns a raw request path (with query) into a low-cardinality
