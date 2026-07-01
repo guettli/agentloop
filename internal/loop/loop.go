@@ -1231,7 +1231,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 			r.cleanup(issue.Number)
 			errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
-			uiLink := fmt.Sprintf("%s/#/issues/%s/%d", uiLinkBaseURL, r.Loop.Name, issue.Number)
+			uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Loop.Name, issue.Number)
 			note := fmt.Sprintf(
 				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s) See [AgentLoop UI](%s) for account details.",
 				until.Format(time.RFC3339), errMsg, uiLink)

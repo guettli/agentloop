@@ -13,6 +13,7 @@
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
+  import RunDetail from "./routes/RunDetail.svelte";
   import Login from "./routes/Login.svelte";
 
   let showConnect = $state(false);
@@ -95,6 +96,8 @@
     <LoopTokens loop={$route.loop} />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
+  {:else if $route.name === "run"}
+    <RunDetail loop={$route.loop} number={$route.number} run={$route.run} />
   {/if}
 </main>
 

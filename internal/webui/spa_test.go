@@ -96,6 +96,7 @@ func TestSPAServesDeepLinks(t *testing.T) {
 	for _, path := range []string{
 		"/loops/agentloop",
 		"/issues/agentloop/123",
+		"/issues/agentloop/123/runs/run-20260101T000000.000000000Z",
 	} {
 		w := get(t, s, path)
 		if w.Code != http.StatusOK {

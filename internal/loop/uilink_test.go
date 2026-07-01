@@ -9,20 +9,21 @@ import (
 )
 
 // TestRenderUILinkSection asserts the formatted markdown matches the
-// hash-routed deep-link contract described in issue #454.
+// History-API deep-link contract (issue #601): the SPA is history-routed
+// (/issues/{loop}/{number}), no leading `#/`.
 func TestRenderUILinkSection(t *testing.T) {
 	got := renderUILinkSection("repo-name", 42)
-	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/repo-name/42)"
+	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/repo-name/42)"
 	if got != want {
 		t.Errorf("renderUILinkSection = %q, want %q", got, want)
 	}
 }
 
-// TestRenderRunUILink asserts the per-run deep-link format (issue #587):
-// /#/issues/{loop}/{number}/runs/{run}.
+// TestRenderRunUILink asserts the per-run deep-link format (issues #587, #601):
+// /issues/{loop}/{number}/runs/{run}.
 func TestRenderRunUILink(t *testing.T) {
 	got := renderRunUILink("old run", "r", 7, "run-20260101T000000.000000000Z")
-	want := "[old run](https://agentloop.thomas-guettler.de/#/issues/r/7/runs/run-20260101T000000.000000000Z)"
+	want := "[old run](https://agentloop.thomas-guettler.de/issues/r/7/runs/run-20260101T000000.000000000Z)"
 	if got != want {
 		t.Errorf("renderRunUILink = %q, want %q", got, want)
 	}
@@ -82,7 +83,7 @@ func TestSyncCodePRIssueLinkForcesUILinkToTop(t *testing.T) {
 		Number: num,
 		Head:   "issue-1-foo",
 		Body: issueOpen + "\nCloses #1 — T\n" + issueClose + "\n\n" +
-			uiOpen + "\n[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/r/1)\n" + uiClose + "\n\n" +
+			uiOpen + "\n[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)\n" + uiClose + "\n\n" +
 			"agent's original PR body",
 	}
 
@@ -135,7 +136,7 @@ func TestSyncCodePRIssueLinkPrependsUILink(t *testing.T) {
 	if !strings.HasPrefix(body, uiOpen) {
 		t.Errorf("body should start with %q, got %q", uiOpen, body)
 	}
-	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/r/1)"
+	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)"
 	if !strings.Contains(body, want) {
 		t.Errorf("body should contain %q, got %q", want, body)
 	}
@@ -174,7 +175,7 @@ func TestSyncIssueUILinkPrependsUILink(t *testing.T) {
 	if !strings.HasPrefix(updated.Body, uiOpen) {
 		t.Errorf("issue body should start with the UI-link block, got %q", updated.Body)
 	}
-	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/r/1)"
+	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)"
 	if !strings.Contains(updated.Body, want) {
 		t.Errorf("issue body should contain %q, got %q", want, updated.Body)
 	}
@@ -207,7 +208,7 @@ func TestSyncIssueUILinkMovesUILinkAboveExistingManagedBlocks(t *testing.T) {
 	// link was installed by a previous tick: the plan block has been
 	// prepended above the UI link.
 	f.issues[1].Body = planOpen + "\nplan body\n" + planClose + "\n\n" +
-		uiOpen + "\n[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/#/issues/r/1)\n" + uiClose + "\n\n" +
+		uiOpen + "\n[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)\n" + uiClose + "\n\n" +
 		"Original issue body text."
 
 	r := newRunner(t, f, "")

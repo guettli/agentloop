@@ -14,6 +14,11 @@ export type LoopView = Schemas["LoopView"];
 export type IssueView = Schemas["IssueView"];
 export type IssuesPage = Schemas["IssuesPage"];
 export type IssueDetail = Schemas["IssueDetail"];
+export type RunView = Schemas["RunView"];
+export type RunDetail = Schemas["RunDetail"];
+export type RunResult = Schemas["RunResult"];
+export type Transcript = Schemas["Transcript"];
+export type TranscriptEntry = Schemas["TranscriptEntry"];
 export type TimelineSegment = Schemas["TimelineSegment"];
 export type TimelineEvent = Schemas["TimelineEvent"];
 export type SummaryView = Schemas["SummaryView"];
@@ -102,6 +107,16 @@ export const api = {
   },
   getIssue: (loop: string, n: number) =>
     request<IssueDetail>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}`),
+  getRun: (loop: string, n: number, run: string) =>
+    request<RunDetail>(
+      "GET",
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/runs/${encodeURIComponent(run)}`,
+    ),
+  // runFileURL builds the raw-file download URL. The endpoint streams the file
+  // as application/octet-stream, so callers surface it as an <a href download>
+  // anchor rather than fetching the bytes into memory.
+  runFileURL: (loop: string, n: number, run: string, file: "output.json" | "prompt.txt" | "stderr.log") =>
+    `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/runs/${encodeURIComponent(run)}/files/${file}`,
   getLoopTokens: (loop: string, opts?: { days?: number }) => {
     const params = new URLSearchParams();
     if (opts?.days != null) params.set("days", String(opts.days));

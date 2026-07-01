@@ -190,7 +190,7 @@ func renderPlanFeedbackComment(loopName string, number int, forwarded []pendingF
 	var sb strings.Builder
 	sb.WriteString(agentloopCommentPrefix)
 	sb.WriteString(" revised the plan in response to your feedback.\n\n")
-	fmt.Fprintf(&sb, "[Open plan diff in AgentLoop UI](%s/#/issues/%s/%d/plan-diff)\n\n",
+	fmt.Fprintf(&sb, "[Open plan diff in AgentLoop UI](%s/issues/%s/%d/plan-diff)\n\n",
 		uiLinkBaseURL, loopName, number)
 	sb.WriteString("### Feedback addressed\n\n")
 	for i, c := range forwarded {

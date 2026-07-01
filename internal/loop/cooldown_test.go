@@ -223,7 +223,7 @@ func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
 	if strings.Contains(c, "account:") {
 		t.Errorf("cooldown comment must not contain the \"account:\" suffix: %q", c)
 	}
-	wantLink := "https://agentloop.thomas-guettler.de/#/issues/r/1"
+	wantLink := "https://agentloop.thomas-guettler.de/issues/r/1"
 	if !strings.Contains(c, wantLink) {
 		t.Errorf("cooldown comment must link to the AgentLoop UI (%s): %q", wantLink, c)
 	}
