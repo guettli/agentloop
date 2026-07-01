@@ -181,6 +181,11 @@ CGO_ENABLED=0 go build -o /usr/local/bin/agentloop ./
 pnpm install --frozen-lockfile
 export PATH="/workspace/node_modules/.bin:$PATH"
 
+# The env.required check asserts XDG_CACHE_HOME is set the way the shipped
+# worker manifest sets it. The devcontainer image does not set it — the
+# runtime one does — so mirror that here.
+export XDG_CACHE_HOME=/root/.cache
+
 # Doctor gets the profile=ci contract: everything worker asserts, but the
 # credential helper accepts an injected marker token so this runs without a
 # real forge secret. Agent CLIs live in the worker image, not this CI image;
