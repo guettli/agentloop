@@ -11,9 +11,10 @@ import (
 // — properties of the issue itself, not of any specific prompt.
 const uiLinkMarker = "agentloop:ui-link"
 
-// uiLinkBaseURL is the public AgentLoop web UI. The deep-link path is hash-
-// routed (/#/issues/{loop}/{number}) so the same SPA build resolves the URL
-// without a server-side redirect.
+// uiLinkBaseURL is the public AgentLoop web UI. The deep-link path uses the
+// SPA's History API routing (/issues/{loop}/{number}); the router still
+// redirects legacy /#/... bookmarks to the clean URL so old comments keep
+// working (see frontend/src/lib/router.ts).
 const uiLinkBaseURL = "https://agentloop.thomas-guettler.de"
 
 // renderUILinkSection returns the markdown for the AgentLoop UI link block:
@@ -21,18 +22,15 @@ const uiLinkBaseURL = "https://agentloop.thomas-guettler.de"
 // developer reading the issue or PR description in the forge can jump
 // straight to the agent's per-issue view.
 func renderUILinkSection(loopName string, number int) string {
-	return fmt.Sprintf("[Open in AgentLoop UI](%s/#/issues/%s/%d)", uiLinkBaseURL, loopName, number)
+	return fmt.Sprintf("[Open in AgentLoop UI](%s/issues/%s/%d)", uiLinkBaseURL, loopName, number)
 }
 
 // renderRunUILink returns a markdown link to one specific run's view in the
-// AgentLoop web UI: /#/issues/{loop}/{number}/runs/{run}. The resume comments
+// AgentLoop web UI: /issues/{loop}/{number}/runs/{run}. The resume comments
 // use it so a reader can jump straight to the run that just failed and the
-// fresh run agentloop launched to recover (issue #587). The SPA route for
-// /runs/{run} is forward-compatible — the URL is well-formed even before the
-// SPA grows a dedicated view, the same precedent as the existing /plan-diff
-// deep-link.
+// fresh run agentloop launched to recover (issue #587).
 func renderRunUILink(label, loopName string, number int, runName string) string {
-	return fmt.Sprintf("[%s](%s/#/issues/%s/%d/runs/%s)", label, uiLinkBaseURL, loopName, number, runName)
+	return fmt.Sprintf("[%s](%s/issues/%s/%d/runs/%s)", label, uiLinkBaseURL, loopName, number, runName)
 }
 
 // appendRunLinks appends "old run" / "new run" deep-links to a resume comment

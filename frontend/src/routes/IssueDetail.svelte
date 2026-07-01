@@ -239,7 +239,7 @@
         <tbody>
           {#each detail.runs as run (run.id)}
             <tr>
-              <td>{run.name}</td>
+              <td><a href={links.run(loop, number, run.name)}>{run.name}</a></td>
               <td class="muted">{new Date(run.start).toLocaleString()}</td>
               <td>
                 {#if run.result?.success}
