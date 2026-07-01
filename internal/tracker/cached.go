@@ -328,6 +328,7 @@ func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
 		c.recordCache("list_open_prs", true)
 		return prs, nil
 	}
+	haveCached := c.openPRsHasSeen
 	c.openPRsMu.Unlock()
 	cond, ok := c.under.(conditionalTracker)
 	if !ok {
@@ -339,7 +340,16 @@ func (c *CachedClient) ListOpenPRs(ctx context.Context) ([]PR, error) {
 		c.stashOpenPRs(prs)
 		return prs, nil
 	}
-	prevEtag, _, _, _ := c.mirror.GetETag(forgemirror.OpenPRsKey())
+	// Only revalidate with the stored ETag when we still hold the payload to
+	// serve on a 304. After a restart the in-memory slot is empty while the ETag
+	// persists in the mirror, so an unguarded conditional GET would take the
+	// notModified branch and return the nil slot as an empty PR list (issue
+	// #612). Dropping prevEtag makes the first post-restart call a normal GET
+	// that repopulates the slot; subsequent ticks revalidate for free.
+	prevEtag := ""
+	if haveCached {
+		prevEtag, _, _, _ = c.mirror.GetETag(forgemirror.OpenPRsKey())
+	}
 	prs, notModified, etag, err := cond.ListOpenPRsConditional(ctx, prevEtag)
 	if err != nil {
 		return nil, err
@@ -431,6 +441,7 @@ func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, err
 		c.recordCache("list_workflow_runs", true)
 		return runs, nil
 	}
+	haveCached := c.workflowRunsHasSeen
 	c.workflowRunsMu.Unlock()
 	cond, ok := c.under.(conditionalTracker)
 	if !ok {
@@ -442,7 +453,13 @@ func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, err
 		c.stashWorkflowRuns(runs)
 		return runs, nil
 	}
-	prevEtag, _, _, _ := c.mirror.GetETag(forgemirror.WorkflowRunsKey())
+	// See ListOpenPRs: only revalidate with the stored ETag when the in-memory
+	// slot still holds the payload to serve on a 304, else a post-restart 304
+	// would surface the nil slot as an empty run list (issue #612).
+	prevEtag := ""
+	if haveCached {
+		prevEtag, _, _, _ = c.mirror.GetETag(forgemirror.WorkflowRunsKey())
+	}
 	runs, notModified, etag, err := cond.ListWorkflowRunsConditional(ctx, prevEtag)
 	if err != nil {
 		return nil, err
@@ -798,15 +815,44 @@ func (c *CachedClient) FetchLabelEvents(ctx context.Context, n int) ([]forgemirr
 // ---- forgemirror.ListFetcher (underlying list GETs for ColdSync) ----------
 
 func (c *CachedClient) FetchIssuesByLabel(ctx context.Context, label string) ([]forgemirror.IssueRow, error) {
-	issues, err := c.under.ListIssuesByLabel(ctx, label, false)
+	cond, ok := c.under.(conditionalIssueLister)
+	if !ok {
+		issues, err := c.under.ListIssuesByLabel(ctx, label, false)
+		if err != nil {
+			return nil, err
+		}
+		return issueRowsFromForge(issues), nil
+	}
+	// Conditional resync (issue #613): revalidate the label's issue set with the
+	// ETag stored beside its already-mirrored rows. A 304 means the set is
+	// unchanged, so we upsert nothing and the existing rows stand — no
+	// payload-loss across restarts because the rows live in the same SQLite DB
+	// as the ETag.
+	key := forgemirror.IssueLabelListKey(label)
+	prevEtag, _, _, _ := c.mirror.GetETag(key)
+	issues, notModified, etag, err := cond.ListIssuesByLabelConditional(ctx, label, prevEtag)
 	if err != nil {
 		return nil, err
 	}
+	if notModified {
+		c.recordCache("issues_by_label", true)
+		_ = c.mirror.TouchFetchedAt(key, c.now())
+		return nil, nil
+	}
+	c.recordCache("issues_by_label", false)
+	if etag != "" {
+		_ = c.mirror.SetETag(key, etag, c.now())
+	}
+	return issueRowsFromForge(issues), nil
+}
+
+// issueRowsFromForge converts a slice of forge issues to mirror rows.
+func issueRowsFromForge(issues []forges.Issue) []forgemirror.IssueRow {
 	out := make([]forgemirror.IssueRow, 0, len(issues))
 	for _, i := range issues {
 		out = append(out, issueRowFromForge(i))
 	}
-	return out, nil
+	return out
 }
 
 func (c *CachedClient) FetchPRsByLabel(ctx context.Context, label string) ([]forgemirror.PRRow, error) {

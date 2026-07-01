@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 )
@@ -22,6 +24,102 @@ type conditionalTracker interface {
 	ListWorkflowRunsConditional(ctx context.Context, prevEtag string) (runs []WorkflowRun, notModified bool, etag string, err error)
 	ListOpenPRsConditional(ctx context.Context, prevEtag string) (prs []PR, notModified bool, etag string, err error)
 	CheckRepoWriteAccessConditional(ctx context.Context, prevEtag string) (notModified bool, etag string, err error)
+}
+
+// conditionalIssueLister is the optional capability CachedClient.FetchIssuesByLabel
+// (the mirror resync's ListFetcher) probes for. It carries an ETag so ColdSync
+// and the hourly resync issue GitHub conditional requests per watched label and
+// pay near-zero quota when the label's issue set is unchanged (issue #613).
+// Kept out of the Tracker interface so test fakes need not implement it — the
+// CachedClient falls back to the unconditional ListIssuesByLabel when absent.
+type conditionalIssueLister interface {
+	ListIssuesByLabelConditional(ctx context.Context, label, prevEtag string) (issues []forges.Issue, notModified bool, etag string, err error)
+}
+
+// ListIssuesByLabelConditional is the conditional-request form of
+// ListIssuesByLabel(state=all) used by the mirror resync. On non-GitHub
+// backends it returns the unconditional listing (notModified=false, etag="") so
+// the caller behaves as before. On a 304 it returns notModified=true and no
+// issues — the caller leaves the already-mirrored rows untouched. On a 200 it
+// returns the label's issues plus the server ETag to persist for next time.
+//
+// The probe sorts by updated-desc so every issue that changed since the last
+// resync (created, edited, (un)labeled, closed) sits on the first page: an
+// unchanged set therefore revalidates as a single 304, and a changed set whose
+// first page is complete is parsed in place. Only a label whose listing spans
+// more than one page (>100 all-state issues) falls back to the paginated
+// cross-forge path for the authoritative full set.
+func (c *Client) ListIssuesByLabelConditional(ctx context.Context, label, prevEtag string) ([]forges.Issue, bool, string, error) {
+	if c.forgeType != forges.GitHub {
+		issues, err := c.ListIssuesByLabel(ctx, label, false)
+		return issues, false, "", err
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/issues?state=all&labels=%s&sort=updated&direction=desc&per_page=100",
+		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), url.QueryEscape(label))
+	resp, err := c.condGet(ctx, u, prevEtag, "list issues by label")
+	if err != nil {
+		return nil, false, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, true, resp.Header.Get("ETag"), nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, "", fmt.Errorf("list issues by label %q: HTTP %d", label, resp.StatusCode)
+	}
+	etag := resp.Header.Get("ETag")
+	// A multi-page listing means >100 all-state issues carry the label; defer to
+	// the proven paginated path for the complete set rather than only page one.
+	if linkHasNext(resp.Header.Get("Link")) {
+		issues, err := c.ListIssuesByLabel(ctx, label, false)
+		return issues, false, etag, err
+	}
+	var raw []struct {
+		Number    int       `json:"number"`
+		Title     string    `json:"title"`
+		Body      string    `json:"body"`
+		State     string    `json:"state"`
+		HTMLURL   string    `json:"html_url"`
+		UpdatedAt time.Time `json:"updated_at"`
+		User      struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		PullRequest *struct{} `json:"pull_request"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, false, "", fmt.Errorf("decode issues by label %q: %w", label, err)
+	}
+	out := make([]forges.Issue, 0, len(raw))
+	for _, r := range raw {
+		// The GitHub issues endpoint returns pull requests too; the mirror wants
+		// issues only (PRs are seeded via the PR-list path).
+		if r.PullRequest != nil {
+			continue
+		}
+		labels := make([]forges.Label, 0, len(r.Labels))
+		for _, l := range r.Labels {
+			labels = append(labels, forges.Label{Name: l.Name})
+		}
+		out = append(out, forges.Issue{
+			Number:    r.Number,
+			Title:     r.Title,
+			Body:      r.Body,
+			State:     r.State,
+			Author:    forges.User{Login: r.User.Login},
+			HTMLURL:   r.HTMLURL,
+			Labels:    labels,
+			UpdatedAt: r.UpdatedAt,
+		})
+	}
+	return out, false, etag, nil
+}
+
+// linkHasNext reports whether a GitHub Link header advertises a rel="next" page.
+func linkHasNext(link string) bool {
+	return strings.Contains(link, `rel="next"`)
 }
 
 // ListWorkflowRunsConditional is the conditional-request form of
