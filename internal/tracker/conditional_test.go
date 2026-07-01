@@ -558,3 +558,88 @@ func TestListWorkflowRunsNoStaleETagAfterRestart(t *testing.T) {
 		t.Fatalf("post-restart first call must not send the stale persisted ETag; got %q", under2.wfPrevEtags[0])
 	}
 }
+
+// TestClientListOpenPRsConditionalParsesHeadSHA asserts the raw /pulls
+// conditional path carries the PR head SHA (issue #618): FindPRByBranchPrefix
+// serves the branch → SHA from this listing, so a dropped SHA would force a
+// separate branch lookup and defeat the caching.
+func TestClientListOpenPRsConditionalParsesHeadSHA(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/pulls" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		w.Header().Set("ETag", `"prs-1"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`[{"number":9,"title":"t","state":"open","head":{"ref":"issue-9-fix","sha":"sha9"},"base":{"ref":"main"},"html_url":"u","labels":[]}]`))
+	}))
+	defer srv.Close()
+	cli := &Client{owner: "o", repo: "r", token: "t", domain: "github.com", forgeType: forges.GitHub, apiBase: srv.URL}
+
+	prs, notMod, etag, err := cli.ListOpenPRsConditional(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListOpenPRsConditional: %v", err)
+	}
+	if notMod || etag != `"prs-1"` {
+		t.Fatalf("first call: notMod=%v etag=%q", notMod, etag)
+	}
+	if len(prs) != 1 || prs[0].Number != 9 {
+		t.Fatalf("parsed PRs = %+v", prs)
+	}
+	if prs[0].HeadSHA != "sha9" {
+		t.Fatalf("head SHA must be parsed; got %q", prs[0].HeadSHA)
+	}
+	if prs[0].Head != "issue-9-fix" {
+		t.Fatalf("head ref = %q", prs[0].Head)
+	}
+}
+
+// TestCachedFindPRUsesCachedOpenPRList is the core issue-#618 fix: on a GitHub
+// (conditional) backend, FindPRByBranchPrefix resolves the branch from the
+// shared, TTL-cached open-PR listing instead of issuing an uncached /pulls list
+// per call. The first probe lists once and seeds the mirror; a second probe is
+// served from the mirror without another listing.
+func TestCachedFindPRUsesCachedOpenPRList(t *testing.T) {
+	c, under, m := cachedCondClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	under.openPRConditional = true
+	under.openPRResp = []PR{{Number: 9, Head: "issue-9-fix", HeadSHA: "sha9", HTMLURL: "u"}}
+	under.openPREtagResp = `"prs-1"`
+	// under.findPR stays nil: if the code wrongly fell through to the live
+	// resolver it would return nil and fail the assertions below.
+
+	got, err := c.FindPRByBranchPrefix(context.Background(), "issue-9-")
+	if err != nil {
+		t.Fatalf("first FindPRByBranchPrefix: %v", err)
+	}
+	if got == nil || got.Number != 9 || got.HeadSHA != "sha9" {
+		t.Fatalf("first probe must resolve from the open-PR list; got %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.openPRCalls); n != 1 {
+		t.Fatalf("first probe should list once; openPRCalls=%d, want 1", n)
+	}
+	if _, err := m.FindPRByBranchPrefix("issue-9-"); err != nil {
+		t.Fatalf("mirror should have been seeded: %v", err)
+	}
+
+	// Second probe: served from the mirror row (SHA resolved), no new listing.
+	got, err = c.FindPRByBranchPrefix(context.Background(), "issue-9-")
+	if err != nil {
+		t.Fatalf("second FindPRByBranchPrefix: %v", err)
+	}
+	if got == nil || got.HeadSHA != "sha9" {
+		t.Fatalf("second probe should be served from the mirror; got %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.openPRCalls); n != 1 {
+		t.Fatalf("second probe must not re-list; openPRCalls=%d, want 1", n)
+	}
+
+	// A prefix with no open PR returns nil without falling back to a live list.
+	got, err = c.FindPRByBranchPrefix(context.Background(), "issue-404-")
+	if err != nil {
+		t.Fatalf("absent-prefix FindPRByBranchPrefix: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("absent prefix must return nil; got %+v", got)
+	}
+}
