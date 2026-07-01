@@ -232,6 +232,7 @@ func (c *Client) ListOpenPRsConditional(ctx context.Context, prevEtag string) ([
 			Number:  p.Number,
 			Head:    p.Head.Ref,
 			Base:    p.Base.Ref,
+			HeadSHA: p.Head.SHA,
 			HTMLURL: p.HTMLURL,
 			Labels:  labels,
 		})
