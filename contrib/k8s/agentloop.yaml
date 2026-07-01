@@ -114,6 +114,14 @@ spec:
 # needs to carry the agent CLIs it launches (`acpx` and whichever agent CLI
 # `acpx` runs) — a custom `workerImage` does not need to bake `agentloop` in.
 # See KUBERNETES.md "Worker image" for the full requirements.
+#
+# The `doctor` init-container then runs `agentloop doctor --profile worker`
+# with the same env + mounts as the run-issue container. It asserts the worker
+# environment contract (acpx + agent CLIs on PATH, git credential helper
+# returns a token, HOME writable) so a broken PATH or missing binary fails the
+# Pod at Init:Error with a named assertion, instead of producing an empty
+# output.json hours later. See KUBERNETES.md "Guarding the worker environment"
+# for the tunables (--agent list, --shadow-root, extra --host entries).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -142,6 +150,29 @@ data:
           "image": "ghcr.io/guettli/agentloop:latest",
           "command": ["sh", "-c", "cp /usr/local/bin/agentloop /agentloop-bin/agentloop"],
           "volumeMounts": [
+            { "name": "agentloop-bin", "mountPath": "/agentloop-bin" }
+          ]
+        },
+        {
+          "name": "doctor",
+          "image": "ghcr.io/guettli/agentloop:latest",
+          "command": [
+            "/agentloop-bin/agentloop", "doctor",
+            "--profile", "worker",
+            "--host", "github.com",
+            "--agent", "claude",
+            "--home", "/home/agentloop"
+          ],
+          "envFrom": [
+            { "secretRef": { "name": "agentloop-secrets" } }
+          ],
+          "env": [
+            { "name": "HOME", "value": "/home/agentloop" },
+            { "name": "XDG_CACHE_HOME", "value": "/data" }
+          ],
+          "volumeMounts": [
+            { "name": "data",          "mountPath": "/data" },
+            { "name": "home",          "mountPath": "/home/agentloop" },
             { "name": "agentloop-bin", "mountPath": "/agentloop-bin" }
           ]
         }
