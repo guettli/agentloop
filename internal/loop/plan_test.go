@@ -120,7 +120,7 @@ func TestRenderPlanFeedbackComment(t *testing.T) {
 		t.Errorf("body must start with %q so it self-filters on the next tick; got:\n%s", agentloopCommentPrefix, body)
 	}
 	for _, want := range []string{
-		uiLinkBaseURL + "/#/issues/demo/7/plan-diff",
+		uiLinkBaseURL + "/issues/demo/7/plan-diff",
 		"### Feedback addressed",
 		"> @alice ([comment 100](https://example/issuecomment/100)):",
 		"> first feedback line",

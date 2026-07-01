@@ -137,7 +137,7 @@ func TestApplyWaitStateNoteFreshIssueWritesBlock(t *testing.T) {
 // carries the agentloop:ui-link block at the top, applyWaitStateNote
 // force-tops the wait-state block above it (#591).
 func TestApplyWaitStateNoteForcesTopOverUILink(t *testing.T) {
-	body := "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/#/issues/r/1)\n<!-- /agentloop:ui-link -->\n\nFeature.\n"
+	body := "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/issues/r/1)\n<!-- /agentloop:ui-link -->\n\nFeature.\n"
 	got := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true)
 	waitIdx := strings.Index(got, "<!-- agentloop:waitstate -->")
 	uiIdx := strings.Index(got, "<!-- agentloop:ui-link -->")

@@ -150,7 +150,7 @@ func TestDiffSnapshotDetectsEditedComment(t *testing.T) {
 // loop and spams "resuming (attempt N/M)" comments until the budget is spent.
 func TestDiffSnapshotIgnoresTimelineChurn(t *testing.T) {
 	body := func(timeline string) string {
-		return "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/#/issues/x/166)\n<!-- /agentloop:ui-link -->\n\n" +
+		return "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/issues/x/166)\n<!-- /agentloop:ui-link -->\n\n" +
 			"The Linux Build is a tgz: Better solutions?\n\n" +
 			"<!-- agentloop:timeline -->\n" + timeline + "\n<!-- /agentloop:timeline -->\n\n" +
 			summaryDelimiter + "<!-- agentloop-summary -->\nruns table v"
@@ -181,7 +181,7 @@ func TestDiffSnapshotIgnoresManagedBlockInsertion(t *testing.T) {
 		marker string
 		body   string
 	}{
-		{"ui-link", "agentloop:ui-link", "[Open in AgentLoop UI](https://example/#/issues/x/497)"},
+		{"ui-link", "agentloop:ui-link", "[Open in AgentLoop UI](https://example/issues/x/497)"},
 		{"timeline", "agentloop:timeline", "| 10:37 | started |"},
 		{"waiting", "agentloop:waiting", "## agentloop\n\n- #1 (open)"},
 		{"reverse-deps", "agentloop:reverse-deps", "## agentloop: reverse-dependencies\n\n- #2"},
