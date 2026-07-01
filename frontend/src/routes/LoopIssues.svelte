@@ -3,7 +3,11 @@
   import { api, type IssueView } from "../lib/api/client";
   import { on } from "../lib/sse";
   import { links, navigate } from "../lib/router";
-  import { rateLimitState, formatCountdown } from "../lib/rateLimits.svelte";
+  import {
+    rateLimitState,
+    formatCountdown,
+    forgeLabelFromRepo,
+  } from "../lib/rateLimits.svelte";
 
   let { loop }: { loop: string } = $props();
 
@@ -247,6 +251,11 @@
   const loopRateLimits = $derived(
     rateLimitState.view.active.filter((e) => e.loop === loop),
   );
+  // Name the concrete forge (issue #611). All entries in loopRateLimits
+  // share this loop's repo, so the first entry's URL is representative.
+  const loopForgeLabel = $derived(
+    loopRateLimits.length > 0 ? forgeLabelFromRepo(loopRateLimits[0].repo) : "Forge",
+  );
   let now = $state(new Date());
   onMount(() => {
     const id = window.setInterval(() => (now = new Date()), 1000);
@@ -277,7 +286,7 @@
 
 {#if loopRateLimits.length > 0}
   <div class="loop-rate-limit" role="status" aria-live="polite">
-    <strong>Forge rate-limited</strong>
+    <strong>{loopForgeLabel} rate-limited</strong>
     {#each loopRateLimits as e (e.kind + e.repo)}
       <span class="entry">
         kind: <b>{e.kind}</b> &middot; reset in

@@ -5,7 +5,11 @@
   // when the next loop tick can resume forge calls. Hides automatically
   // once every cooldown has cleared.
   import { onMount } from "svelte";
-  import { rateLimitState, formatCountdown } from "./rateLimits.svelte";
+  import {
+    rateLimitState,
+    formatCountdown,
+    forgeLabelFromRepo,
+  } from "./rateLimits.svelte";
 
   let now = $state(new Date());
 
@@ -28,11 +32,25 @@
     }
     return pick;
   });
+
+  // Name the concrete forge in the banner heading (issue #611). When
+  // multiple loops are throttled against different backends we fall back to
+  // "Forge" so the label stays truthful; in practice a deployment usually
+  // targets one host and the specific name is what operators want to see.
+  const forgeLabel = $derived.by(() => {
+    const arr = rateLimitState.view.active;
+    if (arr.length === 0) return "Forge";
+    const first = forgeLabelFromRepo(arr[0].repo);
+    for (const e of arr) {
+      if (forgeLabelFromRepo(e.repo) !== first) return "Forge";
+    }
+    return first;
+  });
 </script>
 
 {#if soonest}
   <div class="ratelimit-banner" role="status" aria-live="polite">
-    <strong>Forge rate-limited</strong> — resumes in
+    <strong>{forgeLabel} rate-limited</strong> — resumes in
     <span class="countdown">{formatCountdown(soonest.limitedUntil, now)}</span>
     <span class="muted">
       ({rateLimitState.view.active.length}
