@@ -17,10 +17,15 @@ import (
 )
 
 // webhookEventsGitHub is the GitHub event set agentloop's webhook receiver
-// classifies (see internal/webhook.relevantEvents). check_run/check_suite/
-// workflow_run are GitHub-only.
+// classifies (see internal/webhook.relevantEvents). We deliberately subscribe
+// to only ONE aggregated CI signal — check_suite (GitHub-only) — plus the
+// legacy commit "status" event, and NOT check_run or workflow_run (issue #616):
+// all four report the same head-SHA CI state, check_run fires once per job per
+// state transition (a firehose on active repos), and a webhook only triggers a
+// tick that re-reads the real CI status anyway. Dropping the redundant families
+// cut the bulk of webhook-driven tick wakes that were exhausting the REST quota.
 var webhookEventsGitHub = []string{
-	"issues", "issue_comment", "pull_request", "check_run", "check_suite", "status", "workflow_run",
+	"issues", "issue_comment", "pull_request", "check_suite", "status",
 }
 
 // webhookEventsGitea is the Gitea/Forgejo event set. The CI-specific GitHub
