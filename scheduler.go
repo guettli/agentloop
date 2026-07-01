@@ -10,10 +10,12 @@ import (
 	"sync"
 	"time"
 
+	forges "github.com/git-pkgs/forge"
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/metrics"
@@ -21,6 +23,11 @@ import (
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/tracker"
 )
+
+// globalHelperDone tracks the forge hosts whose global git credential helper
+// has already been repaired this process, so gitcred.EnsureGlobalHelper runs
+// its git commands only once per host rather than on every tick.
+var globalHelperDone sync.Map
 
 // defaultSchedulerInterval is the time between two scheduled ticks the
 // long-running scheduler runs. With forge webhooks waking the daemon in
@@ -319,6 +326,21 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
 		return err
+	}
+	// Repair the global git credential helper for this loop's forge host so any
+	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
+	// shared clone cache, or a command the agent runs itself inside the worker
+	// (HOME is the same PV) — authenticates via agentloop instead of a stale
+	// hand-installed helper. Once per host per process; retried next tick on
+	// failure (EnsureGlobalHelper is idempotent).
+	if host, _, _, perr := forges.ParseRepoURL(l.Config.RepoURL); perr == nil {
+		if _, done := globalHelperDone.Load(host); !done {
+			if herr := gitcred.EnsureGlobalHelper(ctx, host, helperCmd()); herr != nil {
+				log.Printf("loop %s: repair global credential helper for %s: %v", l.Name, host, herr)
+			} else {
+				globalHelperDone.Store(host, true)
+			}
+		}
 	}
 	// Skip the whole tick when the loop's forge token is exhausted: every
 	// call this Runner would issue (write-access probe, list workflow runs,

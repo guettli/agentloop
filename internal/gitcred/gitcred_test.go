@@ -3,7 +3,10 @@ package gitcred
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -91,6 +94,72 @@ func TestInstall(t *testing.T) {
 	if strings.TrimSpace(out) != helper {
 		t.Fatalf("credential.helper = %q, want %q", strings.TrimSpace(out), helper)
 	}
+}
+
+func TestEnsureGlobalHelperReplacesBrokenHelper(t *testing.T) {
+	gc := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", gc)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	key := "credential.https://github.com.helper"
+	// Pre-seed the broken, hand-installed helper shape that shipped on the PV:
+	// an empty reset followed by a helper that shells out to a binary git can no
+	// longer execute, so every fetch aborts with "could not read Username".
+	mustGit(t, "", "config", "--global", "--add", key, "")
+	mustGit(t, "", "config", "--global", "--add", key, "!ld-linux auth git-credential")
+
+	helper := "!'/usr/local/bin/agentloop' git-credential"
+	want := []string{"", helper}
+
+	// Two calls: the second must converge on the same two lines (idempotent).
+	for i := 0; i < 2; i++ {
+		if err := EnsureGlobalHelper(context.Background(), "github.com", helper); err != nil {
+			t.Fatalf("EnsureGlobalHelper (call %d): %v", i+1, err)
+		}
+		got := splitLines(mustGit(t, "", "config", "--global", "--get-all", key))
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("call %d: helpers = %#v, want %#v", i+1, got, want)
+		}
+	}
+}
+
+func TestEnsureGlobalHelperFromEmptyConfig(t *testing.T) {
+	gc := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", gc)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	key := "credential.https://github.com.helper"
+	helper := "!'/usr/local/bin/agentloop' git-credential"
+	// No prior key: the internal --unset-all exits 5, which must be tolerated.
+	if err := EnsureGlobalHelper(context.Background(), "github.com", helper); err != nil {
+		t.Fatalf("EnsureGlobalHelper: %v", err)
+	}
+	got := splitLines(mustGit(t, "", "config", "--global", "--get-all", key))
+	if want := []string{"", helper}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("helpers = %#v, want %#v", got, want)
+	}
+}
+
+func TestEnsureGlobalHelperNoOpArgs(t *testing.T) {
+	gc := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", gc)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	for _, tc := range []struct{ host, helper string }{
+		{"", "!'/x' git-credential"},
+		{"github.com", ""},
+	} {
+		if err := EnsureGlobalHelper(context.Background(), tc.host, tc.helper); err != nil {
+			t.Fatalf("EnsureGlobalHelper(%q,%q): %v", tc.host, tc.helper, err)
+		}
+	}
+	if _, err := os.Stat(gc); !os.IsNotExist(err) {
+		t.Fatalf("expected no global config to be written, stat err = %v", err)
+	}
+}
+
+func splitLines(s string) []string {
+	return strings.Split(strings.TrimRight(s, "\n"), "\n")
 }
 
 func mustGit(t *testing.T, dir string, args ...string) string {
