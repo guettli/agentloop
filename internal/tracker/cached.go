@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -287,6 +288,41 @@ func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) 
 	// live client, which resolves the SHA (and we cache it).
 	if err == nil && row.HeadSHA != "" {
 		return &PR{Number: row.Number, Head: row.HeadBranch, HeadSHA: row.HeadSHA, HTMLURL: row.HTMLURL}, nil
+	}
+	// On GitHub the shared open-PR listing is TTL-cached, conditional
+	// (304-friendly) and now carries the head SHA, so resolve the branch from it
+	// instead of issuing an uncached /pulls list on every probe. The per-tick
+	// auto-merge, stacked-PR and dependency scans call this repeatedly; routing
+	// them through one cached listing removes what production metrics showed to
+	// be the single biggest REST consumer — a full /pulls list per call, almost
+	// never conditional (issue #618).
+	if _, ok := c.under.(conditionalTracker); ok {
+		prs, lerr := c.ListOpenPRs(ctx)
+		if lerr != nil {
+			return nil, lerr
+		}
+		matchedWithoutSHA := false
+		for _, pr := range prs {
+			if !strings.HasPrefix(pr.Head, prefix) {
+				continue
+			}
+			if pr.HeadSHA == "" {
+				// A matching PR whose head SHA the listing did not carry (rare on
+				// GitHub); resolve it live below rather than return an empty SHA.
+				matchedWithoutSHA = true
+				continue
+			}
+			_, _ = c.mirror.UpsertPR(forgemirror.PRRow{
+				Number: pr.Number, State: "open", Mergeability: string(MergeableUnknown),
+				HeadBranch: pr.Head, HeadSHA: pr.HeadSHA, HTMLURL: pr.HTMLURL,
+			})
+			return &PR{Number: pr.Number, Head: pr.Head, HeadSHA: pr.HeadSHA, HTMLURL: pr.HTMLURL}, nil
+		}
+		if !matchedWithoutSHA {
+			// The open-PR list is authoritative for open PRs, so a prefix absent
+			// from it means no such open PR — no second /pulls list needed.
+			return nil, nil
+		}
 	}
 	pr, ferr := c.under.FindPRByBranchPrefix(ctx, prefix)
 	if ferr != nil || pr == nil {
