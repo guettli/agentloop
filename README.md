@@ -45,6 +45,12 @@ loop/REPO-NAME/config.yaml:
   whose issues/comments agentloop should act on. Kept separate from `usernames`
   so a bot cannot be confused with a human author; the two lists must not
   overlap. See the issue-selector section below.
+- `botUsername` (string, optional, default empty). The forge login the loop's
+  own PAT authenticates as — the account users address with `@<botUsername>` in
+  an issue or PR comment to ask a question. When set, agentloop scans each open
+  issue/PR every tick for fresh `@<botUsername>` mentions and either dispatches
+  an answer agent (asker on the `usernames`/`botUsernames` allowlist) or posts
+  a one-line refusal (any other asker). Leave empty to disable the answer lane.
 - Global issue exclusion Labels. For example NeedSupervisor
 - Name of head-branch. Defaults to "main".
 - Per-issue rate-limit ceiling. `rateLimitWindow` (Go duration, default `1h`) and

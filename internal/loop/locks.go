@@ -232,6 +232,33 @@ const manualRestartPendingKey = "manual-restart-pending"
 // cleanup on terminal transitions so a new run starts from a clean slate.
 const crashSignatureKey = "crash-signature"
 
+// mentionLastIDKey is the per-issue meta key storing the maximum
+// forges.Comment ID that scanMentions has already considered on this issue.
+// Only comments with a higher ID are examined on subsequent ticks so a
+// mention is answered (or refused) exactly once. Intentionally NOT reset by
+// cleanup — the answer lane is independent of the label state machine.
+const mentionLastIDKey = "mention-last-id"
+
+// pendingMentionKey is the per-issue meta key carrying — across the
+// dispatched answer-agent run — the JSON-encoded question payload the agent
+// should address. Written by scanMentions before dispatch, consumed by
+// finalizeAnswerRun after the agent's final message has been posted.
+const pendingMentionKey = "pending-mention"
+
+// mentionBodyHashKey is the per-issue meta key storing the SHA-256 hash of
+// the issue body the last time scanMentions handled a body-level mention.
+// A subsequent tick handles the body again only when its hash differs, so
+// an edited body with a new mention re-triggers the answer lane while a
+// steady-state body does not. Distinct from mentionLastIDKey because the
+// body has no comment ID.
+const mentionBodyHashKey = "mention-body-hash"
+
+// answerRunLockName is the file inside metaDir that holds the lock for an
+// in-flight answer agent (see internal/loop/mentions.go). Kept separate from
+// agent.lock so the answer lane is fully independent of the label state
+// machine.
+const answerRunLockName = "answer.lock"
+
 // sameCrashStreakKey is the per-issue meta key counting how many consecutive
 // crashes shared the signature stored in crashSignatureKey. Reset to "1" on
 // a fresh signature and to 0 by cleanup on terminal transitions.

@@ -73,6 +73,10 @@ func BuildSchema() map[string]any {
 					[]string{"forgejo-actions", "github-actions[bot]", "gitea-actions"},
 				},
 			},
+			"botUsername": map[string]any{
+				"type":        "string",
+				"description": "Forge login the loop's own PAT authenticates as. When set, the loop watches issue and PR comments for \"@<botUsername>\" mentions and either answers (allowlisted asker) or posts a refusal (non-allowlisted asker). Empty disables the mention-answer feature.",
+			},
 			"exclusionLabels": map[string]any{
 				"type":        "array",
 				"description": "Globally excludes issues carrying any of these labels, for example \"NeedSupervisor\".",

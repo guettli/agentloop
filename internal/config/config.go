@@ -58,6 +58,14 @@ type Config struct {
 	// branch.
 	BotUsernames []string
 
+	// BotUsername is the forge login the loop's own PAT authenticates as —
+	// the account users address with "@<botUsername>" in issue/PR comments to
+	// ask a question. Empty disables the mention-answer feature entirely.
+	// When set, the loop scans open issues each tick for fresh mentions and
+	// either dispatches an agent to answer (allowlisted asker) or posts a
+	// refusal (non-allowlisted asker). See issue #597.
+	BotUsername string
+
 	// ExclusionLabels globally excludes issues carrying any of these labels,
 	// for example "NeedSupervisor".
 	ExclusionLabels []string
@@ -138,6 +146,7 @@ type configYAML struct {
 	RepoURL              string   `yaml:"repoURL"`
 	Usernames            []string `yaml:"usernames"`
 	BotUsernames         []string `yaml:"botUsernames"`
+	BotUsername          string   `yaml:"botUsername"`
 	ExclusionLabels      []string `yaml:"exclusionLabels"`
 	HeadBranch           string   `yaml:"headBranch"`
 	RateLimitWindow      *string  `yaml:"rateLimitWindow"`
@@ -173,6 +182,7 @@ func Load(path string) (*Config, error) {
 		RepoURL:              y.RepoURL,
 		Usernames:            y.Usernames,
 		BotUsernames:         y.BotUsernames,
+		BotUsername:          y.BotUsername,
 		ExclusionLabels:      y.ExclusionLabels,
 		HeadBranch:           y.HeadBranch,
 		RateLimitWindow:      DefaultRateLimitWindow,
