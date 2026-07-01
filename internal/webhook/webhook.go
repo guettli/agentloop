@@ -50,14 +50,19 @@ const EventPing = "ping"
 // header to one of these (or "" for "ignore"). The set covers everything that
 // can change an issue's loop/* state, the agent's PR, or its CI status —
 // push/fork/watch and similar are silently dropped.
+//
+// For CI we wake on a single aggregated signal per forge — check_suite on
+// GitHub and status elsewhere — and deliberately drop check_run and
+// workflow_run (issue #616): they report the same head-SHA state as
+// check_suite, check_run fires once per job per transition, and the wake only
+// triggers a tick that re-reads the real CI status anyway. ResourceKeys still
+// parses check_run/workflow_run bodies so re-enabling them is a one-line change.
 var relevantEvents = map[string]bool{
 	"issues":        true, // GH+Gitea: labeled/unlabeled/edited
 	"issue_comment": true, // GH+Gitea: comment created/edited
 	"pull_request":  true, // GH+Gitea: opened/synced/labeled/closed/merged
-	"check_run":     true, // GH+Gitea: CI status changed
-	"check_suite":   true, // GH: aggregated CI status
+	"check_suite":   true, // GH: aggregated CI status (the one CI signal we keep)
 	"status":        true, // GH+Gitea: legacy commit status
-	"workflow_run":  true, // GH: Actions run completed
 	"issue":         true, // GitLab Issue Hook (canonical)
 	"note":          true, // GitLab Note Hook (canonical)
 	"merge_request": true, // GitLab MR Hook (canonical)

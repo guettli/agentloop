@@ -47,6 +47,21 @@ func TestDetect(t *testing.T) {
 			wantProv: GitHub, wantName: "ping", wantRel: false,
 		},
 		{
+			name:     "github check_suite is the CI signal we keep",
+			header:   http.Header{"X-Github-Event": []string{"check_suite"}},
+			wantProv: GitHub, wantName: "check_suite", wantRel: true,
+		},
+		{
+			name:     "github check_run is dropped (issue #616)",
+			header:   http.Header{"X-Github-Event": []string{"check_run"}},
+			wantProv: GitHub, wantName: "check_run", wantRel: false,
+		},
+		{
+			name:     "github workflow_run is dropped (issue #616)",
+			header:   http.Header{"X-Github-Event": []string{"workflow_run"}},
+			wantProv: GitHub, wantName: "workflow_run", wantRel: false,
+		},
+		{
 			name:     "gitea pull_request is relevant",
 			header:   http.Header{"X-Gitea-Event": []string{"pull_request"}},
 			wantProv: Gitea, wantName: "pull_request", wantRel: true,
