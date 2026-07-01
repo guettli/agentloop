@@ -12,6 +12,7 @@ package gitcred
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -26,6 +27,41 @@ func Install(ctx context.Context, dir, helperCmd string) error {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "config", "--local", "credential.helper", helperCmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git config credential.helper: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// EnsureGlobalHelper repairs the *global* git credential configuration for a
+// forge host so every git invocation authenticates via agentloop's own
+// credential helper — including ones that never pass through clone.CredArgs,
+// such as an ambient `git fetch` on the shared clone cache or a git command the
+// agent runs itself inside the worker. Without this a stale or hand-installed
+// global helper (e.g. one that shells out to a binary no longer on PATH) makes
+// those invocations fail with "could not read Username" on a private forge.
+//
+// It rewrites credential.https://<host>.helper to the two values git needs: an
+// empty reset (dropping any previously-configured helper for this host) followed
+// by helperCmd. Idempotent — repeated calls converge on the same two lines. A
+// blank host or helperCmd is a no-op.
+func EnsureGlobalHelper(ctx context.Context, host, helperCmd string) error {
+	if host == "" || helperCmd == "" {
+		return nil
+	}
+	key := "credential.https://" + host + ".helper"
+	// Drop any existing helpers for this host. `git config --unset-all` exits 5
+	// when the key is absent, which is not an error for our purposes.
+	if out, err := exec.CommandContext(ctx, "git", "config", "--global", "--unset-all", key).CombinedOutput(); err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 5 {
+			return fmt.Errorf("git config --global --unset-all %s: %w\n%s", key, err, strings.TrimSpace(string(out)))
+		}
+	}
+	// Empty reset first (drops any inherited helper git would otherwise run and
+	// abort on), then agentloop's helper.
+	for _, val := range []string{"", helperCmd} {
+		if out, err := exec.CommandContext(ctx, "git", "config", "--global", "--add", key, val).CombinedOutput(); err != nil {
+			return fmt.Errorf("git config --global --add %s: %w\n%s", key, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
