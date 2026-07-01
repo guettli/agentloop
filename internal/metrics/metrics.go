@@ -232,7 +232,7 @@ func (r *Registry) RecordCall(c forgeapi.CallEvent) {
 	if c.StatusCode == 0 {
 		status = "error"
 	}
-	labels := forgeAPICallLabels(c.Loop, c.Repo, c.Method, c.Route, status)
+	labels := forgeAPICallLabels(c.Loop, c.Op, c.Repo, c.Method, c.Route, status)
 	r.mu.Lock()
 	if r.forgeAPI == nil {
 		r.forgeAPI = make(map[string]uint64)
@@ -293,11 +293,13 @@ func (r *Registry) RecordCache(cache, result string) {
 	r.mu.Unlock()
 }
 
-func forgeAPICallLabels(loop, repo, method, route, status string) string {
+func forgeAPICallLabels(loop, op, repo, method, route, status string) string {
 	var b strings.Builder
 	b.WriteByte('{')
 	b.WriteString(`loop=`)
 	b.WriteString(quoteLabel(loop))
+	b.WriteString(`,op=`)
+	b.WriteString(quoteLabel(op))
 	b.WriteString(`,repo=`)
 	b.WriteString(quoteLabel(repo))
 	b.WriteString(`,method=`)
@@ -526,7 +528,7 @@ var forgeHelp = map[string]string{
 
 // forgeAPIHelp maps each forge-API metric name to its HELP text.
 var forgeAPIHelp = map[string]string{
-	forgeAPICallsMetric:         "Total number of forge HTTP requests by loop, repo, method, normalized route and status (issue #512).",
+	forgeAPICallsMetric:         "Total number of forge HTTP requests by loop, issuing op, repo, method, normalized route and status (issues #512, #620).",
 	forgeAPICacheMetric:         "Total number of forge cache lookups by cache name and result (hit|miss).",
 	forgeAPIRateLimitMetric:     "Most recent X-RateLimit-Remaining observed on a forge response, per loop/repo/resource.",
 	forgeAPIRateLimitMaxMetric:  "Most recent X-RateLimit-Limit observed on a forge response, per loop/repo/resource.",

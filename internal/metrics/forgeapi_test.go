@@ -15,6 +15,7 @@ func TestRecordCallEmitsCounterAndHistogram(t *testing.T) {
 		Route:      "/repos/{owner}/{repo}/issues/{n}",
 		Repo:       "foo/bar",
 		Loop:       "agentloop",
+		Op:         "tracker.GetIssue",
 		StatusCode: 200,
 		Duration:   25 * time.Millisecond,
 	})
@@ -23,6 +24,7 @@ func TestRecordCallEmitsCounterAndHistogram(t *testing.T) {
 		Route:      "/repos/{owner}/{repo}/issues/{n}",
 		Repo:       "foo/bar",
 		Loop:       "agentloop",
+		Op:         "tracker.GetIssue",
 		StatusCode: 200,
 		Duration:   30 * time.Millisecond,
 	})
@@ -31,6 +33,7 @@ func TestRecordCallEmitsCounterAndHistogram(t *testing.T) {
 		Route:      "/repos/{owner}/{repo}/pulls",
 		Repo:       "foo/bar",
 		Loop:       "agentloop",
+		Op:         "tracker.CreatePR",
 		StatusCode: 422,
 		Duration:   1500 * time.Millisecond,
 	})
@@ -42,8 +45,8 @@ func TestRecordCallEmitsCounterAndHistogram(t *testing.T) {
 	out := b.String()
 	for _, want := range []string{
 		`# TYPE agentloop_forge_api_requests_total counter`,
-		`agentloop_forge_api_requests_total{loop="agentloop",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues/{n}",status="200"} 2`,
-		`agentloop_forge_api_requests_total{loop="agentloop",repo="foo/bar",method="POST",route="/repos/{owner}/{repo}/pulls",status="422"} 1`,
+		`agentloop_forge_api_requests_total{loop="agentloop",op="tracker.GetIssue",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues/{n}",status="200"} 2`,
+		`agentloop_forge_api_requests_total{loop="agentloop",op="tracker.CreatePR",repo="foo/bar",method="POST",route="/repos/{owner}/{repo}/pulls",status="422"} 1`,
 		`# TYPE agentloop_forge_api_duration_seconds histogram`,
 		`agentloop_forge_api_duration_seconds_bucket{loop="agentloop",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues/{n}",le="0.05"} 2`,
 		`agentloop_forge_api_duration_seconds_count{loop="agentloop",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues/{n}"} 2`,
@@ -62,6 +65,7 @@ func TestRecordCallNetworkErrorReportedAsErrorStatus(t *testing.T) {
 		Route:    "/repos/{owner}/{repo}/issues",
 		Repo:     "foo/bar",
 		Loop:     "agentloop",
+		Op:       "tracker.ListIssues",
 		Duration: time.Second,
 		// StatusCode left zero — transport error before a response.
 	})
@@ -69,7 +73,7 @@ func TestRecordCallNetworkErrorReportedAsErrorStatus(t *testing.T) {
 	if err := r.Render(&b); err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	want := `agentloop_forge_api_requests_total{loop="agentloop",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues",status="error"} 1`
+	want := `agentloop_forge_api_requests_total{loop="agentloop",op="tracker.ListIssues",repo="foo/bar",method="GET",route="/repos/{owner}/{repo}/issues",status="error"} 1`
 	if !strings.Contains(b.String(), want) {
 		t.Errorf("missing %q\n%s", want, b.String())
 	}
