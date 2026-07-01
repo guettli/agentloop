@@ -24,10 +24,14 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// globalHelperDone tracks the forge hosts whose global git credential helper
-// has already been repaired this process, so gitcred.EnsureGlobalHelper runs
-// its git commands only once per host rather than on every tick.
-var globalHelperDone sync.Map
+// globalHelperMu serialises global git credential-helper repair across loops:
+// concurrent ticks for repos on the same host would otherwise race on the shared
+// global git config file and fail with a lock error. globalHelperDone records
+// the hosts already repaired this process so the git commands run once per host.
+var (
+	globalHelperMu   sync.Mutex
+	globalHelperDone = map[string]bool{}
+)
 
 // defaultSchedulerInterval is the time between two scheduled ticks the
 // long-running scheduler runs. With forge webhooks waking the daemon in
@@ -322,6 +326,24 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 // the issue numbers reported as freshly-opened by the webhook layer (#539);
 // the runner prepends the agentloop:seen acknowledgement on each at the start
 // of Run(). nil for either disables the corresponding fast path.
+// ensureGlobalHelperOnce repairs the global git credential helper for host at
+// most once per process. It is serialised by globalHelperMu so concurrent ticks
+// for repos sharing a host never run overlapping `git config --global` commands
+// (which would race on the config file lock). A failure is logged and left
+// unmarked so a later tick retries; EnsureGlobalHelper is idempotent.
+func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
+	globalHelperMu.Lock()
+	defer globalHelperMu.Unlock()
+	if globalHelperDone[host] {
+		return
+	}
+	if err := gitcred.EnsureGlobalHelper(ctx, host, helperCmd()); err != nil {
+		log.Printf("loop %s: repair global credential helper for %s: %v", loopName, host, err)
+		return
+	}
+	globalHelperDone[host] = true
+}
+
 func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	l, err := config.LoadLoop(configDir)
 	if err != nil {
@@ -331,16 +353,9 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
 	// (HOME is the same PV) — authenticates via agentloop instead of a stale
-	// hand-installed helper. Once per host per process; retried next tick on
-	// failure (EnsureGlobalHelper is idempotent).
+	// hand-installed helper.
 	if host, _, _, perr := forges.ParseRepoURL(l.Config.RepoURL); perr == nil {
-		if _, done := globalHelperDone.Load(host); !done {
-			if herr := gitcred.EnsureGlobalHelper(ctx, host, helperCmd()); herr != nil {
-				log.Printf("loop %s: repair global credential helper for %s: %v", l.Name, host, herr)
-			} else {
-				globalHelperDone.Store(host, true)
-			}
-		}
+		ensureGlobalHelperOnce(ctx, l.Name, host)
 	}
 	// Skip the whole tick when the loop's forge token is exhausted: every
 	// call this Runner would issue (write-access probe, list workflow runs,
