@@ -1,0 +1,117 @@
+# worker-doctor is a composite GitHub Action that runs `agentloop doctor`
+# against a rendered worker environment, so a gitops repo can gate a PR that
+# edits the worker Pod's image, PATH or credential-helper wiring on the same
+# assertions the runtime asserts at Pod startup. Both the initContainer in
+# contrib/k8s/agentloop.yaml and this Action invoke the same subcommand.
+#
+# Typical use from a gitops repo (pinned by tag or commit SHA):
+#
+#     - uses: guettli/agentloop/.github/actions/worker-doctor@v1
+#       with:
+#         image: ghcr.io/guettli/agentloop:latest
+#         path: /data/bin:/usr/local/bin:/usr/bin:/bin
+#         hosts: github.com
+#         agents: claude
+#         shadow-roots: /data/bin
+#
+# The Action pulls the image, sets PATH to the operator-supplied value, and
+# runs `agentloop doctor --profile worker`. A --shadow-root that names a
+# mutable directory (e.g. the same /data/bin the PATH override put first)
+# catches the incident-#597 shape: the check fails if any required binary
+# resolves under that dir.
+name: agentloop worker-doctor
+description: Validate a rendered worker Pod environment against the agentloop doctor contract.
+
+inputs:
+  image:
+    description: >-
+      Worker container image tag. Must include the agentloop binary at
+      /usr/local/bin/agentloop or an installed acpx on PATH — this is the
+      contract the doctor asserts.
+    required: true
+  path:
+    description: >-
+      PATH to set inside the container before running the doctor. Use this
+      to reproduce a gitops PATH override; leave empty to use the image's
+      default PATH.
+    required: false
+    default: ''
+  profile:
+    description: 'Doctor profile: worker (default), scheduler or ci.'
+    required: false
+    default: worker
+  hosts:
+    description: >-
+      Comma-separated forge hosts the credential helper must return a
+      credential for.
+    required: false
+    default: github.com
+  agents:
+    description: >-
+      Comma-separated agent CLI base names that must resolve on PATH under
+      the worker profile.
+    required: false
+    default: claude
+  shadow-roots:
+    description: >-
+      Comma-separated directory prefixes that must NOT resolve any required
+      binary on PATH. Set to the mutable dir a gitops PATH override puts
+      first (e.g. /data/bin) to catch the incident-#597 shape.
+    required: false
+    default: ''
+  home:
+    description: 'Directory the writability check probes; default /home/agentloop.'
+    required: false
+    default: /home/agentloop
+  format:
+    description: 'Report format: text (default) or json.'
+    required: false
+    default: text
+  forge-token:
+    description: >-
+      Forge token exposed to the doctor as FORGE_TOKEN so the credential
+      helper resolves. Optional under --profile ci (a marker token is
+      injected). REQUIRED under --profile worker for a real assertion.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: run agentloop doctor
+      shell: bash
+      env:
+        DOCTOR_IMAGE: ${{ inputs.image }}
+        DOCTOR_PATH: ${{ inputs.path }}
+        DOCTOR_PROFILE: ${{ inputs.profile }}
+        DOCTOR_HOSTS: ${{ inputs.hosts }}
+        DOCTOR_AGENTS: ${{ inputs.agents }}
+        DOCTOR_SHADOW_ROOTS: ${{ inputs.shadow-roots }}
+        DOCTOR_HOME: ${{ inputs.home }}
+        DOCTOR_FORMAT: ${{ inputs.format }}
+        FORGE_TOKEN: ${{ inputs.forge-token }}
+      run: |
+        set -euo pipefail
+
+        # Build the doctor argv from the comma-separated inputs. Empty
+        # values are omitted so `doctor` falls back to its own defaults.
+        args=(agentloop doctor --profile "$DOCTOR_PROFILE" --format "$DOCTOR_FORMAT" --home "$DOCTOR_HOME")
+        IFS=',' read -ra hosts <<<"$DOCTOR_HOSTS"
+        for h in "${hosts[@]}"; do [ -n "$h" ] && args+=(--host "$h"); done
+        IFS=',' read -ra agents <<<"$DOCTOR_AGENTS"
+        for a in "${agents[@]}"; do [ -n "$a" ] && args+=(--agent "$a"); done
+        IFS=',' read -ra roots <<<"$DOCTOR_SHADOW_ROOTS"
+        for r in "${roots[@]}"; do [ -n "$r" ] && args+=(--shadow-root "$r"); done
+
+        docker_args=(run --rm --entrypoint "")
+        if [ -n "$DOCTOR_PATH" ]; then
+          docker_args+=(-e "PATH=$DOCTOR_PATH")
+        fi
+        if [ -n "${FORGE_TOKEN:-}" ]; then
+          docker_args+=(-e "FORGE_TOKEN=$FORGE_TOKEN")
+        fi
+        docker_args+=("$DOCTOR_IMAGE")
+
+        echo "::group::agentloop doctor"
+        docker "${docker_args[@]}" "${args[@]}"
+        echo "::endgroup::"

@@ -345,6 +345,63 @@ attach points as commented-out fields; uncomment the one you want.
   whose issue no longer carries the matching InProcessLabel as an orphan.
 * **PVC backups.** Back up `loop-data/` as you would any stateful volume.
 
+### Guarding the worker environment
+
+The worker Pod makes several implicit assumptions about its container image
+and PodSpec — that `acpx` and every configured agent CLI resolve on `PATH`,
+that `git` and the agentloop binary are launchable, that the git credential
+helper actually returns a token, that `HOME` is writable. When any of these
+break silently (e.g. a gitops `PATH` override that puts a mutable dir first
+and drops a symlink), the run does not fail loudly: it produces an empty
+`output.json` and the loop simply retries forever. See issue #604 and the
+original incident #597.
+
+`agentloop doctor` is the guard. It validates a fixed catalogue of assertions
+against the ambient environment and exits non-zero on any failure; the shipped
+manifest runs it as an initContainer, and it is meant to be pinned into
+gitops CI too.
+
+**At Pod startup.** The `agentloop-job-template` ConfigMap in
+[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) ships a `doctor`
+initContainer that runs after `inject-agentloop`. A broken environment then
+fails the Pod at `Init:Error` with the failing assertion in logs, instead of
+producing an empty run hours later. Adjust its `--agent` list to match the
+`agents:` (or `agent:`) field of your loop's `acpx-config`; pass an extra
+`--host` for each forge you push to; and — most importantly — pass
+`--shadow-root <dir>` for any mutable directory (e.g. a PVC subPath, a
+`/data/bin` you populate at boot) that your PATH puts ahead of the image's
+own binaries. The check then fails if a required binary resolves under that
+directory, which is exactly the incident-#597 shape.
+
+**In gitops CI.** The composite Action at
+[`.github/actions/worker-doctor/action.yml`](.github/actions/worker-doctor/action.yml)
+runs the same `agentloop doctor` against a rendered worker image and PATH
+override. Pin it from your gitops repo as a required pre-merge check:
+
+```yaml
+- uses: guettli/agentloop/.github/actions/worker-doctor@main
+  with:
+    image: ghcr.io/guettli/agentloop:latest
+    path: /data/bin:/usr/local/bin:/usr/bin:/bin
+    hosts: github.com
+    agents: claude
+    shadow-roots: /data/bin
+    # Under profile=ci a marker token is injected; under profile=worker
+    # forge-token is required for the credential-helper check to pass.
+    profile: ci
+```
+
+A gitops PR that adds a `PATH=/data/bin:...` env var then blocks on this
+check, and the check fails with the exact assertion name (e.g.
+`path.no-shadow: acpx resolves to /data/bin/acpx under shadow root
+/data/bin`).
+
+**At agentloop CI.** The same subcommand runs as the `doctor` step in
+`.dagger/main.go`, so a change inside the agentloop repo itself that breaks
+binary availability or the credential helper fails CI instead of shipping.
+This is the observability counterpart to #602: prevent the failure, not just
+surface it after the fact.
+
 ### Troubleshooting workers
 
 The worker Pods that the scheduler dispatches are short-lived Jobs, so their
