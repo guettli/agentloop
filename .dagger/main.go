@@ -160,6 +160,47 @@ func (m *Agentloop) EchoDummySecret(ctx context.Context, source *dagger.Director
 		Stdout(ctx)
 }
 
+// Doctor exercises the worker environment contract defined in
+// internal/doctor by running `agentloop doctor --profile ci` inside the CI
+// image with the same binaries the worker Pod expects: the built agentloop
+// itself, acpx from pnpm-lock.yaml, and git from the base container.
+//
+// This is the guard that catches Dockerfile / PATH regressions inside
+// agentloop's own repo: a change that breaks binary availability or the git
+// credential helper fails this step instead of failing production runs — the
+// class of incident described in #604.
+func (m *Agentloop) Doctor(ctx context.Context, source *dagger.Directory) (string, error) {
+	const script = `
+set -eu
+# Build the agentloop binary the doctor will probe. Match the runtime image's
+# install path so /agentloop-bin overrides do not confuse a reader.
+CGO_ENABLED=0 go build -o /usr/local/bin/agentloop ./
+
+# Install acpx from pnpm-lock.yaml so bin.acpx resolves, mirroring the worker
+# image's install step.
+pnpm install --frozen-lockfile
+export PATH="/workspace/node_modules/.bin:$PATH"
+
+# Doctor gets the profile=ci contract: everything worker asserts, but the
+# credential helper accepts an injected marker token so this runs without a
+# real forge secret. Agent CLIs live in the worker image, not this CI image;
+# doctor's job here is to guard the agentloop-owned pieces (agentloop, acpx,
+# git, credential helper). --shadow-root points at an empty dir so the
+# no-shadow check reports pass while still exercising the code path.
+mkdir -p /workspace/ci-shadow-probe
+agentloop doctor \
+  --profile ci \
+  --host github.com \
+  --agent "" \
+  --shadow-root /workspace/ci-shadow-probe \
+  --home /root \
+  --format text
+`
+	return m.base(source).
+		WithExec([]string{"bash", "-c", script}).
+		Stdout(ctx)
+}
+
 // Check runs every CI step in parallel and aggregates failures. The output
 // is the concatenated stdout of each step, ordered by completion.
 //
@@ -179,6 +220,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"build", m.Build},
 		{"test", m.Test},
 		{"echo-dummy-secret", m.EchoDummySecret},
+		{"doctor", m.Doctor},
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
