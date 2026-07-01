@@ -64,6 +64,16 @@ func OpenPRsKey() ResourceKey { return ResourceKey("pulls/open") }
 // (issue #555).
 func RepoAccessKey() ResourceKey { return ResourceKey("repo/access") }
 
+// IssueLabelListKey is the synthetic key for the GET .../issues?labels=<label>
+// listing the mirror resync re-fetches per watched label. Stored in forge_etags
+// so ColdSync and the hourly resync send If-None-Match and pay near-zero quota
+// when a label's issue set is unchanged (issue #613). The "issues-by-label/"
+// prefix (not "issues/") keeps parseKey from mistaking it for a per-issue key,
+// and the label — which may itself contain '/' — is carried verbatim.
+func IssueLabelListKey(label string) ResourceKey {
+	return ResourceKey("issues-by-label/" + label)
+}
+
 // keyKind classifies a parsed ResourceKey so the Reconciler can dispatch it to
 // the right fetch method.
 type keyKind int

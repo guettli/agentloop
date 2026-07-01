@@ -42,6 +42,13 @@ type condStub struct {
 	accessNotModified bool
 	accessEtagResp    string
 	accessErrResp     error
+
+	issueLabelCalls     int32
+	issueLabelPrevEtags []string
+	issueLabelResp      []forges.Issue
+	issueLabelNotMod    bool
+	issueLabelEtagResp  string
+	issueLabelErr       error
 }
 
 func newCondStub() *condStub {
@@ -85,7 +92,22 @@ func (c *condStub) CheckRepoWriteAccessConditional(_ context.Context, prev strin
 	return false, c.accessEtagResp, c.accessErrResp
 }
 
-var _ conditionalTracker = (*condStub)(nil)
+func (c *condStub) ListIssuesByLabelConditional(_ context.Context, _, prev string) ([]forges.Issue, bool, string, error) {
+	atomic.AddInt32(&c.issueLabelCalls, 1)
+	c.issueLabelPrevEtags = append(c.issueLabelPrevEtags, prev)
+	if c.issueLabelErr != nil {
+		return nil, false, "", c.issueLabelErr
+	}
+	if c.issueLabelNotMod {
+		return nil, true, c.issueLabelEtagResp, nil
+	}
+	return c.issueLabelResp, false, c.issueLabelEtagResp, nil
+}
+
+var (
+	_ conditionalTracker     = (*condStub)(nil)
+	_ conditionalIssueLister = (*condStub)(nil)
+)
 
 func cachedCondClient(t *testing.T) (*CachedClient, *condStub, *forgemirror.Mirror) {
 	t.Helper()
@@ -440,5 +462,99 @@ func TestClientCheckRepoWriteAccessConditional304(t *testing.T) {
 	}
 	if etag != `"acc-1"` {
 		t.Fatalf("304 ETag should be preserved; got %q", etag)
+	}
+}
+
+// TestFetchIssuesByLabelConditionalPersistsAndSkipsOn304 covers the resync
+// conditional path (issue #613): the first per-label fetch carries no
+// If-None-Match and persists the server ETag beside the label key; an unchanged
+// re-fetch revalidates with that ETag and, on 304, upserts nothing (the mirror
+// rows stand) rather than re-listing the label at full quota cost.
+func TestFetchIssuesByLabelConditionalPersistsAndSkipsOn304(t *testing.T) {
+	c, under, m := cachedCondClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+	under.issueLabelResp = []forges.Issue{{
+		Number: 7, Title: "t", State: "open",
+		Labels: []forges.Label{{Name: "loop/code"}},
+	}}
+	under.issueLabelEtagResp = `"lbl-1"`
+
+	rows, err := c.FetchIssuesByLabel(context.Background(), "loop/code")
+	if err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Number != 7 {
+		t.Fatalf("first fetch rows=%+v", rows)
+	}
+	if under.issueLabelPrevEtags[0] != "" {
+		t.Fatalf("first fetch must carry no If-None-Match; got %q", under.issueLabelPrevEtags[0])
+	}
+	if etag, _, ok, _ := m.GetETag(forgemirror.IssueLabelListKey("loop/code")); !ok || etag != `"lbl-1"` {
+		t.Fatalf("first fetch must persist the label ETag; got %q ok=%v", etag, ok)
+	}
+
+	// Unchanged resync: the underlying answers 304, so the fetch upserts nothing
+	// and carries the stored ETag as If-None-Match.
+	under.issueLabelNotMod = true
+	under.issueLabelResp = nil
+	rows, err = c.FetchIssuesByLabel(context.Background(), "loop/code")
+	if err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if rows != nil {
+		t.Fatalf("304 must upsert nothing; got %+v", rows)
+	}
+	if under.issueLabelPrevEtags[1] != `"lbl-1"` {
+		t.Fatalf("revalidation must carry If-None-Match; got %q", under.issueLabelPrevEtags[1])
+	}
+	if n := atomic.LoadInt32(&under.issueLabelCalls); n != 2 {
+		t.Fatalf("conditional lister calls=%d, want 2", n)
+	}
+}
+
+// TestListWorkflowRunsNoStaleETagAfterRestart guards the restart correctness
+// fix (issue #612): the persisted ETag outlives the process, but the in-memory
+// payload does not. A fresh CachedClient over the same mirror must NOT send the
+// stale ETag on its first call — doing so would let a 304 surface the empty
+// in-memory slot as an empty result. Instead the first post-restart call is a
+// plain GET that repopulates the slot.
+func TestListWorkflowRunsNoStaleETagAfterRestart(t *testing.T) {
+	m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
+	if err != nil {
+		t.Fatalf("Open mirror: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	base := time.Unix(1_700_000_000, 0)
+
+	// First process: seed the cache and persist the ETag.
+	under1 := newCondStub()
+	under1.wfResp = []WorkflowRun{{WorkflowName: "build", RunID: 1, Conclusion: "success"}}
+	under1.wfEtagResp = `"wf-1"`
+	c1 := NewCachedClient(under1, m)
+	c1.now = func() time.Time { return base }
+	if _, err := c1.ListWorkflowRuns(context.Background()); err != nil {
+		t.Fatalf("seed ListWorkflowRuns: %v", err)
+	}
+	if etag, _, ok, _ := m.GetETag(forgemirror.WorkflowRunsKey()); !ok || etag != `"wf-1"` {
+		t.Fatalf("precondition: ETag not persisted (%q ok=%v)", etag, ok)
+	}
+
+	// "Restart": a new client over the same mirror, empty in-memory slot.
+	under2 := newCondStub()
+	under2.wfResp = []WorkflowRun{{WorkflowName: "build", RunID: 1, Conclusion: "success"}}
+	under2.wfEtagResp = `"wf-1"`
+	c2 := NewCachedClient(under2, m)
+	c2.now = func() time.Time { return base }
+
+	got, err := c2.ListWorkflowRuns(context.Background())
+	if err != nil {
+		t.Fatalf("post-restart ListWorkflowRuns: %v", err)
+	}
+	if len(got) != 1 || got[0].RunID != 1 {
+		t.Fatalf("post-restart must return the live payload, not the empty slot; got %+v", got)
+	}
+	if under2.wfPrevEtags[0] != "" {
+		t.Fatalf("post-restart first call must not send the stale persisted ETag; got %q", under2.wfPrevEtags[0])
 	}
 }
