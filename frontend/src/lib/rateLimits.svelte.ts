@@ -39,6 +39,35 @@ export function startRateLimitsSubscription(): () => void {
   });
 }
 
+// forgeLabelFromRepo maps a loop's repoURL to a concrete forge name so the
+// banner can say "GitHub rate-limited" (issue #611) rather than the generic
+// "Forge rate-limited". Well-known public hosts are named directly; a host
+// containing one of the backend identifiers is assumed to be a self-hosted
+// instance of that backend (e.g. github.example.com → GitHub). Unknown or
+// malformed URLs fall back to the bare hostname, which is still more
+// concrete than "Forge"; a completely unparseable input returns "Forge" so
+// the banner stays sensible.
+export function forgeLabelFromRepo(repo: string): string {
+  if (!repo) return "Forge";
+  let host: string;
+  try {
+    host = new URL(repo).hostname.toLowerCase();
+  } catch {
+    return "Forge";
+  }
+  if (!host) return "Forge";
+  if (host === "github.com") return "GitHub";
+  if (host === "gitlab.com") return "GitLab";
+  if (host === "codeberg.org") return "Codeberg";
+  if (host === "bitbucket.org") return "Bitbucket";
+  if (host.includes("github")) return "GitHub";
+  if (host.includes("gitlab")) return "GitLab";
+  if (host.includes("forgejo")) return "Forgejo";
+  if (host.includes("gitea")) return "Gitea";
+  if (host.includes("bitbucket")) return "Bitbucket";
+  return host;
+}
+
 // formatCountdown turns an ISO-8601 reset timestamp into a "Xm Ys" or
 // "Xh Ym" string for the banner. Returns "soon" when the reset is in the
 // past or unknown — the daemon's poll will refresh us either way.
