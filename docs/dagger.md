@@ -38,12 +38,21 @@ The first call builds the dev container image
 the Go / pnpm / golangci-lint caches are persisted across runs as Dagger
 `CacheVolume`s.
 
+`golangci-lint` is fetched by the Dagger module itself (via `dag.HTTP()` in
+`.dagger/main.go`) rather than baked into the dev container image, so its
+tarball is content-addressed in the Dagger engine cache and survives across
+runs even when GitHub Releases is intermittently returning 5xx errors — see
+#570. The trade-off is that opening the dev container in VS Code no longer
+gives you the `golangci-lint` binary out of the box; invoke lint checks via
+`dagger call lint --source=.` (or the full `task ci`) instead of running the
+bare tool.
+
 ## Toolchain versions
 
 All tool versions (Go, Node, pnpm, golangci-lint, redocly, oapi-codegen) are
-declared in [`.devcontainer/versions.env`](../.devcontainer/versions.env). Both
-the Dockerfile and the renovate `customManager` read from there, so bumping a
-version in one place propagates everywhere.
+declared in [`.devcontainer/versions.env`](../.devcontainer/versions.env).
+The `golangci-lint` pin is duplicated as a `golangciVersion` constant in
+[`.dagger/main.go`](../.dagger/main.go) — keep both in sync when bumping.
 
 ## Editing the pipeline
 
