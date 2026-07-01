@@ -12,11 +12,19 @@ package main
 
 import (
 	"context"
+	"runtime"
 	"strings"
 
 	"main/internal/dagger"
 
 	"golang.org/x/sync/errgroup"
+)
+
+// Toolchain versions materialised by the Dagger module. Mirror the
+// corresponding pins in .devcontainer/versions.env — see that file for the
+// single-source-of-truth policy.
+const (
+	golangciVersion = "2.12.2"
 )
 
 // Agentloop is the module entrypoint. Each exported method becomes a Dagger
@@ -33,12 +41,41 @@ func (m *Agentloop) base(source *dagger.Directory) *dagger.Container {
 	devcontainer := source.Directory(".devcontainer")
 	img := devcontainer.DockerBuild()
 	return img.
+		WithFile("/usr/local/bin/golangci-lint", m.golangciLint(),
+			dagger.ContainerWithFileOpts{Permissions: 0o755}).
 		WithMountedCache("/root/.cache/go-build", dag.CacheVolume("agentloop-go-build")).
 		WithMountedCache("/root/go/pkg/mod", dag.CacheVolume("agentloop-go-mod")).
 		WithMountedCache("/root/.cache/golangci-lint", dag.CacheVolume("agentloop-golangci")).
 		WithMountedCache("/root/.local/share/pnpm/store", dag.CacheVolume("agentloop-pnpm")).
 		WithMountedDirectory("/workspace", source).
 		WithWorkdir("/workspace")
+}
+
+// golangciLint returns the pinned golangci-lint binary as a Dagger File.
+//
+// dag.HTTP is content-addressed by URL: once the tarball has been fetched on
+// any run, the Dagger engine reads it from its local BuildKit cache on every
+// subsequent build and never contacts github.com again. That turns the
+// GitHub-Releases-is-flaky problem (which #569 papered over with a curl
+// retry loop inside the Dockerfile) into a "did we cache it once" problem,
+// solved by persisting /var/lib/dagger across CI runs.
+//
+// The sha256 is verified against the official checksums file downloaded
+// from the same release so a truncated response or an HTML error page is
+// caught rather than silently installed.
+func (m *Agentloop) golangciLint() *dagger.File {
+	arch := runtime.GOARCH // amd64 / arm64 — matches golangci-lint's release naming.
+	name := "golangci-lint-" + golangciVersion + "-linux-" + arch
+	base := "https://github.com/golangci/golangci-lint/releases/download/v" + golangciVersion
+	tarball := dag.HTTP(base + "/" + name + ".tar.gz")
+	checksums := dag.HTTP(base + "/golangci-lint-" + golangciVersion + "-checksums.txt")
+	return dag.Container().From("alpine:3.20").
+		WithFile("/tmp/"+name+".tar.gz", tarball).
+		WithFile("/tmp/checksums.txt", checksums).
+		WithWorkdir("/tmp").
+		WithExec([]string{"sh", "-eu", "-c",
+			"grep '  " + name + ".tar.gz$' checksums.txt | sha256sum -c - && tar -xzf " + name + ".tar.gz"}).
+		File("/tmp/" + name + "/golangci-lint")
 }
 
 // Fmt fails if any Go source is not gofmt-clean.
