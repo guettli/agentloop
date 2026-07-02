@@ -2,13 +2,13 @@
 //
 // acpx is invoked synchronously by the per-issue worker Pod: the worker
 // process is acpx's parent and exits when acpx exits, so the Kubernetes Job's
-// status is the lock's liveness signal (README "Loop", for-each-2).
+// status is the lock's liveness signal.
 //
 // Runs use acpx's persistent-session form (`<agent> -s <name>`), not the
 // one-shot `exec` form, so that a process that crashes mid-run can be
 // relaunched against the same session in a later tick. acpx itself
 // transparently respawns the agent and reconnects via session/resume or
-// session/load (see README "Locking and crash recovery").
+// session/load.
 //
 // Shutdown contract: when the parent context is cancelled (e.g. the worker
 // Pod receives SIGTERM after Kubernetes' activeDeadlineSeconds elapses, see

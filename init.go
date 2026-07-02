@@ -107,7 +107,7 @@ globalArgs: [--approve-all]
 # OpenRouter is wire-compatible with both APIs, so the same agent CLIs work
 # unchanged — set the matching env vars on the worker and pick a slug from
 # https://openrouter.ai/models. agentloop never reads the API key; the agent
-# CLI does. See README "Routing through OpenRouter" for the full recipe.
+# CLI does. See KUBERNETES.md § "Routing through OpenRouter" for the full recipe.
 #   agent: claude  + env ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1,
 #                    ANTHROPIC_AUTH_TOKEN=<openrouter-key>
 #                  + promptArgs: [--model, anthropic/claude-3.7-sonnet]
