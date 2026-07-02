@@ -1,6 +1,6 @@
 // Package loop runs one loops/REPO-NAME directory: it drives the issue label
-// state machine described in README "Loop" using the tracker, per-issue meta
-// stores, locks, clones and the acpx agent runner.
+// state machine (see README "Label state machine") using the tracker,
+// per-issue meta stores, locks, clones and the acpx agent runner.
 package loop
 
 import (

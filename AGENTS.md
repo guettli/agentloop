@@ -9,7 +9,7 @@
 - State must survive a fresh worker Pod on every tick — persist it under `loop-data/REPO/issues/NNNN.meta/`, never only in memory.
 - Issue-tracker access goes through forge (`github.com/git-pkgs/forge`); agents are run via `acpx`.
 - For manual end-to-end testing use this repo itself (guettli/agentloop).
-- See README.md for the design (label state machine, locking, loop steps).
+- See README.md for the design (big picture, components, label state machine).
 - Kubernetes is the only deployment target: agentloop ships only the k8s JobDispatcher, no local fallback.
 - Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod (docs-only pushes don't roll).
 - The per-loop Tracker (`internal/tracker/cached.go`) is long-lived across ticks; cache repeated forge calls (label ensures, list calls) there behind a TTL/backstop + write-through invalidation so the shared GitHub 5000/hr limit isn't re-hit every tick.

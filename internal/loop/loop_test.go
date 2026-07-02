@@ -1902,7 +1902,7 @@ func codePrompt() *config.Prompt {
 	}
 }
 
-// TestRunAutoResolvesStaleOutputLabel verifies the README "Two loop/ label?"
+// TestRunAutoResolvesStaleOutputLabel verifies the "two loop/* labels"
 // scenario from issue #36: an OutputLabel left behind when the human adds the
 // next prompt's InputLabel is dropped silently, the live label is kept, and
 // the issue is then picked up under that label in the same tick.
