@@ -3,14 +3,17 @@
 // Each rendered page presents one OTLP trace as a CI pipeline run:
 //
 //   - The root span's name, status, start / end timestamps and total duration.
+//   - A Gantt-style waterfall of every span, laid out horizontally against
+//     the trace's wall-clock window so the reader can see where the run
+//     spent its time. Clicking a bar jumps to that span's row below.
 //   - A collapsible tree of every child span with its own duration.
 //   - The log records that were emitted under each span, hidden behind a
 //     "Logs" toggle so the page is readable even on noisy runs.
 //
 // The trace page ships a small inline JavaScript snippet that wires up
-// expand/collapse-all buttons and client-side log search / severity filters;
-// no external framework is loaded. The index page (RenderIndex) lists the
-// most recent runs.
+// expand/collapse-all buttons, waterfall-to-row jumps and client-side log
+// search / severity filters; no external framework is loaded. The index
+// page (RenderIndex) lists the most recent runs.
 package ciview
 
 import (
@@ -19,6 +22,7 @@ import (
 	"fmt"
 	"html/template"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +52,7 @@ func funcMap() template.FuncMap {
 	return template.FuncMap{
 		"fmtTime":       fmtTime,
 		"fmtDuration":   fmtDuration,
+		"fmtPct":        fmtPct,
 		"statusLabel":   statusLabel,
 		"statusClass":   statusClass,
 		"sortKeys":      sortKeys,
@@ -60,6 +65,18 @@ func fmtTime(t time.Time) string {
 		return "—"
 	}
 	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// fmtPct renders a float percentage in a CSS-friendly form. Values are
+// clamped to [0, 100] so a badly-timestamped span cannot escape its lane.
+func fmtPct(v float64) string {
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	return strconv.FormatFloat(v, 'f', 4, 64)
 }
 
 func fmtDuration(d time.Duration) string {
@@ -123,11 +140,19 @@ func sortKeys(m map[string]string) []string {
 }
 
 // SpanNode is the recursive view-model the template renders.
+//
+// OffsetPct and WidthPct place the span on the waterfall: they are the
+// span's start offset and duration expressed as a percentage of the whole
+// trace's wall-clock window. Both are 0 when the trace has no duration
+// (a still-in-flight trace whose root end time is unknown, or a fixture
+// with instant spans) — the template then just draws a hairline bar.
 type SpanNode struct {
-	Span     otelstore.Span
-	Depth    int
-	Children []*SpanNode
-	Logs     []otelstore.LogRecord
+	Span      otelstore.Span
+	Depth     int
+	Children  []*SpanNode
+	Logs      []otelstore.LogRecord
+	OffsetPct float64
+	WidthPct  float64
 }
 
 // buildTree groups every span under its parent. Orphan spans (parent id set
@@ -223,11 +248,56 @@ func RenderTrace(trace otelstore.Trace) ([]byte, error) {
 	for _, o := range orphans {
 		view.Flat = append(view.Flat, flatten(o)...)
 	}
+	layoutWaterfall(view.Flat)
 	var buf bytes.Buffer
 	if err := traceTmpl.Execute(&buf, view); err != nil {
 		return nil, fmt.Errorf("ciview: render trace: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// layoutWaterfall assigns each node its OffsetPct and WidthPct against the
+// wall-clock window spanned by every rendered span. Using the union (not the
+// root span's window) keeps orphan and root-less traces laid out correctly:
+// a partial trace still lays every visible span against the same shared
+// timeline instead of overshooting a shorter root.
+func layoutWaterfall(nodes []*SpanNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	var start, end time.Time
+	for _, n := range nodes {
+		if start.IsZero() || n.Span.StartTime.Before(start) {
+			start = n.Span.StartTime
+		}
+		if end.IsZero() || n.Span.EndTime.After(end) {
+			end = n.Span.EndTime
+		}
+	}
+	total := end.Sub(start)
+	if total <= 0 {
+		return
+	}
+	totalNs := float64(total.Nanoseconds())
+	for _, n := range nodes {
+		offset := n.Span.StartTime.Sub(start)
+		if offset < 0 {
+			offset = 0
+		}
+		width := n.Span.Duration()
+		if width < 0 {
+			width = 0
+		}
+		n.OffsetPct = float64(offset.Nanoseconds()) / totalNs * 100
+		n.WidthPct = float64(width.Nanoseconds()) / totalNs * 100
+		// Ensure zero-duration spans stay visible as a hairline tick.
+		if n.WidthPct < 0.2 {
+			n.WidthPct = 0.2
+		}
+		if n.OffsetPct+n.WidthPct > 100 {
+			n.WidthPct = 100 - n.OffsetPct
+		}
+	}
 }
 
 // RenderIndex produces the list page shown at /ci/. Traces without a root span
