@@ -52,6 +52,10 @@ type countingTracker struct {
 	batchPRStatus      map[int]*PRStatus
 	batchPRStatusErr   error
 	batchPRStatusCalls int32
+
+	labelEvents        []LabelEvent
+	labelEventErr      error
+	listLabelEventsHit int32
 }
 
 func newCountingTracker() *countingTracker {
@@ -154,6 +158,13 @@ func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error) {
 func (c *countingTracker) DeleteBranch(context.Context, string) error       { return nil }
 func (c *countingTracker) SetPRLabels(context.Context, int, []string) error { return nil }
 func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEvent, error) {
+	atomic.AddInt32(&c.listLabelEventsHit, 1)
+	if c.labelEventErr != nil {
+		return nil, c.labelEventErr
+	}
+	if c.labelEvents != nil {
+		return c.labelEvents, nil
+	}
 	return nil, ErrLabelTimingUnsupported
 }
 func (c *countingTracker) BranchHeadSHA(context.Context, string) (string, error) { return "", nil }
@@ -788,5 +799,57 @@ func TestCachedListOpenPRsInvalidatedByClosePR(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.listOpenPRsHit); n != 2 {
 		t.Fatalf("close must invalidate the cache and force a re-fetch; calls=%d, want 2", n)
+	}
+}
+
+// TestCachedListIssueLabelEventsMirrorGate covers issue #628: the per-issue
+// /issues/{n}/events fetch is served from the mirror while the issue's
+// updated_at is unchanged, and only re-fetched when the issue changes.
+func TestCachedListIssueLabelEventsMirrorGate(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+
+	upd := time.Unix(1_699_000_000, 0).UTC()
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 7, State: "open", UpdatedAt: upd}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+	under.labelEvents = []LabelEvent{
+		{Name: "loop/code", Action: LabelActionLabeled, CreatedAt: time.Unix(1_698_000_000, 0).UTC()},
+	}
+
+	// First call: mirror miss → fetch live, mirror the events, stamp the marker.
+	got, err := c.ListIssueLabelEvents(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "loop/code" {
+		t.Fatalf("first returned %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 1 {
+		t.Fatalf("first must fetch live once; hits=%d", n)
+	}
+
+	// Second call, issue unchanged: served from the mirror, no live fetch.
+	got, err = c.ListIssueLabelEvents(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "loop/code" {
+		t.Fatalf("second returned %+v", got)
+	}
+	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 1 {
+		t.Fatalf("unchanged issue must be served from the mirror; hits=%d, want 1", n)
+	}
+
+	// Issue's updated_at bumped (a label add/remove bumps it): re-fetch live.
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 7, State: "open", UpdatedAt: upd.Add(time.Hour)}); err != nil {
+		t.Fatalf("bump issue: %v", err)
+	}
+	if _, err := c.ListIssueLabelEvents(context.Background(), 7); err != nil {
+		t.Fatalf("third: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 2 {
+		t.Fatalf("changed issue must re-fetch; hits=%d, want 2", n)
 	}
 }

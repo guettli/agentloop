@@ -27,8 +27,9 @@ import (
 // Read policy and its deviations from a strict "reads never GET" model are
 // documented in questions.md #8: lists are pure-mirror; point reads
 // (GetIssue/GetPR/comments/FindPR) are mirror-first with populate-on-miss to
-// avoid a false ErrNotFound; GetCIStatus/ListWorkflowRuns/ListIssueLabelEvents
-// pass through to the live client.
+// avoid a false ErrNotFound; GetCIStatus/ListWorkflowRuns pass through with a
+// short cache, and ListIssueLabelEvents is mirror-served behind an updated_at
+// freshness gate (issue #628).
 type CachedClient struct {
 	under  Tracker
 	mirror *forgemirror.Mirror
@@ -529,10 +530,46 @@ func (c *CachedClient) stashWorkflowRuns(runs []WorkflowRun) {
 	c.workflowRunsMu.Unlock()
 }
 
-// ListIssueLabelEvents passes through to the live client so resolveMultiLoop
-// keeps GitHub timing / the ErrLabelTimingUnsupported fallback exactly as today.
+// ListIssueLabelEvents serves the issue's label timeline from the mirror unless
+// the issue changed since the timeline was last synced. A label add/remove
+// always bumps the issue's updated_at, so an unchanged updated_at means the
+// mirrored (append-only) timeline is still complete — and the per-issue
+// GET /issues/{n}/events fetch, which paginates the whole event history and was
+// the top REST consumer (#628), becomes a zero-call mirror read on the common
+// path. On a miss it fetches live, mirrors the events (idempotent append) and
+// records the issue's updated_at as the sync marker in forge_etags. The
+// underlying ErrLabelTimingUnsupported (non-GitHub) still propagates unchanged.
 func (c *CachedClient) ListIssueLabelEvents(ctx context.Context, number int) ([]LabelEvent, error) {
-	return c.under.ListIssueLabelEvents(ctx, number)
+	key := forgemirror.LabelEventsKey(number)
+	row, rowErr := c.mirror.GetIssue(number)
+	if rowErr == nil {
+		if synced, _, ok, _ := c.mirror.GetETag(key); ok && synced == labelEventsSyncMarker(row.UpdatedAt) {
+			if rows, err := c.mirror.ListIssueLabelEvents(number); err == nil {
+				c.recordCache("issue_label_events", true)
+				return trackerLabelEventsFromRows(rows), nil
+			}
+		}
+	}
+	c.recordCache("issue_label_events", false)
+	events, err := c.under.ListIssueLabelEvents(ctx, number)
+	if err != nil {
+		return nil, err
+	}
+	// Mirror the events and stamp the sync marker only when we know the issue's
+	// updated_at to compare against next time; append is idempotent, so a
+	// re-fetch that overlaps the stored timeline adds nothing.
+	if rowErr == nil {
+		if err := c.mirror.AppendLabelEvents(number, labelEventRowsFromTracker(events)); err == nil {
+			_ = c.mirror.SetETag(key, labelEventsSyncMarker(row.UpdatedAt), c.now())
+		}
+	}
+	return events, nil
+}
+
+// labelEventsSyncMarker renders an issue's updated_at as the stable string
+// stored in forge_etags under LabelEventsKey and compared on the next read.
+func labelEventsSyncMarker(updatedAt time.Time) string {
+	return updatedAt.UTC().Format(time.RFC3339)
 }
 
 // BranchHeadSHA passes through to the live client. The mirror does not track
@@ -912,8 +949,3 @@ func (c *CachedClient) FetchPRsByLabel(ctx context.Context, label string) ([]for
 func (c *CachedClient) FetchOpenPRs(_ context.Context) ([]forgemirror.PRRow, error) {
 	return nil, nil
 }
-
-// trackerLabelEventsFromRows keeps the convert.go helper referenced even though
-// ListIssueLabelEvents currently passes through; the mirror label-event read
-// path may use it once label-event mirroring is enabled.
-var _ = trackerLabelEventsFromRows
