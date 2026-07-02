@@ -46,6 +46,19 @@ func TestContentRedactsEnvSecrets(t *testing.T) {
 	}
 }
 
+func TestContentRedactsClickHousePassword(t *testing.T) {
+	clearSecretEnv(t)
+	// The bare password must be scrubbed even when it appears on its own
+	// (e.g. surfaced by a driver error), not only as part of CLICKHOUSE_DSN.
+	pw := "chpasswordABCDEF0123456789abcdef"
+	t.Setenv("CLICKHOUSE_PASSWORD", pw)
+	t.Setenv("CLICKHOUSE_DSN", "clickhouse://default:"+pw+"@clickhouse.otelhouse.svc:9000/agentloop")
+	got := Content("connect failed: password=" + pw + " dsn=clickhouse://default:" + pw + "@clickhouse.otelhouse.svc:9000/agentloop")
+	if strings.Contains(got, pw) {
+		t.Errorf("ClickHouse password leaked through Content: %q", got)
+	}
+}
+
 func TestContentSkipsShortEnvValues(t *testing.T) {
 	clearSecretEnv(t)
 	t.Setenv("GITHUB_TOKEN", "short") // below minSecretLen
