@@ -26,6 +26,10 @@ export type FeedbackReceived = Schemas["FeedbackReceived"];
 export type TokenStatsView = Schemas["TokenStatsView"];
 export type TokenIssueRow = Schemas["TokenIssueRow"];
 export type TokenDayBucket = Schemas["TokenDayBucket"];
+export type RunCostStatsView = Schemas["RunCostStatsView"];
+export type RunCostRow = Schemas["RunCostRow"];
+export type RunCostGroup = Schemas["RunCostGroup"];
+export type RunCostDayBucket = Schemas["RunCostDayBucket"];
 export type RateLimitsView = Schemas["RateLimitsView"];
 export type RateLimitEntry = Schemas["RateLimitEntry"];
 
@@ -125,6 +129,12 @@ export const api = {
       "GET",
       `/api/v1/loops/${encodeURIComponent(loop)}/stats/tokens${qs ? `?${qs}` : ""}`,
     );
+  },
+  getRunCostStats: (opts?: { days?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.days != null) params.set("days", String(opts.days));
+    const qs = params.toString();
+    return request<RunCostStatsView>("GET", `/api/v1/stats/runs${qs ? `?${qs}` : ""}`);
   },
 
   listRateLimits: () => request<RateLimitsView>("GET", "/api/v1/rate-limits"),

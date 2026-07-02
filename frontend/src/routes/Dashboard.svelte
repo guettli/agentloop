@@ -49,6 +49,7 @@
       <span>awaiting CI <b>{dashboard.total.awaitingCI}</b></span>
       <span>failed 24h <b>{dashboard.total.failed24h}</b></span>
       <span>done <b>{dashboard.total.done}</b></span>
+      <span style="margin-left:auto"><a href={links.statsRuns()}>Run cost →</a></span>
     </div>
   </div>
 {/if}

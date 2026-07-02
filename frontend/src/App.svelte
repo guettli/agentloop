@@ -12,6 +12,7 @@
   import Dashboard from "./routes/Dashboard.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
+  import StatsRuns from "./routes/StatsRuns.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
   import Login from "./routes/Login.svelte";
@@ -94,6 +95,8 @@
     <LoopIssues loop={$route.loop} />
   {:else if $route.name === "loop-tokens"}
     <LoopTokens loop={$route.loop} />
+  {:else if $route.name === "stats-runs"}
+    <StatsRuns />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
   {:else if $route.name === "run"}
