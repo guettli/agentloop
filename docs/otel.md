@@ -98,8 +98,26 @@ exporter, _ := otlpmetrichttp.New(ctx,
 provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)))
 ```
 
-The agentloop UI does not render metrics yet, but the data is queryable
-directly from ClickHouse for ad-hoc dashboards.
+The agentloop UI does not render arbitrary meters yet, but the daemon
+exposes a purpose-built "GitHub API budget" dashboard at `/forge-api`
+(issue #632). It reads the forge HTTP call counters and `X-RateLimit-*`
+gauges the daemon already collects in-memory (see `internal/metrics` and
+`GET /api/v1/forge-api/budget`) and surfaces:
+
+- calls per hour, broken down by op / route / repo, over a rolling window;
+- the live rate-limit headroom per (loop, repo, resource);
+- a straight-line projection of when the remaining budget hits zero at
+  the current burn rate, with a loud banner when the projection falls
+  under 10 minutes (or remaining under 10% of the limit) — so an operator
+  sees exhaustion coming before a 403 lands.
+
+For cross-process aggregation, or a persistent view across restarts,
+scrape the daemon's `/metrics` endpoint into the OTel Collector (a
+`prometheus` receiver on the same Collector) — the forge counters
+(`agentloop_forge_api_requests_total`,
+`agentloop_forge_api_ratelimit_remaining`) then land in ClickHouse's
+`otel_metrics_sum`/`otel_metrics_gauge` tables the same way any other
+meter would.
 
 ## Viewing runs
 

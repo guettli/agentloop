@@ -98,6 +98,7 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z"},
 		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z/files/output.json"},
 		{http.MethodGet, "/api/v1/lock"},
+		{http.MethodGet, "/api/v1/forge-api/budget"},
 		{http.MethodGet, "/api/v1/events"},
 		{http.MethodGet, "/api/v1/passkeys"},
 		{http.MethodGet, "/api/v1/passkeys/pending"},

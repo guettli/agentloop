@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -344,6 +345,67 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(b)
+}
+
+// GetForgeAPIBudget returns the process-local view of the forge HTTP call
+// rate and rate-limit headroom (issue #632). The metrics registry keeps a
+// rolling window of per-minute call buckets so the SPA can render calls/hour
+// and a linear exhaustion projection without depending on an external metric
+// store. Serves an empty snapshot when the daemon was started without a
+// registry so the SPA can render off the endpoint unconditionally.
+func (h *apiHandler) GetForgeAPIBudget(w http.ResponseWriter, _ *http.Request) {
+	if h.s.cfg.Metrics == nil {
+		writeJSON(w, http.StatusOK, apiv1.ForgeAPIBudgetView{
+			TopOps:    []apiv1.ForgeAPICallBucket{},
+			TopRoutes: []apiv1.ForgeAPICallBucket{},
+			TopRepos:  []apiv1.ForgeAPICallBucket{},
+			Resources: []apiv1.ForgeAPIResourceBudget{},
+		})
+		return
+	}
+	snap := h.s.cfg.Metrics.ForgeAPIBudgetSnapshot(h.s.now())
+	writeJSON(w, http.StatusOK, toAPIForgeAPIBudgetView(snap))
+}
+
+// toAPIForgeAPIBudgetView maps the metrics package's snapshot onto the
+// spec-conformant apiv1 shape. Empty slices — never nil — so the JSON encoder
+// emits `[]` for downstream clients that iterate without a null guard.
+func toAPIForgeAPIBudgetView(s metrics.ForgeAPIBudget) apiv1.ForgeAPIBudgetView {
+	return apiv1.ForgeAPIBudgetView{
+		WindowSeconds: s.WindowSeconds,
+		TotalCalls:    int64(s.TotalCalls),
+		CallsPerHour:  s.CallsPerHour,
+		TopOps:        toAPIForgeCallBuckets(s.TopOps),
+		TopRoutes:     toAPIForgeCallBuckets(s.TopRoutes),
+		TopRepos:      toAPIForgeCallBuckets(s.TopRepos),
+		Resources:     toAPIForgeResourceBudgets(s.Resources),
+	}
+}
+
+func toAPIForgeCallBuckets(in []metrics.ForgeAPICallBucket) []apiv1.ForgeAPICallBucket {
+	out := make([]apiv1.ForgeAPICallBucket, 0, len(in))
+	for _, r := range in {
+		out = append(out, apiv1.ForgeAPICallBucket{Key: r.Key, Calls: int64(r.Calls)})
+	}
+	return out
+}
+
+func toAPIForgeResourceBudgets(in []metrics.ForgeAPIResourceBudget) []apiv1.ForgeAPIResourceBudget {
+	out := make([]apiv1.ForgeAPIResourceBudget, 0, len(in))
+	for _, r := range in {
+		out = append(out, apiv1.ForgeAPIResourceBudget{
+			Loop:                       r.Loop,
+			Repo:                       r.Repo,
+			Resource:                   r.Resource,
+			Remaining:                  r.Remaining,
+			Limit:                      r.Limit,
+			Used:                       r.Used,
+			CallsPerHour:               r.CallsPerHour,
+			ProjectedExhaustionSeconds: r.ProjectedExhaustionSeconds,
+			Warn:                       r.Warn,
+		})
+	}
+	return out
 }
 
 // ListRateLimits returns the snapshot of currently-active forge rate-limit

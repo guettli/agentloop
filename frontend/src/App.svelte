@@ -10,6 +10,7 @@
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
+  import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
@@ -90,6 +91,8 @@
     <Login />
   {:else if $route.name === "dashboard"}
     <Dashboard />
+  {:else if $route.name === "forge-api"}
+    <ForgeAPIBudget />
   {:else if $route.name === "loop"}
     <LoopIssues loop={$route.loop} />
   {:else if $route.name === "loop-tokens"}
