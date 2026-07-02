@@ -30,7 +30,7 @@ const SessionCookie = "agentloop_session"
 const TransientCookie = "agentloop_webauthn"
 
 // SessionTTL is the default authenticated-session lifetime.
-const SessionTTL = 24 * time.Hour
+const SessionTTL = 4 * 7 * 24 * time.Hour
 
 // TransientTTL bounds how long a WebAuthn ceremony challenge stays valid.
 const TransientTTL = 5 * time.Minute
