@@ -1,7 +1,7 @@
 // Typed fetch wrapper over the v1 API. Every call carries the session cookie
 // (credentials: "include") so the passkey session authenticates the request;
 // action endpoints additionally resolve the caller's connected forge identity
-// server-side (see README "Connect your forge account").
+// server-side (see the "Web UI" note in README.md).
 
 import type { components } from "./index";
 

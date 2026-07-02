@@ -143,9 +143,10 @@ before its first tick.
 ### `HOME` and persistence
 
 The shipped manifest puts `home` on an `emptyDir`, which means both the acpx
-session store (`~/.acpx/sessions/`, see README "Session") and the agent CLI's
-login (`~/.claude/`, or the equivalent for other agents) are **lost when the
-Pod restarts** — fine for evaluation, **not** for production. For production,
+session store (`~/.acpx/sessions/`, the per-issue conversation record that
+lets a crashed run resume without losing context) and the agent CLI's login
+(`~/.claude/`, or the equivalent for other agents) are **lost when the Pod
+restarts** — fine for evaluation, **not** for production. For production,
 back `home` with its own `PersistentVolumeClaim` (or carve a `subPath` out of
 the `loop-data` PVC) so a crashed agent resumes from its real session and the
 agent login survives rollouts. See "Agent authentication" below for the full
@@ -189,7 +190,9 @@ docker build -f docker/Dockerfile -t agentloop:dev .
 docker save agentloop:dev | sudo k3s ctr images import -
 ```
 
-You should see one tick-summary line per cycle (see README "Tick summary").
+You should see one structured `tick loop=…` log line per cycle in the
+leader Pod's logs (the same numbers are exposed on `/metrics` as
+`agentloop_tick_*_total{loop}`).
 
 ## Worker Jobs
 
@@ -240,7 +243,7 @@ the same `Secret` via `envFrom`:
 * `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, referenced from the
   leader Deployment only (workers never touch it). A base64-encoded 32-byte
   AES-256 key that seals each Web UI user's personal forge token at rest on
-  the `loop-data` PVC (see README "Connect your forge account"). Generate one
+  the `loop-data` PVC (see the "Web UI" note in README.md). Generate one
   with `openssl rand -base64 32`. Leaving it unset disables the interactive
   UI's per-user actions; **rotating it invalidates every stored token** and
   users reconnect. Example:
@@ -264,9 +267,9 @@ the same `Secret` via `envFrom`:
   uses an OAuth token that the CLI refreshes in place and that a static
   `Secret` value cannot represent.
 
-The agentloop binary itself acts as the git credential helper (see README
-"Clone lifecycle"), so a worker Pod running the same image at the same path
-resolves push credentials transparently.
+The agentloop binary itself acts as the git credential helper (installed
+per-clone via `agentloop git-credential`), so a worker Pod running the same
+image at the same path resolves push credentials transparently.
 
 ### Private worker images
 
@@ -537,9 +540,9 @@ not self-refresh and would silently go stale once `expiresAt` passes.
 Keeping the file on the PVC lets the CLI rewrite it whenever a refresh
 happens, and the next agent run picks the rotated token up automatically.
 
-acpx's persistent session store (`$HOME/.acpx/sessions/`, see README
-"Session") sits under `$HOME` on the same PVC, so a re-auth and any
-in-flight agent sessions survive Pod restarts together.
+acpx's persistent session store (`$HOME/.acpx/sessions/`) sits under
+`$HOME` on the same PVC, so a re-auth and any in-flight agent sessions
+survive Pod restarts together.
 
 **This requires `$HOME` to be on persistent storage.** The example manifest
 above puts `home` on an `emptyDir` and is therefore evaluation-only — back
@@ -641,10 +644,13 @@ envFrom:
 The dispatcher preserves the template's `env` and `envFrom` lists
 (`internal/k8s/dispatcher.go`), so no agentloop change is required. Pick
 the OpenRouter model slug via `promptArgs: [--model, <slug>]` in the
-loop's `acpx-config`; see [README § Routing through OpenRouter](README.md#routing-through-openrouter)
-for the agent-specific recipes and the slug-family caveat. Set
-`account: openrouter` in `acpx-config` so the per-comment footer makes
-the routing visible without grepping logs.
+loop's `acpx-config`. The slug family must match the route
+(`anthropic/...` for the claude path, `openai/...` etc. for the codex
+path — the full catalogue lives at https://openrouter.ai/models). Model
+fidelity for tool use varies, so stick to first-party Anthropic and
+OpenAI slugs unless the loop is read-only. Set `account: openrouter` in
+`acpx-config` so the per-comment footer makes the routing visible
+without grepping logs.
 
 The `home` PVC is still useful when the OpenRouter path coexists with a
 Claude Max login (e.g. one loop on each), but it is not required by the
@@ -659,8 +665,7 @@ every run and never writes credential state to disk.
   Lease.
 - **Forge token lifecycle.** Rotate the token by updating the `Secret`; the
   next tick picks it up. The per-clone git credential helper resolves the
-  token at push time (see README "Clone lifecycle"), so no clone needs to be
-  rewritten.
+  token at push time, so no clone needs to be rewritten.
 - **Backups.** The PVC holds the rate-limit history, per-issue locks and
   acpx session store. Back it up the same way you back up any other stateful
   PVC in your cluster.
