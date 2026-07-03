@@ -272,6 +272,83 @@
   }
 
   .span-row.dimmed { opacity: 0.4; }
+  .span-row.pulse { animation: pulse-row 1.2s ease; }
+  @keyframes pulse-row {
+    0%   { box-shadow: 0 0 0 0 var(--accent-glow); }
+    30%  { box-shadow: 0 0 0 4px var(--accent-glow); }
+    100% { box-shadow: 0 0 0 0 rgba(0,0,0,0); }
+  }
+
+  section.waterfall {
+    margin-bottom: 1rem;
+    padding: 0.75rem 1rem;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 0.6rem;
+    overflow: hidden;
+  }
+  .waterfall-legend {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    margin-bottom: 0.5rem;
+  }
+  .wf-list { display: flex; flex-direction: column; gap: 0.15rem; }
+  .wf-row {
+    display: grid;
+    grid-template-columns: minmax(10rem, 22rem) 1fr;
+    gap: 0.6rem;
+    align-items: center;
+    font-size: 0.78rem;
+    padding: 0.15rem 0;
+  }
+  .wf-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text);
+    font-family: var(--mono);
+  }
+  .wf-name .wf-indent { color: var(--text-dim); }
+  .wf-track {
+    position: relative;
+    height: 1rem;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 0.3rem;
+    overflow: hidden;
+  }
+  .wf-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: var(--accent);
+    border-radius: 0.15rem;
+    cursor: pointer;
+    min-width: 2px;
+    transition: filter 120ms ease, transform 120ms ease;
+  }
+  .wf-bar:hover, .wf-bar:focus-visible {
+    outline: none;
+    filter: brightness(1.15);
+    transform: scaleY(1.15);
+  }
+  .wf-bar.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok-glow); }
+  .wf-bar.error { background: var(--err); box-shadow: 0 0 6px var(--err-glow); }
+  .wf-bar.unset { background: var(--accent); }
+  .wf-bar-label {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    left: 0.4rem;
+    color: var(--bg);
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -289,6 +366,43 @@
 </div>
 
 
+
+<section class="waterfall" aria-label="span waterfall">
+  <div class="waterfall-legend">Waterfall · click a bar to jump to its span</div>
+  <div class="wf-list">
+  
+    <div class="wf-row">
+      <div class="wf-name" title="build" style="padding-left: 0rem;">build</div>
+      <div class="wf-track">
+        <a class="wf-bar ok"
+           href="#span-0011223344556677"
+           data-span-id="0011223344556677"
+           title="build · 2s"
+           style="left: 0.0000%; width: 100.0000%;"
+           aria-label="build — duration 2s">
+          <span class="wf-bar-label">2s</span>
+        </a>
+      </div>
+    </div>
+  
+    <div class="wf-row">
+      <div class="wf-name" title="go test" style="padding-left: 1rem;">go test</div>
+      <div class="wf-track">
+        <a class="wf-bar ok"
+           href="#span-8899aabbccddeeff"
+           data-span-id="8899aabbccddeeff"
+           title="go test · 1.8s"
+           style="left: 5.0000%; width: 90.0000%;"
+           aria-label="go test — duration 1.8s">
+          <span class="wf-bar-label">1.8s</span>
+        </a>
+      </div>
+    </div>
+  
+  </div>
+</section>
+
+
 <div class="controls" role="toolbar" aria-label="trace controls">
   <button type="button" id="expand-all">Expand all</button>
   <button type="button" id="collapse-all">Collapse all</button>
@@ -304,7 +418,7 @@
 
 <section class="spans">
 
-<details class="span-row" style="margin-left: 0rem;">
+<details class="span-row" id="span-0011223344556677" style="margin-left: 0rem;">
   <summary>
     <span class="span-summary">
       <span class="span-name">build</span>
@@ -327,7 +441,7 @@
   
 </details>
 
-<details class="span-row" style="margin-left: 1rem;">
+<details class="span-row" id="span-8899aabbccddeeff" style="margin-left: 1rem;">
   <summary>
     <span class="span-summary">
       <span class="span-name">go test</span>
@@ -424,6 +538,33 @@
   searchInput.addEventListener("input", applyFilter);
   sevSelect.addEventListener("change", applyFilter);
   applyFilter();
+
+  function focusSpan(id) {
+    var target = document.getElementById("span-" + id);
+    if (!target) return;
+    target.open = true;
+    var logs = target.querySelector("details.logs");
+    if (logs) logs.open = true;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.remove("pulse");
+    
+    void target.offsetWidth;
+    target.classList.add("pulse");
+  }
+
+  Array.prototype.slice.call(document.querySelectorAll(".wf-bar")).forEach(function (bar) {
+    bar.addEventListener("click", function (ev) {
+      var id = bar.getAttribute("data-span-id");
+      if (!id) return;
+      ev.preventDefault();
+      focusSpan(id);
+      if (history.replaceState) history.replaceState(null, "", "#span-" + id);
+    });
+  });
+
+  if (location.hash && location.hash.indexOf("#span-") === 0) {
+    focusSpan(location.hash.slice("#span-".length));
+  }
 })();
 </script>
 </body>
