@@ -1191,6 +1191,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// transient-retry path.
 		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			writeRunStats(runDir, agent.Result{}, false, r.now())
+			writeStartFailure(runDir, agent.StartFailure{
+				Reason:  "classifier-error",
+				Message: fmt.Sprintf("could not read the agent output (%v) and classifying the Pod failed: %v", err, classifyErr),
+			}, "unknown", r.now())
 			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
 		} else {
 			switch kind {
@@ -1200,6 +1204,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return r.handleTimeout(ctx, p, issue, sf, runDir, agent.Result{})
 			default:
 				writeRunStats(runDir, agent.Result{}, false, r.now())
+				// The worker produced no usable output but the dispatcher
+				// has no Pod-level signal to name — record a sentinel so
+				// the per-run Web UI still shows a human-readable reason
+				// instead of an empty "Transcript is empty." page (#602).
+				writeStartFailure(runDir, agent.StartFailure{
+					Reason:  "no-result",
+					Message: fmt.Sprintf("the agent run did not produce a parseable result: %v", err),
+				}, "unknown", r.now())
 			}
 		}
 		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
@@ -1770,6 +1782,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 
 	if p.MaxInfraRetries <= 0 || count >= p.MaxInfraRetries {
 		writeRunStats(runDir, agent.Result{}, false, r.now())
+		writeStartFailure(runDir, sf, "infra", r.now())
 		r.stats.infraEscalated++
 		note := fmt.Sprintf(
 			"agentloop: worker Pod failed to start (%s): %s\n\n"+
@@ -1781,6 +1794,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 
 	next := count + 1
 	writeRunStats(runDir, agent.Result{}, false, r.now())
+	writeStartFailure(runDir, sf, "infra", r.now())
 	delay := infraBackoff(next)
 	resumeAt := r.now().Add(delay)
 	if err := st.Set(infraRetriesKey, strconv.Itoa(next)); err != nil {
@@ -1830,6 +1844,12 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	n := issue.Number
 	st := r.store(n)
 	count, _ := readCounter(st, timeoutsKey)
+
+	// Persist the mid-flight timeout diagnosis to the run dir so the per-run
+	// Web UI page can render a "Failure reason" card without a Kubernetes
+	// round-trip (issue #602). All paths below finish the timed-out run; the
+	// resume-successful path additionally creates a fresh run under newRunDir.
+	writeStartFailure(runDir, sf, "timeout", r.now())
 
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
