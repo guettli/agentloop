@@ -52,6 +52,7 @@ func (stubServer) GetRunFile(http.ResponseWriter, *http.Request, string, int32, 
 }
 func (stubServer) GetGlobalLock(http.ResponseWriter, *http.Request)        {}
 func (stubServer) ListRateLimits(http.ResponseWriter, *http.Request)       {}
+func (stubServer) GetForgeAPIBudget(http.ResponseWriter, *http.Request)    {}
 func (stubServer) GetEvents(http.ResponseWriter, *http.Request)            {}
 func (stubServer) ListPendingPasskeys(http.ResponseWriter, *http.Request)  {}
 func (stubServer) ListApprovedPasskeys(http.ResponseWriter, *http.Request) {}

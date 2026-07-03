@@ -32,6 +32,9 @@ export type RunCostGroup = Schemas["RunCostGroup"];
 export type RunCostDayBucket = Schemas["RunCostDayBucket"];
 export type RateLimitsView = Schemas["RateLimitsView"];
 export type RateLimitEntry = Schemas["RateLimitEntry"];
+export type ForgeAPIBudgetView = Schemas["ForgeAPIBudgetView"];
+export type ForgeAPICallBucket = Schemas["ForgeAPICallBucket"];
+export type ForgeAPIResourceBudget = Schemas["ForgeAPIResourceBudget"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
@@ -138,6 +141,9 @@ export const api = {
   },
 
   listRateLimits: () => request<RateLimitsView>("GET", "/api/v1/rate-limits"),
+
+  getForgeAPIBudget: () =>
+    request<ForgeAPIBudgetView>("GET", "/api/v1/forge-api/budget"),
 
   transition: (loop: string, n: number, to: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/transition`, { to }),

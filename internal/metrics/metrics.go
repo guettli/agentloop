@@ -154,6 +154,36 @@ type Registry struct {
 	// gauge tracks the most recent value, not a sum, so this map is
 	// overwritten rather than incremented.
 	forgeAPILimits map[string]int64
+
+	// forgeBudgets is the rolling per-minute buckets of forge API calls the
+	// Web UI budget dashboard renders as calls/hour + projected exhaustion
+	// (issue #632). Buckets older than forgeBudgetWindow are evicted on
+	// write.
+	forgeBudgets []forgeBudgetBucket
+
+	// nowFn is the clock the forge-budget bucket bookkeeping uses. Tests
+	// override it so a rolling window is reproducible without wall-clock
+	// waits; a nil value is treated as time.Now.
+	nowFn func() time.Time
+}
+
+// SetClock overrides the registry's clock. Only forge-budget bookkeeping and
+// the ForgeAPIBudgetSnapshot read path consult it; the counter/gauge writes
+// stay clock-independent. Passing nil restores time.Now.
+func (r *Registry) SetClock(now func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.nowFn = now
+	r.mu.Unlock()
+}
+
+func (r *Registry) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
 }
 
 // NewRegistry returns a fresh Registry.
@@ -239,6 +269,7 @@ func (r *Registry) RecordCall(c forgeapi.CallEvent) {
 	}
 	r.forgeAPI[forgeAPICallsMetric+labels]++
 	r.observeDurationLocked(c.Loop, c.Repo, c.Method, c.Route, c.Duration.Seconds())
+	r.recordForgeBudgetCall(c, r.now())
 	r.mu.Unlock()
 }
 
