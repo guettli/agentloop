@@ -299,6 +299,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/forge-api/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Historical forge API call ranking backed by ClickHouse.
+         * @description Returns the top-N forge callers over a query window, computed from
+         *     the `agentloop_forge_api_requests_total` counter the OTel Collector's
+         *     Prometheus receiver scrapes from the daemon's `/metrics` endpoint and
+         *     writes to ClickHouse (issue #645). Unlike `/forge-api/budget` — which
+         *     reads a 90-minute in-memory rolling window that resets on daemon
+         *     restart — this endpoint answers "over the last 24h/7d, which part of
+         *     agentloop drove the most calls?" and survives restarts.
+         *
+         *     `groupBy` picks which label the aggregation ranks on (`op`, `route`,
+         *     `repo` or `loop`); the default is `op` because that maps directly to
+         *     the agentloop function that issued the call (issue #620).
+         *
+         *     Returns `503 Service Unavailable` when the daemon was started without
+         *     `CLICKHOUSE_DSN` (no metric store to query) or when the store does
+         *     not yet carry the forge-API counter — the SPA renders a clean
+         *     "not configured" state off the response code.
+         */
+        get: operations["getForgeAPIUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -984,6 +1019,29 @@ export interface components {
              * @description Call count in the sample window.
              */
             calls: number;
+        };
+        /**
+         * @description ClickHouse-backed ranking of forge API callers over a query window
+         *     (issue #645). Powers the "Historical usage" panel on the forge API
+         *     page.
+         */
+        ForgeAPIUsageView: {
+            /**
+             * @description Time window the counter delta was computed over.
+             * @enum {string}
+             */
+            window: "1h" | "24h" | "7d" | "30d";
+            /**
+             * @description Label the rows are grouped by.
+             * @enum {string}
+             */
+            groupBy: "op" | "route" | "repo" | "loop";
+            /**
+             * @description Top-N callers, sorted by observed call count descending. Rows
+             *     with the empty label are omitted so the "unattributed" bucket
+             *     does not crowd out real callers.
+             */
+            rows: components["schemas"]["ForgeAPICallBucket"][];
         };
         /**
          * @description Live rate-limit gauge for one (loop, repo, resource) tuple, paired
@@ -1899,6 +1957,46 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    getForgeAPIUsage: {
+        parameters: {
+            query?: {
+                /** @description Time window the counter delta is computed over. */
+                window?: "1h" | "24h" | "7d" | "30d";
+                /** @description Label to rank by; `op` maps to the issuing agentloop function. */
+                groupBy?: "op" | "route" | "repo" | "loop";
+                /** @description Maximum number of rows to return. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ranked list of top forge callers. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForgeAPIUsageView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /**
+             * @description The daemon has no metric store to query. The response body carries
+             *     the standard `Error` shape with `code: "clickhouse-not-configured"`.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getEvents: {

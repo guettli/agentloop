@@ -109,3 +109,37 @@ type Store interface {
 
 // ErrNotFound is returned by GetTrace when the trace id is unknown.
 var ErrNotFound = errors.New("otelstore: trace not found")
+
+// ForgeAPIUsageRow is one row of the "top X by forge call volume" table
+// rendered on the Web UI's forge API usage panel (issue #645). Calls is the
+// observed delta of `agentloop_forge_api_requests_total` over the query
+// window, summed across every series that shares the group-by key.
+type ForgeAPIUsageRow struct {
+	Key   string
+	Calls int64
+}
+
+// ForgeAPIUsageGroupBy names one of the labels the usage panel can rank on.
+// Kept as a string so the HTTP handler can forward the query param without
+// splitting into an enum per dimension.
+type ForgeAPIUsageGroupBy string
+
+const (
+	ForgeAPIUsageGroupByOp    ForgeAPIUsageGroupBy = "op"
+	ForgeAPIUsageGroupByRoute ForgeAPIUsageGroupBy = "route"
+	ForgeAPIUsageGroupByRepo  ForgeAPIUsageGroupBy = "repo"
+	ForgeAPIUsageGroupByLoop  ForgeAPIUsageGroupBy = "loop"
+)
+
+// ForgeAPIUsageStore is the optional read surface for the ClickHouse-backed
+// forge API usage panel (issue #645). Backends without a metric store — e.g.
+// MemoryStore in its default form, or a ClickHouse install where the
+// Prometheus receiver is not wired — do not have to implement this interface;
+// the Web UI handler type-asserts and returns 503 so the SPA can show a clean
+// "not configured" state.
+type ForgeAPIUsageStore interface {
+	// ForgeAPIUsage returns the top-N rows for the last window, ranked by the
+	// observed call delta of `agentloop_forge_api_requests_total`. groupBy
+	// picks which label the aggregation ranks on.
+	ForgeAPIUsage(ctx context.Context, window time.Duration, groupBy ForgeAPIUsageGroupBy, limit int) ([]ForgeAPIUsageRow, error)
+}

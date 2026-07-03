@@ -36,6 +36,9 @@ export type RateLimitEntry = Schemas["RateLimitEntry"];
 export type ForgeAPIBudgetView = Schemas["ForgeAPIBudgetView"];
 export type ForgeAPICallBucket = Schemas["ForgeAPICallBucket"];
 export type ForgeAPIResourceBudget = Schemas["ForgeAPIResourceBudget"];
+export type ForgeAPIUsageView = Schemas["ForgeAPIUsageView"];
+export type ForgeAPIUsageWindow = "1h" | "24h" | "7d" | "30d";
+export type ForgeAPIUsageGroupBy = "op" | "route" | "repo" | "loop";
 export type PlanDiff = Schemas["PlanDiff"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
@@ -153,6 +156,22 @@ export const api = {
 
   getForgeAPIBudget: () =>
     request<ForgeAPIBudgetView>("GET", "/api/v1/forge-api/budget"),
+
+  getForgeAPIUsage: (opts?: {
+    window?: ForgeAPIUsageWindow;
+    groupBy?: ForgeAPIUsageGroupBy;
+    limit?: number;
+  }) => {
+    const params = new URLSearchParams();
+    if (opts?.window) params.set("window", opts.window);
+    if (opts?.groupBy) params.set("groupBy", opts.groupBy);
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return request<ForgeAPIUsageView>(
+      "GET",
+      `/api/v1/forge-api/usage${qs ? `?${qs}` : ""}`,
+    );
+  },
 
   transition: (loop: string, n: number, to: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/transition`, { to }),

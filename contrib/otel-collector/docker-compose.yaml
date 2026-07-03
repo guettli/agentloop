@@ -42,6 +42,11 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     environment:
       AGENTLOOP_OTEL_TOKEN: ${AGENTLOOP_OTEL_TOKEN:?set AGENTLOOP_OTEL_TOKEN before bringing the stack up}
+      # host:port the agentloop daemon exposes /metrics on. The Prometheus
+      # receiver scrapes it every 15s so `agentloop_forge_api_*` counters
+      # land in ClickHouse (issue #645). Defaults to a docker-network hostname
+      # so a compose-side agentloop service just works.
+      AGENTLOOP_METRICS_ENDPOINT: ${AGENTLOOP_METRICS_ENDPOINT:-agentloop:8080}
       CLICKHOUSE_ENDPOINT: tcp://clickhouse:9000
       CLICKHOUSE_USERNAME: default
       CLICKHOUSE_PASSWORD: ""
