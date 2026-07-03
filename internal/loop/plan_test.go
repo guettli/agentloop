@@ -306,3 +306,54 @@ func TestPublishPlanPRSkipsCommentWhenPlanUnchanged(t *testing.T) {
 		t.Errorf("pendingPlanPrevKey should still be wiped")
 	}
 }
+
+// TestPublishPlanPRSnapshotsPrevPlan: the plan-diff Web UI page needs a
+// stable "previous plan" snapshot that survives long after the transient
+// pendingPlanPrevKey is wiped. publishPlanPR persists the immediately-
+// prior plan body under planPrevBodyKey each time the plan actually
+// changes; the first-ever plan writes no snapshot (nothing to diff), an
+// unchanged re-run leaves any existing snapshot alone, and a second
+// distinct revision overwrites the snapshot with the plan that just got
+// replaced. Issue #593.
+func TestPublishPlanPRSnapshotsPrevPlan(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	st := r.store(1)
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+
+	// First-ever plan: no prior revision exists, so no snapshot is written.
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v1"); err != nil {
+		t.Fatalf("publishPlanPR v1: %v", err)
+	}
+	if _, ok, _ := st.Get(planPrevBodyKey); ok {
+		t.Errorf("planPrevBodyKey should be absent after the first plan")
+	}
+
+	// Second, distinct plan: the previous "plan v1" is snapshotted.
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
+		t.Fatalf("publishPlanPR v2: %v", err)
+	}
+	if got, ok, _ := st.Get(planPrevBodyKey); !ok || got != "plan v1" {
+		t.Errorf("planPrevBodyKey = %q ok=%v, want %q true", got, ok, "plan v1")
+	}
+
+	// Unchanged re-run: nothing new to diff, snapshot is untouched.
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
+		t.Fatalf("publishPlanPR v2 re-run: %v", err)
+	}
+	if got, _, _ := st.Get(planPrevBodyKey); got != "plan v1" {
+		t.Errorf("planPrevBodyKey after unchanged re-run = %q, want %q", got, "plan v1")
+	}
+
+	// Third distinct revision: the snapshot advances to the just-replaced
+	// plan (only the immediately-prior version is kept).
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v3"); err != nil {
+		t.Fatalf("publishPlanPR v3: %v", err)
+	}
+	if got, _, _ := st.Get(planPrevBodyKey); got != "plan v2" {
+		t.Errorf("planPrevBodyKey after v3 = %q, want %q", got, "plan v2")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -587,6 +588,68 @@ func TestAPIv1GetIssue(t *testing.T) {
 	}
 	if detail.Runs[0].LoopName != "demo" || detail.Runs[0].IssueNum != 7 {
 		t.Errorf("Run LoopName/IssueNum mismatch: %+v", detail.Runs[0])
+	}
+}
+
+// TestAPIv1GetPlanDiff covers the three shapes GetPlanDiff must return
+// (issue #593): 404 when the issue body carries no plan block yet (nothing
+// to diff); 200 with an empty prev when the plan exists but no earlier
+// revision was recorded (first-ever plan); 200 with both fields populated
+// after a prior revision was snapshotted via planPrevBodyKey.
+func TestAPIv1GetPlanDiff(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	runStart := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
+
+	// Case 1: no plan block in the mirrored body → 404.
+	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, bool) {
+		if loopName == "demo" && n == 7 {
+			return nil, "no plan here", "", true
+		}
+		return nil, "", "", false
+	}
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("no-plan case: status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+
+	// Case 2: plan block present, no prev recorded → 200 with prev="".
+	planBody := "<!-- agentloop:plan -->\ncurrent plan text\n<!-- /agentloop:plan -->"
+	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, bool) {
+		if loopName == "demo" && n == 7 {
+			return nil, planBody, "", true
+		}
+		return nil, "", "", false
+	}
+	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("first-plan case: status %d, want 200 — body=%s", w.Code, w.Body.String())
+	}
+	var diff apiv1.PlanDiff
+	decode(t, w, &diff)
+	if diff.Prev != "" {
+		t.Errorf("first-plan case: Prev=%q, want empty", diff.Prev)
+	}
+	if diff.Current != "current plan text" {
+		t.Errorf("first-plan case: Current=%q, want %q", diff.Current, "current plan text")
+	}
+
+	// Case 3: prev snapshot present → 200 with both fields.
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	if err := meta.New(metaDir).Set(loop.PlanPrevBodyKey, "previous plan text"); err != nil {
+		t.Fatal(err)
+	}
+	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("prev+current case: status %d, want 200 — body=%s", w.Code, w.Body.String())
+	}
+	decode(t, w, &diff)
+	if diff.Prev != "previous plan text" {
+		t.Errorf("prev+current case: Prev=%q, want %q", diff.Prev, "previous plan text")
+	}
+	if diff.Current != "current plan text" {
+		t.Errorf("prev+current case: Current=%q, want %q", diff.Current, "current plan text")
 	}
 }
 
