@@ -1,0 +1,85 @@
+package webui
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// forgeAPIUsageWindows maps the openapi enum onto real Go durations. Kept in
+// one place so the query handler and any future SSE hooks stay in sync.
+var forgeAPIUsageWindows = map[apiv1.GetForgeAPIUsageParamsWindow]time.Duration{
+	apiv1.GetForgeAPIUsageParamsWindowN1h:  time.Hour,
+	apiv1.GetForgeAPIUsageParamsWindowN24h: 24 * time.Hour,
+	apiv1.GetForgeAPIUsageParamsWindowN7d:  7 * 24 * time.Hour,
+	apiv1.GetForgeAPIUsageParamsWindowN30d: 30 * 24 * time.Hour,
+}
+
+// GetForgeAPIUsage returns the ClickHouse-backed ranking of forge API callers
+// over a query window (issue #645). Backends without a metric store 503 so
+// the SPA can render a clean "not configured" state.
+func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, params apiv1.GetForgeAPIUsageParams) {
+	usageStore, ok := h.s.cfg.OTelStore.(otelstore.ForgeAPIUsageStore)
+	if !ok || usageStore == nil {
+		writeJSONErrorCode(w, http.StatusServiceUnavailable,
+			"forge API usage requires CLICKHOUSE_DSN and the OTel Collector's Prometheus scrape wired up",
+			"clickhouse-not-configured")
+		return
+	}
+
+	window := 24 * time.Hour
+	if params.Window != nil {
+		if d, ok := forgeAPIUsageWindows[*params.Window]; ok {
+			window = d
+		}
+	}
+	groupBy := otelstore.ForgeAPIUsageGroupByOp
+	if params.GroupBy != nil {
+		groupBy = otelstore.ForgeAPIUsageGroupBy(*params.GroupBy)
+	}
+	limit := 20
+	if params.Limit != nil {
+		limit = int(*params.Limit)
+	}
+
+	rows, err := usageStore.ForgeAPIUsage(r.Context(), window, groupBy, limit)
+	if err != nil {
+		// The query layer distinguishes "not configured yet" (no metrics
+		// received) from a genuine error via the error string; either shape
+		// still 503s so the SPA branches on the response code, not the
+		// message body.
+		writeJSONErrorCode(w, http.StatusServiceUnavailable, err.Error(), "clickhouse-not-configured")
+		return
+	}
+
+	out := apiv1.ForgeAPIUsageView{
+		Window:  apiv1.ForgeAPIUsageViewWindow(paramWindowString(params.Window)),
+		GroupBy: apiv1.ForgeAPIUsageViewGroupBy(paramGroupByString(params.GroupBy)),
+		Rows:    make([]apiv1.ForgeAPICallBucket, 0, len(rows)),
+	}
+	for _, r := range rows {
+		out.Rows = append(out.Rows, apiv1.ForgeAPICallBucket{Key: r.Key, Calls: r.Calls})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// paramWindowString returns the string form of an optional window param,
+// defaulting to "24h" when unset so the response echoes back the effective
+// window regardless of whether the client set it.
+func paramWindowString(p *apiv1.GetForgeAPIUsageParamsWindow) string {
+	if p == nil {
+		return string(apiv1.GetForgeAPIUsageParamsWindowN24h)
+	}
+	return string(*p)
+}
+
+// paramGroupByString returns the string form of an optional groupBy param,
+// defaulting to "op" so the response echoes the effective grouping.
+func paramGroupByString(p *apiv1.GetForgeAPIUsageParamsGroupBy) string {
+	if p == nil {
+		return string(apiv1.GetForgeAPIUsageParamsGroupByOp)
+	}
+	return string(*p)
+}

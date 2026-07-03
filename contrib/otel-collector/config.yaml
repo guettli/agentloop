@@ -28,6 +28,24 @@ receivers:
         auth:
           authenticator: bearertokenauth
 
+  # Scrape the agentloop daemon's Prometheus /metrics endpoint so
+  # `agentloop_forge_api_*` counters land in ClickHouse (issue #645). The
+  # daemon does not push OTLP metrics itself; this receiver is the sole path
+  # forge API usage takes into the otel_metrics_* tables the Web UI reads.
+  #
+  # Point AGENTLOOP_METRICS_ENDPOINT at the "host:port" the daemon exposes
+  # /metrics on (docker-compose default: agentloop:8080). scrape_interval is
+  # short enough to keep intra-hour resolution meaningful; the ClickHouse
+  # exporter batches so the write cost stays flat.
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: agentloop
+          scrape_interval: 15s
+          static_configs:
+            - targets:
+                - ${env:AGENTLOOP_METRICS_ENDPOINT}
+
 processors:
   # Bound memory before the batch processor so a producer burst cannot push
   # the Collector to OOM. Limits are conservative; raise for high-throughput
@@ -76,6 +94,6 @@ service:
       processors: [memory_limiter, batch]
       exporters: [clickhouse]
     metrics:
-      receivers: [otlp]
+      receivers: [otlp, prometheus]
       processors: [memory_limiter, batch]
       exporters: [clickhouse]

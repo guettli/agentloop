@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/forgeapi"
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -102,6 +103,99 @@ func TestGetForgeAPIBudgetReportsRateAndProjection(t *testing.T) {
 func TestGetForgeAPIBudgetUnauthenticated(t *testing.T) {
 	s, _ := newTestServer(t)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/forge-api/budget", nil)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestGetForgeAPIUsageNoStore: the historical endpoint returns 503 when the
+// daemon has no OTelStore wired (CLICKHOUSE_DSN unset), so the SPA renders
+// a clean "not configured" state off the response code.
+func TestGetForgeAPIUsageNoStore(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage", "")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503; body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "clickhouse-not-configured" {
+		t.Errorf("expected error code clickhouse-not-configured, got %v", e.Code)
+	}
+}
+
+// TestGetForgeAPIUsageMemoryStore: when the store carries fixture rows the
+// endpoint returns them ranked by call count and honours the group-by and
+// window query parameters.
+func TestGetForgeAPIUsageMemoryStore(t *testing.T) {
+	s, _ := newTestServer(t)
+	ms := otelstore.NewMemoryStore()
+	ms.WriteForgeAPIUsage([]otelstore.ForgeAPIUsageSample{
+		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 500},
+		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 200},
+		{Op: "tracker.ListOpenPRsConditional", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 300},
+		{Op: "", Route: "/user", Repo: "", Loop: "demo", Calls: 42}, // unattributed — should be filtered out
+	})
+	s.cfg.OTelStore = ms
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?window=24h&groupBy=op", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var v apiv1.ForgeAPIUsageView
+	decode(t, w, &v)
+	if v.Window != "24h" {
+		t.Errorf("Window: got %q, want 24h", v.Window)
+	}
+	if v.GroupBy != "op" {
+		t.Errorf("GroupBy: got %q, want op", v.GroupBy)
+	}
+	if len(v.Rows) != 2 {
+		t.Fatalf("Rows: got %d, want 2; %+v", len(v.Rows), v.Rows)
+	}
+	if v.Rows[0].Key != "tracker.ListIssues" || v.Rows[0].Calls != 700 {
+		t.Errorf("Rows[0] = %+v, want tracker.ListIssues/700", v.Rows[0])
+	}
+	if v.Rows[1].Key != "tracker.ListOpenPRsConditional" || v.Rows[1].Calls != 300 {
+		t.Errorf("Rows[1] = %+v, want tracker.ListOpenPRsConditional/300", v.Rows[1])
+	}
+}
+
+// TestGetForgeAPIUsageGroupByRoute checks the route group-by aggregates
+// deltas across repos and returns them ranked descending.
+func TestGetForgeAPIUsageGroupByRoute(t *testing.T) {
+	s, _ := newTestServer(t)
+	ms := otelstore.NewMemoryStore()
+	ms.WriteForgeAPIUsage([]otelstore.ForgeAPIUsageSample{
+		{Op: "a", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 100},
+		{Op: "b", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 50},
+		{Op: "c", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 200},
+	})
+	s.cfg.OTelStore = ms
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?groupBy=route", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var v apiv1.ForgeAPIUsageView
+	decode(t, w, &v)
+	if v.GroupBy != "route" {
+		t.Errorf("GroupBy: got %q, want route", v.GroupBy)
+	}
+	if len(v.Rows) != 2 {
+		t.Fatalf("Rows: got %d, want 2", len(v.Rows))
+	}
+	if v.Rows[0].Key != "/repos/{owner}/{repo}/pulls" || v.Rows[0].Calls != 200 {
+		t.Errorf("Rows[0] = %+v", v.Rows[0])
+	}
+}
+
+// TestGetForgeAPIUsageUnauthenticated: 401 without a session or bearer token.
+func TestGetForgeAPIUsageUnauthenticated(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/forge-api/usage", nil)
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
