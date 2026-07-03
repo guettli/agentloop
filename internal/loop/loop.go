@@ -1231,6 +1231,30 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return r.handleTimeout(ctx, p, issue, sf, runDir, res)
 		}
 	}
+	// No-output signature: output.json exists but contains nothing usable
+	// (0-byte file, or garbled JSON) — the agent never wrote anything to
+	// the stream. Classify the failure so an infra/timeout signal routes to
+	// the dedicated handler; otherwise persist a "no-output" sentinel to
+	// start-failure.json so the escalation and the per-run Web UI carry a
+	// human-readable cause instead of just the generic "no result was
+	// produced" fallback (issue #652).
+	if resIsEmpty(res) {
+		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+		} else {
+			switch kind {
+			case "infra":
+				return r.handleInfraFailure(ctx, p, issue, sf, runDir)
+			case "timeout":
+				return r.handleTimeout(ctx, p, issue, sf, runDir, res)
+			default:
+				writeStartFailure(runDir, agent.StartFailure{
+					Reason:  "no-output",
+					Message: "the agent produced no output (empty stream, 0 tokens); it most likely failed to start. Check the worker Pod / dispatch logs.",
+				}, "no-output", r.now())
+			}
+		}
+	}
 	writeRunStats(runDir, res, res.Success, r.now())
 	if !res.Success {
 		if until, ok := rateLimitWait(res, r.now()); ok {
@@ -1270,7 +1294,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return r.retryOrFail(ctx, p, issue, failNote(res)+stderrTail(runDir))
 		}
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir))
+		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir))
 	}
 
 	target, err := routeTarget(p, res.Route)
@@ -1733,7 +1757,15 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 		return nil
 	}
 	r.stats.finishedFail++
-	return r.fail(ctx, issue, r.retryDeclinedNote(issue.Number, p, base))
+	// Append runningCommandNote to the escalation only — it must NOT feed
+	// into the crash signature (base) because runningCommandNote carries
+	// per-run state (the run id in the daemon-log hint, e.g.) that would
+	// prevent same-signature streak detection. See issue #652.
+	note := r.retryDeclinedNote(issue.Number, p, base)
+	if runDir, ok, _ := r.store(issue.Number).LatestRunDir(); ok {
+		note += runningCommandNote(runDir)
+	}
+	return r.fail(ctx, issue, note)
 }
 
 // classifyRunFailure asks the dispatcher how the failed run on issue.Number
@@ -3133,6 +3165,31 @@ func ExtractManagedSection(body, marker string) string {
 // view. See planPrevBodyKey for the write side.
 const PlanPrevBodyKey = planPrevBodyKey
 
+// failNoteEmpty is the generic fallback failNote returns when the run
+// produced no result at all (no error, no stop reason, no text). It is a
+// named constant so crashSignature can recognise it as a content-free
+// cause and refuse to accumulate a same-crash streak on it (issue #652):
+// this failure is often transient (dispatch race, worker eviction, auth
+// blip) and the fast-escalation path should only fire when there is an
+// actual captured cause to hash.
+const failNoteEmpty = "agentloop: the agent run did not complete (no result was produced)."
+
+// resIsEmpty reports whether a Result carries nothing usable: the stream
+// produced no JSON at all, no tokens, no stop reason and no error. This is
+// the "worker died before starting the agent" signature — distinct from a
+// mid-flight crash (Crashed=true; some JSON was written but no terminal
+// result) and from a clean failure (ErrorMessage set). Callers use it to
+// persist a "no-output" start-failure sidecar for issue #652.
+func resIsEmpty(res agent.Result) bool {
+	return !res.Success &&
+		!res.Crashed &&
+		res.StopReason == "" &&
+		res.ErrorMessage == "" &&
+		res.Text == "" &&
+		res.InputTokens == 0 &&
+		res.OutputTokens == 0
+}
+
 func failNote(res agent.Result) string {
 	if res.ErrorMessage != "" {
 		return fmt.Sprintf("agentloop: the agent run failed: %s", res.ErrorMessage)
@@ -3148,7 +3205,7 @@ func failNote(res agent.Result) string {
 	if res.StopReason != "" {
 		return fmt.Sprintf("agentloop: the agent run ended without success (stopReason: %s).\n\n%s", res.StopReason, res.Text)
 	}
-	return "agentloop: the agent run did not complete (no result was produced)."
+	return failNoteEmpty
 }
 
 // crashSignature returns a stable short hash of cause, used by maybeRestart
@@ -3159,9 +3216,18 @@ func failNote(res agent.Result) string {
 // still hash to the same signature. Returns "" for an empty cause so the
 // caller treats it as "no signature available" and falls back to the normal
 // MaxRestarts budget.
+//
+// A cause that reduces to just the generic failNoteEmpty sentinel is also
+// treated as content-free (issue #652): the agent produced nothing usable
+// and no stderr tail was captured, so the "same error N times" claim would
+// hash noise, not evidence. Genuine transcript signal (a specific error
+// message, stop reason, or non-empty stderr tail) still hashes normally.
 func crashSignature(cause string) string {
 	normalized := strings.ToLower(strings.Join(strings.Fields(cause), " "))
 	if normalized == "" {
+		return ""
+	}
+	if normalized == strings.ToLower(strings.Join(strings.Fields(failNoteEmpty), " ")) {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(normalized))
@@ -3171,9 +3237,20 @@ func crashSignature(cause string) string {
 // runningCommandNote names the in-flight command at the moment the run was
 // stopped (mid-flight timeout or crash) — the single most useful fact for
 // triage. Returns "" when no run dir is supplied so callers can append the
-// result unconditionally; when a run dir exists but the agent was not
-// running a tool (it was generating a response), it says so explicitly
-// rather than leaving the supervisor guessing. See issue #559.
+// result unconditionally. See issues #559 and #652.
+//
+// Three transcript end-states are distinguished:
+//   - EndToolRunning: fence and quote the in-flight command.
+//   - EndGeneratingMsg: say the agent was generating a response (the classic
+//     mid-flight-response case: the tool call already completed, the agent
+//     was thinking).
+//   - EndEmpty: say the agent produced no output at all (empty stream, 0
+//     tokens) — this is the "worker died before starting the agent"
+//     signature, and used to be misreported as "generating a response".
+//     When a start-failure.json sidecar is present, its reason/message is
+//     quoted so the escalation carries a real cause instead of the generic
+//     "no result was produced" fallback; otherwise the note points at the
+//     run id so an operator can grep the daemon log.
 //
 // The command body is fenced and capped (runningCommandMaxLines /
 // runningCommandMaxChars) so a giant heredoc cannot push the comment past
@@ -3182,22 +3259,72 @@ func runningCommandNote(runDir string) string {
 	if runDir == "" {
 		return ""
 	}
-	cmd, tool, ok := agent.LastRunningCommand(runDir)
-	if !ok {
+	state, entry := agent.LastRunEndState(runDir)
+	switch state {
+	case agent.EndToolRunning:
+		cmd := agent.ToolCommand(entry)
+		if cmd == "" {
+			// A tool call without a resolvable command body — fall back to
+			// the generic "generating a response" note rather than fence an
+			// empty block.
+			return "\n\nNo command was running when the run was stopped (the agent was generating a response)."
+		}
+		cmd = truncateRunningCommand(cmd)
+		// Pick a fence longer than any backtick run in the body so a command
+		// that happens to contain "```" cannot terminate the code block early.
+		fence := "```"
+		for strings.Contains(cmd, fence) {
+			fence += "`"
+		}
+		header := "Last command still running when the run was stopped"
+		if entry.Tool != "" {
+			header += " (" + entry.Tool + ")"
+		}
+		return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, cmd, fence)
+	case agent.EndEmpty:
+		note := "\n\nThe agent produced no output at all (empty stream, 0 tokens) — it most likely failed to start; check the worker Pod / dispatch logs."
+		if tail := startFailureTail(runDir); tail != "" {
+			note += tail
+			return note
+		}
+		if name := filepath.Base(runDir); name != "" && name != "." && name != "/" {
+			note += fmt.Sprintf(" No lower-layer cause was captured for this run; look for run id %q in the daemon log.", name)
+		}
+		return note
+	default: // EndGeneratingMsg
 		return "\n\nNo command was running when the run was stopped (the agent was generating a response)."
 	}
-	cmd = truncateRunningCommand(cmd)
-	// Pick a fence longer than any backtick run in the body so a command
-	// that happens to contain "```" cannot terminate the code block early.
+}
+
+// startFailureTail reads runDir/start-failure.json and renders its Reason
+// and Message as a fenced tail suitable for appending to an escalation
+// comment. Returns "" when the sidecar is absent, unreadable or empty.
+// See writeStartFailure (summary.go) for the write side.
+func startFailureTail(runDir string) string {
+	data, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	if err != nil {
+		return ""
+	}
+	var sf startFailure
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return ""
+	}
+	body := strings.TrimSpace(sf.Message)
+	if sf.Reason != "" {
+		if body == "" {
+			body = sf.Reason
+		} else {
+			body = sf.Reason + ": " + body
+		}
+	}
+	if body == "" {
+		return ""
+	}
 	fence := "```"
-	for strings.Contains(cmd, fence) {
+	for strings.Contains(body, fence) {
 		fence += "`"
 	}
-	header := "Last command still running when the run was stopped"
-	if tool != "" {
-		header += " (" + tool + ")"
-	}
-	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, cmd, fence)
+	return fmt.Sprintf("\n\nDispatch/worker cause:\n%s\n%s\n%s", fence, body, fence)
 }
 
 const (

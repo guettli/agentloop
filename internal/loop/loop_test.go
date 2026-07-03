@@ -5763,7 +5763,9 @@ func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
 // share the same cause signature, maybeRestart escalates after only one
 // restart instead of burning through MaxRestarts. The escalation comment
 // names the same-error reason so the supervisor sees the real diagnostic
-// rather than a generic cap-reached note (issue #515).
+// rather than a generic cap-reached note (issue #515). The cause must be
+// substantive (non-empty stderr tail) — a content-free cause no longer
+// fast-escalates (issue #652).
 func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
@@ -5785,6 +5787,13 @@ func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A real stderr tail gives the cause a substantive signature. Without
+	// it, crashSignature would return "" for the content-free generic
+	// fallback and the streak escalation would (correctly, per #652) not
+	// fire — but here we're exercising the "same real error repeats" path.
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte("panic: runtime error: index out of range"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
@@ -5793,9 +5802,9 @@ func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
 	}
 	// Pre-seed the same-signature streak as if this is the second crash
 	// in a row with the same cause. The signature is normalised, so it is
-	// stable across runs; we lift it directly from the helper to avoid
+	// stable across runs; we lift it directly from the helpers to avoid
 	// re-deriving the exact failNote+stderrTail wording inside the test.
-	prevSig := crashSignature(failNote(agent.Result{}))
+	prevSig := crashSignature(failNote(agent.Result{}) + stderrTail(runDir))
 	if err := r.store(1).Set(crashSignatureKey, prevSig); err != nil {
 		t.Fatal(err)
 	}
@@ -5856,13 +5865,19 @@ func TestRunSameSignatureEscalationCommentNamesInFlightCommand(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(transcriptWithPendingBash), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Substantive stderr keeps the cause signature non-empty; without it
+	// the streak short-circuit would (correctly, per issue #652) refuse to
+	// fast-escalate a content-free cause.
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte("panic: runtime error: index out of range"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.store(1).Set(promptKey, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
 		t.Fatal(err)
 	}
-	prevSig := crashSignature(failNote(agent.Result{Crashed: true}))
+	prevSig := crashSignature(failNote(agent.Result{Crashed: true}) + stderrTail(runDir))
 	if err := r.store(1).Set(crashSignatureKey, prevSig); err != nil {
 		t.Fatal(err)
 	}
@@ -5999,5 +6014,225 @@ func TestCrashSignatureStable(t *testing.T) {
 	}
 	if got := crashSignature(""); got != "" {
 		t.Fatalf("empty cause must hash to empty signature, got %q", got)
+	}
+}
+
+// TestCrashSignatureContentFreeFallback: the generic failNoteEmpty
+// fallback (the cause a run produces when it emits nothing usable) must
+// hash to the "" sentinel so maybeRestart does not treat two no-output
+// failures as evidence of a deterministic crash. Issue #652: those
+// failures are typically transient (dispatch race, worker eviction, auth
+// blip) and fast-escalation on their identical content-free signature
+// turns a recoverable hiccup into a human escalation.
+func TestCrashSignatureContentFreeFallback(t *testing.T) {
+	if got := crashSignature(failNoteEmpty); got != "" {
+		t.Fatalf("failNoteEmpty must hash to empty signature, got %q", got)
+	}
+	// Whitespace/case variants of the sentinel still count as content-free.
+	if got := crashSignature("  " + strings.ToUpper(failNoteEmpty) + "\n"); got != "" {
+		t.Fatalf("normalised failNoteEmpty must hash to empty signature, got %q", got)
+	}
+	// But a real error message combined with the generic fallback (e.g. a
+	// stderr tail appended) is substantive and still hashes normally.
+	if got := crashSignature(failNoteEmpty + "\n\npanic: runtime error"); got == "" {
+		t.Fatalf("cause with real content must produce a non-empty signature")
+	}
+}
+
+// TestRunningCommandNoteEmptyTranscript: a run whose output.json exists
+// but is 0 bytes (the agent never wrote anything) must report "produced
+// no output" and never the misleading "generating a response" line.
+// Issue #652: this used to collapse into the same "generating a response"
+// path as the real mid-response case because LastRunningTool returned
+// ok=false for both.
+func TestRunningCommandNoteEmptyTranscript(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, agent.StderrFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	note := runningCommandNote(tmp)
+	if !strings.Contains(note, "produced no output") {
+		t.Errorf("expected 'produced no output' note for empty transcript, got %q", note)
+	}
+	if strings.Contains(note, "generating a response") {
+		t.Errorf("empty transcript must not be reported as 'generating a response', got %q", note)
+	}
+	if strings.Contains(note, "```") {
+		t.Errorf("empty transcript must not carry a code fence, got %q", note)
+	}
+}
+
+// TestRunningCommandNoteEmptyTranscriptQuotesStartFailure: when a
+// start-failure.json sidecar is present on an empty-transcript run, the
+// note must quote its reason/message so the escalation carries a real
+// cause instead of just the generic "no result was produced" line.
+// Issue #652 acceptance criterion.
+func TestRunningCommandNoteEmptyTranscriptQuotesStartFailure(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sfBody, err := json.Marshal(startFailure{
+		Reason:  "ImagePullBackOff",
+		Message: "manifest for foo/bar:latest not found",
+		Kind:    "infra",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "start-failure.json"), sfBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	note := runningCommandNote(tmp)
+	if !strings.Contains(note, "produced no output") {
+		t.Errorf("expected 'produced no output' note, got %q", note)
+	}
+	if !strings.Contains(note, "Dispatch/worker cause") {
+		t.Errorf("expected 'Dispatch/worker cause' header when sidecar present, got %q", note)
+	}
+	if !strings.Contains(note, "ImagePullBackOff") {
+		t.Errorf("expected sidecar Reason quoted in note, got %q", note)
+	}
+	if !strings.Contains(note, "manifest for foo/bar:latest not found") {
+		t.Errorf("expected sidecar Message quoted in note, got %q", note)
+	}
+}
+
+// TestRunEmptyOutputPersistsNoOutputStartFailure: when finishOne sees a
+// run that produced no usable output (0-byte output.json / no JSON at
+// all) and the dispatcher classifier had no signal to name, a "no-output"
+// start-failure.json sidecar is persisted so the escalation and the Web
+// UI carry a human-readable cause instead of just the generic "no result
+// was produced" fallback. Issue #652 acceptance criterion: an empty-
+// output run must not leave the supervisor with zero diagnostic content.
+func TestRunEmptyOutputPersistsNoOutputStartFailure(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	// ok:false → dispatcher has no infra/timeout signal to name, so
+	// finishOne falls through to the "no-output" branch instead of routing
+	// to handleInfraFailure / handleTimeout.
+	r.Dispatcher = &timeoutTestDispatcher{ok: false}
+	r.Loop.Prompts[0].MaxRestarts = 0 // no session-resume; fall straight through to escalation
+
+	stageTimeoutMissingOutput(t, r, 1)
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v ok=%v", err, ok)
+	}
+	// 0-byte output.json: ReadResult succeeds with an empty Result. This is
+	// the exact signature seen on otelhouse#46 that motivated issue #652.
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	if err != nil {
+		t.Fatalf("read start-failure.json: %v", err)
+	}
+	var sf struct {
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+		Kind    string `json:"kind"`
+	}
+	if err := json.Unmarshal(body, &sf); err != nil {
+		t.Fatalf("decode start-failure.json: %v (body=%s)", err, body)
+	}
+	if sf.Reason != "no-output" {
+		t.Errorf("Reason = %q, want no-output", sf.Reason)
+	}
+	if sf.Kind != "no-output" {
+		t.Errorf("Kind = %q, want no-output", sf.Kind)
+	}
+	if !strings.Contains(sf.Message, "no output") {
+		t.Errorf("Message must describe the failure, got %q", sf.Message)
+	}
+}
+
+// TestRunEmptyOutputEscalationQuotesRealCause: the NeedSupervisor
+// escalation for a no-output run must quote a real cause (the persisted
+// start-failure.json body) and must NOT report "generating a response".
+// Issue #652 acceptance criteria: an agent run with an empty output.json
+// is reported as "produced no output" and the escalation cites the
+// persisted dispatch cause.
+func TestRunEmptyOutputEscalationQuotesRealCause(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{ok: false}
+	// MaxRestarts=0 forces the fail path directly (no acpx-session resume).
+	// The escalation comment carries the diagnostic we want to assert on.
+	r.Loop.Prompts[0].MaxRestarts = 0
+
+	stageTimeoutMissingOutput(t, r, 1)
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v ok=%v", err, ok)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("empty-output run should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no escalation comment posted")
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(c, "produced no output") {
+		t.Errorf("escalation must report 'produced no output', got %q", c)
+	}
+	if strings.Contains(c, "generating a response") {
+		t.Errorf("escalation must NOT report 'generating a response' for empty transcript, got %q", c)
+	}
+	if !strings.Contains(c, "Dispatch/worker cause") {
+		t.Errorf("escalation must quote persisted dispatch cause, got %q", c)
+	}
+	if !strings.Contains(c, "no-output") {
+		t.Errorf("escalation must include the no-output Reason, got %q", c)
+	}
+}
+
+// TestRunningCommandNoteEmptyTranscriptNamesRunID: without a
+// start-failure.json sidecar, the empty-transcript note names the run id
+// so an operator can grep the daemon log. Issue #652: when the lower-
+// layer cause could not be captured, the escalation should at least tell
+// the human where to look.
+func TestRunningCommandNoteEmptyTranscriptNamesRunID(t *testing.T) {
+	root := t.TempDir()
+	runDir := filepath.Join(root, "run-20260630T064711")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	note := runningCommandNote(runDir)
+	if !strings.Contains(note, "produced no output") {
+		t.Errorf("expected 'produced no output' note, got %q", note)
+	}
+	if !strings.Contains(note, "run-20260630T064711") {
+		t.Errorf("expected run id in note when no sidecar cause, got %q", note)
+	}
+	if !strings.Contains(note, "daemon log") {
+		t.Errorf("expected 'daemon log' hint in note, got %q", note)
 	}
 }
