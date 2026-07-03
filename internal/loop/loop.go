@@ -3095,6 +3095,24 @@ func planSectionMarker(name string) string {
 	return "agentloop:" + name
 }
 
+// PlanSectionMarker is the exported form of planSectionMarker so callers
+// outside internal/loop (the Web UI plan-diff endpoint) can locate a
+// prompt's managed block without duplicating the naming convention.
+func PlanSectionMarker(name string) string { return planSectionMarker(name) }
+
+// ExtractManagedSection is the exported form of extractManagedSection so
+// callers outside internal/loop (the Web UI plan-diff endpoint) can read
+// a managed block out of an issue body without duplicating the parser.
+func ExtractManagedSection(body, marker string) string {
+	return extractManagedSection(body, marker)
+}
+
+// PlanPrevBodyKey is the exported name of the per-issue meta key holding
+// the plan-block text from the revision immediately before the current
+// one. The Web UI's plan-diff handler reads it to render a before/after
+// view. See planPrevBodyKey for the write side.
+const PlanPrevBodyKey = planPrevBodyKey
+
 func failNote(res agent.Result) string {
 	if res.ErrorMessage != "" {
 		return fmt.Sprintf("agentloop: the agent run failed: %s", res.ErrorMessage)
