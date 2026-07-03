@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/guettli/agentloop/internal/auth"
@@ -23,10 +24,50 @@ import (
 
 // Install configures dir's local git so credential.helper is helperCmd. It is
 // idempotent: git replaces the single local value.
+//
+// helperCmd must be of the shell-callback form "!<absolute-path> …" (optionally
+// with the path single-quoted): a bare name would be resolved by git through
+// $PATH at push time and silently break when the resolving directory drifts
+// (issue #603 — the /data/bin PVC dir replaced the `auth` symlink and every
+// authenticated git op aborted). Rejecting it here makes the invariant a
+// contract instead of a hope.
 func Install(ctx context.Context, dir, helperCmd string) error {
+	if err := ValidateHelper(helperCmd); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "config", "--local", "credential.helper", helperCmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git config credential.helper: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ValidateHelper reports whether helperCmd is safe to install as a git
+// credential.helper: a "!" shell-callback whose first token is an absolute
+// path (bare names are $PATH-resolved and drift silently). Returns nil on OK.
+func ValidateHelper(helperCmd string) error {
+	rest, ok := strings.CutPrefix(helperCmd, "!")
+	if !ok {
+		return fmt.Errorf("credential helper %q must start with %q (shell-callback form)", helperCmd, "!")
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	// Accept both "!/abs/path …" and "!'/abs/path' …" — the second form is
+	// what helperCmd() writes so a path with spaces still parses.
+	path := rest
+	if q, ok := strings.CutPrefix(rest, "'"); ok {
+		end := strings.IndexByte(q, '\'')
+		if end < 0 {
+			return fmt.Errorf("credential helper %q: unterminated single-quoted path", helperCmd)
+		}
+		path = q[:end]
+	} else if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		path = rest[:i]
+	}
+	if path == "" {
+		return fmt.Errorf("credential helper %q: no binary path after %q", helperCmd, "!")
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("credential helper %q: binary path %q must be absolute (a bare name is $PATH-resolved and drifts silently)", helperCmd, path)
 	}
 	return nil
 }
@@ -46,6 +87,9 @@ func Install(ctx context.Context, dir, helperCmd string) error {
 func EnsureGlobalHelper(ctx context.Context, host, helperCmd string) error {
 	if host == "" || helperCmd == "" {
 		return nil
+	}
+	if err := ValidateHelper(helperCmd); err != nil {
+		return err
 	}
 	key := "credential.https://" + host + ".helper"
 	// Drop any existing helpers for this host. `git config --unset-all` exits 5

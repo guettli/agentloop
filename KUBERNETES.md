@@ -271,6 +271,104 @@ The agentloop binary itself acts as the git credential helper (installed
 per-clone via `agentloop git-credential`), so a worker Pod running the same
 image at the same path resolves push credentials transparently.
 
+#### SSH deploy-key alternative (issue #603)
+
+The HTTPS-token path above is the shipped default and the only zero-setup path
+for public repos. For a private-repo fleet you can instead point git at an SSH
+deploy key uploaded to the repo. Doing so removes the agentloop binary from the
+push-time auth path entirely, which eliminates the failure class tracked by
+issue #603: when the credential-helper string in `$HOME/.gitconfig` pointed at
+a bare-name binary the PVC no longer carried, every authenticated git op
+silently aborted before acpx ever ran.
+
+Trade-offs vs the token path:
+
+| Dimension                | HTTPS token (default)                                     | SSH deploy key                                                        |
+|--------------------------|-----------------------------------------------------------|-----------------------------------------------------------------------|
+| Setup for public repos   | Zero — the image works out of the box                     | Requires generating and uploading a key per repo                      |
+| Least-privilege scope    | Fine-grained PAT can be repo-scoped                       | Per-repo by construction (write access is a checkbox at upload)       |
+| Multi-repo support       | One token covers many repos                               | One key per repo — fleet with N repos needs N keys and N mounts       |
+| Rotation                 | `kubectl apply` the new Secret; the loop picks it up      | Generate new key, upload, remove old; no expiry to force cadence      |
+| Delivery                 | env var via `envFrom.secretRef`                           | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
+| Host-key verification    | N/A (TLS w/ system CA bundle)                             | Preseed `known_hosts` from a ConfigMap                                |
+| Coupling to agentloop    | git push calls back into `agentloop git-credential`       | git shells out to `ssh` directly — agentloop is not in the auth path  |
+| Blast radius on leak     | Fleet-wide token → every repo it can reach                | One repo                                                              |
+| Failure observability    | Empty stream, "could not read Username" — the #597 shape  | Loud: `Permission denied (publickey)` / `Host key verification failed`|
+| API access (PR / issue)  | Same token doubles for the forge API                      | Deploy keys are git-only — you still need `GITHUB_TOKEN` for the API  |
+
+**Wiring.** Under SSH the `GITHUB_TOKEN` stays in `agentloop-secrets` for the
+forge API path (issue/PR CRUD, mirror sync, rate-limit polling); only git
+clone/fetch/push flips to SSH.
+
+1. Generate an Ed25519 keypair and upload the **public** key as a deploy key on
+   the repo (Settings → Deploy keys → Add key, tick "Allow write access" for
+   push-capable prompts).
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -C agentloop -f agentloop_deploy
+   ```
+
+2. Create the Secret with the **private** key and a ConfigMap with the forge's
+   `known_hosts` line:
+
+   ```sh
+   kubectl -n agentloop create secret generic agentloop-ssh \
+     --from-file=id_ed25519=agentloop_deploy
+
+   ssh-keyscan github.com > known_hosts
+   kubectl -n agentloop create configmap agentloop-ssh-known-hosts \
+     --from-file=known_hosts
+   ```
+
+3. Mount both into the worker container (`agentloop-job-template` ConfigMap):
+
+   ```jsonc
+   "env": [
+     { "name": "HOME", "value": "/home/agentloop" },
+     { "name": "XDG_CACHE_HOME", "value": "/data" },
+     // Pin the key + known_hosts explicitly so ssh cannot pick up a
+     // stray identity from elsewhere in HOME and so host-key
+     // verification is not relaxed to accept-new.
+     { "name": "GIT_SSH_COMMAND",
+       "value": "ssh -i /etc/agentloop-ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/agentloop-ssh/known_hosts" }
+   ],
+   "volumeMounts": [
+     { "name": "loop",          "mountPath": "/loop",                  "readOnly": true },
+     { "name": "data",          "mountPath": "/data" },
+     { "name": "home",          "mountPath": "/home/agentloop" },
+     { "name": "agentloop-bin", "mountPath": "/usr/local/bin/agentloop", "subPath": "agentloop" },
+     { "name": "ssh-key",       "mountPath": "/etc/agentloop-ssh/id_ed25519", "subPath": "id_ed25519", "readOnly": true },
+     { "name": "ssh-hosts",     "mountPath": "/etc/agentloop-ssh/known_hosts", "subPath": "known_hosts",  "readOnly": true }
+   ]
+   ```
+
+   ```jsonc
+   "volumes": [
+     { "name": "loop",          "configMap": { "name": "agentloop-loop" } },
+     { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
+     { "name": "home",          "emptyDir": {} },
+     { "name": "agentloop-bin", "emptyDir": {} },
+     { "name": "ssh-key",       "secret":    { "secretName": "agentloop-ssh", "defaultMode": 256 } },
+     { "name": "ssh-hosts",     "configMap": { "name": "agentloop-ssh-known-hosts" } }
+   ]
+   ```
+
+4. Rewrite `https://<host>/` to `git@<host>:` globally so every clone the loop
+   makes routes through SSH regardless of the `repoURL` field in
+   `config.yaml`. Do it once per Pod (e.g. an initContainer that appends to
+   `$HOME/.gitconfig`, or bake the rewrite into a custom worker image):
+
+   ```sh
+   git config --global url."git@github.com:".insteadOf https://github.com/
+   ```
+
+   With the rewrite in place agentloop's per-clone credential helper is
+   dormant — the SSH-form remote never triggers it.
+
+The commented-out fragment in
+[`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml) mirrors this shape;
+uncomment it and drop the credential-helper section to switch a fleet over.
+
 ### Private worker images
 
 The default worker image (`ghcr.io/guettli/agentloop:latest`) is public, so a

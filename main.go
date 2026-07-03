@@ -109,13 +109,22 @@ func newGitCredentialCmd() *cobra.Command {
 
 // helperCmd is the credential.helper value installed into each clone. The
 // leading "!" tells git to run it as a shell command; the agentloop path is
-// single-quoted so a path with spaces still parses. Returns "" if the binary
-// path cannot be resolved (credential help is then disabled).
+// single-quoted so a path with spaces still parses.
+//
+// os.Executable() on Linux returns an absolute path (readlink of
+// /proc/self/exe), and we validate that: a bare name would be resolved by git
+// through $PATH and drift silently the moment the resolving directory changes
+// (issue #603). A failure here is fatal because every authenticated git op on
+// a private repo depends on the resulting helper — silently returning "" would
+// let the worker start and abort during git setup, exactly the empty-output /
+// watchdog-restart loop the issue is fixing.
 func helperCmd() string {
 	exe, err := os.Executable()
 	if err != nil {
-		log.Printf("cannot resolve agentloop path for git credential helper: %v", err)
-		return ""
+		log.Fatalf("agentloop: resolve own path for git credential helper: %v", err)
+	}
+	if !filepath.IsAbs(exe) {
+		log.Fatalf("agentloop: own binary path %q is not absolute; git credential helper needs an absolute path", exe)
 	}
 	return "!'" + exe + "' git-credential"
 }

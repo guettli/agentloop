@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/gitcred"
 )
 
 func TestDefaultDataDir(t *testing.T) {
@@ -71,5 +73,22 @@ func TestResolveDataDirPassesExplicitThrough(t *testing.T) {
 	}
 	if got != "/explicit/data" {
 		t.Errorf("got %q, want %q", got, "/explicit/data")
+	}
+}
+
+// TestHelperCmdReturnsAbsoluteShellCallback covers issue #603: the value
+// installed into every clone's credential.helper must be a "!"-prefixed
+// shell callback whose binary path is absolute. Anything else silently
+// re-introduces the $PATH-lookup failure mode.
+func TestHelperCmdReturnsAbsoluteShellCallback(t *testing.T) {
+	got := helperCmd()
+	if got == "" {
+		t.Fatal("helperCmd() returned empty string")
+	}
+	if err := gitcred.ValidateHelper(got); err != nil {
+		t.Fatalf("helperCmd() = %q, ValidateHelper: %v", got, err)
+	}
+	if !strings.HasSuffix(got, " git-credential") {
+		t.Errorf("helperCmd() = %q, want it to end with %q", got, " git-credential")
 	}
 }

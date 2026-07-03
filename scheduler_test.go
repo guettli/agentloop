@@ -157,6 +157,27 @@ func TestRunLoopWithDispatcherIgnoresSecondaryRateLimit(t *testing.T) {
 	}
 }
 
+// TestSchedulerDispatcherFactoryRejectsRelativeWorkerBinary covers issue #603:
+// a bare-name (or relative-path) --worker-binary would be resolved through
+// $PATH by both the worker's argv[0] exec and the per-clone credential.helper.
+// That is the exact fragility we are eliminating — the flag validator must
+// refuse it at startup with a specific error rather than let the worker Pod
+// abort mid-tick.
+func TestSchedulerDispatcherFactoryRejectsRelativeWorkerBinary(t *testing.T) {
+	for _, bin := range []string{"agentloop", "./agentloop", "bin/agentloop"} {
+		_, err := schedulerDispatcherFactory(context.Background(), nil, schedulerOpts{
+			WorkerBinary: bin,
+		})
+		if err == nil {
+			t.Errorf("schedulerDispatcherFactory(--worker-binary=%q) succeeded, want error", bin)
+			continue
+		}
+		if !strings.Contains(err.Error(), "must be an absolute path") {
+			t.Errorf("--worker-binary=%q error = %v, want mention of %q", bin, err, "must be an absolute path")
+		}
+	}
+}
+
 // TestPodIdentityFallsBackToHostname covers the helper used when the downward
 // API has not wired POD_NAME (e.g. a misconfigured manifest). The hostname
 // branch is hit on any Linux host.

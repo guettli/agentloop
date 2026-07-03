@@ -170,6 +170,14 @@ additionally need push scope. The agent CLI signs in with its own
 credentials, stored under `$HOME` (on the shared PVC in Kubernetes so
 they survive Pod restarts).
 
+Git clone/fetch/push authenticates through the same token by default (a
+per-clone `credential.helper` that calls back into `agentloop
+git-credential`). Operators of private-repo fleets who prefer keeping
+the agentloop binary out of the git auth path can switch git to an SSH
+deploy key instead — see [KUBERNETES.md](KUBERNETES.md) "SSH deploy-key
+alternative (issue #603)". The forge API token is still required either
+way.
+
 [forge]: https://github.com/git-pkgs/forge
 
 ### On Kubernetes

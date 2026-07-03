@@ -21,8 +21,14 @@ FROM node:22-slim
 # modern hook manifests (pre-commit-hooks v5.0.0), which makes every agent
 # commit fail with InvalidManifestError. The pin is tracked by the Renovate
 # customManager in renovate.json5.
+#
+# openssh-client is included so operators can pick the SSH deploy-key
+# alternative to the HTTPS-token credential helper (see KUBERNETES.md
+# "Auth handover"). Taking the credential helper out of the git auth path
+# eliminates the failure class tracked by issue #603 (a helper string in
+# ~/.gitconfig that pointed at a bare-name binary the PVC no longer carried).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates tini python3-pip curl xz-utils \
+        git openssh-client ca-certificates tini python3-pip curl xz-utils \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 
