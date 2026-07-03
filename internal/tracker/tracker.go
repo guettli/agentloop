@@ -308,6 +308,15 @@ type Tracker interface {
 	// identical there; the saving is GitHub-only until each backend grows
 	// its own batching story.
 	BatchPRStatus(ctx context.Context, nums []int) (map[int]*PRStatus, error)
+
+	// AuthenticatedLogin returns the forge login the bound PAT
+	// authenticates as. The daemon caches it once per loop and compares
+	// it against sender.login on incoming issues webhooks to drop the
+	// reconcile-refetch of a change the loop itself just made (issue
+	// #630). Returns ("", nil) on backends that do not (yet) surface an
+	// identity endpoint; the caller then falls through to the normal
+	// reconcile — no silent skip.
+	AuthenticatedLogin(ctx context.Context) (string, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.

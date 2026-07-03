@@ -61,12 +61,17 @@ type loopMirror struct {
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
 
-	// botLogin is the loop's configured Config.BotUsername (trimmed), cached
-	// here so the webhook-driven markDirty can drop reconcile-refetches of
-	// changes the loop itself just made without loading the config on every
-	// delivery (issue #630). Empty when unset — the check then falls through
-	// and every event still triggers the normal reconcile.
-	botLogin string
+	// authLoginOnce gates the one-off "resolve the loop's authenticated
+	// identity via Tracker.AuthenticatedLogin" so the webhook-driven
+	// MarkDirtyFromWebhook can compare sender.login against it without a
+	// per-delivery /user round-trip (issue #630). Populated asynchronously
+	// on the first trackerFor call from the loop's own PAT — not from
+	// Config.BotUsername, which also gates the unrelated mention-answer
+	// lane and would silently switch it on if a rate-limit fix keyed off
+	// it. The read side takes a snapshot under r.mu and falls through to
+	// the normal reconcile when the value has not resolved yet.
+	authLoginOnce sync.Once
+	authLogin     string
 
 	// webhookOK is true once installWebhookOnce has confirmed delivery is
 	// wired (auto-install succeeded). webhookReason carries a short
@@ -138,6 +143,13 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 	// can't race git-sync populating the loop dir (the bug that left hooks
 	// uninstalled at boot). EnsureWebhook is idempotent.
 	r.installWebhookOnce(ctx, lm, l)
+
+	// Kick off the one-off "who am I?" fetch for the loop's PAT so the
+	// webhook-driven markDirty path can drop reconcile-refetches of changes
+	// the loop itself just made (issue #630). Async because a failed /user
+	// call must not block the tick, and the webhook path safely falls
+	// through until the cached value is populated.
+	r.resolveAuthLoginOnce(lm, l.Name)
 
 	return lm.tr, nil
 }
@@ -225,7 +237,6 @@ func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirro
 		cached:      cached,
 		issueLabels: il,
 		prLabels:    pl,
-		botLogin:    strings.TrimSpace(l.Config.BotUsername),
 	}
 }
 
@@ -241,16 +252,46 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 	return nil
 }
 
-// botLoginFor returns the loop's configured Config.BotUsername (or "" when
-// unset or the loop has no mirror yet). Used by daemon markDirty to skip
-// re-fetching an issue change the loop itself just made (issue #630).
-func (r *mirrorRegistry) botLoginFor(name string) string {
+// authenticatedLoginFor returns the loop's cached authenticated identity, or
+// "" when the loop has no mirror yet or the async fetch has not resolved. Used
+// by MarkDirtyFromWebhook to decide whether a delivery is self-authored
+// (issue #630). Empty is the safe direction — the caller falls through to the
+// normal reconcile rather than silently skipping a real change.
+func (r *mirrorRegistry) authenticatedLoginFor(name string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if lm, ok := r.loops[name]; ok {
-		return lm.botLogin
+		return lm.authLogin
 	}
 	return ""
+}
+
+// resolveAuthLoginOnce kicks off the one-off "who am I?" fetch for the loop's
+// PAT in a background goroutine. The webhook path reads the cached value
+// under r.mu; while it is empty (first webhook lands before the /user call
+// completes, or the fetch failed) MarkDirtyFromWebhook falls through to the
+// normal reconcile. The goroutine is bounded by r.ctx (daemon lifetime).
+func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
+	if lm == nil || lm.tr == nil {
+		return
+	}
+	lm.authLoginOnce.Do(func() {
+		go func() {
+			login, err := lm.tr.AuthenticatedLogin(r.ctx)
+			if err != nil {
+				log.Printf("daemon: loop %s: fetch authenticated login for self-suppression: %v (falling through to normal reconcile)", loopName, err)
+				return
+			}
+			login = strings.TrimSpace(login)
+			if login == "" {
+				return
+			}
+			r.mu.Lock()
+			lm.authLogin = login
+			r.mu.Unlock()
+			log.Printf("daemon: loop %s authenticated as %s (drops self-authored issues-webhook reconciles, #630)", loopName, login)
+		}()
+	})
 }
 
 // MarkDirtyFromWebhook turns a verified webhook envelope into mirror
@@ -259,12 +300,12 @@ func (r *mirrorRegistry) botLoginFor(name string) string {
 // the loop has no open mirror yet (first tick pending, or passthrough mode).
 //
 // Self-authored `issues` deliveries — where sender.login matches the loop's
-// configured BotUsername — are dropped instead: the write-through path
-// already applied the mutation to the mirror in place, so a
-// reconcile-refetch would only burn a REST call to re-learn a change the
-// loop itself just made (issue #630). Every other event still marks its
-// key(s) dirty, and the hourly resync corrects any divergence within its
-// window if the suppression ever mistakes an external change for a
+// authenticated identity resolved from its own PAT (Tracker.AuthenticatedLogin) —
+// are dropped instead: the write-through path already applied the mutation to
+// the mirror in place, so a reconcile-refetch would only burn a REST call to
+// re-learn a change the loop itself just made (issue #630). Every other event
+// still marks its key(s) dirty, and the hourly resync corrects any divergence
+// within its window if the suppression ever mistakes an external change for a
 // self-authored one.
 func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event, body []byte) {
 	m := r.mirrorFor(loopName)
@@ -273,7 +314,7 @@ func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event,
 	}
 	keys := webhook.ResourceKeys(ev, body, m.ResolvePR)
 	if ev.Name == "issues" && len(keys) > 0 {
-		if bot := r.botLoginFor(loopName); bot != "" {
+		if bot := r.authenticatedLoginFor(loopName); bot != "" {
 			if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
 				log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
 				return

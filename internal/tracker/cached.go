@@ -580,6 +580,13 @@ func (c *CachedClient) BranchHeadSHA(ctx context.Context, branch string) (string
 	return c.under.BranchHeadSHA(ctx, branch)
 }
 
+// AuthenticatedLogin passes through to the live client. mirrorRegistry
+// resolves the value once per loop and caches it there, so no memoisation is
+// needed here.
+func (c *CachedClient) AuthenticatedLogin(ctx context.Context) (string, error) {
+	return c.under.AuthenticatedLogin(ctx)
+}
+
 // BatchPRStatus forwards to the underlying client and, on success, folds
 // every returned PRStatus into the mirror: the PR row is upserted (so an
 // incidental GetPR later in the same tick is served from the freshly

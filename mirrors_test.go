@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/forgemirror"
+	"github.com/guettli/agentloop/internal/tracker"
 	"github.com/guettli/agentloop/internal/webhook"
 )
 
@@ -51,13 +53,13 @@ func TestWebhookStatusForUnknownLoop(t *testing.T) {
 }
 
 // TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues covers the #630 fix:
-// an "issues" delivery whose sender is the loop's own bot must not mark the
-// issue dirty (the write-through path already applied the mutation in the
-// mirror), while a delivery from anyone else still enqueues a reconcile.
-// The suppression is scoped to the `issues` event only; comment / PR / CI
-// deliveries always mark their key dirty even when the sender is the bot.
+// an "issues" delivery whose sender matches the loop's PAT identity (the
+// authLogin the daemon resolved once via Tracker.AuthenticatedLogin) must not
+// mark the issue dirty — the write-through path already applied the mutation
+// in the mirror. Everyone else's delivery, and every non-issues event, still
+// enqueues a reconcile.
 func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
-	newRegistryWithMirror := func(t *testing.T, botLogin string) (*mirrorRegistry, *forgemirror.Mirror) {
+	newRegistryWithMirror := func(t *testing.T, authLogin string) (*mirrorRegistry, *forgemirror.Mirror) {
 		t.Helper()
 		r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
 		m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
@@ -65,7 +67,7 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 			t.Fatalf("Open mirror: %v", err)
 		}
 		t.Cleanup(func() { _ = m.Close() })
-		r.loops["demo"] = &loopMirror{mirror: m, botLogin: botLogin}
+		r.loops["demo"] = &loopMirror{mirror: m, authLogin: authLogin}
 		return r, m
 	}
 	issueEv := webhook.Event{Provider: webhook.GitHub, Name: "issues", Relevant: true}
@@ -117,13 +119,13 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 		}
 	})
 
-	t.Run("empty bot login disables the suppression", func(t *testing.T) {
+	t.Run("unresolved auth login disables the suppression", func(t *testing.T) {
 		r, m := newRegistryWithMirror(t, "")
 		body := []byte(`{"action":"labeled","issue":{"number":46},"sender":{"login":"guettlibot"}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
 		dirty, _ := m.IsDirty(forgemirror.IssueKey(46))
 		if !dirty {
-			t.Fatalf("no configured botLogin should mean no suppression; got clean")
+			t.Fatalf("unresolved authLogin should mean no suppression; got clean")
 		}
 	})
 
@@ -141,6 +143,49 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 		// no panic, no side effect: mirror lookup returns nil.
 		r.MarkDirtyFromWebhook("unknown", issueEv, []byte(`{"issue":{"number":1}}`))
 	})
+}
+
+// TestResolveAuthLoginOnceStoresLogin verifies the async fetch path: on the
+// first trackerFor call the registry calls Tracker.AuthenticatedLogin and
+// caches the returned login on the loopMirror so subsequent webhook deliveries
+// can compare against it.
+func TestResolveAuthLoginOnceStoresLogin(t *testing.T) {
+	r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
+	done := make(chan struct{})
+	tr := &fakeAuthTracker{login: "guettlibot", done: done}
+	lm := &loopMirror{tr: tr}
+	r.loops["demo"] = lm
+	r.resolveAuthLoginOnce(lm, "demo")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("AuthenticatedLogin was never called")
+	}
+	// Give the goroutine a moment to store the result under r.mu after
+	// signalling done — the fetcher writes after closing done, so a tiny
+	// deadline-bounded poll is safer than an unbounded sleep.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if got := r.authenticatedLoginFor("demo"); got == "guettlibot" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("authenticatedLoginFor(demo) = %q, want guettlibot", r.authenticatedLoginFor("demo"))
+}
+
+// fakeAuthTracker is a minimal Tracker that only implements AuthenticatedLogin
+// (the fields resolveAuthLoginOnce touches). Every other Tracker method
+// panics — none are called in the tests that use it.
+type fakeAuthTracker struct {
+	tracker.Tracker // panics on any unimplemented call — none of the tests reach one
+	login           string
+	done            chan struct{}
+}
+
+func (f *fakeAuthTracker) AuthenticatedLogin(context.Context) (string, error) {
+	defer close(f.done)
+	return f.login, nil
 }
 
 // When the daemon secret / base URL are unset, installWebhookOnce records the
