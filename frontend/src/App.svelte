@@ -15,6 +15,7 @@
   import LoopTokens from "./routes/LoopTokens.svelte";
   import StatsRuns from "./routes/StatsRuns.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
+  import PlanDiff from "./routes/PlanDiff.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
   import Login from "./routes/Login.svelte";
 
@@ -102,6 +103,8 @@
     <StatsRuns />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
+  {:else if $route.name === "plan-diff"}
+    <PlanDiff loop={$route.loop} number={$route.number} />
   {:else if $route.name === "run"}
     <RunDetail loop={$route.loop} number={$route.number} run={$route.run} />
   {/if}

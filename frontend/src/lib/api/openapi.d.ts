@@ -88,6 +88,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/plan-diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Before/after view of an issue's plan revisions.
+         * @description Returns the current plan-block text and the immediately-prior
+         *     revision (empty when no earlier revision has been recorded, e.g.
+         *     for the first-ever plan). The Web UI renders a unified line diff
+         *     of the two so a maintainer who left feedback on a plan can see
+         *     what the agent changed (issue #593).
+         */
+        get: operations["getPlanDiff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/runs": {
         parameters: {
             query?: never;
@@ -717,6 +741,27 @@ export interface components {
             /** Format: int32 */
             totalRuns: number;
             timeline: components["schemas"]["TimelineSegment"][];
+        };
+        /**
+         * @description Before/after snapshot of the issue's plan-block, populated by
+         *     `publishPlanPR` each time the agent revises the plan. `current`
+         *     is the plan text currently sitting in the issue body's managed
+         *     block; `prev` is the immediately-prior revision, or empty when
+         *     no earlier revision has been recorded (e.g. the first-ever
+         *     plan, or the meta store was cleared). Only the immediately-prior
+         *     revision is retained. Added by issue #593.
+         */
+        PlanDiff: {
+            /**
+             * @description The plan-block text as it was BEFORE the most recent revision,
+             *     or the empty string when no earlier revision has been recorded.
+             */
+            prev: string;
+            /**
+             * @description The plan-block text as it currently appears in the issue body's
+             *     `<!-- agentloop:<prompt> -->` managed section.
+             */
+            current: string;
         };
         /**
          * @description One stretch between two consecutive lifecycle events for an issue
@@ -1618,6 +1663,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IssueDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getPlanDiff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plan diff payload. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanDiff"];
                 };
             };
             401: components["responses"]["Unauthorized"];

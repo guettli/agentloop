@@ -38,6 +38,7 @@ export type ForgeAPIResourceBudget = Schemas["ForgeAPIResourceBudget"];
 export type ForgeAPIUsageView = Schemas["ForgeAPIUsageView"];
 export type ForgeAPIUsageWindow = "1h" | "24h" | "7d" | "30d";
 export type ForgeAPIUsageGroupBy = "op" | "route" | "repo" | "loop";
+export type PlanDiff = Schemas["PlanDiff"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
@@ -117,6 +118,8 @@ export const api = {
   },
   getIssue: (loop: string, n: number) =>
     request<IssueDetail>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}`),
+  getPlanDiff: (loop: string, n: number) =>
+    request<PlanDiff>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/plan-diff`),
   getRun: (loop: string, n: number, run: string) =>
     request<RunDetail>(
       "GET",
