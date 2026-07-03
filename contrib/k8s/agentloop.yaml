@@ -83,6 +83,36 @@ stringData:
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
 ---
+# SSH deploy-key alternative (issue #603). Uncomment the two objects below and
+# the SSH env + volumes in the worker PodSpec to take the credential helper out
+# of the git auth path. The token above still handles the forge API path
+# (issue/PR CRUD, mirror sync) — SSH is git-only. See KUBERNETES.md
+# "SSH deploy-key alternative (issue #603)" for the walkthrough.
+#
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: agentloop-ssh
+#   namespace: agentloop
+# type: Opaque
+# stringData:
+#   id_ed25519: |
+#     -----BEGIN OPENSSH PRIVATE KEY-----
+#     ...paste the private half of the deploy keypair here...
+#     -----END OPENSSH PRIVATE KEY-----
+# ---
+# apiVersion: v1
+# kind: ConfigMap
+# metadata:
+#   name: agentloop-ssh-known-hosts
+#   namespace: agentloop
+# data:
+#   # Populate with `ssh-keyscan github.com` (add codeberg.org, gitlab.com,
+#   # your Gitea host, etc. as needed) so the worker never falls back to
+#   # accept-new host-key verification.
+#   known_hosts: |
+#     github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+# ---
 # Shared runtime state: per-issue clones, the rate-limit history, the acpx
 # session store, the per-issue run/ directories the agent writes into and the
 # scheduler reads from. MUST be ReadWriteMany so multiple Pods (scheduler
@@ -136,6 +166,29 @@ data:
   #
   # then create the secret with one `kubectl create secret docker-registry` —
   # see KUBERNETES.md "Private worker images" for the full one-liner.
+  #
+  # To switch git auth to the SSH deploy-key alternative (issue #603), add
+  # inside the worker container:
+  #
+  #     "env": [
+  #       ...,
+  #       { "name": "GIT_SSH_COMMAND",
+  #         "value": "ssh -i /etc/agentloop-ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/agentloop-ssh/known_hosts" }
+  #     ],
+  #     "volumeMounts": [
+  #       ...,
+  #       { "name": "ssh-key",   "mountPath": "/etc/agentloop-ssh/id_ed25519",  "subPath": "id_ed25519",  "readOnly": true },
+  #       { "name": "ssh-hosts", "mountPath": "/etc/agentloop-ssh/known_hosts", "subPath": "known_hosts", "readOnly": true }
+  #     ]
+  #
+  # and inside "volumes":
+  #
+  #     { "name": "ssh-key",   "secret":    { "secretName": "agentloop-ssh", "defaultMode": 256 } },
+  #     { "name": "ssh-hosts", "configMap": { "name": "agentloop-ssh-known-hosts" } }
+  #
+  # then set the global insteadOf rewrite once per worker
+  # (`git config --global url."git@github.com:".insteadOf https://github.com/`)
+  # so per-clone credential-helper writes stay dormant.
   pod-spec.json: |
     {
       "restartPolicy": "Never",
