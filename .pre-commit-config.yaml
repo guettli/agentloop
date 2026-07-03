@@ -17,6 +17,17 @@ repos:
 
   - repo: local
     hooks:
+      # gofmt is a separate CI gate from golangci-lint (the lint config does not
+      # enable a formatter), so an unformatted file passes lint locally but
+      # fails CI. Run gofmt here to fix formatting before the commit lands.
+      # -w rewrites in place; -l makes pre-commit report which files it touched
+      # so the failing commit names them.
+      - id: gofmt
+        name: gofmt
+        entry: gofmt
+        args: [-l, -w]
+        language: system
+        types: [go]
       - id: go-test
         name: go test (fast)
         entry: go test ./...
