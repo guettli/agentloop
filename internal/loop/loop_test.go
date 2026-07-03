@@ -5469,6 +5469,117 @@ func TestRunInfraStartFailureNotMisroutedAsTimeout(t *testing.T) {
 	}
 }
 
+// TestRunInfraStartFailurePersistsStartFailureSidecar: an infra start-failure
+// must leave a start-failure.json sidecar in the run directory so the per-run
+// Web UI page can render a "Failure reason" card (issue #602). Without this
+// sidecar, the run's page shows an empty transcript with no explanation.
+func TestRunInfraStartFailurePersistsStartFailureSidecar(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "ImagePullBackOff",
+			Message:      "Back-off pulling image",
+			AgentStarted: false,
+			Timeout:      false,
+		},
+		ok: true,
+	}
+	stageTimeoutMissingOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v ok=%v", err, ok)
+	}
+	body, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	if err != nil {
+		t.Fatalf("read start-failure.json: %v", err)
+	}
+	var sf struct {
+		Reason       string `json:"reason"`
+		Message      string `json:"message"`
+		Kind         string `json:"kind"`
+		AgentStarted bool   `json:"agentStarted"`
+		Timeout      bool   `json:"timeout"`
+	}
+	if err := json.Unmarshal(body, &sf); err != nil {
+		t.Fatalf("decode start-failure.json: %v (body=%s)", err, body)
+	}
+	if sf.Reason != "ImagePullBackOff" {
+		t.Errorf("Reason = %q, want ImagePullBackOff", sf.Reason)
+	}
+	if sf.Kind != "infra" {
+		t.Errorf("Kind = %q, want infra", sf.Kind)
+	}
+	if sf.AgentStarted {
+		t.Error("AgentStarted = true, want false for an infra start-failure")
+	}
+	if sf.Timeout {
+		t.Error("Timeout = true, want false for an ImagePullBackOff-class failure")
+	}
+}
+
+// TestRunTimeoutPersistsStartFailureSidecar: a mid-flight worker timeout
+// (Job DeadlineExceeded with the container observed Running) must leave a
+// start-failure.json sidecar with Kind="timeout" so the per-run Web UI page
+// can distinguish a killed run from an infra abort or an agent crash without
+// a Kubernetes round-trip (issue #602).
+func TestRunTimeoutPersistsStartFailureSidecar(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &timeoutTestDispatcher{
+		sf: agent.StartFailure{
+			Reason:       "DeadlineExceeded",
+			Message:      "Job exceeded activeDeadlineSeconds",
+			AgentStarted: true,
+			Timeout:      true,
+		},
+		ok: true,
+	}
+	r.Loop.Prompts[0].MaxTimeouts = 3
+	stageTimeoutMissingOutput(t, r, 1)
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v ok=%v", err, ok)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	if err != nil {
+		t.Fatalf("read start-failure.json: %v", err)
+	}
+	var sf struct {
+		Reason       string `json:"reason"`
+		Kind         string `json:"kind"`
+		Timeout      bool   `json:"timeout"`
+		AgentStarted bool   `json:"agentStarted"`
+	}
+	if err := json.Unmarshal(body, &sf); err != nil {
+		t.Fatalf("decode start-failure.json: %v (body=%s)", err, body)
+	}
+	if sf.Reason != "DeadlineExceeded" {
+		t.Errorf("Reason = %q, want DeadlineExceeded", sf.Reason)
+	}
+	if sf.Kind != "timeout" {
+		t.Errorf("Kind = %q, want timeout", sf.Kind)
+	}
+	if !sf.Timeout {
+		t.Error("Timeout = false, want true for a DeadlineExceeded")
+	}
+	if !sf.AgentStarted {
+		t.Error("AgentStarted = false, want true for a mid-flight timeout")
+	}
+}
+
 // TestRunManualRestartRoutesBackToInputLabel: an issue that fail() previously
 // escalated to NeedSupervisor still carries its loop/*-in-process label
 // (withExtraLabel preserves it as a breadcrumb). When a human clears the

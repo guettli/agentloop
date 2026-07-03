@@ -53,6 +53,47 @@ func writeRunStats(runDir string, res agent.Result, success bool, now time.Time)
 	}
 }
 
+// startFailure is the per-run sidecar written to start-failure.json when the
+// worker never produced any usable output — the Kubernetes classifier's Pod-
+// level diagnosis (issue #602). The per-run Web UI page loads it to render a
+// "Failure reason" card so operators can distinguish "ImagePullBackOff" from
+// "OOMKilled" from "DeadlineExceeded" without shelling into the cluster.
+//
+// Keep the JSON layout backwards-compatible: existing sidecars on disk must
+// still decode into this struct.
+type startFailure struct {
+	EndTime      time.Time `json:"endTime"`
+	Reason       string    `json:"reason"`
+	Message      string    `json:"message"`
+	AgentStarted bool      `json:"agentStarted"`
+	Timeout      bool      `json:"timeout"`
+	// Kind is "infra", "timeout" or "setup" — see classifyRunFailure and
+	// startOne. "setup" covers leader-side git/credential-helper failures
+	// that abort the run before the worker Pod is dispatched.
+	Kind string `json:"kind,omitempty"`
+}
+
+// writeStartFailure persists the per-run start-failure.json sidecar. Errors
+// are intentionally swallowed: a sidecar write failure must not flip the
+// run's outcome or block the caller's own error handling.
+func writeStartFailure(runDir string, sf agent.StartFailure, kind string, now time.Time) {
+	if runDir == "" {
+		return
+	}
+	body := startFailure{
+		EndTime:      now.UTC(),
+		Reason:       sf.Reason,
+		Message:      sf.Message,
+		AgentStarted: sf.AgentStarted,
+		Timeout:      sf.Timeout,
+		Kind:         kind,
+	}
+	path := filepath.Join(runDir, "start-failure.json")
+	if data, err := json.Marshal(body); err == nil {
+		_ = os.WriteFile(path, data, 0o644)
+	}
+}
+
 // syncIssueUILink upserts the agentloop:ui-link block at the very top of the
 // issue body so a reader of the forge issue can jump straight to the agent's
 // per-issue view (issue #538). The same call also strips any legacy

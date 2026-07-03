@@ -73,6 +73,8 @@
 
 {#if detail}
   {@const r = detail}
+  {@const sf = r.startFailure}
+  {@const emptyRun = !r.result && r.transcript.entries.length === 0}
   <div class="row" style="justify-content:space-between;align-items:flex-start">
     <h2 style="margin:0">{r.name}</h2>
     <div class="row" style="gap:0.5rem">
@@ -80,9 +82,32 @@
         <span class="badge green">success</span>
       {:else if r.result}
         <span class="badge red">{r.result.errorKind || "failed"}</span>
+      {:else if sf}
+        <span class="badge red">{sf.reason || "no-result"}</span>
       {/if}
     </div>
   </div>
+
+  {#if sf}
+    <div class="card" style="margin-top:1rem;border-left:4px solid var(--danger,#c33)">
+      <h3 style="margin-top:0">Failure reason</h3>
+      <div class="muted">Reason: {sf.reason || "—"}</div>
+      {#if sf.message}
+        <div class="muted">Message: {sf.message}</div>
+      {/if}
+      <div class="muted">
+        Kind: {sf.kind || "—"} · Agent started: {sf.agentStarted ? "yes" : "no"} · Timeout: {sf.timeout ? "yes" : "no"}
+      </div>
+      {#if emptyRun}
+        <p class="muted" style="margin-top:0.5rem">
+          This run produced no parseable output. See the reason above and the captured
+          stderr below to distinguish an infrastructure abort (e.g. ImagePullBackOff,
+          FailedMount, OOMKilled) from a mid-flight timeout or a leader-side setup
+          failure — no <code>kubectl</code> required.
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   <div class="card" style="margin-top:1rem">
     <h3>Run</h3>
@@ -102,7 +127,21 @@
     {/if}
   </div>
 
-  {#if r.hasOutput || r.hasPrompt || r.hasStderr}
+  {#if r.stderrTail}
+    <div class="card" style="margin-top:1rem">
+      <h3>Stderr</h3>
+      <p class="muted" style="margin-top:0">
+        {#if r.stderrTruncated}
+          Showing the last chunk of the worker's captured stderr.
+        {:else}
+          Worker's captured stderr.
+        {/if}
+      </p>
+      <pre class="pre">{r.stderrTail}</pre>
+    </div>
+  {/if}
+
+  {#if r.hasOutput || r.hasPrompt || r.hasStderr || sf}
     <div class="card" style="margin-top:1rem">
       <h3>Files</h3>
       <div class="actions">
@@ -119,6 +158,14 @@
         {#if r.hasStderr}
           <a href={api.runFileURL(loop, number, run, "stderr.log")} download>
             stderr.log
+          </a>
+        {/if}
+        {#if sf}
+          <a
+            href={api.runFileURL(loop, number, run, "start-failure.json")}
+            download
+          >
+            start-failure.json
           </a>
         {/if}
       </div>

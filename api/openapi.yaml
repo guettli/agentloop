@@ -342,7 +342,8 @@ paths:
       summary: Download one whitelisted raw file from a run.
       description: |
         `file` is matched against an exact allow-list (`output.json`,
-        `prompt.txt`, `stderr.log`). Anything else returns 404.
+        `prompt.txt`, `stderr.log`, `start-failure.json`). Anything else
+        returns 404.
       security:
         - cookieAuth: []
         - bearerAuth: []
@@ -356,7 +357,7 @@ paths:
           description: Allow-listed filename.
           schema:
             type: string
-            enum: [output.json, prompt.txt, stderr.log]
+            enum: [output.json, prompt.txt, stderr.log, start-failure.json]
       responses:
         "200":
           description: Raw bytes from the file.
@@ -1460,6 +1461,8 @@ components:
         - hasOutput
         - hasPrompt
         - hasStderr
+        - stderrTail
+        - stderrTruncated
       properties:
         loopName:
           type: string
@@ -1481,6 +1484,67 @@ components:
           type: boolean
         hasStderr:
           type: boolean
+        startFailure:
+          $ref: "#/components/schemas/StartFailureView"
+        stderrTail:
+          type: string
+          description: |
+            Trailing chunk (last 16 KiB) of the worker's captured stderr,
+            inlined so the per-run page can render it without a separate
+            file download. Empty when no stderr was captured.
+        stderrTruncated:
+          type: boolean
+          description: |
+            True when the on-disk stderr was longer than the tail cap; the
+            UI shows a "showing last 16 KiB" note in that case.
+
+    StartFailureView:
+      type: object
+      description: |
+        Persisted classification for a run that never produced a usable
+        result. Loaded from `start-failure.json` in the run directory.
+        Populated for infrastructure failures (Pod ImagePullBackOff,
+        FailedMount, Evicted, Unschedulable, OOMKilled, exit-code failures)
+        and for mid-flight Job DeadlineExceeded timeouts. Absent when the
+        run either succeeded or failed inside the agent proper.
+      additionalProperties: false
+      required:
+        - endTime
+        - reason
+        - message
+        - agentStarted
+        - timeout
+        - kind
+      properties:
+        endTime:
+          type: string
+          format: date-time
+        reason:
+          type: string
+          description: |
+            Short token (e.g. `ImagePullBackOff`, `FailedMount`,
+            `DeadlineExceeded`, `no-result`, `classifier-error`).
+        message:
+          type: string
+          description: Human-readable diagnostic message.
+        agentStarted:
+          type: boolean
+          description: |
+            True when the worker container reached Running or Terminated
+            at any point. `false` means the agent never ran — an infra
+            start-failure, retried against the infra budget.
+        timeout:
+          type: boolean
+          description: |
+            True when the worker was killed mid-run by the Job's
+            `activeDeadlineSeconds` (SIGTERM); the loop runner resumes the
+            same acpx session against its own timeout budget.
+        kind:
+          type: string
+          description: |
+            One of `infra`, `timeout`, `unknown` — the loop routing bucket
+            that produced this sidecar. `unknown` covers the "no output
+            was produced and the classifier had no signal" fallback.
 
     Transcript:
       type: object
