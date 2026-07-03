@@ -63,6 +63,32 @@ const MaxTokenStatsDays = 365
 // matches the issue-listing precedent.
 const MaxTopTokenIssues = 20
 
+// MaxTopCostRuns caps the "most expensive runs" leaderboard on the cross-loop
+// per-run cost dashboard (issue #633). Fifty rows lets an operator scroll a
+// week of noisy activity without paging.
+const MaxTopCostRuns = 50
+
+// RunCostInputPerMillionUSD is the assumed input-token price used to derive the
+// estimated dollar cost surfaced on the per-run cost dashboard (issue #633).
+// The default matches Anthropic's public Claude Sonnet 4 pricing so the number
+// is a reasonable upper bound for typical agentloop runs; callers who mix
+// models can post-scale in the UI. Kept as a var so an operator override could
+// be wired in without a code change if it becomes worth doing.
+var RunCostInputPerMillionUSD = 3.0
+
+// RunCostOutputPerMillionUSD is the assumed output-token price. See
+// [RunCostInputPerMillionUSD] for the same caveats around model mix.
+var RunCostOutputPerMillionUSD = 15.0
+
+// estimateRunCostUSD returns the assumed dollar cost of a run given its input /
+// output token counts. The pricing model is intentionally simple: two flat
+// per-million rates, no per-model breakdown. Runs whose token counts are zero
+// yield 0 so an in-flight or infra-failed run does not perturb totals.
+func estimateRunCostUSD(inputTokens, outputTokens int64) float64 {
+	return float64(inputTokens)*RunCostInputPerMillionUSD/1_000_000 +
+		float64(outputTokens)*RunCostOutputPerMillionUSD/1_000_000
+}
+
 // LoopView is one loops/REPO-NAME directory as the UI sees it.
 type LoopView struct {
 	Name    string
@@ -311,6 +337,89 @@ type TokenDayBucket struct {
 	Date         string
 	InputTokens  int64
 	OutputTokens int64
+}
+
+// RunCostStatsView is the cross-loop per-run cost / token / duration dashboard
+// (issue #633). It answers: which runs, loops and phases were expensive over
+// the look-back window, and how spend distributes across the window. Rows are
+// aggregated from each run's on-disk `run-stats.json`; runs with no recorded
+// EndTime or zero tokens are skipped so in-flight or infra-failed runs do not
+// pollute the numbers.
+//
+// The dollar figures are estimates derived from [estimateRunCostUSD] — a flat
+// per-million input/output rate rather than a per-model breakdown — and are
+// labelled as such wherever they appear in the UI.
+type RunCostStatsView struct {
+	// DaysWindow is the look-back the timeline was zero-filled over.
+	DaysWindow int
+
+	// TotalInput / TotalOutput / TotalCostUSD / TotalDurationSeconds sum every
+	// run within DaysWindow.
+	TotalInput           int64
+	TotalOutput          int64
+	TotalCostUSD         float64
+	TotalDurationSeconds int64
+
+	// TotalRuns is the count of runs that contributed to the totals.
+	TotalRuns int
+
+	// TopRuns is the outlier leaderboard: the most expensive individual runs,
+	// capped at [MaxTopCostRuns] and sorted by estimated cost desc. Answers
+	// "which runs are worth investigating for runaway context or retry loops."
+	TopRuns []RunCostRow
+
+	// ByLoop groups totals by loop name. The SPA uses this to answer "which
+	// repo is expensive?" — the loop name maps onto a single repo URL via the
+	// loop config.
+	ByLoop []RunCostGroup
+
+	// ByPhase groups totals by prompt / phase (plan / code / merge / ...).
+	// Answers "which stage of the pipeline burns the most tokens".
+	ByPhase []RunCostGroup
+
+	// Timeline holds one bucket per UTC day in [now-DaysWindow, now], sorted
+	// oldest-first so the chart can iterate directly.
+	Timeline []RunCostDayBucket
+}
+
+// RunCostRow is one row of the "most expensive runs" leaderboard. Loop, issue
+// number and phase are the addressable coordinates the operator jumps back to;
+// StartTime lets the SPA show "3 days ago" without a second lookup.
+type RunCostRow struct {
+	LoopName        string
+	IssueNumber     int
+	IssueTitle      string
+	Phase           string
+	RunName         string
+	StartTime       time.Time
+	DurationSeconds int64
+	InputTokens     int64
+	OutputTokens    int64
+	CostUSD         float64
+}
+
+// RunCostGroup is one row of the by-loop / by-phase grouped totals. Key is the
+// loop name (for by-loop) or the phase name (for by-phase). Empty phase names
+// group under "" so runs where the prompt key was never written (older runs
+// predating the runner recording it, or infra-failed launches) are still
+// visible rather than silently dropped.
+type RunCostGroup struct {
+	Key                  string
+	Runs                 int
+	InputTokens          int64
+	OutputTokens         int64
+	CostUSD              float64
+	TotalDurationSeconds int64
+}
+
+// RunCostDayBucket is one UTC day's worth of run cost / tokens / duration.
+type RunCostDayBucket struct {
+	Date                 string
+	Runs                 int
+	InputTokens          int64
+	OutputTokens         int64
+	CostUSD              float64
+	TotalDurationSeconds int64
 }
 
 // Health classifies the summary into a traffic-light state used to colour the
@@ -784,6 +893,207 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 		TopIssues:   rows,
 		Timeline:    buckets,
 	}, nil
+}
+
+// RunCostStats aggregates per-run cost, tokens and duration across every loop
+// over the last `days` UTC days (clamped to [1, MaxTokenStatsDays]; non-
+// positive values fall back to DefaultTokenStatsDays). Runs are bucketed by
+// the EndTime recorded in each `run-stats.json`; a missing file (in-flight
+// run) or zero EndTime is silently skipped. Duration is derived from the
+// run-XXXX directory name (which encodes the start timestamp) and the stats
+// EndTime; runs whose derived duration is non-positive contribute zero
+// duration so a clock skew never renders as a negative bar.
+//
+// The result is the source data for the cross-loop per-run cost / token /
+// duration dashboard (issue #633). Loops that fail to load are skipped
+// silently so one bad config never blanks the whole page.
+func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
+	if days <= 0 {
+		days = DefaultTokenStatsDays
+	}
+	if days > MaxTokenStatsDays {
+		days = MaxTokenStatsDays
+	}
+
+	endDay := now.UTC().Truncate(24 * time.Hour)
+	startDay := endDay.AddDate(0, 0, -(days - 1))
+	buckets := make([]RunCostDayBucket, days)
+	for i := range buckets {
+		buckets[i].Date = startDay.AddDate(0, 0, i).Format("2006-01-02")
+	}
+	startUTC := startDay
+	endUTC := endDay.Add(24 * time.Hour)
+
+	loops, err := d.Loops()
+	if err != nil {
+		return RunCostStatsView{}, err
+	}
+
+	byLoop := make(map[string]*RunCostGroup, len(loops))
+	byPhase := make(map[string]*RunCostGroup)
+	var rows []RunCostRow
+	var view RunCostStatsView
+	view.DaysWindow = days
+
+	for _, lv := range loops {
+		issuesDir := filepath.Join(d.DataDir, lv.Name, "issues")
+		entries, err := os.ReadDir(issuesDir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return RunCostStatsView{}, err
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			n, ok := metaDirNumber(e.Name())
+			if !ok {
+				continue
+			}
+			metaDir := filepath.Join(issuesDir, e.Name())
+			phase, _, _ := meta.New(metaDir).Get("prompt")
+			phase = strings.TrimSpace(phase)
+			runEntries, err := os.ReadDir(metaDir)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return RunCostStatsView{}, err
+			}
+			var issueTitle string
+			var issueTitleLooked bool
+			for _, re := range runEntries {
+				if !re.IsDir() || !strings.HasPrefix(re.Name(), "run-") {
+					continue
+				}
+				statsPath := filepath.Join(metaDir, re.Name(), "run-stats.json")
+				data, err := os.ReadFile(statsPath)
+				if err != nil {
+					continue
+				}
+				var st runStatsOnDisk
+				if json.Unmarshal(data, &st) != nil {
+					continue
+				}
+				if st.InputTokens == 0 && st.OutputTokens == 0 {
+					continue
+				}
+				if st.EndTime.IsZero() {
+					continue
+				}
+				endT := st.EndTime.UTC()
+				if endT.Before(startUTC) || !endT.Before(endUTC) {
+					continue
+				}
+				startT, _ := runStartFromName(re.Name())
+				var durSec int64
+				if !startT.IsZero() && endT.After(startT) {
+					durSec = int64(endT.Sub(startT).Seconds())
+				}
+				input := int64(st.InputTokens)
+				output := int64(st.OutputTokens)
+				cost := estimateRunCostUSD(input, output)
+
+				view.TotalInput += input
+				view.TotalOutput += output
+				view.TotalCostUSD += cost
+				view.TotalDurationSeconds += durSec
+				view.TotalRuns++
+
+				dayIdx := int(endT.Truncate(24*time.Hour).Sub(startDay) / (24 * time.Hour))
+				if dayIdx >= 0 && dayIdx < days {
+					b := &buckets[dayIdx]
+					b.Runs++
+					b.InputTokens += input
+					b.OutputTokens += output
+					b.CostUSD += cost
+					b.TotalDurationSeconds += durSec
+				}
+
+				lg, ok := byLoop[lv.Name]
+				if !ok {
+					lg = &RunCostGroup{Key: lv.Name}
+					byLoop[lv.Name] = lg
+				}
+				lg.Runs++
+				lg.InputTokens += input
+				lg.OutputTokens += output
+				lg.CostUSD += cost
+				lg.TotalDurationSeconds += durSec
+
+				pg, ok := byPhase[phase]
+				if !ok {
+					pg = &RunCostGroup{Key: phase}
+					byPhase[phase] = pg
+				}
+				pg.Runs++
+				pg.InputTokens += input
+				pg.OutputTokens += output
+				pg.CostUSD += cost
+				pg.TotalDurationSeconds += durSec
+
+				if !issueTitleLooked {
+					issueTitleLooked = true
+					if d.IssueMirror != nil {
+						if _, _, title, ok := d.IssueMirror(lv.Name, n); ok {
+							issueTitle = title
+						}
+					}
+				}
+				rows = append(rows, RunCostRow{
+					LoopName:        lv.Name,
+					IssueNumber:     n,
+					IssueTitle:      issueTitle,
+					Phase:           phase,
+					RunName:         re.Name(),
+					StartTime:       startT,
+					DurationSeconds: durSec,
+					InputTokens:     input,
+					OutputTokens:    output,
+					CostUSD:         cost,
+				})
+			}
+		}
+	}
+
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CostUSD != rows[j].CostUSD {
+			return rows[i].CostUSD > rows[j].CostUSD
+		}
+		return rows[i].StartTime.After(rows[j].StartTime)
+	})
+	if len(rows) > MaxTopCostRuns {
+		rows = rows[:MaxTopCostRuns]
+	}
+	view.TopRuns = rows
+
+	view.ByLoop = groupRunCosts(byLoop)
+	view.ByPhase = groupRunCosts(byPhase)
+	view.Timeline = buckets
+	return view, nil
+}
+
+// groupRunCosts flattens a group-by map into a slice sorted by CostUSD desc
+// (with the key as the tiebreaker so the output is deterministic). Groups
+// keyed on the empty string are kept at the bottom so a missing phase does
+// not shadow a real one when totals happen to tie.
+func groupRunCosts(m map[string]*RunCostGroup) []RunCostGroup {
+	out := make([]RunCostGroup, 0, len(m))
+	for _, g := range m {
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CostUSD != out[j].CostUSD {
+			return out[i].CostUSD > out[j].CostUSD
+		}
+		if (out[i].Key == "") != (out[j].Key == "") {
+			return out[j].Key == ""
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
 }
 
 // IssuesWindow returns the issues at [offset, offset+limit) of the

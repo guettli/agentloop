@@ -168,6 +168,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/stats/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Cross-loop per-run cost / token / duration dashboard.
+         * @description Returns aggregated per-run signals across every configured loop: a
+         *     leaderboard of the most expensive individual runs, group totals by
+         *     loop and by phase (prompt name) so operators can spot which repo /
+         *     stage is expensive, and a per-UTC-day timeline for the tokens-and-
+         *     dollars trend. Each run's contribution is sourced from its
+         *     `run-stats.json`; runs with no recorded `endTime` or zero token
+         *     counts are skipped, so an in-flight run does not pollute the
+         *     totals. Dollar figures are estimates derived from a flat per-million
+         *     input/output rate.
+         */
+        get: operations["getRunCostStats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/lock": {
         parameters: {
             query?: never;
@@ -910,6 +938,110 @@ export interface components {
             /** Format: int64 */
             outputTokens: number;
         };
+        /**
+         * @description Cross-loop per-run cost / token / duration dashboard (issue #633).
+         *     `topRuns` is the leaderboard of the most expensive individual runs;
+         *     `byLoop` / `byPhase` group totals by loop name and by prompt name;
+         *     `timeline` answers "spend over time" with one bucket per UTC day.
+         */
+        RunCostStatsView: {
+            /** Format: int32 */
+            daysWindow: number;
+            /** Format: int64 */
+            totalInput: number;
+            /** Format: int64 */
+            totalOutput: number;
+            /**
+             * Format: double
+             * @description Estimated dollar spend over the window. Derived from a flat
+             *     per-million input/output rate; treat as an upper bound.
+             */
+            totalCostUSD: number;
+            /** Format: int64 */
+            totalDurationSeconds: number;
+            /** Format: int32 */
+            totalRuns: number;
+            /**
+             * @description Most expensive runs by estimated cost, capped server-side. Ranks
+             *     outlier runs so pathological loops (retries, runaway context)
+             *     are visible.
+             */
+            topRuns: components["schemas"]["RunCostRow"][];
+            /** @description Totals grouped by loop name (one row per loop). */
+            byLoop: components["schemas"]["RunCostGroup"][];
+            /**
+             * @description Totals grouped by phase (prompt name — plan / code / merge / ...).
+             *     Runs whose prompt key was never recorded group under an empty
+             *     key.
+             */
+            byPhase: components["schemas"]["RunCostGroup"][];
+            /**
+             * @description Per-UTC-day bucket, oldest-first. Always exactly `daysWindow`
+             *     entries so the chart axis renders even on quiet days.
+             */
+            timeline: components["schemas"]["RunCostDayBucket"][];
+        };
+        /** @description One row of the "most expensive runs" leaderboard. */
+        RunCostRow: {
+            loopName: string;
+            /** Format: int32 */
+            issueNumber: number;
+            /**
+             * @description The issue's title as mirrored from the forge, or empty when no
+             *     mirror is available. The SPA falls back to "#N".
+             */
+            issueTitle: string;
+            /**
+             * @description The prompt name the run executed under (plan / code / merge /
+             *     ...). Empty when the prompt key was not recorded on the meta
+             *     directory.
+             */
+            phase: string;
+            /** @description The `run-XXXX` directory basename, addressable via the run detail route. */
+            runName: string;
+            /** Format: date-time */
+            startTime: string;
+            /** Format: int64 */
+            durationSeconds: number;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+            /** Format: double */
+            costUSD: number;
+        };
+        /**
+         * @description One group of the by-loop / by-phase aggregation. `key` is the loop
+         *     name (for by-loop) or the prompt name (for by-phase).
+         */
+        RunCostGroup: {
+            key: string;
+            /** Format: int32 */
+            runs: number;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+            /** Format: double */
+            costUSD: number;
+            /** Format: int64 */
+            totalDurationSeconds: number;
+        };
+        /** @description One UTC day's worth of run cost / tokens / duration. */
+        RunCostDayBucket: {
+            /** @description UTC date formatted as `YYYY-MM-DD`. */
+            date: string;
+            /** Format: int32 */
+            runs: number;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+            /** Format: double */
+            costUSD: number;
+            /** Format: int64 */
+            totalDurationSeconds: number;
+        };
         /** @description A passkey registration awaiting operator approval. */
         PendingPasskey: {
             username: string;
@@ -1410,6 +1542,33 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getRunCostStats: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Look-back window in UTC days (zero-filled). Clamped to the
+                 *     server-side maximum.
+                 */
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run cost / token / duration statistics view. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunCostStatsView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     getGlobalLock: {
