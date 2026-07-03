@@ -40,6 +40,8 @@ func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string, api
 }
 func (stubServer) GetLoopTokenStats(http.ResponseWriter, *http.Request, string, apiv1.GetLoopTokenStatsParams) {
 }
+func (stubServer) GetRunCostStats(http.ResponseWriter, *http.Request, apiv1.GetRunCostStatsParams) {
+}
 func (stubServer) GetIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
 func (stubServer) ListIssueRuns(http.ResponseWriter, *http.Request, string, int32, apiv1.ListIssueRunsParams) {

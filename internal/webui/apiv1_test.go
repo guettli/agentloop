@@ -97,6 +97,7 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs"},
 		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z"},
 		{http.MethodGet, "/api/v1/loops/demo/issues/1/runs/run-20260101T000000.000000000Z/files/output.json"},
+		{http.MethodGet, "/api/v1/stats/runs"},
 		{http.MethodGet, "/api/v1/lock"},
 		{http.MethodGet, "/api/v1/forge-api/budget"},
 		{http.MethodGet, "/api/v1/events"},
@@ -1007,6 +1008,76 @@ func TestAPIv1GetLoopTokenStatsNotFound(t *testing.T) {
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/nope/stats/tokens", "")
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1GetRunCostStats seeds two runs under the test loop and asserts the
+// cross-loop run-cost dashboard (issue #633) returns them in the leaderboard,
+// grouped correctly by loop/phase and with a populated per-day timeline.
+func TestAPIv1GetRunCostStats(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	now := s.now()
+
+	// Seed the prompt key so the "plan" phase group has content. The meta
+	// dirs are created lazily by writeAPITestRunStats below, so create them
+	// first here.
+	for _, seed := range []struct {
+		n      int
+		prompt string
+	}{{21, "plan"}, {22, "code"}} {
+		dir := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(seed.n)+MetaSuffix)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := meta.New(dir).Set("prompt", seed.prompt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeAPITestRunStats(t, dataDir, "demo", 21, now.Add(-2*time.Hour), now.Add(-2*time.Hour+3*time.Minute), 200_000, 10_000)
+	writeAPITestRunStats(t, dataDir, "demo", 22, now.Add(-30*time.Minute), now.Add(-25*time.Minute), 5_000, 500)
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/stats/runs", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.RunCostStatsView
+	decode(t, w, &got)
+	if got.DaysWindow != 30 {
+		t.Errorf("DaysWindow=%d, want 30 (default)", got.DaysWindow)
+	}
+	if got.TotalRuns != 2 {
+		t.Errorf("TotalRuns=%d, want 2", got.TotalRuns)
+	}
+	if got.TotalInput != 205_000 || got.TotalOutput != 10_500 {
+		t.Errorf("totals = (in=%d, out=%d), want (205000, 10500)", got.TotalInput, got.TotalOutput)
+	}
+	if got.TotalCostUSD <= 0 {
+		t.Errorf("TotalCostUSD = %.4f, want > 0", got.TotalCostUSD)
+	}
+	if len(got.TopRuns) != 2 || got.TopRuns[0].IssueNumber != 21 {
+		t.Fatalf("TopRuns=%+v, want issue 21 first", got.TopRuns)
+	}
+	if got.TopRuns[0].Phase != "plan" {
+		t.Errorf("TopRuns[0].Phase=%q, want plan", got.TopRuns[0].Phase)
+	}
+	if len(got.ByLoop) != 1 || got.ByLoop[0].Key != "demo" {
+		t.Fatalf("ByLoop=%+v, want single 'demo' entry", got.ByLoop)
+	}
+	phaseKeys := map[string]bool{}
+	for _, g := range got.ByPhase {
+		phaseKeys[g.Key] = true
+	}
+	if !phaseKeys["plan"] || !phaseKeys["code"] {
+		t.Errorf("ByPhase=%+v, want plan and code", got.ByPhase)
+	}
+	if len(got.Timeline) != 30 {
+		t.Fatalf("Timeline len=%d, want 30", len(got.Timeline))
+	}
+	today := got.Timeline[len(got.Timeline)-1]
+	if today.Runs == 0 {
+		t.Errorf("today bucket carries no runs: %+v", today)
 	}
 }
 

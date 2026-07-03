@@ -151,6 +151,22 @@ func (h *apiHandler) GetLoopTokenStats(w http.ResponseWriter, _ *http.Request, l
 	writeJSON(w, http.StatusOK, toAPITokenStatsView(stats))
 }
 
+// GetRunCostStats returns the cross-loop per-run cost / token / duration
+// dashboard (issue #633): a leaderboard of the most expensive runs, group
+// totals by loop and by phase, and a per-UTC-day timeline.
+func (h *apiHandler) GetRunCostStats(w http.ResponseWriter, _ *http.Request, params apiv1.GetRunCostStatsParams) {
+	days := 0
+	if params.Days != nil {
+		days = int(*params.Days)
+	}
+	stats, err := h.s.cfg.Data.RunCostStats(days, h.s.now())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIRunCostStatsView(stats))
+}
+
 // GetDashboard returns the summary strip data (per-loop + aggregated).
 func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 	now := h.s.now()
@@ -770,6 +786,66 @@ func toAPITokenStatsView(s TokenStatsView) apiv1.TokenStatsView {
 		TotalRuns:   int32(s.TotalRuns),
 		TopIssues:   rows,
 		Timeline:    tl,
+	}
+}
+
+func toAPIRunCostStatsView(s RunCostStatsView) apiv1.RunCostStatsView {
+	rows := make([]apiv1.RunCostRow, 0, len(s.TopRuns))
+	for _, r := range s.TopRuns {
+		rows = append(rows, apiv1.RunCostRow{
+			LoopName:        r.LoopName,
+			IssueNumber:     int32(r.IssueNumber),
+			IssueTitle:      r.IssueTitle,
+			Phase:           r.Phase,
+			RunName:         r.RunName,
+			StartTime:       r.StartTime,
+			DurationSeconds: r.DurationSeconds,
+			InputTokens:     r.InputTokens,
+			OutputTokens:    r.OutputTokens,
+			CostUSD:         r.CostUSD,
+		})
+	}
+	byLoop := make([]apiv1.RunCostGroup, 0, len(s.ByLoop))
+	for _, g := range s.ByLoop {
+		byLoop = append(byLoop, toAPIRunCostGroup(g))
+	}
+	byPhase := make([]apiv1.RunCostGroup, 0, len(s.ByPhase))
+	for _, g := range s.ByPhase {
+		byPhase = append(byPhase, toAPIRunCostGroup(g))
+	}
+	tl := make([]apiv1.RunCostDayBucket, 0, len(s.Timeline))
+	for _, b := range s.Timeline {
+		tl = append(tl, apiv1.RunCostDayBucket{
+			Date:                 b.Date,
+			Runs:                 int32(b.Runs),
+			InputTokens:          b.InputTokens,
+			OutputTokens:         b.OutputTokens,
+			CostUSD:              b.CostUSD,
+			TotalDurationSeconds: b.TotalDurationSeconds,
+		})
+	}
+	return apiv1.RunCostStatsView{
+		DaysWindow:           int32(s.DaysWindow),
+		TotalInput:           s.TotalInput,
+		TotalOutput:          s.TotalOutput,
+		TotalCostUSD:         s.TotalCostUSD,
+		TotalDurationSeconds: s.TotalDurationSeconds,
+		TotalRuns:            int32(s.TotalRuns),
+		TopRuns:              rows,
+		ByLoop:               byLoop,
+		ByPhase:              byPhase,
+		Timeline:             tl,
+	}
+}
+
+func toAPIRunCostGroup(g RunCostGroup) apiv1.RunCostGroup {
+	return apiv1.RunCostGroup{
+		Key:                  g.Key,
+		Runs:                 int32(g.Runs),
+		InputTokens:          g.InputTokens,
+		OutputTokens:         g.OutputTokens,
+		CostUSD:              g.CostUSD,
+		TotalDurationSeconds: g.TotalDurationSeconds,
 	}
 }
 

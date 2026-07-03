@@ -10,6 +10,7 @@ export type Route =
   | { name: "forge-api" }
   | { name: "loop"; loop: string }
   | { name: "loop-tokens"; loop: string }
+  | { name: "stats-runs" }
   | { name: "issue"; loop: string; number: number }
   | { name: "run"; loop: string; number: number; run: string };
 
@@ -17,6 +18,9 @@ function parse(pathname: string): Route {
   const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "forge-api") {
     return { name: "forge-api" };
+  }
+  if (parts[0] === "stats" && parts[1] === "runs") {
+    return { name: "stats-runs" };
   }
   if (parts[0] === "loops" && parts[1] && parts[2] === "tokens") {
     return { name: "loop-tokens", loop: parts[1] };
@@ -61,6 +65,7 @@ export const links = {
   forgeAPI: () => "/forge-api",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
+  statsRuns: () => "/stats/runs",
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
   run: (loop: string, n: number, run: string) =>
     `/issues/${encodeURIComponent(loop)}/${n}/runs/${encodeURIComponent(run)}`,

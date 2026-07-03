@@ -49,9 +49,11 @@
       <span>awaiting CI <b>{dashboard.total.awaitingCI}</b></span>
       <span>failed 24h <b>{dashboard.total.failed24h}</b></span>
       <span>done <b>{dashboard.total.done}</b></span>
-      <a class="muted" href={links.forgeAPI()} style="margin-left:auto">
-        Forge API budget →
-      </a>
+      <span style="margin-left:auto">
+        <a href={links.forgeAPI()}>Forge API budget →</a>
+        <span class="muted" style="margin:0 0.5em">·</span>
+        <a href={links.statsRuns()}>Run cost →</a>
+      </span>
     </div>
   </div>
 {/if}

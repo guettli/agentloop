@@ -381,6 +381,46 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/stats/runs:
+    get:
+      operationId: getRunCostStats
+      tags: [stats]
+      summary: Cross-loop per-run cost / token / duration dashboard.
+      description: |
+        Returns aggregated per-run signals across every configured loop: a
+        leaderboard of the most expensive individual runs, group totals by
+        loop and by phase (prompt name) so operators can spot which repo /
+        stage is expensive, and a per-UTC-day timeline for the tokens-and-
+        dollars trend. Each run's contribution is sourced from its
+        `run-stats.json`; runs with no recorded `endTime` or zero token
+        counts are skipped, so an in-flight run does not pollute the
+        totals. Dollar figures are estimates derived from a flat per-million
+        input/output rate.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: days
+          in: query
+          description: |
+            Look-back window in UTC days (zero-filled). Clamped to the
+            server-side maximum.
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            default: 30
+      responses:
+        "200":
+          description: Run cost / token / duration statistics view.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunCostStatsView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/lock:
     get:
       operationId: getGlobalLock
@@ -1832,6 +1872,190 @@ components:
           type: integer
           format: int64
         outputTokens:
+          type: integer
+          format: int64
+
+    RunCostStatsView:
+      type: object
+      description: |
+        Cross-loop per-run cost / token / duration dashboard (issue #633).
+        `topRuns` is the leaderboard of the most expensive individual runs;
+        `byLoop` / `byPhase` group totals by loop name and by prompt name;
+        `timeline` answers "spend over time" with one bucket per UTC day.
+      additionalProperties: false
+      required:
+        - daysWindow
+        - totalInput
+        - totalOutput
+        - totalCostUSD
+        - totalDurationSeconds
+        - totalRuns
+        - topRuns
+        - byLoop
+        - byPhase
+        - timeline
+      properties:
+        daysWindow:
+          type: integer
+          format: int32
+        totalInput:
+          type: integer
+          format: int64
+        totalOutput:
+          type: integer
+          format: int64
+        totalCostUSD:
+          type: number
+          format: double
+          description: |
+            Estimated dollar spend over the window. Derived from a flat
+            per-million input/output rate; treat as an upper bound.
+        totalDurationSeconds:
+          type: integer
+          format: int64
+        totalRuns:
+          type: integer
+          format: int32
+        topRuns:
+          type: array
+          description: |
+            Most expensive runs by estimated cost, capped server-side. Ranks
+            outlier runs so pathological loops (retries, runaway context)
+            are visible.
+          items:
+            $ref: "#/components/schemas/RunCostRow"
+        byLoop:
+          type: array
+          description: Totals grouped by loop name (one row per loop).
+          items:
+            $ref: "#/components/schemas/RunCostGroup"
+        byPhase:
+          type: array
+          description: |
+            Totals grouped by phase (prompt name — plan / code / merge / ...).
+            Runs whose prompt key was never recorded group under an empty
+            key.
+          items:
+            $ref: "#/components/schemas/RunCostGroup"
+        timeline:
+          type: array
+          description: |
+            Per-UTC-day bucket, oldest-first. Always exactly `daysWindow`
+            entries so the chart axis renders even on quiet days.
+          items:
+            $ref: "#/components/schemas/RunCostDayBucket"
+
+    RunCostRow:
+      type: object
+      description: One row of the "most expensive runs" leaderboard.
+      additionalProperties: false
+      required:
+        - loopName
+        - issueNumber
+        - issueTitle
+        - phase
+        - runName
+        - startTime
+        - durationSeconds
+        - inputTokens
+        - outputTokens
+        - costUSD
+      properties:
+        loopName:
+          type: string
+        issueNumber:
+          type: integer
+          format: int32
+        issueTitle:
+          type: string
+          description: |
+            The issue's title as mirrored from the forge, or empty when no
+            mirror is available. The SPA falls back to "#N".
+        phase:
+          type: string
+          description: |
+            The prompt name the run executed under (plan / code / merge /
+            ...). Empty when the prompt key was not recorded on the meta
+            directory.
+        runName:
+          type: string
+          description: The `run-XXXX` directory basename, addressable via the run detail route.
+        startTime:
+          type: string
+          format: date-time
+        durationSeconds:
+          type: integer
+          format: int64
+        inputTokens:
+          type: integer
+          format: int64
+        outputTokens:
+          type: integer
+          format: int64
+        costUSD:
+          type: number
+          format: double
+
+    RunCostGroup:
+      type: object
+      description: |
+        One group of the by-loop / by-phase aggregation. `key` is the loop
+        name (for by-loop) or the prompt name (for by-phase).
+      additionalProperties: false
+      required:
+        - key
+        - runs
+        - inputTokens
+        - outputTokens
+        - costUSD
+        - totalDurationSeconds
+      properties:
+        key:
+          type: string
+        runs:
+          type: integer
+          format: int32
+        inputTokens:
+          type: integer
+          format: int64
+        outputTokens:
+          type: integer
+          format: int64
+        costUSD:
+          type: number
+          format: double
+        totalDurationSeconds:
+          type: integer
+          format: int64
+
+    RunCostDayBucket:
+      type: object
+      description: One UTC day's worth of run cost / tokens / duration.
+      additionalProperties: false
+      required:
+        - date
+        - runs
+        - inputTokens
+        - outputTokens
+        - costUSD
+        - totalDurationSeconds
+      properties:
+        date:
+          type: string
+          description: UTC date formatted as `YYYY-MM-DD`.
+        runs:
+          type: integer
+          format: int32
+        inputTokens:
+          type: integer
+          format: int64
+        outputTokens:
+          type: integer
+          format: int64
+        costUSD:
+          type: number
+          format: double
+        totalDurationSeconds:
           type: integer
           format: int64
 

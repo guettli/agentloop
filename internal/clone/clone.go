@@ -4,8 +4,7 @@
 // Ensure guarantees the directory is a clean checkout of the configured
 // head-branch: it clones when the directory is absent, and otherwise fetches,
 // hard-resets to the remote head-branch and removes all untracked/ignored
-// files, so every agent starts from a clean, known state (README "Clone
-// lifecycle").
+// files, so every agent starts from a clean, known state.
 //
 // SeedFromCache seeds a fresh per-issue dir from a previously-prepared local
 // clone (the "clone cache") instead of pulling the full history from the
