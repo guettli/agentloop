@@ -105,6 +105,61 @@ func TestRenderTraceWithOrphan(t *testing.T) {
 	}
 }
 
+func TestRenderTraceHasWaterfall(t *testing.T) {
+	got, err := RenderTrace(sampleTrace())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	wants := []string{
+		`section class="waterfall"`,
+		`class="wf-bar ok"`,
+		`data-span-id="0011223344556677"`,
+		`data-span-id="8899aabbccddeeff"`,
+		// Root span covers the whole timeline.
+		`style="left: 0.0000%; width: 100.0000%;"`,
+		// Child span 'go test' starts 100ms in and lasts 1.8s of a 2s trace.
+		`style="left: 5.0000%; width: 90.0000%;"`,
+		`id="span-0011223344556677"`,
+		`id="span-8899aabbccddeeff"`,
+		`href="#span-0011223344556677"`,
+	}
+	for _, want := range wants {
+		if !strings.Contains(s, want) {
+			t.Errorf("rendered output missing %q", want)
+		}
+	}
+}
+
+func TestLayoutWaterfall(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nodes := []*SpanNode{
+		{Span: otelstore.Span{StartTime: t0, EndTime: t0.Add(4 * time.Second)}},
+		{Span: otelstore.Span{StartTime: t0.Add(time.Second), EndTime: t0.Add(3 * time.Second)}},
+		// Instant span — should still get a minimum-visible width.
+		{Span: otelstore.Span{StartTime: t0.Add(2 * time.Second), EndTime: t0.Add(2 * time.Second)}},
+	}
+	layoutWaterfall(nodes)
+	if nodes[0].OffsetPct != 0 || nodes[0].WidthPct != 100 {
+		t.Errorf("root layout = %.2f / %.2f, want 0 / 100", nodes[0].OffsetPct, nodes[0].WidthPct)
+	}
+	if nodes[1].OffsetPct != 25 || nodes[1].WidthPct != 50 {
+		t.Errorf("child layout = %.2f / %.2f, want 25 / 50", nodes[1].OffsetPct, nodes[1].WidthPct)
+	}
+	if nodes[2].WidthPct < 0.2 {
+		t.Errorf("instant span got width %.4f, want >= hairline 0.2", nodes[2].WidthPct)
+	}
+}
+
+func TestLayoutWaterfallZeroTotal(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nodes := []*SpanNode{{Span: otelstore.Span{StartTime: t0, EndTime: t0}}}
+	layoutWaterfall(nodes)
+	if nodes[0].OffsetPct != 0 || nodes[0].WidthPct != 0 {
+		t.Errorf("zero-total layout = %.2f / %.2f, want 0 / 0", nodes[0].OffsetPct, nodes[0].WidthPct)
+	}
+}
+
 func TestRenderTraceHasControlsAndSeverity(t *testing.T) {
 	tr := sampleTrace()
 	tr.Logs = append(tr.Logs,
