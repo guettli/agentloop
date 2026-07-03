@@ -31,7 +31,9 @@ longer exposes `POST /v1/traces` or `POST /v1/logs`, and the `otel_spans` /
    stack and config).
 2. Re-pointing Dagger (and any other producer) at the Collector's `/v1/traces`
    and `/v1/logs` endpoints.
-3. Setting `CLICKHOUSE_DSN` on the daemon so the viewer can read.
+3. **Required**: setting `CLICKHOUSE_DSN` on the daemon. Issue #646 removed
+   the "empty DSN silently disables the viewer" fallback — agentloop now
+   depends on the otelhouse ClickHouse infra and refuses to start without it.
 4. Removing `DATABASE_URL` and `AGENTLOOP_OTEL_TOKEN` from the daemon
    environment — the daemon no longer reads either.
 
@@ -49,8 +51,9 @@ ClickHouse user with `SELECT` privileges is recommended.
 export CLICKHOUSE_DSN="clickhouse://reader:READPW@clickhouse:9000/otel?dial_timeout=10s"
 ```
 
-When `CLICKHOUSE_DSN` is unset the daemon starts normally but the CI viewer
-returns 404 — the routes are not registered.
+`CLICKHOUSE_DSN` is mandatory (issue #646): agentloop depends on the
+otelhouse ClickHouse infra with no fallback, so the daemon (and `agentloop
+serve`) exits non-zero if the variable is unset or the DSN cannot be opened.
 
 ## Collector configuration
 

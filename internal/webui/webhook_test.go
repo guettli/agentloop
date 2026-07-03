@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -42,10 +43,11 @@ func newTestServerForWebhook(t *testing.T, withCallback bool) (*Server, *atomic.
 	}
 
 	cfg := Config{
-		RPID:    "localhost",
-		Origins: []string{"http://localhost"},
-		Data:    NewData(loopDir, dataDir),
-		Store:   store.New(storeDir),
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(loopDir, dataDir),
+		Store:     store.New(storeDir),
+		OTelStore: otelstore.NewMemoryStore(),
 	}
 	calls := new(atomic.Int32)
 	var lastLoop atomic.Value

@@ -17,9 +17,8 @@ import (
 //   - inserts a root span + child span + log row,
 //   - exercises GetTrace and ListTraces against ClickHouseStore.
 //
-// This mirrors how the previous PostgresStore test gated itself: skipped in
-// CI by default, opt-in by an operator standing up a local ClickHouse with
-// `docker run -p 9000:9000 clickhouse/clickhouse-server`.
+// The test is skipped in CI by default and opt-in by an operator standing up
+// a local ClickHouse with `docker run -p 9000:9000 clickhouse/clickhouse-server`.
 func TestClickHouseStoreReadsContribSchema(t *testing.T) {
 	dsn := os.Getenv("CLICKHOUSE_TEST_DSN")
 	if dsn == "" {

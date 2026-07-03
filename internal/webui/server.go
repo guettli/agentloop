@@ -114,9 +114,10 @@ type Config struct {
 	RateLimits *ratelimits.Tracker
 
 	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
-	// nil disables the viewer routes — requests then 404. OTLP ingestion is
-	// handled by a sidecar OpenTelemetry Collector; the daemon never accepts
-	// /v1/traces or /v1/logs itself.
+	// Required (issue #646): agentloop depends on the otelhouse ClickHouse
+	// infra with no fallback, so New returns an error if this is nil. OTLP
+	// ingestion is handled by a sidecar OpenTelemetry Collector; the daemon
+	// never accepts /v1/traces or /v1/logs itself.
 	OTelStore otelstore.Store
 
 	// TokenEncKey is the AES-256 key (raw 32 bytes) used to seal per-user
@@ -168,6 +169,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("store is required")
+	}
+	if cfg.OTelStore == nil {
+		return nil, fmt.Errorf("otel-store is required (agentloop depends on the otelhouse ClickHouse infra with no fallback)")
 	}
 	displayName := cfg.RPDisplayName
 	if displayName == "" {
@@ -263,16 +267,14 @@ func (s *Server) routes() {
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// CI viewer. Gates on cfg.OTelStore being non-nil; the daemon only wires
-	// it up when CLICKHOUSE_DSN is set. OTLP ingestion runs in a sidecar
-	// OpenTelemetry Collector that lands data in ClickHouse; the daemon
-	// queries those tables read-only. The viewer reuses the listener so a
-	// single TLS / auth-proxy fronting the Web UI also fronts /ci/... —
-	// same posture as /metrics.
-	if s.cfg.OTelStore != nil {
-		s.mux.HandleFunc("GET /ci/", s.handleCIIndex)
-		s.mux.HandleFunc("GET /ci/{traceID}", s.handleCITrace)
-	}
+	// CI viewer. cfg.OTelStore is required (validated in New), so the routes
+	// are always registered. OTLP ingestion runs in a sidecar OpenTelemetry
+	// Collector that lands data in ClickHouse; the daemon queries those
+	// tables read-only. The viewer reuses the listener so a single TLS /
+	// auth-proxy fronting the Web UI also fronts /ci/... — same posture as
+	// /metrics.
+	s.mux.HandleFunc("GET /ci/", s.handleCIIndex)
+	s.mux.HandleFunc("GET /ci/{traceID}", s.handleCITrace)
 
 	// /api/v1/summary is the unauthenticated operator view consumed by the
 	// `agentloop cluster-status` CLI via the API server's pod-proxy subresource
