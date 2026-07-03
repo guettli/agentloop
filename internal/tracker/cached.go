@@ -715,6 +715,16 @@ func (c *CachedClient) CreateComment(ctx context.Context, number int, body strin
 }
 
 func (c *CachedClient) UpdateIssueBody(ctx context.Context, number int, body string) error {
+	// Skip the live PATCH when the body already matches what the mirror holds.
+	// Callers re-render a managed section into the issue body every tick and
+	// write it back even when nothing changed; that PATCH is pure waste (it was
+	// the #2 forge-API consumer). A no-op write also avoids the MarkDirty below,
+	// which is what makes the Reconciler re-GetIssue the issue (#630) — so an
+	// unchanged body sync stops generating both a PATCH and a follow-up GET.
+	// On a mirror miss/error fall through to the write: never silently skip.
+	if row, err := c.mirror.GetIssue(number); err == nil && row.Body == body {
+		return nil
+	}
 	if err := c.under.UpdateIssueBody(ctx, number, body); err != nil {
 		return err
 	}
