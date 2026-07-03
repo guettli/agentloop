@@ -51,6 +51,11 @@ tags:
     description: Server-sent live-event stream and its typed payload schemas.
   - name: stats
     description: Aggregated counters over a loop's on-disk run history.
+  - name: forgeapi
+    description: |
+      Read-side view of the forge HTTP call rate and rate-limit budget the
+      daemon collects in-memory via `internal/forgeapi.Transport`. Powers the
+      Web UI budget dashboard (issue #632).
 
 paths:
   /api/v1/dashboard:
@@ -460,6 +465,38 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RateLimitsView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/forge-api/budget:
+    get:
+      operationId: getForgeAPIBudget
+      tags: [forgeapi]
+      summary: Forge HTTP call rate + rate-limit headroom + linear projection.
+      description: |
+        Returns the daemon's live view of the forge API budget: the current
+        rate-limit gauge per (loop, repo, resource), the observed calls/hour
+        over a rolling window, and a straight-line projection of when the
+        remaining budget hits zero at the current rate. The SPA renders this
+        as the "GitHub API budget" dashboard called out in issue #632.
+
+        The `resources[].warn` flag is set when either the remaining budget
+        drops below 10% of the limit or the projected exhaustion falls under
+        10 minutes — the trip-wire the SPA shows a loud early-warning banner
+        for so an operator sees exhaustion coming before a 403 lands.
+
+        Served from process-local counters; on daemon restart the rolling
+        window resets and the reported rate ramps back up from empty.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Forge API budget snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeAPIBudgetView"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -1489,6 +1526,152 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/RateLimitEntry"
+
+    ForgeAPIBudgetView:
+      type: object
+      description: |
+        Read-side snapshot of the forge API call rate + live rate-limit
+        headroom (issue #632). Powers the Web UI "GitHub API budget"
+        dashboard.
+      additionalProperties: false
+      required:
+        - windowSeconds
+        - totalCalls
+        - callsPerHour
+        - topOps
+        - topRoutes
+        - topRepos
+        - resources
+      properties:
+        windowSeconds:
+          type: integer
+          format: int64
+          description: |
+            Sample window the rates were computed over, capped at whatever
+            data the registry has retained since process start. A freshly
+            restarted daemon reports a shorter window rather than
+            extrapolating from a couple of buckets.
+        totalCalls:
+          type: integer
+          format: int64
+          description: Total forge HTTP calls observed inside `windowSeconds`.
+        callsPerHour:
+          type: number
+          format: double
+          description: |
+            `totalCalls` extrapolated to a 1h rate — the headline burn
+            figure the SPA pairs with the resource's `limit`.
+        topOps:
+          type: array
+          description: |
+            Call counts grouped by the issuing agentloop `op` (e.g.
+            `tracker.ListOpenPRsConditional`), sorted descending. Capped so
+            a low-cardinality label blow-out does not crush the render.
+          items:
+            $ref: "#/components/schemas/ForgeAPICallBucket"
+        topRoutes:
+          type: array
+          description: |
+            Call counts grouped by normalised route template (e.g.
+            `/repos/{owner}/{repo}/issues/{n}`), sorted descending.
+          items:
+            $ref: "#/components/schemas/ForgeAPICallBucket"
+        topRepos:
+          type: array
+          description: |
+            Call counts grouped by `owner/repo`, sorted descending.
+          items:
+            $ref: "#/components/schemas/ForgeAPICallBucket"
+        resources:
+          type: array
+          description: |
+            One row per (loop, repo, resource) surfaced by
+            `X-RateLimit-Resource` (or `core` when the forge did not name
+            one). Sorted by loop, repo, resource for a stable render order.
+          items:
+            $ref: "#/components/schemas/ForgeAPIResourceBudget"
+
+    ForgeAPICallBucket:
+      type: object
+      description: One row of a "top X by call volume" table.
+      additionalProperties: false
+      required: [key, calls]
+      properties:
+        key:
+          type: string
+          description: |
+            Op / route / repo label value; the empty string is the
+            "unattributed" bucket.
+        calls:
+          type: integer
+          format: int64
+          description: Call count in the sample window.
+
+    ForgeAPIResourceBudget:
+      type: object
+      description: |
+        Live rate-limit gauge for one (loop, repo, resource) tuple, paired
+        with the linear projection of when the budget hits zero at the
+        current burn rate.
+      additionalProperties: false
+      required:
+        - loop
+        - repo
+        - resource
+        - remaining
+        - limit
+        - used
+        - callsPerHour
+        - projectedExhaustionSeconds
+        - warn
+      properties:
+        loop:
+          type: string
+          description: Loop name.
+        repo:
+          type: string
+          description: |
+            `owner/repo`, or `project/<id>` on GitLab, or empty when the
+            call did not address one repo (e.g. `/user`).
+        resource:
+          type: string
+          description: |
+            `X-RateLimit-Resource` value: `core`, `search`, `secondary`, …
+            or empty when the forge did not name one.
+        remaining:
+          type: integer
+          format: int64
+          description: Most recent `X-RateLimit-Remaining`.
+        limit:
+          type: integer
+          format: int64
+          description: Most recent `X-RateLimit-Limit`.
+        used:
+          type: integer
+          format: int64
+          description: |
+            Most recent `X-RateLimit-Used`; derived on GitLab which does not
+            surface the header.
+        callsPerHour:
+          type: number
+          format: double
+          description: |
+            Observed burn rate for this (loop, repo) over the sample
+            window. Zero when no calls landed inside the window.
+        projectedExhaustionSeconds:
+          type: integer
+          format: int64
+          description: |
+            Straight-line ETA to `remaining == 0` at `callsPerHour`. Zero
+            when no burn is observed (no projection). Never negative.
+        warn:
+          type: boolean
+          description: |
+            True when the resource is inside the alert trip-wire:
+            `remaining` under 10% of `limit`, or
+            `projectedExhaustionSeconds` under 600. The SPA renders a loud
+            banner whenever any resource is warning so exhaustion is
+            visible before a 403 lands.
 
     RateLimitEntry:
       type: object

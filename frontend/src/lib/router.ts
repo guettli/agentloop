@@ -7,6 +7,7 @@ import { writable } from "svelte/store";
 
 export type Route =
   | { name: "dashboard" }
+  | { name: "forge-api" }
   | { name: "loop"; loop: string }
   | { name: "loop-tokens"; loop: string }
   | { name: "stats-runs" }
@@ -15,6 +16,9 @@ export type Route =
 
 function parse(pathname: string): Route {
   const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  if (parts[0] === "forge-api") {
+    return { name: "forge-api" };
+  }
   if (parts[0] === "stats" && parts[1] === "runs") {
     return { name: "stats-runs" };
   }
@@ -58,6 +62,7 @@ export function navigate(to: string) {
 
 export const links = {
   dashboard: () => "/",
+  forgeAPI: () => "/forge-api",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   statsRuns: () => "/stats/runs",

@@ -307,6 +307,7 @@ func (s *Server) routes() {
 		fileServer := http.FileServerFS(s.cfg.SPA)
 		s.mux.HandleFunc("GET /{$}", s.handleSPAIndex)
 		s.mux.Handle("GET /assets/", fileServer)
+		s.mux.HandleFunc("GET /forge-api", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}/tokens", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /stats/runs", s.handleSPAIndex)
