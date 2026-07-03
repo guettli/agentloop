@@ -12,6 +12,7 @@ export type Route =
   | { name: "loop-tokens"; loop: string }
   | { name: "stats-runs" }
   | { name: "issue"; loop: string; number: number }
+  | { name: "plan-diff"; loop: string; number: number }
   | { name: "run"; loop: string; number: number; run: string };
 
 function parse(pathname: string): Route {
@@ -31,6 +32,9 @@ function parse(pathname: string): Route {
   if (parts[0] === "issues" && parts[1] && parts[2]) {
     const n = Number(parts[2]);
     if (Number.isFinite(n)) {
+      if (parts[3] === "plan-diff") {
+        return { name: "plan-diff", loop: parts[1], number: n };
+      }
       if (parts[3] === "runs" && parts[4]) {
         return { name: "run", loop: parts[1], number: n, run: parts[4] };
       }
@@ -67,6 +71,7 @@ export const links = {
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   statsRuns: () => "/stats/runs",
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
+  planDiff: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/plan-diff`,
   run: (loop: string, n: number, run: string) =>
     `/issues/${encodeURIComponent(loop)}/${n}/runs/${encodeURIComponent(run)}`,
 };

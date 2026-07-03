@@ -113,9 +113,20 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	if err != nil {
 		return fmt.Errorf("get issue for body update: %w", err)
 	}
+	prev := extractManagedSection(fresh.Body, planSectionMarker(p.Name))
 	body := prependManagedSection(fresh.Body, planSectionMarker(p.Name), ensureTrailingNewline(text))
 	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, body); err != nil {
 		return err
+	}
+	// Persist the immediately-prior plan so the Web UI plan-diff page can
+	// render a before/after view (issue #593). Skip the first-ever plan
+	// (no previous revision) and re-emitted plans that did not actually
+	// change (nothing to diff). Best-effort: a meta write failure must not
+	// fail the plan update itself — the body is already written.
+	if prev != "" && strings.TrimSpace(prev) != strings.TrimSpace(text) {
+		if err := r.store(issue.Number).Set(planPrevBodyKey, prev); err != nil {
+			log.Printf("issue %d: persist %s: %v", issue.Number, planPrevBodyKey, err)
+		}
 	}
 	// Best-effort: a failure to post the feedback-addressed comment must not
 	// fail the plan update itself — the plan body is already written.

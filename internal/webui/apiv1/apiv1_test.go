@@ -44,6 +44,8 @@ func (stubServer) GetRunCostStats(http.ResponseWriter, *http.Request, apiv1.GetR
 }
 func (stubServer) GetIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) GetPlanDiff(http.ResponseWriter, *http.Request, string, int32) {
+}
 func (stubServer) ListIssueRuns(http.ResponseWriter, *http.Request, string, int32, apiv1.ListIssueRunsParams) {
 }
 func (stubServer) GetRun(http.ResponseWriter, *http.Request, string, int32, string) {

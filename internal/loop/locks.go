@@ -168,6 +168,16 @@ const pendingPlanFeedbackKey = "pending-plan-feedback"
 // publishPlanPR after the comment is posted (or skipped). Issue #516.
 const pendingPlanPrevKey = "pending-plan-prev"
 
+// planPrevBodyKey is the per-issue meta key holding the plan-block text
+// from the revision immediately before the current one, so the Web UI's
+// plan-diff page can render a before/after view long after the transient
+// pendingPlanPrevKey has been cleared. Written by publishPlanPR just
+// before a distinct new plan replaces the previous one; overwritten (not
+// appended) on the next revision — only the immediately-prior version is
+// kept. Intentionally NOT reset by cleanup so the diff survives label
+// transitions. Issue #593.
+const planPrevBodyKey = "plan-prev-body"
+
 // codePRNumberKey is the per-issue meta key storing the code PR's number.
 // Code PRs are opened by the agent and discovered by FindPRByBranchPrefix.
 // The loop persists the number here so the Web UI can link to the PR
