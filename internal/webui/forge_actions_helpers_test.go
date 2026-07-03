@@ -12,6 +12,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/forgeauth"
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -136,6 +137,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		Origins:       []string{"http://localhost"},
 		Data:          NewData(loopDir, dataDir),
 		Store:         store.New(storeDir),
+		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,
 		ForgeVerifier: fv,
 		NewForgeClient: func(_ context.Context, _, token string) (ForgeActor, error) {

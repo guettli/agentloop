@@ -6,16 +6,18 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 func newSPAServer(t *testing.T, spaFS *fstest.MapFS) *Server {
 	t.Helper()
 	cfg := Config{
-		RPID:    "localhost",
-		Origins: []string{"http://localhost"},
-		Data:    NewData(t.TempDir(), t.TempDir()),
-		Store:   store.New(t.TempDir()),
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(t.TempDir(), t.TempDir()),
+		Store:     store.New(t.TempDir()),
+		OTelStore: otelstore.NewMemoryStore(),
 	}
 	if spaFS != nil {
 		cfg.SPA = spaFS

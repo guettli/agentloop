@@ -103,18 +103,22 @@ func TestWaitForLoopDirPopulatedTimesOut(t *testing.T) {
 	}
 }
 
-// TestOpenOTelStoreDisabledWithoutDSN pins the env-var behaviour for the CI
-// viewer backend. With CLICKHOUSE_DSN unset the helper returns (nil, nil) —
-// the viewer routes then 404 because the daemon never wires them up.
-// A non-empty DSN is exercised end-to-end in
-// otelstore.TestClickHouseStoreReadsContribSchema (CLICKHOUSE_TEST_DSN gated).
-func TestOpenOTelStoreDisabledWithoutDSN(t *testing.T) {
+// TestOpenOTelStoreRequiresDSN pins the env-var behaviour for the CI viewer
+// backend. Issue #646 removed the "empty DSN silently disables the viewer"
+// fallback: agentloop now depends on the otelhouse ClickHouse infra, so an
+// unset CLICKHOUSE_DSN must be a hard startup failure. A non-empty DSN is
+// exercised end-to-end in otelstore.TestClickHouseStoreReadsContribSchema
+// (CLICKHOUSE_TEST_DSN gated).
+func TestOpenOTelStoreRequiresDSN(t *testing.T) {
 	s, err := openOTelStore(context.Background(), "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err == nil {
+		t.Fatal("want error when CLICKHOUSE_DSN is empty, got nil")
 	}
 	if s != nil {
-		t.Errorf("want nil store when CLICKHOUSE_DSN is empty, got %v", s)
+		t.Errorf("want nil store on error, got %v", s)
+	}
+	if !strings.Contains(err.Error(), "CLICKHOUSE_DSN") {
+		t.Errorf("error message should mention CLICKHOUSE_DSN, got %q", err.Error())
 	}
 }
 

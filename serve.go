@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -68,6 +69,15 @@ func newServeCmd() *cobra.Command {
 				originList = []string{"http://" + addr}
 			}
 
+			// CI viewer backend. `serve` renders the same /ci/... routes as
+			// the daemon, so it too depends on the otelhouse ClickHouse infra
+			// (issue #646: no fallback). CLICKHOUSE_DSN is mandatory.
+			otelStore, err := openOTelStore(cmd.Context(), os.Getenv("CLICKHOUSE_DSN"))
+			if err != nil {
+				return err
+			}
+			defer func() { _ = otelStore.Close() }()
+
 			// `serve` does not run any ticks, so the registry stays empty —
 			// but wiring it lets /metrics still serve build_info and a
 			// well-formed (empty) body so a scraper does not 503 on a
@@ -79,6 +89,7 @@ func newServeCmd() *cobra.Command {
 				Data:          webui.NewData(loopDir, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				Metrics:       metrics.NewRegistry(),
+				OTelStore:     otelStore,
 				SPA:           resolveSPA("serve"),
 			})
 			if err != nil {
