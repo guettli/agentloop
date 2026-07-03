@@ -17,6 +17,7 @@ export type IssueDetail = Schemas["IssueDetail"];
 export type RunView = Schemas["RunView"];
 export type RunDetail = Schemas["RunDetail"];
 export type RunResult = Schemas["RunResult"];
+export type StartFailureView = Schemas["StartFailureView"];
 export type Transcript = Schemas["Transcript"];
 export type TranscriptEntry = Schemas["TranscriptEntry"];
 export type TimelineSegment = Schemas["TimelineSegment"];
@@ -128,7 +129,12 @@ export const api = {
   // runFileURL builds the raw-file download URL. The endpoint streams the file
   // as application/octet-stream, so callers surface it as an <a href download>
   // anchor rather than fetching the bytes into memory.
-  runFileURL: (loop: string, n: number, run: string, file: "output.json" | "prompt.txt" | "stderr.log") =>
+  runFileURL: (
+    loop: string,
+    n: number,
+    run: string,
+    file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json",
+  ) =>
     `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/runs/${encodeURIComponent(run)}/files/${file}`,
   getLoopTokens: (loop: string, opts?: { days?: number }) => {
     const params = new URLSearchParams();
