@@ -304,6 +304,26 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 	})
 }
 
+// GetPlanDiff returns the current plan-block plus the immediately-prior
+// revision so the Web UI can render a before/after view (issue #593). 404 when
+// the issue meta dir is missing or when the body carries no plan block yet —
+// there is nothing to diff in either case.
+func (h *apiHandler) GetPlanDiff(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber) {
+	diff, err := h.s.cfg.Data.PlanDiff(loop, int(number))
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no plan recorded for issue %d in loop %q", number, loop))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, apiv1.PlanDiff{
+		Prev:    diff.Prev,
+		Current: diff.Current,
+	})
+}
+
 // ListIssueRuns pages through one issue's runs newest-first.
 func (h *apiHandler) ListIssueRuns(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, params apiv1.ListIssueRunsParams) {
 	offset := 0

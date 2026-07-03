@@ -155,6 +155,7 @@
     <a href={iv.issueURL} target="_blank" rel="noreferrer">Open issue ↗</a>
     {#if iv.planPRURL}<a href={iv.planPRURL} target="_blank" rel="noreferrer">Plan PR #{iv.planPRNumber} ↗</a>{/if}
     {#if iv.codePRURL}<a href={iv.codePRURL} target="_blank" rel="noreferrer">Code PR #{iv.codePRNumber} ↗</a>{/if}
+    <a href={links.planDiff(loop, number)}>Plan diff</a>
   </div>
 
   {#if !forgeConnected()}

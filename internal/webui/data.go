@@ -23,6 +23,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/meta"
 )
 
@@ -1278,6 +1279,68 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 		return nil, err
 	}
 	return &IssueDetail{IssueView: base, Runs: runs, TotalRuns: total, Timeline: timeline}, nil
+}
+
+// PlanDiffView is the before/after snapshot of an issue's plan-block. Current
+// is the plan text currently sitting in the issue body's managed section;
+// Prev is the immediately-prior revision, or empty when no earlier revision
+// has been recorded (first-ever plan, or the meta store was cleared). See
+// planPrevBodyKey / publishPlanPR for the write side (issue #593).
+type PlanDiffView struct {
+	Prev    string
+	Current string
+}
+
+// PlanDiff returns the current plan-block and the immediately-prior revision
+// so the Web UI can render a before/after view. The current plan is extracted
+// from the issue body's `<!-- agentloop:<prompt> -->` managed section; the
+// previous plan is read from planPrevBodyKey. Returns fs.ErrNotExist when the
+// meta dir is absent (unknown issue) or when the issue body carries no plan
+// block yet — a plan-diff page for such an issue would have nothing to
+// render, so the API surfaces a plain 404.
+func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
+	if _, err := d.FindLoop(loopName); err != nil {
+		return PlanDiffView{}, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return PlanDiffView{}, fs.ErrNotExist
+		}
+		return PlanDiffView{}, err
+	}
+	store := meta.New(metaDir)
+	prompt, _, err := store.Get("prompt")
+	if err != nil {
+		return PlanDiffView{}, err
+	}
+	prompt = strings.TrimSpace(prompt)
+	body := ""
+	if d.IssueMirror != nil {
+		if _, b, _, ok := d.IssueMirror(loopName, number); ok {
+			body = b
+		}
+	}
+	// The plan section is keyed on the prompt name that produced it. We do
+	// not know which prompt owns the block up front — some loops have more
+	// than one — so if the prompt meta key is set we look for that section
+	// first, otherwise (and as a fallback) we probe the well-known "plan"
+	// name that ships in the default loop config.
+	current := ""
+	if prompt != "" {
+		current = loop.ExtractManagedSection(body, loop.PlanSectionMarker(prompt))
+	}
+	if current == "" {
+		current = loop.ExtractManagedSection(body, loop.PlanSectionMarker("plan"))
+	}
+	if current == "" {
+		return PlanDiffView{}, fs.ErrNotExist
+	}
+	prev, _, err := store.Get(loop.PlanPrevBodyKey)
+	if err != nil {
+		return PlanDiffView{}, err
+	}
+	return PlanDiffView{Prev: prev, Current: current}, nil
 }
 
 // IssueRuns returns the slice of runs starting at offset (newest-first),
