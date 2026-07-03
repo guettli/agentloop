@@ -91,6 +91,17 @@ func (c *Client) githubRepoPush(ctx context.Context) (bool, error) {
 	return v.Permissions.Push || v.Permissions.Admin, nil
 }
 
+// AuthenticatedLogin exposes the token identity to callers outside this
+// package. Non-GitHub backends return ("", nil) — the daemon's
+// self-authored-issues suppression then falls through to the normal
+// reconcile, which is the safe direction (issue #630).
+func (c *Client) AuthenticatedLogin(ctx context.Context) (string, error) {
+	if c.forgeType != forges.GitHub {
+		return "", nil
+	}
+	return c.githubAuthenticatedLogin(ctx)
+}
+
 // githubAuthenticatedLogin reads GET /user.login so the access error names the
 // actual bot account. A failure is non-fatal: the caller falls back to a
 // generic identifier so the loop never blocks on the lookup itself.
