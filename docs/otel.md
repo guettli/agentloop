@@ -117,7 +117,18 @@ scrape the daemon's `/metrics` endpoint into the OTel Collector (a
 (`agentloop_forge_api_requests_total`,
 `agentloop_forge_api_ratelimit_remaining`) then land in ClickHouse's
 `otel_metrics_sum`/`otel_metrics_gauge` tables the same way any other
-meter would.
+meter would. The receiver is committed as part of
+[`contrib/otel-collector/config.yaml`](../contrib/otel-collector/config.yaml);
+point `AGENTLOOP_METRICS_ENDPOINT` at the daemon's `host:port` (default:
+`agentloop:8080`).
+
+The Web UI's `/forge-api` page then adds a **"Historical usage (ClickHouse)"**
+panel underneath the live budget: pick a window (1h / 24h / 7d / 30d) and a
+group-by (`op`, `route`, `repo` or `loop`) and the panel ranks the top-N
+callers over that window (issue #645). The endpoint is
+`GET /api/v1/forge-api/usage`; it returns `503` with
+`code: "clickhouse-not-configured"` when the daemon has no `CLICKHOUSE_DSN`
+so the SPA can render a clean "not configured" state.
 
 ## Viewing runs
 

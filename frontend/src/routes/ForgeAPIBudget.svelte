@@ -2,14 +2,36 @@
   // GitHub API-budget dashboard (issue #632). Renders the daemon's live view
   // of the forge HTTP call rate + rate-limit headroom + linear projection so
   // an operator sees exhaustion coming before a 403 lands.
+  //
+  // The historical panel (issue #645) sits alongside the live view and reads
+  // from ClickHouse via /api/v1/forge-api/usage, so the ranking survives a
+  // daemon restart and stretches across days instead of the 90-minute
+  // in-memory window.
   import { onMount, onDestroy } from "svelte";
-  import { api, type ForgeAPIBudgetView } from "../lib/api/client";
+  import {
+    api,
+    ApiError,
+    type ForgeAPIBudgetView,
+    type ForgeAPIUsageView,
+    type ForgeAPIUsageWindow,
+    type ForgeAPIUsageGroupBy,
+  } from "../lib/api/client";
   import { links } from "../lib/router";
 
   let view = $state<ForgeAPIBudgetView | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
   let refreshHandle: number | null = null;
+
+  // ClickHouse-backed historical panel state (issue #645). Kept separate from
+  // the live-budget state so a ClickHouse outage doesn't blank the live
+  // dashboard.
+  let usageView = $state<ForgeAPIUsageView | null>(null);
+  let usageError = $state<string | null>(null);
+  let usageUnavailable = $state(false);
+  let usageLoading = $state(true);
+  let usageWindow = $state<ForgeAPIUsageWindow>("24h");
+  let usageGroupBy = $state<ForgeAPIUsageGroupBy>("op");
 
   async function load() {
     try {
@@ -22,8 +44,33 @@
     }
   }
 
+  async function loadUsage() {
+    usageLoading = true;
+    try {
+      usageView = await api.getForgeAPIUsage({
+        window: usageWindow,
+        groupBy: usageGroupBy,
+      });
+      usageError = null;
+      usageUnavailable = false;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 503) {
+        // Daemon has no ClickHouse wired up — surface a clean "not
+        // configured" state instead of a scary error.
+        usageUnavailable = true;
+        usageError = null;
+        usageView = null;
+      } else {
+        usageError = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      usageLoading = false;
+    }
+  }
+
   onMount(() => {
     load();
+    loadUsage();
     // Poll every 15s so the projection stays fresh without hammering the
     // registry. The daemon serves this off in-memory counters, so a short
     // interval is cheap; a live SSE hook is possible later but a
@@ -33,6 +80,16 @@
 
   onDestroy(() => {
     if (refreshHandle != null) window.clearInterval(refreshHandle);
+  });
+
+  // Reload the ClickHouse panel whenever the operator picks a new window or
+  // group-by. The effect runs on mount too, so it doubles as the initial fetch
+  // — but we also call loadUsage from onMount so the panel is not blank while
+  // the first effect run is scheduled.
+  $effect(() => {
+    void usageWindow;
+    void usageGroupBy;
+    loadUsage();
   });
 
   function fmtCalls(n: number): string {
@@ -206,6 +263,71 @@
   </div>
 {/if}
 
+<div class="card">
+  <h3>Historical usage (ClickHouse)</h3>
+  <p class="muted">
+    Ranked forge API callers over a configurable window, computed from the
+    counter samples the OTel Collector's Prometheus receiver scrapes from
+    <code>/metrics</code> and writes to ClickHouse. Unlike the live panels
+    above, this ranking survives daemon restarts and reaches back days
+    (issue #645).
+  </p>
+
+  <div class="usage-controls">
+    <label>
+      Window
+      <select bind:value={usageWindow}>
+        <option value="1h">Last 1h</option>
+        <option value="24h">Last 24h</option>
+        <option value="7d">Last 7d</option>
+        <option value="30d">Last 30d</option>
+      </select>
+    </label>
+    <label>
+      Group by
+      <select bind:value={usageGroupBy}>
+        <option value="op">Op (agentloop function)</option>
+        <option value="route">Route (endpoint template)</option>
+        <option value="repo">Repo</option>
+        <option value="loop">Loop</option>
+      </select>
+    </label>
+  </div>
+
+  {#if usageUnavailable}
+    <p class="muted">
+      ClickHouse is not configured on this daemon (or the OTel Collector's
+      Prometheus scrape is not wired up). See
+      <code>docs/otel.md</code> for the pipeline.
+    </p>
+  {:else if usageError}
+    <p class="error">{usageError}</p>
+  {:else if usageLoading && !usageView}
+    <p class="muted">Loading…</p>
+  {:else if usageView}
+    {#if usageView.rows.length === 0}
+      <p class="muted">No calls recorded in the selected window.</p>
+    {:else}
+      <table>
+        <thead>
+          <tr>
+            <th>{usageView.groupBy === "op" ? "Op" : usageView.groupBy === "route" ? "Route" : usageView.groupBy === "repo" ? "Repo" : "Loop"}</th>
+            <th>Calls in last {usageView.window}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each usageView.rows as row, i (i)}
+            <tr>
+              <td class="mono">{row.key || "(unattributed)"}</td>
+              <td>{fmtCalls(row.calls)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+  {/if}
+</div>
+
 <style>
   .totals {
     display: flex;
@@ -260,5 +382,19 @@
   td.mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.9em;
+  }
+  .usage-controls {
+    display: flex;
+    gap: 1rem;
+    align-items: center;
+    flex-wrap: wrap;
+    margin: 0.5rem 0 1rem;
+  }
+  .usage-controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.9em;
+    color: var(--muted, #555);
   }
 </style>
