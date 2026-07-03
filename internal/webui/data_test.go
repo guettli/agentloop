@@ -894,3 +894,171 @@ func TestReadIssueSurfacesBlocked(t *testing.T) {
 		t.Errorf("BlockedUntil = %v, want %v", iv.BlockedUntil, now.Add(10*time.Minute))
 	}
 }
+
+// TestRunSurfacesStartFailure asserts that a run directory carrying a
+// start-failure.json sidecar plus a captured stderr feeds a Failure-reason
+// view + stderr tail through Data.Run — the Web UI's diagnostic surface for
+// runs that never produced output (issue #602). The stderr tail is asserted
+// twice: once short (no truncation) and once past the cap so StderrTruncated
+// flips to true and only the trailing bytes survive.
+func TestRunSurfacesStartFailure(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	runDir, err := store.CreateRun(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfBody := `{"endTime":"` + now.UTC().Format(time.RFC3339Nano) +
+		`","reason":"ImagePullBackOff","message":"Back-off pulling image","agentStarted":false,"timeout":false,"kind":"infra"}`
+	if err := os.WriteFile(filepath.Join(runDir, "start-failure.json"), []byte(sfBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderrShort := "boom: worker aborted\nline2\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderrShort), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runName := runDirName(now)
+	d := NewData(loopDir, dataDir)
+	rd, err := d.Run("demo", 7, runName)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rd.StartFailure == nil {
+		t.Fatal("StartFailure = nil, want populated")
+	}
+	if got := rd.StartFailure.Reason; got != "ImagePullBackOff" {
+		t.Errorf("StartFailure.Reason = %q, want ImagePullBackOff", got)
+	}
+	if got := rd.StartFailure.Kind; got != "infra" {
+		t.Errorf("StartFailure.Kind = %q, want infra", got)
+	}
+	if rd.StartFailure.AgentStarted {
+		t.Error("StartFailure.AgentStarted = true, want false")
+	}
+	if !rd.HasStderr {
+		t.Error("HasStderr = false, want true (stderr on disk)")
+	}
+	if rd.StderrTail != stderrShort {
+		t.Errorf("StderrTail = %q, want %q", rd.StderrTail, stderrShort)
+	}
+	if rd.StderrTruncated {
+		t.Error("StderrTruncated = true, want false for a short stderr")
+	}
+
+	// Overwrite stderr with a payload larger than the cap and re-read to
+	// exercise the truncation branch.
+	big := strings.Repeat("A", runFailureTailBytes+512)
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rd, err = d.Run("demo", 7, runName)
+	if err != nil {
+		t.Fatalf("Run (large stderr): %v", err)
+	}
+	if !rd.StderrTruncated {
+		t.Error("StderrTruncated = false, want true when stderr exceeds the cap")
+	}
+	if got := len(rd.StderrTail); got != runFailureTailBytes {
+		t.Errorf("len(StderrTail) = %d, want %d", got, runFailureTailBytes)
+	}
+}
+
+// TestRunAbsentStartFailure asserts that a run directory with no
+// start-failure.json (the healthy case) leaves RunDetail.StartFailure nil
+// and does not fabricate a stderr tail from an empty file.
+func TestRunAbsentStartFailure(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 8, issueFixture{
+		prompt:    "plan",
+		runStart:  now,
+		runOutput: stopReasonResult("end_turn"),
+	})
+
+	d := NewData(loopDir, dataDir)
+	rd, err := d.Run("demo", 8, runDirName(now))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rd.StartFailure != nil {
+		t.Errorf("StartFailure = %+v, want nil", rd.StartFailure)
+	}
+	if rd.StderrTail != "" || rd.StderrTruncated {
+		t.Errorf("StderrTail=%q Truncated=%v, want empty/false", rd.StderrTail, rd.StderrTruncated)
+	}
+}
+
+// TestRunFileAllowsStartFailure asserts start-failure.json passes the
+// RunFile allow-list so the SPA can offer a raw download link alongside
+// prompt/output/stderr (issue #602).
+func TestRunFileAllowsStartFailure(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "9"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	runDir, err := store.CreateRun(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"reason":"OOMKilled"}`
+	if err := os.WriteFile(filepath.Join(runDir, "start-failure.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	got, err := d.RunFile("demo", 9, runDirName(now), "start-failure.json")
+	if err != nil {
+		t.Fatalf("RunFile(start-failure.json): %v", err)
+	}
+	if string(got) != body {
+		t.Errorf("RunFile body = %q, want %q", got, body)
+	}
+}

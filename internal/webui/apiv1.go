@@ -702,17 +702,30 @@ func toAPITimelineEvent(e TimelineEvent) apiv1.TimelineEvent {
 }
 
 func toAPIRunDetail(d *RunDetail) apiv1.RunDetail {
-	return apiv1.RunDetail{
-		LoopName:   d.LoopName,
-		IssueNum:   int32(d.IssueNum),
-		Name:       d.Name,
-		Start:      d.Start,
-		Result:     toAPIRunResult(d.Result),
-		Transcript: toAPITranscript(d.Transcript),
-		HasOutput:  d.HasOutput,
-		HasPrompt:  d.HasPrompt,
-		HasStderr:  d.HasStderr,
+	rd := apiv1.RunDetail{
+		LoopName:        d.LoopName,
+		IssueNum:        int32(d.IssueNum),
+		Name:            d.Name,
+		Start:           d.Start,
+		Result:          toAPIRunResult(d.Result),
+		Transcript:      toAPITranscript(d.Transcript),
+		HasOutput:       d.HasOutput,
+		HasPrompt:       d.HasPrompt,
+		HasStderr:       d.HasStderr,
+		StderrTail:      d.StderrTail,
+		StderrTruncated: d.StderrTruncated,
 	}
+	if d.StartFailure != nil {
+		rd.StartFailure = &apiv1.StartFailureView{
+			EndTime:      d.StartFailure.EndTime,
+			Reason:       d.StartFailure.Reason,
+			Message:      d.StartFailure.Message,
+			AgentStarted: d.StartFailure.AgentStarted,
+			Timeout:      d.StartFailure.Timeout,
+			Kind:         d.StartFailure.Kind,
+		}
+	}
+	return rd
 }
 
 func toAPITranscript(t agent.Transcript) apiv1.Transcript {

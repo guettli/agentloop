@@ -49,6 +49,12 @@ const DefaultIssuePageSize = 50
 // of NNNN.meta directories.
 const MaxIssuePageSize = 200
 
+// runFailureTailBytes caps how many trailing bytes of stderr the per-run
+// endpoint inlines into the response. A failed run posts its stderr to the
+// UI so operators can diagnose an infra failure without a raw-file download
+// (issue #602); the cap keeps a runaway log from ballooning the API body.
+const runFailureTailBytes = 16 * 1024
+
 // DefaultTokenStatsDays is the default look-back window for the per-loop token
 // overview (issue #525). The timeline is zero-filled to this many UTC days so
 // the chart always renders a full strip even on quiet loops.
@@ -215,6 +221,31 @@ type RunDetail struct {
 	HasOutput  bool
 	HasPrompt  bool
 	HasStderr  bool
+	// StartFailure is the persisted classification for runs that never
+	// produced a usable result (Pod-level failure, mid-flight timeout,
+	// leader-side setup abort). Nil when start-failure.json is absent —
+	// i.e. the run either succeeded, or failed inside the agent proper.
+	// See internal/loop/summary.go writeStartFailure (issue #602).
+	StartFailure *StartFailureView
+	// StderrTail is the last runFailureTailBytes of runDir/stderr, so the
+	// per-run page can render captured worker stderr inline without a
+	// separate download step. Empty when the file is absent or empty.
+	StderrTail string
+	// StderrTruncated is true when the on-disk stderr is longer than
+	// runFailureTailBytes and StderrTail therefore represents only the
+	// trailing chunk. Callers surface a "truncated" note in the UI.
+	StderrTruncated bool
+}
+
+// StartFailureView mirrors internal/loop.startFailure, decoded for the API
+// boundary. Nil-valued when the run did not fail before producing output.
+type StartFailureView struct {
+	EndTime      time.Time
+	Reason       string
+	Message      string
+	AgentStarted bool
+	Timeout      bool
+	Kind         string
 }
 
 // GlobalLockView is the state of the global agentloop.lock file.
@@ -1485,15 +1516,69 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	rd.HasOutput = fileExists(filepath.Join(runDir, agent.OutputFile))
 	rd.HasPrompt = fileExists(filepath.Join(runDir, agent.PromptFile))
 	rd.HasStderr = fileExists(filepath.Join(runDir, agent.StderrFile))
+	if sf, ok := readStartFailure(runDir); ok {
+		rd.StartFailure = sf
+	}
+	if tail, truncated, ok := readTail(filepath.Join(runDir, agent.StderrFile), runFailureTailBytes); ok {
+		rd.StderrTail = tail
+		rd.StderrTruncated = truncated
+	}
 	return rd, nil
+}
+
+// readStartFailure loads runDir/start-failure.json into a StartFailureView.
+// The second return value is false when the file is absent or unreadable so
+// callers can leave the field nil.
+func readStartFailure(runDir string) (*StartFailureView, bool) {
+	data, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	if err != nil {
+		return nil, false
+	}
+	var sf struct {
+		EndTime      time.Time `json:"endTime"`
+		Reason       string    `json:"reason"`
+		Message      string    `json:"message"`
+		AgentStarted bool      `json:"agentStarted"`
+		Timeout      bool      `json:"timeout"`
+		Kind         string    `json:"kind,omitempty"`
+	}
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return nil, false
+	}
+	return &StartFailureView{
+		EndTime:      sf.EndTime,
+		Reason:       sf.Reason,
+		Message:      sf.Message,
+		AgentStarted: sf.AgentStarted,
+		Timeout:      sf.Timeout,
+		Kind:         sf.Kind,
+	}, true
+}
+
+// readTail returns the last max bytes of path, whether it was truncated (i.e.
+// the file was longer than max) and whether the read succeeded at all. When
+// the file is missing or empty the third return is false so callers do not
+// stamp an empty tail into the response.
+func readTail(path string, max int) (string, bool, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return "", false, false
+	}
+	truncated := false
+	if len(data) > max {
+		data = data[len(data)-max:]
+		truncated = true
+	}
+	return string(data), truncated, true
 }
 
 // rawFileAllowList is the explicit set of files the raw endpoint will serve.
 // Anything else (lock files, future per-run artifacts) is a 404 by default.
 var rawFileAllowList = map[string]bool{
-	agent.OutputFile: true,
-	agent.PromptFile: true,
-	agent.StderrFile: true,
+	agent.OutputFile:     true,
+	agent.PromptFile:     true,
+	agent.StderrFile:     true,
+	"start-failure.json": true,
 }
 
 // RunFile reads one whitelisted file from a run directory. file is matched

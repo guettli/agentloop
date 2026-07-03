@@ -132,7 +132,8 @@ export interface paths {
         /**
          * Download one whitelisted raw file from a run.
          * @description `file` is matched against an exact allow-list (`output.json`,
-         *     `prompt.txt`, `stderr.log`). Anything else returns 404.
+         *     `prompt.txt`, `stderr.log`, `start-failure.json`). Anything else
+         *     returns 404.
          */
         get: operations["getRunFile"];
         put?: never;
@@ -789,6 +790,55 @@ export interface components {
             hasOutput: boolean;
             hasPrompt: boolean;
             hasStderr: boolean;
+            startFailure?: components["schemas"]["StartFailureView"];
+            /**
+             * @description Trailing chunk (last 16 KiB) of the worker's captured stderr,
+             *     inlined so the per-run page can render it without a separate
+             *     file download. Empty when no stderr was captured.
+             */
+            stderrTail: string;
+            /**
+             * @description True when the on-disk stderr was longer than the tail cap; the
+             *     UI shows a "showing last 16 KiB" note in that case.
+             */
+            stderrTruncated: boolean;
+        };
+        /**
+         * @description Persisted classification for a run that never produced a usable
+         *     result. Loaded from `start-failure.json` in the run directory.
+         *     Populated for infrastructure failures (Pod ImagePullBackOff,
+         *     FailedMount, Evicted, Unschedulable, OOMKilled, exit-code failures)
+         *     and for mid-flight Job DeadlineExceeded timeouts. Absent when the
+         *     run either succeeded or failed inside the agent proper.
+         */
+        StartFailureView: {
+            /** Format: date-time */
+            endTime: string;
+            /**
+             * @description Short token (e.g. `ImagePullBackOff`, `FailedMount`,
+             *     `DeadlineExceeded`, `no-result`, `classifier-error`).
+             */
+            reason: string;
+            /** @description Human-readable diagnostic message. */
+            message: string;
+            /**
+             * @description True when the worker container reached Running or Terminated
+             *     at any point. `false` means the agent never ran — an infra
+             *     start-failure, retried against the infra budget.
+             */
+            agentStarted: boolean;
+            /**
+             * @description True when the worker was killed mid-run by the Job's
+             *     `activeDeadlineSeconds` (SIGTERM); the loop runner resumes the
+             *     same acpx session against its own timeout budget.
+             */
+            timeout: boolean;
+            /**
+             * @description One of `infra`, `timeout`, `unknown` — the loop routing bucket
+             *     that produced this sidecar. `unknown` covers the "no output
+             *     was produced and the classifier had no signal" fallback.
+             */
+            kind: string;
         };
         /** @description Full ordered timeline of one run's `output.json`. */
         Transcript: {
@@ -1639,7 +1689,7 @@ export interface operations {
                 /** @description Run directory basename (e.g. `run-20260607T180755.163788196Z`). */
                 run: components["parameters"]["RunName"];
                 /** @description Allow-listed filename. */
-                file: "output.json" | "prompt.txt" | "stderr.log";
+                file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json";
             };
             cookie?: never;
         };
