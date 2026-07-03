@@ -172,6 +172,7 @@ func (c *countingTracker) ListIssueLabelEvents(context.Context, int) ([]LabelEve
 	return nil, ErrLabelTimingUnsupported
 }
 func (c *countingTracker) BranchHeadSHA(context.Context, string) (string, error) { return "", nil }
+func (c *countingTracker) AuthenticatedLogin(context.Context) (string, error)    { return "", nil }
 func (c *countingTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*PRStatus, error) {
 	atomic.AddInt32(&c.batchPRStatusCalls, 1)
 	if c.batchPRStatusErr != nil {

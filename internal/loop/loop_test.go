@@ -670,6 +670,8 @@ func (f *fakeTracker) BranchHeadSHA(_ context.Context, branch string) (string, e
 	return f.branchHeadSHA[branch], nil
 }
 
+func (f *fakeTracker) AuthenticatedLogin(_ context.Context) (string, error) { return "", nil }
+
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
 	n := f.nextIssueNumber
 	f.nextIssueNumber++

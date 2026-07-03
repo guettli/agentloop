@@ -77,6 +77,70 @@ func TestResourceKeysGitLab(t *testing.T) {
 	}
 }
 
+// TestSenderLogin covers the helper the daemon uses to detect deliveries
+// authored by the loop's own bot account so the reconcile-refetch of a change
+// the write-path already applied to the mirror can be skipped (#630). Return
+// "" for irrelevant / empty / malformed / sender-less payloads so the caller
+// always falls through to the normal reconcile on any doubt.
+func TestSenderLogin(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   Event
+		body string
+		want string
+	}{
+		{
+			name: "github issues carries sender.login",
+			ev:   evt(GitHub, "issues"),
+			body: `{"action":"labeled","issue":{"number":1},"sender":{"login":"guettlibot"}}`,
+			want: "guettlibot",
+		},
+		{
+			name: "gitea shares the github envelope shape",
+			ev:   evt(Gitea, "issues"),
+			body: `{"action":"labeled","issue":{"number":9},"sender":{"login":"agentloopbot"}}`,
+			want: "agentloopbot",
+		},
+		{
+			name: "gitlab uses user.username",
+			ev:   evt(GitLab, "issue"),
+			body: `{"object_attributes":{"iid":12,"action":"update"},"user":{"username":"gl-bot"}}`,
+			want: "gl-bot",
+		},
+		{
+			name: "missing sender",
+			ev:   evt(GitHub, "issues"),
+			body: `{"action":"labeled","issue":{"number":1}}`,
+			want: "",
+		},
+		{
+			name: "empty body",
+			ev:   evt(GitHub, "issues"),
+			body: ``,
+			want: "",
+		},
+		{
+			name: "malformed body",
+			ev:   evt(GitHub, "issues"),
+			body: `{not-json`,
+			want: "",
+		},
+		{
+			name: "irrelevant event short-circuits",
+			ev:   Event{Provider: GitHub, Name: "push"},
+			body: `{"sender":{"login":"whoever"}}`,
+			want: "",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := SenderLogin(c.ev, []byte(c.body)); got != c.want {
+				t.Fatalf("SenderLogin = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 func TestResourceKeysMalformedAndIrrelevant(t *testing.T) {
 	// Malformed body yields no key and no panic.
 	if got := ResourceKeys(evt(GitHub, "issues"), []byte(`{not json`), nil); got != nil {

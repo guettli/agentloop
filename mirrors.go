@@ -16,6 +16,7 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/redact"
 	"github.com/guettli/agentloop/internal/tracker"
+	"github.com/guettli/agentloop/internal/webhook"
 )
 
 // forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
@@ -59,6 +60,18 @@ type loopMirror struct {
 	issueLabels []string
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
+
+	// authLoginOnce gates the one-off "resolve the loop's authenticated
+	// identity via Tracker.AuthenticatedLogin" so the webhook-driven
+	// MarkDirtyFromWebhook can compare sender.login against it without a
+	// per-delivery /user round-trip (issue #630). Populated asynchronously
+	// on the first trackerFor call from the loop's own PAT — not from
+	// Config.BotUsername, which also gates the unrelated mention-answer
+	// lane and would silently switch it on if a rate-limit fix keyed off
+	// it. The read side takes a snapshot under r.mu and falls through to
+	// the normal reconcile when the value has not resolved yet.
+	authLoginOnce sync.Once
+	authLogin     string
 
 	// webhookOK is true once installWebhookOnce has confirmed delivery is
 	// wired (auto-install succeeded). webhookReason carries a short
@@ -130,6 +143,13 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 	// can't race git-sync populating the loop dir (the bug that left hooks
 	// uninstalled at boot). EnsureWebhook is idempotent.
 	r.installWebhookOnce(ctx, lm, l)
+
+	// Kick off the one-off "who am I?" fetch for the loop's PAT so the
+	// webhook-driven markDirty path can drop reconcile-refetches of changes
+	// the loop itself just made (issue #630). Async because a failed /user
+	// call must not block the tick, and the webhook path safely falls
+	// through until the cached value is populated.
+	r.resolveAuthLoginOnce(lm, l.Name)
 
 	return lm.tr, nil
 }
@@ -230,6 +250,93 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 		return lm.mirror
 	}
 	return nil
+}
+
+// authenticatedLoginFor returns the loop's cached authenticated identity, or
+// "" when the loop has no mirror yet or the async fetch has not resolved. Used
+// by MarkDirtyFromWebhook to decide whether a delivery is self-authored
+// (issue #630). Empty is the safe direction — the caller falls through to the
+// normal reconcile rather than silently skipping a real change.
+func (r *mirrorRegistry) authenticatedLoginFor(name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if lm, ok := r.loops[name]; ok {
+		return lm.authLogin
+	}
+	return ""
+}
+
+// resolveAuthLoginOnce kicks off the one-off "who am I?" fetch for the loop's
+// PAT in a background goroutine. The webhook path reads the cached value
+// under r.mu; while it is empty (first webhook lands before the /user call
+// completes, or the fetch failed) MarkDirtyFromWebhook falls through to the
+// normal reconcile. The goroutine is bounded by r.ctx (daemon lifetime).
+func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
+	if lm == nil || lm.tr == nil {
+		return
+	}
+	lm.authLoginOnce.Do(func() {
+		go func() {
+			login, err := lm.tr.AuthenticatedLogin(r.ctx)
+			if err != nil {
+				log.Printf("daemon: loop %s: fetch authenticated login for self-suppression: %v (falling through to normal reconcile)", loopName, err)
+				return
+			}
+			login = strings.TrimSpace(login)
+			if login == "" {
+				return
+			}
+			r.mu.Lock()
+			lm.authLogin = login
+			r.mu.Unlock()
+			log.Printf("daemon: loop %s authenticated as %s (drops self-authored issues-webhook reconciles, #630)", loopName, login)
+		}()
+	})
+}
+
+// MarkDirtyFromWebhook turns a verified webhook envelope into mirror
+// cache-invalidation hints for loopName: it resolves the affected resource
+// key(s) and marks them dirty so the loop's Reconciler re-fetches. No-op when
+// the loop has no open mirror yet (first tick pending, or passthrough mode).
+//
+// Self-authored `issues` deliveries — where sender.login matches the loop's
+// authenticated identity resolved from its own PAT (Tracker.AuthenticatedLogin) —
+// are dropped instead: the write-through path already applied the mutation to
+// the mirror in place, so a reconcile-refetch would only burn a REST call to
+// re-learn a change the loop itself just made (issue #630). Every other event
+// still marks its key(s) dirty, and the hourly resync corrects any divergence
+// within its window if the suppression ever mistakes an external change for a
+// self-authored one.
+func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event, body []byte) {
+	m := r.mirrorFor(loopName)
+	if m == nil {
+		return
+	}
+	keys := webhook.ResourceKeys(ev, body, m.ResolvePR)
+	if ev.Name == "issues" && len(keys) > 0 {
+		if bot := r.authenticatedLoginFor(loopName); bot != "" {
+			if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
+				log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
+				return
+			}
+		}
+	}
+	for _, key := range keys {
+		if err := m.MarkDirty(key); err != nil {
+			log.Printf("daemon: mark dirty %s for loop %s: %v", key, loopName, err)
+		}
+	}
+}
+
+// joinResourceKeys renders a slice of resource keys as a comma-separated
+// list, so a single log line can name every key a skipped self-authored
+// delivery would have marked dirty.
+func joinResourceKeys(keys []forgemirror.ResourceKey) string {
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k.String()
+	}
+	return strings.Join(parts, ",")
 }
 
 // issueLabelsBody returns the mirrored label set, body and title for an issue,

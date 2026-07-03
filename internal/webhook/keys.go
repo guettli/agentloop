@@ -35,6 +35,32 @@ func ResourceKeys(ev Event, body []byte, resolve PRResolver) []forgemirror.Resou
 	}
 }
 
+// SenderLogin returns the account that authored the delivery — GitHub/Gitea's
+// sender.login or GitLab's user.username. An empty string is returned when the
+// payload does not name the sender, the event is irrelevant, the body is
+// empty, or the body cannot be parsed. Callers use it to detect deliveries the
+// loop itself triggered (issue #630) and skip a redundant reconcile-refetch of
+// state the write-through path already applied to the mirror.
+func SenderLogin(ev Event, body []byte) string {
+	if !ev.Relevant || len(body) == 0 {
+		return ""
+	}
+	switch ev.Provider {
+	case GitLab:
+		var e gitlabEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return ""
+		}
+		return e.User.Username
+	default: // GitHub and Gitea/Forgejo share envelope shapes
+		var e githubEnvelope
+		if err := json.Unmarshal(body, &e); err != nil {
+			return ""
+		}
+		return e.Sender.Login
+	}
+}
+
 // prRef is the small shape GitHub/Gitea use to carry a PR cross-reference on
 // CI envelopes (check_run, check_suite, workflow_run all repeat the same
 // pull_requests[].number list — only the number matters here).
@@ -49,7 +75,13 @@ type githubEnvelope struct {
 	// "labeled" / "closed". IssueOpenedNumber reads this to recognise a
 	// freshly-created issue (#539).
 	Action string `json:"action"`
-	Issue  *struct {
+	// Sender is the account that triggered the delivery. SenderLogin reads
+	// this to let the daemon skip a reconcile-refetch for a change the loop
+	// itself just made (issue #630).
+	Sender struct {
+		Login string `json:"login"`
+	} `json:"sender"`
+	Issue *struct {
 		Number      int       `json:"number"`
 		Title       string    `json:"title"`
 		PullRequest *struct{} `json:"pull_request"` // present iff the issue is a PR
@@ -157,6 +189,12 @@ type gitlabEnvelope struct {
 	Labels []struct {
 		Title string `json:"title"`
 	} `json:"labels"`
+	// User is the actor GitLab reports for the delivery. SenderLogin reads
+	// it to give daemon markDirty the same "authored by the bot itself"
+	// signal GitHub/Gitea carry in sender.login (issue #630).
+	User struct {
+		Username string `json:"username"`
+	} `json:"user"`
 }
 
 func gitlabKeys(name string, body []byte, resolve PRResolver) []forgemirror.ResourceKey {
