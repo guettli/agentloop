@@ -328,6 +328,16 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 		return WaitForCI
 	}
 
+	// A successful run whose transition has already applied a "-done" output
+	// label parks the issue on that label — the next move is the operator's,
+	// not the agent's. classifySegment sees this shape when the run-end event
+	// is timestamped after the label move (the common real-world ordering;
+	// the EventLabelAdded branches below only fire when the -done label
+	// happens to be the later of the two events, e.g. issue #644).
+	if prev.Kind == EventRunEnd && prev.Success && hasDoneLabel(active) {
+		return WaitForDecision
+	}
+
 	// plan-done → code: the operator approves the plan and flips the label.
 	// Captured by checking the "-done" suffix the loop config recommends.
 	if prev.Kind == EventLabelAdded && isPlanDoneLabel(prev.Label) {
@@ -354,6 +364,19 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 func hasCIPendingLabel(active map[string]bool) bool {
 	for name := range active {
 		if isCIPendingLabel(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDoneLabel reports whether any currently-active label is a prompt's
+// "-done" output label (plan-done or code-done). Used so the classifier can
+// treat the trailing gap after a successful run-end as "waiting for human"
+// when the run-end was recorded slightly after the -done label move.
+func hasDoneLabel(active map[string]bool) bool {
+	for name := range active {
+		if isPlanDoneLabel(name) || isCodeDoneLabel(name) {
 			return true
 		}
 	}
