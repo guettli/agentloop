@@ -435,3 +435,46 @@ func LastRunningCommand(runDir string) (cmd, tool string, ok bool) {
 	}
 	return cmd, e.Tool, true
 }
+
+// EndState describes what happened at the end of a run's transcript.
+// Callers use it to distinguish an empty stream (agent never wrote anything)
+// from a mid-response state (agent was generating text) from an in-flight
+// tool call (agent was running a tool when the stream ended). Issue #652:
+// the first two used to collapse into "the agent was generating a response",
+// which was actively misleading when the agent had produced nothing.
+type EndState int
+
+const (
+	// EndEmpty: the transcript contained no entries and no tokens were
+	// consumed — the agent never wrote anything to the stream. This is the
+	// "worker died before starting the agent" signature.
+	EndEmpty EndState = iota
+
+	// EndGeneratingMsg: the transcript has entries and either no tool was
+	// ever called or the last tool call already reached a terminal status,
+	// so the agent was generating a response when the stream ended.
+	EndGeneratingMsg
+
+	// EndToolRunning: a tool call was still in flight when the stream ended;
+	// the returned Entry names it.
+	EndToolRunning
+)
+
+// LastRunEndState reads runDir/OutputFile and classifies what happened at
+// the end of the transcript. See EndState for the semantics of each state.
+// The returned Entry is populated only when the state is EndToolRunning.
+// A run directory without an output file, or one whose file cannot be read,
+// is reported as EndEmpty.
+func LastRunEndState(runDir string) (EndState, Entry) {
+	t, err := ReadTranscript(runDir)
+	if err != nil {
+		return EndEmpty, Entry{}
+	}
+	if len(t.Entries) == 0 && t.OutputTokens == 0 && t.InputTokens == 0 && t.ErrorMessage == "" {
+		return EndEmpty, Entry{}
+	}
+	if e, ok := t.LastRunningTool(); ok {
+		return EndToolRunning, e
+	}
+	return EndGeneratingMsg, Entry{}
+}
