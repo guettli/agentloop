@@ -373,4 +373,3 @@ func waitForLoopDirPopulated(ctx context.Context, loopDir string, timeout time.D
 		}
 	}
 }
-
