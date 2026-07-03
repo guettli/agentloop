@@ -12,6 +12,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
@@ -36,10 +37,11 @@ func newTestServer(t *testing.T) (*Server, string) {
 	}
 
 	s, err := New(Config{
-		RPID:    "localhost",
-		Origins: []string{"http://localhost"},
-		Data:    NewData(loopDir, dataDir),
-		Store:   store.New(storeDir),
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(loopDir, dataDir),
+		Store:     store.New(storeDir),
+		OTelStore: otelstore.NewMemoryStore(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -221,11 +223,12 @@ func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
 	}
 	reg := metrics.NewRegistry()
 	s, err := New(Config{
-		RPID:    "localhost",
-		Origins: []string{"http://localhost"},
-		Data:    NewData(loopDir, dataDir),
-		Store:   store.New(storeDir),
-		Metrics: reg,
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(loopDir, dataDir),
+		Store:     store.New(storeDir),
+		Metrics:   reg,
+		OTelStore: otelstore.NewMemoryStore(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

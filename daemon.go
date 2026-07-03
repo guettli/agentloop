@@ -129,15 +129,14 @@ func newDaemonCmd() *cobra.Command {
 			// a sidecar OpenTelemetry Collector ingests from Dagger and
 			// writes into ClickHouse via the contrib clickhouseexporter.
 			// CLICKHOUSE_DSN tells the daemon which cluster to query for the
-			// /ci/... viewer; when unset the viewer routes 404. See
+			// /ci/... viewer; it is mandatory (issue #646: agentloop depends
+			// on the otelhouse ClickHouse infra with no fallback). See
 			// internal/otelstore and internal/ciview.
 			otelStore, err := openOTelStore(ctx, os.Getenv("CLICKHOUSE_DSN"))
 			if err != nil {
 				return err
 			}
-			if otelStore != nil {
-				defer func() { _ = otelStore.Close() }()
-			}
+			defer func() { _ = otelStore.Close() }()
 
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
@@ -337,12 +336,14 @@ const firstTickLoopDirTimeout = 60 * time.Second
 // second of the clone completing.
 const firstTickLoopDirPollInterval = time.Second
 
-// openOTelStore returns the ClickHouse-backed Store when CLICKHOUSE_DSN is
-// set, or nil when it is empty (the CI viewer then renders an empty index).
-// Retention is handled by the Collector + ClickHouse TTL, not by the daemon.
+// openOTelStore returns the ClickHouse-backed Store. CLICKHOUSE_DSN is
+// mandatory: agentloop depends on the otelhouse ClickHouse infra and has no
+// fallback (issue #646), so an empty DSN or an unreachable ClickHouse is a
+// hard startup failure. Retention is handled by the Collector + ClickHouse
+// TTL, not by the daemon.
 func openOTelStore(ctx context.Context, dsn string) (otelstore.Store, error) {
 	if dsn == "" {
-		return nil, nil
+		return nil, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
 	}
 	store, err := otelstore.OpenClickHouse(ctx, dsn)
 	if err != nil {

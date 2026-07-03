@@ -39,6 +39,34 @@ func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {
 	return s, mem
 }
 
+// TestNewRequiresOTelStore pins the fail-hard invariant from issue #646:
+// agentloop depends on the otelhouse ClickHouse infra with no fallback, so
+// constructing a Server without an OTelStore must be a hard configuration
+// error rather than a silently-disabled CI viewer.
+func TestNewRequiresOTelStore(t *testing.T) {
+	loopDir := t.TempDir()
+	storeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := New(Config{
+		RPID:    "localhost",
+		Origins: []string{"http://localhost"},
+		Data:    NewData(loopDir, t.TempDir()),
+		Store:   store.New(storeDir),
+	})
+	if err == nil {
+		t.Fatal("want error when OTelStore is nil, got nil")
+	}
+	if !strings.Contains(err.Error(), "otel-store") {
+		t.Errorf("error should mention otel-store, got %q", err.Error())
+	}
+}
+
 // TestOTLPEndpointsRemoved pins that the daemon no longer accepts OTLP itself:
 // /v1/traces and /v1/logs must 404 regardless of CI viewer wiring. Ingestion
 // belongs to a sidecar OpenTelemetry Collector now.
