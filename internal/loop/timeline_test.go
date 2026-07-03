@@ -220,6 +220,79 @@ func TestBuildTimelineCollapsesSameTimestampGroup(t *testing.T) {
 	}
 }
 
+// TestBuildTimelineTrailingSegmentAfterPlanDoneRunEnd reproduces issue #644.
+// In real dispatch the loop records the plan output label a moment before the
+// run-end, so the trailing segment ends up with prev=EventRunEnd and the
+// classifier's EventLabelAdded plan-done branch never fires. The trailing chip
+// must still read "waiting for human" because loop/plan-done is active.
+func TestBuildTimelineTrailingSegmentAfterPlanDoneRunEnd(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/plan"},
+		{Kind: EventLabelRemoved, At: at(1), Label: "loop/plan"},
+		{Kind: EventLabelAdded, At: at(1), Label: "loop/plan-in-process"},
+		{Kind: EventRunStart, At: at(1).Add(time.Second), RunName: "run-1"},
+		{Kind: EventLabelAdded, At: at(3), Label: "loop/plan-done"},
+		{Kind: EventLabelRemoved, At: at(3), Label: "loop/plan-in-process"},
+		{Kind: EventRunEnd, At: at(3).Add(time.Millisecond), RunName: "run-1", Success: true},
+	}
+	segs := BuildTimeline(events, at(10))
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.FromEvent.Kind != EventRunEnd {
+		t.Fatalf("trailing FromEvent.Kind = %s, want %s (test would not exercise the bug)", last.FromEvent.Kind, EventRunEnd)
+	}
+	if last.Reason != WaitForDecision {
+		t.Errorf("trailing reason after plan-done run-end = %q, want %q", last.Reason, WaitForDecision)
+	}
+}
+
+// TestBuildTimelineTrailingSegmentAfterCodeDoneRunEnd is the code-done twin
+// of the plan-done regression above.
+func TestBuildTimelineTrailingSegmentAfterCodeDoneRunEnd(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventLabelRemoved, At: at(1), Label: "loop/code"},
+		{Kind: EventLabelAdded, At: at(1), Label: "loop/code-in-process"},
+		{Kind: EventRunStart, At: at(1).Add(time.Second), RunName: "run-1"},
+		{Kind: EventLabelAdded, At: at(3), Label: "loop/code-done"},
+		{Kind: EventLabelRemoved, At: at(3), Label: "loop/code-in-process"},
+		{Kind: EventRunEnd, At: at(3).Add(time.Millisecond), RunName: "run-1", Success: true},
+	}
+	segs := BuildTimeline(events, at(10))
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.FromEvent.Kind != EventRunEnd {
+		t.Fatalf("trailing FromEvent.Kind = %s, want %s (test would not exercise the bug)", last.FromEvent.Kind, EventRunEnd)
+	}
+	if last.Reason != WaitForDecision {
+		t.Errorf("trailing reason after code-done run-end = %q, want %q", last.Reason, WaitForDecision)
+	}
+}
+
+// TestBuildTimelineTrailingSegmentAfterFailedRunStillAgent guards against
+// mis-classifying a failed trailing run-end as waiting-for-human when a
+// -done label happens to be active (which it shouldn't be, but paranoia is
+// cheap): the "success" gate on the new branch must hold.
+func TestBuildTimelineTrailingSegmentAfterFailedRunStillAgent(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: false},
+	}
+	segs := BuildTimeline(events, at(8))
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.Reason != WaitForAgent {
+		t.Errorf("trailing reason after failed run-end = %q, want %q", last.Reason, WaitForAgent)
+	}
+}
+
 func TestClassifyLabelHelpers(t *testing.T) {
 	cases := []struct {
 		name   string
