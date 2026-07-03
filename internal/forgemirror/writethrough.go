@@ -6,24 +6,34 @@ import "fmt"
 // mirror row in place, with no forge GET. They are how CachedClient achieves
 // read-your-own-writes: after forwarding a write to the forge, it applies the
 // known change here so the next read observes it immediately. They are no-ops
-// when the row is not yet mirrored (a MarkDirty + reconcile will fill it). They
-// also advance fetched_at, but deliberately do NOT touch updated_at — the next
-// authoritative reconcile (carrying the forge's new updated_at) still wins.
+// when the row is not yet mirrored (a MarkDirty + reconcile will fill it).
+//
+// The setters below advance fetched_at AND updated_at to "now". Bumping
+// updated_at matters because downstream caches (notably the label-events sync
+// marker in CachedClient.ListIssueLabelEvents) key off it: without a bump, a
+// self-authored label change would leave the marker matching the pre-change
+// timestamp and serve stale label events on the next call. A later
+// authoritative reconcile still wins — UpsertIssue replaces updated_at with
+// the forge's value — so at most this bumps the mirror's clock a moment
+// ahead of the forge's, which the next reconcile corrects.
 
 // SetIssueLabels overwrites an issue row's label snapshot.
 func (m *Mirror) SetIssueLabels(n int, labels []string) error {
-	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=? WHERE number=?`,
-		marshalLabels(labels), rfc3339(m.now()), n)
+	now := rfc3339(m.now())
+	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=?, updated_at=? WHERE number=?`,
+		marshalLabels(labels), now, now, n)
 }
 
 // SetIssueBody overwrites an issue row's body.
 func (m *Mirror) SetIssueBody(n int, body string) error {
-	return m.exec(`UPDATE issues SET body=?, fetched_at=? WHERE number=?`, body, rfc3339(m.now()), n)
+	now := rfc3339(m.now())
+	return m.exec(`UPDATE issues SET body=?, fetched_at=?, updated_at=? WHERE number=?`, body, now, now, n)
 }
 
 // SetIssueState overwrites an issue row's state (e.g. "closed").
 func (m *Mirror) SetIssueState(n int, state string) error {
-	return m.exec(`UPDATE issues SET state=?, fetched_at=? WHERE number=?`, state, rfc3339(m.now()), n)
+	now := rfc3339(m.now())
+	return m.exec(`UPDATE issues SET state=?, fetched_at=?, updated_at=? WHERE number=?`, state, now, now, n)
 }
 
 // SetPRLabels overwrites a PR row's label snapshot.

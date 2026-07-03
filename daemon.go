@@ -154,20 +154,9 @@ func newDaemonCmd() *cobra.Command {
 			go mirrors.RunResyncLoop(ctx)
 
 			// markDirty turns a verified webhook into mirror cache-invalidation
-			// hints: it resolves the affected resource key(s) and marks them
-			// dirty so the loop's Reconciler re-fetches them. No-op until the
-			// loop's mirror has been opened (first tick).
-			markDirty := func(loopName string, ev webhook.Event, body []byte) {
-				m := mirrors.mirrorFor(loopName)
-				if m == nil {
-					return
-				}
-				for _, key := range webhook.ResourceKeys(ev, body, m.ResolvePR) {
-					if err := m.MarkDirty(key); err != nil {
-						log.Printf("daemon: mark dirty %s for loop %s: %v", key, loopName, err)
-					}
-				}
-			}
+			// hints via the mirror registry. See mirrorRegistry.MarkDirtyFromWebhook
+			// for the self-authored-suppression logic (#630).
+			markDirty := mirrors.MarkDirtyFromWebhook
 
 			// webhookHint extracts the affected issue / PR number from a
 			// verified webhook envelope and records it on the per-loop hint
@@ -384,3 +373,4 @@ func waitForLoopDirPopulated(ctx context.Context, loopDir string, timeout time.D
 		}
 	}
 }
+

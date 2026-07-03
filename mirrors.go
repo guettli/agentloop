@@ -16,6 +16,7 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/redact"
 	"github.com/guettli/agentloop/internal/tracker"
+	"github.com/guettli/agentloop/internal/webhook"
 )
 
 // forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
@@ -59,6 +60,13 @@ type loopMirror struct {
 	issueLabels []string
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
+
+	// botLogin is the loop's configured Config.BotUsername (trimmed), cached
+	// here so the webhook-driven markDirty can drop reconcile-refetches of
+	// changes the loop itself just made without loading the config on every
+	// delivery (issue #630). Empty when unset — the check then falls through
+	// and every event still triggers the normal reconcile.
+	botLogin string
 
 	// webhookOK is true once installWebhookOnce has confirmed delivery is
 	// wired (auto-install succeeded). webhookReason carries a short
@@ -217,6 +225,7 @@ func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirro
 		cached:      cached,
 		issueLabels: il,
 		prLabels:    pl,
+		botLogin:    strings.TrimSpace(l.Config.BotUsername),
 	}
 }
 
@@ -230,6 +239,63 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 		return lm.mirror
 	}
 	return nil
+}
+
+// botLoginFor returns the loop's configured Config.BotUsername (or "" when
+// unset or the loop has no mirror yet). Used by daemon markDirty to skip
+// re-fetching an issue change the loop itself just made (issue #630).
+func (r *mirrorRegistry) botLoginFor(name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if lm, ok := r.loops[name]; ok {
+		return lm.botLogin
+	}
+	return ""
+}
+
+// MarkDirtyFromWebhook turns a verified webhook envelope into mirror
+// cache-invalidation hints for loopName: it resolves the affected resource
+// key(s) and marks them dirty so the loop's Reconciler re-fetches. No-op when
+// the loop has no open mirror yet (first tick pending, or passthrough mode).
+//
+// Self-authored `issues` deliveries — where sender.login matches the loop's
+// configured BotUsername — are dropped instead: the write-through path
+// already applied the mutation to the mirror in place, so a
+// reconcile-refetch would only burn a REST call to re-learn a change the
+// loop itself just made (issue #630). Every other event still marks its
+// key(s) dirty, and the hourly resync corrects any divergence within its
+// window if the suppression ever mistakes an external change for a
+// self-authored one.
+func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event, body []byte) {
+	m := r.mirrorFor(loopName)
+	if m == nil {
+		return
+	}
+	keys := webhook.ResourceKeys(ev, body, m.ResolvePR)
+	if ev.Name == "issues" && len(keys) > 0 {
+		if bot := r.botLoginFor(loopName); bot != "" {
+			if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
+				log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
+				return
+			}
+		}
+	}
+	for _, key := range keys {
+		if err := m.MarkDirty(key); err != nil {
+			log.Printf("daemon: mark dirty %s for loop %s: %v", key, loopName, err)
+		}
+	}
+}
+
+// joinResourceKeys renders a slice of resource keys as a comma-separated
+// list, so a single log line can name every key a skipped self-authored
+// delivery would have marked dirty.
+func joinResourceKeys(keys []forgemirror.ResourceKey) string {
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k.String()
+	}
+	return strings.Join(parts, ",")
 }
 
 // issueLabelsBody returns the mirrored label set, body and title for an issue,
