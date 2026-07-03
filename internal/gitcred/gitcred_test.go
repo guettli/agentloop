@@ -96,6 +96,66 @@ func TestInstall(t *testing.T) {
 	}
 }
 
+// TestInstallRejectsBareName covers issue #603: the operator-installed helper
+// on the guettli PV referenced a bare name (`auth`) that git resolved through
+// $PATH. When the PVC dir was repopulated the symlink disappeared and every
+// authenticated git op silently aborted. Install must refuse the shape.
+func TestInstallRejectsBareName(t *testing.T) {
+	dir := t.TempDir()
+	mustGit(t, "", "init", "-b", "main", dir)
+
+	cases := []string{
+		"!auth git-credential",                    // bare name
+		"!'auth' git-credential",                  // bare name, quoted
+		"!ld-linux auth git-credential",           // bare name, multi-arg
+		"!agentloop git-credential",               // bare name, still fragile
+		"/usr/local/bin/agentloop git-credential", // missing leading "!"
+		"",   // empty
+		"!",  // "!" alone
+		"! ", // "!" with only whitespace
+		"!'/usr/local/bin/agentloop git-credential", // unterminated quote
+	}
+	for _, helper := range cases {
+		if err := Install(context.Background(), dir, helper); err == nil {
+			t.Errorf("Install(%q) succeeded, want error", helper)
+		}
+	}
+}
+
+// TestValidateHelperAcceptsAbsolute keeps the accept-list explicit: both
+// quoted and unquoted absolute-path forms parse.
+func TestValidateHelperAcceptsAbsolute(t *testing.T) {
+	cases := []string{
+		"!/usr/local/bin/agentloop git-credential",
+		"!'/usr/local/bin/agentloop' git-credential",
+		"! /usr/local/bin/agentloop git-credential", // whitespace after "!" is fine
+		"!/agentloop-bin/agentloop git-credential",
+	}
+	for _, helper := range cases {
+		if err := ValidateHelper(helper); err != nil {
+			t.Errorf("ValidateHelper(%q) = %v, want nil", helper, err)
+		}
+	}
+}
+
+// TestEnsureGlobalHelperRejectsBareName mirrors the Install guard on the
+// global-repair path so a repair call cannot install the very shape it is
+// meant to displace.
+func TestEnsureGlobalHelperRejectsBareName(t *testing.T) {
+	gc := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", gc)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	if err := EnsureGlobalHelper(context.Background(), "github.com", "!auth git-credential"); err == nil {
+		t.Fatal("EnsureGlobalHelper with bare-name helper succeeded, want error")
+	}
+	// The reject happens before any git config call, so no global config is
+	// written.
+	if _, err := os.Stat(gc); !os.IsNotExist(err) {
+		t.Fatalf("expected no global config to be written, stat err = %v", err)
+	}
+}
+
 func TestEnsureGlobalHelperReplacesBrokenHelper(t *testing.T) {
 	gc := filepath.Join(t.TempDir(), "gitconfig")
 	t.Setenv("GIT_CONFIG_GLOBAL", gc)

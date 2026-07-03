@@ -210,6 +210,14 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		}
 		binary = exe
 	}
+	// The worker Pod runs `binary run-issue …` as argv[0]; git in that same
+	// container also uses the same path via the per-clone credential.helper.
+	// A bare name would be resolved through $PATH — the exact fragility
+	// issue #603 fixed on the credential-helper side — so lock the "must be
+	// absolute" invariant at the CLI boundary too.
+	if !filepath.IsAbs(binary) {
+		return nil, fmt.Errorf("scheduler: --worker-binary %q must be an absolute path (a bare name is $PATH-resolved and drifts silently)", binary)
+	}
 	// Probe the ConfigMap once at startup: a fail-fast missing-template
 	// error here is much easier to diagnose than a per-loop start failure.
 	var cm struct {
