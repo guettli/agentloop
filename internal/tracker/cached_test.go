@@ -23,7 +23,8 @@ type countingTracker struct {
 	getPRCalls      int32
 	listByLabelHits int32
 
-	setLabelsCalls int32
+	setLabelsCalls  int32
+	updateBodyCalls int32
 
 	ciStatus string // verdict GetCIStatus returns (default pending)
 	ciCalls  int32
@@ -108,8 +109,11 @@ func (c *countingTracker) CheckRepoWriteAccess(context.Context) error {
 	atomic.AddInt32(&c.checkAccessCalls, 1)
 	return c.checkAccessErr
 }
-func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
-func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error { return nil }
+func (c *countingTracker) CreateComment(context.Context, int, string) error { return nil }
+func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error {
+	atomic.AddInt32(&c.updateBodyCalls, 1)
+	return nil
+}
 func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comment, error) {
 	atomic.AddInt32(&c.listIssueCommentsHit, 1)
 	return c.issueComments, nil
@@ -210,6 +214,37 @@ func TestCachedGetIssueServedFromMirrorNoGet(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&under.getIssueCalls); n != 0 {
 		t.Fatalf("GetIssue hit the forge %d times; want 0 (served from mirror)", n)
+	}
+}
+
+func TestCachedUpdateIssueBodySkipsNoOp(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 7, Title: "t", State: "open", Body: "same"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// Body identical to the mirror → no live PATCH.
+	if err := c.UpdateIssueBody(context.Background(), 7, "same"); err != nil {
+		t.Fatalf("UpdateIssueBody(no-op): %v", err)
+	}
+	if n := atomic.LoadInt32(&under.updateBodyCalls); n != 0 {
+		t.Fatalf("no-op body update hit the forge %d times; want 0", n)
+	}
+	// A genuinely changed body still writes and updates the mirror.
+	if err := c.UpdateIssueBody(context.Background(), 7, "changed"); err != nil {
+		t.Fatalf("UpdateIssueBody(changed): %v", err)
+	}
+	if n := atomic.LoadInt32(&under.updateBodyCalls); n != 1 {
+		t.Fatalf("changed body should PATCH once, got %d", n)
+	}
+	if row, err := m.GetIssue(7); err != nil || row.Body != "changed" {
+		t.Fatalf("mirror body not updated: row=%+v err=%v", row, err)
+	}
+	// The new body is now the mirror's body, so a repeat is a no-op again.
+	if err := c.UpdateIssueBody(context.Background(), 7, "changed"); err != nil {
+		t.Fatalf("UpdateIssueBody(repeat): %v", err)
+	}
+	if n := atomic.LoadInt32(&under.updateBodyCalls); n != 1 {
+		t.Fatalf("repeat of same body should not PATCH again, got %d", n)
 	}
 }
 
