@@ -100,10 +100,11 @@
       </div>
       {#if emptyRun}
         <p class="muted" style="margin-top:0.5rem">
-          This run produced no parseable output. See the reason above and the captured
-          stderr below to distinguish an infrastructure abort (e.g. ImagePullBackOff,
-          FailedMount, OOMKilled) from a mid-flight timeout or a leader-side setup
-          failure — no <code>kubectl</code> required.
+          This run produced no parseable output. See the reason above, the captured
+          stderr, the worker Pod log and the Pod events below to distinguish an
+          infrastructure abort (e.g. ImagePullBackOff, FailedMount, OOMKilled) from a
+          mid-flight timeout or a leader-side setup failure — no <code>kubectl</code>
+          required.
         </p>
       {/if}
     </div>
@@ -141,7 +142,35 @@
     </div>
   {/if}
 
-  {#if r.hasOutput || r.hasPrompt || r.hasStderr || sf}
+  {#if r.podLogTail}
+    <div class="card" style="margin-top:1rem">
+      <h3>Worker Pod log</h3>
+      <p class="muted" style="margin-top:0">
+        {#if r.podLogTruncated}
+          Showing the last chunk of the worker container's log.
+        {:else}
+          Worker container's stdout+stderr, captured via the Kubernetes pod-log endpoint.
+        {/if}
+      </p>
+      <pre class="pre">{r.podLogTail}</pre>
+    </div>
+  {/if}
+
+  {#if r.podEventsTail}
+    <div class="card" style="margin-top:1rem">
+      <h3>Pod events</h3>
+      <p class="muted" style="margin-top:0">
+        {#if r.podEventsTruncated}
+          Showing the last chunk of Pod and Job events.
+        {:else}
+          Kubernetes Pod and Job events recovered from the API server.
+        {/if}
+      </p>
+      <pre class="pre">{r.podEventsTail}</pre>
+    </div>
+  {/if}
+
+  {#if r.hasOutput || r.hasPrompt || r.hasStderr || r.hasPodLog || r.hasPodEvents || sf}
     <div class="card" style="margin-top:1rem">
       <h3>Files</h3>
       <div class="actions">
@@ -158,6 +187,19 @@
         {#if r.hasStderr}
           <a href={api.runFileURL(loop, number, run, "stderr.log")} download>
             stderr.log
+          </a>
+        {/if}
+        {#if r.hasPodLog}
+          <a href={api.runFileURL(loop, number, run, "worker-pod.log")} download>
+            worker-pod.log
+          </a>
+        {/if}
+        {#if r.hasPodEvents}
+          <a
+            href={api.runFileURL(loop, number, run, "worker-pod-events.txt")}
+            download
+          >
+            worker-pod-events.txt
           </a>
         {/if}
         {#if sf}

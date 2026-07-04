@@ -52,6 +52,13 @@ func (localTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { r
 // release already removes the only state the runner cares about.
 func (localTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
 
+// Diagnostics on the local test dispatcher returns nothing: the detached-
+// subprocess model has no Pod / container log to fetch. Tests that need to
+// exercise the diagnostics sidecars use a dedicated fake dispatcher.
+func (localTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return agent.WorkerDiagnostics{}, nil
+}
+
 // startDetached launches acpx via Setsid so it survives the parent test
 // goroutine and the per-issue lock's /proc-based liveness probing has a real
 // detached process to observe. It mirrors the runtime behaviour the deleted

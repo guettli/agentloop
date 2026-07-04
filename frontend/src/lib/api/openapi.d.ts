@@ -156,8 +156,8 @@ export interface paths {
         /**
          * Download one whitelisted raw file from a run.
          * @description `file` is matched against an exact allow-list (`output.json`,
-         *     `prompt.txt`, `stderr.log`, `start-failure.json`). Anything else
-         *     returns 404.
+         *     `prompt.txt`, `stderr.log`, `start-failure.json`,
+         *     `worker-pod.log`, `worker-pod-events.txt`). Anything else returns 404.
          */
         get: operations["getRunFile"];
         put?: never;
@@ -870,6 +870,18 @@ export interface components {
             hasOutput: boolean;
             hasPrompt: boolean;
             hasStderr: boolean;
+            /**
+             * @description True when the run directory carries a `worker-pod.log` sidecar —
+             *     the worker container's stdout+stderr captured by
+             *     `Dispatcher.Diagnostics` after a no-output run (issue #671).
+             */
+            hasPodLog: boolean;
+            /**
+             * @description True when the run directory carries a `worker-pod-events.txt`
+             *     sidecar — the formatted Pod-and-Job Events recovered alongside
+             *     the container log.
+             */
+            hasPodEvents: boolean;
             startFailure?: components["schemas"]["StartFailureView"];
             /**
              * @description Trailing chunk (last 16 KiB) of the worker's captured stderr,
@@ -882,6 +894,22 @@ export interface components {
              *     UI shows a "showing last 16 KiB" note in that case.
              */
             stderrTruncated: boolean;
+            /**
+             * @description Trailing chunk (last 16 KiB) of the worker container's log
+             *     captured via the Kubernetes pod-log endpoint. Empty when the
+             *     container never ran or the Pod was already GC'd.
+             */
+            podLogTail: string;
+            /** @description True when the on-disk pod log was longer than the tail cap. */
+            podLogTruncated: boolean;
+            /**
+             * @description Trailing chunk of the formatted Pod-and-Job Events
+             *     (`<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE>` per line). Empty
+             *     when no events were captured.
+             */
+            podEventsTail: string;
+            /** @description True when the on-disk events file exceeded the tail cap. */
+            podEventsTruncated: boolean;
         };
         /**
          * @description Persisted classification for a run that never produced a usable
@@ -1819,7 +1847,7 @@ export interface operations {
                 /** @description Run directory basename (e.g. `run-20260607T180755.163788196Z`). */
                 run: components["parameters"]["RunName"];
                 /** @description Allow-listed filename. */
-                file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json";
+                file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json" | "worker-pod.log" | "worker-pod-events.txt";
             };
             cookie?: never;
         };

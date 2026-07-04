@@ -170,6 +170,43 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
 }
 
+// getRaw issues a GET and returns the raw response body without JSON decoding.
+// The Kubernetes pod-log endpoint returns text/plain, not JSON, so decoding
+// through do() would fail. Non-2xx responses are still surfaced as *APIError so
+// callers can distinguish 400 ("container is waiting to start") from 404
+// ("pod is gone") without reparsing the status code.
+func (c *Client) getRaw(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/plain, */*")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := &APIError{Code: resp.StatusCode, Status: resp.Status}
+		_ = json.Unmarshal(body, apiErr) // best-effort; body may be text
+		if apiErr.Code == 0 {
+			apiErr.Code = resp.StatusCode
+		}
+		if apiErr.Message == "" {
+			apiErr.Message = strings.TrimSpace(string(body))
+		}
+		return nil, apiErr
+	}
+	return body, nil
+}
+
 // do issues a single REST call. body and out may be nil. Non-2xx responses are
 // decoded into an APIError so callers can switch on the HTTP code.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {

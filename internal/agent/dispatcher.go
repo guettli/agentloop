@@ -48,6 +48,41 @@ type Dispatcher interface {
 	// resource is not an error. The call is best-effort: a Cleanup failure
 	// must not flip the run's outcome, so callers log and move on.
 	Cleanup(ctx context.Context, info lock.Info) error
+	// Diagnostics captures whatever the dispatcher can still recover about a
+	// finished run whose stream produced no usable output — the worker
+	// container's log, and any Pod/Job Events (FailedScheduling, FailedMount,
+	// BackOff, ...) that name the underlying cause. The loop runner persists
+	// the result into the run directory as worker-pod.log and
+	// worker-pod-events.txt sidecars so the per-run Web UI can render the
+	// same information a human would run `kubectl logs job/<n>` /
+	// `kubectl describe pod` to get. Errors are logged, not surfaced — a
+	// diagnostics-collection failure must never flip the run's outcome
+	// (issue #671).
+	Diagnostics(ctx context.Context, info lock.Info) (WorkerDiagnostics, error)
+}
+
+// WorkerDiagnostics is the post-mortem bundle Dispatcher.Diagnostics returns
+// for a finished run that produced no usable output. Any field can be empty
+// (the log endpoint 400s while the container is still Waiting, the Pod may be
+// gone before we ask for Events, ...). The loop runner writes whatever it got.
+type WorkerDiagnostics struct {
+	// PodName is the worker Pod inspected. Empty when the Job's Pod was
+	// already GC'd (TTL controller / Cleanup ran) or never scheduled.
+	PodName string
+	// ContainerName is the worker container inside PodName. Empty when the
+	// Pod had no ContainerStatuses to point at one.
+	ContainerName string
+	// PodLog is the raw bytes of the worker container's stdout+stderr, up to
+	// whatever byte cap the dispatcher applied. Empty when the container
+	// never reached Running (log endpoint 400s) or when the Pod is gone.
+	PodLog []byte
+	// PodLogTruncated is true when the log was clipped to a tail. Callers
+	// surface a "truncated" note in the UI.
+	PodLogTruncated bool
+	// Events is the deduped Pod-and-Job Event list, formatted one entry per
+	// slot as "<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE> (xN)". Callers write
+	// it verbatim as worker-pod-events.txt.
+	Events []string
 }
 
 // StartFailure summarises an infrastructure-side run failure detected by

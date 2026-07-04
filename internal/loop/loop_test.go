@@ -1454,6 +1454,13 @@ func TestRunCrashedAtRestartCap(t *testing.T) {
 	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart cap reached") {
 		t.Fatalf("expected restart-cap comment, got %v", f.comments[1])
 	}
+	// The escalation comment must deep-link the failing run so a reader can
+	// open the per-run Web UI page to see the worker Pod log / Events —
+	// otherwise the "check the worker Pod / dispatch logs" direction has no
+	// destination (issue #671).
+	if !strings.Contains(f.comments[1][0], "[new run](") {
+		t.Errorf("restart-cap comment missing per-run UI link, got %q", f.comments[1][0])
+	}
 }
 
 // TestRunCrashedMaxRestartsZeroDisabled: prompts with maxRestarts=0 never
@@ -4885,6 +4892,7 @@ func TestFinishOneBaselinesIssueFeedbackLastID(t *testing.T) {
 type infraTestDispatcher struct {
 	sf      agent.StartFailure
 	infra   bool
+	diag    agent.WorkerDiagnostics
 	cleaned []lock.Info // captured Cleanup calls (for issue #430 assertions)
 }
 
@@ -4903,6 +4911,10 @@ func (*infraTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { 
 func (d *infraTestDispatcher) Cleanup(_ context.Context, info lock.Info) error {
 	d.cleaned = append(d.cleaned, info)
 	return nil
+}
+
+func (d *infraTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return d.diag, nil
 }
 
 // stageInfraFailure prepares the issue's per-issue state to mimic a worker
@@ -4939,6 +4951,14 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	r.Dispatcher = &infraTestDispatcher{
 		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off pulling image"},
 		infra: true,
+		diag: agent.WorkerDiagnostics{
+			PodName:       "worker-pod-1",
+			ContainerName: "worker",
+			PodLog:        []byte("kubelet: Back-off pulling image \"missing/img:1\"\n"),
+			Events: []string{
+				"2026-01-01T00:00:00Z  Warning  Failed  Failed to pull image (x3)",
+			},
+		},
 	}
 	stageInfraFailure(t, r, 1)
 
@@ -4980,6 +5000,33 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	}
 	if r.stats.infraEscalated != 0 {
 		t.Errorf("infraEscalated = %d, want 0", r.stats.infraEscalated)
+	}
+	// Worker Pod diagnostics must be persisted alongside start-failure.json so
+	// the per-run Web UI page carries the actual failure cause, not just the
+	// classifier's short reason token (issue #671). The run dir belongs to the
+	// per-issue store; look it up rather than hard-coding a path.
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir(1): ok=%v err=%v", ok, err)
+	}
+	logBody, err := os.ReadFile(filepath.Join(runDir, WorkerPodLogFile))
+	if err != nil {
+		t.Fatalf("read worker-pod.log: %v", err)
+	}
+	if !strings.Contains(string(logBody), "Back-off pulling image") {
+		t.Errorf("worker-pod.log missing captured kubelet log: %s", logBody)
+	}
+	eventsBody, err := os.ReadFile(filepath.Join(runDir, WorkerPodEventsFile))
+	if err != nil {
+		t.Fatalf("read worker-pod-events.txt: %v", err)
+	}
+	if !strings.Contains(string(eventsBody), "Failed to pull image") {
+		t.Errorf("worker-pod-events.txt missing captured pull-failure event: %s", eventsBody)
+	}
+	// The diagnostic comment must deep-link the failing run so a reader can
+	// open the per-run Web UI page and see the sidecars we just wrote.
+	if !strings.Contains(c, "/runs/"+filepath.Base(runDir)+")") {
+		t.Errorf("infra-retry comment missing per-run UI link, got %q", c)
 	}
 }
 
@@ -5206,6 +5253,7 @@ func TestCleanupRemovesSnapshot(t *testing.T) {
 type timeoutTestDispatcher struct {
 	sf         agent.StartFailure
 	ok         bool
+	diag       agent.WorkerDiagnostics
 	startCount int
 }
 
@@ -5225,6 +5273,10 @@ func (d *timeoutTestDispatcher) Classify(context.Context, lock.Info) (agent.Star
 func (*timeoutTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
 
 func (*timeoutTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
+
+func (d *timeoutTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return d.diag, nil
+}
 
 // stageTimeoutMissingOutput is the missing-output variant of the mid-flight
 // timeout signature: the worker was killed before output.json could be

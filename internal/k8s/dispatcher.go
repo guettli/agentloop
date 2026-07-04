@@ -437,6 +437,130 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 	return agent.StartFailure{}, false, nil
 }
 
+// workerPodLogTailBytes bounds how many trailing bytes of the worker's
+// container log we ask the API server for. 64 KiB is enough to fit a Python
+// traceback or a shell stack without pulling multi-MB of debug spam from a
+// runaway loop, and matches the runFailureTailBytes cap the Web UI already
+// applies to stderr.
+const workerPodLogTailBytes = 64 * 1024
+
+// Diagnostics captures the worker Pod's container log and any Pod-/Job-level
+// Events for a finished run that produced no usable output. Both are best-
+// effort: a missing Pod, a container still stuck in Waiting, or a Pod that has
+// already been GC'd all return whatever partial information the API server
+// still has, without surfacing a hard error. See issue #671.
+func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.WorkerDiagnostics, error) {
+	if info.Match == "" {
+		return agent.WorkerDiagnostics{}, nil
+	}
+	out := agent.WorkerDiagnostics{}
+	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, info.Match)
+	if err != nil && !IsNotFound(err) {
+		return out, err
+	}
+	var pod *Pod
+	if len(pods) > 0 {
+		pod = &pods[0]
+	}
+	if pod != nil {
+		out.PodName = pod.Metadata.Name
+		if len(pod.Status.ContainerStatuses) > 0 {
+			out.ContainerName = pod.Status.ContainerStatuses[0].Name
+		}
+		// The log endpoint only returns anything once the container has been
+		// created — asking while it is still Waiting (ImagePullBackOff etc.)
+		// returns 400 "container is waiting to start". Ask anyway when a
+		// container name is available; treat 400/404 as "no log to fetch"
+		// and fall through to Events.
+		if out.PodName != "" {
+			logBytes, logErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, out.ContainerName, workerPodLogTailBytes)
+			if logErr == nil {
+				out.PodLog = logBytes
+				out.PodLogTruncated = int64(len(logBytes)) >= workerPodLogTailBytes
+			} else if !isBenignLogError(logErr) {
+				return out, logErr
+			}
+		}
+	}
+	// Union Pod and Job Events. A pending Pod's FailedScheduling / FailedMount
+	// only shows up under the Pod's involvedObject; a Job that never scheduled
+	// a Pod at all still has BackoffLimitExceeded / DeadlineExceeded events on
+	// itself.
+	events := d.collectEvents(ctx, out.PodName, info.Match)
+	if len(events) > 0 {
+		out.Events = events
+	}
+	return out, nil
+}
+
+// isBenignLogError reports whether err is one of the "no log to fetch"
+// signals the pod-log endpoint returns while a container is still Waiting
+// (400) or after the Pod has been GC'd (404). Callers fall through to
+// Events instead of surfacing these as hard failures.
+func isBenignLogError(err error) bool {
+	var ae *APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	return ae.Code == http.StatusBadRequest || ae.Code == http.StatusNotFound
+}
+
+// collectEvents formats the Pod's and Job's Events into one deduped slice of
+// "<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE> (xN)" lines, ordered newest last so
+// a tail-oriented reader sees the most recent event at the bottom. Errors from
+// the API server are swallowed: partial diagnostics beat zero diagnostics.
+func (d *JobDispatcher) collectEvents(ctx context.Context, podName, jobName string) []string {
+	var raw []Event
+	if podName != "" {
+		if evs, err := d.Client.ListEventsFor(ctx, d.Namespace, podName, "Pod"); err == nil {
+			raw = append(raw, evs...)
+		}
+	}
+	if jobName != "" {
+		if evs, err := d.Client.ListEventsFor(ctx, d.Namespace, jobName, "Job"); err == nil {
+			raw = append(raw, evs...)
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	// Dedupe by (reason, message); the API server may return the same event
+	// twice when a repeating condition has both a first and last timestamp.
+	type key struct{ reason, message string }
+	seen := map[key]int{}
+	lines := make([]string, 0, len(raw))
+	for _, e := range raw {
+		k := key{e.Reason, e.Message}
+		if idx, ok := seen[k]; ok {
+			// Bump the count on the already-formatted line so a repeating
+			// event surfaces as "(xN)" without appearing twice.
+			lines[idx] = formatEventLine(e)
+			continue
+		}
+		seen[k] = len(lines)
+		lines = append(lines, formatEventLine(e))
+	}
+	return lines
+}
+
+// formatEventLine renders one Event as
+// "<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE> (xN)". An empty timestamp field is
+// rendered as "-" so the columns still line up; Count is omitted when 1.
+func formatEventLine(e Event) string {
+	ts := e.LastTimestamp
+	if ts == "" {
+		ts = e.FirstTimestamp
+	}
+	if ts == "" {
+		ts = "-"
+	}
+	line := fmt.Sprintf("%s  %s  %s  %s", ts, e.Type, e.Reason, e.Message)
+	if e.Count > 1 {
+		line += fmt.Sprintf(" (x%d)", e.Count)
+	}
+	return line
+}
+
 // deadlineAfterStart returns a Timeout-shaped StartFailure when the Job named
 // jobName carries a Failed/DeadlineExceeded condition. The caller has already
 // confirmed via the Pod that the container reached Running/Terminated, so a

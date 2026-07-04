@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,20 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/lock"
 )
+
+// WorkerPodLogFile is the per-run sidecar carrying the worker container's
+// stdout+stderr, captured via Dispatcher.Diagnostics whenever the run produced
+// no usable output. The per-run Web UI page reads it verbatim so an operator
+// can see the underlying failure without shelling into the cluster (issue #671).
+const WorkerPodLogFile = "worker-pod.log"
+
+// WorkerPodEventsFile is the per-run sidecar carrying the formatted Pod-and-
+// Job Events (FailedScheduling, FailedMount, BackOff, ...) recovered
+// alongside the container log. One event per line, sorted so the newest
+// entries appear last.
+const WorkerPodEventsFile = "worker-pod-events.txt"
 
 // summaryDelimiter introduced the legacy "Agentloop runs" markdown table that
 // the loop appended to every issue body. The table has been retired in favour
@@ -71,6 +85,39 @@ type startFailure struct {
 	// startOne. "setup" covers leader-side git/credential-helper failures
 	// that abort the run before the worker Pod is dispatched.
 	Kind string `json:"kind,omitempty"`
+}
+
+// writeWorkerDiagnostics fetches whatever post-mortem information the
+// dispatcher can still recover about the worker (container log, Pod/Job
+// Events) and persists it alongside start-failure.json as worker-pod.log and
+// worker-pod-events.txt. Called from every no-output classification site so
+// the per-run Web UI carries the real "why did this fail" signal that used to
+// require `kubectl logs job/<name>` (issue #671).
+//
+// Errors are logged, not returned: a diagnostics-collection failure must
+// never flip the run's outcome. An empty runDir or a nil dispatcher is a
+// no-op, so callers can call this without pre-checking.
+func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatcher, info lock.Info) {
+	if runDir == "" || d == nil {
+		return
+	}
+	diag, err := d.Diagnostics(ctx, info)
+	if err != nil {
+		log.Printf("worker diagnostics for %s: %v", filepath.Base(runDir), err)
+		// Fall through: whatever partial diag was populated is still worth
+		// writing.
+	}
+	if len(diag.PodLog) > 0 {
+		body := diag.PodLog
+		if diag.PodLogTruncated {
+			body = append(body, []byte("\n\n[truncated]\n")...)
+		}
+		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), body, 0o644)
+	}
+	if len(diag.Events) > 0 {
+		body := strings.Join(diag.Events, "\n") + "\n"
+		_ = os.WriteFile(filepath.Join(runDir, WorkerPodEventsFile), []byte(body), 0o644)
+	}
 }
 
 // writeStartFailure persists the per-run start-failure.json sidecar. Errors
