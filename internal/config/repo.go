@@ -81,6 +81,11 @@ func LoadRepo(dir string) (*Repo, error) {
 	return repo, nil
 }
 
+// Validate reports whether r is a well-formed Repo. Exposed so alternate
+// loaders (e.g. the internal/configdb SQLite store) can reuse the same
+// cross-prompt invariants LoadRepo enforces.
+func (r *Repo) Validate() error { return r.validate() }
+
 func (r *Repo) validate() error {
 	if len(r.Prompts) == 0 {
 		return fmt.Errorf("no prompts found in %s/prompts", r.Dir)

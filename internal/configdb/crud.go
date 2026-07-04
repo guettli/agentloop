@@ -1,0 +1,498 @@
+package configdb
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/guettli/agentloop/internal/config"
+)
+
+// ErrNotFound is returned by LoadOne when no repo row exists for the given
+// name. Callers can distinguish "no such repo" from a genuine DB error with
+// errors.Is.
+var ErrNotFound = errors.New("configdb: repo not found")
+
+// UpsertRepo writes r and its Prompts into the store, replacing any existing
+// rows for the same repo name. Everything runs in a single transaction so a
+// mid-write crash leaves the repo either fully at the previous version or
+// fully at the new one — never half-migrated.
+//
+// r is validated first with r.Validate(). Storing an already-invalid Repo is
+// a programmer error and yields an error before the write is attempted.
+func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
+	if r == nil {
+		return fmt.Errorf("configdb: UpsertRepo: repo is nil")
+	}
+	if r.Config == nil {
+		return fmt.Errorf("configdb: UpsertRepo: repo %q has nil Config", r.Name)
+	}
+	// Repo.Validate only enforces cross-prompt structural invariants; the
+	// Config's own rules (usernames non-empty, webhookSecret length, etc.)
+	// live on Config.Validate — call both so a malformed Config cannot be
+	// persisted the way it cannot be loaded from a config.yaml.
+	if err := r.Config.Validate(); err != nil {
+		return fmt.Errorf("configdb: UpsertRepo %q: %w", r.Name, err)
+	}
+	if err := r.Validate(); err != nil {
+		return fmt.Errorf("configdb: UpsertRepo %q: %w", r.Name, err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("configdb: begin UpsertRepo %q: %w", r.Name, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// A full replace (DELETE then INSERT) is simpler and safer than diffing
+	// each side table row-by-row. ON DELETE CASCADE fans out to
+	// repo_username / repo_exclusion_label / repo_supervisor_notify_url /
+	// prompt / prompt_route so a single DELETE clears the entire subtree.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM repo WHERE name = ?`, r.Name); err != nil {
+		return fmt.Errorf("configdb: clear repo %q: %w", r.Name, err)
+	}
+
+	cfg := r.Config
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO repo (
+			name, dir,
+			repo_url, bot_username, head_branch,
+			rate_limit_window_sec, rate_limit_max, default_prompts,
+			idle_alert_window_sec, stuck_alert_window_sec,
+			webhook_secret, worker_image, devcontainer
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, r.Dir,
+		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
+		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
+		durationToSec(cfg.IdleAlertWindow), durationToSec(cfg.StuckAlertWindow),
+		cfg.WebhookSecret, cfg.WorkerImage, boolToInt(cfg.Devcontainer),
+	); err != nil {
+		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
+	}
+
+	for i, u := range cfg.Usernames {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_username (repo_name, username, is_bot, ordinal) VALUES (?,?,0,?)`,
+			r.Name, u, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert username[%d] for %q: %w", i, r.Name, err)
+		}
+	}
+	for i, u := range cfg.BotUsernames {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_username (repo_name, username, is_bot, ordinal) VALUES (?,?,1,?)`,
+			r.Name, u, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert botUsername[%d] for %q: %w", i, r.Name, err)
+		}
+	}
+	for i, lbl := range cfg.ExclusionLabels {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_exclusion_label (repo_name, label, ordinal) VALUES (?,?,?)`,
+			r.Name, lbl, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert exclusionLabel[%d] for %q: %w", i, r.Name, err)
+		}
+	}
+	for i, u := range cfg.SupervisorNotifyURLs {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_supervisor_notify_url (repo_name, url, ordinal) VALUES (?,?,?)`,
+			r.Name, u, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert supervisorNotifyURL[%d] for %q: %w", i, r.Name, err)
+		}
+	}
+
+	for _, p := range r.Prompts {
+		if err := insertPrompt(ctx, tx, r.Name, p, r.Builtin[p.Name]); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("configdb: commit UpsertRepo %q: %w", r.Name, err)
+	}
+	return nil
+}
+
+func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Prompt, builtin bool) error {
+	if p == nil {
+		return fmt.Errorf("configdb: insert prompt for %q: prompt is nil", repoName)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO prompt (
+			repo_name, name, path,
+			input_label, in_process_label, output_label,
+			open_only, concurrency, timeout_sec,
+			max_restarts, max_infra_retries, max_timeouts,
+			ci_gate_label, max_ci_fixes, ci_pending_timeout_sec,
+			max_issue_updates, max_pr_feedback,
+			ci_pass_label, auto_merge_label, waiting_for_review_label,
+			merge_method, max_conflict_fixes, merge_fix_concurrency,
+			max_unknown_mergeability_polls, update_issue_body,
+			builtin, body
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		repoName, p.Name, p.Path,
+		p.InputLabel, p.InProcessLabel, p.OutputLabel,
+		boolToInt(p.OpenOnly), p.Concurrency, durationToSec(p.Timeout),
+		p.MaxRestarts, p.MaxInfraRetries, p.MaxTimeouts,
+		p.CIGateLabel, p.MaxCIFixes, durationToSec(p.CIPendingTimeout),
+		p.MaxIssueUpdates, p.MaxPRFeedback,
+		p.CIPassLabel, p.AutoMergeLabel, p.WaitingForReviewLabel,
+		p.MergeMethod, p.MaxConflictFixes, p.MergeFixConcurrency,
+		p.MaxUnknownMergeabilityPolls, boolToInt(p.UpdateIssueBody),
+		boolToInt(builtin), p.Body,
+	); err != nil {
+		return fmt.Errorf("configdb: insert prompt %q/%q: %w", repoName, p.Name, err)
+	}
+	// Routes are sorted by token before write so the order is deterministic
+	// across the round-trip test, matching how the file loader would surface
+	// them (maps in Go have no ordering).
+	tokens := make([]string, 0, len(p.Routes))
+	for t := range p.Routes {
+		tokens = append(tokens, t)
+	}
+	sort.Strings(tokens)
+	for _, tok := range tokens {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO prompt_route (repo_name, prompt_name, token, target) VALUES (?,?,?,?)`,
+			repoName, p.Name, tok, p.Routes[tok],
+		); err != nil {
+			return fmt.Errorf("configdb: insert route %q/%q/%q: %w", repoName, p.Name, tok, err)
+		}
+	}
+	return nil
+}
+
+// DeleteRepo removes the repo (and, via ON DELETE CASCADE, every side row
+// hanging off it) in a single transaction. Deleting a name that does not
+// exist is not an error — DeleteRepo is idempotent.
+func (s *Store) DeleteRepo(ctx context.Context, name string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("configdb: begin DeleteRepo %q: %w", name, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM repo WHERE name = ?`, name); err != nil {
+		return fmt.Errorf("configdb: delete repo %q: %w", name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("configdb: commit DeleteRepo %q: %w", name, err)
+	}
+	return nil
+}
+
+// LoadOne rebuilds the config.Repo for name from the store. Applies the
+// same applyDefaults + validate the file loader runs so callers cannot
+// observe a malformed repo just because the DB happens to contain one.
+func (s *Store) LoadOne(ctx context.Context, name string) (*config.Repo, error) {
+	repo, err := s.loadRepoRow(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadRepoSideTables(ctx, repo); err != nil {
+		return nil, err
+	}
+	if err := s.loadPrompts(ctx, repo); err != nil {
+		return nil, err
+	}
+	repo.Config.ApplyDefaults()
+	if err := repo.Config.Validate(); err != nil {
+		return nil, fmt.Errorf("configdb: invalid config for repo %q: %w", name, err)
+	}
+	if err := repo.Validate(); err != nil {
+		return nil, fmt.Errorf("configdb: invalid repo %q: %w", name, err)
+	}
+	return repo, nil
+}
+
+// LoadAll returns every repo in the store, sorted by name so callers get a
+// stable iteration order.
+func (s *Store) LoadAll(ctx context.Context) ([]*config.Repo, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM repo ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("configdb: list repos: %w", err)
+	}
+	names, err := scanStrings(rows)
+	if err != nil {
+		return nil, fmt.Errorf("configdb: scan repo names: %w", err)
+	}
+	out := make([]*config.Repo, 0, len(names))
+	for _, n := range names {
+		r, err := s.LoadOne(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, error) {
+	var (
+		dir, repoURL, botUsername, headBranch   string
+		rateLimitWindowSec                      int64
+		rateLimitMax                            int
+		defaultPrompts                          int
+		idleAlertWindowSec, stuckAlertWindowSec int64
+		webhookSecret, workerImage              string
+		devcontainer                            int
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT dir, repo_url, bot_username, head_branch,
+		       rate_limit_window_sec, rate_limit_max, default_prompts,
+		       idle_alert_window_sec, stuck_alert_window_sec,
+		       webhook_secret, worker_image, devcontainer
+		  FROM repo
+		 WHERE name = ?`,
+		name,
+	).Scan(
+		&dir, &repoURL, &botUsername, &headBranch,
+		&rateLimitWindowSec, &rateLimitMax, &defaultPrompts,
+		&idleAlertWindowSec, &stuckAlertWindowSec,
+		&webhookSecret, &workerImage, &devcontainer,
+	)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("configdb: load repo %q: %w", name, err)
+	}
+	return &config.Repo{
+		Name: name,
+		Dir:  dir,
+		Config: &config.Config{
+			RepoURL:          repoURL,
+			BotUsername:      botUsername,
+			HeadBranch:       headBranch,
+			RateLimitWindow:  secToDuration(rateLimitWindowSec),
+			RateLimitMax:     rateLimitMax,
+			DefaultPrompts:   defaultPrompts != 0,
+			IdleAlertWindow:  secToDuration(idleAlertWindowSec),
+			StuckAlertWindow: secToDuration(stuckAlertWindowSec),
+			WebhookSecret:    webhookSecret,
+			WorkerImage:      workerImage,
+			Devcontainer:     devcontainer != 0,
+		},
+		Builtin: map[string]bool{},
+	}, nil
+}
+
+func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error {
+	// Usernames + BotUsernames come from the same table; is_bot decides
+	// which slice each row lands in. ORDER BY (is_bot, ordinal) preserves
+	// the write-time ordering per bucket.
+	//
+	// Each helper fully consumes and closes its *sql.Rows before returning
+	// so the single-connection pool (SetMaxOpenConns=1) does not deadlock
+	// on a follow-up query. Nesting an open rows iterator around another
+	// query on the same *sql.DB would hang forever.
+	if err := s.loadUsernames(ctx, repo); err != nil {
+		return err
+	}
+	if err := s.loadExclusionLabels(ctx, repo); err != nil {
+		return err
+	}
+	return s.loadSupervisorURLs(ctx, repo)
+}
+
+func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT username, is_bot FROM repo_username WHERE repo_name = ? ORDER BY is_bot, ordinal`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load usernames for %q: %w", repo.Name, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			u     string
+			isBot int
+		)
+		if err := rows.Scan(&u, &isBot); err != nil {
+			return fmt.Errorf("configdb: scan username row for %q: %w", repo.Name, err)
+		}
+		if isBot != 0 {
+			repo.Config.BotUsernames = append(repo.Config.BotUsernames, u)
+		} else {
+			repo.Config.Usernames = append(repo.Config.Usernames, u)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("configdb: iterate usernames for %q: %w", repo.Name, err)
+	}
+	return nil
+}
+
+func (s *Store) loadExclusionLabels(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT label FROM repo_exclusion_label WHERE repo_name = ? ORDER BY ordinal`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load exclusion labels for %q: %w", repo.Name, err)
+	}
+	strs, err := scanStrings(rows)
+	if err != nil {
+		return fmt.Errorf("configdb: scan exclusion labels for %q: %w", repo.Name, err)
+	}
+	repo.Config.ExclusionLabels = strs
+	return nil
+}
+
+func (s *Store) loadSupervisorURLs(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT url FROM repo_supervisor_notify_url WHERE repo_name = ? ORDER BY ordinal`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load supervisor URLs for %q: %w", repo.Name, err)
+	}
+	strs, err := scanStrings(rows)
+	if err != nil {
+		return fmt.Errorf("configdb: scan supervisor URLs for %q: %w", repo.Name, err)
+	}
+	repo.Config.SupervisorNotifyURLs = strs
+	return nil
+}
+
+func (s *Store) loadPrompts(ctx context.Context, repo *config.Repo) error {
+	// Buffer every prompt row before loading routes for any of them: with
+	// SetMaxOpenConns=1 an open *sql.Rows holds the only connection, so a
+	// nested loadRoutes call inside the iterator would deadlock.
+	prompts, err := s.scanPromptRows(ctx, repo)
+	if err != nil {
+		return err
+	}
+	for _, p := range prompts {
+		if err := s.loadRoutes(ctx, repo.Name, p); err != nil {
+			return err
+		}
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("configdb: invalid prompt %q/%q: %w", repo.Name, p.Name, err)
+		}
+		repo.Prompts = append(repo.Prompts, p)
+	}
+	return nil
+}
+
+func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*config.Prompt, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT name, path,
+		       input_label, in_process_label, output_label,
+		       open_only, concurrency, timeout_sec,
+		       max_restarts, max_infra_retries, max_timeouts,
+		       ci_gate_label, max_ci_fixes, ci_pending_timeout_sec,
+		       max_issue_updates, max_pr_feedback,
+		       ci_pass_label, auto_merge_label, waiting_for_review_label,
+		       merge_method, max_conflict_fixes, merge_fix_concurrency,
+		       max_unknown_mergeability_polls, update_issue_body,
+		       builtin, body
+		  FROM prompt
+		 WHERE repo_name = ?
+		 ORDER BY name`,
+		repo.Name,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("configdb: load prompts for %q: %w", repo.Name, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*config.Prompt
+	for rows.Next() {
+		var (
+			p                                  config.Prompt
+			openOnly, updateIssueBody, builtin int
+			timeoutSec, ciPendingTimeoutSec    int64
+		)
+		if err := rows.Scan(
+			&p.Name, &p.Path,
+			&p.InputLabel, &p.InProcessLabel, &p.OutputLabel,
+			&openOnly, &p.Concurrency, &timeoutSec,
+			&p.MaxRestarts, &p.MaxInfraRetries, &p.MaxTimeouts,
+			&p.CIGateLabel, &p.MaxCIFixes, &ciPendingTimeoutSec,
+			&p.MaxIssueUpdates, &p.MaxPRFeedback,
+			&p.CIPassLabel, &p.AutoMergeLabel, &p.WaitingForReviewLabel,
+			&p.MergeMethod, &p.MaxConflictFixes, &p.MergeFixConcurrency,
+			&p.MaxUnknownMergeabilityPolls, &updateIssueBody,
+			&builtin, &p.Body,
+		); err != nil {
+			return nil, fmt.Errorf("configdb: scan prompt row for %q: %w", repo.Name, err)
+		}
+		p.OpenOnly = openOnly != 0
+		p.UpdateIssueBody = updateIssueBody != 0
+		p.Timeout = secToDuration(timeoutSec)
+		p.CIPendingTimeout = secToDuration(ciPendingTimeoutSec)
+		if builtin != 0 {
+			repo.Builtin[p.Name] = true
+		}
+		pc := p
+		out = append(out, &pc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("configdb: iterate prompts for %q: %w", repo.Name, err)
+	}
+	return out, nil
+}
+
+func (s *Store) loadRoutes(ctx context.Context, repoName string, p *config.Prompt) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT token, target FROM prompt_route WHERE repo_name = ? AND prompt_name = ?`,
+		repoName, p.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load routes for %q/%q: %w", repoName, p.Name, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var tok, target string
+		if err := rows.Scan(&tok, &target); err != nil {
+			return fmt.Errorf("configdb: scan route for %q/%q: %w", repoName, p.Name, err)
+		}
+		if p.Routes == nil {
+			p.Routes = map[string]string{}
+		}
+		p.Routes[tok] = target
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("configdb: iterate routes for %q/%q: %w", repoName, p.Name, err)
+	}
+	return nil
+}
+
+func scanStrings(rows *sql.Rows) ([]string, error) {
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// durationToSec truncates to whole seconds. Every config.Config /
+// config.Prompt duration this store persists is currently a coarse
+// operator-facing budget (rate-limit window, alert window, timeout, CI-pending
+// window) that operators write in Go-duration strings like "1h" or "30m", so
+// sub-second precision is not meaningful. Round-trip tests pin this contract.
+func durationToSec(d time.Duration) int64 {
+	return int64(d / time.Second)
+}
+
+func secToDuration(s int64) time.Duration {
+	return time.Duration(s) * time.Second
+}

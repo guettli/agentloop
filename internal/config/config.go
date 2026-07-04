@@ -252,6 +252,16 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// ApplyDefaults fills in any unset fields on c with the package-level defaults.
+// Exposed so alternate loaders (e.g. the internal/configdb SQLite store) can
+// rehydrate a Config from persisted columns without duplicating the default
+// resolution baked into Load.
+func (c *Config) ApplyDefaults() { c.applyDefaults() }
+
+// Validate reports whether c is a well-formed Config. Exposed so alternate
+// loaders can reuse the same rules Load applies.
+func (c *Config) Validate() error { return c.validate() }
+
 // AllowedAuthors returns the union of human Usernames and BotUsernames in a
 // fresh slice. Callers that filter comments or check issue authorship should
 // use this rather than reading Usernames directly so that trusted automation
