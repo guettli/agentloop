@@ -58,7 +58,7 @@ type stuckState struct {
 // after a successful send, so transient failures get retried automatically on
 // the next tick.
 func (r *Runner) checkStuck(ctx context.Context) error {
-	window := r.Loop.Config.StuckAlertWindow
+	window := r.Repo.Config.StuckAlertWindow
 	if window <= 0 || r.Notifier == nil {
 		return nil
 	}
@@ -104,10 +104,10 @@ func (r *Runner) checkStuck(ctx context.Context) error {
 	}
 
 	title := fmt.Sprintf("[%s] stuck: inputs=%d started=0 for %s",
-		r.Loop.Name, totalInputs, formatIdleDuration(stalled))
+		r.Repo.Name, totalInputs, formatIdleDuration(stalled))
 	body := r.stuckBody(stalled, totalInputs)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {
-		log.Printf("stuck notify loop %s: %s", r.Loop.Name, notify.JoinForLog(err))
+		log.Printf("stuck notify loop %s: %s", r.Repo.Name, notify.JoinForLog(err))
 		return nil
 	}
 	r.stats.stuckAlerted++
@@ -154,7 +154,7 @@ func isUnexplainedZero(s *tickStats, inCooldown bool) (bool, int) {
 func (r *Runner) stuckBody(stalled time.Duration, totalInputs int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Loop %s has %d input issue(s) but has started no agent in %s.\n",
-		r.Loop.Name, totalInputs, formatIdleDuration(stalled))
+		r.Repo.Name, totalInputs, formatIdleDuration(stalled))
 	keys := make([]string, 0, len(r.stats.inputs))
 	for k := range r.stats.inputs {
 		keys = append(keys, k)
@@ -173,7 +173,7 @@ func (r *Runner) stuckBody(stalled time.Duration, totalInputs int) string {
 		r.stats.skipped, r.stats.waiting, r.stats.rateLimited)
 	fmt.Fprintf(&b, "Unexplained zero-starts: %d.\n", unexplained)
 	fmt.Fprintf(&b, "Grep the leader Pod log for `tick loop=%s started=0` to find the failing dispatch.",
-		r.Loop.Name)
+		r.Repo.Name)
 	return b.String()
 }
 

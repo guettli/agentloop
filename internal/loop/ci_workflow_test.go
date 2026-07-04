@@ -20,7 +20,7 @@ func TestCheckCIWorkflowsOpensIssueOnFailure(t *testing.T) {
 		{WorkflowName: "build", RunID: 1, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -66,7 +66,7 @@ func TestCheckCIWorkflowsDedupesAgainstOpenIssue(t *testing.T) {
 		{WorkflowName: "build", RunID: 9, Conclusion: "failure", HTMLURL: "https://example.test/runs/9"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	// A live lock keeps finish() and reconcile from acting on issue 7,
 	// which would otherwise try to read a missing run output or flag the
 	// lock as orphaned and pull the test off the dedup path under test.
@@ -97,7 +97,7 @@ func TestCheckCIWorkflowsSkipsNonFailingRuns(t *testing.T) {
 		{WorkflowName: "deploy", RunID: 4, Conclusion: "", HTMLURL: "https://example.test/runs/4"}, // in-progress
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -154,7 +154,7 @@ func TestCheckCIWorkflowsClosedDuplicateDoesNotDedup(t *testing.T) {
 		{WorkflowName: "build", RunID: 9, Conclusion: "failure"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -176,7 +176,7 @@ func TestCheckCIWorkflowsMarkerSurvivesStateTransition(t *testing.T) {
 	// code prompt's InputLabel plus the CIFailureLabel dedup marker.
 	f.add(7, "guettli", "open", "loop/code", config.CIFailureLabel)
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	// Walk every transition the code prompt would drive the issue through.
 	// Each step uses withLoopLabel, the same helper every production

@@ -41,7 +41,7 @@
 
 {#if dashboard}
   <div class="card" style="margin-bottom:1rem">
-    <h3>All loops</h3>
+    <h3>All repos</h3>
     <div class="row" style="gap:1rem;flex-wrap:wrap">
       <span class="badge {badgeClass(dashboard.total.health)}">{dashboard.total.health}</span>
       <span>total <b>{dashboard.total.total}</b></span>
@@ -78,5 +78,5 @@
 {#if loading && loops.length === 0}
   <p class="muted">Loading…</p>
 {:else if loops.length === 0 && !error}
-  <p class="muted">No loops configured.</p>
+  <p class="muted">No repos configured.</p>
 {/if}

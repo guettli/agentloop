@@ -93,7 +93,7 @@ func (r *Runner) adoptWorkers(ctx context.Context) error {
 // not need the bump.
 func (r *Runner) adoptManualRestart(ctx context.Context) error {
 	byInProcess := map[string]*config.Prompt{}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		byInProcess[p.InProcessLabel] = p
 	}
 	seen := map[int]bool{}

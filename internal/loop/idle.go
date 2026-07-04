@@ -51,7 +51,7 @@ type idleState struct {
 // after a successful send, so transient failures get retried automatically
 // on the next tick.
 func (r *Runner) checkIdle(ctx context.Context) error {
-	window := r.Loop.Config.IdleAlertWindow
+	window := r.Repo.Config.IdleAlertWindow
 	if window <= 0 || r.Notifier == nil {
 		return nil
 	}
@@ -89,10 +89,10 @@ func (r *Runner) checkIdle(ctx context.Context) error {
 		return nil
 	}
 
-	title := fmt.Sprintf("[%s] idle: no agent started in %s", r.Loop.Name, formatIdleDuration(idle))
+	title := fmt.Sprintf("[%s] idle: no agent started in %s", r.Repo.Name, formatIdleDuration(idle))
 	body := r.idleBody(idle)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {
-		log.Printf("idle notify loop %s: %s", r.Loop.Name, notify.JoinForLog(err))
+		log.Printf("idle notify loop %s: %s", r.Repo.Name, notify.JoinForLog(err))
 		return nil
 	}
 	r.stats.idleAlerted++
@@ -105,7 +105,7 @@ func (r *Runner) checkIdle(ctx context.Context) error {
 // operator can decide between "no work labelled" and "agent is blocked".
 func (r *Runner) idleBody(idle time.Duration) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Loop %s has not started any agent in %s.\n", r.Loop.Name, formatIdleDuration(idle))
+	fmt.Fprintf(&b, "Loop %s has not started any agent in %s.\n", r.Repo.Name, formatIdleDuration(idle))
 	keys := make([]string, 0, len(r.stats.inputs))
 	for k := range r.stats.inputs {
 		keys = append(keys, k)

@@ -33,7 +33,7 @@ func TestRenderRunUILink(t *testing.T) {
 // (issue #587): both an old and a new run, only a new run (no prior run), and
 // the no-op when there is no new run name at all.
 func TestAppendRunLinks(t *testing.T) {
-	r := &Runner{Loop: &config.Loop{Name: "r"}}
+	r := &Runner{Repo: &config.Repo{Name: "r"}}
 	const prev = "run-20260101T000000.000000000Z"
 	const curr = "run-20260101T010000.000000000Z"
 

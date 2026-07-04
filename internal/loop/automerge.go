@@ -272,7 +272,7 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 // is already gone (those should already have been retargeted by
 // retargetStaleStackedPR earlier in the same tick).
 func (r *Runner) stackedPRParentIsOpen(ctx context.Context, detail *tracker.PRDetail) (bool, error) {
-	base := r.Loop.Config.HeadBranch
+	base := r.Repo.Config.HeadBranch
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
@@ -301,7 +301,7 @@ func (r *Runner) stackedPRParentIsOpen(ctx context.Context, detail *tracker.PRDe
 // rejecting the edit (e.g. branch protection forbids the new base) escalates
 // to NeedSupervisor instead of thrashing every tick.
 func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, issue forges.Issue, detail *tracker.PRDetail) (bool, error) {
-	base := r.Loop.Config.HeadBranch
+	base := r.Repo.Config.HeadBranch
 	if detail.Base == "" || detail.Base == base {
 		return false, nil
 	}
@@ -332,7 +332,7 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 		// Record the attempt and let the next tick try again. Returning
 		// the forge error would surface a per-issue failure in the tick
 		// summary, which is too noisy for a retry-this-tick situation.
-		log.Printf("loop %s: issue %d: UpdatePRBase(#%d, %q): %v", r.Loop.Name, issue.Number, detail.Number, base, err)
+		log.Printf("loop %s: issue %d: UpdatePRBase(#%d, %q): %v", r.Repo.Name, issue.Number, detail.Number, base, err)
 		if storeErr := st.Set(retargetAttemptsKey, strconv.Itoa(attempts+1)); storeErr != nil {
 			return false, storeErr
 		}
@@ -426,7 +426,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 			return nil
 		}
 	}
-	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
 	}

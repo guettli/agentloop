@@ -176,7 +176,7 @@ func (r *Runner) maybePostPlanFeedbackComment(ctx context.Context, number int, n
 		log.Printf("issue %d: decode %s: %v", number, pendingPlanFeedbackKey, err)
 		return
 	}
-	body := renderPlanFeedbackComment(r.Loop.Name, number, forwarded)
+	body := renderPlanFeedbackComment(r.Repo.Name, number, forwarded)
 	if err := r.Tracker.CreateComment(ctx, number, body); err != nil {
 		log.Printf("issue %d: post plan-feedback comment: %v", number, err)
 	}

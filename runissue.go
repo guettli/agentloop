@@ -256,10 +256,10 @@ func inferAcpxConfig(loopDir, dataDir, cloneDir string) (string, error) {
 		return "", fmt.Errorf("run-issue: cannot infer loop name from clone-dir %q (expected <data>/<loop>/issues/<NNNN>)", cloneDir)
 	}
 	loopName := parts[0]
-	// Confirm the loop exists, then return its acpx-config.
+	// Confirm the repo config exists, then return its acpx-config.
 	cfgDir := loopDir + string(os.PathSeparator) + loopName
-	if _, err := config.LoadLoop(cfgDir); err != nil {
-		return "", fmt.Errorf("run-issue: load loop %q: %w", loopName, err)
+	if _, err := config.LoadRepo(cfgDir); err != nil {
+		return "", fmt.Errorf("run-issue: load repo %q: %w", loopName, err)
 	}
 	return cfgDir + string(os.PathSeparator) + "acpx-config", nil
 }

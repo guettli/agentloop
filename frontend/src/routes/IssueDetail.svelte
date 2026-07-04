@@ -252,7 +252,7 @@
                 {/if}
               </td>
               {#if showAccount}
-                <td class="muted" title="Operator-supplied account label from the loop's acpx-config">
+                <td class="muted" title="Operator-supplied account label from the repo's acpx-config">
                   {run.account || "—"}
                 </td>
               {/if}

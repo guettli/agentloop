@@ -44,9 +44,9 @@ func TestRunSchedulerOutsideClusterFailsFast(t *testing.T) {
 	}
 }
 
-// writeMinimalLoopConfig creates a loop config directory that LoadLoop accepts:
+// writeMinimalRepoConfig creates a repo config directory that LoadRepo accepts:
 // a config.yaml with the required fields plus one prompt file.
-func writeMinimalLoopConfig(t *testing.T, repoURL string) string {
+func writeMinimalRepoConfig(t *testing.T, repoURL string) string {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := "repoURL: " + repoURL + "\nusernames: [tester]\ndefaultPrompts: false\n"
@@ -74,7 +74,7 @@ func writeMinimalLoopConfig(t *testing.T, repoURL string) string {
 // and return nil so tickOnce stays quiet.
 func TestRunLoopWithDispatcherSkipsOnRateLimit(t *testing.T) {
 	repoURL := "https://github.com/example/repo"
-	configDir := writeMinimalLoopConfig(t, repoURL)
+	configDir := writeMinimalRepoConfig(t, repoURL)
 	loopName := filepath.Base(configDir)
 
 	rl := ratelimits.New()
@@ -87,7 +87,7 @@ func TestRunLoopWithDispatcherSkipsOnRateLimit(t *testing.T) {
 	})
 
 	factoryCalls := 0
-	factory := func(*config.Loop) (agent.Dispatcher, error) {
+	factory := func(*config.Repo) (agent.Dispatcher, error) {
 		factoryCalls++
 		return nil, nil
 	}
@@ -126,7 +126,7 @@ func TestRunLoopWithDispatcherSkipsOnRateLimit(t *testing.T) {
 // would needlessly stall webhook responsiveness.
 func TestRunLoopWithDispatcherIgnoresSecondaryRateLimit(t *testing.T) {
 	repoURL := "https://github.com/example/repo"
-	configDir := writeMinimalLoopConfig(t, repoURL)
+	configDir := writeMinimalRepoConfig(t, repoURL)
 	loopName := filepath.Base(configDir)
 
 	rl := ratelimits.New()
@@ -138,7 +138,7 @@ func TestRunLoopWithDispatcherIgnoresSecondaryRateLimit(t *testing.T) {
 	})
 
 	factoryCalls := 0
-	factory := func(*config.Loop) (agent.Dispatcher, error) {
+	factory := func(*config.Repo) (agent.Dispatcher, error) {
 		factoryCalls++
 		return nil, nil
 	}

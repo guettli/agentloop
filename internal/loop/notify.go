@@ -64,7 +64,7 @@ func (r *Runner) notifySupervisorOne(ctx context.Context, issue forges.Issue) er
 	if already {
 		return nil
 	}
-	title := fmt.Sprintf("[%s] Issue #%d needs supervisor", r.Loop.Name, issue.Number)
+	title := fmt.Sprintf("[%s] Issue #%d needs supervisor", r.Repo.Name, issue.Number)
 	body := fmt.Sprintf("Issue #%d: %s\n%s\n\nLabel %s set; agentloop will not act on it until cleared.",
 		issue.Number, issue.Title, issue.HTMLURL, SupervisorLabel)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {

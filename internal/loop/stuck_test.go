@@ -82,7 +82,7 @@ func TestCheckStuckSeedsOnFirstUnexplainedTick(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -110,7 +110,7 @@ func TestCheckStuckAlertsAfterWindow(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -157,7 +157,7 @@ func TestCheckStuckDedupAndReAlert(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -192,7 +192,7 @@ func TestCheckStuckRecoveryClearsState(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -229,7 +229,7 @@ func TestCheckStuckSilentDuringCooldown(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -265,7 +265,7 @@ func TestCheckStuckSurvivesRestart(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -289,7 +289,7 @@ func TestCheckStuckSurvivesRestart(t *testing.T) {
 func TestCheckStuckDisabledByZeroWindow(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = 0
+	r.Repo.Config.StuckAlertWindow = 0
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -312,7 +312,7 @@ func TestCheckStuckDisabledByZeroWindow(t *testing.T) {
 func TestCheckStuckNoNotifierIsNoop(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	r.Notifier = nil
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
 
@@ -331,7 +331,7 @@ func TestCheckStuckAlertRetriesOnNotifyFailure(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.StuckAlertWindow = time.Hour
+	r.Repo.Config.StuckAlertWindow = time.Hour
 	n := &recordedNotifier{err: errors.New("smtp down")}
 	r.Notifier = n
 	clk := setStuckNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))

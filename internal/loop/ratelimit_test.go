@@ -62,7 +62,7 @@ func TestPollAutoMergeSwallowsRateLimit(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	var hits int
 	r.OnForgeRateLimit = func(prompt string, issue int, op string, _ time.Time) {
@@ -104,7 +104,7 @@ func TestPollAutoMergeRateLimitDoesNotBurnBudget(t *testing.T) {
 	f.prefixErr["issue-1-"] = newGitHubRateLimitErr(t, 30*time.Second)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	// Pre-seed both budgets to 1 so an off-by-one increment would be visible.
 	if err := r.store(1).Set(ciFixAttemptsKey, "1"); err != nil {
@@ -141,7 +141,7 @@ func TestPollAutoMergeRateLimitOnListIssuesAlsoSwallowed(t *testing.T) {
 	f.listIssuesByLabelErr["loop/code-done"] = newGitHubRateLimitErr(t, 30*time.Second)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	var hits int
 	r.OnForgeRateLimit = func(_ string, issue int, _ string, _ time.Time) {
@@ -168,7 +168,7 @@ func TestPollCIGateSwallowsRateLimit(t *testing.T) {
 	f.prefixErr["issue-1-"] = newGitHubRateLimitErr(t, 27*time.Second)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	var hits int
 	r.OnForgeRateLimit = func(_ string, _ int, _ string, _ time.Time) { hits++ }
@@ -201,8 +201,8 @@ func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
 	f.prefixErr["issue-1-"] = newGitHubRateLimitErr(t, 90*time.Second)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
-	r.Loop.Config.RepoURL = "https://github.com/guettli/agentloop"
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Config.RepoURL = "https://github.com/guettli/agentloop"
 	rl := ratelimits.New()
 	r.RateLimits = rl
 
@@ -213,8 +213,8 @@ func TestRateLimitsReporterReceivesPrimary(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("rate-limits tracker has %d entries, want 1", len(got))
 	}
-	if got[0].Loop != r.Loop.Name {
-		t.Errorf("loop = %q, want %q", got[0].Loop, r.Loop.Name)
+	if got[0].Loop != r.Repo.Name {
+		t.Errorf("loop = %q, want %q", got[0].Loop, r.Repo.Name)
 	}
 	if got[0].Repo != "https://github.com/guettli/agentloop" {
 		t.Errorf("repo = %q, want the loop's repoURL", got[0].Repo)
@@ -307,7 +307,7 @@ func TestPollAutoMergeNonRateLimitErrorStillSurfaces(t *testing.T) {
 	f.prefixErr["issue-1-"] = errors.New("boom: 500 internal server error")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err == nil {
 		t.Fatal("Run should surface non-rate-limit errors")

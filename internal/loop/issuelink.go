@@ -49,7 +49,7 @@ func (r *Runner) syncCodePRIssueLink(ctx context.Context, issue forges.Issue, pr
 		return fmt.Errorf("get PR #%d body: %w", prNumber, err)
 	}
 	newBody := prependManagedSection(body, issueLinkMarker, renderIssueLinkSection(issue))
-	newBody = forceTopManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
+	newBody = forceTopManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
 	if newBody == body {
 		return nil
 	}

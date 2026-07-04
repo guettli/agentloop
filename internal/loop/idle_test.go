@@ -25,7 +25,7 @@ func setIdleNow(r *Runner, start time.Time) *time.Time {
 func TestCheckIdleSeedsOnFirstTickAndDoesNotAlert(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -53,7 +53,7 @@ func TestCheckIdleSeedsOnFirstTickAndDoesNotAlert(t *testing.T) {
 func TestCheckIdleNoAlertWithinWindow(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -76,7 +76,7 @@ func TestCheckIdleAlertsAfterWindow(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -113,7 +113,7 @@ func TestCheckIdleDedupAndReAlert(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -156,7 +156,7 @@ func TestCheckIdleResetOnStart(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -193,7 +193,7 @@ func TestCheckIdleResetOnStart(t *testing.T) {
 func TestCheckIdleDisabledByZeroWindow(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = 0
+	r.Repo.Config.IdleAlertWindow = 0
 	n := &recordedNotifier{}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
@@ -219,7 +219,7 @@ func TestCheckIdleDisabledByZeroWindow(t *testing.T) {
 func TestCheckIdleNoNotifierIsNoop(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	r.Notifier = nil
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))
 
@@ -241,7 +241,7 @@ func TestCheckIdleAlertRetriesOnNotifyFailure(t *testing.T) {
 	captureLog(t)
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Config.IdleAlertWindow = time.Hour
+	r.Repo.Config.IdleAlertWindow = time.Hour
 	n := &recordedNotifier{err: errors.New("smtp down")}
 	r.Notifier = n
 	clk := setIdleNow(r, time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC))

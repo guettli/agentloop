@@ -32,7 +32,7 @@ const (
 
 // State is one active rate-limit cooldown as the Web UI sees it.
 type State struct {
-	// Loop is the agentloop loop name (matches config.Loop.Name).
+	// Loop is the agentloop loop name (matches config.Repo.Name).
 	Loop string
 
 	// Repo is the loop's configured repoURL, the natural granularity for

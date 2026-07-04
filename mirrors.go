@@ -100,7 +100,7 @@ func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registr
 // mirror (open DB, start the Reconciler) on first use and running ColdSync once
 // before the first read. On any mirror-open error it logs and returns the bare
 // live client (passthrough degraded mode).
-func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracker.Tracker, error) {
+func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracker.Tracker, error) {
 	// Fast path: the loop's mirror is already built — avoid tracker.New (which
 	// does network forge-type detection) on every tick.
 	r.mu.Lock()
@@ -159,7 +159,7 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Loop) (tracke
 // process. Non-fatal: the periodic tick + hourly resync keep the loop working
 // without a webhook. The install outcome is recorded on lm so the loop runner
 // can warn on issues discovered by periodic polling alone (issue #540).
-func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Loop) {
+func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Repo) {
 	if r.webhookSecret == "" || r.webhookBaseURL == "" {
 		r.mu.Lock()
 		lm.webhookOK = false
@@ -212,7 +212,7 @@ func (r *mirrorRegistry) webhookStatusFor(name string) (ok bool, reason string) 
 
 // build opens the mirror for a loop and starts its Reconciler. It must be
 // called with r.mu held.
-func (r *mirrorRegistry) build(l *config.Loop, under tracker.Tracker) *loopMirror {
+func (r *mirrorRegistry) build(l *config.Repo, under tracker.Tracker) *loopMirror {
 	mm := forgeMetrics{reg: r.reg, loop: l.Name}
 	dir := filepath.Join(r.dataDir, l.Name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -466,7 +466,7 @@ func (r *mirrorRegistry) Close() {
 // coldSyncLabels returns the issue labels and PR labels ColdSync / the hourly
 // resync should re-list for a loop: every prompt's input/in-process/output/CI
 // labels plus the supervisor and plan-PR labels.
-func coldSyncLabels(l *config.Loop) (issueLabels, prLabels []string) {
+func coldSyncLabels(l *config.Repo) (issueLabels, prLabels []string) {
 	for _, p := range l.Prompts {
 		issueLabels = append(issueLabels, p.InputLabel, p.InProcessLabel, p.OutputLabel)
 		if p.CIGateLabel != "" {

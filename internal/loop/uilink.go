@@ -50,8 +50,8 @@ func (r *Runner) appendRunLinks(note, prevName, currName string, number int) str
 	b.WriteString(note)
 	b.WriteString("\n")
 	if prevName != "" {
-		b.WriteString("\n- " + renderRunUILink("old run", r.Loop.Name, number, prevName))
+		b.WriteString("\n- " + renderRunUILink("old run", r.Repo.Name, number, prevName))
 	}
-	b.WriteString("\n- " + renderRunUILink("new run", r.Loop.Name, number, currName))
+	b.WriteString("\n- " + renderRunUILink("new run", r.Repo.Name, number, currName))
 	return b.String()
 }
