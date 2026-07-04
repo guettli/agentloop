@@ -27,8 +27,13 @@ FROM node:22-slim
 # "Auth handover"). Taking the credential helper out of the git auth path
 # eliminates the failure class tracked by issue #603 (a helper string in
 # ~/.gitconfig that pointed at a bare-name binary the PVC no longer carried).
+# sqlite3 and jq are on-cluster debug tools: sqlite3 inspects the mirror
+# forge.db in place (dirty_queue, comments, forge_etags) without kubectl cp,
+# and jq reads the JSON the daemon writes across the PV (run-stats.json,
+# output.json, timeline.json). Both are tiny and read-only in practice.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git openssh-client ca-certificates tini python3-pip curl xz-utils \
+        sqlite3 jq \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 
