@@ -105,18 +105,38 @@ func withLoopLabel(issue forges.Issue, target string) []string {
 	return labels
 }
 
-// withExtraLabel returns the issue's labels with extra appended (deduped).
-// All labels, including any loop/* label, are preserved so a supervisor
-// escalation does not erase the state the issue failed from — the supervisor
-// can see at a glance which step (InputLabel, InProcessLabel, ...) it broke
-// at. Re-processing of escalated issues is prevented elsewhere by skipping
-// any issue that carries NeedSupervisor, not by stripping its loop/* label.
-func withExtraLabel(issue forges.Issue, extra string) []string {
-	labels := labelNames(issue)
-	for _, l := range labels {
-		if l == extra {
-			return labels
-		}
+// escalationLabels returns the label set to write when moving an issue to
+// NeedSupervisor. Any *-in-process label is reverted to its matching InputLabel
+// so that when a supervisor clears NeedSupervisor the issue already sits on an
+// actionable trigger and gets picked up on the next tick with no manual relabel
+// (issue #662). Every other loop/* label (InputLabel, CIGateLabel, OutputLabel)
+// is preserved verbatim — those are already actionable for their respective
+// polls, so NeedSupervisor alone gates further work.
+//
+// SupervisorLabel is appended; any non-loop label the issue carried is
+// preserved. The result never contains both an *-in-process label and its
+// matching InputLabel (only the InputLabel is written), enforcing the "single
+// loop/* label per issue" invariant.
+func (r *Runner) escalationLabels(issue forges.Issue) []string {
+	revert := map[string]string{}
+	for _, p := range r.Loop.Prompts {
+		revert[p.InProcessLabel] = p.InputLabel
 	}
-	return append(labels, extra)
+	seen := map[string]bool{}
+	var out []string
+	for _, l := range labelNames(issue) {
+		target := l
+		if repl, ok := revert[l]; ok {
+			target = repl
+		}
+		if seen[target] {
+			continue
+		}
+		seen[target] = true
+		out = append(out, target)
+	}
+	if !seen[SupervisorLabel] {
+		out = append(out, SupervisorLabel)
+	}
+	return out
 }

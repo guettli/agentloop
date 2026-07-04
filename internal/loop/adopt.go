@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -63,26 +62,35 @@ func (r *Runner) adoptWorkers(ctx context.Context) error {
 	return nil
 }
 
-// adoptManualRestart routes issues whose NeedSupervisor label was cleared by
-// a human back to the matching InputLabel so start() picks them up fresh on
-// the next tick. fail() preserves the issue's loop/* label alongside
-// SupervisorLabel (see withExtraLabel) so the supervisor sees which step
-// broke; removing NeedSupervisor alone therefore leaves the issue in
-// InProcessLabel. finish() would then re-process the stale failed run (no
-// lock present) and re-escalate within the same tick — which is exactly the
-// "restart did not work" symptom from issue #515.
+// adoptManualRestart is the stale *-in-process reaper. It reverts any
+// *-in-process label to its matching InputLabel when the recorded lock is
+// stale (no live worker) and the issue does not carry NeedSupervisor —
+// covering two shapes of "stuck on the wrong label":
 //
-// The pass identifies a manual-restart candidate by three conditions:
-//   - the issue carries one of this loop's InProcessLabels;
-//   - no live per-issue lock is present (otherwise an agent is still running);
-//   - the per-issue meta carries manualRestartPendingKey (written by fail()
-//     when the previous escalation happened, so we know this is a
-//     post-escalation state rather than e.g. a tampered label).
+//   - **Legacy manual-restart**: an issue escalated by a pre-#662 fail()
+//     preserved its *-in-process label alongside NeedSupervisor. Clearing
+//     NeedSupervisor left the issue on *-in-process alone, which is an
+//     in-flight marker rather than an actionable trigger, so start() would
+//     never pick it up. Identified by the manualRestartPendingKey marker the
+//     pre-#662 fail() armed. The current fail() reverts to InputLabel at
+//     escalation time (issue #662) so no new escalations produce this state;
+//     the branch remains here to drain issues that were escalated before the
+//     rollout.
 //
-// For each candidate it drops the InProcessLabel, restores the matching
-// prompt's InputLabel, and consumes the marker. Per-issue budgets and
-// session state were already reset by cleanup() inside fail(), so start()
-// dispatches a genuinely fresh run.
+//   - **Crash-without-escalation**: a daemon crash between start()'s
+//     SetLabels(InProcessLabel) and its lock.Write leaves the issue on
+//     *-in-process with no lock and no run dir. finish() would then treat
+//     it as "no run was found" and escalate — but nothing actually failed,
+//     the run was never dispatched. Reverting to InputLabel lets start()
+//     dispatch a fresh run on the next tick (issue #662).
+//
+// In both cases the label swap is logged loudly so a stuck-issue triage
+// story does not have a silent transition in the middle of it. When the
+// legacy marker is present the pass also bumps the session generation, on
+// the assumption that the prior escalation was rooted in an unrecoverable
+// acpx session (issue #36); the newer fail() bumps it inline, so
+// crash-before-dispatch (no prior dispatch, no session to abandon) does
+// not need the bump.
 func (r *Runner) adoptManualRestart(ctx context.Context) error {
 	byInProcess := map[string]*config.Prompt{}
 	for _, p := range r.Loop.Prompts {
@@ -131,49 +139,51 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 		return nil
 	}
 	st := r.store(issue.Number)
-	_, pending, err := st.Get(manualRestartPendingKey)
+	_, hasMarker, err := st.Get(manualRestartPendingKey)
 	if err != nil {
 		return err
 	}
-	if !pending {
+	// Without the legacy marker, only reap when there is no recorded run
+	// dir — that is the crash-before-dispatch shape. If a run dir exists,
+	// finish() owns the outcome-processing path (advance on success,
+	// escalate on failure) and must run unimpeded.
+	_, hasRunDir, err := st.LatestRunDir()
+	if err != nil {
+		return err
+	}
+	if !hasMarker && hasRunDir {
 		return nil
 	}
-	// Abandon the previous acpx session by bumping the session generation. The
-	// escalation that led here happened because resuming the existing session
-	// kept failing (e.g. acpx "agent needs reconnect", issue #36); since the
-	// session name is otherwise deterministic, a plain re-dispatch would resume
-	// that same broken session forever. Bumping the generation makes
-	// sessionName resolve to a brand-new session on the next start(), so the
-	// manual restart is genuinely fresh. cleanup() does not reset this counter,
-	// so the new name sticks for all subsequent runs of the issue.
-	gen, err := readCounter(st, sessionGenKey)
-	if err != nil {
-		return err
+	if hasMarker {
+		if err := r.bumpSessionGen(issue.Number); err != nil {
+			return err
+		}
 	}
-	if err := st.Set(sessionGenKey, strconv.Itoa(gen+1)); err != nil {
-		return err
-	}
-	// Restore the matching InputLabel and drop the InProcessLabel: this is
-	// the same shape as handleInfraFailure's re-route to InputLabel, so
-	// start() picks it up on the next tick (its OpenOnly + concurrency
-	// gates still apply). The clone and per-issue budgets were already
-	// cleared by cleanup() inside the prior fail(), so start() dispatches a
-	// genuinely fresh run.
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
 		return err
 	}
-	if err := st.Delete(manualRestartPendingKey); err != nil {
-		return err
+	if hasMarker {
+		if err := st.Delete(manualRestartPendingKey); err != nil {
+			return err
+		}
 	}
-	note := fmt.Sprintf(
-		"agentloop: `NeedSupervisor` was cleared; restoring `%s` so a fresh agent run is dispatched on the next tick. "+
-			"A brand-new acpx session is started (the previous one is abandoned), so a stuck session is not resumed again.",
-		p.InputLabel)
+	var note string
+	if hasMarker {
+		note = fmt.Sprintf(
+			"agentloop: `NeedSupervisor` was cleared; restoring `%s` so a fresh agent run is dispatched on the next tick. "+
+				"A brand-new acpx session is started (the previous one is abandoned), so a stuck session is not resumed again.",
+			p.InputLabel)
+	} else {
+		note = fmt.Sprintf(
+			"agentloop: found `%s` with no live agent and no recorded run — a daemon crash between labeling and dispatch is the usual cause. "+
+				"Restoring `%s` so start() dispatches a fresh run on the next tick.",
+			p.InProcessLabel, p.InputLabel)
+	}
 	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 		return err
 	}
-	log.Printf("manual-restart: issue %d: restored %s after %s was cleared",
-		issue.Number, p.InputLabel, SupervisorLabel)
+	log.Printf("manual-restart: issue %d: reaped stale %s to %s (marker=%v run-dir=%v)",
+		issue.Number, p.InProcessLabel, p.InputLabel, hasMarker, hasRunDir)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
