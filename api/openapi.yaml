@@ -1426,7 +1426,7 @@ components:
         infra:
           $ref: "#/components/schemas/RepoInfra"
         webhook:
-          $ref: "#/components/schemas/RepoWebhook"
+          $ref: "#/components/schemas/RepoWebhookView"
 
     RepoIdentity:
       type: object
@@ -1525,18 +1525,23 @@ components:
             built from the repo's `.devcontainer/devcontainer.json` by
             coder/envbuilder instead of running a fixed image.
 
-    RepoWebhook:
+    RepoWebhookView:
       type: object
-      description: Webhook receipt configuration.
+      description: |
+        Webhook receipt configuration as returned by GET/PATCH responses. The
+        secret itself is write-only — the read side only reports whether one is
+        configured, so it never rides in a GET body or lands in browser memory
+        / proxy logs (issue #696).
       additionalProperties: false
-      required: [webhookSecret]
+      required: [webhookSecretSet]
       properties:
-        webhookSecret:
-          type: string
+        webhookSecretSet:
+          type: boolean
           description: |
-            Secret authenticating `POST /webhooks/<repo>`. Empty disables
-            webhook receipt for this repo (unless a daemon-wide default is
-            configured). Must be at least 16 characters when non-empty.
+            True when a per-repo `webhookSecret` is configured. False means
+            webhook receipt is disabled for this repo (unless a daemon-wide
+            default is configured). The plaintext value is never returned;
+            write it via `PATCH /api/v1/repos/{name}/webhook`.
 
     RepoIdentityUpdate:
       description: Body of `PATCH /api/v1/repos/{name}/identity`.
@@ -1554,9 +1559,20 @@ components:
         - $ref: "#/components/schemas/RepoInfra"
 
     RepoWebhookUpdate:
-      description: Body of `PATCH /api/v1/repos/{name}/webhook`.
-      allOf:
-        - $ref: "#/components/schemas/RepoWebhook"
+      type: object
+      description: |
+        Body of `PATCH /api/v1/repos/{name}/webhook`. The write path still
+        takes the plaintext `webhookSecret`; the read path exposes only a
+        presence flag via `RepoWebhookView` (issue #696).
+      additionalProperties: false
+      required: [webhookSecret]
+      properties:
+        webhookSecret:
+          type: string
+          description: |
+            Secret authenticating `POST /webhooks/<repo>`. Empty disables
+            webhook receipt for this repo (unless a daemon-wide default is
+            configured). Must be at least 16 characters when non-empty.
 
     IssueView:
       type: object

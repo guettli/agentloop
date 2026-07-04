@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,8 +118,29 @@ func TestAPIv1ListRepos(t *testing.T) {
 	if got[0].Infra.WorkerImage != "ghcr.io/example/worker:v0" {
 		t.Errorf("Infra.WorkerImage = %q", got[0].Infra.WorkerImage)
 	}
-	if got[0].Webhook.WebhookSecret != "0123456789abcdef0" {
-		t.Errorf("Webhook.WebhookSecret = %q", got[0].Webhook.WebhookSecret)
+	if !got[0].Webhook.WebhookSecretSet {
+		t.Errorf("Webhook.WebhookSecretSet = false, want true (seed has a secret configured)")
+	}
+}
+
+// TestAPIv1GetRepoWebhookSecretWriteOnly is the acceptance guard for issue
+// #696: the read side must never leak the plaintext webhook secret. Both the
+// list and single-repo endpoints only surface a presence flag; a substring
+// search over the raw body catches any future regression that puts the value
+// back on the wire.
+func TestAPIv1GetRepoWebhookSecretWriteOnly(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	const secret = "0123456789abcdef0"
+	for _, target := range []string{"/api/v1/repos", "/api/v1/repos/demo"} {
+		t.Run(target, func(t *testing.T) {
+			w := authedAPI(t, s, http.MethodGet, target, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), secret) {
+				t.Errorf("GET %s leaked the plaintext webhook secret in the body: %s", target, w.Body.String())
+			}
+		})
 	}
 }
 
@@ -300,28 +322,39 @@ func TestAPIv1UpdateRepoInfra(t *testing.T) {
 // 16-character minimum enforced by Config.validate.
 func TestAPIv1UpdateRepoWebhook(t *testing.T) {
 	s, store := newTestServerWithConfigDB(t)
-	body := `{"webhookSecret": "fedcba9876543210f"}`
+	const newSecret = "fedcba9876543210f"
+	body := `{"webhookSecret": "` + newSecret + `"}`
 	w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/webhook", body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
 	}
+	// The PATCH response goes through the same read view, so the plaintext
+	// must not appear anywhere in the body — only the presence flag.
+	if strings.Contains(w.Body.String(), newSecret) {
+		t.Errorf("PATCH response leaked the plaintext webhook secret: %s", w.Body.String())
+	}
 	var got apiv1.RepoConfigView
 	decode(t, w, &got)
-	if got.Webhook.WebhookSecret != "fedcba9876543210f" {
-		t.Errorf("WebhookSecret = %q", got.Webhook.WebhookSecret)
+	if !got.Webhook.WebhookSecretSet {
+		t.Errorf("WebhookSecretSet = false, want true after PATCH with a non-empty secret")
 	}
 	repo, err := store.LoadOne(context.Background(), "demo")
 	if err != nil {
 		t.Fatalf("LoadOne: %v", err)
 	}
-	if repo.Config.WebhookSecret != "fedcba9876543210f" {
-		t.Errorf("Config.WebhookSecret = %q", repo.Config.WebhookSecret)
+	if repo.Config.WebhookSecret != newSecret {
+		t.Errorf("Config.WebhookSecret = %q, want %q", repo.Config.WebhookSecret, newSecret)
 	}
 
-	// Setting an empty secret is legal — it disables receipt.
+	// Setting an empty secret is legal — it disables receipt, and the read
+	// side now reports webhookSecretSet=false.
 	w = authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/webhook", `{"webhookSecret": ""}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("empty secret: status %d, body=%s", w.Code, w.Body.String())
+	}
+	decode(t, w, &got)
+	if got.Webhook.WebhookSecretSet {
+		t.Errorf("WebhookSecretSet = true after clearing the secret, want false")
 	}
 
 	// A non-empty secret shorter than 16 chars must be rejected as 400.
