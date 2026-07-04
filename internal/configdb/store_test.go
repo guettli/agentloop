@@ -1,0 +1,482 @@
+package configdb
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/guettli/agentloop/internal/config"
+)
+
+// TestOpenMigratesToCurrent pins that a fresh file is migrated up to
+// currentSchemaVersion, with schema_migration and PRAGMA user_version in
+// agreement — the two ways operators may check the DB version must not
+// diverge.
+func TestOpenMigratesToCurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	v, err := s.SchemaVersion()
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+	if v != currentSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", v, currentSchemaVersion)
+	}
+	var uv int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if uv != currentSchemaVersion {
+		t.Fatalf("PRAGMA user_version = %d, want %d", uv, currentSchemaVersion)
+	}
+}
+
+// TestOpenIsIdempotent guards against a bug where the migration transaction
+// re-runs on every Open and corrupts previously written rows.
+func TestOpenIsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+	v, err := s2.SchemaVersion()
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+	if v != currentSchemaVersion {
+		t.Fatalf("schema version after reopen = %d, want %d", v, currentSchemaVersion)
+	}
+}
+
+func TestMigrateRejectsNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE schema_migration SET version = ?`, currentSchemaVersion+1); err != nil {
+		t.Fatalf("bump version: %v", err)
+	}
+	if err := migrate(s.db); err == nil {
+		t.Fatal("migrate accepted a newer-than-supported schema; want error")
+	}
+	_ = s.Close()
+}
+
+// TestExpectedTablesExist enumerates the tables listed in the issue so a
+// future refactor of schema_v1.sql cannot silently drop one.
+func TestExpectedTablesExist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	want := []string{
+		"schema_migration",
+		"repo",
+		"repo_username",
+		"repo_exclusion_label",
+		"repo_supervisor_notify_url",
+		"prompt",
+		"prompt_route",
+	}
+	for _, tbl := range want {
+		var name string
+		err := s.db.QueryRow(
+			`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl,
+		).Scan(&name)
+		if err != nil {
+			t.Errorf("table %q missing: %v", tbl, err)
+		}
+	}
+}
+
+// TestLoadOneMissingRepo guards ErrNotFound so callers can distinguish a
+// missing repo from a genuine store failure.
+func TestLoadOneMissingRepo(t *testing.T) {
+	s := openStore(t)
+	_, err := s.LoadOne(context.Background(), "nope")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got: %v", err)
+	}
+}
+
+// TestRoundTripAllFields is the acceptance test called out in the issue:
+// every field on config.Config and config.Prompt survives an Upsert -> LoadOne
+// cycle unchanged.
+func TestRoundTripAllFields(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	original := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, original); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	got, err := s.LoadOne(ctx, original.Name)
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	sort.Slice(got.Prompts, func(i, j int) bool { return got.Prompts[i].Name < got.Prompts[j].Name })
+	sort.Slice(original.Prompts, func(i, j int) bool { return original.Prompts[i].Name < original.Prompts[j].Name })
+	if !reflect.DeepEqual(got, original) {
+		t.Fatalf("round-trip mismatch\nwant: %+v\ngot:  %+v", original, got)
+	}
+}
+
+// TestRoundTripDurationEdges pins the store's "seconds are the wire format"
+// contract: whole-second durations survive, and sub-second values are
+// truncated (durationToSec / secToDuration are the only place this precision
+// choice lives, so the test guards against a silent format change).
+func TestRoundTripDurationEdges(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	repo := fullyPopulatedRepo()
+	repo.Config.RateLimitWindow = 90 * time.Second
+	repo.Config.IdleAlertWindow = 0
+	repo.Config.StuckAlertWindow = 24 * time.Hour
+	// Sub-second component is intentionally lossy.
+	repo.Prompts[0].Timeout = 45*time.Minute + 500*time.Millisecond
+	repo.Prompts[0].CIPendingTimeout = 10 * time.Minute
+
+	if err := s.UpsertRepo(ctx, repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	got, err := s.LoadOne(ctx, repo.Name)
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if got.Config.RateLimitWindow != 90*time.Second {
+		t.Errorf("RateLimitWindow = %s, want 90s", got.Config.RateLimitWindow)
+	}
+	if got.Config.IdleAlertWindow != 0 {
+		t.Errorf("IdleAlertWindow = %s, want 0", got.Config.IdleAlertWindow)
+	}
+	if got.Config.StuckAlertWindow != 24*time.Hour {
+		t.Errorf("StuckAlertWindow = %s, want 24h", got.Config.StuckAlertWindow)
+	}
+	sort.Slice(got.Prompts, func(i, j int) bool { return got.Prompts[i].Name < got.Prompts[j].Name })
+	if got.Prompts[0].Timeout != 45*time.Minute {
+		t.Errorf("Timeout = %s, want 45m0s (sub-second truncated)", got.Prompts[0].Timeout)
+	}
+	if got.Prompts[0].CIPendingTimeout != 10*time.Minute {
+		t.Errorf("CIPendingTimeout = %s, want 10m", got.Prompts[0].CIPendingTimeout)
+	}
+}
+
+// TestRoundTripPromptBody covers the markdown-body payload: multiline text,
+// unicode, and embedded quotes must all pass through unmangled.
+func TestRoundTripPromptBody(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	body := "Line one — with an em-dash.\n" +
+		"Line two has \"quotes\" and 'apostrophes'.\n" +
+		"Line three has a code fence:\n" +
+		"```go\nfmt.Println(\"hi\")\n```\n" +
+		"Trailing snowflake ❄️"
+	repo := minimalRepo("with-body")
+	repo.Prompts[0].Body = body
+
+	if err := s.UpsertRepo(ctx, repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	got, err := s.LoadOne(ctx, repo.Name)
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if got.Prompts[0].Body != body {
+		t.Fatalf("body mismatch:\nwant: %q\ngot:  %q", body, got.Prompts[0].Body)
+	}
+}
+
+// TestUpsertReplacesEverything verifies the "full replace" contract:
+// re-upserting a repo with a shorter list of usernames / prompts / routes
+// leaves no orphaned rows from the previous version.
+func TestUpsertReplacesEverything(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	full := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, full); err != nil {
+		t.Fatalf("first UpsertRepo: %v", err)
+	}
+	small := minimalRepo(full.Name)
+	if err := s.UpsertRepo(ctx, small); err != nil {
+		t.Fatalf("second UpsertRepo: %v", err)
+	}
+	got, err := s.LoadOne(ctx, full.Name)
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if len(got.Config.Usernames) != 1 || got.Config.Usernames[0] != "guettli" {
+		t.Errorf("Usernames = %v, want [guettli] (previous full list must be gone)", got.Config.Usernames)
+	}
+	if len(got.Config.BotUsernames) != 0 {
+		t.Errorf("BotUsernames = %v, want empty", got.Config.BotUsernames)
+	}
+	if len(got.Config.ExclusionLabels) != 0 {
+		t.Errorf("ExclusionLabels = %v, want empty", got.Config.ExclusionLabels)
+	}
+	if len(got.Config.SupervisorNotifyURLs) != 0 {
+		t.Errorf("SupervisorNotifyURLs = %v, want empty", got.Config.SupervisorNotifyURLs)
+	}
+	if len(got.Prompts) != 1 {
+		t.Errorf("Prompts count = %d, want 1", len(got.Prompts))
+	} else if len(got.Prompts[0].Routes) != 0 {
+		t.Errorf("Routes on shrunk prompt = %v, want empty", got.Prompts[0].Routes)
+	}
+}
+
+// TestDeleteRepoCascades pins the ON DELETE CASCADE fan-out: after
+// DeleteRepo every side-table row for the repo is gone.
+func TestDeleteRepoCascades(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	repo := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	if err := s.DeleteRepo(ctx, repo.Name); err != nil {
+		t.Fatalf("DeleteRepo: %v", err)
+	}
+	tables := []string{
+		"repo", "repo_username", "repo_exclusion_label",
+		"repo_supervisor_notify_url", "prompt", "prompt_route",
+	}
+	for _, tbl := range tables {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if n != 0 {
+			t.Errorf("%s still holds %d rows after DeleteRepo; ON DELETE CASCADE not fanning out", tbl, n)
+		}
+	}
+	// Delete of a missing name is a no-op, not an error.
+	if err := s.DeleteRepo(ctx, "no-such-name"); err != nil {
+		t.Errorf("DeleteRepo of missing name errored: %v", err)
+	}
+}
+
+// TestLoadAllSorted covers the "stable iteration order" contract: LoadAll
+// sorts by name, so callers do not need to re-sort.
+func TestLoadAllSorted(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"zeta", "alpha", "mu"} {
+		r := minimalRepo(name)
+		if err := s.UpsertRepo(ctx, r); err != nil {
+			t.Fatalf("UpsertRepo %q: %v", name, err)
+		}
+	}
+	all, err := s.LoadAll(ctx)
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	got := make([]string, 0, len(all))
+	for _, r := range all {
+		got = append(got, r.Name)
+	}
+	want := []string{"alpha", "mu", "zeta"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("LoadAll order = %v, want %v", got, want)
+	}
+}
+
+// TestUpsertRejectsInvalidRepo guards the "validate before write" contract.
+// A malformed repo must be rejected so a partially-written transaction
+// cannot leave rows behind.
+func TestUpsertRejectsInvalidRepo(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	bad := minimalRepo("bad")
+	bad.Config.Usernames = nil // Usernames is required and must not be empty.
+
+	if err := s.UpsertRepo(ctx, bad); err == nil {
+		t.Fatal("UpsertRepo accepted an invalid repo; want validation error")
+	}
+	// The pre-flight validation runs BEFORE the transaction is opened, so
+	// the store must still be empty.
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+		t.Fatalf("count repo: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repo table = %d rows after failed UpsertRepo, want 0", n)
+	}
+}
+
+// openStore is a tiny helper that opens a fresh store in a t.TempDir and
+// registers a Close on cleanup.
+func openStore(t *testing.T) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// minimalRepo builds a repo with just the required fields set. Used by tests
+// that focus on a single behaviour (delete cascade, order stability) instead
+// of the full field surface.
+func minimalRepo(name string) *config.Repo {
+	return &config.Repo{
+		Name: name,
+		Dir:  "/tmp/" + name,
+		Config: &config.Config{
+			RepoURL:          "https://github.com/guettli/agentloop",
+			Usernames:        []string{"guettli"},
+			HeadBranch:       config.DefaultHeadBranch,
+			RateLimitWindow:  config.DefaultRateLimitWindow,
+			RateLimitMax:     config.DefaultRateLimitMax,
+			DefaultPrompts:   true,
+			IdleAlertWindow:  config.DefaultIdleAlertWindow,
+			StuckAlertWindow: config.DefaultStuckAlertWindow,
+		},
+		Prompts: []*config.Prompt{
+			validPrompt("plan"),
+		},
+		Builtin: map[string]bool{},
+	}
+}
+
+// fullyPopulatedRepo builds a repo with EVERY field on config.Config and at
+// least one prompt with EVERY field on config.Prompt set to a
+// distinguishable non-default value. This is the acceptance-test fixture.
+func fullyPopulatedRepo() *config.Repo {
+	planPrompt := &config.Prompt{
+		Name:                        "plan",
+		Path:                        "/some/loops/all/prompts/plan.md",
+		InputLabel:                  "loop/plan",
+		InProcessLabel:              "loop/plan-in-process",
+		OutputLabel:                 "loop/plan-done",
+		OpenOnly:                    true,
+		Concurrency:                 2,
+		Timeout:                     45 * time.Minute,
+		MaxRestarts:                 4,
+		MaxInfraRetries:             6,
+		MaxTimeouts:                 5,
+		CIGateLabel:                 "",
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		MaxIssueUpdates:             7,
+		MaxPRFeedback:               8,
+		CIPassLabel:                 "",
+		AutoMergeLabel:              "",
+		WaitingForReviewLabel:       "",
+		MergeMethod:                 "squash",
+		MaxConflictFixes:            2,
+		MergeFixConcurrency:         3,
+		MaxUnknownMergeabilityPolls: 9,
+		Routes: map[string]string{
+			"escalate":   config.SupervisorLabel,
+			"code-ready": "loop/code",
+		},
+		UpdateIssueBody: true,
+		Body:            "# Plan\n\nDo the thing.",
+	}
+	codePrompt := &config.Prompt{
+		Name:                        "code",
+		Path:                        "/some/loops/all/prompts/code.md",
+		InputLabel:                  "loop/code",
+		InProcessLabel:              "loop/code-in-process",
+		OutputLabel:                 "loop/code-done",
+		OpenOnly:                    true,
+		Concurrency:                 1,
+		Timeout:                     2 * time.Hour,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		MaxInfraRetries:             config.DefaultMaxInfraRetries,
+		MaxTimeouts:                 config.DefaultMaxTimeouts,
+		CIGateLabel:                 "loop/code-ci-pending",
+		MaxCIFixes:                  2,
+		CIPendingTimeout:            15 * time.Minute,
+		MaxIssueUpdates:             config.DefaultMaxIssueUpdates,
+		MaxPRFeedback:               config.DefaultMaxPRFeedback,
+		CIPassLabel:                 "loop/code",
+		AutoMergeLabel:              config.DefaultAutoMergeLabel,
+		WaitingForReviewLabel:       config.DefaultWaitingForReviewLabel,
+		MergeMethod:                 "rebase",
+		MaxConflictFixes:            config.DefaultMaxConflictFixes,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Routes:                      nil,
+		UpdateIssueBody:             false,
+		Body:                        "# Code\n\nImplement the plan.",
+	}
+	return &config.Repo{
+		Name: "everyfield",
+		Dir:  "/some/loops/all",
+		Config: &config.Config{
+			RepoURL:              "https://github.com/guettli/agentloop",
+			Usernames:            []string{"guettli", "alice"},
+			BotUsernames:         []string{"forgejo-actions", "gitea-actions"},
+			BotUsername:          "agentloop-bot",
+			ExclusionLabels:      []string{"skip", "duplicate"},
+			HeadBranch:           "main",
+			RateLimitWindow:      2 * time.Hour,
+			RateLimitMax:         42,
+			DefaultPrompts:       false,
+			SupervisorNotifyURLs: []string{"smtp://user:pass@smtp.example.com:587/?from=a@example.com&to=b@example.com"},
+			IdleAlertWindow:      3 * time.Hour,
+			StuckAlertWindow:     45 * time.Minute,
+			WebhookSecret:        "this-secret-is-long-enough",
+			WorkerImage:          "ghcr.io/guettli/agentloop-dev:latest",
+			Devcontainer:         true,
+		},
+		Prompts: []*config.Prompt{codePrompt, planPrompt},
+		Builtin: map[string]bool{"code": true},
+	}
+}
+
+// validPrompt returns a minimal prompt that passes p.Validate() and does not
+// collide with any other prompt fixture in this package.
+func validPrompt(name string) *config.Prompt {
+	base := "loop/" + name
+	return &config.Prompt{
+		Name:                        name,
+		Path:                        "/tmp/" + name + ".md",
+		InputLabel:                  base,
+		InProcessLabel:              base + config.InProcessSuffix,
+		OutputLabel:                 base + config.DoneSuffix,
+		OpenOnly:                    true,
+		Concurrency:                 config.DefaultConcurrency,
+		Timeout:                     config.DefaultTimeout,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		MaxInfraRetries:             config.DefaultMaxInfraRetries,
+		MaxTimeouts:                 config.DefaultMaxTimeouts,
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		MaxIssueUpdates:             config.DefaultMaxIssueUpdates,
+		MaxPRFeedback:               config.DefaultMaxPRFeedback,
+		MergeMethod:                 config.DefaultMergeMethod,
+		MaxConflictFixes:            config.DefaultMaxConflictFixes,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Body:                        "body for " + name,
+	}
+}

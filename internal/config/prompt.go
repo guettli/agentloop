@@ -470,6 +470,11 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	return p, nil
 }
 
+// Validate reports whether p is a well-formed Prompt. Exposed so alternate
+// loaders (e.g. the internal/configdb SQLite store) can reuse the same rules
+// LoadPrompt applies.
+func (p *Prompt) Validate() error { return p.validate() }
+
 // validate requires all three labels explicitly: agentloop never derives label
 // names (see AGENTS.md "fail if something is missing"). The init command
 // generates the recommended names for new prompts.
