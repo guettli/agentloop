@@ -143,6 +143,15 @@ func (r *Reconciler) reconcileOne(ctx context.Context, it dueItem) {
 			return
 		}
 		r.m.recordReconcile("error")
+		attempts := it.attempts + 1
+		if stuckReconcileMilestone(attempts) {
+			// Reconcile fetch errors were otherwise silent (counted, never
+			// logged), which let #672 wedge ~35 keys at >6000 attempts for
+			// weeks. Surface a persistently-failing key by name + cause so it
+			// is actionable, and emit the alertable stuck counter.
+			log.Printf("forgemirror: reconcile key %s still failing after %d attempts: %v", it.key, attempts, err)
+			r.m.recordReconcileStuck()
+		}
 		backoff := r.backoff(it.attempts)
 		if ferr := r.m.failDirty(it.key, it.attempts, err, backoff); ferr != nil {
 			log.Printf("forgemirror: failDirty %s: %v", it.key, ferr)
@@ -231,6 +240,19 @@ func (r *Reconciler) fetchAndStore(ctx context.Context, key ResourceKey) error {
 		return r.m.AppendLabelEvents(n, events)
 	}
 	return nil
+}
+
+// stuckReconcileMilestone reports whether a key that has now failed `attempts`
+// times has crossed a milestone worth logging + counting. It fires early (10,
+// 50) so a genuinely poison key (a schema/constraint bug like #672, which sat
+// wedged at >6000 attempts unnoticed) is visible within minutes, then every
+// 500 as an ongoing heartbeat — loud enough to alert on, quiet enough not to
+// spam a transient forge blip that clears in a retry or two.
+func stuckReconcileMilestone(attempts int) bool {
+	if attempts == 10 || attempts == 50 {
+		return true
+	}
+	return attempts > 0 && attempts%500 == 0
 }
 
 // backoff returns the retry delay for the given prior attempt count, capped at
