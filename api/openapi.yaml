@@ -342,8 +342,8 @@ paths:
       summary: Download one whitelisted raw file from a run.
       description: |
         `file` is matched against an exact allow-list (`output.json`,
-        `prompt.txt`, `stderr.log`, `start-failure.json`). Anything else
-        returns 404.
+        `prompt.txt`, `stderr.log`, `start-failure.json`,
+        `worker-pod.log`, `worker-pod-events.txt`). Anything else returns 404.
       security:
         - cookieAuth: []
         - bearerAuth: []
@@ -357,7 +357,7 @@ paths:
           description: Allow-listed filename.
           schema:
             type: string
-            enum: [output.json, prompt.txt, stderr.log, start-failure.json]
+            enum: [output.json, prompt.txt, stderr.log, start-failure.json, worker-pod.log, worker-pod-events.txt]
       responses:
         "200":
           description: Raw bytes from the file.
@@ -1531,8 +1531,14 @@ components:
         - hasOutput
         - hasPrompt
         - hasStderr
+        - hasPodLog
+        - hasPodEvents
         - stderrTail
         - stderrTruncated
+        - podLogTail
+        - podLogTruncated
+        - podEventsTail
+        - podEventsTruncated
       properties:
         loopName:
           type: string
@@ -1554,6 +1560,18 @@ components:
           type: boolean
         hasStderr:
           type: boolean
+        hasPodLog:
+          type: boolean
+          description: |
+            True when the run directory carries a `worker-pod.log` sidecar —
+            the worker container's stdout+stderr captured by
+            `Dispatcher.Diagnostics` after a no-output run (issue #671).
+        hasPodEvents:
+          type: boolean
+          description: |
+            True when the run directory carries a `worker-pod-events.txt`
+            sidecar — the formatted Pod-and-Job Events recovered alongside
+            the container log.
         startFailure:
           $ref: "#/components/schemas/StartFailureView"
         stderrTail:
@@ -1567,6 +1585,25 @@ components:
           description: |
             True when the on-disk stderr was longer than the tail cap; the
             UI shows a "showing last 16 KiB" note in that case.
+        podLogTail:
+          type: string
+          description: |
+            Trailing chunk (last 16 KiB) of the worker container's log
+            captured via the Kubernetes pod-log endpoint. Empty when the
+            container never ran or the Pod was already GC'd.
+        podLogTruncated:
+          type: boolean
+          description: |
+            True when the on-disk pod log was longer than the tail cap.
+        podEventsTail:
+          type: string
+          description: |
+            Trailing chunk of the formatted Pod-and-Job Events
+            (`<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE>` per line). Empty
+            when no events were captured.
+        podEventsTruncated:
+          type: boolean
+          description: True when the on-disk events file exceeded the tail cap.
 
     StartFailureView:
       type: object

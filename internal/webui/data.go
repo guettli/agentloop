@@ -222,6 +222,16 @@ type RunDetail struct {
 	HasOutput  bool
 	HasPrompt  bool
 	HasStderr  bool
+	// HasPodLog is true when the run directory carries a worker-pod.log
+	// sidecar — the worker container's stdout+stderr, captured by
+	// Dispatcher.Diagnostics whenever the run produced no usable output
+	// (issue #671).
+	HasPodLog bool
+	// HasPodEvents is true when the run directory carries a
+	// worker-pod-events.txt sidecar — the formatted Pod-and-Job Events
+	// (FailedScheduling, FailedMount, BackOff, ...) recovered alongside
+	// the container log.
+	HasPodEvents bool
 	// StartFailure is the persisted classification for runs that never
 	// produced a usable result (Pod-level failure, mid-flight timeout,
 	// leader-side setup abort). Nil when start-failure.json is absent —
@@ -236,6 +246,19 @@ type RunDetail struct {
 	// runFailureTailBytes and StderrTail therefore represents only the
 	// trailing chunk. Callers surface a "truncated" note in the UI.
 	StderrTruncated bool
+	// PodLogTail is the last runFailureTailBytes of runDir/worker-pod.log,
+	// so the per-run page can render the captured worker container log
+	// inline without a separate download step (issue #671).
+	PodLogTail string
+	// PodLogTruncated is true when the on-disk pod log is longer than
+	// runFailureTailBytes and PodLogTail carries only the trailing chunk.
+	PodLogTruncated bool
+	// PodEventsTail is the last runFailureTailBytes of
+	// runDir/worker-pod-events.txt, rendered verbatim in the UI. Events are
+	// short so truncation is unlikely, but the same cap applies for safety.
+	PodEventsTail string
+	// PodEventsTruncated mirrors PodLogTruncated for the events sidecar.
+	PodEventsTruncated bool
 }
 
 // StartFailureView mirrors internal/loop.startFailure, decoded for the API
@@ -1579,12 +1602,22 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	rd.HasOutput = fileExists(filepath.Join(runDir, agent.OutputFile))
 	rd.HasPrompt = fileExists(filepath.Join(runDir, agent.PromptFile))
 	rd.HasStderr = fileExists(filepath.Join(runDir, agent.StderrFile))
+	rd.HasPodLog = fileExists(filepath.Join(runDir, loop.WorkerPodLogFile))
+	rd.HasPodEvents = fileExists(filepath.Join(runDir, loop.WorkerPodEventsFile))
 	if sf, ok := readStartFailure(runDir); ok {
 		rd.StartFailure = sf
 	}
 	if tail, truncated, ok := readTail(filepath.Join(runDir, agent.StderrFile), runFailureTailBytes); ok {
 		rd.StderrTail = tail
 		rd.StderrTruncated = truncated
+	}
+	if tail, truncated, ok := readTail(filepath.Join(runDir, loop.WorkerPodLogFile), runFailureTailBytes); ok {
+		rd.PodLogTail = tail
+		rd.PodLogTruncated = truncated
+	}
+	if tail, truncated, ok := readTail(filepath.Join(runDir, loop.WorkerPodEventsFile), runFailureTailBytes); ok {
+		rd.PodEventsTail = tail
+		rd.PodEventsTruncated = truncated
 	}
 	return rd, nil
 }
@@ -1638,10 +1671,12 @@ func readTail(path string, max int) (string, bool, bool) {
 // rawFileAllowList is the explicit set of files the raw endpoint will serve.
 // Anything else (lock files, future per-run artifacts) is a 404 by default.
 var rawFileAllowList = map[string]bool{
-	agent.OutputFile:     true,
-	agent.PromptFile:     true,
-	agent.StderrFile:     true,
-	"start-failure.json": true,
+	agent.OutputFile:         true,
+	agent.PromptFile:         true,
+	agent.StderrFile:         true,
+	"start-failure.json":     true,
+	loop.WorkerPodLogFile:    true,
+	loop.WorkerPodEventsFile: true,
 }
 
 // RunFile reads one whitelisted file from a run directory. file is matched

@@ -12,7 +12,38 @@ import (
 	forges "github.com/git-pkgs/forge"
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
 )
+
+// stubDispatcher is a minimal Dispatcher used by summary tests that only need
+// Diagnostics to return a fixed WorkerDiagnostics — the other methods panic if
+// touched so a misconfigured test is caught immediately.
+type stubDispatcher struct {
+	diag    agent.WorkerDiagnostics
+	diagErr error
+}
+
+func (stubDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
+	panic("stubDispatcher.Start not implemented")
+}
+
+func (stubDispatcher) Live(lock.Info) bool { panic("stubDispatcher.Live not implemented") }
+
+func (stubDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+	panic("stubDispatcher.Classify not implemented")
+}
+
+func (stubDispatcher) Adopt(context.Context) (map[int]lock.Info, error) {
+	panic("stubDispatcher.Adopt not implemented")
+}
+
+func (stubDispatcher) Cleanup(context.Context, lock.Info) error {
+	panic("stubDispatcher.Cleanup not implemented")
+}
+
+func (d stubDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return d.diag, d.diagErr
+}
 
 // TestWriteRunStatsRoundTrip verifies the per-run sidecar persists the four
 // fields downstream consumers rely on: EndTime (UTC), Success and the token
@@ -43,6 +74,70 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	}
 	if !got.Success {
 		t.Errorf("Success = false, want true")
+	}
+}
+
+// TestWriteWorkerDiagnosticsPersistsLogAndEvents verifies the helper writes
+// both sidecars into the run directory, appends a "[truncated]" marker when
+// the dispatcher reported a truncated log, and swallows Dispatcher errors so
+// the run's outcome is never flipped by a diagnostics-collection failure.
+func TestWriteWorkerDiagnosticsPersistsLogAndEvents(t *testing.T) {
+	dir := t.TempDir()
+	d := stubDispatcher{diag: agent.WorkerDiagnostics{
+		PodName:         "worker-1",
+		ContainerName:   "worker",
+		PodLog:          []byte("hello\nworld\n"),
+		PodLogTruncated: true,
+		Events: []string{
+			"2026-01-02T03:04:05Z  Warning  BackOff  Back-off restarting",
+			"2026-01-02T03:04:10Z  Warning  BackoffLimitExceeded  Job hit the limit",
+		},
+	}}
+
+	writeWorkerDiagnostics(context.Background(), dir, d, lock.Info{Match: "worker-job"})
+
+	logBody, err := os.ReadFile(filepath.Join(dir, WorkerPodLogFile))
+	if err != nil {
+		t.Fatalf("read worker-pod.log: %v", err)
+	}
+	if !strings.HasPrefix(string(logBody), "hello\nworld\n") {
+		t.Errorf("worker-pod.log missing the captured log tail: %s", logBody)
+	}
+	if !strings.Contains(string(logBody), "[truncated]") {
+		t.Errorf("worker-pod.log should carry a truncation marker: %s", logBody)
+	}
+
+	eventsBody, err := os.ReadFile(filepath.Join(dir, WorkerPodEventsFile))
+	if err != nil {
+		t.Fatalf("read worker-pod-events.txt: %v", err)
+	}
+	if !strings.Contains(string(eventsBody), "BackoffLimitExceeded") {
+		t.Errorf("worker-pod-events.txt missing the Job event: %s", eventsBody)
+	}
+}
+
+// TestWriteWorkerDiagnosticsNoOpOnEmptyRunDir guards against callers passing a
+// zero runDir — the helper must not touch the filesystem in that case (there
+// is nowhere to put the sidecars).
+func TestWriteWorkerDiagnosticsNoOpOnEmptyRunDir(t *testing.T) {
+	// Passing "" and a Dispatcher whose Diagnostics would panic if called;
+	// the guard should short-circuit before that happens.
+	d := stubDispatcher{}
+	writeWorkerDiagnostics(context.Background(), "", d, lock.Info{})
+}
+
+// TestWriteWorkerDiagnosticsSwallowsDispatcherError guards against a
+// Diagnostics failure flipping the run's outcome: the helper logs and moves
+// on, and does not create empty sidecars for missing data.
+func TestWriteWorkerDiagnosticsSwallowsDispatcherError(t *testing.T) {
+	dir := t.TempDir()
+	d := stubDispatcher{diagErr: os.ErrPermission}
+	writeWorkerDiagnostics(context.Background(), dir, d, lock.Info{Match: "worker-job"})
+	if _, err := os.Stat(filepath.Join(dir, WorkerPodLogFile)); err == nil {
+		t.Errorf("worker-pod.log should be absent when Diagnostics fails with no partial output")
+	}
+	if _, err := os.Stat(filepath.Join(dir, WorkerPodEventsFile)); err == nil {
+		t.Errorf("worker-pod-events.txt should be absent when Diagnostics fails with no partial output")
 	}
 }
 

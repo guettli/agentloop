@@ -133,7 +133,13 @@ export const api = {
     loop: string,
     n: number,
     run: string,
-    file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json",
+    file:
+      | "output.json"
+      | "prompt.txt"
+      | "stderr.log"
+      | "start-failure.json"
+      | "worker-pod.log"
+      | "worker-pod-events.txt",
   ) =>
     `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/runs/${encodeURIComponent(run)}/files/${file}`,
   getLoopTokens: (loop: string, opts?: { days?: number }) => {
