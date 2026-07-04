@@ -29,6 +29,7 @@ import (
 func newDaemonCmd() *cobra.Command {
 	var (
 		loopDir, dataDir string
+		configDB         string
 		addr             string
 		rpID, rpName     string
 		origins          string
@@ -242,8 +243,13 @@ func newDaemonCmd() *cobra.Command {
 			// auto-install to slip to the next periodic tick (#389). Bound the
 			// wait so a genuinely empty/misconfigured loop dir still proceeds;
 			// the periodic ticker recovers if git-sync is slower than expected.
-			if !waitForLoopDirPopulated(ctx, loopDir, firstTickLoopDirTimeout) {
-				log.Printf("daemon: loop dir %q still empty after %s; firing first tick anyway", loopDir, firstTickLoopDirTimeout)
+			// With --config-db set the leader reads its repo set from the DB
+			// (no git-sync sidecar in the v2 deployment) so the wait is
+			// meaningless and would just delay the first tick.
+			if configDB == "" {
+				if !waitForLoopDirPopulated(ctx, loopDir, firstTickLoopDirTimeout) {
+					log.Printf("daemon: loop dir %q still empty after %s; firing first tick anyway", loopDir, firstTickLoopDirTimeout)
+				}
 			}
 
 			// Trigger the first tick immediately
@@ -272,6 +278,7 @@ func newDaemonCmd() *cobra.Command {
 			schedOpts := schedulerOpts{
 				LoopDir:      loopDir,
 				DataDir:      resolvedData,
+				ConfigDB:     configDB,
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
@@ -307,6 +314,7 @@ func newDaemonCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; when set and non-empty its repos are used instead of --loop-dir")
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "TCP address to listen on")
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
