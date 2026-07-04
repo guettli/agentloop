@@ -196,8 +196,8 @@ func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
 			WorkerImage:  cfg.WorkerImage,
 			Devcontainer: cfg.Devcontainer,
 		},
-		Webhook: apiv1.RepoWebhook{
-			WebhookSecret: cfg.WebhookSecret,
+		Webhook: apiv1.RepoWebhookView{
+			WebhookSecretSet: cfg.WebhookSecret != "",
 		},
 	}
 }
