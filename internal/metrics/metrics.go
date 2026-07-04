@@ -199,14 +199,23 @@ func NewRegistry() *Registry {
 
 // forgemirror counter metric names.
 const (
-	forgeReconcileMetric   = "forgemirror_reconcile_total"
-	forgeDirtyMarkedMetric = "forgemirror_dirty_marked_total"
-	forgeResyncMetric      = "forgemirror_resync_total"
+	forgeReconcileMetric      = "forgemirror_reconcile_total"
+	forgeReconcileStuckMetric = "forgemirror_reconcile_stuck_total"
+	forgeDirtyMarkedMetric    = "forgemirror_dirty_marked_total"
+	forgeResyncMetric         = "forgemirror_resync_total"
 )
 
 // IncForgeReconcile counts one Reconciler GET outcome ("ok" | "error") for loop.
 func (r *Registry) IncForgeReconcile(loop, result string) {
 	r.incForge(forgeReconcileMetric + `{loop=` + quoteLabel(loop) + `,result=` + quoteLabel(result) + `}`)
+}
+
+// IncForgeReconcileStuck counts one reconcile key crossing a repeated-failure
+// milestone for loop (see forgemirror.stuckReconcileMilestone). A non-zero rate
+// on this series is the alert that a dirty key is wedged rather than
+// transiently failing.
+func (r *Registry) IncForgeReconcileStuck(loop string) {
+	r.incForge(forgeReconcileStuckMetric + `{loop=` + quoteLabel(loop) + `}`)
 }
 
 // IncForgeDirtyMarked counts one resource marked dirty for loop.
@@ -552,9 +561,10 @@ func (r *Registry) Handler() http.Handler {
 
 // forgeHelp maps each forgemirror metric name to its HELP text.
 var forgeHelp = map[string]string{
-	forgeReconcileMetric:   "Total Reconciler GETs by result (ok|error).",
-	forgeDirtyMarkedMetric: "Total resources marked dirty (webhook + loop-driven hints).",
-	forgeResyncMetric:      "Total ResyncLists runs by trigger (startup|periodic).",
+	forgeReconcileMetric:      "Total Reconciler GETs by result (ok|error).",
+	forgeReconcileStuckMetric: "Total times a dirty key crossed a repeated-failure milestone (10, 50, then every 500 attempts) — alert on a non-zero rate (issue #672).",
+	forgeDirtyMarkedMetric:    "Total resources marked dirty (webhook + loop-driven hints).",
+	forgeResyncMetric:         "Total ResyncLists runs by trigger (startup|periodic).",
 }
 
 // forgeAPIHelp maps each forge-API metric name to its HELP text.

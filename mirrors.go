@@ -30,6 +30,7 @@ type forgeMetrics struct {
 }
 
 func (f forgeMetrics) ReconcileResult(result string) { f.reg.IncForgeReconcile(f.loop, result) }
+func (f forgeMetrics) ReconcileStuck()               { f.reg.IncForgeReconcileStuck(f.loop) }
 func (f forgeMetrics) DirtyMarked()                  { f.reg.IncForgeDirtyMarked(f.loop) }
 func (f forgeMetrics) Resynced(trigger string)       { f.reg.IncForgeResync(f.loop, trigger) }
 
