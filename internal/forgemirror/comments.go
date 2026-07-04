@@ -28,7 +28,17 @@ func (m *Mirror) ReplaceComments(kind string, n int, comments []CommentRow) erro
 	if _, err := tx.Exec(`DELETE FROM comments WHERE parent_kind=? AND parent_num=?`, parentKind, n); err != nil {
 		return fmt.Errorf("forgemirror: clear comments for %s/%d: %w", parentKind, n, err)
 	}
-	stmt, err := tx.Prepare(`INSERT INTO comments (id, parent_kind, parent_num, author, body, created_at, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	// INSERT OR REPLACE, not a bare INSERT: comments.id is a repo-global primary
+	// key, but the DELETE above only clears THIS parent's rows. On GitHub an
+	// issue and a PR share one number space and the same comment endpoint
+	// (/issues/{n}/comments), so the same object can be mirrored under
+	// parent_kind "issue" at one point and "pr" at another. A bare INSERT then
+	// hits "UNIQUE constraint failed: comments.id" against the stale other-kind
+	// row, failing the whole reconcile — which the dirty queue retries forever
+	// (observed: single keys stuck at >6000 attempts, ~87% of all reconciles).
+	// OR REPLACE re-parents the comment to the current kind so a kind-flip
+	// self-heals instead of wedging the queue.
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO comments (id, parent_kind, parent_num, author, body, created_at, updated_at, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("forgemirror: prepare comment insert: %w", err)
 	}
