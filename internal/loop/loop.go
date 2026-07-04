@@ -1337,20 +1337,22 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	next := withLoopLabel(issue, target)
 	if target == SupervisorLabel {
 		// Routing to NeedSupervisor uses the same shape as a failure:
-		// preserve every existing label (including the current loop/* one
-		// so the supervisor sees the state the run failed from) and just
-		// add NeedSupervisor.
-		next = withExtraLabel(issue, SupervisorLabel)
+		// revert any *-in-process label to its matching InputLabel so a
+		// supervisor clearing NeedSupervisor auto-resumes the issue on
+		// the next tick (issue #662). Non-in-process loop/* labels
+		// (InputLabel, CIGateLabel, OutputLabel) are preserved
+		// verbatim by escalationLabels.
+		next = r.escalationLabels(issue)
 		// The agent's result text was just posted by postResult above;
-		// follow it with the standard "how to restart" footer and arm
-		// the manual-restart marker so a human clearing NeedSupervisor
-		// gets the same fresh-restart treatment as a fail() escalation
-		// (issue #515).
+		// follow it with the standard "how to restart" footer and bump
+		// the session generation so a human clearing NeedSupervisor
+		// gets a genuinely fresh acpx session rather than resuming the
+		// (presumably broken) one that produced this route (issue #515).
 		if err := r.Tracker.CreateComment(ctx, issue.Number, withRestartFooter("agentloop: routed to NeedSupervisor by the agent.")); err != nil {
 			return err
 		}
-		if err := r.store(issue.Number).Set(manualRestartPendingKey, r.now().UTC().Format(time.RFC3339)); err != nil {
-			log.Printf("issue %d: set %s: %v", issue.Number, manualRestartPendingKey, err)
+		if err := r.bumpSessionGen(issue.Number); err != nil {
+			log.Printf("issue %d: bump session generation: %v", issue.Number, err)
 		}
 	}
 	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
@@ -2052,22 +2054,26 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 	return target, nil
 }
 
-// fail moves an issue to NeedSupervisor: release the lock, post note and add
-// SupervisorLabel. The issue's existing loop/* label is preserved so the
-// supervisor sees which step the issue failed at; finish/start/pollCIGates
-// each skip any issue already carrying SupervisorLabel so the preserved
-// loop/* label cannot cause a re-trigger on the next tick.
+// fail moves an issue to NeedSupervisor: release the lock, post note and set
+// the escalated label set (see escalationLabels). A *-in-process label the
+// issue was carrying is reverted to its matching InputLabel so that when a
+// supervisor clears NeedSupervisor the issue is already on an actionable
+// trigger and gets picked up on the next tick with no manual relabel
+// (issue #662). Every other loop/* label (InputLabel, CIGateLabel,
+// OutputLabel) is preserved verbatim — those are already actionable for
+// their respective polls, and NeedSupervisor gates any further work while
+// escalated.
 //
 // The note is the supervisor-facing failure reason; fail appends a fixed
 // "How to restart" footer so the user sees the supported action (remove the
 // NeedSupervisor label) on every escalation, regardless of the underlying
 // cause (issue #515).
 //
-// fail also writes manualRestartPendingKey before cleanup so the
-// manual-restart pass on the next tick can recognise an issue whose
-// NeedSupervisor was cleared by a human — without this marker, finish()
-// would re-process the stale failed run on its next tick (no lock present)
-// and immediately re-escalate.
+// fail also bumps the issue's session generation so the resumed run gets a
+// fresh acpx session (the previous session may have been the reason for the
+// escalation — e.g. acpx reporting "agent needs reconnect", issue #36 — and
+// would otherwise be resumed forever). cleanup then clears every per-run
+// meta key so start() dispatches a genuinely fresh run.
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
@@ -2075,18 +2081,29 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, withExtraLabel(issue, SupervisorLabel)); err != nil {
+	if err := r.Tracker.SetLabels(ctx, issue.Number, r.escalationLabels(issue)); err != nil {
 		return err
 	}
-	// Set the manual-restart marker BEFORE cleanup so a downstream cleanup
-	// that touched manualRestartPendingKey could not race the marker away.
-	// cleanup() does not delete this key (see manualRestartPendingKey docs).
-	if err := r.store(issue.Number).Set(manualRestartPendingKey, r.now().UTC().Format(time.RFC3339)); err != nil {
-		log.Printf("issue %d: set %s: %v", issue.Number, manualRestartPendingKey, err)
+	if err := r.bumpSessionGen(issue.Number); err != nil {
+		log.Printf("issue %d: bump session generation: %v", issue.Number, err)
 	}
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
+}
+
+// bumpSessionGen increments the issue's session generation counter so the
+// next call to sessionName resolves to a brand-new acpx session name.
+// Called at escalation time (fail, route-to-Supervisor) so a resume after a
+// human clears NeedSupervisor does not re-attach to the possibly
+// unrecoverable previous session (see sessionGenKey docs, issue #36).
+func (r *Runner) bumpSessionGen(n int) error {
+	st := r.store(n)
+	gen, err := readCounter(st, sessionGenKey)
+	if err != nil {
+		return err
+	}
+	return st.Set(sessionGenKey, strconv.Itoa(gen+1))
 }
 
 // restartFooter is the fixed instruction line appended to every escalation
