@@ -35,16 +35,19 @@ const maxWebhookBody = 1 << 20
 //  6. Wakes the tick loop via OnWebhook and responds 202.
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.OnWebhook == nil {
+		s.cfg.Metrics.IncWebhookRejected("disabled")
 		http.Error(w, "webhook receipt is disabled", http.StatusServiceUnavailable)
 		return
 	}
 	name := r.PathValue("loop")
 	l, err := s.cfg.Data.FindLoop(name)
 	if errors.Is(err, fs.ErrNotExist) {
+		s.cfg.Metrics.IncWebhookRejected("unknown_loop")
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
+		s.cfg.Metrics.IncWebhookRejected("unknown_loop")
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -57,22 +60,26 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if secret == "" {
 		// Refuse to fire on an unauthenticated POST. The operator must set a
 		// webhookSecret before the endpoint becomes useful.
+		s.cfg.Metrics.IncWebhookRejected("no_secret")
 		http.Error(w, "webhookSecret is not configured for this loop", http.StatusUnauthorized)
 		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
 	if err != nil {
+		s.cfg.Metrics.IncWebhookRejected("bad_body")
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(body) > maxWebhookBody {
+		s.cfg.Metrics.IncWebhookRejected("too_large")
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	ev := webhook.Detect(r)
 	if ev.Provider == webhook.ProviderUnknown {
+		s.cfg.Metrics.IncWebhookRejected("unknown_provider")
 		http.Error(w, "unrecognised forge: missing X-GitHub-Event / X-Gitea-Event / X-Gitlab-Event header", http.StatusBadRequest)
 		return
 	}
@@ -80,10 +87,16 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if err := webhook.Verify(ev.Provider, secret, body, r); err != nil {
 		// Log just the cause; never echo the signature header back to the
 		// caller. Both ErrNoSignature and ErrBadSignature surface as 401.
+		s.cfg.Metrics.IncWebhookRejected("bad_signature")
 		log.Printf("webui: webhook signature for loop %s: %v", name, err)
 		http.Error(w, "signature verification failed", http.StatusUnauthorized)
 		return
 	}
+
+	// Verified: count the delivery by event before the ping/relevance branches
+	// so the series reflects everything actually arriving (a flat series = a
+	// silent delivery outage).
+	s.cfg.Metrics.IncWebhookReceived(name, ev.Name)
 
 	if ev.Name == webhook.EventPing {
 		w.WriteHeader(http.StatusOK)
@@ -103,6 +116,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if repo, err := webhook.RepoFullName(ev.Provider, body); err == nil && repo != "" {
 		want, ok := repoFullNameFromURL(l.Config.RepoURL)
 		if ok && !strings.EqualFold(want, repo) {
+			s.cfg.Metrics.IncWebhookRejected("repo_mismatch")
 			http.Error(w, fmt.Sprintf("payload repo %q does not match loop %q (%s)", repo, name, want), http.StatusBadRequest)
 			return
 		}
