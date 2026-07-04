@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
@@ -200,6 +201,20 @@ func newDaemonCmd() *cobra.Command {
 			uiData := webui.NewData(loopDir, resolvedData)
 			uiData.IssueMirror = mirrors.issueLabelsBody
 
+			// v2 config-in-DB edit surface (issue #684): if the daemon was
+			// pointed at a --config-db, hand the Web UI the same *configdb.Store
+			// the tick engine reads so an edit persists straight into the DB and
+			// is picked up on the next tick. Unset leaves /api/v1/repos returning
+			// 503 — the intended state for a daemon still on the v1 file loader.
+			var repoStore *configdb.Store
+			if configDB != "" {
+				repoStore, err = configdb.Open(configDB)
+				if err != nil {
+					return fmt.Errorf("daemon: open --config-db %q: %w", configDB, err)
+				}
+				defer func() { _ = repoStore.Close() }()
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:                 rpID,
 				RPDisplayName:        rpName,
@@ -217,6 +232,7 @@ func newDaemonCmd() *cobra.Command {
 				OTelStore:            otelStore,
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
+				ConfigDB:             repoStore,
 			})
 			if err != nil {
 				return err
