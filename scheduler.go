@@ -15,6 +15,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/loop"
@@ -62,6 +63,7 @@ const defaultJobTemplateConfigMap = "agentloop-job-template"
 func newSchedulerCmd() *cobra.Command {
 	var (
 		loopDir, dataDir string
+		configDB         string
 		interval         time.Duration
 		leaseName        string
 		jobTemplate      string
@@ -81,6 +83,7 @@ func newSchedulerCmd() *cobra.Command {
 			return runScheduler(cmd.Context(), schedulerOpts{
 				LoopDir:      loopDir,
 				DataDir:      resolvedData,
+				ConfigDB:     configDB,
 				Interval:     interval,
 				LeaseName:    leaseName,
 				JobTemplate:  jobTemplate,
@@ -90,6 +93,7 @@ func newSchedulerCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; when set and non-empty its repos are used instead of --loop-dir")
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
@@ -104,6 +108,14 @@ type schedulerOpts struct {
 	Interval    time.Duration
 	LeaseName   string
 	JobTemplate string
+
+	// ConfigDB, when non-empty, is the SQLite path the tick reads its repo
+	// set from — the v2 "config in the DB" store (issue #661). An empty
+	// ConfigDB (the default) keeps the v1 file loader that walks LoopDir for
+	// */config.yaml. When both are set the DB is preferred, but a DB that
+	// happens to contain zero repos still falls back to the file loader so
+	// a mis-imported deployment does not silently go idle.
+	ConfigDB string
 
 	// WorkerBinary is the path the worker Pod runs as argv[0] (agentloop
 	// run-issue …). Empty falls back to the leader's own os.Executable() path,
@@ -286,7 +298,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 // fast ack disabled — those issues still receive the regular per-tick managed
 // blocks once the tick picks them up.
 func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory, hints map[string]*loopHints, loopOnly bool, openedHints map[string]*loopHints) error {
-	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
+	sources, err := listRepoSources(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -295,10 +307,8 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		mu   sync.Mutex
 		errs []error
 	)
-	for _, cfgPath := range configs {
-		configDir := filepath.Dir(cfgPath)
-		loopName := filepath.Base(configDir)
-		loopHint := hints[loopName]
+	for _, src := range sources {
+		loopHint := hints[src.name]
 		if loopOnly && loopHint == nil {
 			// Webhook-only tick for a different loop — skip this one so a
 			// delivery for repo A no longer triggers a full per-prompt pass
@@ -306,34 +316,82 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 			// scanning everything.
 			continue
 		}
-		loopOpened := openedHints[loopName]
+		loopOpened := openedHints[src.name]
 		wg.Add(1)
-		go func(configDir string, loopHint, loopOpened *loopHints) {
+		go func(src repoSource, loopHint, loopOpened *loopHints) {
 			defer wg.Done()
-			if err := runLoopWithDispatcher(ctx, configDir, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHint, loopOpened); err != nil {
-				name := filepath.Base(configDir)
-				log.Printf("loop %s: %v", name, err)
+			if err := runLoopFromSource(ctx, src, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHint, loopOpened); err != nil {
+				log.Printf("loop %s: %v", src.name, err)
 				mu.Lock()
-				errs = append(errs, fmt.Errorf("loop %s: %w", name, err))
+				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
 				mu.Unlock()
 			}
-		}(configDir, loopHint, loopOpened)
+		}(src, loopHint, loopOpened)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-// runLoopWithDispatcher loads a loop's config and runs it with a dispatcher
-// produced by the supplied factory. The shared metrics registry (nil-tolerant)
-// receives the loop's per-tick counters so /metrics can expose them. The
-// shared rate-limit tracker (also nil-tolerant) receives any forge 403s the
-// runner observes so the Web UI banner reflects them (issue #511).
-//
-// hints carries the per-loop wake state for this tick: prioritised issue
-// numbers (issue #448) and the affected PR number (issue #556). opened carries
-// the issue numbers reported as freshly-opened by the webhook layer (#539);
-// the runner prepends the agentloop:seen acknowledgement on each at the start
-// of Run(). nil for either disables the corresponding fast path.
+// repoSource points a tick at one repo's config, whether the leader loaded it
+// from the v2 config DB (repo != nil) or is about to LoadRepo the file tree
+// (dir != ""). Exactly one of the two is set per source; keeping both branches
+// in one type lets tickOnce treat webhook-hint routing and error containment
+// uniformly across loaders.
+type repoSource struct {
+	name string
+	repo *config.Repo
+	dir  string
+}
+
+// listRepoSources returns the tick's repo set, preferring the v2 config DB
+// when opts.ConfigDB is set and non-empty and falling back to a file glob of
+// opts.LoopDir. A DB with zero repos still falls back so a fresh Pod that
+// mounts an empty database (or an operator halfway through a v1→v2 import)
+// does not silently go idle — issue #683.
+func listRepoSources(ctx context.Context, opts schedulerOpts) ([]repoSource, error) {
+	if opts.ConfigDB != "" {
+		repos, err := loadReposFromDB(ctx, opts.ConfigDB)
+		if err != nil {
+			return nil, err
+		}
+		if len(repos) > 0 {
+			out := make([]repoSource, len(repos))
+			for i, r := range repos {
+				out[i] = repoSource{name: r.Name, repo: r}
+			}
+			return out, nil
+		}
+		log.Printf("scheduler: config-db %s has no repos; falling back to loop-dir %s",
+			opts.ConfigDB, opts.LoopDir)
+	}
+	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]repoSource, 0, len(configs))
+	for _, cfgPath := range configs {
+		configDir := filepath.Dir(cfgPath)
+		out = append(out, repoSource{name: filepath.Base(configDir), dir: configDir})
+	}
+	return out, nil
+}
+
+// loadReposFromDB opens the config DB at path and returns every repo. Open and
+// LoadAll errors are surfaced verbatim so the tick logs identify the DB as the
+// failing source rather than the loop set.
+func loadReposFromDB(ctx context.Context, path string) ([]*config.Repo, error) {
+	store, err := configdb.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open config-db %s: %w", path, err)
+	}
+	defer func() { _ = store.Close() }()
+	repos, err := store.LoadAll(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("config-db %s LoadAll: %w", path, err)
+	}
+	return repos, nil
+}
+
 // ensureGlobalHelperOnce repairs the global git credential helper for host at
 // most once per process. It is serialised by globalHelperMu so concurrent ticks
 // for repos sharing a host never run overlapping `git config --global` commands
@@ -352,11 +410,41 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 	globalHelperDone[host] = true
 }
 
+// runLoopFromSource picks the right loader for src and delegates to
+// runLoopForRepo. In DB mode src.repo is already populated (LoadAll ran once
+// at the top of the tick); in file mode we still LoadRepo per configDir so a
+// single malformed config.yaml fails only its own loop instead of the whole
+// tick.
+func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+	repo := src.repo
+	if repo == nil {
+		var err error
+		repo, err = config.LoadRepo(src.dir)
+		if err != nil {
+			return err
+		}
+	}
+	return runLoopForRepo(ctx, repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
+}
+
+// runLoopWithDispatcher is a compatibility wrapper: load configDir via the
+// file loader, then hand the result to runLoopForRepo. Kept so tests that
+// pre-write a config tree on disk still exercise the same tick body a
+// file-based deployment runs.
 func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	repo, err := config.LoadRepo(configDir)
 	if err != nil {
 		return err
 	}
+	return runLoopForRepo(ctx, repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
+}
+
+// runLoopForRepo is the tick body once a *config.Repo is already in hand,
+// whether it came from the v2 config DB (issue #661) or the v1 file loader.
+// The acpx-config still lives next to the repo's config on disk — it is not
+// yet in the DB — so we resolve it via repo.Dir. See k8s/dispatcher.Start for
+// the "acpx-config on the shared volume" pattern the worker Pod reads back.
+func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
@@ -379,7 +467,7 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 			return nil
 		}
 	}
-	acpxConfig, err := agent.LoadConfig(filepath.Join(configDir, "acpx-config"))
+	acpxConfig, err := agent.LoadConfig(filepath.Join(repo.Dir, "acpx-config"))
 	if err != nil {
 		return err
 	}

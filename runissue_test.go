@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -151,3 +152,78 @@ func TestWritePreflightFailureShape(t *testing.T) {
 type preflightErr struct{ msg string }
 
 func (e *preflightErr) Error() string { return e.msg }
+
+// TestInferAcpxConfigResolvesViaConfigDB covers the fallback wired for issue
+// #683: when --acpx-config is omitted the worker consults the v2 config DB
+// (given via --config-db) for the loop's stored Dir and derives the acpx-config
+// path from that. This lets a Pod that mounts the DB but not the loop/ tree
+// still find the file.
+func TestInferAcpxConfigResolvesViaConfigDB(t *testing.T) {
+	configDir := writeMinimalRepoConfig(t, "https://github.com/example/repo")
+	loopName := filepath.Base(configDir)
+	// The DB stores the file's abs path in repo.Dir, so pointing the DB
+	// import at configDir's parent (the loop-dir) round-trips repo.Dir back
+	// to configDir.
+	loopDir := filepath.Dir(configDir)
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
+		t.Fatalf("configImport: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	cloneDir := filepath.Join(dataDir, loopName, "issues", "42")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// --loop-dir intentionally points at an empty directory to prove the DB
+	// path resolved without touching the file loader.
+	emptyLoopDir := filepath.Join(t.TempDir(), "no-loops")
+	got, err := inferAcpxConfig(context.Background(), emptyLoopDir, dataDir, cloneDir, dbPath)
+	if err != nil {
+		t.Fatalf("inferAcpxConfig via DB: %v", err)
+	}
+	want := filepath.Join(configDir, "acpx-config")
+	if got != want {
+		t.Errorf("inferAcpxConfig = %q, want %q", got, want)
+	}
+}
+
+// TestInferAcpxConfigDBMissRestartsFileLoader ensures the DB fallback is a
+// hint rather than a hard requirement: a DB that does not know about the
+// loop still lets the file loader take over so an operator in the middle of
+// a v1→v2 import can run either mode.
+func TestInferAcpxConfigDBMissRestartsFileLoader(t *testing.T) {
+	configDir := writeMinimalRepoConfig(t, "https://github.com/example/repo")
+	loopName := filepath.Base(configDir)
+	loopDir := filepath.Dir(configDir)
+
+	// A DB whose one repo has a different name. LoadOne on loopName returns
+	// ErrNotFound, which inferAcpxConfig must treat as "consult the file
+	// loader".
+	otherConfigDir := writeMinimalRepoConfig(t, "https://github.com/example/other")
+	renamed := filepath.Join(filepath.Dir(otherConfigDir), "other")
+	if err := os.Rename(otherConfigDir, renamed); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	otherLoopDir := filepath.Dir(renamed)
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	if err := configImport(context.Background(), &bytes.Buffer{}, otherLoopDir, dbPath); err != nil {
+		t.Fatalf("configImport: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	cloneDir := filepath.Join(dataDir, loopName, "issues", "42")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := inferAcpxConfig(context.Background(), loopDir, dataDir, cloneDir, dbPath)
+	if err != nil {
+		t.Fatalf("inferAcpxConfig: %v", err)
+	}
+	want := filepath.Join(configDir, "acpx-config")
+	if got != want {
+		t.Errorf("inferAcpxConfig = %q, want %q", got, want)
+	}
+}

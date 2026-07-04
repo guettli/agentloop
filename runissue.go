@@ -14,6 +14,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/gitcred"
 )
 
@@ -51,6 +52,7 @@ const preflightExitCode = 78
 func newRunIssueCmd() *cobra.Command {
 	var (
 		loopDir, dataDir string
+		configDB         string
 		acpxConfigPath   string
 		issueNumber      int
 		session          string
@@ -84,7 +86,7 @@ func newRunIssueCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				cfgPath, err = inferAcpxConfig(loopDir, resolvedData, cloneDir)
+				cfgPath, err = inferAcpxConfig(cmd.Context(), loopDir, resolvedData, cloneDir, configDB)
 				if err != nil {
 					return err
 				}
@@ -106,6 +108,7 @@ func newRunIssueCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; consulted for --acpx-config fallback when --loop-dir is not mounted")
 	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: derive from --loop-dir)")
 	cmd.Flags().IntVar(&issueNumber, "issue", 0, "issue number this worker is running")
 	cmd.Flags().StringVar(&session, "session", "", "acpx session name (stable per issue)")
@@ -249,17 +252,50 @@ func writePreflightFailure(outputPath, stderrPath string, cause error) error {
 // worker is given clone-dir but not the loop name directly: the clone path
 // always looks like <data>/<loop>/issues/<NNNN>/, so the loop name is the
 // segment two levels above the clone.
-func inferAcpxConfig(loopDir, dataDir, cloneDir string) (string, error) {
+//
+// The fallback is only reached when the dispatcher did not pass --acpx-config
+// (the leader always does, so this path exists for manual `run-issue` runs).
+// When configDB is set, we ask the v2 config store for the loop's stored Dir
+// and load acpx-config from there — a Pod that mounts a config DB but not a
+// loop/ tree can still resolve the file.
+func inferAcpxConfig(ctx context.Context, loopDir, dataDir, cloneDir, configDB string) (string, error) {
 	rel := strings.TrimPrefix(cloneDir, dataDir+string(os.PathSeparator))
 	parts := strings.Split(rel, string(os.PathSeparator))
 	if len(parts) < 3 {
 		return "", fmt.Errorf("run-issue: cannot infer loop name from clone-dir %q (expected <data>/<loop>/issues/<NNNN>)", cloneDir)
 	}
 	loopName := parts[0]
+	if configDB != "" {
+		if path, ok, err := acpxConfigFromDB(ctx, configDB, loopName); err != nil {
+			return "", err
+		} else if ok {
+			return path, nil
+		}
+	}
 	// Confirm the repo config exists, then return its acpx-config.
 	cfgDir := loopDir + string(os.PathSeparator) + loopName
 	if _, err := config.LoadRepo(cfgDir); err != nil {
 		return "", fmt.Errorf("run-issue: load repo %q: %w", loopName, err)
 	}
 	return cfgDir + string(os.PathSeparator) + "acpx-config", nil
+}
+
+// acpxConfigFromDB looks the loop up in the config DB and returns
+// <repo.Dir>/acpx-config if the row exists. A missing repo (ErrNotFound) is
+// not an error — we fall through to the file loader so an operator can run a
+// worker against an out-of-DB loop dir during a v1→v2 transition.
+func acpxConfigFromDB(ctx context.Context, dbPath, loopName string) (string, bool, error) {
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		return "", false, fmt.Errorf("run-issue: open config-db %s: %w", dbPath, err)
+	}
+	defer func() { _ = store.Close() }()
+	repo, err := store.LoadOne(ctx, loopName)
+	if err != nil {
+		if errors.Is(err, configdb.ErrNotFound) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("run-issue: load repo %q from config-db: %w", loopName, err)
+	}
+	return filepath.Join(repo.Dir, "acpx-config"), true, nil
 }
