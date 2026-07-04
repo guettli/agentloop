@@ -609,6 +609,135 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List every repo held by the config store.
+         * @description Returns every `configdb` repo row with the editable per-section fields.
+         *     The endpoint returns HTTP 503 when the daemon was not started with a
+         *     `--config-db`; there is no file-loader fallback (edits only make sense
+         *     when there is a writable store on the other end).
+         */
+        get: operations["listRepos"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one repo's editable config. */
+        get: operations["getRepo"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/identity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update the identity section of a repo config.
+         * @description Persists the repoURL, human/bot allowlists, mention-answer bot login
+         *     and exclusion labels. The whole section is replaced (no per-field
+         *     merging) so the client sends the full desired state — the same shape
+         *     it read via `GET /api/v1/repos/{name}`.
+         */
+        patch: operations["updateRepoIdentity"];
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update the alerts section of a repo config.
+         * @description Persists the idle/stuck-alert windows and the shoutrrr notify URLs the
+         *     supervisor fan-out targets. Windows are in whole seconds so generated
+         *     TS clients get plain `number`s.
+         */
+        patch: operations["updateRepoAlerts"];
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/infra": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update the infra section of a repo config.
+         * @description Persists the per-issue worker container image and the devcontainer
+         *     toggle. Ignored by dispatchers that are not running in Kubernetes.
+         */
+        patch: operations["updateRepoInfra"];
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update the webhook section of a repo config.
+         * @description Persists the per-repo `webhookSecret`. Empty disables webhook receipt
+         *     for this repo (`POST /webhooks/<repo>` then returns 401 unless a
+         *     daemon-wide default is configured). Must be at least 16 characters
+         *     when non-empty.
+         */
+        patch: operations["updateRepoWebhook"];
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -637,6 +766,114 @@ export interface components {
             /** @description Names of the prompts declared under the loop. */
             prompts: string[];
         };
+        /**
+         * @description One `configdb` repo row as the Web UI sees it. Groups the editable
+         *     fields into the same four sections the SPA forms render: identity,
+         *     alerts, infra and webhook (issue #684).
+         */
+        RepoConfigView: {
+            /** @description Repo row name; primary key in the config store. */
+            name: string;
+            identity: components["schemas"]["RepoIdentity"];
+            alerts: components["schemas"]["RepoAlerts"];
+            infra: components["schemas"]["RepoInfra"];
+            webhook: components["schemas"]["RepoWebhook"];
+        };
+        /**
+         * @description Identity fields: forge URL, human/bot allowlists, mention-answer bot
+         *     login, and exclusion labels.
+         */
+        RepoIdentity: {
+            /**
+             * @description Forge HTML root for the repository, e.g.
+             *     `https://github.com/<owner>/<repo>`. Required.
+             */
+            repoURL: string;
+            /**
+             * @description Allowlist of issue authors — only issues created by one of these
+             *     users are processed. At least one entry is required.
+             */
+            usernames: string[];
+            /**
+             * @description Optional second allowlist for trusted forge automation accounts
+             *     (e.g. `github-actions[bot]`). Kept separate from `usernames` so the
+             *     human trust boundary stays readable at a glance.
+             */
+            botUsernames: string[];
+            /**
+             * @description Forge login the loop's own PAT authenticates as — the account
+             *     users address with `@<botUsername>` in issue/PR comments to ask a
+             *     question. Empty disables the mention-answer feature.
+             */
+            botUsername: string;
+            /**
+             * @description Issues carrying any of these labels are skipped by every prompt,
+             *     e.g. `NeedSupervisor`.
+             */
+            exclusionLabels: string[];
+        };
+        /**
+         * @description Alerting fields: idle- and stuck-tick windows plus the shoutrrr URLs
+         *     the supervisor fan-out targets.
+         */
+        RepoAlerts: {
+            /**
+             * Format: int64
+             * @description Idle-loop warning window in whole seconds. When no agent has been
+             *     started across this loop for at least this long, a notification
+             *     fans out through `supervisorNotifyURLs`. Zero disables the alert.
+             */
+            idleAlertWindowSeconds: number;
+            /**
+             * Format: int64
+             * @description Stuck-loop warning window in whole seconds. When input issues are
+             *     visible but no agent starts and no counter explains the zero for
+             *     at least this long, a notification fans out. Zero disables it.
+             */
+            stuckAlertWindowSeconds: number;
+            /**
+             * @description List of shoutrrr URLs the runner fans supervisor notifications
+             *     out to (see https://containrrr.dev/shoutrrr/). Empty disables
+             *     notifications.
+             */
+            supervisorNotifyURLs: string[];
+        };
+        /**
+         * @description Infra fields: per-issue worker container image and the devcontainer
+         *     toggle.
+         */
+        RepoInfra: {
+            /**
+             * @description Overrides the container image of the per-issue worker Pod under
+             *     the Kubernetes JobDispatcher. Empty means "use the cluster-wide
+             *     default from the Job template ConfigMap". When `devcontainer` is
+             *     true this becomes the envbuilder fallback image instead.
+             */
+            workerImage: string;
+            /**
+             * @description Turn on devcontainer worker mode: the per-issue worker Pod is
+             *     built from the repo's `.devcontainer/devcontainer.json` by
+             *     coder/envbuilder instead of running a fixed image.
+             */
+            devcontainer: boolean;
+        };
+        /** @description Webhook receipt configuration. */
+        RepoWebhook: {
+            /**
+             * @description Secret authenticating `POST /webhooks/<repo>`. Empty disables
+             *     webhook receipt for this repo (unless a daemon-wide default is
+             *     configured). Must be at least 16 characters when non-empty.
+             */
+            webhookSecret: string;
+        };
+        /** @description Body of `PATCH /api/v1/repos/{name}/identity`. */
+        RepoIdentityUpdate: components["schemas"]["RepoIdentity"];
+        /** @description Body of `PATCH /api/v1/repos/{name}/alerts`. */
+        RepoAlertsUpdate: components["schemas"]["RepoAlerts"];
+        /** @description Body of `PATCH /api/v1/repos/{name}/infra`. */
+        RepoInfraUpdate: components["schemas"]["RepoInfra"];
+        /** @description Body of `PATCH /api/v1/repos/{name}/webhook`. */
+        RepoWebhookUpdate: components["schemas"]["RepoWebhook"];
         /**
          * @description On-disk state of one issue's `NNNN.meta` directory. Mirrors
          *     `internal/webui.IssueView` (the existing data layer types) so the
@@ -1590,6 +1827,19 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /**
+         * @description The daemon was not started with a `--config-db`, so the repo-config
+         *     surface has no backing store to read or write. The body carries
+         *     `code: config-db-not-configured`; the SPA hides the edit forms.
+         */
+        RepoStoreUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
     };
     parameters: {
         /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
@@ -1600,6 +1850,11 @@ export interface components {
         RunName: string;
         /** @description Web UI username. */
         Username: string;
+        /**
+         * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+         *     legacy file loader used as the directory basename.
+         */
+        RepoName: string;
     };
     requestBodies: never;
     headers: never;
@@ -2469,6 +2724,229 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    listRepos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repos, sorted by name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    getRepo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoIdentity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoIdentityUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The update failed validation (e.g. empty repoURL). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoAlerts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoAlertsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoInfra: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoInfraUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoWebhookUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
         };
     };
 }

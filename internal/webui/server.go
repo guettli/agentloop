@@ -13,6 +13,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
@@ -143,6 +144,15 @@ type Config struct {
 	// preserving the API-only surface for developer builds that skipped the
 	// Vite step.
 	SPA fs.FS
+
+	// ConfigDB is the v2 config-in-DB store backing the /api/v1/repos edit
+	// surface (issue #684). Writes go through the same *configdb.Store the
+	// tick engine reads, so a persisted change is reflected on the next tick
+	// without any reload dance. nil leaves the /api/v1/repos endpoints
+	// returning HTTP 503 — the intended state on a `serve` process that was
+	// not pointed at a --config-db and on any daemon still running the v1
+	// file loader.
+	ConfigDB *configdb.Store
 }
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,

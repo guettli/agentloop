@@ -56,6 +56,12 @@ tags:
       Read-side view of the forge HTTP call rate and rate-limit budget the
       daemon collects in-memory via `internal/forgeapi.Transport`. Powers the
       Web UI budget dashboard (issue #632).
+  - name: repos
+    description: |
+      Read/write of the v2 config-in-DB repo rows exposed via
+      `internal/configdb.Store`. Writes go through the same `Store` the tick
+      engine reads, so an edit is reflected on the next tick with no reload
+      dance (issue #684).
 
 paths:
   /api/v1/dashboard:
@@ -1037,6 +1043,226 @@ paths:
         "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
+  /api/v1/repos:
+    get:
+      operationId: listRepos
+      tags: [repos]
+      summary: List every repo held by the config store.
+      description: |
+        Returns every `configdb` repo row with the editable per-section fields.
+        The endpoint returns HTTP 503 when the daemon was not started with a
+        `--config-db`; there is no file-loader fallback (edits only make sense
+        when there is a writable store on the other end).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: Repos, sorted by name.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RepoConfigView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}:
+    get:
+      operationId: getRepo
+      tags: [repos]
+      summary: Read one repo's editable config.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      responses:
+        "200":
+          description: Repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}/identity:
+    patch:
+      operationId: updateRepoIdentity
+      tags: [repos]
+      summary: Update the identity section of a repo config.
+      description: |
+        Persists the repoURL, human/bot allowlists, mention-answer bot login
+        and exclusion labels. The whole section is replaced (no per-field
+        merging) so the client sends the full desired state — the same shape
+        it read via `GET /api/v1/repos/{name}`.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoIdentityUpdate"
+      responses:
+        "200":
+          description: Updated repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "400":
+          description: The update failed validation (e.g. empty repoURL).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}/alerts:
+    patch:
+      operationId: updateRepoAlerts
+      tags: [repos]
+      summary: Update the alerts section of a repo config.
+      description: |
+        Persists the idle/stuck-alert windows and the shoutrrr notify URLs the
+        supervisor fan-out targets. Windows are in whole seconds so generated
+        TS clients get plain `number`s.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoAlertsUpdate"
+      responses:
+        "200":
+          description: Updated repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "400":
+          description: The update failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}/infra:
+    patch:
+      operationId: updateRepoInfra
+      tags: [repos]
+      summary: Update the infra section of a repo config.
+      description: |
+        Persists the per-issue worker container image and the devcontainer
+        toggle. Ignored by dispatchers that are not running in Kubernetes.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoInfraUpdate"
+      responses:
+        "200":
+          description: Updated repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "400":
+          description: The update failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}/webhook:
+    patch:
+      operationId: updateRepoWebhook
+      tags: [repos]
+      summary: Update the webhook section of a repo config.
+      description: |
+        Persists the per-repo `webhookSecret`. Empty disables webhook receipt
+        for this repo (`POST /webhooks/<repo>` then returns 401 unless a
+        daemon-wide default is configured). Must be at least 16 characters
+        when non-empty.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoWebhookUpdate"
+      responses:
+        "200":
+          description: Updated repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "400":
+          description: The update failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
 components:
   parameters:
     LoopName:
@@ -1072,6 +1298,16 @@ components:
       schema:
         type: string
         pattern: "^[a-zA-Z0-9._-]{1,64}$"
+    RepoName:
+      name: name
+      in: path
+      required: true
+      description: |
+        Repo row name (matches `RepoConfigView.name`). Same identifier the
+        legacy file loader used as the directory basename.
+      schema:
+        type: string
+        minLength: 1
 
   responses:
     Unauthorized:
@@ -1099,6 +1335,15 @@ components:
         The caller has not connected a forge identity yet, so the mutation
         cannot be attributed to a forge user. The body carries
         `code: forge-not-connected`; the SPA opens the connect-token panel.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RepoStoreUnavailable:
+      description: |
+        The daemon was not started with a `--config-db`, so the repo-config
+        surface has no backing store to read or write. The body carries
+        `code: config-db-not-configured`; the SPA hides the edit forms.
       content:
         application/json:
           schema:
@@ -1161,6 +1406,157 @@ components:
           items:
             type: string
           description: Names of the prompts declared under the loop.
+
+    RepoConfigView:
+      type: object
+      description: |
+        One `configdb` repo row as the Web UI sees it. Groups the editable
+        fields into the same four sections the SPA forms render: identity,
+        alerts, infra and webhook (issue #684).
+      additionalProperties: false
+      required: [name, identity, alerts, infra, webhook]
+      properties:
+        name:
+          type: string
+          description: Repo row name; primary key in the config store.
+        identity:
+          $ref: "#/components/schemas/RepoIdentity"
+        alerts:
+          $ref: "#/components/schemas/RepoAlerts"
+        infra:
+          $ref: "#/components/schemas/RepoInfra"
+        webhook:
+          $ref: "#/components/schemas/RepoWebhook"
+
+    RepoIdentity:
+      type: object
+      description: |
+        Identity fields: forge URL, human/bot allowlists, mention-answer bot
+        login, and exclusion labels.
+      additionalProperties: false
+      required: [repoURL, usernames, botUsernames, botUsername, exclusionLabels]
+      properties:
+        repoURL:
+          type: string
+          description: |
+            Forge HTML root for the repository, e.g.
+            `https://github.com/<owner>/<repo>`. Required.
+        usernames:
+          type: array
+          items:
+            type: string
+          description: |
+            Allowlist of issue authors — only issues created by one of these
+            users are processed. At least one entry is required.
+        botUsernames:
+          type: array
+          items:
+            type: string
+          description: |
+            Optional second allowlist for trusted forge automation accounts
+            (e.g. `github-actions[bot]`). Kept separate from `usernames` so the
+            human trust boundary stays readable at a glance.
+        botUsername:
+          type: string
+          description: |
+            Forge login the loop's own PAT authenticates as — the account
+            users address with `@<botUsername>` in issue/PR comments to ask a
+            question. Empty disables the mention-answer feature.
+        exclusionLabels:
+          type: array
+          items:
+            type: string
+          description: |
+            Issues carrying any of these labels are skipped by every prompt,
+            e.g. `NeedSupervisor`.
+
+    RepoAlerts:
+      type: object
+      description: |
+        Alerting fields: idle- and stuck-tick windows plus the shoutrrr URLs
+        the supervisor fan-out targets.
+      additionalProperties: false
+      required: [idleAlertWindowSeconds, stuckAlertWindowSeconds, supervisorNotifyURLs]
+      properties:
+        idleAlertWindowSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Idle-loop warning window in whole seconds. When no agent has been
+            started across this loop for at least this long, a notification
+            fans out through `supervisorNotifyURLs`. Zero disables the alert.
+        stuckAlertWindowSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Stuck-loop warning window in whole seconds. When input issues are
+            visible but no agent starts and no counter explains the zero for
+            at least this long, a notification fans out. Zero disables it.
+        supervisorNotifyURLs:
+          type: array
+          items:
+            type: string
+          description: |
+            List of shoutrrr URLs the runner fans supervisor notifications
+            out to (see https://containrrr.dev/shoutrrr/). Empty disables
+            notifications.
+
+    RepoInfra:
+      type: object
+      description: |
+        Infra fields: per-issue worker container image and the devcontainer
+        toggle.
+      additionalProperties: false
+      required: [workerImage, devcontainer]
+      properties:
+        workerImage:
+          type: string
+          description: |
+            Overrides the container image of the per-issue worker Pod under
+            the Kubernetes JobDispatcher. Empty means "use the cluster-wide
+            default from the Job template ConfigMap". When `devcontainer` is
+            true this becomes the envbuilder fallback image instead.
+        devcontainer:
+          type: boolean
+          description: |
+            Turn on devcontainer worker mode: the per-issue worker Pod is
+            built from the repo's `.devcontainer/devcontainer.json` by
+            coder/envbuilder instead of running a fixed image.
+
+    RepoWebhook:
+      type: object
+      description: Webhook receipt configuration.
+      additionalProperties: false
+      required: [webhookSecret]
+      properties:
+        webhookSecret:
+          type: string
+          description: |
+            Secret authenticating `POST /webhooks/<repo>`. Empty disables
+            webhook receipt for this repo (unless a daemon-wide default is
+            configured). Must be at least 16 characters when non-empty.
+
+    RepoIdentityUpdate:
+      description: Body of `PATCH /api/v1/repos/{name}/identity`.
+      allOf:
+        - $ref: "#/components/schemas/RepoIdentity"
+
+    RepoAlertsUpdate:
+      description: Body of `PATCH /api/v1/repos/{name}/alerts`.
+      allOf:
+        - $ref: "#/components/schemas/RepoAlerts"
+
+    RepoInfraUpdate:
+      description: Body of `PATCH /api/v1/repos/{name}/infra`.
+      allOf:
+        - $ref: "#/components/schemas/RepoInfra"
+
+    RepoWebhookUpdate:
+      description: Body of `PATCH /api/v1/repos/{name}/webhook`.
+      allOf:
+        - $ref: "#/components/schemas/RepoWebhook"
 
     IssueView:
       type: object
