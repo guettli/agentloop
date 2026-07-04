@@ -113,7 +113,7 @@
   <div class="card" style="margin-top:1rem">
     <h3>Run</h3>
     <div class="muted">Started: {new Date(r.start).toLocaleString()}</div>
-    <div class="muted">Loop: {r.loopName} · Issue: #{r.issueNum}</div>
+    <div class="muted">Repo: {r.loopName} · Issue: #{r.issueNum}</div>
     {#if r.result}
       <div class="muted">Stop reason: {r.result.stopReason || "—"}</div>
       {#if r.result.errorMessage}

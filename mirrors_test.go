@@ -13,11 +13,11 @@ import (
 	"github.com/guettli/agentloop/internal/webhook"
 )
 
-// fakeLoop returns a minimal *config.Loop suitable for installWebhookOnce in
+// fakeRepo returns a minimal *config.Repo suitable for installWebhookOnce in
 // tests that only exercise the disabled/unknown branches (no real EnsureWebhook
 // is called because the function returns before consulting the config).
-func fakeLoop(name string) *config.Loop {
-	return &config.Loop{Name: name, Config: &config.Config{}}
+func fakeRepo(name string) *config.Repo {
+	return &config.Repo{Name: name, Config: &config.Config{}}
 }
 
 func TestResyncJitterDeterministicAndBounded(t *testing.T) {
@@ -240,9 +240,9 @@ func TestInstallWebhookOnceRecordsDisabled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newMirrorRegistry(context.Background(), t.TempDir(), nil, tc.base, tc.secret)
 			lm := &loopMirror{}
-			// Probe directly: avoid building a full *config.Loop / tracker.New
+			// Probe directly: avoid building a full *config.Repo / tracker.New
 			// detour just to exercise the disabled branch.
-			r.installWebhookOnce(context.Background(), lm, fakeLoop("demo"))
+			r.installWebhookOnce(context.Background(), lm, fakeRepo("demo"))
 			if lm.webhookOK {
 				t.Fatalf("webhookOK=true, want false")
 			}

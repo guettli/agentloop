@@ -60,7 +60,7 @@ func TestReconcileCodePRsClosesWhenIssueClosed(t *testing.T) {
 	prNum := seedCodePR(f, 246, "close-stale-plan-prs")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -89,7 +89,7 @@ func TestReconcileCodePRsClosesWhenIssueMissing(t *testing.T) {
 	prNum := seedCodePR(f, 42, "fix-things")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -124,7 +124,7 @@ func TestReconcileCodePRsLeavesOpenIssueAlone(t *testing.T) {
 			// matches the prompt's InputLabel and start() would
 			// otherwise exec the real binary.
 			r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-			r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+			r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 			if err := r.Run(context.Background()); err != nil {
 				t.Fatalf("Run: %v", err)
@@ -150,7 +150,7 @@ func TestReconcileCodePRsLeavesEscalatedIssueAlone(t *testing.T) {
 	seedCodePR(f, 8, "blocked")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -191,7 +191,7 @@ func TestReconcileCodePRsSkipsPlanPRs(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -226,7 +226,7 @@ func TestReconcileCodePRsIgnoresUnrelatedBranches(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -252,7 +252,7 @@ func TestReconcileCodePRsToleratesBranchAlreadyGone(t *testing.T) {
 	f.deleteBranchErr["issue-11-x"] = forges.ErrNotFound
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -279,7 +279,7 @@ func TestReconcileCodePRsIdempotent(t *testing.T) {
 	prNum := seedCodePR(f, 12, "y")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run #1: %v", err)
@@ -307,7 +307,7 @@ func TestReconcileCodePRsListError(t *testing.T) {
 	f.listOpenPRsErr = errors.New("forge unavailable")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptForReconcile()}
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
 
 	err := r.Run(context.Background())
 	if err == nil {

@@ -119,7 +119,7 @@ func withLoopLabel(issue forges.Issue, target string) []string {
 // loop/* label per issue" invariant.
 func (r *Runner) escalationLabels(issue forges.Issue) []string {
 	revert := map[string]string{}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		revert[p.InProcessLabel] = p.InputLabel
 	}
 	seen := map[string]bool{}

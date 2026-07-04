@@ -25,7 +25,7 @@ func TestResolveMultiLoopForwardOrdering(t *testing.T) {
 		{Name: "loop/code", Action: tracker.LabelActionLabeled, CreatedAt: t0.Add(5 * time.Minute)},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -63,7 +63,7 @@ func TestResolveMultiLoopReverseOrdering(t *testing.T) {
 		{Name: "loop/plan-done", Action: tracker.LabelActionLabeled, CreatedAt: t0.Add(5 * time.Minute)},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -101,7 +101,7 @@ func TestResolveMultiLoopEqualTimestampsQuarantine(t *testing.T) {
 		{Name: "loop/code", Action: tracker.LabelActionLabeled, CreatedAt: t0},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -130,7 +130,7 @@ func TestResolveMultiLoopUnsupportedFallback(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/plan-done", "loop/code")
 	f.labelEventsErr[1] = tracker.ErrLabelTimingUnsupported
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -163,7 +163,7 @@ func TestResolveMultiLoopTimelineErrorPropagates(t *testing.T) {
 	wantErr := errors.New("boom: network error")
 	f.labelEventsErr[1] = wantErr
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	err := r.resolveMultiLoop(context.Background())
 	if err == nil {
@@ -198,7 +198,7 @@ func TestResolveMultiLoopUsesLatestLabeledEvent(t *testing.T) {
 		{Name: "loop/plan-done", Action: tracker.LabelActionLabeled, CreatedAt: t0.Add(3 * time.Minute)},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -222,7 +222,7 @@ func TestResolveMultiLoopAllOutputsDroppedWithoutTimeline(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-done", "loop/code-done")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {
@@ -253,7 +253,7 @@ func TestResolveMultiLoopIdempotentInForwardCase(t *testing.T) {
 		{Name: "loop/code", Action: tracker.LabelActionLabeled, CreatedAt: t0.Add(time.Minute)},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	r.stats = newTickStats()
 
 	if err := r.resolveMultiLoop(context.Background()); err != nil {

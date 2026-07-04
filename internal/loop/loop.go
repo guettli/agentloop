@@ -70,7 +70,7 @@ const (
 
 // Runner processes one loop.
 type Runner struct {
-	Loop    *config.Loop
+	Repo    *config.Repo
 	Acpx    *agent.Config
 	Tracker tracker.Tracker
 
@@ -332,10 +332,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// Pre-seed every prompt's InputLabel so the summary line has a stable
 	// shape: it always lists every configured prompt, even when start() never
 	// reached the input fetch (early error, or zero matching issues).
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		r.stats.inputs[p.InputLabel] = 0
 	}
-	defer r.stats.log(r.Loop.Name)
+	defer r.stats.log(r.Repo.Name)
 	// Record per-tick metrics. The named return runErr is bound after the
 	// errors.Join below, so the deferred call sees the tick's final outcome.
 	tickStart := r.now()
@@ -344,7 +344,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			return
 		}
 		end := r.now()
-		r.Metrics.RecordTick(r.Loop.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
+		r.Metrics.RecordTick(r.Repo.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
 	// Preflight: a loop whose forge identity lacks push access to its repo
 	// cannot make progress, and every write deeper down comes back as a
@@ -358,7 +358,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			return nil
 		}
 		if errors.Is(err, tracker.ErrNoWriteAccess) {
-			log.Printf("loop %s: %v", r.Loop.Name, err)
+			log.Printf("loop %s: %v", r.Repo.Name, err)
 			return nil
 		}
 		return fmt.Errorf("check repo write access: %w", err)
@@ -416,7 +416,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.adoptManualRestart(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("adopt manual restart: %w", err))
 	}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		if err := r.finish(ctx, p); err != nil {
 			errs = append(errs, fmt.Errorf("prompt %s finish: %w", p.Name, err))
 		}
@@ -506,8 +506,8 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
-	for _, p := range r.Loop.Prompts {
-		builtin := r.Loop.Builtin[p.Name]
+	for _, p := range r.Repo.Prompts {
+		builtin := r.Repo.Builtin[p.Name]
 		labels := []struct{ name, desc string }{
 			{p.InputLabel, inputLabelDescription(p, builtin)},
 			{p.InProcessLabel, inProcessLabelDescription(p)},
@@ -614,12 +614,12 @@ func ciFailureLabelDescription() string {
 // back to the conventional "loop/code" InputLabel for setups that renamed
 // the prompt but kept the canonical label.
 func (r *Runner) ciInputLabel() string {
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		if p.Name == "code" {
 			return p.InputLabel
 		}
 	}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		if p.InputLabel == "loop/code" {
 			return p.InputLabel
 		}
@@ -913,7 +913,7 @@ func ciFailureIssueBody(workflowName, runURL string) string {
 // terminal markers when resolving multi-loop-labelled issues.
 func (r *Runner) outputLabelSet() map[string]bool {
 	set := map[string]bool{}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		set[p.OutputLabel] = true
 	}
 	return set
@@ -923,7 +923,7 @@ func (r *Runner) outputLabelSet() map[string]bool {
 // in-process, output and CI-gate labels.
 func (r *Runner) managedLabels() []string {
 	set := map[string]bool{}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel} {
 			set[l] = true
 		}
@@ -950,7 +950,7 @@ func (r *Runner) reconcile(ctx context.Context) error {
 		return err
 	}
 	byName := map[string]*config.Prompt{}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		byName[p.Name] = p
 	}
 	var errs []error
@@ -1009,7 +1009,7 @@ func (r *Runner) lockMatchesLabels(lk liveLock, issue forges.Issue) bool {
 	if p, ok := r.promptByName(lk.prompt); ok {
 		return hasLabel(issue, p.InProcessLabel)
 	}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		if hasLabel(issue, p.InProcessLabel) {
 			return true
 		}
@@ -1021,7 +1021,7 @@ func (r *Runner) promptByName(name string) (*config.Prompt, bool) {
 	if name == "" {
 		return nil, false
 	}
-	for _, p := range r.Loop.Prompts {
+	for _, p := range r.Repo.Prompts {
 		if p.Name == name {
 			return p, true
 		}
@@ -1270,7 +1270,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 			r.cleanup(issue.Number)
 			errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
-			uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Loop.Name, issue.Number)
+			uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
 			note := fmt.Sprintf(
 				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s) See [AgentLoop UI](%s) for account details.",
 				until.Format(time.RFC3339), errMsg, uiLink)
@@ -1407,7 +1407,7 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	// Release the merge-fix lane: the resumed healing run has finished and
 	// the issue is no longer occupying the InProcessLabel slot for it.
 	_ = st.Delete(mergeFixActiveKey)
-	if err := st.PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
+	if err := st.PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", issue.Number, err)
 	}
 	r.stats.ciHeld++
@@ -1454,7 +1454,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if count >= p.MaxRestarts {
 		return false, nil
 	}
-	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return false, err
 	}
@@ -1582,7 +1582,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 		return false, nil // legacy run: no snapshot to diff against
 	}
 
-	curr, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.AllowedAuthors())
+	curr, err := captureSnapshot(ctx, r.Tracker, issue, r.Repo.Config.AllowedAuthors())
 	if err != nil {
 		return false, fmt.Errorf("capture snapshot for diff: %w", err)
 	}
@@ -1613,7 +1613,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	if err != nil {
 		return false, err
 	}
-	ok, err = st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err = st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return false, err
 	}
@@ -1941,7 +1941,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 				"no acpx session is recorded to resume, so escalating.",
 			p.Timeout, sf.Reason))
 	}
-	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
 	}
@@ -2058,7 +2058,7 @@ func (r *Runner) retryDeclinedNote(n int, p *config.Prompt, base string) string 
 	if count >= p.MaxRestarts {
 		return base + fmt.Sprintf("\n\nAutomatic restart cap reached (%d/%d).", count, p.MaxRestarts)
 	}
-	if ok, _ := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now()); !ok {
+	if ok, _ := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now()); !ok {
 		return base + "\n\nThe per-issue start rate-limit is exhausted, so it was not retried."
 	}
 	return base
@@ -2175,7 +2175,7 @@ func (r *Runner) cleanup(n int) {
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		log.Printf("issue %d: remove clone: %v", n, err)
 	}
-	if err := r.store(n).PruneRuns(r.Loop.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
+	if err := r.store(n).PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		log.Printf("issue %d: prune runs: %v", n, err)
 	}
 }
@@ -2221,7 +2221,7 @@ func (r *Runner) batchPrefetchPRStatus(ctx context.Context, p *config.Prompt, is
 			r.noteForgeRateLimit(p.Name, 0, "batch PR status", reset, kind)
 			return nil
 		}
-		log.Printf("loop %s: prompt %s: batch PR status: %v", r.Loop.Name, p.Name, err)
+		log.Printf("loop %s: prompt %s: batch PR status: %v", r.Repo.Name, p.Name, err)
 		return nil
 	}
 	if len(out) == 0 {
@@ -2659,7 +2659,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 			return nil
 		}
 	}
-	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
 	}
@@ -2877,7 +2877,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	// Check the per-issue start rate-limit.
-	ok, err := st.RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := st.RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return err
 	}
@@ -3508,7 +3508,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// why). Count it and log the reason so a stuck input issue is
 			// diagnosable (e.g. an author outside the usernames allowlist).
 			r.stats.skipped++
-			log.Printf("loop %s: issue %d (%s): skipped: %s", r.Loop.Name, issue.Number, p.InputLabel, reason)
+			log.Printf("loop %s: issue %d (%s): skipped: %s", r.Repo.Name, issue.Number, p.InputLabel, reason)
 			// The author-allowlist skip is permanent (it never clears on its
 			// own, unlike cooldown / rate-limit / infra-backoff), so the issue
 			// silently never progresses. Annotate the issue body with a visible
@@ -3599,7 +3599,7 @@ func (r *Runner) eligible(issue forges.Issue) (bool, string, error) {
 	if live {
 		return false, "an agent is already active for this issue", nil
 	}
-	ok, err := r.store(issue.Number).RateLimitOK(r.Loop.Config.RateLimitWindow, r.Loop.Config.RateLimitMax, r.now())
+	ok, err := r.store(issue.Number).RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
 		return false, "", err
 	}
@@ -3742,7 +3742,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// Snapshot the issue's current state so finishOne can detect updates
 	// the user posts while the agent is working (issue #83). Failure is
 	// non-fatal: a missing snapshot just skips the diff check on finish.
-	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Loop.Config.AllowedAuthors()); err == nil {
+	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Repo.Config.AllowedAuthors()); err == nil {
 		if err := writeSnapshot(r.metaDir(n), snap); err != nil {
 			log.Printf("issue %d: write snapshot: %v", n, err)
 		}
@@ -3823,7 +3823,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 // "agent needs reconnect", issue #36). Generation 0 keeps the historical
 // un-suffixed name so existing sessions resume unchanged.
 func (r *Runner) sessionName(n int) string {
-	base := fmt.Sprintf("agentloop-%s-issue-%d", r.Loop.Name, n)
+	base := fmt.Sprintf("agentloop-%s-issue-%d", r.Repo.Name, n)
 	gen, err := readCounter(r.store(n), sessionGenKey)
 	if err != nil {
 		// A meta read failure is unexpected; fall back to the base name so the
@@ -4066,8 +4066,8 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 	}
 	if r.RateLimits != nil {
 		r.RateLimits.Note(ratelimits.State{
-			Loop:         r.Loop.Name,
-			Repo:         r.Loop.Config.RepoURL,
+			Loop:         r.Repo.Name,
+			Repo:         r.Repo.Config.RepoURL,
 			Kind:         toRateLimitsKind(kind),
 			LimitedUntil: resetAt,
 			ObservedAt:   r.now(),
@@ -4109,7 +4109,7 @@ func (r *Runner) markIssuesBlocked(reason, detail string, until time.Time) {
 		return
 	}
 	if err != nil {
-		log.Printf("loop %s: mark issues blocked (read %s): %v", r.Loop.Name, r.IssuesDir, err)
+		log.Printf("loop %s: mark issues blocked (read %s): %v", r.Repo.Name, r.IssuesDir, err)
 		return
 	}
 	b := meta.Blocked{Reason: reason, Detail: detail, Until: until, ObservedAt: r.now()}
@@ -4119,7 +4119,7 @@ func (r *Runner) markIssuesBlocked(reason, detail string, until time.Time) {
 		}
 		st := meta.New(filepath.Join(r.IssuesDir, e.Name()))
 		if err := st.WriteBlocked(b); err != nil {
-			log.Printf("loop %s: write blocked.json in %s: %v", r.Loop.Name, e.Name(), err)
+			log.Printf("loop %s: write blocked.json in %s: %v", r.Repo.Name, e.Name(), err)
 		}
 	}
 }
@@ -4161,7 +4161,7 @@ func (r *Runner) ensureClone(ctx context.Context, n int) error {
 	if err := r.ensureCloneCache(ctx); err != nil {
 		return err
 	}
-	return clone.SeedFromCache(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n), r.HelperCmd)
+	return clone.SeedFromCache(ctx, r.Repo.Config.RepoURL, r.Repo.Config.HeadBranch, r.cloneCacheDir(), r.cloneDir(n), r.HelperCmd)
 }
 
 // ensureCloneAtSHA is ensureClone plus a post-seed mirror-lag check: after the
@@ -4174,7 +4174,7 @@ func (r *Runner) ensureCloneAtSHA(ctx context.Context, n int, expectedSHA string
 	if err := r.ensureClone(ctx, n); err != nil {
 		return err
 	}
-	return r.verifyCloneAtSHA(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneDir(n), expectedSHA)
+	return r.verifyCloneAtSHA(ctx, r.Repo.Config.RepoURL, r.Repo.Config.HeadBranch, r.cloneDir(n), expectedSHA)
 }
 
 // ensureCloneCache refreshes (or creates) the per-loop shared clone of
@@ -4194,19 +4194,19 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 		return r.cloneCacheErr
 	}
 	r.cloneCacheReady = true
-	if err := clone.Ensure(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), r.HelperCmd); err != nil {
+	if err := clone.Ensure(ctx, r.Repo.Config.RepoURL, r.Repo.Config.HeadBranch, r.cloneCacheDir(), r.HelperCmd); err != nil {
 		r.cloneCacheErr = err
 		return err
 	}
-	sha, err := r.Tracker.BranchHeadSHA(ctx, r.Loop.Config.HeadBranch)
+	sha, err := r.Tracker.BranchHeadSHA(ctx, r.Repo.Config.HeadBranch)
 	if err != nil {
 		log.Printf("loop %s: BranchHeadSHA(%q) failed; skipping mirror-lag check this tick: %v",
-			r.Loop.Name, r.Loop.Config.HeadBranch, err)
+			r.Repo.Name, r.Repo.Config.HeadBranch, err)
 		return nil
 	}
-	if err := r.verifyCloneAtSHA(ctx, r.Loop.Config.RepoURL, r.Loop.Config.HeadBranch, r.cloneCacheDir(), sha); err != nil {
+	if err := r.verifyCloneAtSHA(ctx, r.Repo.Config.RepoURL, r.Repo.Config.HeadBranch, r.cloneCacheDir(), sha); err != nil {
 		if isMirrorLag(err) {
-			log.Printf("loop %s: %v", r.Loop.Name, err)
+			log.Printf("loop %s: %v", r.Repo.Name, err)
 		}
 		r.cloneCacheErr = err
 		return err
@@ -4270,12 +4270,12 @@ func (r *Runner) lockPath(n int) string {
 }
 
 func (r *Runner) loginAllowed(login string) bool {
-	for _, u := range r.Loop.Config.Usernames {
+	for _, u := range r.Repo.Config.Usernames {
 		if login == u {
 			return true
 		}
 	}
-	for _, u := range r.Loop.Config.BotUsernames {
+	for _, u := range r.Repo.Config.BotUsernames {
 		if login == u {
 			return true
 		}
@@ -4288,5 +4288,5 @@ func (r *Runner) authorAllowed(issue forges.Issue) bool {
 }
 
 func (r *Runner) excluded() []string {
-	return append([]string{SupervisorLabel}, r.Loop.Config.ExclusionLabels...)
+	return append([]string{SupervisorLabel}, r.Repo.Config.ExclusionLabels...)
 }

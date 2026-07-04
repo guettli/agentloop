@@ -40,7 +40,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("loop")
-	l, err := s.cfg.Data.FindLoop(name)
+	l, err := s.cfg.Data.FindRepo(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		s.cfg.Metrics.IncWebhookRejected("unknown_loop")
 		http.NotFound(w, r)

@@ -57,7 +57,7 @@ type pendingMention struct {
 // and the call is a no-op. Errors are collected rather than fatal so a
 // forge hiccup on the mention scan cannot block the rest of the tick.
 func (r *Runner) scanMentions(ctx context.Context) error {
-	login := strings.TrimSpace(r.Loop.Config.BotUsername)
+	login := strings.TrimSpace(r.Repo.Config.BotUsername)
 	if login == "" {
 		return nil
 	}
@@ -407,7 +407,7 @@ func (r *Runner) answerLockPath(n int) string {
 // lane, distinct from sessionName so a code-flow session and an answer
 // session cannot overwrite each other's history.
 func (r *Runner) answerSessionName(n int) string {
-	return fmt.Sprintf("agentloop-%s-issue-%d-answer", r.Loop.Name, n)
+	return fmt.Sprintf("agentloop-%s-issue-%d-answer", r.Repo.Name, n)
 }
 
 // buildAnswerPrompt renders the instructions the answer agent runs with.
