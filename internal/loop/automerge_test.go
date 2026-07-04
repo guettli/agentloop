@@ -82,7 +82,7 @@ func TestAutoMergePrefetchAvoidsPerPRCalls(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 	// Per-issue meta drives the prefetch — without a recorded code-PR
 	// number the batch path has nothing to collect for this issue.
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
@@ -129,7 +129,7 @@ func TestAutoMergePrefetchFallbackOnBatchError(t *testing.T) {
 	f.batchPRStatusErr = errBatchUnavailable
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -199,7 +199,7 @@ func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
 	d.State = "merged"
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -236,7 +236,7 @@ func TestAutoMergeMergesWhenIssueHasLabel(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes) // PR carries NO automerge label
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -256,7 +256,7 @@ func TestAutoMergeSyncsIssueLabelOntoPR(t *testing.T) {
 	d := seedReadyPR(f, "7", "abc", tracker.CIStatusPending, tracker.MergeableYes) // PR carries NO automerge label; CI pending
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -278,7 +278,7 @@ func TestAutoMergeReviewModeSetsWaitingForReview(t *testing.T) {
 	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -307,7 +307,7 @@ func TestAutoMergeMergeableYesResetsConflictFixBudget(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	// Two prior conflict-fix attempts (out of the default 3) have already
 	// been burned by an earlier base-advance conflict; the agent resolved
@@ -334,7 +334,7 @@ func TestAutoMergeReviewModeClearsWaitingWhenCIBreaks(t *testing.T) {
 	d := seedReadyPR(f, "7", "abc", tracker.CIStatusFailure, tracker.MergeableYes, config.DefaultWaitingForReviewLabel)
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -361,7 +361,7 @@ func TestAutoMergeReviewModeWaitsOnUnknownMergeability(t *testing.T) {
 	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableUnknown)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -394,7 +394,7 @@ func TestAutoMergeReviewModeHealsConflict(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableNo)
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -437,7 +437,7 @@ func TestAutoMergeConflictBudgetEscalates(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithAutoMergePrompt()
 	p.MaxConflictFixes = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.store(1).Set(conflictFixAttemptsKey, "2"); err != nil {
 		t.Fatal(err)
@@ -465,7 +465,7 @@ func TestAutoMergeMergedPRIsTerminal(t *testing.T) {
 	d.State = "merged"
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -488,7 +488,7 @@ func TestAutoMergeDisabledWhenLabelUnset(t *testing.T) {
 
 	r := newRunner(t, f, "")
 	// Use codeWithCIGatePrompt() — AutoMergeLabel is intentionally NOT set.
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -510,7 +510,7 @@ func TestAutoMergeNoPRYet(t *testing.T) {
 	// No prsByPrefix entry.
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -529,7 +529,7 @@ func TestAutoMergeWaitingForReviewIdempotent(t *testing.T) {
 	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, config.DefaultWaitingForReviewLabel)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -546,7 +546,7 @@ func TestAutoMergeWaitingForReviewIdempotent(t *testing.T) {
 func TestAutoMergeLabelsEnsured(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -568,7 +568,7 @@ func TestAutoMergeCIPendingWaits(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusPending, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -592,7 +592,7 @@ func TestUnknownMergeabilityCountsTowardNudge(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithAutoMergePrompt()
 	p.MaxUnknownMergeabilityPolls = 3
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -631,7 +631,7 @@ func TestUnknownMergeabilityNudgeTriggersRelaunch(t *testing.T) {
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	p := codeWithAutoMergePrompt()
 	p.MaxUnknownMergeabilityPolls = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	// Seed the count one short of the threshold so the next tick crosses it.
 	if err := r.store(1).Set(unknownMergeabilityCountKey, "1"); err != nil {
@@ -675,7 +675,7 @@ func TestUnknownMergeabilityNudgeDisabledByZero(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithAutoMergePrompt()
 	p.MaxUnknownMergeabilityPolls = 0
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	// Seed a count well above any plausible threshold.
 	if err := r.store(1).Set(unknownMergeabilityCountKey, "999"); err != nil {
@@ -699,7 +699,7 @@ func TestUnknownMergeabilityCountResetsOnResolved(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.store(1).Set(unknownMergeabilityCountKey, "4"); err != nil {
 		t.Fatal(err)
@@ -739,7 +739,7 @@ func TestMergeFixLaneRunsWhileCodingBudgetFull(t *testing.T) {
 	}
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 	// Hold a live agent on issue #1 so its coding slot stays occupied
 	// across the tick — finish() must not advance it.
 	if err := lock.Write(r.lockPath(1), liveProc(t)); err != nil {
@@ -788,7 +788,7 @@ func TestMergeFixLaneHoldsSecondConcurrentRelaunch(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithAutoMergePrompt()
 	p.MergeFixConcurrency = 1
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	// Mark issue #1 as occupying the merge-fix lane and hold a live agent
 	// for it so finish() does not advance it during this tick.
@@ -826,7 +826,7 @@ func TestMergeFixActiveDoesNotCountAgainstCodingBudget(t *testing.T) {
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	p := codeWithAutoMergePrompt()
 	p.Concurrency = 1
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.store(1).Set(mergeFixActiveKey, "1"); err != nil {
 		t.Fatal(err)
@@ -857,7 +857,7 @@ func TestNoCIChecksTimeoutEscalates(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithCIGatePrompt()
 	p.CIPendingTimeout = 30 * time.Minute
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	// Seed the pending-since timer past the configured timeout — modelling
 	// a PR whose workflow was never queued and has been waiting hours.
@@ -908,7 +908,7 @@ func TestStackedPRBlocksMergeWhileParentOpen(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -948,7 +948,7 @@ func TestStackedPRRetargetsAfterParentMerges(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -987,7 +987,7 @@ func TestStackedPRRetargetThenMergesOnNextTick(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	// First tick: retargets.
 	if err := r.Run(context.Background()); err != nil {
@@ -1026,7 +1026,7 @@ func TestStackedPRRetargetBudgetEscalates(t *testing.T) {
 	f.failBaseUpdate[8] = true
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	// Seed the budget at the cap so the next observation escalates.
 	if err := r.store(2).Set(retargetAttemptsKey, "3"); err != nil {
@@ -1054,7 +1054,7 @@ func TestAutoMergeIgnoresFsCleanupForReadyPR(t *testing.T) {
 	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes, "automerge")
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 	// The OutputLabel transition would normally have removed the clone,
 	// but tests run finishOne via Run() so we simulate the cleaned state
 	// (clone dir simply does not exist).

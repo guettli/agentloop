@@ -721,7 +721,7 @@ func newRunner(t *testing.T, f *fakeTracker, bin string) *Runner {
 		RateLimitMax:    config.DefaultRateLimitMax,
 	}
 	return &Runner{
-		Loop:       &config.Loop{Name: "r", Config: cfg, Prompts: []*config.Prompt{planPrompt()}},
+		Repo:       &config.Repo{Name: "r", Config: cfg, Prompts: []*config.Prompt{planPrompt()}},
 		Acpx:       &agent.Config{Agent: "claude"},
 		Tracker:    f,
 		IssuesDir:  filepath.Join(t.TempDir(), "issues"),
@@ -864,7 +864,7 @@ func TestRunStartsAgentForBotAuthor(t *testing.T) {
 	f := newFake()
 	f.add(1, "forgejo-actions", "open", "loop/plan")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Config.BotUsernames = []string{"forgejo-actions"}
+	r.Repo.Config.BotUsernames = []string{"forgejo-actions"}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1148,7 +1148,7 @@ func TestRunFinishesWithRoute(t *testing.T) {
 	}
 	planP := planPrompt()
 	planP.Routes = map[string]string{"code-ready": "loop/code"}
-	r.Loop.Prompts = []*config.Prompt{planP, codeP}
+	r.Repo.Prompts = []*config.Prompt{planP, codeP}
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -1426,7 +1426,7 @@ func TestRunCrashedAtRestartCap(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxRestarts = 2
+	r.Repo.Prompts[0].MaxRestarts = 2
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
 		t.Fatal(err)
@@ -1469,7 +1469,7 @@ func TestRunCrashedMaxRestartsZeroDisabled(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxRestarts = 0
+	r.Repo.Prompts[0].MaxRestarts = 0
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
 		t.Fatal(err)
@@ -1848,7 +1848,7 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 	// Input label + this loop's own in-process label.
 	f.add(2, "guettli", "open", "loop/plan", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), reviewPrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), reviewPrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1932,7 +1932,7 @@ func TestRunAutoResolvesStaleOutputLabel(t *testing.T) {
 	// All-OutputLabels case: drop them all, issue becomes inert.
 	f.add(3, "guettli", "open", "loop/plan-done", "loop/code-done")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 	// Keep an agent "live" for issue 2 so start/finish do not act on it.
 	writeLiveLockAged(t, r.lockPath(2))
 
@@ -1981,7 +1981,7 @@ func TestRunPreservesNonLoopLabelsWhenAutoResolving(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "bug", "loop/plan-done", "loop/code")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -2191,7 +2191,7 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].Timeout = 10 * time.Minute
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
 	// Back-date the run dir to before now-Timeout: the watchdog must fire.
 	if _, err := r.store(1).CreateRun(now().Add(-30 * time.Minute)); err != nil {
 		t.Fatal(err)
@@ -2227,7 +2227,7 @@ func TestWatchdogLeavesRecentAgent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].Timeout = 30 * time.Minute
+	r.Repo.Prompts[0].Timeout = 30 * time.Minute
 	// Run started 5 minutes ago: well within the budget.
 	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
 		t.Fatal(err)
@@ -2407,7 +2407,7 @@ func TestEnsureLabelsWritesDescriptions(t *testing.T) {
 	r := newRunner(t, f, "")
 	// Mark the only prompt as built-in for this run so we exercise the
 	// built-in description branch as well as the user branch.
-	r.Loop.Builtin = map[string]bool{"plan": true}
+	r.Repo.Builtin = map[string]bool{"plan": true}
 	if err := r.ensureLabels(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -2541,7 +2541,7 @@ func TestCIGateHoldsAfterSuccess(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -2618,7 +2618,7 @@ func TestCIGatePrefetchAvoidsPerPRCalls(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	// Per-issue meta drives the prefetch — without a recorded code-PR
 	// number the batch path falls back to per-issue scanning.
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
@@ -2659,7 +2659,7 @@ func TestCIGatePassAdvancesToOutput(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusSuccess
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	// Simulate the surviving state from a CI hold so we can verify cleanup.
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
@@ -2693,7 +2693,7 @@ func TestCIGatePendingWaits(t *testing.T) {
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
 	// No ciStatus entry == pending.
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -2720,7 +2720,7 @@ func TestCIGatePendingWatchdogWaitsUntilTimeout(t *testing.T) {
 	// No ciStatus entry == pending.
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	// Seed the timer 10 minutes ago — under the default 30m timeout.
 	start := now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
@@ -2753,7 +2753,7 @@ func TestCIGatePendingWatchdogEscalates(t *testing.T) {
 	// No ciStatus entry == pending.
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	// Seed the timer well past the default 30m timeout.
 	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
@@ -2793,7 +2793,7 @@ func TestCIGatePendingWatchdogDisabled(t *testing.T) {
 	p := codeWithCIGatePrompt()
 	p.CIPendingTimeout = 0
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -2816,7 +2816,7 @@ func TestCIGatePendingTimerClearedOnSuccess(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusSuccess
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
@@ -2843,7 +2843,7 @@ func TestCIGatePendingTimerClearedOnFailure(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -2870,7 +2870,7 @@ func TestCIGateNoPRYetWaits(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
 	// No PR registered.
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -2891,7 +2891,7 @@ func TestCIGateClosedPREscalates(t *testing.T) {
 	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "closed", Merged: false}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
@@ -2916,7 +2916,7 @@ func TestCIGateMergedPRAdvances(t *testing.T) {
 	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "merged", Merged: true}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
@@ -2941,7 +2941,7 @@ func TestCIGateClosedPRWithoutRecordWaits(t *testing.T) {
 	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "closed", Merged: false}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -2960,7 +2960,7 @@ func TestCIGateFailRelaunches(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3002,7 +3002,7 @@ func TestCIGateFailEscalatesAtCap(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithCIGatePrompt()
 	p.MaxCIFixes = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
 		t.Fatal(err)
@@ -3034,7 +3034,7 @@ func TestCIGateFailWithoutSessionRelaunches(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3070,7 +3070,7 @@ func TestCIGateFixSyncsBranchFirst(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	var syncedDir string
 	r.SyncBranch = func(_ context.Context, dir string) error {
@@ -3108,7 +3108,7 @@ func TestCIGateFixSyncConflictRoutesToConflictFix(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	r.SyncBranch = func(context.Context, string) error {
 		return fmt.Errorf("merge main failed: conflict")
 	}
@@ -3154,7 +3154,7 @@ func TestCIGateFixSyncTransientErrorRetries(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusFailure
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 	r.SyncBranch = func(context.Context, string) error {
 		return fmt.Errorf("fetch origin: temporary network error")
 	}
@@ -3202,7 +3202,7 @@ func TestCIGateConflictRelaunches(t *testing.T) {
 	}
 
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3255,7 +3255,7 @@ func TestCIGateConflictBudgetEscalates(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codeWithCIGatePrompt()
 	p.MaxConflictFixes = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
 		t.Fatal(err)
@@ -3289,7 +3289,7 @@ func TestCIGateUnknownMergeabilityWaits(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -3321,7 +3321,7 @@ func TestCIGateUnknownMergeabilityNudgesAfterCap(t *testing.T) {
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	p := codeWithCIGatePrompt()
 	p.MaxUnknownMergeabilityPolls = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3362,7 +3362,7 @@ func TestCIGateMergeableYesPropagatesToCI(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusSuccess
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -3389,7 +3389,7 @@ func TestCIGateMergeableYesResetsConflictFixBudget(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusPending
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	// Two prior conflict-fix attempts (out of the default 3) have already
 	// been burned by an earlier base-advance conflict.
@@ -3410,7 +3410,7 @@ func TestCIGateMergeableYesResetsConflictFixBudget(t *testing.T) {
 func TestCIGateLabelEnsured(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -3452,7 +3452,7 @@ func TestCIGatePassReroutesToCIPassLabel(t *testing.T) {
 	f.ciStatus["abc123"] = tracker.CIStatusSuccess
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
+	r.Repo.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3501,7 +3501,7 @@ func TestRunFinishPublishesPlanPRForPlanPrompt(t *testing.T) {
 	r := newRunner(t, f, "")
 	planP := planPrompt()
 	planP.UpdateIssueBody = true
-	r.Loop.Prompts = []*config.Prompt{planP}
+	r.Repo.Prompts = []*config.Prompt{planP}
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -3612,7 +3612,7 @@ func TestPublishPlanReplacesLegacyLinkBlock(t *testing.T) {
 	r := newRunner(t, f, "")
 	planP := planPrompt()
 	planP.UpdateIssueBody = true
-	r.Loop.Prompts = []*config.Prompt{planP}
+	r.Repo.Prompts = []*config.Prompt{planP}
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -3719,7 +3719,7 @@ func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/gated-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
+	r.Repo.Prompts = []*config.Prompt{gatedSelfRetriggerPrompt()}
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -3812,7 +3812,7 @@ func TestIssueUpdateTriggersResume(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "Also handle the empty case"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 
@@ -3880,8 +3880,8 @@ func TestIssueUpdateResetsRestartCount(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "please also handle the empty case"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
-	r.Loop.Prompts[0].MaxRestarts = config.DefaultMaxRestarts
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxRestarts = config.DefaultMaxRestarts
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 	// Pre-seed the process-crash counter and the same-signature streak
@@ -3935,7 +3935,7 @@ func TestIssueUpdateResetDoesNotTouchCIOrInfra(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "more context"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 	if err := r.store(1).Set(ciFixAttemptsKey, "1"); err != nil {
@@ -3968,8 +3968,8 @@ func TestIssueUpdateAtRestartCapStillResumes(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "try this hint"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
-	r.Loop.Prompts[0].MaxRestarts = 3
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxRestarts = 3
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 	if err := r.store(1).Set(restartsKey, "3"); err != nil {
@@ -3998,7 +3998,7 @@ func TestIssueUpdateSkippedWhenUnchanged(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	// No new comments and the issue body matches the snapshot below.
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
 
 	// Snapshot Title/Body match the fakeTracker.add defaults ("T"/"B").
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
@@ -4028,7 +4028,7 @@ func TestIssueUpdateIgnoresNonAllowlistedComments(t *testing.T) {
 		{Author: forges.User{Login: "stranger"}, Body: "this should be ignored"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 
@@ -4053,7 +4053,7 @@ func TestIssueUpdateLegacyRunSkipsDiff(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "new comment, but no snapshot"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
+	r.Repo.Prompts[0].MaxIssueUpdates = config.DefaultMaxIssueUpdates
 
 	// Same as stageUpdatePending but deliberately omits writeSnapshot.
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
@@ -4089,7 +4089,7 @@ func TestIssueUpdateAtCapFallsThrough(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "another edit"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxIssueUpdates = 2
+	r.Repo.Prompts[0].MaxIssueUpdates = 2
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 	if err := r.store(1).Set(issueUpdateAttemptsKey, "2"); err != nil {
@@ -4114,7 +4114,7 @@ func TestIssueUpdateMaxZeroDisablesCheck(t *testing.T) {
 		{Author: forges.User{Login: "guettli"}, Body: "I changed my mind"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxIssueUpdates = 0
+	r.Repo.Prompts[0].MaxIssueUpdates = 0
 
 	stageUpdatePending(t, r, 1, issueSnapshot{Title: "T", Body: "B"}, "All done")
 
@@ -4139,7 +4139,7 @@ func TestIssueUpdateRouteBypassesCheck(t *testing.T) {
 	planP := planPrompt()
 	planP.MaxIssueUpdates = config.DefaultMaxIssueUpdates
 	planP.Routes = map[string]string{"code-ready": "loop/code"}
-	r.Loop.Prompts = []*config.Prompt{planP, codePrompt()}
+	r.Repo.Prompts = []*config.Prompt{planP, codePrompt()}
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
 		t.Fatal(err)
@@ -4231,7 +4231,7 @@ func TestPRFeedbackPlanPromptIgnoredWithoutComments(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-done")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4400,7 +4400,7 @@ func TestPRFeedbackRelaunches(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Please fix the typo on line 5"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4436,7 +4436,7 @@ func TestPRFeedbackNoPRYetWaits(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/code-done")
 	// No PR registered.
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4459,7 +4459,7 @@ func TestPRFeedbackIgnoresNonAllowlistedComments(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "stranger"}, Body: "bot comment — ignore me"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4484,7 +4484,7 @@ func TestPRFeedbackSkipsClosedIssue(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "Please fix the typo on line 5"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4517,7 +4517,7 @@ func TestPRFeedbackIgnoresAgentloopOwnComments(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "agentloop: new PR feedback on #1; resuming acpx session to address it (attempt 1/3)."},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4540,7 +4540,7 @@ func TestPRFeedbackSkipsAlreadySentComments(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "already sent"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 	// Simulate that comment 10 was already forwarded.
 	if err := r.store(1).Set(prFeedbackLastIDKey, "10"); err != nil {
 		t.Fatal(err)
@@ -4569,7 +4569,7 @@ func TestPRFeedbackAtCapDoesNotRelaunch(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codePromptWithPRFeedback()
 	p.MaxPRFeedback = 2
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 	// Budget already at cap.
 	if err := r.store(1).Set(prFeedbackAttemptsKey, "2"); err != nil {
 		t.Fatal(err)
@@ -4595,7 +4595,7 @@ func TestPRFeedbackMaxZeroDisablesFeature(t *testing.T) {
 	r := newRunner(t, f, "")
 	p := codePrompt() // MaxPRFeedback defaults to 0 when not set
 	p.MaxPRFeedback = 0
-	r.Loop.Prompts = []*config.Prompt{p}
+	r.Repo.Prompts = []*config.Prompt{p}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4613,7 +4613,7 @@ func TestPRFeedbackNoCommentsWaits(t *testing.T) {
 	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "http://pr/7"}
 	// Empty prComments[7] — no comments yet.
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4634,7 +4634,7 @@ func TestPRFeedbackOnlyNewComments(t *testing.T) {
 		{ID: 20, Author: forges.User{Login: "guettli"}, Body: "new feedback"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 	// Only comment 10 was already sent.
 	if err := r.store(1).Set(prFeedbackLastIDKey, "10"); err != nil {
 		t.Fatal(err)
@@ -4666,7 +4666,7 @@ func TestFeedbackForwardsIssueCommentForPlanPrompt(t *testing.T) {
 		{ID: 99, Author: forges.User{Login: "guettli"}, Body: "Use Secrets, not env vars"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4697,7 +4697,7 @@ func TestFeedbackPersistsPendingPlanFeedbackForPlanPrompt(t *testing.T) {
 		{ID: 77, Author: forges.User{Login: "guettli"}, Body: "Tighten step 2"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{planPromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4732,7 +4732,7 @@ func TestFeedbackSkipsPendingPlanFeedbackForCodePrompt(t *testing.T) {
 		{ID: 10, Author: forges.User{Login: "guettli"}, Body: "rename foo to bar"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4759,7 +4759,7 @@ func TestFeedbackForwardsBothSources(t *testing.T) {
 		{ID: 20, Author: forges.User{Login: "guettli"}, Body: "also add docs"},
 	}
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4793,7 +4793,7 @@ func TestFeedbackIgnoresPreOutputLabelIssueComments(t *testing.T) {
 		{ID: 8, Author: forges.User{Login: "guettli"}, Body: "another pre-finish comment"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 	// Baseline persisted by finishOne/handleCIPass at OutputLabel transition
 	// time. Both comments are <= baseline so they must not be forwarded.
 	if err := r.store(1).Set(issueFeedbackLastIDKey, "8"); err != nil {
@@ -4824,7 +4824,7 @@ func TestFeedbackIgnoresAgentloopOwnIssueComments(t *testing.T) {
 		{ID: 30, Author: forges.User{Login: "guettli"}, Body: "agentloop: new feedback on #1; resuming acpx session to address it (attempt 1/3)."},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -4852,7 +4852,7 @@ func TestFinishOneBaselinesIssueFeedbackLastID(t *testing.T) {
 		{ID: 17, Author: forges.User{Login: "guettli"}, Body: "follow-up before finish"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
+	r.Repo.Prompts = []*config.Prompt{codePromptWithPRFeedback()}
 
 	// Stage a stale lock + a successful run output so finishOne walks the
 	// OutputLabel transition. Matches the TestRunFinishesSuccessfully pattern.
@@ -5073,7 +5073,7 @@ func TestRunInfraFailureEscalatesAfterBudget(t *testing.T) {
 		sf:    agent.StartFailure{Reason: "DeadlineExceeded", Message: "Job exceeded deadline"},
 		infra: true,
 	}
-	r.Loop.Prompts[0].MaxInfraRetries = 2
+	r.Repo.Prompts[0].MaxInfraRetries = 2
 	stageInfraFailure(t, r, 1)
 	if err := r.store(1).Set(infraRetriesKey, "2"); err != nil {
 		t.Fatal(err)
@@ -5108,7 +5108,7 @@ func TestRunInfraFailureZeroBudgetEscalates(t *testing.T) {
 		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off"},
 		infra: true,
 	}
-	r.Loop.Prompts[0].MaxInfraRetries = 0
+	r.Repo.Prompts[0].MaxInfraRetries = 0
 	stageInfraFailure(t, r, 1)
 
 	if err := r.Run(context.Background()); err != nil {
@@ -5438,7 +5438,7 @@ func TestRunRepeatedTimeoutsEscalate(t *testing.T) {
 		},
 		ok: true,
 	}
-	r.Loop.Prompts[0].MaxTimeouts = 2
+	r.Repo.Prompts[0].MaxTimeouts = 2
 	stageTimeoutMissingOutput(t, r, 1)
 	if err := r.store(1).Set(timeoutsKey, "2"); err != nil {
 		t.Fatal(err)
@@ -5483,7 +5483,7 @@ func TestRunMidFlightTimeoutZeroBudgetEscalates(t *testing.T) {
 		},
 		ok: true,
 	}
-	r.Loop.Prompts[0].MaxTimeouts = 0
+	r.Repo.Prompts[0].MaxTimeouts = 0
 	stageTimeoutMissingOutput(t, r, 1)
 
 	if err := r.Run(context.Background()); err != nil {
@@ -5602,7 +5602,7 @@ func TestRunTimeoutPersistsStartFailureSidecar(t *testing.T) {
 		},
 		ok: true,
 	}
-	r.Loop.Prompts[0].MaxTimeouts = 3
+	r.Repo.Prompts[0].MaxTimeouts = 3
 	stageTimeoutMissingOutput(t, r, 1)
 	runDir, ok, err := r.store(1).LatestRunDir()
 	if err != nil || !ok {
@@ -5801,7 +5801,7 @@ func TestRunSupervisorClearAutoResumesRun(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxRestarts = 0 // force fail() on the crashed run
+	r.Repo.Prompts[0].MaxRestarts = 0 // force fail() on the crashed run
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
 		t.Fatal(err)
@@ -5904,7 +5904,7 @@ func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	r.Loop.Prompts[0].MaxRestarts = 0 // force fail() on a crashed run
+	r.Repo.Prompts[0].MaxRestarts = 0 // force fail() on a crashed run
 
 	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
 		t.Fatal(err)
@@ -5958,7 +5958,7 @@ func TestRunSameSignatureStreakEscalatesEarly(t *testing.T) {
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	// Three would be plenty for the cap; the same-signature streak must
 	// fire first.
-	r.Loop.Prompts[0].MaxRestarts = 3
+	r.Repo.Prompts[0].MaxRestarts = 3
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -6036,7 +6036,7 @@ func TestRunSameSignatureEscalationCommentNamesInFlightCommand(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
-	r.Loop.Prompts[0].MaxRestarts = 3
+	r.Repo.Prompts[0].MaxRestarts = 3
 
 	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
 		t.Fatal(err)
@@ -6104,7 +6104,7 @@ func TestRunRepeatedTimeoutsEscalationCommentNamesInFlightCommand(t *testing.T) 
 		},
 		ok: true,
 	}
-	r.Loop.Prompts[0].MaxTimeouts = 2
+	r.Repo.Prompts[0].MaxTimeouts = 2
 	stageTimeoutMissingOutput(t, r, 1)
 	runDir, ok, err := r.store(1).LatestRunDir()
 	if err != nil || !ok {
@@ -6302,7 +6302,7 @@ func TestRunEmptyOutputPersistsNoOutputStartFailure(t *testing.T) {
 	// finishOne falls through to the "no-output" branch instead of routing
 	// to handleInfraFailure / handleTimeout.
 	r.Dispatcher = &timeoutTestDispatcher{ok: false}
-	r.Loop.Prompts[0].MaxRestarts = 0 // no session-resume; fall straight through to escalation
+	r.Repo.Prompts[0].MaxRestarts = 0 // no session-resume; fall straight through to escalation
 
 	stageTimeoutMissingOutput(t, r, 1)
 	runDir, ok, err := r.store(1).LatestRunDir()
@@ -6358,7 +6358,7 @@ func TestRunEmptyOutputEscalationQuotesRealCause(t *testing.T) {
 	r.Dispatcher = &timeoutTestDispatcher{ok: false}
 	// MaxRestarts=0 forces the fail path directly (no acpx-session resume).
 	// The escalation comment carries the diagnostic we want to assert on.
-	r.Loop.Prompts[0].MaxRestarts = 0
+	r.Repo.Prompts[0].MaxRestarts = 0
 
 	stageTimeoutMissingOutput(t, r, 1)
 	runDir, ok, err := r.store(1).LatestRunDir()

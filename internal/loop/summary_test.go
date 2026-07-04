@@ -158,7 +158,7 @@ func TestSyncIssueUILinkStripsLegacySummaryBlock(t *testing.T) {
 		"<!-- agentloop-summary -->\n**Agentloop runs**\n| # | Started | ... |\n"
 
 	runner := &Runner{
-		Loop:       &config.Loop{Name: "r"},
+		Repo:       &config.Repo{Name: "r"},
 		IssuesDir:  t.TempDir(),
 		Tracker:    f,
 		Now:        func() time.Time { return time.Date(2026, 6, 7, 10, 0, 0, 0, time.UTC) },

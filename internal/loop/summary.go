@@ -161,7 +161,7 @@ func (r *Runner) syncIssueUILink(ctx context.Context, issue forges.Issue) error 
 	if idx := strings.Index(newBody, summaryDelimiter); idx >= 0 {
 		newBody = newBody[:idx]
 	}
-	newBody = forceTopManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Loop.Name, issue.Number))
+	newBody = forceTopManagedSection(newBody, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
 	if newBody == issue.Body {
 		return nil
 	}

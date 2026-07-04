@@ -31,7 +31,7 @@ func TestPollAutoMergeHonorsPriorityPRs(t *testing.T) {
 	}
 
 	r := newRunner(t, f, "")
-	r.Loop.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
 
 	// Pre-seed each issue's recorded code PR so filterByPRHints can map
 	// issue -> PR without first running a poll that calls recordCodePR.

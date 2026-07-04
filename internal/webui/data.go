@@ -534,7 +534,7 @@ func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, er
 	perLoop := make(map[string]SummaryView, len(loops))
 	var total SummaryView
 	for _, lv := range loops {
-		l, err := d.FindLoop(lv.Name)
+		l, err := d.FindRepo(lv.Name)
 		if err != nil {
 			// A broken loop is shown in the loops list; the strip just
 			// reports zero for it so the dashboard stays readable.
@@ -674,7 +674,7 @@ func (d *Data) EnsureIssueStub(loopName string, number int, title string, labels
 	if number <= 0 {
 		return nil
 	}
-	l, err := d.FindLoop(loopName)
+	l, err := d.FindRepo(loopName)
 	if err != nil {
 		return err
 	}
@@ -715,18 +715,18 @@ func (d *Data) Loops() ([]LoopView, error) {
 	var out []LoopView
 	for _, cfg := range configs {
 		dir := filepath.Dir(cfg)
-		l, err := config.LoadLoop(dir)
+		repo, err := config.LoadRepo(dir)
 		if err != nil {
-			// Skip broken loops rather than failing the whole page; the dashboard
+			// Skip broken repos rather than failing the whole page; the dashboard
 			// is a debugging tool and one bad config should not blank the rest.
 			out = append(out, LoopView{Name: filepath.Base(dir), RepoURL: "(invalid config)"})
 			continue
 		}
-		names := make([]string, 0, len(l.Prompts))
-		for _, p := range l.Prompts {
+		names := make([]string, 0, len(repo.Prompts))
+		for _, p := range repo.Prompts {
 			names = append(names, p.Name)
 		}
-		out = append(out, LoopView{Name: l.Name, RepoURL: l.Config.RepoURL, Prompts: names})
+		out = append(out, LoopView{Name: repo.Name, RepoURL: repo.Config.RepoURL, Prompts: names})
 	}
 	return out, nil
 }
@@ -772,9 +772,9 @@ func (d *Data) GlobalLock() (GlobalLockView, error) {
 	}, nil
 }
 
-// FindLoop returns the loaded loop with this name, or os.ErrNotExist if it
+// FindRepo returns the loaded repo config with this name, or os.ErrNotExist if it
 // does not exist.
-func (d *Data) FindLoop(name string) (*config.Loop, error) {
+func (d *Data) FindRepo(name string) (*config.Repo, error) {
 	dir := filepath.Join(d.LoopDir, name)
 	if _, err := os.Stat(filepath.Join(dir, "config.yaml")); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -782,7 +782,7 @@ func (d *Data) FindLoop(name string) (*config.Loop, error) {
 		}
 		return nil, err
 	}
-	return config.LoadLoop(dir)
+	return config.LoadRepo(dir)
 }
 
 // Issues lists every NNNN.meta directory for the given loop, sorted with the
@@ -818,7 +818,7 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	if days > MaxTokenStatsDays {
 		days = MaxTokenStatsDays
 	}
-	if _, err := d.FindLoop(loopName); err != nil {
+	if _, err := d.FindRepo(loopName); err != nil {
 		return TokenStatsView{}, err
 	}
 
@@ -1192,7 +1192,7 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, f
 // so the failure here only affects wait classification — a nil map means
 // every prompt looks gate-less, which is the safest fallback for filtering).
 func (d *Data) ciGatesFor(loopName string) map[string]string {
-	l, err := d.FindLoop(loopName)
+	l, err := d.FindRepo(loopName)
 	if err != nil {
 		return nil
 	}
@@ -1227,7 +1227,7 @@ func (f IssueFilter) isZero() bool {
 // loop and applies the loop-view sort. The two callers differ only in whether
 // they take the full slice or a window of it.
 func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) {
-	l, err := d.FindLoop(loopName)
+	l, err := d.FindRepo(loopName)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1275,7 +1275,7 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 // reachable via IssueRuns through the "show older runs" affordance — so the
 // page paints quickly even when an issue has been retried many times.
 func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, error) {
-	l, err := d.FindLoop(loopName)
+	l, err := d.FindRepo(loopName)
 	if err != nil {
 		return nil, err
 	}
@@ -1322,7 +1322,7 @@ type PlanDiffView struct {
 // block yet — a plan-diff page for such an issue would have nothing to
 // render, so the API surfaces a plain 404.
 func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
-	if _, err := d.FindLoop(loopName); err != nil {
+	if _, err := d.FindRepo(loopName); err != nil {
 		return PlanDiffView{}, err
 	}
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
@@ -1371,7 +1371,7 @@ func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
 // whether more runs remain after this batch. limit is clamped to
 // MaxRunPageSize so a hand-crafted URL cannot force an unbounded read.
 func (d *Data) IssueRuns(loopName string, number, offset, limit int) ([]RunView, int, error) {
-	if _, err := d.FindLoop(loopName); err != nil {
+	if _, err := d.FindRepo(loopName); err != nil {
 		return nil, 0, err
 	}
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
@@ -1570,7 +1570,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	if !validRunName(runName) {
 		return nil, fs.ErrNotExist
 	}
-	if _, err := d.FindLoop(loopName); err != nil {
+	if _, err := d.FindRepo(loopName); err != nil {
 		return nil, err
 	}
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
@@ -1686,7 +1686,7 @@ func (d *Data) RunFile(loopName string, number int, runName string, file string)
 	if !validRunName(runName) || !rawFileAllowList[file] {
 		return nil, fs.ErrNotExist
 	}
-	if _, err := d.FindLoop(loopName); err != nil {
+	if _, err := d.FindRepo(loopName); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix, runName, file)

@@ -115,7 +115,7 @@ func TestActOnNewMentionsRefusesNonAllowlistedAsker(t *testing.T) {
 		1: {{ID: 42, Body: "hey @bot how do I use this?", Author: forges.User{Login: "stranger"}}},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Config.BotUsername = "bot"
+	r.Repo.Config.BotUsername = "bot"
 
 	if err := r.scanMentions(context.Background()); err != nil {
 		t.Fatalf("scanMentions: %v", err)
@@ -178,7 +178,7 @@ func TestScanMentionsIdempotent(t *testing.T) {
 		1: {{ID: 7, Body: "@bot please", Author: forges.User{Login: "stranger"}}},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Config.BotUsername = "bot"
+	r.Repo.Config.BotUsername = "bot"
 
 	ctx := context.Background()
 	if err := r.scanMentions(ctx); err != nil {
@@ -202,7 +202,7 @@ func TestScanMentionsIgnoresSupervisorLabel(t *testing.T) {
 		1: {{ID: 1, Body: "@bot please help", Author: forges.User{Login: "stranger"}}},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Config.BotUsername = "bot"
+	r.Repo.Config.BotUsername = "bot"
 
 	if err := r.scanMentions(context.Background()); err != nil {
 		t.Fatalf("scanMentions: %v", err)
@@ -263,7 +263,7 @@ func TestActOnNewMentionsAdvancesPastMultipleComments(t *testing.T) {
 		},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Config.BotUsername = "bot"
+	r.Repo.Config.BotUsername = "bot"
 
 	if err := r.scanMentions(context.Background()); err != nil {
 		t.Fatalf("scanMentions: %v", err)
@@ -331,7 +331,7 @@ func TestScanMentionsRefusesBodyMentionFromNonAllowlistedAuthor(t *testing.T) {
 		Author: forges.User{Login: "stranger"},
 	}
 	r := newRunner(t, f, "")
-	r.Loop.Config.BotUsername = "bot"
+	r.Repo.Config.BotUsername = "bot"
 
 	if err := r.scanMentions(context.Background()); err != nil {
 		t.Fatalf("scanMentions: %v", err)

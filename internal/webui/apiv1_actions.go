@@ -44,10 +44,10 @@ func defaultForgeClientFactory(ctx context.Context, repoURL, token string) (Forg
 
 // forgeContext bundles everything an action handler needs after authentication,
 // identity lookup and authorization have all passed: a forge client acting as
-// the user, the loop's parsed config, and the user's identity record.
+// the user, the repo's parsed config, and the user's identity record.
 type forgeContext struct {
 	client   ForgeActor
-	loop     *config.Loop
+	repo     *config.Repo
 	identity *store.ForgeIdentity
 }
 
@@ -65,7 +65,7 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return nil, false
 	}
-	l, err := h.s.cfg.Data.FindLoop(loopName)
+	repo, err := h.s.cfg.Data.FindRepo(loopName)
 	if errors.Is(err, fs.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loopName))
 		return nil, false
@@ -83,7 +83,7 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 		writeJSONErrorCode(w, http.StatusConflict, "connect a forge account before acting on issues", codeForgeNotConnected)
 		return nil, false
 	}
-	if !authorizedLogin(l.Config, fi.Login) {
+	if !authorizedLogin(repo.Config, fi.Login) {
 		writeJSONError(w, http.StatusForbidden,
 			fmt.Sprintf("forge user %q is not in loop %q's usernames allowlist", fi.Login, loopName))
 		return nil, false
@@ -97,12 +97,12 @@ func (h *apiHandler) forgeClientFor(w http.ResponseWriter, r *http.Request, loop
 		writeJSONError(w, http.StatusInternalServerError, "stored forge token could not be decrypted; reconnect your forge account")
 		return nil, false
 	}
-	client, err := h.s.cfg.NewForgeClient(r.Context(), l.Config.RepoURL, token)
+	client, err := h.s.cfg.NewForgeClient(r.Context(), repo.Config.RepoURL, token)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "could not reach the forge: "+err.Error())
 		return nil, false
 	}
-	return &forgeContext{client: client, loop: l, identity: fi}, true
+	return &forgeContext{client: client, repo: repo, identity: fi}, true
 }
 
 // authorizedLogin reports whether login is allowed to drive actions on the
@@ -134,7 +134,7 @@ func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loo
 	if !ok {
 		return
 	}
-	target := inputLabelForPrompt(fc.loop, to)
+	target := inputLabelForPrompt(fc.repo, to)
 	if target == "" {
 		writeJSONError(w, http.StatusBadRequest,
 			fmt.Sprintf("%q does not name a prompt on loop %q", to, loopName))
@@ -263,11 +263,11 @@ func (h *apiHandler) notifyActivity(loop string, number int) {
 }
 
 // inputLabelForPrompt returns the InputLabel of the prompt named name on the
-// loop, or "" when no such prompt exists. A "loop/"-prefixed input label is
+// repo, or "" when no such prompt exists. A "loop/"-prefixed input label is
 // also accepted directly so a caller can pass either the prompt name ("code")
 // or the label itself ("loop/code").
-func inputLabelForPrompt(l *config.Loop, name string) string {
-	for _, p := range l.Prompts {
+func inputLabelForPrompt(r *config.Repo, name string) string {
+	for _, p := range r.Prompts {
 		if p.Name == name || p.InputLabel == name {
 			return p.InputLabel
 		}

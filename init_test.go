@@ -35,10 +35,10 @@ func TestInitLoopScaffolds(t *testing.T) {
 		t.Errorf("expected prompts/ to be empty after init, got %v", entries)
 	}
 
-	// The generated loop must load and validate via the built-in defaults.
-	loaded, err := config.LoadLoop(filepath.Join(loopDir, "agentloop"))
+	// The generated repo must load and validate via the built-in defaults.
+	loaded, err := config.LoadRepo(filepath.Join(loopDir, "agentloop"))
 	if err != nil {
-		t.Fatalf("generated loop is invalid: %v", err)
+		t.Fatalf("generated repo is invalid: %v", err)
 	}
 	if loaded.Config.Usernames[0] != "guettli" {
 		t.Errorf("owner not used as username: %v", loaded.Config.Usernames)

@@ -76,7 +76,7 @@ func TestEnsureCloneCacheMatchingSHADispatches(t *testing.T) {
 	// Use the real HasCommit so the check is end-to-end.
 	r.HasCommit = nil
 	// Wire the tracker to advertise the origin's actual HEAD as the head SHA.
-	f.branchHeadSHA["main"] = originHeadSHA(t, r.Loop.Config.RepoURL)
+	f.branchHeadSHA["main"] = originHeadSHA(t, r.Repo.Config.RepoURL)
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)

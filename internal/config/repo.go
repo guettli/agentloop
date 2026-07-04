@@ -6,12 +6,12 @@ import (
 	"sort"
 )
 
-// Loop is one loops/REPO-NAME directory: its config.yaml plus every prompt.
-type Loop struct {
+// Repo is one loops/REPO-NAME directory: its config.yaml plus every prompt.
+type Repo struct {
 	// Name is the directory name (REPO-NAME).
 	Name string
 
-	// Dir is the absolute path of the loop directory.
+	// Dir is the absolute path of the repo config directory.
 	Dir string
 
 	// Config is the parsed config.yaml.
@@ -26,10 +26,10 @@ type Loop struct {
 	Builtin map[string]bool
 }
 
-// LoadLoop loads and validates one loops/REPO-NAME directory: config.yaml and
+// LoadRepo loads and validates one loops/REPO-NAME directory: config.yaml and
 // every prompts/*.md file, merging in the built-in plan/code/merge prompts for
 // any name the user did not override (unless Config.DefaultPrompts is false).
-func LoadLoop(dir string) (*Loop, error) {
+func LoadRepo(dir string) (*Repo, error) {
 	cfg, err := Load(filepath.Join(dir, "config.yaml"))
 	if err != nil {
 		return nil, err
@@ -68,31 +68,31 @@ func LoadLoop(dir string) (*Loop, error) {
 		sort.Slice(prompts, func(i, j int) bool { return prompts[i].Name < prompts[j].Name })
 	}
 
-	loop := &Loop{
+	repo := &Repo{
 		Name:    filepath.Base(dir),
 		Dir:     dir,
 		Config:  cfg,
 		Prompts: prompts,
 		Builtin: builtin,
 	}
-	if err := loop.validate(); err != nil {
-		return nil, fmt.Errorf("invalid loop %s: %w", dir, err)
+	if err := repo.validate(); err != nil {
+		return nil, fmt.Errorf("invalid repo %s: %w", dir, err)
 	}
-	return loop, nil
+	return repo, nil
 }
 
-func (l *Loop) validate() error {
-	if len(l.Prompts) == 0 {
-		return fmt.Errorf("no prompts found in %s/prompts", l.Dir)
+func (r *Repo) validate() error {
+	if len(r.Prompts) == 0 {
+		return fmt.Errorf("no prompts found in %s/prompts", r.Dir)
 	}
 
 	// Every label managed by any prompt must be globally unique across the
-	// loop. This enforces all README invariants at once: InputLabels are
+	// repo. This enforces all README invariants at once: InputLabels are
 	// unique, InProcessLabel/OutputLabel never collide with another prompt's
 	// InputLabel, and the reserved-suffix derivation cannot clash (e.g. a
 	// prompt named "plan-done" colliding with "plan"'s OutputLabel).
 	owner := map[string]string{} // label -> "prompt.kind"
-	for _, p := range l.Prompts {
+	for _, p := range r.Prompts {
 		labels := []struct{ kind, val string }{
 			{"inputLabel", p.InputLabel},
 			{"inProcessLabel", p.InProcessLabel},
@@ -115,7 +115,7 @@ func (l *Loop) validate() error {
 	validTargets := map[string]bool{SupervisorLabel: true}
 	inputLabels := map[string]bool{}
 	processing := map[string]holding{} // holding-state label -> {prompt, kind}
-	for _, p := range l.Prompts {
+	for _, p := range r.Prompts {
 		validTargets[p.InputLabel] = true
 		validTargets[p.OutputLabel] = true
 		inputLabels[p.InputLabel] = true
@@ -124,22 +124,22 @@ func (l *Loop) validate() error {
 			processing[p.CIGateLabel] = holding{owner: p.Name, kind: "ciGateLabel"}
 		}
 	}
-	for _, p := range l.Prompts {
+	for _, p := range r.Prompts {
 		for token, target := range p.Routes {
 			if h, isProc := processing[target]; isProc {
 				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's %s; routes must not target a processing state",
 					p.Name, token, target, h.owner, h.kind)
 			}
 			if !validTargets[target] {
-				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this loop (and is not %q)",
+				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this repo (and is not %q)",
 					p.Name, token, target, SupervisorLabel)
 			}
 		}
-		// ciPassLabel must name an InputLabel of some prompt in this loop:
+		// ciPassLabel must name an InputLabel of some prompt in this repo:
 		// moving to an OutputLabel would not re-trigger anything, and a
 		// processing label would jam the issue without a live agent.
 		if p.CIPassLabel != "" && !inputLabels[p.CIPassLabel] {
-			return fmt.Errorf("prompt %s: ciPassLabel %q must name an inputLabel of some prompt in this loop",
+			return fmt.Errorf("prompt %s: ciPassLabel %q must name an inputLabel of some prompt in this repo",
 				p.Name, p.CIPassLabel)
 		}
 	}

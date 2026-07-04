@@ -434,7 +434,7 @@
       <button type="button" class="link" onclick={clearFilters}>Clear filters</button>
     </p>
   {:else}
-    <p class="muted">No issues tracked in this loop yet.</p>
+    <p class="muted">No issues tracked in this repo yet.</p>
   {/if}
 {/if}
 

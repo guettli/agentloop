@@ -94,7 +94,7 @@
 <div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / run cost</div>
 <h2>Per-run cost / tokens / duration</h2>
 <p class="muted">
-  Cross-loop leaderboard sourced from every run's <code>run-stats.json</code>.
+  Cross-repo leaderboard sourced from every run's <code>run-stats.json</code>.
   Dollar figures are estimates from a flat per-million rate — treat them as an
   upper bound.
 </p>
@@ -169,13 +169,13 @@
 
   <div class="grid two">
     <div class="card">
-      <h3>By loop</h3>
+      <h3>By repo</h3>
       {#if stats.byLoop.length === 0}
         <p class="muted">No runs recorded in the last {stats.daysWindow} days.</p>
       {:else}
         <table>
           <thead>
-            <tr><th>Loop</th><th>Runs</th><th>Cost</th><th>Tokens</th></tr>
+            <tr><th>Repo</th><th>Runs</th><th>Cost</th><th>Tokens</th></tr>
           </thead>
           <tbody>
             {#each stats.byLoop as g (g.key)}
@@ -224,7 +224,7 @@
         <thead>
           <tr>
             <th>Started</th>
-            <th>Loop</th>
+            <th>Repo</th>
             <th>Issue</th>
             <th>Phase</th>
             <th>Duration</th>

@@ -193,7 +193,7 @@ func podIdentity() string {
 // dispatcherFactory builds one agent.Dispatcher per loop. Each loop gets its
 // own JobDispatcher because the dispatcher carries the loop name in its
 // Job-naming.
-type dispatcherFactory func(l *config.Loop) (agent.Dispatcher, error)
+type dispatcherFactory func(r *config.Repo) (agent.Dispatcher, error)
 
 // schedulerDispatcherFactory builds a factory that yields a fresh
 // JobDispatcher per loop, configured against the operator's worker template.
@@ -233,10 +233,10 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	if _, ok := cm.Data["pod-spec.json"]; !ok {
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
 	}
-	return func(l *config.Loop) (agent.Dispatcher, error) {
-		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, l.Name, opts.JobTemplate, binary, l.Config.WorkerImage, l.Config.Devcontainer)
+	return func(r *config.Repo) (agent.Dispatcher, error) {
+		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)
 		if err != nil {
-			return nil, fmt.Errorf("build dispatcher for loop %s: %w", l.Name, err)
+			return nil, fmt.Errorf("build dispatcher for loop %s: %w", r.Name, err)
 		}
 		return d, nil
 	}, nil
@@ -353,7 +353,7 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 }
 
 func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	l, err := config.LoadLoop(configDir)
+	repo, err := config.LoadRepo(configDir)
 	if err != nil {
 		return err
 	}
@@ -362,8 +362,8 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	// shared clone cache, or a command the agent runs itself inside the worker
 	// (HOME is the same PV) — authenticates via agentloop instead of a stale
 	// hand-installed helper.
-	if host, _, _, perr := forges.ParseRepoURL(l.Config.RepoURL); perr == nil {
-		ensureGlobalHelperOnce(ctx, l.Name, host)
+	if host, _, _, perr := forges.ParseRepoURL(repo.Config.RepoURL); perr == nil {
+		ensureGlobalHelperOnce(ctx, repo.Name, host)
 	}
 	// Skip the whole tick when the loop's forge token is exhausted: every
 	// call this Runner would issue (write-access probe, list workflow runs,
@@ -373,9 +373,9 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	// after the advisory reset, and emit one clear log line instead of a
 	// wall of repeated 403s.
 	if rateLimits != nil {
-		if st, ok := rateLimits.ActiveFor(l.Name, l.Config.RepoURL, time.Now()); ok {
+		if st, ok := rateLimits.ActiveFor(repo.Name, repo.Config.RepoURL, time.Now()); ok {
 			log.Printf("loop %s: forge primary rate-limit active until %s (kind=%s); skipping tick",
-				l.Name, st.LimitedUntil.Format(time.RFC3339), st.Kind)
+				repo.Name, st.LimitedUntil.Format(time.RFC3339), st.Kind)
 			return nil
 		}
 	}
@@ -387,10 +387,10 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 	// mirror-backed CachedClient; otherwise it talks to the forge directly.
 	var tr tracker.Tracker
 	if mirrors != nil {
-		tr, err = mirrors.trackerFor(ctx, l)
+		tr, err = mirrors.trackerFor(ctx, repo)
 	} else {
-		tr, err = tracker.New(ctx, l.Config.RepoURL,
-			tracker.WithLoopName(l.Name),
+		tr, err = tracker.New(ctx, repo.Config.RepoURL,
+			tracker.WithLoopName(repo.Name),
 			tracker.WithObserver(reg),
 		)
 	}
@@ -402,16 +402,16 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		// configuration; a transient forge outage is bubbled up unchanged.
 		if errors.Is(err, tracker.ErrRepoHostMismatch) {
 			log.Printf("loop %s: repoURL %q is not a live repository on its own host — refusing to start (see issue #449): %v",
-				l.Name, l.Config.RepoURL, err)
+				repo.Name, repo.Config.RepoURL, err)
 			return nil
 		}
 		return err
 	}
-	notifier, err := notify.New(l.Config.SupervisorNotifyURLs)
+	notifier, err := notify.New(repo.Config.SupervisorNotifyURLs)
 	if err != nil {
 		return fmt.Errorf("notifier: %w", err)
 	}
-	dispatcher, err := factory(l)
+	dispatcher, err := factory(repo)
 	if err != nil {
 		return err
 	}
@@ -424,16 +424,16 @@ func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, facto
 		webhookReason string
 	)
 	if mirrors != nil {
-		webhookOK, webhookReason = mirrors.webhookStatusFor(l.Name)
+		webhookOK, webhookReason = mirrors.webhookStatusFor(repo.Name)
 	} else {
 		webhookReason = "scheduler mode does not install webhooks"
 	}
 	r := &loop.Runner{
-		Loop:          l,
+		Repo:          repo,
 		Acpx:          acpxConfig,
 		Tracker:       tr,
 		Notifier:      notifier,
-		IssuesDir:     filepath.Join(dataDir, l.Name, "issues"),
+		IssuesDir:     filepath.Join(dataDir, repo.Name, "issues"),
 		HelperCmd:     helperCmd(),
 		Dispatcher:    dispatcher,
 		Metrics:       reg,

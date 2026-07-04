@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// writeDemoLoop creates a minimal one-prompt loop so Data.FindLoop succeeds.
+// writeDemoLoop creates a minimal one-prompt loop so Data.FindRepo succeeds.
 func writeDemoLoop(t *testing.T, loopDir string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
