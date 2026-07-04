@@ -186,6 +186,39 @@ func TestReplaceComments(t *testing.T) {
 	}
 }
 
+// TestReplaceCommentsKindFlip is the regression guard for the issue↔pr
+// kind-flip collision: comments.id is repo-global, but ReplaceComments' DELETE
+// is scoped to one (parent_kind, parent_num). GitHub issues and PRs share a
+// number space and the same comment endpoint, so the same comment id can
+// already be mirrored under the other kind. A bare INSERT hit
+// "UNIQUE constraint failed: comments.id" and wedged the dirty queue forever
+// (keys observed stuck at >6000 attempts). The write must instead re-parent
+// the comment to the current kind.
+func TestReplaceCommentsKindFlip(t *testing.T) {
+	m, _ := testMirror(t)
+	// Object #356 first mirrored as an issue.
+	if err := m.ReplaceComments("issue", 356, []CommentRow{
+		{ID: 4677302969, Author: "a", Body: "hi", CreatedAt: time.Unix(10, 0)},
+	}); err != nil {
+		t.Fatalf("seed issue comments: %v", err)
+	}
+	// Now the same object reconciles as a PR (pulls/356/comments) — the same
+	// comment id arrives under parent_kind "pr". This must not collide.
+	if err := m.ReplaceComments("pr", 356, []CommentRow{
+		{ID: 4677302969, Author: "a", Body: "hi", CreatedAt: time.Unix(10, 0)},
+	}); err != nil {
+		t.Fatalf("ReplaceComments kind-flip must not fail on UNIQUE id: %v", err)
+	}
+	// The comment is now served under the PR kind, and no longer double-counted
+	// under the issue kind.
+	if pr, _ := m.ListPRComments(356); len(pr) != 1 {
+		t.Fatalf("want 1 PR comment after re-parent, got %d", len(pr))
+	}
+	if iss, _ := m.ListIssueComments(356); len(iss) != 0 {
+		t.Fatalf("want 0 issue comments after re-parent, got %d", len(iss))
+	}
+}
+
 // TestCommentsPopulated pins the issue #349 fix: ReplaceComments stamps the
 // populated marker so a later read can tell "nothing mirrored yet" (no marker)
 // apart from "genuinely zero comments" (marker present, zero rows).
