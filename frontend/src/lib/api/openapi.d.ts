@@ -777,7 +777,7 @@ export interface components {
             identity: components["schemas"]["RepoIdentity"];
             alerts: components["schemas"]["RepoAlerts"];
             infra: components["schemas"]["RepoInfra"];
-            webhook: components["schemas"]["RepoWebhook"];
+            webhook: components["schemas"]["RepoWebhookView"];
         };
         /**
          * @description Identity fields: forge URL, human/bot allowlists, mention-answer bot
@@ -857,14 +857,20 @@ export interface components {
              */
             devcontainer: boolean;
         };
-        /** @description Webhook receipt configuration. */
-        RepoWebhook: {
+        /**
+         * @description Webhook receipt configuration as returned by GET/PATCH responses. The
+         *     secret itself is write-only — the read side only reports whether one is
+         *     configured, so it never rides in a GET body or lands in browser memory
+         *     / proxy logs (issue #696).
+         */
+        RepoWebhookView: {
             /**
-             * @description Secret authenticating `POST /webhooks/<repo>`. Empty disables
-             *     webhook receipt for this repo (unless a daemon-wide default is
-             *     configured). Must be at least 16 characters when non-empty.
+             * @description True when a per-repo `webhookSecret` is configured. False means
+             *     webhook receipt is disabled for this repo (unless a daemon-wide
+             *     default is configured). The plaintext value is never returned;
+             *     write it via `PATCH /api/v1/repos/{name}/webhook`.
              */
-            webhookSecret: string;
+            webhookSecretSet: boolean;
         };
         /** @description Body of `PATCH /api/v1/repos/{name}/identity`. */
         RepoIdentityUpdate: components["schemas"]["RepoIdentity"];
@@ -872,8 +878,19 @@ export interface components {
         RepoAlertsUpdate: components["schemas"]["RepoAlerts"];
         /** @description Body of `PATCH /api/v1/repos/{name}/infra`. */
         RepoInfraUpdate: components["schemas"]["RepoInfra"];
-        /** @description Body of `PATCH /api/v1/repos/{name}/webhook`. */
-        RepoWebhookUpdate: components["schemas"]["RepoWebhook"];
+        /**
+         * @description Body of `PATCH /api/v1/repos/{name}/webhook`. The write path still
+         *     takes the plaintext `webhookSecret`; the read path exposes only a
+         *     presence flag via `RepoWebhookView` (issue #696).
+         */
+        RepoWebhookUpdate: {
+            /**
+             * @description Secret authenticating `POST /webhooks/<repo>`. Empty disables
+             *     webhook receipt for this repo (unless a daemon-wide default is
+             *     configured). Must be at least 16 characters when non-empty.
+             */
+            webhookSecret: string;
+        };
         /**
          * @description On-disk state of one issue's `NNNN.meta` directory. Mirrors
          *     `internal/webui.IssueView` (the existing data layer types) so the
