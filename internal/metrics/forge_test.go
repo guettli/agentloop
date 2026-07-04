@@ -48,4 +48,38 @@ func TestForgeCountersNilSafe(t *testing.T) {
 	r.IncForgeReconcile("agentloop", "ok")
 	r.IncForgeDirtyMarked("agentloop")
 	r.IncForgeResync("agentloop", "startup")
+	r.IncForgeReconcileStuck("agentloop")
+	r.IncWebhookReceived("agentloop", "issues")
+	r.IncWebhookRejected("bad_signature")
+}
+
+func TestWebhookCountersRender(t *testing.T) {
+	r := NewRegistry()
+	r.IncWebhookReceived("agentloop", "issues")
+	r.IncWebhookReceived("agentloop", "issues")
+	r.IncWebhookReceived("agentloop", "issue_comment")
+	r.IncWebhookReceived("sharedinbox", "pull_request")
+	r.IncWebhookRejected("bad_signature")
+	r.IncWebhookRejected("unknown_loop")
+	r.IncForgeReconcileStuck("agentloop")
+
+	var b strings.Builder
+	if err := r.Render(&b); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		`agentloop_webhook_received_total{loop="agentloop",event="issues"} 2`,
+		`agentloop_webhook_received_total{loop="agentloop",event="issue_comment"} 1`,
+		`agentloop_webhook_received_total{loop="sharedinbox",event="pull_request"} 1`,
+		`agentloop_webhook_rejected_total{reason="bad_signature"} 1`,
+		`agentloop_webhook_rejected_total{reason="unknown_loop"} 1`,
+		"# TYPE agentloop_webhook_received_total counter",
+		"# TYPE agentloop_webhook_rejected_total counter",
+		`forgemirror_reconcile_stuck_total{loop="agentloop"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered output missing %q\n---\n%s", want, out)
+		}
+	}
 }

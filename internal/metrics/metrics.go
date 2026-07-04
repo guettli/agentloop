@@ -145,6 +145,13 @@ type Registry struct {
 	// typed maps.
 	forgeAPI map[string]uint64
 
+	// webhook counts inbound forge webhook deliveries by the webui receiver,
+	// keyed by rendered series suffix: agentloop_webhook_received_total{loop,event}
+	// for signature-verified deliveries and agentloop_webhook_rejected_total{reason}
+	// for dropped ones. It is the observable signal for webhook health — a flat
+	// received series is a silent delivery outage that would strand the mirror.
+	webhook map[string]uint64
+
 	// forgeAPIDuration accumulates per-route duration histogram counts. Each
 	// key is the bucket series ("agentloop_forge_api_duration_seconds_bucket{…,le=\"X\"}").
 	// Sum and Count are tracked separately under their own keys.
@@ -237,6 +244,39 @@ func (r *Registry) incForge(series string) {
 		r.forge = make(map[string]uint64)
 	}
 	r.forge[series]++
+	r.mu.Unlock()
+}
+
+// webhook metric names.
+const (
+	webhookReceivedMetric = "agentloop_webhook_received_total"
+	webhookRejectedMetric = "agentloop_webhook_rejected_total"
+)
+
+// IncWebhookReceived counts one signature-verified forge webhook delivery for
+// loop, labelled by canonical event name (issues, issue_comment, pull_request,
+// check_suite, status, ping, …).
+func (r *Registry) IncWebhookReceived(loop, event string) {
+	r.incWebhook(webhookReceivedMetric + `{loop=` + quoteLabel(loop) + `,event=` + quoteLabel(event) + `}`)
+}
+
+// IncWebhookRejected counts one webhook delivery the receiver dropped, labelled
+// by reason (disabled, unknown_loop, no_secret, bad_body, too_large,
+// unknown_provider, bad_signature, repo_mismatch). A non-zero rate flags a
+// misconfigured hook, a secret mismatch, or a spoofed caller.
+func (r *Registry) IncWebhookRejected(reason string) {
+	r.incWebhook(webhookRejectedMetric + `{reason=` + quoteLabel(reason) + `}`)
+}
+
+func (r *Registry) incWebhook(series string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.webhook == nil {
+		r.webhook = make(map[string]uint64)
+	}
+	r.webhook[series]++
 	r.mu.Unlock()
 }
 
@@ -535,6 +575,7 @@ func (r *Registry) Render(w io.Writer) error {
 	}
 
 	r.renderForge(&b)
+	r.renderWebhook(&b)
 	r.renderForgeAPI(&b)
 
 	bi := buildinfo.Get()
@@ -574,6 +615,44 @@ var forgeAPIHelp = map[string]string{
 	forgeAPIRateLimitMetric:     "Most recent X-RateLimit-Remaining observed on a forge response, per loop/repo/resource.",
 	forgeAPIRateLimitMaxMetric:  "Most recent X-RateLimit-Limit observed on a forge response, per loop/repo/resource.",
 	forgeAPIRateLimitUsedMetric: "Most recent X-RateLimit-Used observed on a forge response, per loop/repo/resource.",
+}
+
+// webhookHelp maps each webhook receiver metric name to its HELP text.
+var webhookHelp = map[string]string{
+	webhookReceivedMetric: "Total signature-verified forge webhook deliveries by loop and canonical event name. A flat series is a silent delivery outage.",
+	webhookRejectedMetric: "Total forge webhook deliveries dropped by the receiver, by reason (disabled|unknown_loop|no_secret|bad_body|too_large|unknown_provider|bad_signature|repo_mismatch).",
+}
+
+// renderWebhook writes the webhook-receiver counters, grouped by metric name
+// with one HELP/TYPE header each, series sorted alphabetically. Same shape as
+// renderForge.
+func (r *Registry) renderWebhook(b *strings.Builder) {
+	r.mu.Lock()
+	series := make([]string, 0, len(r.webhook))
+	vals := make(map[string]uint64, len(r.webhook))
+	for k, v := range r.webhook {
+		series = append(series, k)
+		vals[k] = v
+	}
+	r.mu.Unlock()
+	if len(series) == 0 {
+		return
+	}
+	sort.Strings(series)
+
+	emittedHeader := map[string]bool{}
+	for _, s := range series {
+		name := s
+		if i := strings.IndexByte(s, '{'); i >= 0 {
+			name = s[:i]
+		}
+		if !emittedHeader[name] {
+			fmt.Fprintf(b, "# HELP %s %s\n", name, webhookHelp[name])
+			fmt.Fprintf(b, "# TYPE %s counter\n", name)
+			emittedHeader[name] = true
+		}
+		fmt.Fprintf(b, "%s %d\n", s, vals[s])
+	}
 }
 
 // renderForge writes the forgemirror counters in stable order: grouped by
