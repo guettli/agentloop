@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -209,6 +210,44 @@ func TestWebhookHappyPathCallsOnWebhook(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Errorf("OnWebhook calls = %d, want 1", got)
+	}
+}
+
+// TestWebhookMetricsInstrumented checks the receiver emits the observability
+// counters: a verified delivery bumps received{loop,event}, a bad signature
+// bumps rejected{reason="bad_signature"}. This is the webhook-health signal
+// whose absence meant a silent delivery outage was previously invisible.
+func TestWebhookMetricsInstrumented(t *testing.T) {
+	s, _, _ := newTestServerForWebhook(t, true)
+	reg := metrics.NewRegistry()
+	s.cfg.Metrics = reg
+
+	body := []byte(`{"repository":{"full_name":"guettli/agentloop"}}`)
+
+	// Verified, relevant delivery -> received{event="issues"}.
+	good := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	good.Header.Set("X-GitHub-Event", "issues")
+	good.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	s.ServeHTTP(httptest.NewRecorder(), good)
+
+	// Wrong signature -> rejected{reason="bad_signature"}.
+	bad := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	bad.Header.Set("X-GitHub-Event", "issues")
+	bad.Header.Set("X-Hub-Signature-256", ghSig("wrong-secret-but-long", body))
+	s.ServeHTTP(httptest.NewRecorder(), bad)
+
+	var b strings.Builder
+	if err := reg.Render(&b); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		`agentloop_webhook_received_total{loop="demo",event="issues"} 1`,
+		`agentloop_webhook_rejected_total{reason="bad_signature"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered metrics missing %q\n---\n%s", want, out)
+		}
 	}
 }
 
