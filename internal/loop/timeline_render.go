@@ -12,15 +12,28 @@ import (
 // any specific prompt — same reasoning as waitingMarker (see waiting.go).
 const timelineMarker = "agentloop:timeline"
 
+// timelineOngoingDuration is the placeholder rendered in the Duration column
+// for the trailing segment of an open issue. That segment ends at "now", so
+// its real duration grows on every poll; persisting the live value churned
+// the issue body and triggered a PATCH + a forced re-GET every tick — ~45% of
+// all forge API traffic (#665). The Web UI shows the live elapsed time
+// instead, recomputed from the raw segments.
+const timelineOngoingDuration = "ongoing"
+
 // renderTimelineSection returns the markdown body for the
 // "<!-- agentloop:timeline -->" block. The block is a <details> element so
 // the timeline stays collapsed by default — the issue still leads with the
 // user description, and the timeline is one click away (issue #502).
 //
+// openTrailing marks that segs comes from an open issue, whose last segment
+// runs up to "now": its Duration cell is rendered as a stable placeholder
+// (timelineOngoingDuration) so a mere clock tick never rewrites the body
+// (#665). Completed segments always show their real duration.
+//
 // An empty segs returns "", which applyTimelineSection translates into
 // "remove the block": an issue with no recorded history should not display
 // an empty table.
-func renderTimelineSection(segs []Segment) string {
+func renderTimelineSection(segs []Segment, openTrailing bool) string {
 	if len(segs) == 0 {
 		return ""
 	}
@@ -34,11 +47,15 @@ func renderTimelineSection(segs []Segment) string {
 	sb.WriteString(")</summary>\n\n")
 	sb.WriteString("| When | Event | Duration | Waiting on |\n")
 	sb.WriteString("|------|-------|----------|------------|\n")
-	for _, s := range segs {
+	for i, s := range segs {
+		dur := formatTimelineDuration(s.Duration())
+		if openTrailing && i == len(segs)-1 {
+			dur = timelineOngoingDuration
+		}
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n",
 			formatTimelineWhen(s.From),
 			renderTimelineEvent(s.FromEvent),
-			formatTimelineDuration(s.Duration()),
+			dur,
 			renderWaitReason(s.Reason),
 		)
 	}
@@ -49,12 +66,13 @@ func renderTimelineSection(segs []Segment) string {
 // applyTimelineSection upserts (or removes) the agentloop:timeline block on
 // body. Empty segs removes the block; otherwise it is appended at the bottom
 // of body via appendManagedSection, alongside the other appended blocks
-// (waiting, summary).
-func applyTimelineSection(body string, segs []Segment) string {
+// (waiting, summary). openTrailing is forwarded to renderTimelineSection so an
+// open issue's live trailing segment does not churn the body (#665).
+func applyTimelineSection(body string, segs []Segment, openTrailing bool) string {
 	if len(segs) == 0 {
 		return stripManagedSection(body, timelineMarker)
 	}
-	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs))
+	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing))
 }
 
 // formatTimelineWhen renders a segment start as a compact UTC stamp.

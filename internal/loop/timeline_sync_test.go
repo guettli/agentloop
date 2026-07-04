@@ -148,6 +148,47 @@ func TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue(t *testing.T) {
 	}
 }
 
+// TestSyncTimelineSectionNoChurnAsClockAdvances is the sync-level regression
+// guard for #665: an open issue that already carries a timeline block must not
+// be rewritten just because wall-clock time passed. The trailing segment ends
+// at "now", so before the fix its Duration cell grew every tick and forced a
+// PATCH (plus a follow-up GET) on every poll — the single largest source of
+// forge API traffic. With the "ongoing" placeholder the body is byte-stable
+// between events, so a second sync at a later "now" makes no write.
+func TestSyncTimelineSectionNoChurnAsClockAdvances(t *testing.T) {
+	f := newFake()
+	f.add(21, "guettli", "open", "loop/code")
+	f.issues[21].Body = "Feature foo.\n"
+	f.labelEvents[21] = []tracker.LabelEvent{
+		{Name: "loop/code", Action: tracker.LabelActionLabeled, CreatedAt: time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)},
+	}
+
+	r := newRunner(t, f, stub(t, "true"))
+	now := time.Date(2026, 6, 26, 12, 5, 0, 0, time.UTC)
+	r.Now = func() time.Time { return now }
+
+	if err := r.syncTimelineSection(context.Background(), f.issues[21]); err != nil {
+		t.Fatalf("syncTimelineSection (first): %v", err)
+	}
+	if got := f.bodyUpdates[21]; got != 1 {
+		t.Fatalf("expected exactly one UpdateIssueBody call on first sync, got %d", got)
+	}
+	if !strings.Contains(f.issues[21].Body, "<!-- agentloop:timeline -->") {
+		t.Fatalf("first sync should have written the timeline block:\n%s", f.issues[21].Body)
+	}
+
+	// Advance the clock well past the trailing segment's start, then sync
+	// again with no new events. The rendered body must be byte-identical, so
+	// no second write happens.
+	now = now.Add(3 * time.Hour)
+	if err := r.syncTimelineSection(context.Background(), f.issues[21]); err != nil {
+		t.Fatalf("syncTimelineSection (second): %v", err)
+	}
+	if got := f.bodyUpdates[21]; got != 1 {
+		t.Errorf("clock advance must not rewrite the body, got %d total writes", got)
+	}
+}
+
 // TestSyncTimelineSectionRemovesStaleBlock: an issue that previously had a
 // timeline block but now reports no events (e.g. the loop was reset) has the
 // block stripped on the next sync.

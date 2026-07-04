@@ -86,6 +86,42 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 		}
 	})
 
+	t.Run("bot's own issues opened event still marks dirty (#663)", func(t *testing.T) {
+		r, m := newRegistryWithMirror(t, "guettlibot")
+		body := []byte(`{"action":"opened","issue":{"number":142},"sender":{"login":"guettlibot"}}`)
+		r.MarkDirtyFromWebhook("demo", issueEv, body)
+		dirty, err := m.IsDirty(forgemirror.IssueKey(142))
+		if err != nil {
+			t.Fatalf("IsDirty: %v", err)
+		}
+		if !dirty {
+			t.Fatalf("self-authored opened event was suppressed; a fresh issue has no mirror row and stays invisible to the sweep (#663)")
+		}
+	})
+
+	t.Run("bot's own issues reopened event is still suppressed", func(t *testing.T) {
+		// A reopened issue already has a mirror row from its original open, so
+		// the #630 suppression still applies — only the fresh "opened" is exempt.
+		r, m := newRegistryWithMirror(t, "guettlibot")
+		body := []byte(`{"action":"reopened","issue":{"number":143},"sender":{"login":"guettlibot"}}`)
+		r.MarkDirtyFromWebhook("demo", issueEv, body)
+		dirty, _ := m.IsDirty(forgemirror.IssueKey(143))
+		if dirty {
+			t.Fatalf("reopened event should stay suppressed for the bot's own PAT; got dirty")
+		}
+	})
+
+	t.Run("bot's own GitLab issue open event still marks dirty (#663)", func(t *testing.T) {
+		r, m := newRegistryWithMirror(t, "guettlibot")
+		glEv := webhook.Event{Provider: webhook.GitLab, Name: "issue", Relevant: true}
+		body := []byte(`{"object_attributes":{"iid":144,"action":"open"},"user":{"username":"guettlibot"}}`)
+		r.MarkDirtyFromWebhook("demo", glEv, body)
+		dirty, _ := m.IsDirty(forgemirror.IssueKey(144))
+		if !dirty {
+			t.Fatalf("self-authored GitLab issue/open was suppressed; a fresh issue stays invisible to the sweep (#663)")
+		}
+	})
+
 	t.Run("bot's own event with different-cased login is skipped", func(t *testing.T) {
 		r, m := newRegistryWithMirror(t, "guettlibot")
 		body := []byte(`{"action":"labeled","issue":{"number":43},"sender":{"login":"GuettliBot"}}`)

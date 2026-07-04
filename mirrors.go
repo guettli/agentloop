@@ -307,6 +307,16 @@ func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
 // still marks its key(s) dirty, and the hourly resync corrects any divergence
 // within its window if the suppression ever mistakes an external change for a
 // self-authored one.
+//
+// The one self-authored exception is a fresh `opened` delivery (issue #663):
+// write-through only pre-applies mutations to rows the mirror already holds, but
+// a brand-new issue has no row yet, so suppressing its reconcile leaves it
+// invisible to the mirror-backed sweep (Tracker.ListIssues) until the hourly
+// resync — and the user sees no "received & queued" ack chip for up to an hour.
+// So an `issues`/`opened` (GitLab "issue"/"open") event is never suppressed,
+// even when the bot authored it. `reopened` stays suppressed: that issue already
+// has a mirror row from its original open, and its state flip went through
+// write-through.
 func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event, body []byte) {
 	m := r.mirrorFor(loopName)
 	if m == nil {
@@ -314,10 +324,18 @@ func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event,
 	}
 	keys := webhook.ResourceKeys(ev, body, m.ResolvePR)
 	if ev.Name == "issues" && len(keys) > 0 {
-		if bot := r.authenticatedLoginFor(loopName); bot != "" {
-			if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
-				log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
-				return
+		// #663: never suppress a fresh "opened" delivery — the mirror has no row
+		// for a brand-new issue, so dropping its reconcile would keep it out of
+		// the mirror-backed sweep (and its ack chip) until the hourly resync.
+		// IssueOpenedNumber already narrows to exactly issues/opened (GitLab
+		// issue/open); labeled/edited/closed/reopened still fall through to the
+		// #630 self-suppression below.
+		if _, isOpened := webhook.IssueOpenedNumber(ev, body); !isOpened {
+			if bot := r.authenticatedLoginFor(loopName); bot != "" {
+				if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
+					log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
+					return
+				}
 			}
 		}
 	}

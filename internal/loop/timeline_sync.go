@@ -51,7 +51,7 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	waitingOnDeps := strings.Contains(issue.Body, "<!-- "+waitingMarker+" -->")
 	open := issue.State != "closed"
 	newBody := applyWaitStateNote(issue.Body, segs, waitingOnDeps, open)
-	newBody = applyTimelineSection(newBody, segs)
+	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil
 	}
