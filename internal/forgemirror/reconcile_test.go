@@ -183,7 +183,7 @@ func TestReconcilerStartupDrain(t *testing.T) {
 }
 
 type countingMetrics struct {
-	ok, errs, dirty int32
+	ok, errs, dirty, stuck int32
 }
 
 func (c *countingMetrics) ReconcileResult(result string) {
@@ -195,6 +195,42 @@ func (c *countingMetrics) ReconcileResult(result string) {
 }
 func (c *countingMetrics) DirtyMarked()      { atomic.AddInt32(&c.dirty, 1) }
 func (c *countingMetrics) Resynced(_ string) {}
+func (c *countingMetrics) ReconcileStuck()   { atomic.AddInt32(&c.stuck, 1) }
+
+func TestStuckReconcileMilestone(t *testing.T) {
+	fire := map[int]bool{10: true, 50: true, 500: true, 1000: true, 1500: true}
+	quiet := []int{0, 1, 2, 9, 11, 49, 51, 100, 250, 499, 501}
+	for n := range fire {
+		if !stuckReconcileMilestone(n) {
+			t.Errorf("stuckReconcileMilestone(%d) = false, want true", n)
+		}
+	}
+	for _, n := range quiet {
+		if stuckReconcileMilestone(n) {
+			t.Errorf("stuckReconcileMilestone(%d) = true, want false", n)
+		}
+	}
+}
+
+// TestReconcileStuckMetricAtMilestone: a key that has already failed 9 times
+// crosses the 10-attempt milestone on its next failure and must emit the
+// alertable stuck signal; a key well below the milestone must not.
+func TestReconcileStuckMetricAtMilestone(t *testing.T) {
+	m := liveMirror(t)
+	mm := &countingMetrics{}
+	m.AttachMetrics(mm)
+	f := &fakeFetcher{failIssueN: 99, issueErr: errors.New("forge down")}
+	r := NewReconciler(m, f, fastConfig())
+
+	r.reconcileOne(context.Background(), dueItem{key: IssueKey(99), attempts: 9})
+	if got := atomic.LoadInt32(&mm.stuck); got != 1 {
+		t.Fatalf("stuck signal should fire at the 10-attempt milestone, got %d", got)
+	}
+	r.reconcileOne(context.Background(), dueItem{key: IssueKey(99), attempts: 2})
+	if got := atomic.LoadInt32(&mm.stuck); got != 1 {
+		t.Fatalf("stuck signal must not fire below the milestone, got %d", got)
+	}
+}
 
 func TestReconcilerEmitsMetrics(t *testing.T) {
 	m := liveMirror(t)
