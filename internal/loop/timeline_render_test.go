@@ -31,7 +31,7 @@ func sampleSegments() []Segment {
 }
 
 func TestRenderTimelineSectionContainsHeaderAndRows(t *testing.T) {
-	out := renderTimelineSection(sampleSegments())
+	out := renderTimelineSection(sampleSegments(), false)
 	if !strings.Contains(out, "<details>") {
 		t.Errorf("expected a <details> wrapper, got:\n%s", out)
 	}
@@ -55,7 +55,7 @@ func TestRenderTimelineSectionContainsHeaderAndRows(t *testing.T) {
 }
 
 func TestRenderTimelineSectionEmptyReturnsEmpty(t *testing.T) {
-	if got := renderTimelineSection(nil); got != "" {
+	if got := renderTimelineSection(nil, false); got != "" {
 		t.Errorf("nil segs should render empty, got %q", got)
 	}
 }
@@ -64,7 +64,7 @@ func TestApplyTimelineSectionUpsertsAtBottom(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature foo.\n\nDescription.\n"
-	got := applyTimelineSection(body, sampleSegments())
+	got := applyTimelineSection(body, sampleSegments(), false)
 	if !strings.HasPrefix(got, body) {
 		t.Errorf("timeline block should be appended below the original body, got:\n%q", got)
 	}
@@ -77,7 +77,7 @@ func TestApplyTimelineSectionReplacesInPlace(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature.\n\n" + open + "\nold content\n" + close + "\n"
-	got := applyTimelineSection(body, sampleSegments())
+	got := applyTimelineSection(body, sampleSegments(), false)
 	if strings.Contains(got, "old content") {
 		t.Errorf("stale content should have been replaced, got: %q", got)
 	}
@@ -90,7 +90,7 @@ func TestApplyTimelineSectionStripsWhenNoSegments(t *testing.T) {
 	const open = "<!-- agentloop:timeline -->"
 	const close = "<!-- /agentloop:timeline -->"
 	body := "Feature.\n\n" + open + "\nold content\n" + close + "\n"
-	got := applyTimelineSection(body, nil)
+	got := applyTimelineSection(body, nil, false)
 	if strings.Contains(got, open) || strings.Contains(got, close) {
 		t.Errorf("block should have been stripped: %q", got)
 	}
@@ -101,10 +101,52 @@ func TestApplyTimelineSectionStripsWhenNoSegments(t *testing.T) {
 
 func TestApplyTimelineSectionIdempotent(t *testing.T) {
 	body := "Feature.\n"
-	first := applyTimelineSection(body, sampleSegments())
-	second := applyTimelineSection(first, sampleSegments())
+	first := applyTimelineSection(body, sampleSegments(), false)
+	second := applyTimelineSection(first, sampleSegments(), false)
 	if first != second {
 		t.Errorf("re-applying the same segments should be byte-identical\nfirst:\n%q\nsecond:\n%q", first, second)
+	}
+}
+
+// TestRenderTimelineOpenTrailingIsStableAcrossNow is the regression guard for
+// #665: an open issue's trailing segment ends at "now", so before the fix its
+// Duration cell grew every poll and rewrote the issue body — a PATCH plus a
+// forced re-GET on every tick (~45% of all forge API traffic). With
+// openTrailing=true the trailing Duration renders as a stable placeholder, so
+// advancing "now" (with no new events) produces a byte-identical body.
+func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
+	t0 := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	events := []Event{{Kind: EventLabelAdded, At: t0, Label: "loop/plan"}}
+
+	early := BuildTimeline(events, t0.Add(3*time.Minute))
+	late := BuildTimeline(events, t0.Add(90*time.Minute))
+
+	// Sanity: the raw trailing durations really do differ across the two
+	// "now"s, so a stable render is a genuine no-op guard, not a coincidence.
+	if early[len(early)-1].Duration() == late[len(late)-1].Duration() {
+		t.Fatalf("test setup broken: trailing durations should differ across now")
+	}
+
+	gotEarly := renderTimelineSection(early, true)
+	gotLate := renderTimelineSection(late, true)
+	if gotEarly != gotLate {
+		t.Errorf("open timeline body changed as now advanced (churn):\nearly:\n%s\nlate:\n%s", gotEarly, gotLate)
+	}
+	if !strings.Contains(gotEarly, timelineOngoingDuration) {
+		t.Errorf("trailing open segment should render the %q placeholder, got:\n%s", timelineOngoingDuration, gotEarly)
+	}
+
+	// A real structural change (a new event) MUST still update the body:
+	// the fix must not freeze legitimate progress.
+	withRun := append(append([]Event{}, events...),
+		Event{Kind: EventRunStart, At: t0.Add(30 * time.Minute), RunName: "run-1"})
+	gotAfterEvent := renderTimelineSection(BuildTimeline(withRun, t0.Add(90*time.Minute)), true)
+	if gotAfterEvent == gotLate {
+		t.Errorf("a new event should change the timeline body, but it was identical:\n%s", gotAfterEvent)
+	}
+	// The now-completed first segment shows a real duration, not the placeholder.
+	if !strings.Contains(gotAfterEvent, "30m") {
+		t.Errorf("completed leading segment should show its real duration, got:\n%s", gotAfterEvent)
 	}
 }
 
