@@ -1213,10 +1213,11 @@ func TestRunFinishesWithUnknownRouteFails(t *testing.T) {
 	if !contains(got, SupervisorLabel) || contains(got, "loop/plan-done") {
 		t.Fatalf("unknown-route issue should be NeedSupervisor: %v", got)
 	}
-	// The current loop/* label (loop/plan-in-process) is preserved so the
-	// supervisor sees the state the issue failed from.
-	if !contains(got, "loop/plan-in-process") {
-		t.Fatalf("escalation should preserve loop/plan-in-process: %v", got)
+	// The *-in-process label is reverted to the matching InputLabel so a
+	// supervisor clearing NeedSupervisor auto-resumes the issue on the next
+	// tick with no manual relabel (issue #662).
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("escalation should revert loop/plan-in-process to loop/plan: %v", got)
 	}
 }
 
@@ -1244,10 +1245,11 @@ func TestRunFailureGoesToSupervisor(t *testing.T) {
 	if !contains(got, SupervisorLabel) {
 		t.Fatalf("failed issue should be NeedSupervisor: %v", got)
 	}
-	// The loop/* label the issue was failing under is preserved so the
-	// supervisor sees which step broke (issue #119).
-	if !contains(got, "loop/plan-in-process") {
-		t.Fatalf("escalation should preserve loop/plan-in-process: %v", got)
+	// The *-in-process label is reverted to the matching InputLabel so a
+	// supervisor clearing NeedSupervisor auto-resumes the issue on the next
+	// tick with no manual relabel (issue #662).
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("escalation should revert loop/plan-in-process to loop/plan: %v", got)
 	}
 }
 
@@ -1854,15 +1856,20 @@ func TestRunQuarantinesMultipleLoopLabels(t *testing.T) {
 			t.Fatalf("issue %d comments = %v, want exactly one", n, f.comments[n])
 		}
 	}
-	// Issue 1's original loop/* labels are preserved alongside NeedSupervisor
-	// so the supervisor sees the conflict.
+	// Issue 1's genuinely-conflicting InputLabels (loop/plan + loop/review)
+	// are preserved alongside NeedSupervisor so the supervisor sees the
+	// conflict.
 	got1 := labelsOf(f, 1)
 	if !contains(got1, "loop/plan") || !contains(got1, "loop/review") {
 		t.Fatalf("issue 1 should preserve both conflicting loop labels: %v", got1)
 	}
+	// Issue 2's conflict is InputLabel + its own *-in-process. escalationLabels
+	// reverts the *-in-process to its matching InputLabel and dedupes, so the
+	// final state is a single loop/* label + NeedSupervisor — the invariant
+	// the fix in #662 restores.
 	got2 := labelsOf(f, 2)
-	if !contains(got2, "loop/plan") || !contains(got2, "loop/plan-in-process") {
-		t.Fatalf("issue 2 should preserve both conflicting loop labels: %v", got2)
+	if !contains(got2, "loop/plan") || contains(got2, "loop/plan-in-process") {
+		t.Fatalf("issue 2 should collapse to a single loop/plan label: %v", got2)
 	}
 	// The issue-1 comment names both offending labels.
 	c := f.comments[1][0]
@@ -2193,10 +2200,11 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
 		t.Fatalf("hung agent labels = %v, want %s", got, SupervisorLabel)
 	}
-	// The loop/* label is preserved on escalation so the supervisor sees
-	// which step the agent was working on when it hung (issue #119).
-	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
-		t.Fatalf("hung agent escalation should preserve loop/plan-in-process: %v", got)
+	// The *-in-process label is reverted to the matching InputLabel so a
+	// supervisor clearing NeedSupervisor auto-resumes the issue on the next
+	// tick with no manual relabel (issue #662).
+	if got := labelsOf(f, 1); !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("hung agent escalation should revert to loop/plan: %v", got)
 	}
 	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
 		t.Fatal("hung agent's lock should be released")
@@ -5580,14 +5588,16 @@ func TestRunTimeoutPersistsStartFailureSidecar(t *testing.T) {
 	}
 }
 
-// TestRunManualRestartRoutesBackToInputLabel: an issue that fail() previously
-// escalated to NeedSupervisor still carries its loop/*-in-process label
-// (withExtraLabel preserves it as a breadcrumb). When a human clears the
-// NeedSupervisor label, the manual-restart pass detects the marker fail()
-// armed (manualRestartPendingKey), drops the in-process label and restores
-// the matching InputLabel so start() picks the issue up fresh on the next
-// tick. Without this, finish() would re-process the stale failed run on the
-// next tick and re-escalate immediately (issue #515).
+// TestRunManualRestartRoutesBackToInputLabel: an issue that a pre-#662
+// fail() previously escalated to NeedSupervisor still carries its
+// loop/*-in-process label (the legacy shape preserved it as a breadcrumb).
+// When a human clears the NeedSupervisor label, the manual-restart pass
+// detects the marker the legacy fail() armed (manualRestartPendingKey),
+// drops the in-process label and restores the matching InputLabel so
+// start() picks the issue up fresh on the next tick. Without this, finish()
+// would re-process the stale failed run on the next tick and re-escalate
+// immediately (issue #515). The current fail() reverts inline, so this
+// path only fires for issues that were escalated before the #662 rollout.
 //
 // The test invokes adoptManualRestart directly so it asserts on the pass's
 // own output without start()'s same-tick redispatch overwriting the label.
@@ -5669,24 +5679,136 @@ func TestRunManualRestartBumpsSessionGeneration(t *testing.T) {
 	}
 }
 
-// TestRunManualRestartIgnoresIssueWithoutPendingMarker: an issue carrying an
-// InProcessLabel but with no manualRestartPendingKey must be left alone —
-// it is an in-flight run whose state finish()/reconcile/watchdog owns.
-func TestRunManualRestartIgnoresIssueWithoutPendingMarker(t *testing.T) {
+// TestRunManualRestartLeavesRunDirToFinish: an issue on *-in-process with no
+// marker and an existing run dir is left to finish() to process — the reaper
+// only claims stale in-process issues that have no recorded run (the
+// crash-before-dispatch shape). Guards against the reaper racing finish() for
+// the outcome-processing path.
+func TestRunManualRestartLeavesRunDirToFinish(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	r := newRunner(t, f, "")
-	// No manualRestartPendingKey set.
+	// No manualRestartPendingKey set; a run dir exists so finish() should own
+	// the issue's outcome.
+	if _, err := r.store(1).CreateRun(now()); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := r.adoptManualRestart(context.Background()); err != nil {
 		t.Fatalf("adoptManualRestart: %v", err)
 	}
 	got := labelsOf(f, 1)
 	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
-		t.Fatalf("issue without manualRestartPendingKey must stay in InProcessLabel; labels = %v", got)
+		t.Fatalf("issue with a run dir must be left for finish(); labels = %v", got)
 	}
 	if len(f.comments[1]) != 0 {
 		t.Fatalf("manual-restart pass must not comment on issues it does not own, got %v", f.comments[1])
+	}
+}
+
+// TestRunManualRestartReapsCrashBeforeDispatch: an issue on *-in-process with
+// no live lock, no run dir and no NeedSupervisor is the crash-before-dispatch
+// shape — the daemon labeled the issue but crashed before start() wrote a
+// lock or created a run dir. The reaper reverts the label to the matching
+// InputLabel (issue #662) so start() dispatches a fresh run on the next tick
+// instead of finish() escalating on "no run found".
+func TestRunManualRestartReapsCrashBeforeDispatch(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	// No run dir, no lock, no marker: crash-before-dispatch shape.
+
+	if err := r.adoptManualRestart(context.Background()); err != nil {
+		t.Fatalf("adoptManualRestart: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("reaper must revert crash-before-dispatch to InputLabel; labels = %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("reaper must not escalate on crash-before-dispatch; labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("reaper must post a diagnostic comment so the swap is visible")
+	}
+}
+
+// TestRunSupervisorClearAutoResumesRun is the end-to-end regression test for
+// issue #662: an issue that fail() escalates to NeedSupervisor must
+// automatically resume when a supervisor clears NeedSupervisor, with no
+// manual relabel required. Reproduces the guettli/otelhouse#46 case where
+// clearing NeedSupervisor left the issue stuck on *-in-process alone.
+//
+// The test exercises three ticks:
+//  1. tick 1: fail() escalates the crashed run — asserts the issue moves to
+//     InputLabel + NeedSupervisor (no *-in-process breadcrumb left behind).
+//  2. supervisor removes NeedSupervisor by hand.
+//  3. tick 2: start() sees the InputLabel and dispatches a fresh run —
+//     asserts the issue is picked up automatically.
+func TestRunSupervisorClearAutoResumesRun(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Loop.Prompts[0].MaxRestarts = 0 // force fail() on the crashed run
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(crashedOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// tick 1: fail() escalates. The issue must land on InputLabel +
+	// NeedSupervisor (not on InProcessLabel + NeedSupervisor), so clearing
+	// NeedSupervisor on the next tick is enough to resume.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("tick 1: Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("tick 1: expected NeedSupervisor escalation, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("tick 1: fail() must revert *-in-process to InputLabel, labels = %v", got)
+	}
+
+	// A supervisor clears NeedSupervisor by hand. This is a *pure label edit*
+	// — no session/run-dir/state manipulation — mirroring the real forge
+	// event agentloop must react to.
+	remaining := []string{}
+	for _, l := range labelNames(*f.issues[1]) {
+		if l == SupervisorLabel {
+			continue
+		}
+		remaining = append(remaining, l)
+	}
+	f.issues[1].Labels = toLabels(remaining)
+
+	// tick 2: start() must pick the issue up on its own (loop/plan is now
+	// its only loop/* label) and dispatch a fresh agent — no adopt, no
+	// manual-restart marker, no relabel required.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("tick 2: Run: %v", err)
+	}
+	got = labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("tick 2: NeedSupervisor must stay cleared, labels = %v", got)
+	}
+	if !contains(got, "loop/plan-in-process") {
+		t.Fatalf("tick 2: start() must dispatch the resumed run (loop/plan-in-process), labels = %v", got)
+	}
+	// The resumed run gets a brand-new acpx session (fail() bumped the
+	// generation), so an unrecoverable session that caused the escalation
+	// is not resumed a second time.
+	if gen, _ := readCounter(r.store(1), sessionGenKey); gen != 1 {
+		t.Fatalf("resumed run must have a fresh session generation, got %d", gen)
 	}
 }
 
@@ -5721,6 +5843,11 @@ func TestRunManualRestartPassSkipsStillEscalatedIssues(t *testing.T) {
 // posted by fail() ends with the standard "remove the NeedSupervisor label"
 // footer so the user sees the supported retry action right next to the
 // failure reason (issue #515).
+//
+// The test also asserts fail()'s label revert (issue #662): the *-in-process
+// label is reverted to the matching InputLabel so that when the supervisor
+// clears NeedSupervisor the issue sits on an actionable trigger and start()
+// picks it up on the next tick with no manual relabel.
 func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
@@ -5744,8 +5871,12 @@ func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
 		t.Fatalf("expected NeedSupervisor escalation, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("fail() must revert loop/plan-in-process to loop/plan; labels = %v", got)
 	}
 	if len(f.comments[1]) == 0 {
 		t.Fatalf("expected an escalation comment, got none")
@@ -5754,8 +5885,11 @@ func TestRunEscalationCommentIncludesRestartFooter(t *testing.T) {
 	if !strings.Contains(last, "remove the `NeedSupervisor` label") {
 		t.Fatalf("escalation comment must include the restart footer, got %q", last)
 	}
-	if _, ok, _ := r.store(1).Get(manualRestartPendingKey); !ok {
-		t.Fatalf("fail() must arm manualRestartPendingKey so the next tick can detect a manual restart")
+	// fail() bumps the session generation so a fresh acpx session is created
+	// when the resumed run dispatches — the previous session may have been
+	// the reason for the escalation.
+	if gen, _ := readCounter(r.store(1), sessionGenKey); gen != 1 {
+		t.Fatalf("fail() must bump session generation to 1, got %d", gen)
 	}
 }
 

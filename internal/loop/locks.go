@@ -28,13 +28,17 @@ const sessionKey = "session"
 // unrecoverable, acpx session and forces the next start()/resume to create a
 // brand-new one instead of resuming the old record.
 //
-// A manual restart (adoptManualRestart, after a human clears NeedSupervisor)
-// bumps it: the run escalated precisely because resuming the existing session
-// kept failing — the classic case is acpx reporting "agent needs reconnect",
-// where the persisted session's agent process is gone and every resume of that
-// stable session name hits the same wall (issue #36). Because the session name
-// is otherwise deterministic, a plain re-dispatch would resume the same broken
-// session forever; the generation bump is what makes "fresh run" actually fresh.
+// fail() bumps it at escalation time (issue #662): the run escalated
+// precisely because resuming the existing session kept failing — the classic
+// case is acpx reporting "agent needs reconnect", where the persisted
+// session's agent process is gone and every resume of that stable session
+// name hits the same wall (issue #36). Because the session name is otherwise
+// deterministic, a plain re-dispatch after NeedSupervisor is cleared would
+// resume the same broken session forever; the generation bump at escalation
+// is what makes the eventual "fresh run" actually fresh.
+//
+// adoptManualRestart bumps it too, for issues that were escalated before the
+// #662 rollout (marker present, no session-gen bump was recorded).
 //
 // Generation 0 (the default for a missing key) maps to the historical
 // un-suffixed name, so existing sessions keep resuming unchanged. Intentionally
@@ -222,16 +226,19 @@ const maxRetargetAttempts = 3
 const cooldownNotifiedUntilKey = "cooldown-notified-until"
 
 // manualRestartPendingKey is the per-issue meta marker recording that this
-// issue was just escalated to NeedSupervisor. It is set by fail() right after
-// the SupervisorLabel transition succeeds. The manual-restart pass
-// (adoptManualRestart) consumes it on the next tick when it observes the
-// issue carrying an InProcessLabel without a live lock and without the
-// SupervisorLabel — i.e. a human cleared NeedSupervisor and expects a fresh
-// run. The pass then drops the InProcessLabel, restores the matching
-// InputLabel and deletes this marker, letting start() pick the issue up
-// clean (see issue #515). Intentionally NOT touched by cleanup: the marker
-// is consumed by the manual-restart pass itself, and a stale value is
-// harmless because the pass also checks the actual label state.
+// issue was escalated to NeedSupervisor by a pre-#662 fail(), which left the
+// *-in-process label in place alongside NeedSupervisor. adoptManualRestart
+// consumes it on the next tick when the issue is observed on *-in-process
+// without a live lock and without NeedSupervisor — the "supervisor cleared
+// the block" state — and reverts the label to the matching InputLabel so
+// start() picks up a fresh run (issue #515).
+//
+// The current fail() (issue #662) reverts *-in-process to InputLabel at
+// escalation time, so new escalations no longer write this marker and the
+// consumer path only fires on issues escalated before the #662 rollout.
+// Intentionally NOT touched by cleanup: the marker is consumed by
+// adoptManualRestart itself, and a stale value is harmless because the pass
+// also checks the actual label state.
 const manualRestartPendingKey = "manual-restart-pending"
 
 // crashSignatureKey is the per-issue meta key storing a short hash of the
