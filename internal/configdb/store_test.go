@@ -328,6 +328,57 @@ func TestUpsertRejectsInvalidRepo(t *testing.T) {
 	}
 }
 
+// TestEditSectionRoundTrip mirrors the LoadOne → mutate → UpsertRepo → LoadOne
+// pattern the Web UI's /api/v1/repos edit handlers use (issue #684). It pins
+// the "next tick sees the update" acceptance criterion at the store layer:
+// a single section can be mutated without disturbing the others.
+func TestEditSectionRoundTrip(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	orig := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, orig); err != nil {
+		t.Fatalf("seed UpsertRepo: %v", err)
+	}
+
+	// PATCH-style edit: reload, mutate one section, re-upsert.
+	loaded, err := s.LoadOne(ctx, orig.Name)
+	if err != nil {
+		t.Fatalf("LoadOne pre-edit: %v", err)
+	}
+	loaded.Config.WorkerImage = "ghcr.io/example/edited:v1"
+	loaded.Config.Devcontainer = true
+	if err := s.UpsertRepo(ctx, loaded); err != nil {
+		t.Fatalf("edit UpsertRepo: %v", err)
+	}
+
+	// Reload again and confirm ONLY the edited section changed — the identity
+	// / alerts / webhook fields must survive the section rewrite untouched so
+	// the tick engine does not observe an ambient rollback.
+	got, err := s.LoadOne(ctx, orig.Name)
+	if err != nil {
+		t.Fatalf("LoadOne post-edit: %v", err)
+	}
+	if got.Config.WorkerImage != "ghcr.io/example/edited:v1" {
+		t.Errorf("WorkerImage = %q, want the edited value", got.Config.WorkerImage)
+	}
+	if !got.Config.Devcontainer {
+		t.Errorf("Devcontainer = false, want true after the edit")
+	}
+	if !reflect.DeepEqual(got.Config.Usernames, orig.Config.Usernames) {
+		t.Errorf("Usernames drifted across the section edit: got %v want %v",
+			got.Config.Usernames, orig.Config.Usernames)
+	}
+	if !reflect.DeepEqual(got.Config.SupervisorNotifyURLs, orig.Config.SupervisorNotifyURLs) {
+		t.Errorf("SupervisorNotifyURLs drifted: got %v want %v",
+			got.Config.SupervisorNotifyURLs, orig.Config.SupervisorNotifyURLs)
+	}
+	if got.Config.WebhookSecret != orig.Config.WebhookSecret {
+		t.Errorf("WebhookSecret drifted: got %q want %q",
+			got.Config.WebhookSecret, orig.Config.WebhookSecret)
+	}
+}
+
 // openStore is a tiny helper that opens a fresh store in a t.TempDir and
 // registers a Close on cleanup.
 func openStore(t *testing.T) *Store {

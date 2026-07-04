@@ -1,0 +1,213 @@
+package webui
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// errCodeConfigDBNotConfigured is the machine-readable code returned with an
+// HTTP 503 whenever a /api/v1/repos endpoint is hit on a server whose Config
+// has no ConfigDB store (e.g. a daemon still running the v1 file loader, or a
+// `serve` command started without --config-db). The SPA branches on it to
+// hide the edit forms entirely rather than presenting them as broken.
+const errCodeConfigDBNotConfigured = "config-db-not-configured"
+
+// ListRepos returns every repo held by the config store, sorted by name.
+// Returns 503 when the daemon has no --config-db wired: there is no
+// file-loader fallback for the edit surface because the file layout is
+// read-only via git-sync.
+func (h *apiHandler) ListRepos(w http.ResponseWriter, r *http.Request) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	repos, err := h.s.cfg.ConfigDB.LoadAll(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]apiv1.RepoConfigView, 0, len(repos))
+	for _, repo := range repos {
+		out = append(out, toAPIRepoConfigView(repo))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// GetRepo returns one repo's editable config.
+func (h *apiHandler) GetRepo(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	repo, err := h.s.cfg.ConfigDB.LoadOne(r.Context(), name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIRepoConfigView(repo))
+}
+
+// UpdateRepoIdentity replaces the identity section — repoURL, human/bot
+// allowlists, mention-answer bot login and exclusion labels. The whole
+// section is overwritten (no per-field merge) so the client submits the same
+// shape it read via GetRepo.
+func (h *apiHandler) UpdateRepoIdentity(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	h.patchRepo(w, r, name, func(cfg *config.Config) error {
+		var body apiv1.RepoIdentityUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return err
+		}
+		cfg.RepoURL = body.RepoURL
+		cfg.Usernames = cloneNonEmpty(body.Usernames)
+		cfg.BotUsernames = cloneNonEmpty(body.BotUsernames)
+		cfg.BotUsername = body.BotUsername
+		cfg.ExclusionLabels = cloneNonEmpty(body.ExclusionLabels)
+		return nil
+	})
+}
+
+// UpdateRepoAlerts replaces the idle/stuck-alert windows and the notify URLs.
+// Durations arrive in whole seconds so the TS client stays plain numbers.
+func (h *apiHandler) UpdateRepoAlerts(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	h.patchRepo(w, r, name, func(cfg *config.Config) error {
+		var body apiv1.RepoAlertsUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return err
+		}
+		cfg.IdleAlertWindow = time.Duration(body.IdleAlertWindowSeconds) * time.Second
+		cfg.StuckAlertWindow = time.Duration(body.StuckAlertWindowSeconds) * time.Second
+		cfg.SupervisorNotifyURLs = cloneNonEmpty(body.SupervisorNotifyURLs)
+		return nil
+	})
+}
+
+// UpdateRepoInfra replaces the worker image and devcontainer toggle.
+func (h *apiHandler) UpdateRepoInfra(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	h.patchRepo(w, r, name, func(cfg *config.Config) error {
+		var body apiv1.RepoInfraUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return err
+		}
+		cfg.WorkerImage = body.WorkerImage
+		cfg.Devcontainer = body.Devcontainer
+		return nil
+	})
+}
+
+// UpdateRepoWebhook replaces the per-repo webhookSecret. Empty disables
+// webhook receipt for this repo; a non-empty value must clear
+// Config.validate's 16-character minimum, or UpsertRepo rejects the write.
+func (h *apiHandler) UpdateRepoWebhook(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	h.patchRepo(w, r, name, func(cfg *config.Config) error {
+		var body apiv1.RepoWebhookUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return err
+		}
+		cfg.WebhookSecret = body.WebhookSecret
+		return nil
+	})
+}
+
+// patchRepo is the shared plumbing for every UpdateRepo* endpoint: it loads
+// the repo, hands its Config to the section-specific mutator, then persists
+// the whole repo via UpsertRepo so the section rewrite is atomic. LoadOne
+// followed by UpsertRepo is safe here because the configdb.Store serialises
+// writes on a single connection (see internal/configdb.Open) — no
+// interleaving reader can observe a half-migrated repo.
+func (h *apiHandler) patchRepo(w http.ResponseWriter, r *http.Request, name string, mutate func(*config.Config) error) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	ctx := r.Context()
+	repo, err := h.s.cfg.ConfigDB.LoadOne(ctx, name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := mutate(repo.Config); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if err := h.s.cfg.ConfigDB.UpsertRepo(ctx, repo); err != nil {
+		// UpsertRepo runs Config.Validate + Repo.Validate before writing, so
+		// any bad user input surfaces here as a 400 rather than a 500.
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := h.s.cfg.ConfigDB.LoadOne(ctx, name)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIRepoConfigView(updated))
+}
+
+func writeConfigDBUnavailable(w http.ResponseWriter) {
+	writeJSONErrorCode(w, http.StatusServiceUnavailable,
+		"repo config store is not configured on this server (start the daemon with --config-db)",
+		errCodeConfigDBNotConfigured)
+}
+
+// cloneNonEmpty returns a copy of s stripped of the nil-slice/empty-slice
+// distinction that survives JSON round-tripping. Storing []string(nil) and
+// []string{} produce the same rows on disk, but the round-trip test compares
+// slice equality — normalising here keeps future test coverage stable.
+func cloneNonEmpty(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make([]string, len(s))
+	copy(out, s)
+	return out
+}
+
+func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
+	cfg := r.Config
+	return apiv1.RepoConfigView{
+		Name: r.Name,
+		Identity: apiv1.RepoIdentity{
+			RepoURL:         cfg.RepoURL,
+			Usernames:       stringSliceOrEmpty(cfg.Usernames),
+			BotUsernames:    stringSliceOrEmpty(cfg.BotUsernames),
+			BotUsername:     cfg.BotUsername,
+			ExclusionLabels: stringSliceOrEmpty(cfg.ExclusionLabels),
+		},
+		Alerts: apiv1.RepoAlerts{
+			IdleAlertWindowSeconds:  int64(cfg.IdleAlertWindow / time.Second),
+			StuckAlertWindowSeconds: int64(cfg.StuckAlertWindow / time.Second),
+			SupervisorNotifyURLs:    stringSliceOrEmpty(cfg.SupervisorNotifyURLs),
+		},
+		Infra: apiv1.RepoInfra{
+			WorkerImage:  cfg.WorkerImage,
+			Devcontainer: cfg.Devcontainer,
+		},
+		Webhook: apiv1.RepoWebhook{
+			WebhookSecret: cfg.WebhookSecret,
+		},
+	}
+}
+
+// stringSliceOrEmpty guarantees the marshalled JSON emits [] instead of null,
+// matching the required-fields contract in the OpenAPI schema (which forbids
+// null via additionalProperties: false + omitting nullable).
+func stringSliceOrEmpty(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
