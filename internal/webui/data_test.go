@@ -1062,3 +1062,70 @@ func TestRunFileAllowsStartFailure(t *testing.T) {
 		t.Errorf("RunFile body = %q, want %q", got, body)
 	}
 }
+
+// TestRunSurfacesPodDiagnostics asserts that RunDetail carries the tail and
+// truncation flags for the worker-pod.log and worker-pod-events.txt sidecars
+// written by writeWorkerDiagnostics, and that RunFile allow-lists both
+// filenames for raw download (issue #671).
+func TestRunSurfacesPodDiagnostics(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "10"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	runDir, err := store.CreateRun(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	podLog := "kubelet: Back-off pulling image \"missing/img:1\"\n"
+	if err := os.WriteFile(filepath.Join(runDir, "worker-pod.log"), []byte(podLog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	events := "2026-01-01T00:00:00Z  Warning  Failed  Failed to pull image (x3)\n"
+	if err := os.WriteFile(filepath.Join(runDir, "worker-pod-events.txt"), []byte(events), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(loopDir, dataDir)
+	rd, err := d.Run("demo", 10, runDirName(now))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !rd.HasPodLog {
+		t.Errorf("HasPodLog = false, want true")
+	}
+	if !rd.HasPodEvents {
+		t.Errorf("HasPodEvents = false, want true")
+	}
+	if rd.PodLogTail != podLog {
+		t.Errorf("PodLogTail = %q, want %q", rd.PodLogTail, podLog)
+	}
+	if rd.PodLogTruncated {
+		t.Errorf("PodLogTruncated = true, want false for a short log")
+	}
+	if rd.PodEventsTail != events {
+		t.Errorf("PodEventsTail = %q, want %q", rd.PodEventsTail, events)
+	}
+	// RunFile must serve both raw files without landing on the fallback 404.
+	if b, err := d.RunFile("demo", 10, runDirName(now), "worker-pod.log"); err != nil || string(b) != podLog {
+		t.Errorf("RunFile(worker-pod.log) = (%q, %v), want (%q, nil)", b, err, podLog)
+	}
+	if b, err := d.RunFile("demo", 10, runDirName(now), "worker-pod-events.txt"); err != nil || string(b) != events {
+		t.Errorf("RunFile(worker-pod-events.txt) = (%q, %v), want (%q, nil)", b, err, events)
+	}
+}

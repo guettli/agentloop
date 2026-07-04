@@ -245,6 +245,70 @@ func (c *Client) ListPodsForJob(ctx context.Context, namespace, jobName string) 
 	return out.Items, nil
 }
 
+// GetPodLog fetches the container log for pod/container in namespace. When
+// container is empty the API server picks the pod's only container (and 400s
+// if there are several); the dispatcher always passes the worker container's
+// name to keep this deterministic. tailBytes, when > 0, becomes limitBytes on
+// the query so we do not stream unbounded output — useful for a bad loop that
+// spammed multiple megabytes before dying.
+//
+// The endpoint returns text/plain, not JSON. Non-2xx responses are surfaced as
+// *APIError so callers can distinguish 400 ("container is waiting to start")
+// and 404 ("Pod / container gone") without reparsing the body.
+func (c *Client) GetPodLog(ctx context.Context, namespace, podName, container string, tailBytes int64) ([]byte, error) {
+	if namespace == "" {
+		namespace = c.Namespace
+	}
+	q := url.Values{}
+	if container != "" {
+		q.Set("container", container)
+	}
+	if tailBytes > 0 {
+		q.Set("limitBytes", fmt.Sprintf("%d", tailBytes))
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log", namespace, podName)
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	return c.getRaw(ctx, path)
+}
+
+// Event is the (small) subset of v1.Event the loop reads to surface Pod/Job
+// failure diagnostics. Reason names the kubelet/scheduler condition (Failed,
+// FailedScheduling, BackOff, ...); Message is the free-text explanation.
+type Event struct {
+	Type           string `json:"type,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Message        string `json:"message,omitempty"`
+	LastTimestamp  string `json:"lastTimestamp,omitempty"`
+	FirstTimestamp string `json:"firstTimestamp,omitempty"`
+	Count          int32  `json:"count,omitempty"`
+}
+
+// eventList is the small subset of v1.EventList we decode.
+type eventList struct {
+	Items []Event `json:"items"`
+}
+
+// ListEventsFor returns the Events involving involvedName of kind involvedKind
+// (Pod or Job) in namespace. The dispatcher uses it to surface FailedScheduling,
+// FailedMount and ImagePullBackOff details that never made it into the Pod
+// status — Events are the only place a Pod-level "why is this stuck" reason
+// can be recovered when the container never wrote a log line.
+func (c *Client) ListEventsFor(ctx context.Context, namespace, involvedName, involvedKind string) ([]Event, error) {
+	if namespace == "" {
+		namespace = c.Namespace
+	}
+	selector := fmt.Sprintf("involvedObject.name=%s,involvedObject.kind=%s", involvedName, involvedKind)
+	path := fmt.Sprintf("/api/v1/namespaces/%s/events?fieldSelector=%s",
+		namespace, url.QueryEscape(selector))
+	var out eventList
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Items, nil
+}
+
 // SafeJobName builds a Kubernetes-conformant name from a prefix and one or
 // more parts joined by "-", lowercasing and trimming to JobNameMaxLen. The
 // returned name is guaranteed to start with a lowercase letter (we prepend

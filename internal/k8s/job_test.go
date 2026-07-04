@@ -932,3 +932,171 @@ func TestJobDispatcherClassifyFailedMountInPodMessage(t *testing.T) {
 		t.Errorf("Message = %q, expected MountVolume diagnostic", sf.Message)
 	}
 }
+
+// diagnosticsHandler serves the three endpoints Diagnostics touches: the
+// namespace's pod list (job-name selector), the individual pod-log endpoint,
+// and the events list (field selector). The optional podLog and events
+// fixtures drive the two happy paths; a logStatus of 400/404 lets a test
+// simulate "container waiting" and "Pod gone".
+func diagnosticsHandler(t *testing.T, pods []Pod, podLog string, logStatus int, podEvents, jobEvents []Event) http.Handler {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/log") {
+			if logStatus != 0 && logStatus != http.StatusOK {
+				writeAPIError(w, logStatus, "container-waiting", "waiting")
+				return
+			}
+			_, _ = w.Write([]byte(podLog))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/events") {
+			// pods list also hits this handler on /api/v1/namespaces/.../events,
+			// but the URL path itself has /events only for the events endpoint.
+			sel := r.URL.Query().Get("fieldSelector")
+			if strings.Contains(sel, "involvedObject.kind=Pod") {
+				_ = json.NewEncoder(w).Encode(eventList{Items: podEvents})
+				return
+			}
+			if strings.Contains(sel, "involvedObject.kind=Job") {
+				_ = json.NewEncoder(w).Encode(eventList{Items: jobEvents})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(eventList{})
+			return
+		}
+		// Falls through to the pod list at /api/v1/namespaces/{ns}/pods.
+		if strings.Contains(r.URL.Path, "/pods") {
+			_ = json.NewEncoder(w).Encode(podList{Items: pods})
+			return
+		}
+		writeAPIError(w, http.StatusNotFound, "NotFound", r.URL.Path)
+	})
+	return mux
+}
+
+func TestJobDispatcherDiagnosticsCollectsLogAndEvents(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error",
+				}},
+			}},
+		},
+	}}
+	podEvents := []Event{{
+		Type: "Warning", Reason: "BackOff",
+		Message:       "Back-off restarting failed container",
+		LastTimestamp: "2026-01-02T03:04:05Z", Count: 3,
+	}}
+	jobEvents := []Event{{
+		Type: "Warning", Reason: "BackoffLimitExceeded",
+		Message:       "Job has reached the specified backoff limit",
+		LastTimestamp: "2026-01-02T03:04:10Z",
+	}}
+	ts := httptest.NewServer(diagnosticsHandler(t, pods, "hello\nworld\n", http.StatusOK, podEvents, jobEvents))
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("Diagnostics: %v", err)
+	}
+	if diag.PodName != "worker-pod-1" {
+		t.Errorf("PodName = %q, want worker-pod-1", diag.PodName)
+	}
+	if diag.ContainerName != "worker" {
+		t.Errorf("ContainerName = %q, want worker", diag.ContainerName)
+	}
+	if string(diag.PodLog) != "hello\nworld\n" {
+		t.Errorf("PodLog = %q, want %q", diag.PodLog, "hello\nworld\n")
+	}
+	if diag.PodLogTruncated {
+		t.Errorf("PodLogTruncated = true, want false for a short log")
+	}
+	if len(diag.Events) != 2 {
+		t.Fatalf("Events = %d entries, want 2 (BackOff + BackoffLimitExceeded)", len(diag.Events))
+	}
+	// The Pod event carries a count > 1 so its line should end with "(x3)".
+	if !strings.Contains(diag.Events[0], "(x3)") {
+		t.Errorf("first event line missing count marker: %q", diag.Events[0])
+	}
+	if !strings.Contains(diag.Events[1], "BackoffLimitExceeded") {
+		t.Errorf("second event line missing Job event: %q", diag.Events[1])
+	}
+}
+
+func TestJobDispatcherDiagnosticsSkipsLogWhenContainerWaiting(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Status: PodStatus{
+			Phase: "Pending",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: "Back-off pulling image",
+				}},
+			}},
+		},
+	}}
+	events := []Event{{
+		Type: "Warning", Reason: "Failed",
+		Message: "Failed to pull image \"missing/img:1\"",
+	}}
+	ts := httptest.NewServer(diagnosticsHandler(t, pods, "", http.StatusBadRequest, events, nil))
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("Diagnostics on ImagePullBackOff should not surface an error, got %v", err)
+	}
+	if len(diag.PodLog) != 0 {
+		t.Errorf("PodLog should be empty when the container is still Waiting, got %q", diag.PodLog)
+	}
+	if len(diag.Events) == 0 {
+		t.Fatal("Events should still be captured when the log endpoint is unavailable")
+	}
+	if !strings.Contains(diag.Events[0], "Failed to pull image") {
+		t.Errorf("event line missing pull failure: %q", diag.Events[0])
+	}
+}
+
+func TestJobDispatcherDiagnosticsEmptyMatchIsNoop(t *testing.T) {
+	d := &JobDispatcher{Namespace: "agentloop"}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{})
+	if err != nil {
+		t.Fatalf("Diagnostics(empty) err = %v, want nil", err)
+	}
+	if diag.PodName != "" || diag.PodLog != nil || len(diag.Events) != 0 {
+		t.Errorf("Diagnostics(empty) should return a zero value, got %+v", diag)
+	}
+}
+
+func TestFormatEventLine(t *testing.T) {
+	line := formatEventLine(Event{
+		Type: "Warning", Reason: "BackOff",
+		Message:       "Back-off restarting",
+		LastTimestamp: "2026-01-02T03:04:05Z",
+		Count:         5,
+	})
+	if !strings.Contains(line, "2026-01-02T03:04:05Z") {
+		t.Errorf("line %q missing timestamp", line)
+	}
+	if !strings.Contains(line, "Warning") || !strings.Contains(line, "BackOff") {
+		t.Errorf("line %q missing type/reason", line)
+	}
+	if !strings.HasSuffix(line, "(x5)") {
+		t.Errorf("line %q should end with (x5)", line)
+	}
+	// A single-shot event has no (x1) suffix.
+	single := formatEventLine(Event{Type: "Normal", Reason: "Scheduled", Message: "ok", Count: 1})
+	if strings.Contains(single, "(x") {
+		t.Errorf("single-shot event should not carry a count marker: %q", single)
+	}
+}

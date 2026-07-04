@@ -1189,19 +1189,20 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// its own MaxTimeouts budget (issue #298). Otherwise — agent ran and
 		// died, or classifier had no signal — fall through to the existing
 		// transient-retry path.
-		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			writeRunStats(runDir, agent.Result{}, false, r.now())
 			writeStartFailure(runDir, agent.StartFailure{
 				Reason:  "classifier-error",
 				Message: fmt.Sprintf("could not read the agent output (%v) and classifying the Pod failed: %v", err, classifyErr),
 			}, "unknown", r.now())
+			writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
 		} else {
 			switch kind {
 			case "infra":
-				return r.handleInfraFailure(ctx, p, issue, sf, runDir)
+				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
-				return r.handleTimeout(ctx, p, issue, sf, runDir, agent.Result{})
+				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
 			default:
 				writeRunStats(runDir, agent.Result{}, false, r.now())
 				// The worker produced no usable output but the dispatcher
@@ -1212,6 +1213,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					Reason:  "no-result",
 					Message: fmt.Sprintf("the agent run did not produce a parseable result: %v", err),
 				}, "unknown", r.now())
+				writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			}
 		}
 		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
@@ -1225,10 +1227,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// instead of consuming the agent restart budget. Done before
 	// writeRunStats so the per-run stats reflect the timeout outcome.
 	if !res.Success && res.Crashed && res.InputTokens == 0 && res.OutputTokens == 0 {
-		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
 		} else if kind == "timeout" {
-			return r.handleTimeout(ctx, p, issue, sf, runDir, res)
+			return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 		}
 	}
 	// No-output signature: output.json exists but contains nothing usable
@@ -1239,19 +1241,20 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// human-readable cause instead of just the generic "no result was
 	// produced" fallback (issue #652).
 	if resIsEmpty(res) {
-		if sf, kind, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
 		} else {
 			switch kind {
 			case "infra":
-				return r.handleInfraFailure(ctx, p, issue, sf, runDir)
+				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
-				return r.handleTimeout(ctx, p, issue, sf, runDir, res)
+				return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 			default:
 				writeStartFailure(runDir, agent.StartFailure{
 					Reason:  "no-output",
 					Message: "the agent produced no output (empty stream, 0 tokens); it most likely failed to start. Check the worker Pod / dispatch logs.",
 				}, "no-output", r.now())
+				writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			}
 		}
 	}
@@ -1764,6 +1767,11 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	note := r.retryDeclinedNote(issue.Number, p, base)
 	if runDir, ok, _ := r.store(issue.Number).LatestRunDir(); ok {
 		note += runningCommandNote(runDir)
+		// Deep-link the failing run so the reader can open the per-run Web UI
+		// page — that is where the newly-captured worker Pod log and Events
+		// live, replacing the old "check the worker Pod / dispatch logs"
+		// direction with an actual URL (issue #671).
+		note = r.appendRunLinks(note, "", filepath.Base(runDir), issue.Number)
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1775,25 +1783,30 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 // kind="" when the dispatcher has no signal — the caller then treats the
 // failure as agent-side. A classifier error is returned so the caller can
 // log it and fall through to the existing agent-retry path.
-func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (agent.StartFailure, string, error) {
+//
+// The lock.Info that the classifier consulted is returned alongside so the
+// caller can hand it to Dispatcher.Diagnostics before the lock is released
+// (issue #671). A zero-value Info is returned when the lockfile is missing —
+// the caller must treat it as "diagnostics unavailable".
+func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (agent.StartFailure, string, lock.Info, error) {
 	info, ok, err := lock.Read(r.lockPath(issue.Number))
 	if err != nil || !ok {
-		return agent.StartFailure{}, "", err
+		return agent.StartFailure{}, "", lock.Info{}, err
 	}
 	sf, ok, err := r.dispatcher().Classify(ctx, info)
 	if err != nil {
-		return agent.StartFailure{}, "", err
+		return agent.StartFailure{}, "", info, err
 	}
 	if !ok {
-		return agent.StartFailure{}, "", nil
+		return agent.StartFailure{}, "", info, nil
 	}
 	switch {
 	case sf.Timeout:
-		return sf, "timeout", nil
+		return sf, "timeout", info, nil
 	case !sf.AgentStarted:
-		return sf, "infra", nil
+		return sf, "infra", info, nil
 	default:
-		return agent.StartFailure{}, "", nil
+		return agent.StartFailure{}, "", info, nil
 	}
 }
 
@@ -1803,10 +1816,15 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 // infra-retry budget is exhausted — escalate to NeedSupervisor with a clear
 // "infra failure" diagnostic note (issue #216). The agent-restart counter is
 // NOT touched; an infra failure must not deplete the agent's retry budget.
-func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string) error {
+func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, info lock.Info, runDir string) error {
 	n := issue.Number
 	st := r.store(n)
 	count, _ := readCounter(st, infraRetriesKey)
+
+	// Capture the worker Pod's container log and Events before releasing the
+	// lock — Cleanup() runs later in finishOne and, once the Job is deleted,
+	// the pod-log endpoint stops returning anything (issue #671).
+	writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 
 	// Release the lock unconditionally: the worker Pod is gone (or never ran),
 	// so the held lock would otherwise wedge eligibility on this issue.
@@ -1821,6 +1839,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 				"This is an infrastructure failure (the agent never ran). The infra retry "+
 				"budget is exhausted (%d/%d) so the issue is being escalated.",
 			sf.Reason, sf.Message, count, p.MaxInfraRetries)
+		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
 		return r.fail(ctx, issue, note)
 	}
 
@@ -1851,6 +1870,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 			"This is an infrastructure failure (the agent never ran). "+
 			"Retrying after %s (attempt %d/%d).",
 		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
+	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
@@ -1872,7 +1892,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 // carries any partial tokens the killed run accumulated before SIGTERM so
 // the per-run stats row reflects what the agent did manage to do (issue
 // #496); pass agent.Result{} when no stream output was produced.
-func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string, res agent.Result) error {
+func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, deadInfo lock.Info, runDir string, res agent.Result) error {
 	n := issue.Number
 	st := r.store(n)
 	count, _ := readCounter(st, timeoutsKey)
@@ -1882,6 +1902,10 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// round-trip (issue #602). All paths below finish the timed-out run; the
 	// resume-successful path additionally creates a fresh run under newRunDir.
 	writeStartFailure(runDir, sf, "timeout", r.now())
+	// Capture the worker Pod's container log and Events before the
+	// finishOne Cleanup pass deletes the Job — the pod-log endpoint stops
+	// returning anything after that (issue #671).
+	writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), deadInfo)
 
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
@@ -1894,6 +1918,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
 		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
+		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
 		return r.fail(ctx, issue, note)
 	}
 
@@ -3282,7 +3307,7 @@ func runningCommandNote(runDir string) string {
 		}
 		return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, cmd, fence)
 	case agent.EndEmpty:
-		note := "\n\nThe agent produced no output at all (empty stream, 0 tokens) — it most likely failed to start; check the worker Pod / dispatch logs."
+		note := "\n\nThe agent produced no output at all (empty stream, 0 tokens) — it most likely failed to start; see the per-run page below for the worker Pod log and Events."
 		if tail := startFailureTail(runDir); tail != "" {
 			note += tail
 			return note
