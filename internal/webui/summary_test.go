@@ -88,10 +88,10 @@ func TestSummaryEndpointMethodGuard(t *testing.T) {
 // returns them in a deterministic (name-sorted) order so the CLI table is
 // stable across runs.
 func TestSummaryEndpointMultipleLoopsSorted(t *testing.T) {
-	s := newSummaryTestServerNoLoop(t, time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
-
-	writeMinimalLoop(t, s.cfg.Data.LoopDir, "zeta")
-	writeMinimalLoop(t, s.cfg.Data.LoopDir, "alpha")
+	loopDir := t.TempDir()
+	writeMinimalLoop(t, loopDir, "zeta")
+	writeMinimalLoop(t, loopDir, "alpha")
+	s := newSummaryTestServerFromLoopDir(t, loopDir, time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/summary", nil)
 	w := httptest.NewRecorder()
@@ -145,19 +145,17 @@ func TestBuildSummaryReadsCooldownDirectly(t *testing.T) {
 // the fixtures stay in one place.
 func newSummaryTestServer(t *testing.T, now time.Time) *Server {
 	t.Helper()
-	s := newSummaryTestServerNoLoop(t, now)
-	writeMinimalLoop(t, s.cfg.Data.LoopDir, "demo")
-	return s
+	loopDir := t.TempDir()
+	writeMinimalLoop(t, loopDir, "demo")
+	return newSummaryTestServerFromLoopDir(t, loopDir, now)
 }
 
-func newSummaryTestServerNoLoop(t *testing.T, now time.Time) *Server {
+// newSummaryTestServerFromLoopDir imports every loop/*/ tree in loopDir into a
+// fresh in-memory config store and wires it into a Server. Used by tests that
+// need to control the repo set themselves (multi-repo, empty).
+func newSummaryTestServerFromLoopDir(t *testing.T, loopDir string, now time.Time) *Server {
 	t.Helper()
-	s, _ := newTestServer(t)
-	// newTestServer pre-creates a "demo" loop; for the multi-loop case we
-	// drop it so the test starts from a clean LoopDir.
-	if err := os.RemoveAll(filepath.Join(s.cfg.Data.LoopDir, "demo")); err != nil {
-		t.Fatalf("clean LoopDir: %v", err)
-	}
+	s, _ := newTestServerFromLoopDir(t, loopDir)
 	s.SetClock(func() time.Time { return now })
 	return s
 }

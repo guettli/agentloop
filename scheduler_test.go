@@ -34,7 +34,6 @@ func TestRunSchedulerOutsideClusterFailsFast(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	err := runScheduler(ctx, schedulerOpts{
-		LoopDir:  t.TempDir(),
 		DataDir:  t.TempDir(),
 		Interval: 50 * time.Millisecond,
 	})
@@ -70,95 +69,6 @@ func writeMinimalRepoConfig(t *testing.T, repoURL string) string {
 	return dir
 }
 
-// TestRunLoopWithDispatcherSkipsOnRateLimit covers issue #554: when the loop's
-// forge token is exhausted, runLoopWithDispatcher must short-circuit before
-// touching the dispatcher (or any forge call), log one structured backoff line,
-// and return nil so tickOnce stays quiet.
-func TestRunLoopWithDispatcherSkipsOnRateLimit(t *testing.T) {
-	repoURL := "https://github.com/example/repo"
-	configDir := writeMinimalRepoConfig(t, repoURL)
-	loopName := filepath.Base(configDir)
-
-	rl := ratelimits.New()
-	until := time.Now().Add(15 * time.Minute)
-	rl.Note(ratelimits.State{
-		Loop:         loopName,
-		Repo:         repoURL,
-		Kind:         ratelimits.KindPrimary,
-		LimitedUntil: until,
-	})
-
-	factoryCalls := 0
-	factory := func(*config.Repo) (agent.Dispatcher, error) {
-		factoryCalls++
-		return nil, nil
-	}
-
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
-
-	err := runLoopWithDispatcher(context.Background(), configDir, t.TempDir(), factory, nil, rl, nil, nil, nil)
-	if err != nil {
-		t.Fatalf("runLoopWithDispatcher returned err = %v, want nil on rate-limit skip", err)
-	}
-	if factoryCalls != 0 {
-		t.Errorf("dispatcher factory called %d times, want 0", factoryCalls)
-	}
-	out := buf.String()
-	if !strings.Contains(out, "forge primary rate-limit active until") {
-		t.Errorf("missing backoff log line; got: %q", out)
-	}
-	if !strings.Contains(out, loopName) {
-		t.Errorf("log line missing loop name %q; got: %q", loopName, out)
-	}
-	if !strings.Contains(out, until.Format(time.RFC3339)) {
-		t.Errorf("log line missing reset timestamp %q; got: %q", until.Format(time.RFC3339), out)
-	}
-	if strings.Count(out, "rate-limit active until") != 1 {
-		t.Errorf("expected exactly one backoff log line, got %d: %q",
-			strings.Count(out, "rate-limit active until"), out)
-	}
-}
-
-// TestRunLoopWithDispatcherIgnoresSecondaryRateLimit ensures a secondary
-// (anti-abuse / Retry-After) cooldown does not gate the tick — those windows
-// are short and already handled per-prompt; skipping the whole tick on them
-// would needlessly stall webhook responsiveness.
-func TestRunLoopWithDispatcherIgnoresSecondaryRateLimit(t *testing.T) {
-	repoURL := "https://github.com/example/repo"
-	configDir := writeMinimalRepoConfig(t, repoURL)
-	loopName := filepath.Base(configDir)
-
-	rl := ratelimits.New()
-	rl.Note(ratelimits.State{
-		Loop:         loopName,
-		Repo:         repoURL,
-		Kind:         ratelimits.KindSecondary,
-		LimitedUntil: time.Now().Add(30 * time.Second),
-	})
-
-	factoryCalls := 0
-	factory := func(*config.Repo) (agent.Dispatcher, error) {
-		factoryCalls++
-		return nil, nil
-	}
-
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(prev)
-
-	// Without an acpx-config the call eventually fails when LoadConfig is hit,
-	// but that is fine: we only need to assert the gate did *not* fire, so
-	// the dispatcher factory should not be the reason it failed.
-	_ = runLoopWithDispatcher(context.Background(), configDir, t.TempDir(), factory, nil, rl, nil, nil, nil)
-	if strings.Contains(buf.String(), "forge primary rate-limit active until") {
-		t.Errorf("secondary cooldown wrongly gated the tick; log: %q", buf.String())
-	}
-}
-
 // TestSchedulerDispatcherFactoryRejectsRelativeWorkerBinary covers issue #603:
 // a bare-name (or relative-path) --worker-binary would be resolved through
 // $PATH by both the worker's argv[0] exec and the per-clone credential.helper.
@@ -180,16 +90,13 @@ func TestSchedulerDispatcherFactoryRejectsRelativeWorkerBinary(t *testing.T) {
 	}
 }
 
-// TestListRepoSourcesPrefersConfigDB covers the v2 daemon path (issue #683):
-// when opts.ConfigDB is set and non-empty its repos are the source of truth
-// for the tick, and the loop-dir is not touched.
-func TestListRepoSourcesPrefersConfigDB(t *testing.T) {
-	dbPath := populateConfigDB(t, "alpha", "beta")
+// TestListRepoSourcesFromConfigDB covers the v2 tick source (issue #687): the
+// tick reads its repo set from opts.ConfigDB, with each source's *config.Repo
+// pre-populated so runLoopFromSource does not need to re-load from disk.
+func TestListRepoSourcesFromConfigDB(t *testing.T) {
+	store := populateConfigDB(t, "alpha", "beta")
 
-	opts := schedulerOpts{
-		LoopDir:  filepath.Join(t.TempDir(), "not-populated"),
-		ConfigDB: dbPath,
-	}
+	opts := schedulerOpts{ConfigDB: store}
 	sources, err := listRepoSources(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("listRepoSources: %v", err)
@@ -200,86 +107,65 @@ func TestListRepoSourcesPrefersConfigDB(t *testing.T) {
 	}
 	for _, s := range sources {
 		if s.repo == nil {
-			t.Errorf("DB-mode source %q left repo unset; tickOnce would re-LoadRepo from disk", s.name)
+			t.Errorf("DB-mode source %q left repo unset", s.name)
 		}
 	}
 }
 
-// TestListRepoSourcesFallsBackToFileLoaderWhenDBEmpty covers the safety net
-// baked into the DB path: an operator mid-import who mounts an empty DB
-// should not silently see zero loops. The tick keeps scanning --loop-dir
-// until the DB is populated.
-func TestListRepoSourcesFallsBackToFileLoaderWhenDBEmpty(t *testing.T) {
-	loopDir := writeTwoLoopFixture(t)
+// TestListRepoSourcesRequiresConfigDB pins the "the file loader is gone"
+// contract from issue #687: a nil ConfigDB is a hard error, not a silent
+// zero-repo tick.
+func TestListRepoSourcesRequiresConfigDB(t *testing.T) {
+	_, err := listRepoSources(context.Background(), schedulerOpts{})
+	if err == nil {
+		t.Fatal("expected error when ConfigDB is nil, got nil")
+	}
+	if !strings.Contains(err.Error(), "--config-db is required") {
+		t.Errorf("error should call out --config-db, got: %v", err)
+	}
+}
+
+// TestListRepoSourcesEmptyDBIsQuiet covers the "empty DB" edge case: no repos
+// means no work, but it must not be an error — the periodic tick keeps trying
+// until the operator imports something.
+func TestListRepoSourcesEmptyDBIsQuiet(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "config.db")
-	// Open once so the file exists and migrations run, but leave zero rows.
 	store, err := configdb.Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	_ = store.Close()
+	defer func() { _ = store.Close() }()
 
 	var buf bytes.Buffer
 	prev := log.Writer()
 	log.SetOutput(&buf)
 	defer log.SetOutput(prev)
 
-	opts := schedulerOpts{LoopDir: loopDir, ConfigDB: dbPath}
-	sources, err := listRepoSources(context.Background(), opts)
+	sources, err := listRepoSources(context.Background(), schedulerOpts{ConfigDB: store})
 	if err != nil {
 		t.Fatalf("listRepoSources: %v", err)
 	}
-	names := sourceNames(sources)
-	if len(names) != 2 || names[0] != "alpha" || names[1] != "beta" {
-		t.Fatalf("fallback names = %v, want [alpha beta]", names)
+	if len(sources) != 0 {
+		t.Errorf("expected empty sources, got %d", len(sources))
 	}
-	for _, s := range sources {
-		if s.repo != nil {
-			t.Errorf("file-mode source %q pre-loaded repo; tickOnce should LoadRepo per configDir", s.name)
-		}
-	}
-	if !strings.Contains(buf.String(), "config-db") || !strings.Contains(buf.String(), "falling back") {
-		t.Errorf("empty-DB fallback should log a diagnostic; got: %q", buf.String())
+	if !strings.Contains(buf.String(), "has no repos") {
+		t.Errorf("expected a 'has no repos' diagnostic, got: %q", buf.String())
 	}
 }
 
-// TestListRepoSourcesFileLoader is the classic v1 path: no --config-db set,
-// so the tick reads its repo set from loop-dir/*/config.yaml.
-func TestListRepoSourcesFileLoader(t *testing.T) {
-	loopDir := writeTwoLoopFixture(t)
-	sources, err := listRepoSources(context.Background(), schedulerOpts{LoopDir: loopDir})
-	if err != nil {
-		t.Fatalf("listRepoSources: %v", err)
-	}
-	names := sourceNames(sources)
-	if len(names) != 2 || names[0] != "alpha" || names[1] != "beta" {
-		t.Fatalf("names = %v, want [alpha beta]", names)
-	}
-}
-
-// TestRunLoopFromSourceMatchesFileLoaderRateLimitSkip is the acceptance test
-// called out in issue #683: a DB-populated tick and a file-populated tick take
-// the same rate-limit skip path with no behaviour delta. Both variants share
-// the same body via runLoopForRepo, so this pins the equivalence at the
-// entrypoint tickOnce dispatches to.
-func TestRunLoopFromSourceMatchesFileLoaderRateLimitSkip(t *testing.T) {
+// TestRunLoopFromSourceSkipsOnRateLimit covers issue #554 in the v2 world:
+// when the loop's forge token is exhausted, runLoopFromSource short-circuits
+// before touching the dispatcher, logs one structured backoff line, and
+// returns nil.
+func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 	repoURL := "https://github.com/example/repo"
 	configDir := writeMinimalRepoConfig(t, repoURL)
 	loopName := filepath.Base(configDir)
 
-	dbPath := filepath.Join(t.TempDir(), "config.db")
-	store, err := configdb.Open(dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
 	repo, err := config.LoadRepo(configDir)
 	if err != nil {
 		t.Fatalf("LoadRepo: %v", err)
 	}
-	if err := store.UpsertRepo(context.Background(), repo); err != nil {
-		t.Fatalf("UpsertRepo: %v", err)
-	}
-	_ = store.Close()
 
 	rl := ratelimits.New()
 	until := time.Now().Add(15 * time.Minute)
@@ -302,34 +188,72 @@ func TestRunLoopFromSourceMatchesFileLoaderRateLimitSkip(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	src := repoSource{name: repo.Name, repo: repo}
-	err = runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, rl, nil, nil, nil)
-	if err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, rl, nil, nil, nil); err != nil {
 		t.Fatalf("runLoopFromSource returned err = %v, want nil on rate-limit skip", err)
 	}
 	if factoryCalls != 0 {
 		t.Errorf("dispatcher factory called %d times, want 0", factoryCalls)
 	}
-	if !strings.Contains(buf.String(), "forge primary rate-limit active until") {
-		t.Errorf("missing backoff log line; got: %q", buf.String())
+	out := buf.String()
+	if !strings.Contains(out, "forge primary rate-limit active until") {
+		t.Errorf("missing backoff log line; got: %q", out)
+	}
+	if !strings.Contains(out, loopName) {
+		t.Errorf("log line missing loop name %q; got: %q", loopName, out)
+	}
+	if !strings.Contains(out, until.Format(time.RFC3339)) {
+		t.Errorf("log line missing reset timestamp %q; got: %q", until.Format(time.RFC3339), out)
+	}
+}
+
+// TestRunLoopFromSourceRejectsEmptyAcpxConfig pins the v2 invariant (issue
+// #687): with the loop/ tree gone, the acpx-config must live in the DB. A
+// repo whose row has an empty acpx_config column is a config error, not a
+// silent no-op.
+func TestRunLoopFromSourceRejectsEmptyAcpxConfig(t *testing.T) {
+	repo := &config.Repo{
+		Name: "no-acpx",
+		Config: &config.Config{
+			RepoURL:          "https://github.com/example/repo",
+			Usernames:        []string{"tester"},
+			HeadBranch:       config.DefaultHeadBranch,
+			RateLimitWindow:  config.DefaultRateLimitWindow,
+			RateLimitMax:     config.DefaultRateLimitMax,
+			DefaultPrompts:   false,
+			IdleAlertWindow:  config.DefaultIdleAlertWindow,
+			StuckAlertWindow: config.DefaultStuckAlertWindow,
+		},
+		Prompts: []*config.Prompt{},
+	}
+
+	factory := func(*config.Repo) (agent.Dispatcher, error) {
+		return nil, nil
+	}
+	src := repoSource{name: repo.Name, repo: repo}
+	err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil)
+	if err == nil {
+		t.Fatal("expected an error when acpx-config is missing from the DB, got nil")
+	}
+	if !strings.Contains(err.Error(), "acpx-config") {
+		t.Errorf("error should mention acpx-config, got: %v", err)
 	}
 }
 
 // populateConfigDB imports a two-repo fixture into a fresh DB and returns the
-// DB path. Reuses writeTwoLoopFixture from config_test.go so the two loaders
-// agree on the fixture surface.
-func populateConfigDB(t *testing.T, wantNames ...string) string {
+// opened store. Reuses writeTwoLoopFixture from config_test.go.
+func populateConfigDB(t *testing.T, wantNames ...string) *configdb.Store {
 	t.Helper()
 	loopDir := writeTwoLoopFixture(t)
 	dbPath := filepath.Join(t.TempDir(), "config.db")
 	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
 		t.Fatalf("configImport: %v", err)
 	}
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
 	if len(wantNames) > 0 {
-		store, err := configdb.Open(dbPath)
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() { _ = store.Close() }()
 		repos, err := store.LoadAll(context.Background())
 		if err != nil {
 			t.Fatalf("LoadAll: %v", err)
@@ -338,7 +262,7 @@ func populateConfigDB(t *testing.T, wantNames ...string) string {
 			t.Fatalf("DB has %d repos, want %d", len(repos), len(wantNames))
 		}
 	}
-	return dbPath
+	return store
 }
 
 func sourceNames(sources []repoSource) []string {

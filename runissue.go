@@ -51,15 +51,15 @@ const preflightExitCode = 78
 // "empty output" watchdog restart the way issue #597 did.
 func newRunIssueCmd() *cobra.Command {
 	var (
-		loopDir, dataDir string
-		configDB         string
-		acpxConfigPath   string
-		issueNumber      int
-		session          string
-		cloneDir         string
-		promptPath       string
-		outputPath       string
-		stderrPath       string
+		dataDir        string
+		configDB       string
+		acpxConfigPath string
+		issueNumber    int
+		session        string
+		cloneDir       string
+		promptPath     string
+		outputPath     string
+		stderrPath     string
 	)
 	cmd := &cobra.Command{
 		Use:           "run-issue",
@@ -82,11 +82,15 @@ func newRunIssueCmd() *cobra.Command {
 			}
 			cfgPath := acpxConfigPath
 			if cfgPath == "" {
-				resolvedData, err := resolveDataDir(loopDir, dataDir)
+				resolvedData, err := resolveDataDir(dataDir)
 				if err != nil {
 					return err
 				}
-				cfgPath, err = inferAcpxConfig(cmd.Context(), loopDir, resolvedData, cloneDir, configDB)
+				dbPath, err := resolveConfigDBPath(configDB)
+				if err != nil {
+					return err
+				}
+				cfgPath, err = inferAcpxConfigPath(cmd.Context(), resolvedData, cloneDir, dbPath)
 				if err != nil {
 					return err
 				}
@@ -106,10 +110,9 @@ func newRunIssueCmd() *cobra.Command {
 			return agent.Run(cmd.Context(), spec)
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; consulted for --acpx-config fallback when --loop-dir is not mounted")
-	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: derive from --loop-dir)")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source for the --acpx-config fallback); default: "+configDBFlagHelp)
+	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: staged by the leader on the shared volume)")
 	cmd.Flags().IntVar(&issueNumber, "issue", 0, "issue number this worker is running")
 	cmd.Flags().StringVar(&session, "session", "", "acpx session name (stable per issue)")
 	cmd.Flags().StringVar(&cloneDir, "clone-dir", "", "per-issue clone directory (working directory for acpx)")
@@ -248,54 +251,43 @@ func writePreflightFailure(outputPath, stderrPath string, cause error) error {
 	return nil
 }
 
-// inferAcpxConfig finds the right acpx-config for the run, given that the
-// worker is given clone-dir but not the loop name directly: the clone path
-// always looks like <data>/<loop>/issues/<NNNN>/, so the loop name is the
-// segment two levels above the clone.
+// inferAcpxConfigPath finds the right acpx-config for the run. The worker
+// receives --clone-dir but not the loop name directly: the clone path always
+// looks like <data>/<loop>/issues/<NNNN>/, so the loop name is the segment
+// two levels above the clone.
 //
 // The fallback is only reached when the dispatcher did not pass --acpx-config
-// (the leader always does, so this path exists for manual `run-issue` runs).
-// When configDB is set, we ask the v2 config store for the loop's stored Dir
-// and load acpx-config from there — a Pod that mounts a config DB but not a
-// loop/ tree can still resolve the file.
-func inferAcpxConfig(ctx context.Context, loopDir, dataDir, cloneDir, configDB string) (string, error) {
+// (the leader always does — see internal/k8s/dispatcher.Start's WriteConfig).
+// This path materialises the DB-held acpx-config YAML as a file next to the
+// clone so the worker's downstream `agent.LoadConfig` reads it the same way
+// it reads the staged copy.
+func inferAcpxConfigPath(ctx context.Context, dataDir, cloneDir, dbPath string) (string, error) {
 	rel := strings.TrimPrefix(cloneDir, dataDir+string(os.PathSeparator))
 	parts := strings.Split(rel, string(os.PathSeparator))
 	if len(parts) < 3 {
 		return "", fmt.Errorf("run-issue: cannot infer loop name from clone-dir %q (expected <data>/<loop>/issues/<NNNN>)", cloneDir)
 	}
 	loopName := parts[0]
-	if configDB != "" {
-		if path, ok, err := acpxConfigFromDB(ctx, configDB, loopName); err != nil {
-			return "", err
-		} else if ok {
-			return path, nil
-		}
-	}
-	// Confirm the repo config exists, then return its acpx-config.
-	cfgDir := loopDir + string(os.PathSeparator) + loopName
-	if _, err := config.LoadRepo(cfgDir); err != nil {
-		return "", fmt.Errorf("run-issue: load repo %q: %w", loopName, err)
-	}
-	return cfgDir + string(os.PathSeparator) + "acpx-config", nil
-}
-
-// acpxConfigFromDB looks the loop up in the config DB and returns
-// <repo.Dir>/acpx-config if the row exists. A missing repo (ErrNotFound) is
-// not an error — we fall through to the file loader so an operator can run a
-// worker against an out-of-DB loop dir during a v1→v2 transition.
-func acpxConfigFromDB(ctx context.Context, dbPath, loopName string) (string, bool, error) {
 	store, err := configdb.Open(dbPath)
 	if err != nil {
-		return "", false, fmt.Errorf("run-issue: open config-db %s: %w", dbPath, err)
+		return "", fmt.Errorf("run-issue: open config-db %s: %w", dbPath, err)
 	}
 	defer func() { _ = store.Close() }()
 	repo, err := store.LoadOne(ctx, loopName)
 	if err != nil {
 		if errors.Is(err, configdb.ErrNotFound) {
-			return "", false, nil
+			return "", fmt.Errorf("run-issue: loop %q not in config-db %s", loopName, dbPath)
 		}
-		return "", false, fmt.Errorf("run-issue: load repo %q from config-db: %w", loopName, err)
+		return "", fmt.Errorf("run-issue: load repo %q from config-db: %w", loopName, err)
 	}
-	return filepath.Join(repo.Dir, "acpx-config"), true, nil
+	if repo.AcpxConfigYAML == "" {
+		return "", fmt.Errorf("run-issue: loop %q has no acpx-config in the config DB", loopName)
+	}
+	// Stage the DB-held YAML next to the clone so LoadConfig can read the
+	// standard on-disk shape.
+	dst := filepath.Join(filepath.Dir(cloneDir), config.AcpxConfigFilename)
+	if err := os.WriteFile(dst, []byte(repo.AcpxConfigYAML), 0o644); err != nil {
+		return "", fmt.Errorf("run-issue: stage acpx-config for %q: %w", loopName, err)
+	}
+	return dst, nil
 }

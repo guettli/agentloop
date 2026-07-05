@@ -1,13 +1,14 @@
 // Package webui serves the AgentLoop Web UI.
 //
-// The UI is read-only with respect to agentloop state: it inspects loop/
-// (config) and loop-data/ (runtime meta directories) but never moves labels
-// or touches the issue tracker. Login uses WebAuthn (passkeys); a freshly
-// registered passkey must be approved via the agentloop CLI before it can
-// log in.
+// The UI is read-only with respect to agentloop state: it reads the v2 config
+// DB (issue #661) for the repo set and loop-data/ (runtime meta directories)
+// for tick state, but never moves labels or touches the issue tracker.
+// Login uses WebAuthn (passkeys); a freshly registered passkey must be
+// approved via the agentloop CLI before it can log in.
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/meta"
@@ -636,7 +638,12 @@ func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
 // All methods recompute from disk on each call so callers always see the
 // latest tick; each call is only a handful of stat reads.
 type Data struct {
-	LoopDir string
+	// ConfigStore is the v2 config store the read paths look repos up in
+	// (issue #687). Non-nil in every real deployment — the file loader is
+	// gone. Tests may leave it nil; the affected methods return an explicit
+	// error rather than panic.
+	ConfigStore *configdb.Store
+
 	DataDir string
 
 	// GlobalLockFile is the path to the global lock file, relative to nothing
@@ -653,9 +660,9 @@ type Data struct {
 }
 
 // NewData constructs a Data with the conventional global-lock path.
-func NewData(loopDir, dataDir string) *Data {
+func NewData(store *configdb.Store, dataDir string) *Data {
 	return &Data{
-		LoopDir:        loopDir,
+		ConfigStore:    store,
 		DataDir:        dataDir,
 		GlobalLockFile: filepath.Join(dataDir, "agentloop.lock"),
 	}
@@ -705,23 +712,17 @@ func labelMatchesInputLabel(issueLabels []string, prompts []*config.Prompt) bool
 	return false
 }
 
-// Loops lists every loop directory under LoopDir.
+// Loops lists every repo held by the config store, sorted by name.
 func (d *Data) Loops() ([]LoopView, error) {
-	configs, err := filepath.Glob(filepath.Join(d.LoopDir, "*", "config.yaml"))
+	if d.ConfigStore == nil {
+		return nil, fmt.Errorf("webui: config store not wired")
+	}
+	repos, err := d.ConfigStore.LoadAll(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(configs)
-	var out []LoopView
-	for _, cfg := range configs {
-		dir := filepath.Dir(cfg)
-		repo, err := config.LoadRepo(dir)
-		if err != nil {
-			// Skip broken repos rather than failing the whole page; the dashboard
-			// is a debugging tool and one bad config should not blank the rest.
-			out = append(out, LoopView{Name: filepath.Base(dir), RepoURL: "(invalid config)"})
-			continue
-		}
+	out := make([]LoopView, 0, len(repos))
+	for _, repo := range repos {
 		names := make([]string, 0, len(repo.Prompts))
 		for _, p := range repo.Prompts {
 			names = append(names, p.Name)
@@ -772,17 +773,17 @@ func (d *Data) GlobalLock() (GlobalLockView, error) {
 	}, nil
 }
 
-// FindRepo returns the loaded repo config with this name, or os.ErrNotExist if it
-// does not exist.
+// FindRepo returns the loaded repo config with this name, or fs.ErrNotExist if
+// it does not exist in the config store.
 func (d *Data) FindRepo(name string) (*config.Repo, error) {
-	dir := filepath.Join(d.LoopDir, name)
-	if _, err := os.Stat(filepath.Join(dir, "config.yaml")); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fs.ErrNotExist
-		}
-		return nil, err
+	if d.ConfigStore == nil {
+		return nil, fmt.Errorf("webui: config store not wired")
 	}
-	return config.LoadRepo(dir)
+	repo, err := d.ConfigStore.LoadOne(context.Background(), name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		return nil, fs.ErrNotExist
+	}
+	return repo, err
 }
 
 // Issues lists every NNNN.meta directory for the given loop, sorted with the

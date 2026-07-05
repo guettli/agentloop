@@ -19,9 +19,6 @@ import (
 func newTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	loopDir := t.TempDir()
-	dataDir := t.TempDir()
-	storeDir := t.TempDir()
-
 	// Minimal loop layout so the data layer has something to point at; no UI
 	// reads it directly any more, but the webhook handler does.
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
@@ -35,11 +32,21 @@ func newTestServer(t *testing.T) (*Server, string) {
 		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return newTestServerFromLoopDir(t, loopDir)
+}
+
+// newTestServerFromLoopDir imports every loop/*/ tree in loopDir into a fresh
+// in-memory config store and wires it into a Server. The v2 UI reads the DB,
+// so this replaces the legacy "point NewData at the loop dir" pattern.
+func newTestServerFromLoopDir(t *testing.T, loopDir string) (*Server, string) {
+	t.Helper()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
 
 	s, err := New(Config{
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
-		Data:      NewData(loopDir, dataDir),
+		Data:      NewData(storeFromDir(t, loopDir), dataDir),
 		Store:     store.New(storeDir),
 		OTelStore: otelstore.NewMemoryStore(),
 	})
@@ -225,7 +232,7 @@ func newTestServerWithMetrics(t *testing.T) (*Server, *metrics.Registry) {
 	s, err := New(Config{
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
-		Data:      NewData(loopDir, dataDir),
+		Data:      NewData(storeFromDir(t, loopDir), dataDir),
 		Store:     store.New(storeDir),
 		Metrics:   reg,
 		OTelStore: otelstore.NewMemoryStore(),

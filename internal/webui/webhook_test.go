@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -46,7 +47,7 @@ func newTestServerForWebhook(t *testing.T, withCallback bool) (*Server, *atomic.
 	cfg := Config{
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
-		Data:      NewData(loopDir, dataDir),
+		Data:      NewData(storeFromDir(t, loopDir), dataDir),
 		Store:     store.New(storeDir),
 		OTelStore: otelstore.NewMemoryStore(),
 	}
@@ -103,12 +104,18 @@ func TestWebhookUnknownLoop404(t *testing.T) {
 }
 
 func TestWebhookSecretUnsetReturns401(t *testing.T) {
-	s, _, loopDir := newTestServerForWebhook(t, true)
-	// Rewrite the config without a webhookSecret.
-	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
-		[]byte("repoURL: https://github.com/guettli/agentloop\nusernames: [alice]\n"),
-		0o644); err != nil {
-		t.Fatal(err)
+	s, _, _ := newTestServerForWebhook(t, true)
+	// Clear the webhookSecret in the config store so the handler sees no
+	// effective secret and rejects the delivery. The v1 test rewrote the
+	// on-disk config.yaml, but the daemon now reads from the DB (issue #687)
+	// so the mutation has to hit the store instead.
+	repo, err := s.cfg.Data.ConfigStore.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	repo.Config.WebhookSecret = ""
+	if err := s.cfg.Data.ConfigStore.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
 	}
 	body := []byte(`{}`)
 	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))

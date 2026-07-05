@@ -135,7 +135,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 	s, err := New(Config{
 		RPID:          "localhost",
 		Origins:       []string{"http://localhost"},
-		Data:          NewData(loopDir, dataDir),
+		Data:          NewData(storeFromDir(t, loopDir), dataDir),
 		Store:         store.New(storeDir),
 		OTelStore:     otelstore.NewMemoryStore(),
 		TokenEncKey:   key,

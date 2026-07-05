@@ -15,7 +15,7 @@ func newSPAServer(t *testing.T, spaFS *fstest.MapFS) *Server {
 	cfg := Config{
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
-		Data:      NewData(t.TempDir(), t.TempDir()),
+		Data:      NewData(storeFromDir(t, t.TempDir()), t.TempDir()),
 		Store:     store.New(t.TempDir()),
 		OTelStore: otelstore.NewMemoryStore(),
 	}

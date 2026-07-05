@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,12 +20,21 @@ func TestWebhookInfoPrintsURLAndSecret(t *testing.T) {
 		0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nbody\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
+		t.Fatalf("configImport: %v", err)
+	}
 
 	cmd := newWebhookCmd()
 	out := &bytes.Buffer{}
 	cmd.SetOut(out)
 	cmd.SetErr(out)
-	cmd.SetArgs([]string{"info", "demo", "--loop-dir", loopDir, "--base-url", "https://agentloop.example.com"})
+	cmd.SetArgs([]string{"info", "demo", "--config-db", dbPath, "--base-url", "https://agentloop.example.com"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -52,11 +62,21 @@ func TestWebhookInfoWithoutSecretShowsHint(t *testing.T) {
 		0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nbody\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
+		t.Fatalf("configImport: %v", err)
+	}
+
 	cmd := newWebhookCmd()
 	out := &bytes.Buffer{}
 	cmd.SetOut(out)
 	cmd.SetErr(out)
-	cmd.SetArgs([]string{"info", "demo", "--loop-dir", loopDir})
+	cmd.SetArgs([]string{"info", "demo", "--config-db", dbPath})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
