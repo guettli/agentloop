@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type IssueView } from "../lib/api/client";
+  import { api, type IssueView, type LoopView } from "../lib/api/client";
   import { on } from "../lib/sse";
   import { links, navigate } from "../lib/router";
   import {
@@ -10,6 +10,13 @@
   } from "../lib/rateLimits.svelte";
 
   let { loop }: { loop: string } = $props();
+
+  // Webhook-configured flag drives the "no webhook" warning banner. Sourced
+  // from listLoops rather than a per-loop endpoint so we do not add a new
+  // API route just for this one bit — the value flips only when an operator
+  // saves a new secret via the repo config page, which is rare enough that
+  // the tab reloads with the new value. See issue #713.
+  let webhookConfigured = $state<boolean | null>(null);
 
   // Page size matches DefaultIssuePageSize on the server; first paint stays
   // light even on loops with hundreds of issues. Older issues come in via
@@ -132,10 +139,23 @@
     };
   }
 
+  async function loadLoopMeta() {
+    try {
+      const loops: LoopView[] = await api.listLoops();
+      const lv = loops.find((l) => l.name === loop);
+      webhookConfigured = lv ? lv.webhookConfigured : null;
+    } catch {
+      // Best-effort — a listLoops failure just hides the banner rather than
+      // colouring the whole page with an unrelated error.
+      webhookConfigured = null;
+    }
+  }
+
   // Reload whenever the route's loop changes.
   $effect(() => {
     void loop;
     loadFirstPage();
+    loadLoopMeta();
   });
 
   // Debounced reload when any filter changes — the URL is updated on every
@@ -283,6 +303,19 @@
   <h2 style="margin-right:auto">{loop}</h2>
   <a href={links.loopTokens(loop)}>Token spend overview →</a>
 </div>
+
+{#if webhookConfigured === false}
+  <div class="no-webhook-banner" role="status" aria-live="polite">
+    <strong>No webhook configured</strong>
+    <span>
+      This loop only reacts on the <code>--interval</code> safety-net tick, so
+      issue pickup, CI-gate resume and dependency unblocking wait up to that
+      interval. <a href={links.repo(loop)}>Configure a webhook secret</a> for
+      faster response (see the
+      <a href="https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#webhooks" target="_blank" rel="noopener">Kubernetes webhook guide</a>).
+    </span>
+  </div>
+{/if}
 
 {#if loopRateLimits.length > 0}
   <div class="loop-rate-limit" role="status" aria-live="polite">
@@ -468,6 +501,23 @@
     flex-wrap: wrap;
     gap: 0.75rem;
     align-items: center;
+  }
+  .no-webhook-banner {
+    background: #fff7e0;
+    color: #5a3d00;
+    border: 1px solid #e3c870;
+    border-radius: 4px;
+    padding: 0.5rem 0.75rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.9rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: baseline;
+  }
+  .no-webhook-banner a {
+    color: inherit;
+    text-decoration: underline;
   }
   .loop-rate-limit .entry {
     display: inline-flex;

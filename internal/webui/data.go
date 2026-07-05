@@ -103,6 +103,14 @@ type LoopView struct {
 	Name    string
 	RepoURL string
 	Prompts []string
+
+	// WebhookConfigured is true when the loop's config-DB row has a
+	// per-repo webhookSecret set. False means forge webhooks cannot wake
+	// the tick engine for this loop, so pickup latency degrades to the
+	// full `--interval` safety-net tick — the SPA surfaces this as a
+	// banner on the per-loop page and as a badge on the dashboard so an
+	// operator can spot a loop running "blind" at a glance (issue #713).
+	WebhookConfigured bool
 }
 
 // IssueView is the on-disk state of one issue's NNNN.meta directory, enriched
@@ -727,7 +735,12 @@ func (d *Data) Loops() ([]LoopView, error) {
 		for _, p := range repo.Prompts {
 			names = append(names, p.Name)
 		}
-		out = append(out, LoopView{Name: repo.Name, RepoURL: repo.Config.RepoURL, Prompts: names})
+		out = append(out, LoopView{
+			Name:              repo.Name,
+			RepoURL:           repo.Config.RepoURL,
+			Prompts:           names,
+			WebhookConfigured: repo.Config.WebhookSecret != "",
+		})
 	}
 	return out, nil
 }

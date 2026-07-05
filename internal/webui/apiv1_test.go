@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -72,6 +73,12 @@ func TestAPIv1ListLoops(t *testing.T) {
 	if got[0].Name != "demo" || got[0].RepoURL != "https://example.com/x/y" {
 		t.Errorf("got=%+v", got[0])
 	}
+	// The default fixture has no webhookSecret set, so the SPA must render the
+	// "no webhook" warning (issue #713). Assert the flag surfaces the false
+	// case verbatim rather than defaulting to true silently.
+	if got[0].WebhookConfigured {
+		t.Errorf("webhookConfigured = true for fixture without webhookSecret; got=%+v", got[0])
+	}
 	// The test loop ships only plan.md but does not opt out of the built-in
 	// default prompts — assert that "plan" is among the names rather than
 	// pinning the full list to defaults the test does not own.
@@ -83,6 +90,31 @@ func TestAPIv1ListLoops(t *testing.T) {
 	}
 	if !seenPlan {
 		t.Errorf("plan missing from prompts=%v", got[0].Prompts)
+	}
+}
+
+// TestAPIv1ListLoopsWebhookConfigured verifies the WebhookConfigured flag
+// flips to true once the repo's webhookSecret is set. Guards against the
+// "no webhook" banner sticking on every loop when the operator did configure
+// one (issue #713).
+func TestAPIv1ListLoopsWebhookConfigured(t *testing.T) {
+	s, _ := newTestServer(t)
+	repo, err := s.cfg.Data.FindRepo("demo")
+	if err != nil {
+		t.Fatalf("FindRepo: %v", err)
+	}
+	repo.Config.WebhookSecret = strings.Repeat("s", 16)
+	if err := s.cfg.Data.ConfigStore.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got []apiv1.LoopView
+	decode(t, w, &got)
+	if len(got) != 1 || !got[0].WebhookConfigured {
+		t.Errorf("webhookConfigured = false after setting webhookSecret; got=%+v", got)
 	}
 }
 

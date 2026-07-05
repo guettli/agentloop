@@ -860,6 +860,15 @@ export interface components {
             repoURL: string;
             /** @description Names of the prompts declared under the loop. */
             prompts: string[];
+            /**
+             * @description True when the loop's config-DB row has a `webhookSecret` set —
+             *     forge webhooks can wake the tick loop. False means the loop only
+             *     reacts on the `--interval` safety-net tick, so issue pickup,
+             *     CI-gate resume and dependency unblocking wait up to that interval
+             *     (issue #713). The SPA surfaces the false case as a banner on the
+             *     per-loop page and as a badge on the dashboard.
+             */
+            webhookConfigured: boolean;
         };
         /**
          * @description One `configdb` repo row as the Web UI sees it. Groups the editable

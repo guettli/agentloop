@@ -1647,7 +1647,7 @@ components:
       type: object
       description: One `loops/<loop>` directory as the UI sees it.
       additionalProperties: false
-      required: [name, repoURL, prompts]
+      required: [name, repoURL, prompts, webhookConfigured]
       properties:
         name:
           type: string
@@ -1663,6 +1663,15 @@ components:
           items:
             type: string
           description: Names of the prompts declared under the loop.
+        webhookConfigured:
+          type: boolean
+          description: |
+            True when the loop's config-DB row has a `webhookSecret` set —
+            forge webhooks can wake the tick loop. False means the loop only
+            reacts on the `--interval` safety-net tick, so issue pickup,
+            CI-gate resume and dependency unblocking wait up to that interval
+            (issue #713). The SPA surfaces the false case as a banner on the
+            per-loop page and as a badge on the dashboard.
 
     RepoConfigView:
       type: object

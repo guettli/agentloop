@@ -72,6 +72,14 @@
           {#if s.failed24h}<span class="badge red">{s.failed24h} failed</span>{/if}
         </div>
       {/if}
+      {#if !loop.webhookConfigured}
+        <div
+          class="no-webhook-warning"
+          title="This loop only reacts on the --interval safety-net tick. Configure a webhook secret for faster response."
+        >
+          ⚠ No webhook — tick-only
+        </div>
+      {/if}
     </a>
   {/each}
 </div>
@@ -80,3 +88,16 @@
 {:else if loops.length === 0 && !error}
   <p class="muted">No repos configured.</p>
 {/if}
+
+<style>
+  .no-webhook-warning {
+    margin-top: 0.5rem;
+    padding: 0.25rem 0.5rem;
+    background: #fff7e0;
+    color: #5a3d00;
+    border: 1px solid #e3c870;
+    border-radius: 4px;
+    font-size: 0.8rem;
+    display: inline-block;
+  }
+</style>
