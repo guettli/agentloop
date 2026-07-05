@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -158,6 +159,45 @@ func (h *apiHandler) GetRepo(w http.ResponseWriter, r *http.Request, name apiv1.
 		return
 	}
 	writeJSON(w, http.StatusOK, toAPIRepoConfigView(repo))
+}
+
+// DeleteRepo removes a repo row via configdb.Store.DeleteRepo, which cascades
+// to every side row (prompts, labels, routes). The tick engine stops
+// processing the repo on the next tick; the loop's mirror/runtime data on the
+// PV is left in place as a harmless orphan (a separate prune can reclaim it).
+//
+// When a RepoOffboarder is wired, it is invoked best-effort AFTER the row is
+// gone so the forge stops delivering to /webhooks/{repo}. A webhook-cleanup
+// failure is logged and swallowed — an operator whose forge token was already
+// revoked must still be able to decommission the repo.
+func (h *apiHandler) DeleteRepo(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	ctx := r.Context()
+	// configdb.Store.DeleteRepo is idempotent (deleting a missing name is
+	// a no-op), so load-first to translate the missing case into 404 for the
+	// caller rather than silently returning 204 on a typo.
+	repo, err := h.s.cfg.ConfigDB.LoadOne(ctx, name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := h.s.cfg.ConfigDB.DeleteRepo(ctx, name); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if h.s.cfg.RepoOffboarder != nil {
+		if err := h.s.cfg.RepoOffboarder(ctx, repo); err != nil {
+			log.Printf("webui: repo %q deleted but webhook cleanup failed: %v", name, err)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // UpdateRepoIdentity replaces the identity section — repoURL, human/bot

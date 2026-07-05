@@ -3,6 +3,7 @@ package tracker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ type fakeHooksAPI struct {
 	existing   []hook
 	created    *hook
 	patchedURL string
+	deletedID  int64
 }
 
 func (f *fakeHooksAPI) handler() http.Handler {
@@ -33,11 +35,20 @@ func (f *fakeHooksAPI) handler() http.Handler {
 		}
 	})
 	mux.HandleFunc("/repos/o/r/hooks/", func(w http.ResponseWriter, r *http.Request) {
-		var h hook
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &h)
-		f.patchedURL = h.Config.URL
-		_ = json.NewEncoder(w).Encode(h)
+		switch r.Method {
+		case http.MethodDelete:
+			// Parse the trailing ID out of /repos/o/r/hooks/<id>.
+			var id int64
+			_, _ = fmt.Sscanf(r.URL.Path, "/repos/o/r/hooks/%d", &id)
+			f.deletedID = id
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			var h hook
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &h)
+			f.patchedURL = h.Config.URL
+			_ = json.NewEncoder(w).Encode(h)
+		}
 	})
 	return mux
 }
@@ -79,5 +90,41 @@ func TestEnsureWebhookUpdatesWhenPresent(t *testing.T) {
 	}
 	if f.patchedURL != "https://hook.example/webhooks/loop" {
 		t.Fatalf("patched wrong hook: %q", f.patchedURL)
+	}
+}
+
+// TestRemoveWebhookDeletesMatchingHook pins that RemoveWebhook finds the hook
+// by delivery URL and issues a DELETE against the trailing /hooks/<id>.
+func TestRemoveWebhookDeletesMatchingHook(t *testing.T) {
+	f := &fakeHooksAPI{existing: []hook{{ID: 77}}}
+	f.existing[0].Config.URL = "https://hook.example/webhooks/loop"
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+
+	err := removeWebhookGitHubLike(context.Background(), srv.URL, "Bearer x", "o", "r",
+		"https://hook.example/webhooks/loop")
+	if err != nil {
+		t.Fatalf("removeWebhook: %v", err)
+	}
+	if f.deletedID != 77 {
+		t.Fatalf("deleted id = %d, want 77", f.deletedID)
+	}
+}
+
+// TestRemoveWebhookIdempotentWhenAbsent pins the idempotent case: no
+// matching delivery URL means nothing to do, and RemoveWebhook must NOT
+// return an error so the caller's decommission flow can log-and-continue.
+func TestRemoveWebhookIdempotentWhenAbsent(t *testing.T) {
+	f := &fakeHooksAPI{}
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+
+	err := removeWebhookGitHubLike(context.Background(), srv.URL, "Bearer x", "o", "r",
+		"https://hook.example/webhooks/loop")
+	if err != nil {
+		t.Fatalf("removeWebhook: %v", err)
+	}
+	if f.deletedID != 0 {
+		t.Fatalf("deletedID = %d, want 0 (no hook to remove)", f.deletedID)
 	}
 }
