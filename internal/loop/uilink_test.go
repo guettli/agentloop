@@ -2,8 +2,10 @@ package loop
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/config"
 )
@@ -60,6 +62,163 @@ func TestAppendRunLinks(t *testing.T) {
 	// No new run name → note returned unchanged.
 	if got := r.appendRunLinks("resuming.", prev, "", 7); got != "resuming." {
 		t.Errorf("empty currName must leave the note unchanged, got %q", got)
+	}
+}
+
+// TestEscalationUILinkFromRunDir covers the issue #703 contract on
+// escalation comments: when a per-issue run directory exists,
+// escalationUILink deep-links the failing run so the reader lands on the
+// per-run WebUI page (transcript, stderr tail, worker-pod log).
+func TestEscalationUILinkFromRunDir(t *testing.T) {
+	r := &Runner{
+		Repo:      &config.Repo{Name: "r"},
+		IssuesDir: filepath.Join(t.TempDir(), "issues"),
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	runDir, err := r.store(7).CreateRun(start)
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	got := r.escalationUILink(7)
+	wantPrefix := "[View detailed output in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/7/runs/"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Errorf("escalationUILink prefix mismatch: got %q, want prefix %q", got, wantPrefix)
+	}
+	if !strings.Contains(got, filepath.Base(runDir)+")") {
+		t.Errorf("escalationUILink should end with the run dir name %q: got %q",
+			filepath.Base(runDir), got)
+	}
+}
+
+// TestEscalationUILinkNoRunDir covers the fallback path (issue #703): when no
+// per-issue run directory exists (multi-label quarantine, automerge budget
+// exhaustion, ...), the escalation comment still gets a link into the WebUI —
+// the issue-level page.
+func TestEscalationUILinkNoRunDir(t *testing.T) {
+	r := &Runner{
+		Repo:      &config.Repo{Name: "r"},
+		IssuesDir: filepath.Join(t.TempDir(), "issues"),
+	}
+	got := r.escalationUILink(7)
+	want := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/7)"
+	if got != want {
+		t.Errorf("escalationUILink fallback = %q, want %q", got, want)
+	}
+}
+
+// TestWithEscalationUILinkAppendsWhenAbsent asserts the wrapper adds a WebUI
+// link to a bare note (issue #703 — the reported case where the fail() comment
+// carried no link at all).
+func TestWithEscalationUILinkAppendsWhenAbsent(t *testing.T) {
+	r := &Runner{
+		Repo:      &config.Repo{Name: "r"},
+		IssuesDir: filepath.Join(t.TempDir(), "issues"),
+	}
+	got := r.withEscalationUILink("agentloop: something broke.", 7)
+	if !strings.Contains(got, "agentloop: something broke.") {
+		t.Errorf("original note text should be preserved, got %q", got)
+	}
+	if !strings.Contains(got, "https://agentloop.thomas-guettler.de/issues/r/7") {
+		t.Errorf("expected a WebUI link into issue 7, got %q", got)
+	}
+}
+
+// TestWithEscalationUILinkIdempotent asserts the wrapper is a no-op when the
+// note already contains a link into the same issue's WebUI. This covers the
+// callers that already ran appendRunLinks on the note (e.g. resume/retry
+// paths that later escalate) and prevents duplicate links from stacking up.
+func TestWithEscalationUILinkIdempotent(t *testing.T) {
+	r := &Runner{
+		Repo:      &config.Repo{Name: "r"},
+		IssuesDir: filepath.Join(t.TempDir(), "issues"),
+	}
+	pre := r.appendRunLinks("agentloop: failed.", "",
+		"run-20260101T000000.000000000Z", 7)
+	got := r.withEscalationUILink(pre, 7)
+	if got != pre {
+		t.Errorf("note already carrying a WebUI link must be unchanged; got %q, want %q", got, pre)
+	}
+	// Also unchanged when the note carries an issue-level link (the plain
+	// [Open in AgentLoop UI] form, e.g. from a caller that wrapped its own
+	// note manually).
+	preIssue := "agentloop: failed.\n\n" + renderUILinkSection("r", 7)
+	if got := r.withEscalationUILink(preIssue, 7); got != preIssue {
+		t.Errorf("issue-level link should also be honoured as idempotent; got %q, want %q", got, preIssue)
+	}
+}
+
+// TestQuarantineOnePostsUILink asserts the end-to-end guarantee from issue
+// #703 on a bare-note escalation path: quarantineOne (the multi-label case)
+// used to post a comment with NO link to the WebUI, so an operator had to
+// hunt for the detailed output manually. After the fix, every fail() comment
+// carries a WebUI link — issue-level in this case because no run has been
+// created yet.
+func TestQuarantineOnePostsUILink(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-done", "loop/code")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	issue := *f.issues[1]
+	if err := r.quarantineOne(context.Background(), issue); err != nil {
+		t.Fatalf("quarantineOne: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected 1 escalation comment; got %d: %v", len(f.comments[1]), f.comments[1])
+	}
+	body := f.comments[1][0]
+	wantLink := "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)"
+	if !strings.Contains(body, wantLink) {
+		t.Errorf("escalation comment must carry the WebUI link %q, got:\n%s", wantLink, body)
+	}
+	if !strings.Contains(body, restartFooter) {
+		t.Errorf("escalation comment must carry the restart footer, got:\n%s", body)
+	}
+	// Sanity: the multi-label reason must still be present.
+	if !strings.Contains(body, "multiple loop/* labels") {
+		t.Errorf("original quarantine reason should be preserved, got:\n%s", body)
+	}
+	// Link must sit above the restart footer so the reader sees the
+	// diagnostic pointer before the how-to-retry line.
+	if strings.Index(body, wantLink) >= strings.Index(body, restartFooter) {
+		t.Errorf("WebUI link must appear before the restart footer, got:\n%s", body)
+	}
+}
+
+// TestFailNoDoubleLinkWhenNotePreDecorated asserts idempotency on the fail()
+// side (issue #703): a note that already carries an appendRunLinks-style
+// per-run link must NOT get a second WebUI link stacked on top of it. This
+// covers the retryOrFail / handleInfraFailure / handleTimeout paths that
+// still add run-links themselves for the non-escalation branches — if that
+// pre-decorated note is later reused verbatim on an escalation, we still
+// only want one link.
+func TestFailNoDoubleLinkWhenNotePreDecorated(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	r.stats = newTickStats()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	runDir, err := r.store(1).CreateRun(start)
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	preDecorated := r.appendRunLinks("agentloop: failed.", "",
+		filepath.Base(runDir), 1)
+
+	issue := *f.issues[1]
+	if err := r.fail(context.Background(), issue, preDecorated); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected 1 escalation comment; got %d", len(f.comments[1]))
+	}
+	body := f.comments[1][0]
+	// Exactly one WebUI link into this issue (the caller-supplied
+	// "[new run](.../runs/...)") must appear — no extra
+	// "View detailed output" line stacked on top.
+	if count := strings.Count(body, "https://agentloop.thomas-guettler.de/issues/r/1"); count != 1 {
+		t.Errorf("expected exactly one WebUI link, got %d in:\n%s", count, body)
 	}
 }
 

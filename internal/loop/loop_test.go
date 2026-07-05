@@ -1457,8 +1457,10 @@ func TestRunCrashedAtRestartCap(t *testing.T) {
 	// The escalation comment must deep-link the failing run so a reader can
 	// open the per-run Web UI page to see the worker Pod log / Events —
 	// otherwise the "check the worker Pod / dispatch logs" direction has no
-	// destination (issue #671).
-	if !strings.Contains(f.comments[1][0], "[new run](") {
+	// destination (issue #671). fail() now emits this link with its own
+	// "View detailed output in AgentLoop UI" wording (issue #703).
+	if !strings.Contains(f.comments[1][0], "[View detailed output in AgentLoop UI](") ||
+		!strings.Contains(f.comments[1][0], "/runs/") {
 		t.Errorf("restart-cap comment missing per-run UI link, got %q", f.comments[1][0])
 	}
 }
