@@ -12,24 +12,29 @@ import (
 	"github.com/guettli/agentloop/internal/loop"
 )
 
-// newInitCmd implements: agentloop init [--loop-dir dir] [--loop-data dir] <repo-url>
+// newInitCmd implements: agentloop init [--out dir] [--loop-data dir] <repo-url>
+//
+// Scaffolds a loops/<repo>/ directory on disk (config.yaml, acpx-config,
+// prompts/) that an operator loads into the config DB via
+// `agentloop config import <dir>`. The daemon itself never reads --out at
+// runtime any more (issue #687: the config DB is the sole source of truth).
 func newInitCmd() *cobra.Command {
-	var loopDir, dataDir string
+	var outDir, dataDir string
 	cmd := &cobra.Command{
 		Use:           "init <repo-url>",
-		Short:         "Scaffold a new loop directory for a repository",
+		Short:         "Scaffold a loop directory ready for `agentloop config import`",
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			resolvedData, err := resolveDataDir(dataDir)
 			if err != nil {
 				return err
 			}
-			return initLoop(loopDir, resolvedData, args[0])
+			return initLoop(outDir, resolvedData, args[0])
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "config directory to create")
+	cmd.Flags().StringVar(&outDir, "out", "loop", "directory to scaffold the loop into")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
 	return cmd
 }

@@ -4,11 +4,8 @@ import (
 	"bytes"
 	"context"
 	"log"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 )
@@ -39,70 +36,6 @@ func TestLogStartupBuildInfoEmitsOneLine(t *testing.T) {
 	}
 }
 
-// TestWaitForLoopDirPopulatedReturnsImmediatelyWhenConfigPresent covers the
-// hot path: git-sync finished before the daemon got here, so the helper must
-// not block at all.
-func TestWaitForLoopDirPopulatedReturnsImmediatelyWhenConfigPresent(t *testing.T) {
-	loopDir := t.TempDir()
-	loopName := filepath.Join(loopDir, "demo")
-	if err := os.MkdirAll(loopName, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(loopName, "config.yaml"), []byte("name: demo\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	start := time.Now()
-	if !waitForLoopDirPopulated(context.Background(), loopDir, 5*time.Second) {
-		t.Fatal("expected true when a loop config is already present")
-	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("waitForLoopDirPopulated should return immediately, took %s", elapsed)
-	}
-}
-
-// TestWaitForLoopDirPopulatedWaitsForLateConfig simulates the git-sync race:
-// the loop dir is empty when the daemon starts polling and a config.yaml
-// appears mid-wait.
-func TestWaitForLoopDirPopulatedWaitsForLateConfig(t *testing.T) {
-	loopDir := t.TempDir()
-	loopName := filepath.Join(loopDir, "demo")
-	if err := os.MkdirAll(loopName, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		_ = os.WriteFile(filepath.Join(loopName, "config.yaml"), []byte("name: demo\n"), 0o644)
-	}()
-
-	start := time.Now()
-	if !waitForLoopDirPopulated(context.Background(), loopDir, 10*time.Second) {
-		t.Fatal("expected true once the config.yaml is written")
-	}
-	elapsed := time.Since(start)
-	if elapsed < time.Second {
-		t.Fatalf("returned before the config appeared (%s)", elapsed)
-	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("took too long after the config appeared (%s)", elapsed)
-	}
-}
-
-// TestWaitForLoopDirPopulatedTimesOut asserts the bounded fallback: an empty
-// loop dir must not block the daemon indefinitely.
-func TestWaitForLoopDirPopulatedTimesOut(t *testing.T) {
-	loopDir := t.TempDir()
-
-	start := time.Now()
-	if waitForLoopDirPopulated(context.Background(), loopDir, 800*time.Millisecond) {
-		t.Fatal("expected false when no config appears within the timeout")
-	}
-	if elapsed := time.Since(start); elapsed < 700*time.Millisecond {
-		t.Fatalf("returned before the timeout elapsed (%s)", elapsed)
-	}
-}
-
 // TestOpenOTelStoreRequiresDSN pins the env-var behaviour for the CI viewer
 // backend. Issue #646 removed the "empty DSN silently disables the viewer"
 // fallback: agentloop now depends on the otelhouse ClickHouse infra, so an
@@ -119,24 +52,5 @@ func TestOpenOTelStoreRequiresDSN(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "CLICKHOUSE_DSN") {
 		t.Errorf("error message should mention CLICKHOUSE_DSN, got %q", err.Error())
-	}
-}
-
-// TestWaitForLoopDirPopulatedHonorsContext makes sure a cancelled context
-// short-circuits the wait, so shutdown during the first-tick race is clean.
-func TestWaitForLoopDirPopulatedHonorsContext(t *testing.T) {
-	loopDir := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		cancel()
-	}()
-
-	start := time.Now()
-	if waitForLoopDirPopulated(ctx, loopDir, time.Minute) {
-		t.Fatal("expected false when the context is cancelled before a config appears")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("context cancellation did not unblock the wait (%s)", elapsed)
 	}
 }

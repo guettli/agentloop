@@ -141,8 +141,7 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 
 	// Install the forge webhook once per loop, here rather than at daemon start:
 	// this runs on the first tick that actually finds the loop config, so it
-	// can't race git-sync populating the loop dir (the bug that left hooks
-	// uninstalled at boot). EnsureWebhook is idempotent.
+	// runs after the config DB has been read. EnsureWebhook is idempotent.
 	r.installWebhookOnce(ctx, lm, l)
 
 	// Kick off the one-off "who am I?" fetch for the loop's PAT so the

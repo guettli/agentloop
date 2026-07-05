@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"net"
@@ -42,15 +43,15 @@ const webuiStoreDirName = "webui"
 // newServeCmd implements: agentloop serve [flags]
 //
 // The server is read-only: it never moves labels, never spawns agents. It
-// reflects what is on disk so the operator can see what the scheduler is
-// doing.
+// reflects the state recorded in the config DB and loop-data/ so the
+// operator can see what the scheduler is doing.
 func newServeCmd() *cobra.Command {
 	var (
-		loopDir, dataDir string
-		configDB         string
-		addr             string
-		rpID, rpName     string
-		origins          string
+		dataDir      string
+		configDB     string
+		addr         string
+		rpID, rpName string
+		origins      string
 	)
 	cmd := &cobra.Command{
 		Use:           "serve",
@@ -59,7 +60,11 @@ func newServeCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			dbPath, err := resolveConfigDBPath(configDB)
+			if err != nil {
+				return err
+			}
+			resolvedData, err := resolveDataDir(dataDir)
 			if err != nil {
 				return err
 			}
@@ -80,17 +85,15 @@ func newServeCmd() *cobra.Command {
 			}
 			defer func() { _ = otelStore.Close() }()
 
-			// v2 config-in-DB edit surface (issue #684): mirror the daemon by
-			// opening --config-db when set so the read-only Web UI can also
-			// serve the /api/v1/repos edit endpoints from a developer laptop.
-			var repoStore *configdb.Store
-			if configDB != "" {
-				repoStore, err = configdb.Open(configDB)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = repoStore.Close() }()
+			// v2 config-in-DB (issue #687): the config DB is the sole source
+			// of truth. `serve` opens it read/write so the /api/v1/repos edit
+			// endpoints work on a developer laptop the same way they do
+			// inside the cluster.
+			repoStore, err := configdb.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("serve: open --config-db %q: %w", dbPath, err)
 			}
+			defer func() { _ = repoStore.Close() }()
 
 			// `serve` does not run any ticks, so the registry stays empty —
 			// but wiring it lets /metrics still serve build_info and a
@@ -100,7 +103,7 @@ func newServeCmd() *cobra.Command {
 				RPID:          rpID,
 				RPDisplayName: rpName,
 				Origins:       originList,
-				Data:          webui.NewData(loopDir, resolvedData),
+				Data:          webui.NewData(repoStore, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				Metrics:       metrics.NewRegistry(),
 				OTelStore:     otelStore,
@@ -120,9 +123,8 @@ func newServeCmd() *cobra.Command {
 			return runWebUI(cmd.Context(), ln, s)
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; when set, /api/v1/repos serves editable repo config")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "TCP address to listen on")
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")

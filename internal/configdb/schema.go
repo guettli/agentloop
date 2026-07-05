@@ -14,14 +14,14 @@ import (
 // transaction at Open time. This mirrors internal/forgemirror's migration
 // layout so the two stores stay operationally identical.
 //
-//go:embed schema_v1.sql
+//go:embed schema_v1.sql schema_v2.sql
 var schemaFS embed.FS
 
 // currentSchemaVersion is the schema version this binary expects. A database
 // file whose recorded version is higher than this is a fatal error: the
 // binary is older than the file and must not run migrations it does not
 // understand (no downgrades).
-const currentSchemaVersion = 1
+const currentSchemaVersion = 2
 
 // migrate brings db up to currentSchemaVersion. It reads the stored version
 // from schema_migration (treating a missing table as version 0), then

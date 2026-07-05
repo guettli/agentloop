@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
 )
@@ -23,9 +25,9 @@ import (
 // inspector with no other coupling to the loop runner.
 const metaSuffix = ".meta"
 
-// newStatusCmd implements: agentloop status [--loop-dir dir] [--loop-data dir]
+// newStatusCmd implements: agentloop status [--config-db path] [--loop-data dir]
 func newStatusCmd() *cobra.Command {
-	var loopDir, dataDir string
+	var configDB, dataDir string
 	cmd := &cobra.Command{
 		Use:           "status",
 		Short:         "Report on-disk state of every loop (read-only)",
@@ -33,14 +35,18 @@ func newStatusCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			dbPath, err := resolveConfigDBPath(configDB)
 			if err != nil {
 				return err
 			}
-			return printStatus(os.Stdout, loopDir, resolvedData, time.Now())
+			resolvedData, err := resolveDataDir(dataDir)
+			if err != nil {
+				return err
+			}
+			return printStatus(cmd.Context(), os.Stdout, dbPath, resolvedData, time.Now())
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	return cmd
 }
@@ -53,33 +59,36 @@ func runStatus(args []string) error {
 	return cmd.Execute()
 }
 
-// printStatus walks every loop/*/config.yaml and reports the on-disk state of
-// its per-issue meta directories. It does not contact the tracker, so it works
-// offline and never modifies anything.
-func printStatus(w io.Writer, loopDir, dataDir string, now time.Time) error {
-	configs, err := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
+// printStatus enumerates every repo held in the v2 config DB and reports the
+// on-disk state of its per-issue meta directories. It does not contact the
+// tracker, so it works offline and never modifies anything.
+func printStatus(ctx context.Context, w io.Writer, dbPath, dataDir string, now time.Time) error {
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+	repos, err := store.LoadAll(ctx)
 	if err != nil {
 		return err
 	}
 	sw := &statusWriter{w: w}
-	if len(configs) == 0 {
-		sw.printf("no loops found in %s\n", loopDir)
+	if len(repos) == 0 {
+		sw.printf("no repos in config-db %s\n", dbPath)
 		return sw.err
 	}
-	sort.Strings(configs)
 
 	// The global lock is a single file under loop-data/, not per-loop, so it is
 	// reported once at the top.
 	printGlobalLock(sw, filepath.Join(dataDir, globalLockFile))
 
-	for i, cfgPath := range configs {
+	for i, repo := range repos {
 		if i > 0 {
 			sw.printf("\n")
 		}
-		name := filepath.Base(filepath.Dir(cfgPath))
-		sw.printf("Loop: %s\n", name)
-		printLoopCooldown(sw, filepath.Join(dataDir, name, "cooldown.json"), now)
-		printLoopStatus(sw, filepath.Join(dataDir, name, "issues"), now)
+		sw.printf("Loop: %s\n", repo.Name)
+		printLoopCooldown(sw, filepath.Join(dataDir, repo.Name, "cooldown.json"), now)
+		printLoopStatus(sw, filepath.Join(dataDir, repo.Name, "issues"), now)
 	}
 	return sw.err
 }

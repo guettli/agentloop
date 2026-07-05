@@ -2,9 +2,15 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 )
+
+// AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML file.
+// Kept as a package constant so LoadRepo, the exporter and the daemon agree
+// without importing internal/agent (which would create a cycle).
+const AcpxConfigFilename = "acpx-config"
 
 // Repo is one loops/REPO-NAME directory: its config.yaml plus every prompt.
 type Repo struct {
@@ -24,6 +30,13 @@ type Repo struct {
 	// Builtin records, by prompt Name, whether the prompt body came from the
 	// embedded defaults (true) rather than a user file in prompts/ (false).
 	Builtin map[string]bool
+
+	// AcpxConfigYAML is the raw acpx-config YAML text loaded from
+	// <Dir>/acpx-config (or persisted in the config DB). The daemon parses it
+	// with internal/agent.ParseConfig before dispatching each run. Empty means
+	// the file was absent at load time — a v2 daemon (issue #687) treats that
+	// as an operator error since the config DB is the sole source of truth.
+	AcpxConfigYAML string
 }
 
 // LoadRepo loads and validates one loops/REPO-NAME directory: config.yaml and
@@ -75,6 +88,16 @@ func LoadRepo(dir string) (*Repo, error) {
 		Prompts: prompts,
 		Builtin: builtin,
 	}
+	// acpx-config lives next to config.yaml. It is optional on disk (an
+	// operator scaffolding a fresh loop directory writes it later) but the
+	// v2 daemon requires it in the DB before dispatching a run. The loader
+	// returns the raw bytes so the configdb round-trip persists and
+	// rehydrates it verbatim (issue #687).
+	acpxBytes, err := os.ReadFile(filepath.Join(dir, AcpxConfigFilename))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, AcpxConfigFilename), err)
+	}
+	repo.AcpxConfigYAML = string(acpxBytes)
 	if err := repo.validate(); err != nil {
 		return nil, fmt.Errorf("invalid repo %s: %w", dir, err)
 	}

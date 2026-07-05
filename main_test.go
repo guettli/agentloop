@@ -13,49 +13,24 @@ func TestDefaultDataDir(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	cases := []struct {
-		name       string
-		xdg        string
-		loopDir    string
-		want       string
-		wantErrSub string
+		name string
+		xdg  string
+		want string
 	}{
 		{
-			name:    "xdg unset, loop under HOME",
-			loopDir: filepath.Join(home, "foo", "loop"),
-			want:    filepath.Join(home, ".cache", "agentloop", "foo"),
+			name: "xdg unset falls back to $HOME/.cache",
+			want: filepath.Join(home, ".cache", "agentloop", "default"),
 		},
 		{
-			name:    "xdg set",
-			xdg:     "/var/cache",
-			loopDir: filepath.Join(home, "foo", "loop"),
-			want:    filepath.Join("/var/cache", "agentloop", "foo"),
-		},
-		{
-			name:    "nested parent becomes underscore-joined name",
-			loopDir: filepath.Join(home, "a", "b", "c", "loop"),
-			want:    filepath.Join(home, ".cache", "agentloop", "a_b_c"),
-		},
-		{
-			name:       "loop dir outside HOME errors",
-			loopDir:    "/etc/agentloop/loop",
-			wantErrSub: "not under $HOME",
-		},
-		{
-			name:       "loop dir directly in HOME errors",
-			loopDir:    filepath.Join(home, "loop"),
-			wantErrSub: "sits directly in $HOME",
+			name: "xdg set steers the base directory",
+			xdg:  "/var/cache",
+			want: filepath.Join("/var/cache", "agentloop", "default"),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_CACHE_HOME", tc.xdg)
-			got, err := defaultDataDir(tc.loopDir)
-			if tc.wantErrSub != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
-					t.Fatalf("got err=%v, want substring %q", err, tc.wantErrSub)
-				}
-				return
-			}
+			got, err := defaultDataDir()
 			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
@@ -67,7 +42,7 @@ func TestDefaultDataDir(t *testing.T) {
 }
 
 func TestResolveDataDirPassesExplicitThrough(t *testing.T) {
-	got, err := resolveDataDir("/anywhere/loop", "/explicit/data")
+	got, err := resolveDataDir("/explicit/data")
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}

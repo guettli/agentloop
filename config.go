@@ -44,6 +44,7 @@ func newConfigCmd() *cobra.Command {
 		newConfigImportCmd(),
 		newConfigListCmd(),
 		newConfigShowCmd(),
+		newConfigExportCmd(),
 	)
 	return cmd
 }
@@ -89,6 +90,32 @@ func newConfigListCmd() *cobra.Command {
 				return err
 			}
 			return configList(cmd.Context(), cmd.OutOrStdout(), path)
+		},
+	}
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the config SQLite database; default: "+configDBFlagHelp)
+	return cmd
+}
+
+// newConfigExportCmd implements: agentloop config export <dir> [--config-db path]
+//
+// The v2 escape hatch (issue #687 §8.4): after the file loader and the
+// git-sync sidecar go away, `export` reconstitutes the old loops/*/ layout
+// (config.yaml, acpx-config, prompts/*.md for user-authored prompts) so an
+// operator can back the DB up, diff it against git, or seed a fresh Pod.
+func newConfigExportCmd() *cobra.Command {
+	var configDB string
+	cmd := &cobra.Command{
+		Use:           "export <dir>",
+		Short:         "Export every repo from the config database as a loop/*/ tree",
+		Args:          cobra.ExactArgs(1),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			path, err := resolveConfigDBPath(configDB)
+			if err != nil {
+				return err
+			}
+			return configExport(cmd.Context(), cmd.OutOrStdout(), args[0], path)
 		},
 	}
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the config SQLite database; default: "+configDBFlagHelp)
@@ -204,6 +231,72 @@ func configList(ctx context.Context, out io.Writer, dbPath string) error {
 	for _, r := range repos {
 		_, _ = fmt.Fprintf(out, "%s\t%s\n", r.Name, r.Config.RepoURL)
 	}
+	return nil
+}
+
+// configExport writes every repo in the store at dbPath into dir, re-creating
+// the loops/*/ layout the file loader used to accept: config.yaml, acpx-config
+// and prompts/*.md (user-authored prompts only — the built-ins are re-seeded
+// by DefaultPrompts on a subsequent re-import, so writing them out would just
+// duplicate the embedded copy). Refuses to write into an existing repo
+// subdirectory so a rerun does not silently clobber an operator edit; the
+// operator is expected to point export at a fresh directory.
+func configExport(ctx context.Context, out io.Writer, dir, dbPath string) error {
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+
+	repos, err := store.LoadAll(ctx)
+	if err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		return fmt.Errorf("no repos in %s", dbPath)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create export dir %s: %w", dir, err)
+	}
+	for _, repo := range repos {
+		repoDir := filepath.Join(dir, repo.Name)
+		if _, err := os.Stat(repoDir); err == nil {
+			return fmt.Errorf("refusing to overwrite %s (delete it or pick a fresh --dir)", repoDir)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat %s: %w", repoDir, err)
+		}
+		if err := os.MkdirAll(filepath.Join(repoDir, "prompts"), 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", repoDir, err)
+		}
+		cfgBytes, err := repo.Config.Marshal()
+		if err != nil {
+			return fmt.Errorf("marshal %s config: %w", repo.Name, err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "config.yaml"), cfgBytes, 0o644); err != nil {
+			return fmt.Errorf("write %s config.yaml: %w", repo.Name, err)
+		}
+		if repo.AcpxConfigYAML != "" {
+			if err := os.WriteFile(filepath.Join(repoDir, config.AcpxConfigFilename), []byte(repo.AcpxConfigYAML), 0o644); err != nil {
+				return fmt.Errorf("write %s acpx-config: %w", repo.Name, err)
+			}
+		}
+		userPrompts := 0
+		for _, p := range repo.Prompts {
+			if repo.Builtin[p.Name] {
+				continue
+			}
+			data, err := p.Marshal()
+			if err != nil {
+				return fmt.Errorf("marshal %s prompt %q: %w", repo.Name, p.Name, err)
+			}
+			if err := os.WriteFile(filepath.Join(repoDir, "prompts", p.Name+".md"), data, 0o644); err != nil {
+				return fmt.Errorf("write %s prompt %q: %w", repo.Name, p.Name, err)
+			}
+			userPrompts++
+		}
+		_, _ = fmt.Fprintf(out, "exported %s (%d user prompt(s))\n", repo.Name, userPrompts)
+	}
+	_, _ = fmt.Fprintf(out, "wrote %d repo(s) to %s\n", len(repos), dir)
 	return nil
 }
 

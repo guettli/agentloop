@@ -1,9 +1,9 @@
 // Command agentloop runs agents on issues inside a Kubernetes cluster.
 //
 // agentloop is invoked as a long-lived process (`daemon` or `scheduler`
-// subcommands) running inside a Pod. Configuration lives in the git-tracked
-// loop/ directory; runtime state (clones and per-issue metadata) lives in
-// loop-data/.
+// subcommands) running inside a Pod. Configuration lives in the config
+// database (SQLite; see internal/configdb and issue #661); runtime state
+// (clones and per-issue metadata) lives in loop-data/.
 package main
 
 import (
@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -24,7 +23,7 @@ import (
 
 // dataDirFlagHelp is the trailing default-clause shown in --loop-data flag help.
 // Kept short so flag usage lines stay readable.
-const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/<name> (name derived from the loop dir's parent)"
+const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/default"
 
 // globalLockFile is the basename of the historical single-tick lockfile
 // under loop-data/. The K8s deployment uses a Lease for cross-replica
@@ -131,43 +130,27 @@ func helperCmd() string {
 }
 
 // resolveDataDir returns the runtime data dir to use. An explicit dataDir is
-// returned as-is; an empty dataDir is derived from loopDir via defaultDataDir.
-func resolveDataDir(loopDir, dataDir string) (string, error) {
+// returned as-is; an empty dataDir falls back to the XDG cache default.
+func resolveDataDir(dataDir string) (string, error) {
 	if dataDir != "" {
 		return dataDir, nil
 	}
-	return defaultDataDir(loopDir)
+	return defaultDataDir()
 }
 
-// defaultDataDir derives the runtime data directory from loopDir following the
-// XDG cache convention. The result is "$XDG_CACHE_HOME/agentloop/<name>"
-// (falling back to "$HOME/.cache/agentloop/<name>" when XDG_CACHE_HOME is
-// unset), where <name> is the absolute parent directory of loopDir with the
-// $HOME prefix stripped and remaining slashes replaced by underscores.
-//
-// Example: loopDir="/home/u/foo/loop" → "/home/u/.cache/agentloop/foo".
-func defaultDataDir(loopDir string) (string, error) {
+// defaultDataDir returns "$XDG_CACHE_HOME/agentloop/default" (falling back to
+// "$HOME/.cache/agentloop/default" when XDG_CACHE_HOME is unset). Previously
+// the name was derived from the loop dir's parent; with the v2 config-in-DB
+// cutover (issue #687) there is no loop dir any more, and operators pass
+// --loop-data explicitly in every Kubernetes deployment.
+func defaultDataDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve $HOME: %w", err)
 	}
-	abs, err := filepath.Abs(loopDir)
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute loop dir: %w", err)
-	}
-	parent := filepath.Dir(abs)
-	sep := string(filepath.Separator)
-	if parent == home {
-		return "", fmt.Errorf("cannot derive data dir: loop dir %q sits directly in $HOME; pass --loop-data explicitly", loopDir)
-	}
-	prefix := home + sep
-	if !strings.HasPrefix(parent, prefix) {
-		return "", fmt.Errorf("cannot derive data dir: loop dir %q is not under $HOME (%q); pass --loop-data explicitly", loopDir, home)
-	}
-	name := strings.ReplaceAll(parent[len(prefix):], sep, "_")
 	cache := os.Getenv("XDG_CACHE_HOME")
 	if cache == "" {
 		cache = filepath.Join(home, ".cache")
 	}
-	return filepath.Join(cache, "agentloop", name), nil
+	return filepath.Join(cache, "agentloop", "default"), nil
 }

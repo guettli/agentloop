@@ -1,11 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
 
-	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/redact"
 )
 
@@ -28,7 +29,7 @@ func newWebhookCmd() *cobra.Command {
 }
 
 func newWebhookInfoCmd() *cobra.Command {
-	var loopDir, baseURL string
+	var configDB, baseURL string
 	cmd := &cobra.Command{
 		Use:           "info <loop>",
 		Short:         "Print the URL, secret and event list to register in the forge UI",
@@ -37,15 +38,27 @@ func newWebhookInfoCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			cfgPath := loopDir + "/" + name + "/config.yaml"
-			c, err := config.Load(cfgPath)
+			dbPath, err := resolveConfigDBPath(configDB)
 			if err != nil {
 				return err
 			}
+			store, err := configdb.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.Close() }()
+			repo, err := store.LoadOne(cmd.Context(), name)
+			if err != nil {
+				if errors.Is(err, configdb.ErrNotFound) {
+					return fmt.Errorf("no repo %q in %s", name, dbPath)
+				}
+				return err
+			}
+			c := repo.Config
 			secret := c.WebhookSecret
 			secretLine := secret
 			if secretLine == "" {
-				secretLine = "(unset — set webhookSecret or webhookSecretEnv in config.yaml before delivery)"
+				secretLine = "(unset — set the webhookSecret via the Web UI or `agentloop config` before delivery)"
 			}
 			out := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(out, "URL:          %s/webhooks/%s\n", baseURL, name)
@@ -63,7 +76,7 @@ func newWebhookInfoCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&baseURL, "base-url", "http://127.0.0.1:8080", "public base URL the daemon's Web UI is reachable at")
 	return cmd
 }

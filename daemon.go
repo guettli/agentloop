@@ -29,15 +29,15 @@ import (
 // per-issue agents as batch/v1.Jobs via internal/k8s.JobDispatcher.
 func newDaemonCmd() *cobra.Command {
 	var (
-		loopDir, dataDir string
-		configDB         string
-		addr             string
-		rpID, rpName     string
-		origins          string
-		interval         time.Duration
-		jobTemplate      string
-		workerBinary     string
-		webhookBaseURL   string
+		dataDir        string
+		configDB       string
+		addr           string
+		rpID, rpName   string
+		origins        string
+		interval       time.Duration
+		jobTemplate    string
+		workerBinary   string
+		webhookBaseURL string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -50,7 +50,11 @@ func newDaemonCmd() *cobra.Command {
 			if err := k8s.RequireInCluster(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			dbPath, err := resolveConfigDBPath(configDB)
+			if err != nil {
+				return err
+			}
+			resolvedData, err := resolveDataDir(dataDir)
 			if err != nil {
 				return err
 			}
@@ -195,25 +199,21 @@ func newDaemonCmd() *cobra.Command {
 				log.Printf("daemon: AGENTLOOP_TOKEN_ENC_KEY unset; forge-identity UI actions disabled")
 			}
 
+			// v2 config-in-DB (issue #687): the config DB is the sole source of
+			// truth for the daemon. Opened once and shared with the tick engine,
+			// the Web UI edit surface and the read-only Data helpers so every
+			// code path observes the same repo set.
+			repoStore, err := configdb.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("daemon: open --config-db %q: %w", dbPath, err)
+			}
+			defer func() { _ = repoStore.Close() }()
+
 			// The Web UI read path enriches each IssueView with the issue's
 			// current labels + body from the loop's forge mirror, so the SPA can
 			// show state-appropriate action buttons and render the plan body.
-			uiData := webui.NewData(loopDir, resolvedData)
+			uiData := webui.NewData(repoStore, resolvedData)
 			uiData.IssueMirror = mirrors.issueLabelsBody
-
-			// v2 config-in-DB edit surface (issue #684): if the daemon was
-			// pointed at a --config-db, hand the Web UI the same *configdb.Store
-			// the tick engine reads so an edit persists straight into the DB and
-			// is picked up on the next tick. Unset leaves /api/v1/repos returning
-			// 503 — the intended state for a daemon still on the v1 file loader.
-			var repoStore *configdb.Store
-			if configDB != "" {
-				repoStore, err = configdb.Open(configDB)
-				if err != nil {
-					return fmt.Errorf("daemon: open --config-db %q: %w", configDB, err)
-				}
-				defer func() { _ = repoStore.Close() }()
-			}
 
 			s, err := webui.New(webui.Config{
 				RPID:                 rpID,
@@ -258,22 +258,9 @@ func newDaemonCmd() *cobra.Command {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 
-			// The loop dir is populated asynchronously by the git-sync sidecar
-			// into a shared emptyDir, so on a fresh pod the very first tick can
-			// race the clone and find zero loops — leaving ColdSync and webhook
-			// auto-install to slip to the next periodic tick (#389). Bound the
-			// wait so a genuinely empty/misconfigured loop dir still proceeds;
-			// the periodic ticker recovers if git-sync is slower than expected.
-			// With --config-db set the leader reads its repo set from the DB
-			// (no git-sync sidecar in the v2 deployment) so the wait is
-			// meaningless and would just delay the first tick.
-			if configDB == "" {
-				if !waitForLoopDirPopulated(ctx, loopDir, firstTickLoopDirTimeout) {
-					log.Printf("daemon: loop dir %q still empty after %s; firing first tick anyway", loopDir, firstTickLoopDirTimeout)
-				}
-			}
-
-			// Trigger the first tick immediately
+			// Trigger the first tick immediately (the v2 config DB is opened
+			// synchronously above, so no need to wait for a git-sync sidecar
+			// to populate the loop dir before the first tick like v1 did).
 			tickChan <- struct{}{}
 
 			// Periodic tick scheduler
@@ -297,9 +284,8 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("daemon: %w", err)
 			}
 			schedOpts := schedulerOpts{
-				LoopDir:      loopDir,
 				DataDir:      resolvedData,
-				ConfigDB:     configDB,
+				ConfigDB:     repoStore,
 				JobTemplate:  jobTemplate,
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
@@ -333,9 +319,8 @@ func newDaemonCmd() *cobra.Command {
 			return runWebUI(ctx, ln, s)
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; when set and non-empty its repos are used instead of --loop-dir")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "TCP address to listen on")
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
@@ -354,17 +339,6 @@ func logStartupBuildInfo() {
 	log.Printf("agentloop daemon: build %s", buildinfo.Get().String())
 }
 
-// firstTickLoopDirTimeout bounds how long the daemon waits for git-sync to
-// populate the shared loop dir before the very first tick. Sized to comfortably
-// cover a cold-cache clone of a small config repo; if it elapses the daemon
-// ticks anyway and the periodic ticker keeps trying.
-const firstTickLoopDirTimeout = 60 * time.Second
-
-// firstTickLoopDirPollInterval is the gap between glob checks while waiting
-// for git-sync. Short enough that a healthy startup is unblocked within a
-// second of the clone completing.
-const firstTickLoopDirPollInterval = time.Second
-
 // openOTelStore returns the ClickHouse-backed Store. CLICKHOUSE_DSN is
 // mandatory: agentloop depends on the otelhouse ClickHouse infra and has no
 // fallback (issue #646), so an empty DSN or an unreachable ClickHouse is a
@@ -380,26 +354,4 @@ func openOTelStore(ctx context.Context, dsn string) (otelstore.Store, error) {
 	}
 	log.Printf("daemon: CI viewer reading OTel data from ClickHouse")
 	return store, nil
-}
-
-// waitForLoopDirPopulated polls loopDir until at least one loop config.yaml
-// appears or timeout elapses, honoring ctx. Returns true if a config was seen,
-// false on timeout or context cancellation. Used to keep the first daemon
-// tick from racing the git-sync sidecar's clone (#389).
-func waitForLoopDirPopulated(ctx context.Context, loopDir string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		matches, _ := filepath.Glob(filepath.Join(loopDir, "*", "config.yaml"))
-		if len(matches) > 0 {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(firstTickLoopDirPollInterval):
-		}
-	}
 }
