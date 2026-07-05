@@ -20,6 +20,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -112,17 +113,26 @@ type Config struct {
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
 // unknown fields are an error.
 func LoadConfig(path string) (*Config, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	c, err := ParseConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return c, nil
+}
 
-	dec := yaml.NewDecoder(f)
+// ParseConfig decodes the acpx-config YAML text and applies the same defaults
+// LoadConfig would. Used by the daemon to rehydrate the config from a text
+// column in the config DB (issue #687) without a temporary file.
+func ParseConfig(data []byte) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, err
 	}
 	if len(c.Agents) == 0 {
 		if c.Agent == "" {
