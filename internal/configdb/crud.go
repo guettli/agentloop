@@ -37,6 +37,16 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 	if err := r.Config.Validate(); err != nil {
 		return fmt.Errorf("configdb: UpsertRepo %q: %w", r.Name, err)
 	}
+	// Prompt-level rules (label prefixes, non-empty body, budget non-negativity,
+	// …) live on Prompt.Validate; Repo.Validate only covers cross-prompt
+	// invariants. Call it here so the store honours the same "validate before
+	// write" contract — otherwise a subsequent LoadOne would fail on rows the
+	// caller believes were persisted successfully.
+	for _, p := range r.Prompts {
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("configdb: UpsertRepo %q: prompt %q: %w", r.Name, p.Name, err)
+		}
+	}
 	if err := r.Validate(); err != nil {
 		return fmt.Errorf("configdb: UpsertRepo %q: %w", r.Name, err)
 	}

@@ -379,6 +379,81 @@ func TestEditSectionRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPromptEditRoundTrip is the prompt-shaped sibling of
+// TestEditSectionRoundTrip: the LoadOne → mutate one prompt → UpsertRepo →
+// LoadOne pattern the Web UI's /api/v1/repos/{name}/prompts handlers use
+// (issue #685). Mutating one prompt must not disturb the others, and the
+// prompt-level Prompt.Validate rules must trip inside UpsertRepo (not later
+// during LoadOne) so a malformed edit surfaces as a 400 at write time.
+func TestPromptEditRoundTrip(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	orig := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, orig); err != nil {
+		t.Fatalf("seed UpsertRepo: %v", err)
+	}
+
+	// Edit the "plan" prompt's body + one budget; the "code" prompt should
+	// survive the section rewrite untouched.
+	loaded, err := s.LoadOne(ctx, orig.Name)
+	if err != nil {
+		t.Fatalf("LoadOne pre-edit: %v", err)
+	}
+	for _, p := range loaded.Prompts {
+		if p.Name == "plan" {
+			p.Body = "# Plan\n\nEdited via the Web UI."
+			p.MaxRestarts = 9
+		}
+	}
+	if err := s.UpsertRepo(ctx, loaded); err != nil {
+		t.Fatalf("edit UpsertRepo: %v", err)
+	}
+
+	// Reload and confirm the "plan" body/budget changed but "code" did not.
+	got, err := s.LoadOne(ctx, orig.Name)
+	if err != nil {
+		t.Fatalf("LoadOne post-edit: %v", err)
+	}
+	sort.Slice(got.Prompts, func(i, j int) bool { return got.Prompts[i].Name < got.Prompts[j].Name })
+	sort.Slice(orig.Prompts, func(i, j int) bool { return orig.Prompts[i].Name < orig.Prompts[j].Name })
+	// orig.Prompts sorted: code (0), plan (1)
+	if got.Prompts[1].Name != "plan" {
+		t.Fatalf("Prompts[1].Name = %q, want plan", got.Prompts[1].Name)
+	}
+	if got.Prompts[1].Body != "# Plan\n\nEdited via the Web UI." {
+		t.Errorf("plan body = %q, want the edited value", got.Prompts[1].Body)
+	}
+	if got.Prompts[1].MaxRestarts != 9 {
+		t.Errorf("plan MaxRestarts = %d, want 9", got.Prompts[1].MaxRestarts)
+	}
+	if !reflect.DeepEqual(got.Prompts[0], orig.Prompts[0]) {
+		t.Errorf("code prompt drifted after editing plan:\nwant: %+v\ngot:  %+v", orig.Prompts[0], got.Prompts[0])
+	}
+}
+
+// TestUpsertRejectsInvalidPrompt guards the store's "validate before write"
+// contract for prompts too (not just Config / Repo). A bad prompt must be
+// rejected BEFORE the transaction is opened so a partially-written commit
+// cannot leave rows behind.
+func TestUpsertRejectsInvalidPrompt(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	bad := minimalRepo("bad-prompt")
+	bad.Prompts[0].Body = "" // Prompt.Validate rejects an empty body.
+	if err := s.UpsertRepo(ctx, bad); err == nil {
+		t.Fatal("UpsertRepo accepted an invalid prompt; want validation error")
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+		t.Fatalf("count repo: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repo table = %d rows after failed UpsertRepo, want 0", n)
+	}
+}
+
 // openStore is a tiny helper that opens a fresh store in a t.TempDir and
 // registers a Close on cleanup.
 func openStore(t *testing.T) *Store {
