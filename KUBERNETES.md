@@ -570,6 +570,82 @@ currently safe. Until that is wired, drop the default `--interval=1h` back down
 to `--interval=5m` on `scheduler` if you need the historical "tick every 5
 minutes" responsiveness in-cluster.
 
+The `--interval` tick is a **safety net**, not the primary trigger: when
+webhooks are wired, a labelled issue is picked up within seconds and the tick
+only backstops what emits no webhook (cooldown expiry, idle/stuck alert windows,
+watchdog/infra timeouts, missed deliveries, and CI states from forges that do
+not deliver check events). So a longer interval is safe for reactive work but
+adds up to one interval of latency to those time-based items — most visibly the
+stuck-loop alert, whose window is often shorter than an hour.
+
+### The webhook secret, end to end
+
+There are **two** places a webhook secret can be configured, and they are easy
+to confuse:
+
+1. **`AGENTLOOP_WEBHOOK_SECRET`** (daemon env, from the `agentloop-secrets`
+   Secret) — the **daemon-wide** secret. This is the one that normally matters.
+2. **`webhook_secret`** on a single loop (config DB `repo` column, or
+   `webhookSecret` / `webhookSecretEnv` in a `loop/*/config.yaml` before import)
+   — an **optional per-loop override**. It is empty for almost every loop, and
+   empty means "use the daemon-wide secret", **not** "webhooks off".
+
+On startup the daemon resolves, per loop:
+
+```
+signing/verification secret := per-loop webhook_secret  (if set)
+                             := AGENTLOOP_WEBHOOK_SECRET  (daemon-wide fallback)
+                             := <none> → deliveries are rejected 401 "no_secret"
+```
+
+When the resolved secret is non-empty **and** a public base URL is known
+(`--webhook-base-url`, defaulting to the first `--origins` entry), the daemon
+**auto-installs** the hook on each repo at `<base>/webhooks/<loop>`, signed with
+that secret (`mirrors.go` `installWebhookOnce` → `tracker.EnsureWebhook`,
+idempotent). If `AGENTLOOP_WEBHOOK_SECRET` is unset the daemon logs
+`webhook auto-install disabled (deliveries will 401)` and every loop falls back
+to the tick alone. Auto-install needs the elevated `*_ADMIN_TOKEN` (issue #313);
+a bot without `admin:repo_hook` fails install and the loop stays tick-only.
+
+Full path in the reference deployment:
+
+```
+AGENTLOOP_WEBHOOK_SECRET (operator secret store)
+  → Secret agentloop-secrets → Deployment envFrom
+  → daemon os.Getenv → cfg.DefaultWebhookSecret
+  → installWebhookOnce auto-installs the forge hook, signed with it
+  → handleWebhook verifies each delivery against it (per-loop override wins)
+```
+
+### Where configuration lives
+
+| Setting | Source of truth | Set via | Inspect with |
+| --- | --- | --- | --- |
+| repoURL, usernames, prompts, per-loop `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `loop/*/`) or the web UI | `agentloop config show <loop>` |
+| `AGENTLOOP_WEBHOOK_SECRET`, forge tokens, ClickHouse creds | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
+
+Configuration and credentials are deliberately separate stores: loop config
+migrated into the config DB (issue #329 lineage), but secrets stay in the
+Kubernetes Secret. An empty `webhook_secret` in the DB tells you nothing about
+whether webhooks work — that is decided by the daemon-wide secret plus a
+successful auto-install.
+
+### Is a loop's webhook actually wired?
+
+Do **not** read the config DB `webhook_secret` column to answer this — it is
+empty for healthy loops. Use, in order of reliability:
+
+- `mirrorRegistry.webhookStatusFor(loop)` → `(ok, reason)` — the authoritative
+  in-process wired state; `reason` explains a failure (`auto-install failed: …`,
+  `AGENTLOOP_WEBHOOK_SECRET unset on the daemon`, `no webhook-base-url …`). It is
+  what the UI should surface (issue #713).
+- Daemon logs: one `webhook installed for loop <name>: …` line per loop at
+  startup, or the `auto-install disabled` warning.
+- Metric `agentloop_webhook_received_total{loop,event}` on `/metrics` — proves
+  deliveries are actually arriving. A flat series while the repo has activity is
+  a silent delivery outage; a flat series on an idle repo is expected.
+
 ## Auto-deploy with keel
 
 A merge to `main` triggers CI to publish a new `:latest` digest to
