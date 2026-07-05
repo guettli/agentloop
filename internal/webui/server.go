@@ -13,6 +13,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeauth"
 	"github.com/guettli/agentloop/internal/metrics"
@@ -153,7 +154,22 @@ type Config struct {
 	// not pointed at a --config-db and on any daemon still running the v1
 	// file loader.
 	ConfigDB *configdb.Store
+
+	// RepoOnboarder, when non-nil, runs the "new repo" onboarding for a row
+	// freshly persisted by POST /api/v1/repos (issue #686): install the forge
+	// webhook via tracker.EnsureWebhook, ensure the loop/* labels exist, and
+	// verify bot write access. A non-nil error rolls back the just-persisted
+	// row so a failed attempt never leaves a half-configured repo in the
+	// store — the "no silent partial setup" clause from the issue.
+	// nil skips inline onboarding: the row is created and the daemon's next
+	// tick runs the same (idempotent) setup on its own. Tests inject a stub.
+	RepoOnboarder RepoOnboarder
 }
+
+// RepoOnboarder abstracts the daemon-side "new repo" onboarding sequence: install
+// the forge webhook, ensure the loop/* labels exist, and verify the bot has
+// write access. See Config.RepoOnboarder.
+type RepoOnboarder func(ctx context.Context, repo *config.Repo) error
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
 // the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
