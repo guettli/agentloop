@@ -6,12 +6,14 @@
     type RepoConfigView,
   } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
+  import AddRepo from "./AddRepo.svelte";
 
   let repos = $state<RepoConfigView[]>([]);
   let promptCounts = $state<Record<string, number>>({});
   let error = $state<string | null>(null);
   let unavailable = $state(false);
   let loading = $state(true);
+  let showAdd = $state(false);
 
   async function load() {
     loading = true;
@@ -50,7 +52,14 @@
 </script>
 
 <div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / repos</div>
-<h2>Repos</h2>
+<div class="row" style="justify-content:space-between;align-items:center">
+  <h2 style="margin:0">Repos</h2>
+  {#if !unavailable}
+    <button type="button" class="primary" onclick={() => (showAdd = true)}>
+      New repo
+    </button>
+  {/if}
+</div>
 
 {#if unavailable}
   <div class="card">
@@ -90,4 +99,14 @@
   {:else if !loading}
     <p class="muted">No repos configured.</p>
   {/if}
+{/if}
+
+{#if showAdd}
+  <AddRepo
+    oncancel={() => (showAdd = false)}
+    oncreated={(created) => {
+      showAdd = false;
+      navigate(links.repo(created.name));
+    }}
+  />
 {/if}
