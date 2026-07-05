@@ -276,6 +276,45 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/loops/{loop}/issues/{number}/pr-diff:
+    get:
+      operationId: getPRDiff
+      tags: [issues]
+      summary: Three-dot diff of an issue's PR, computed from the local clone-cache.
+      description: |
+        Returns the unified diff of the PR associated with the issue (code PR
+        preferred, falling back to plan PR). The diff is a three-dot diff —
+        `merge-base(base, head)..head` — matching GitHub's default. File
+        contents come from the shared per-repo clone-cache; the backend
+        fetches the base and head refs from the forge before diffing so a
+        stale cache does not silently return outdated content. Binary and
+        oversized files are returned with `binary` / `truncated` set and no
+        content, so the SPA can render a stub without downloading a large
+        blob. Added by issue #679.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "200":
+          description: PR diff payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PRDiff"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "501":
+          description: PR mirror not wired (read-only serve mode).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/v1/loops/{loop}/issues/{number}/runs:
     get:
       operationId: listIssueRuns
@@ -2322,6 +2361,114 @@ components:
           description: |
             The plan-block text as it currently appears in the issue body's
             `<!-- agentloop:<prompt> -->` managed section.
+
+    PRDiff:
+      type: object
+      description: |
+        Three-dot diff (`merge-base(base, head)..head`) of the PR
+        associated with an issue, computed from the shared per-repo
+        clone-cache. Each file carries both sides' text so the SPA can
+        render a mobile-friendly unified diff without a second round-trip.
+        Binary and oversized files are returned with `binary` /
+        `truncated` set and no content. Added by issue #679.
+      additionalProperties: false
+      required:
+        - number
+        - baseBranch
+        - headBranch
+        - baseSHA
+        - headSHA
+        - mergeBaseSHA
+        - htmlURL
+        - files
+      properties:
+        number:
+          type: integer
+          format: int32
+          description: PR number (as recorded in per-issue meta).
+        baseBranch:
+          type: string
+          description: PR base branch name (unqualified).
+        headBranch:
+          type: string
+          description: PR head branch name (unqualified).
+        baseSHA:
+          type: string
+          description: Resolved commit SHA of `origin/<baseBranch>`.
+        headSHA:
+          type: string
+          description: Resolved commit SHA of `origin/<headBranch>`.
+        mergeBaseSHA:
+          type: string
+          description: |
+            `git merge-base baseSHA headSHA`. Equal to baseSHA when the
+            two branches share no ancestor, in which case the diff falls
+            back to two-dot semantics.
+        htmlURL:
+          type: string
+          description: Forge HTML URL for the PR.
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/PRDiffFile"
+
+    PRDiffFile:
+      type: object
+      description: |
+        One file's change in a [PRDiff]. `oldText` and `newText` carry
+        the raw contents of each side; both are empty for binary or
+        oversized files (see `binary` / `truncated`).
+      additionalProperties: false
+      required:
+        - path
+        - oldPath
+        - status
+        - additions
+        - deletions
+        - binary
+        - truncated
+        - oldText
+        - newText
+      properties:
+        path:
+          type: string
+          description: File path on the head side.
+        oldPath:
+          type: string
+          description: |
+            File path on the base side when the entry is a rename or
+            copy. Empty otherwise (the base-side path equals `path`).
+        status:
+          type: string
+          description: |
+            Single-letter git diff status: A(dded), M(odified),
+            D(eleted), R(enamed), C(opied), T(ype change).
+        additions:
+          type: integer
+          format: int32
+          description: Added line count (numstat); 0 for binary/truncated.
+        deletions:
+          type: integer
+          format: int32
+          description: Deleted line count (numstat); 0 for binary/truncated.
+        binary:
+          type: boolean
+          description: True when git reports the change as binary.
+        truncated:
+          type: boolean
+          description: |
+            True when either side exceeds the server-side content cap
+            and content was elided.
+        oldText:
+          type: string
+          description: |
+            Raw file content on the base side (empty for A/D and for
+            binary/truncated files).
+        newText:
+          type: string
+          description: |
+            Raw file content on the head side (empty for D and for
+            binary/truncated files).
 
     TimelineSegment:
       type: object

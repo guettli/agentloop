@@ -156,6 +156,9 @@
     {#if iv.planPRURL}<a href={iv.planPRURL} target="_blank" rel="noreferrer">Plan PR #{iv.planPRNumber} ↗</a>{/if}
     {#if iv.codePRURL}<a href={iv.codePRURL} target="_blank" rel="noreferrer">Code PR #{iv.codePRNumber} ↗</a>{/if}
     <a href={links.planDiff(loop, number)}>Plan diff</a>
+    {#if iv.codePRNumber || iv.planPRNumber}
+      <a href={links.prDiff(loop, number)}>PR diff</a>
+    {/if}
   </div>
 
   {#if !forgeConnected()}

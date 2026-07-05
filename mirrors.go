@@ -17,6 +17,7 @@ import (
 	"github.com/guettli/agentloop/internal/redact"
 	"github.com/guettli/agentloop/internal/tracker"
 	"github.com/guettli/agentloop/internal/webhook"
+	"github.com/guettli/agentloop/internal/webui"
 )
 
 // forgeMetrics adapts the shared metrics.Registry to forgemirror.Metrics so the
@@ -372,6 +373,28 @@ func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []stri
 		return nil, "", "", false
 	}
 	return row.Labels, row.Body, row.Title, true
+}
+
+// prForIssue returns the mirrored PR row for a given PR number, for the Web
+// UI's PR-diff read path (webui.Data.PRLookup, issue #679). ok is false when
+// the loop has no open mirror yet or the PR is not mirrored. It never issues
+// a forge GET — the mirror is the read source of truth.
+func (r *mirrorRegistry) prForIssue(loop string, number int) (webui.PRInfo, bool) {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return webui.PRInfo{}, false
+	}
+	row, err := m.GetPR(number)
+	if err != nil {
+		return webui.PRInfo{}, false
+	}
+	return webui.PRInfo{
+		Number:     row.Number,
+		BaseBranch: row.BaseBranch,
+		HeadBranch: row.HeadBranch,
+		HeadSHA:    row.HeadSHA,
+		HTMLURL:    row.HTMLURL,
+	}, true
 }
 
 // resyncInterval is the hourly lost-hint backstop cadence: re-list every open

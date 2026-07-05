@@ -112,6 +112,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/pr-diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Three-dot diff of an issue's PR, computed from the local clone-cache.
+         * @description Returns the unified diff of the PR associated with the issue (code PR
+         *     preferred, falling back to plan PR). The diff is a three-dot diff —
+         *     `merge-base(base, head)..head` — matching GitHub's default. File
+         *     contents come from the shared per-repo clone-cache; the backend
+         *     fetches the base and head refs from the forge before diffing so a
+         *     stale cache does not silently return outdated content. Binary and
+         *     oversized files are returned with `binary` / `truncated` set and no
+         *     content, so the SPA can render a stub without downloading a large
+         *     blob. Added by issue #679.
+         */
+        get: operations["getPRDiff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/runs": {
         parameters: {
             query?: never;
@@ -1281,6 +1309,84 @@ export interface components {
             current: string;
         };
         /**
+         * @description Three-dot diff (`merge-base(base, head)..head`) of the PR
+         *     associated with an issue, computed from the shared per-repo
+         *     clone-cache. Each file carries both sides' text so the SPA can
+         *     render a mobile-friendly unified diff without a second round-trip.
+         *     Binary and oversized files are returned with `binary` /
+         *     `truncated` set and no content. Added by issue #679.
+         */
+        PRDiff: {
+            /**
+             * Format: int32
+             * @description PR number (as recorded in per-issue meta).
+             */
+            number: number;
+            /** @description PR base branch name (unqualified). */
+            baseBranch: string;
+            /** @description PR head branch name (unqualified). */
+            headBranch: string;
+            /** @description Resolved commit SHA of `origin/<baseBranch>`. */
+            baseSHA: string;
+            /** @description Resolved commit SHA of `origin/<headBranch>`. */
+            headSHA: string;
+            /**
+             * @description `git merge-base baseSHA headSHA`. Equal to baseSHA when the
+             *     two branches share no ancestor, in which case the diff falls
+             *     back to two-dot semantics.
+             */
+            mergeBaseSHA: string;
+            /** @description Forge HTML URL for the PR. */
+            htmlURL: string;
+            files: components["schemas"]["PRDiffFile"][];
+        };
+        /**
+         * @description One file's change in a [PRDiff]. `oldText` and `newText` carry
+         *     the raw contents of each side; both are empty for binary or
+         *     oversized files (see `binary` / `truncated`).
+         */
+        PRDiffFile: {
+            /** @description File path on the head side. */
+            path: string;
+            /**
+             * @description File path on the base side when the entry is a rename or
+             *     copy. Empty otherwise (the base-side path equals `path`).
+             */
+            oldPath: string;
+            /**
+             * @description Single-letter git diff status: A(dded), M(odified),
+             *     D(eleted), R(enamed), C(opied), T(ype change).
+             */
+            status: string;
+            /**
+             * Format: int32
+             * @description Added line count (numstat); 0 for binary/truncated.
+             */
+            additions: number;
+            /**
+             * Format: int32
+             * @description Deleted line count (numstat); 0 for binary/truncated.
+             */
+            deletions: number;
+            /** @description True when git reports the change as binary. */
+            binary: boolean;
+            /**
+             * @description True when either side exceeds the server-side content cap
+             *     and content was elided.
+             */
+            truncated: boolean;
+            /**
+             * @description Raw file content on the base side (empty for A/D and for
+             *     binary/truncated files).
+             */
+            oldText: string;
+            /**
+             * @description Raw file content on the head side (empty for D and for
+             *     binary/truncated files).
+             */
+            newText: string;
+        };
+        /**
          * @description One stretch between two consecutive lifecycle events for an issue
          *     (label change, run start/end, or close). `reason` classifies what
          *     the issue was waiting on during this segment so the UI can render
@@ -2312,6 +2418,42 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getPRDiff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description PR diff payload. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PRDiff"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description PR mirror not wired (read-only serve mode). */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     listIssueRuns: {
