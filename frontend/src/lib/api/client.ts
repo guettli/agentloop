@@ -50,6 +50,7 @@ export type RepoAlertsUpdate = Schemas["RepoAlertsUpdate"];
 export type RepoInfraUpdate = Schemas["RepoInfraUpdate"];
 export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
 export type PromptView = Schemas["PromptView"];
+export type PromptUpdate = Schemas["PromptUpdate"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
@@ -219,6 +220,24 @@ export const api = {
       "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/webhook`, body),
   listRepoPrompts: (name: string) =>
     request<PromptView[]>("GET", `/api/v1/repos/${encodeURIComponent(name)}/prompts`),
+  getRepoPrompt: (name: string, prompt: string) =>
+    request<PromptView>(
+      "GET",
+      `/api/v1/repos/${encodeURIComponent(name)}/prompts/${encodeURIComponent(prompt)}`,
+    ),
+  updateRepoPrompt: (name: string, prompt: string, body: PromptUpdate) =>
+    request<PromptView>(
+      "PUT",
+      `/api/v1/repos/${encodeURIComponent(name)}/prompts/${encodeURIComponent(prompt)}`,
+      body,
+    ),
+  // deleteRepoPrompt returns the reset prompt (200) for built-in names and
+  // no body (204) for custom names — the caller inspects the return to decide.
+  deleteRepoPrompt: (name: string, prompt: string) =>
+    request<PromptView | undefined>(
+      "DELETE",
+      `/api/v1/repos/${encodeURIComponent(name)}/prompts/${encodeURIComponent(prompt)}`,
+    ),
 
   logout: () => request<void>("POST", "/logout"),
 
