@@ -72,6 +72,13 @@ func TestAPIv1ListLoops(t *testing.T) {
 	if got[0].Name != "demo" || got[0].RepoURL != "https://example.com/x/y" {
 		t.Errorf("got=%+v", got[0])
 	}
+	// The default test server does not wire Data.WebhookStatus (there is no
+	// live mirror to observe), so WebhookConfigured must default to true
+	// with an empty reason — otherwise every serve-mode UI would show a
+	// spurious "no webhook" banner (issue #713).
+	if !got[0].WebhookConfigured || got[0].WebhookReason != "" {
+		t.Errorf("default fixture must report webhookConfigured=true reason=\"\"; got=%+v", got[0])
+	}
 	// The test loop ships only plan.md but does not opt out of the built-in
 	// default prompts — assert that "plan" is among the names rather than
 	// pinning the full list to defaults the test does not own.
@@ -83,6 +90,36 @@ func TestAPIv1ListLoops(t *testing.T) {
 	}
 	if !seenPlan {
 		t.Errorf("plan missing from prompts=%v", got[0].Prompts)
+	}
+}
+
+// TestAPIv1ListLoopsWebhookStatus proves the WebhookConfigured/WebhookReason
+// pair flows straight through from Data.WebhookStatus — the daemon-only
+// signal the SPA uses to draw the "no webhook wired" banner (issue #713).
+func TestAPIv1ListLoopsWebhookStatus(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Simulate the daemon's mirrorRegistry.webhookStatusFor reporting
+	// "auto-install failed" for this loop.
+	s.cfg.Data.WebhookStatus = func(loop string) (bool, string) {
+		if loop == "demo" {
+			return false, "auto-install failed: 403 admin:repo_hook missing"
+		}
+		return true, ""
+	}
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got []apiv1.LoopView
+	decode(t, w, &got)
+	if len(got) != 1 {
+		t.Fatalf("len(loops)=%d, want 1", len(got))
+	}
+	if got[0].WebhookConfigured {
+		t.Errorf("webhookConfigured=true, want false; got=%+v", got[0])
+	}
+	if !strings.Contains(got[0].WebhookReason, "auto-install failed") {
+		t.Errorf("webhookReason=%q, want the daemon's reason", got[0].WebhookReason)
 	}
 }
 

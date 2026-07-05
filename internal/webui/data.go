@@ -103,6 +103,25 @@ type LoopView struct {
 	Name    string
 	RepoURL string
 	Prompts []string
+
+	// WebhookConfigured is true when the daemon's live webhook status
+	// reports the loop's forge webhook is wired (auto-install succeeded).
+	// False means forge webhooks cannot wake the tick engine for this
+	// loop, so pickup latency degrades to the full `--interval`
+	// safety-net tick — the SPA surfaces this as a banner on the per-loop
+	// page and as a badge on the dashboard so an operator can spot a loop
+	// running "blind" at a glance (issue #713).
+	//
+	// Sourced from Data.WebhookStatus. When the callback is not wired
+	// (e.g. `agentloop serve` or a unit test), this defaults to true so
+	// the SPA does not warn on a signal it cannot see.
+	WebhookConfigured bool
+
+	// WebhookReason carries the short human-readable reason
+	// WebhookConfigured is false, e.g. "auto-install failed: …" or
+	// "AGENTLOOP_WEBHOOK_SECRET unset on the daemon". Empty when
+	// WebhookConfigured is true.
+	WebhookReason string
 }
 
 // IssueView is the on-disk state of one issue's NNNN.meta directory, enriched
@@ -657,6 +676,14 @@ type Data struct {
 	// per-loop forge mirror; the read-only `serve` command leaves it nil. ok is
 	// false when the loop has no mirror yet or the issue is not mirrored.
 	IssueMirror func(loop string, number int) (labels []string, body, title string, ok bool)
+
+	// WebhookStatus, when set, returns whether the loop's forge webhook is
+	// wired (auto-install succeeded) and — when it is not — a short
+	// human-readable reason. The daemon backs this with
+	// mirrorRegistry.webhookStatusFor; the read-only `serve` command
+	// leaves it nil, in which case LoopView.WebhookConfigured defaults to
+	// true so the SPA does not warn on a signal it cannot see. Issue #713.
+	WebhookStatus func(loop string) (ok bool, reason string)
 }
 
 // NewData constructs a Data with the conventional global-lock path.
@@ -727,7 +754,22 @@ func (d *Data) Loops() ([]LoopView, error) {
 		for _, p := range repo.Prompts {
 			names = append(names, p.Name)
 		}
-		out = append(out, LoopView{Name: repo.Name, RepoURL: repo.Config.RepoURL, Prompts: names})
+		// Webhook wiring — pulled from the live registry via
+		// Data.WebhookStatus. Not keyed off repo.Config.WebhookSecret
+		// because that field is a per-loop override; the daemon falls back
+		// to AGENTLOOP_WEBHOOK_SECRET so an empty override is normal for a
+		// healthy loop (issue #713).
+		ok, reason := true, ""
+		if d.WebhookStatus != nil {
+			ok, reason = d.WebhookStatus(repo.Name)
+		}
+		out = append(out, LoopView{
+			Name:              repo.Name,
+			RepoURL:           repo.Config.RepoURL,
+			Prompts:           names,
+			WebhookConfigured: ok,
+			WebhookReason:     reason,
+		})
 	}
 	return out, nil
 }

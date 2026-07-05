@@ -214,6 +214,10 @@ func newDaemonCmd() *cobra.Command {
 			// show state-appropriate action buttons and render the plan body.
 			uiData := webui.NewData(repoStore, resolvedData)
 			uiData.IssueMirror = mirrors.issueLabelsBody
+			// Webhook wiring status — surfaced by the SPA as a "no webhook
+			// wired" warning when auto-install failed or the daemon has no
+			// webhook base-URL / secret configured (issue #713).
+			uiData.WebhookStatus = mirrors.webhookStatusFor
 
 			s, err := webui.New(webui.Config{
 				RPID:                 rpID,

@@ -623,9 +623,11 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 		prompts = []string{}
 	}
 	return apiv1.LoopView{
-		Name:    v.Name,
-		RepoURL: v.RepoURL,
-		Prompts: prompts,
+		Name:              v.Name,
+		RepoURL:           v.RepoURL,
+		Prompts:           prompts,
+		WebhookConfigured: v.WebhookConfigured,
+		WebhookReason:     v.WebhookReason,
 	}
 }
 
