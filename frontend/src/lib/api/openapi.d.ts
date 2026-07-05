@@ -738,6 +738,67 @@ export interface paths {
         patch: operations["updateRepoWebhook"];
         trace?: never;
     };
+    "/api/v1/repos/{name}/prompts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List every prompt held by a repo.
+         * @description Returns each prompt's front-matter fields and markdown `body`. Prompt
+         *     rows seeded from the embedded defaults carry `builtin: true`; user
+         *     overrides carry `builtin: false`. Sorted by name.
+         */
+        get: operations["listRepoPrompts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{name}/prompts/{prompt}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one prompt of a repo. */
+        get: operations["getRepoPrompt"];
+        /**
+         * Create or replace a prompt in a repo.
+         * @description Writes the full desired prompt state — front-matter fields, routes and
+         *     markdown `body`. Creates the prompt when the name does not exist yet.
+         *     The stored prompt is marked as a user override (`builtin: false`) so a
+         *     subsequent `DELETE` re-loads the embedded default when the name is one
+         *     of the built-in prompts (`plan`, `code`). The write goes through the
+         *     same `configdb.Store` the tick engine reads, so the change takes
+         *     effect on the next tick with no reload dance.
+         */
+        put: operations["updateRepoPrompt"];
+        post?: never;
+        /**
+         * Delete a prompt (or reset a built-in prompt to its embedded default).
+         * @description Behaviour depends on whether the prompt name is one of the built-in
+         *     names (`plan`, `code`):
+         *
+         *     - **Built-in name.** The row is replaced with the embedded default and
+         *       `builtin` is set back to `true`. This is the "reset to built-in"
+         *       semantics called out by issue #685: an override is removed and the
+         *       shipped default takes its place, so the tick engine keeps a valid
+         *       prompt to run on the next tick.
+         *     - **Custom name.** The row is removed entirely.
+         */
+        delete: operations["deleteRepoPrompt"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -890,6 +951,119 @@ export interface components {
              *     configured). Must be at least 16 characters when non-empty.
              */
             webhookSecret: string;
+        };
+        /**
+         * @description One prompt as the Web UI sees it. Mirrors `internal/config.Prompt`
+         *     (front-matter fields + markdown `body`) plus the `builtin` flag from
+         *     `internal/config.Repo.Builtin`.
+         */
+        PromptView: {
+            /** @description Prompt row name; primary key together with the repo name. */
+            name: string;
+            /**
+             * @description Provenance of the prompt (source file path for user overrides,
+             *     `<builtin>/{name}.md` for embedded defaults). Read-only.
+             */
+            path: string;
+            inputLabel: string;
+            inProcessLabel: string;
+            outputLabel: string;
+            openOnly: boolean;
+            /** Format: int32 */
+            concurrency: number;
+            /** Format: int64 */
+            timeoutSeconds: number;
+            /** Format: int32 */
+            maxRestarts: number;
+            /** Format: int32 */
+            maxInfraRetries: number;
+            /** Format: int32 */
+            maxTimeouts: number;
+            ciGateLabel: string;
+            /** Format: int32 */
+            maxCIFixes: number;
+            /** Format: int64 */
+            ciPendingTimeoutSeconds: number;
+            /** Format: int32 */
+            maxIssueUpdates: number;
+            /** Format: int32 */
+            maxPRFeedback: number;
+            ciPassLabel: string;
+            autoMergeLabel: string;
+            waitingForReviewLabel: string;
+            /** @enum {string} */
+            mergeMethod: "squash" | "merge" | "rebase";
+            /** Format: int32 */
+            maxConflictFixes: number;
+            /** Format: int32 */
+            mergeFixConcurrency: number;
+            /** Format: int32 */
+            maxUnknownMergeabilityPolls: number;
+            updateIssueBody: boolean;
+            /**
+             * @description Map from the token the agent emits (in a trailing
+             *     `<!-- loop-route: <token> -->` marker) to the label the issue is
+             *     transitioned to instead of `outputLabel`. Empty means "always go
+             *     to outputLabel".
+             */
+            routes: {
+                [key: string]: string;
+            };
+            /** @description Markdown prompt text; front-matter is stripped. */
+            body: string;
+            /**
+             * @description True when the prompt body was seeded from the embedded defaults
+             *     (see `internal/config/defaults`). False when the prompt is a
+             *     user override. Read-only; `PUT` always writes `builtin: false`
+             *     and `DELETE` on a built-in name resets this back to `true`.
+             */
+            builtin: boolean;
+        };
+        /**
+         * @description Body of `PUT /api/v1/repos/{name}/prompts/{prompt}`. Same field surface
+         *     as `PromptView` minus the read-only `name`, `path` and `builtin`
+         *     fields.
+         */
+        PromptUpdate: {
+            inputLabel: string;
+            inProcessLabel: string;
+            outputLabel: string;
+            openOnly: boolean;
+            /** Format: int32 */
+            concurrency: number;
+            /** Format: int64 */
+            timeoutSeconds: number;
+            /** Format: int32 */
+            maxRestarts: number;
+            /** Format: int32 */
+            maxInfraRetries: number;
+            /** Format: int32 */
+            maxTimeouts: number;
+            ciGateLabel: string;
+            /** Format: int32 */
+            maxCIFixes: number;
+            /** Format: int64 */
+            ciPendingTimeoutSeconds: number;
+            /** Format: int32 */
+            maxIssueUpdates: number;
+            /** Format: int32 */
+            maxPRFeedback: number;
+            ciPassLabel: string;
+            autoMergeLabel: string;
+            waitingForReviewLabel: string;
+            /** @enum {string} */
+            mergeMethod: "squash" | "merge" | "rebase";
+            /** Format: int32 */
+            maxConflictFixes: number;
+            /** Format: int32 */
+            mergeFixConcurrency: number;
+            /** Format: int32 */
+            maxUnknownMergeabilityPolls: number;
+            updateIssueBody: boolean;
+            routes: {
+                [key: string]: string;
+            };
+            body: string;
         };
         /**
          * @description On-disk state of one issue's `NNNN.meta` directory. Mirrors
@@ -1872,6 +2046,12 @@ export interface components {
          *     legacy file loader used as the directory basename.
          */
         RepoName: string;
+        /**
+         * @description Prompt name inside the repo (matches `PromptView.name`). Same
+         *     identifier the legacy file loader used as the `.md` filename without
+         *     the extension.
+         */
+        PromptName: string;
     };
     requestBodies: never;
     headers: never;
@@ -2952,6 +3132,174 @@ export interface operations {
                 };
             };
             /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    listRepoPrompts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Prompts for the repo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptView"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    getRepoPrompt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /**
+                 * @description Prompt name inside the repo (matches `PromptView.name`). Same
+                 *     identifier the legacy file loader used as the `.md` filename without
+                 *     the extension.
+                 */
+                prompt: components["parameters"]["PromptName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The prompt. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoPrompt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /**
+                 * @description Prompt name inside the repo (matches `PromptView.name`). Same
+                 *     identifier the legacy file loader used as the `.md` filename without
+                 *     the extension.
+                 */
+                prompt: components["parameters"]["PromptName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromptUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated prompt. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptView"];
+                };
+            };
+            /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    deleteRepoPrompt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+                /**
+                 * @description Prompt name inside the repo (matches `PromptView.name`). Same
+                 *     identifier the legacy file loader used as the `.md` filename without
+                 *     the extension.
+                 */
+                prompt: components["parameters"]["PromptName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /**
+             * @description The reset prompt. Only emitted for built-in names, where the row is
+             *     replaced with the embedded default instead of removed.
+             */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptView"];
+                };
+            };
+            /** @description The custom prompt was deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The delete would leave the repo without any prompt. */
             400: {
                 headers: {
                     [name: string]: unknown;
