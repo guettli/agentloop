@@ -2,6 +2,7 @@ package loop
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -54,4 +55,36 @@ func (r *Runner) appendRunLinks(note, prevName, currName string, number int) str
 	}
 	b.WriteString("\n- " + renderRunUILink("new run", r.Repo.Name, number, currName))
 	return b.String()
+}
+
+// escalationUILink returns a markdown link operators can follow from an
+// escalation comment to the AgentLoop web UI page that shows the detailed
+// output of the failure (issue #703). When a per-issue run directory exists
+// it deep-links the failing run (/issues/{loop}/{number}/runs/{run}) — that
+// page renders the transcript, stderr tail and any captured worker-pod log.
+// Otherwise it falls back to the issue-level page (/issues/{loop}/{number}) —
+// used for escalations that happen before any run exists (multi-label
+// quarantine, automerge budget exhaustion, CI-gate PR-closed, ...).
+func (r *Runner) escalationUILink(number int) string {
+	if runDir, ok, _ := r.store(number).LatestRunDir(); ok {
+		return renderRunUILink("View detailed output in AgentLoop UI",
+			r.Repo.Name, number, filepath.Base(runDir))
+	}
+	return renderUILinkSection(r.Repo.Name, number)
+}
+
+// withEscalationUILink ensures note ends with a link into the AgentLoop web UI
+// so every NeedSupervisor comment carries a jump to the page with the detailed
+// output (issue #703). Idempotent: if note already contains a link into the
+// same issue's Web UI (because a caller ran appendRunLinks first, or the note
+// was built from another wrapped note), no second copy is added. The match is
+// by URL prefix so the older per-run bullet form
+// ("- [new run](.../runs/...)") counts too.
+func (r *Runner) withEscalationUILink(note string, number int) string {
+	prefix := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, number)
+	if strings.Contains(note, prefix) {
+		return note
+	}
+	trimmed := strings.TrimRight(note, "\n")
+	return trimmed + "\n\n" + r.escalationUILink(number)
 }

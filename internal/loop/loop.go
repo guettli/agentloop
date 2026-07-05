@@ -1786,12 +1786,10 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	note := r.retryDeclinedNote(issue.Number, p, base)
 	if runDir, ok, _ := r.store(issue.Number).LatestRunDir(); ok {
 		note += runningCommandNote(runDir)
-		// Deep-link the failing run so the reader can open the per-run Web UI
-		// page — that is where the newly-captured worker Pod log and Events
-		// live, replacing the old "check the worker Pod / dispatch logs"
-		// direction with an actual URL (issue #671).
-		note = r.appendRunLinks(note, "", filepath.Base(runDir), issue.Number)
 	}
+	// fail() appends the "View detailed output in AgentLoop UI" deep-link
+	// itself — the per-run Web UI page is where the newly-captured worker
+	// Pod log and Events live (issues #671, #703).
 	return r.fail(ctx, issue, note)
 }
 
@@ -1858,7 +1856,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 				"This is an infrastructure failure (the agent never ran). The infra retry "+
 				"budget is exhausted (%d/%d) so the issue is being escalated.",
 			sf.Reason, sf.Message, count, p.MaxInfraRetries)
-		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
+		// fail() appends the per-run Web UI deep-link itself (issue #703).
 		return r.fail(ctx, issue, note)
 	}
 
@@ -1937,7 +1935,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
 		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
-		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
+		// fail() appends the per-run Web UI deep-link itself (issue #703).
 		return r.fail(ctx, issue, note)
 	}
 
@@ -2119,7 +2117,14 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
-		if err := r.Tracker.CreateComment(ctx, issue.Number, withRestartFooter(note)); err != nil {
+		// Every escalation comment gets a link into the AgentLoop Web UI so the
+		// operator can jump to the page with the detailed run output (worker-pod
+		// log, transcript, stderr) instead of having to hunt for it from a bare
+		// error string (issue #703). withEscalationUILink is idempotent, so
+		// callers that already appended a per-run link via appendRunLinks are
+		// left unchanged.
+		linked := r.withEscalationUILink(note, issue.Number)
+		if err := r.Tracker.CreateComment(ctx, issue.Number, withRestartFooter(linked)); err != nil {
 			return err
 		}
 	}
