@@ -27,6 +27,13 @@ CREATE TABLE repo (
   default_prompts        INTEGER NOT NULL DEFAULT 1, -- 0/1
   idle_alert_window_sec  INTEGER NOT NULL DEFAULT 0,
   stuck_alert_window_sec INTEGER NOT NULL DEFAULT 0,
+  -- Per-loop webhook secret OVERRIDE. Empty is the NORMAL, healthy case, not
+  -- "webhooks disabled": when empty the daemon signs (auto-install) and verifies
+  -- deliveries with the daemon-wide AGENTLOOP_WEBHOOK_SECRET instead (see
+  -- internal/webui.handleWebhook and mirrors.go installWebhookOnce). Populate it
+  -- only to give one loop a secret different from the shared one. Do NOT infer
+  -- "this loop has no webhook" from an empty value here -- the authoritative
+  -- wired state is mirrorRegistry.webhookStatusFor. See KUBERNETES.md "Webhooks".
   webhook_secret         TEXT NOT NULL DEFAULT '',
   worker_image           TEXT NOT NULL DEFAULT '',
   devcontainer           INTEGER NOT NULL DEFAULT 0  -- 0/1
