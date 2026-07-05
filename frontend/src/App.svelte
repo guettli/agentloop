@@ -16,6 +16,7 @@
   import StatsRuns from "./routes/StatsRuns.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
   import PlanDiff from "./routes/PlanDiff.svelte";
+  import PRDiff from "./routes/PRDiff.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
   import ReposList from "./routes/ReposList.svelte";
   import RepoDetail from "./routes/RepoDetail.svelte";
@@ -114,6 +115,8 @@
     <IssueDetail loop={$route.loop} number={$route.number} />
   {:else if $route.name === "plan-diff"}
     <PlanDiff loop={$route.loop} number={$route.number} />
+  {:else if $route.name === "pr-diff"}
+    <PRDiff loop={$route.loop} number={$route.number} />
   {:else if $route.name === "run"}
     <RunDetail loop={$route.loop} number={$route.number} run={$route.run} />
   {/if}

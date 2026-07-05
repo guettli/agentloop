@@ -218,6 +218,11 @@ func newDaemonCmd() *cobra.Command {
 			// wired" warning when auto-install failed or the daemon has no
 			// webhook base-URL / secret configured (issue #713).
 			uiData.WebhookStatus = mirrors.webhookStatusFor
+			// PR mirror lookup + credential helper feed the Web UI's PR-diff
+			// endpoint so the SPA can render a diff without a forge round-trip
+			// (issue #679).
+			uiData.PRLookup = mirrors.prForIssue
+			uiData.HelperCmd = helperCmd()
 
 			s, err := webui.New(webui.Config{
 				RPID:                 rpID,

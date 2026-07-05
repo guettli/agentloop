@@ -324,6 +324,50 @@ func (h *apiHandler) GetPlanDiff(w http.ResponseWriter, _ *http.Request, loop ap
 	})
 }
 
+// GetPRDiff returns the three-dot diff of the PR associated with an issue,
+// computed from the shared clone-cache without contacting the forge for the
+// diff itself (issue #679). 404 when the issue has no recorded PR; 501 when
+// the daemon has no PR mirror wired (e.g. read-only `serve` mode).
+func (h *apiHandler) GetPRDiff(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber) {
+	diff, err := h.s.cfg.Data.PRDiff(loop, int(number))
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no PR recorded for issue %d in loop %q", number, loop))
+		return
+	}
+	if errors.Is(err, ErrNoPRLookup) {
+		writeJSONError(w, http.StatusNotImplemented, "PR mirror not wired; cannot compute diff (read-only mode)")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	files := make([]apiv1.PRDiffFile, 0, len(diff.Files))
+	for _, f := range diff.Files {
+		files = append(files, apiv1.PRDiffFile{
+			Path:      f.Path,
+			OldPath:   f.OldPath,
+			Status:    f.Status,
+			Additions: int32(f.Additions),
+			Deletions: int32(f.Deletions),
+			Binary:    f.Binary,
+			Truncated: f.Truncated,
+			OldText:   f.OldText,
+			NewText:   f.NewText,
+		})
+	}
+	writeJSON(w, http.StatusOK, apiv1.PRDiff{
+		Number:       int32(diff.Number),
+		BaseBranch:   diff.BaseBranch,
+		HeadBranch:   diff.HeadBranch,
+		BaseSHA:      diff.BaseSHA,
+		HeadSHA:      diff.HeadSHA,
+		MergeBaseSHA: diff.MergeBaseSHA,
+		HtmlURL:      diff.HTMLURL,
+		Files:        files,
+	})
+}
+
 // ListIssueRuns pages through one issue's runs newest-first.
 func (h *apiHandler) ListIssueRuns(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, params apiv1.ListIssueRunsParams) {
 	offset := 0

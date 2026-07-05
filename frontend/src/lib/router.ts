@@ -15,6 +15,7 @@ export type Route =
   | { name: "repo"; repo: string }
   | { name: "issue"; loop: string; number: number }
   | { name: "plan-diff"; loop: string; number: number }
+  | { name: "pr-diff"; loop: string; number: number }
   | { name: "run"; loop: string; number: number; run: string };
 
 function parse(pathname: string): Route {
@@ -42,6 +43,9 @@ function parse(pathname: string): Route {
     if (Number.isFinite(n)) {
       if (parts[3] === "plan-diff") {
         return { name: "plan-diff", loop: parts[1], number: n };
+      }
+      if (parts[3] === "pr-diff") {
+        return { name: "pr-diff", loop: parts[1], number: n };
       }
       if (parts[3] === "runs" && parts[4]) {
         return { name: "run", loop: parts[1], number: n, run: parts[4] };
@@ -82,6 +86,7 @@ export const links = {
   repo: (repo: string) => `/repos/${encodeURIComponent(repo)}`,
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
   planDiff: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/plan-diff`,
+  prDiff: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/pr-diff`,
   run: (loop: string, n: number, run: string) =>
     `/issues/${encodeURIComponent(loop)}/${n}/runs/${encodeURIComponent(run)}`,
 };
