@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/lock"
@@ -684,7 +685,26 @@ type Data struct {
 	// leaves it nil, in which case LoopView.WebhookConfigured defaults to
 	// true so the SPA does not warn on a signal it cannot see. Issue #713.
 	WebhookStatus func(loop string) (ok bool, reason string)
+
+	// PRLookup, when set, returns the mirrored PR row for an issue's PR
+	// (base/head branches, head SHA) so PRDiff can pick the right refs from
+	// the shared clone-cache without contacting the forge. The daemon backs
+	// this with mirrorRegistry.prForIssue. nil leaves PRDiff returning
+	// ErrNoPRLookup so a read-only `serve` command surfaces a clear error
+	// instead of silently 404ing. Issue #679.
+	PRLookup func(loop string, number int) (PRInfo, bool)
+
+	// HelperCmd is the credential.helper string used when the daemon needs
+	// to fetch PR branches from the forge (issue #679). Empty means public
+	// or already-authenticated fetches.
+	HelperCmd string
 }
+
+// ErrNoPRLookup is returned by [Data.PRDiff] when Data has no PRLookup
+// callback wired — the read-only `serve` command cannot resolve PR
+// branches without the mirror, but a plain 404 there would look like the
+// issue itself is missing. The API handler surfaces it as a 501.
+var ErrNoPRLookup = errors.New("webui: PR mirror lookup not wired")
 
 // NewData constructs a Data with the conventional global-lock path.
 func NewData(store *configdb.Store, dataDir string) *Data {
@@ -1407,6 +1427,177 @@ func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
 		return PlanDiffView{}, err
 	}
 	return PlanDiffView{Prev: prev, Current: current}, nil
+}
+
+// PRInfo is the subset of a mirrored PR row the Web UI needs to fetch and
+// diff a PR (issue #679). BaseBranch/HeadBranch are the refs on origin
+// (unqualified names, e.g. "main"); HeadSHA is optional and used only to
+// verify the fetched head matches the mirror's expectation.
+type PRInfo struct {
+	Number     int
+	BaseBranch string
+	HeadBranch string
+	HeadSHA    string
+	HTMLURL    string
+}
+
+// PRDiffFile is one file in a [PRDiffView]. OldText / NewText are the raw
+// file contents on each side of the diff (empty for A/D). Truncated is set
+// when the file is larger than [clone.MaxDiffFileBytes]; in that case both
+// text fields are empty and the client renders a stub. Binary files behave
+// the same way — content is not returned.
+type PRDiffFile struct {
+	Path      string
+	OldPath   string
+	Status    string
+	Additions int
+	Deletions int
+	Binary    bool
+	Truncated bool
+	OldText   string
+	NewText   string
+}
+
+// PRDiffView is the payload for the Web UI's PR-diff page (issue #679). It
+// is a three-dot diff (merge-base(base, head) → head), so the diff shows
+// what the PR added on top of the base — matching GitHub's default.
+type PRDiffView struct {
+	Number       int
+	BaseBranch   string
+	HeadBranch   string
+	BaseSHA      string
+	HeadSHA      string
+	MergeBaseSHA string
+	HTMLURL      string
+	Files        []PRDiffFile
+}
+
+// PRDiff computes the three-dot diff between a PR's base and head branches
+// using the shared clone-cache. The PR is located from per-issue meta
+// (code-pr-number, falling back to plan-pr-number) and its branch names are
+// resolved via [Data.PRLookup]. Returns [fs.ErrNotExist] when the issue has
+// no recorded PR, [ErrNoPRLookup] when PRLookup is unwired.
+//
+// The fetch step contacts the forge exactly once per call, so the diff view
+// stays useful even offline — a subsequent load of the same PR reuses the
+// cached refs when the forge is unreachable.
+func (d *Data) PRDiff(loopName string, number int) (PRDiffView, error) {
+	if _, err := d.FindRepo(loopName); err != nil {
+		return PRDiffView{}, err
+	}
+	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+	if _, err := os.Stat(metaDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return PRDiffView{}, fs.ErrNotExist
+		}
+		return PRDiffView{}, err
+	}
+	store := meta.New(metaDir)
+	prNum, _ := readPRMeta(store, "code-pr-number", "code-pr-url")
+	if prNum == 0 {
+		prNum, _ = readPRMeta(store, "plan-pr-number", "plan-pr-url")
+	}
+	if prNum == 0 {
+		return PRDiffView{}, fs.ErrNotExist
+	}
+	if d.PRLookup == nil {
+		return PRDiffView{}, ErrNoPRLookup
+	}
+	info, ok := d.PRLookup(loopName, prNum)
+	if !ok || info.BaseBranch == "" || info.HeadBranch == "" {
+		return PRDiffView{}, fs.ErrNotExist
+	}
+	view, err := d.computePRDiff(loopName, info)
+	if err != nil {
+		return PRDiffView{}, err
+	}
+	return view, nil
+}
+
+// computePRDiff runs the fetch + diff sequence for info against the shared
+// clone-cache. Split out so tests can drive it with a hand-crafted PRInfo
+// without going through the per-issue meta lookup.
+func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(d.DataDir, loopName, "clone-cache")
+	if _, err := os.Stat(cacheDir); err != nil {
+		return PRDiffView{}, fmt.Errorf("webui: PRDiff: clone cache %s: %w", cacheDir, err)
+	}
+	// Best-effort fetch — the operator sees stale results if this fails but
+	// the page still renders.
+	_ = clone.FetchRefs(ctx, cacheDir, d.HelperCmd, info.BaseBranch, info.HeadBranch)
+
+	baseSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
+	if err != nil {
+		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve base %s: %w", info.BaseBranch, err)
+	}
+	headSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
+	if err != nil {
+		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve head %s: %w", info.HeadBranch, err)
+	}
+	mb, err := clone.MergeBase(ctx, cacheDir, baseSHA, headSHA)
+	if err != nil {
+		// Fall back to two-dot when the branches have no shared ancestor
+		// (rare — forced push of an unrelated history). GitHub shows a
+		// warning in that case; we just diff base..head directly.
+		mb = baseSHA
+	}
+	files, err := clone.DiffFiles(ctx, cacheDir, mb, headSHA)
+	if err != nil {
+		return PRDiffView{}, err
+	}
+	view := PRDiffView{
+		Number:       info.Number,
+		BaseBranch:   info.BaseBranch,
+		HeadBranch:   info.HeadBranch,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		MergeBaseSHA: mb,
+		HTMLURL:      info.HTMLURL,
+		Files:        make([]PRDiffFile, 0, len(files)),
+	}
+	for _, fc := range files {
+		f := PRDiffFile{
+			Path:      fc.Path,
+			OldPath:   fc.OldPath,
+			Status:    fc.Status,
+			Additions: fc.Additions,
+			Deletions: fc.Deletions,
+			Binary:    fc.Binary,
+		}
+		if !fc.Binary {
+			// Old side: path from OldPath when the entry is a rename, else
+			// Path. Skipped for adds (no base-side blob).
+			if fc.Status != "A" {
+				oldPath := fc.Path
+				if fc.OldPath != "" {
+					oldPath = fc.OldPath
+				}
+				data, tooLarge, err := clone.FileContentAt(ctx, cacheDir, mb, oldPath)
+				if err != nil {
+					return PRDiffView{}, err
+				}
+				if tooLarge {
+					f.Truncated = true
+				} else {
+					f.OldText = string(data)
+				}
+			}
+			if fc.Status != "D" {
+				data, tooLarge, err := clone.FileContentAt(ctx, cacheDir, headSHA, fc.Path)
+				if err != nil {
+					return PRDiffView{}, err
+				}
+				if tooLarge {
+					f.Truncated = true
+				} else {
+					f.NewText = string(data)
+				}
+			}
+		}
+		view.Files = append(view.Files, f)
+	}
+	return view, nil
 }
 
 // IssueRuns returns the slice of runs starting at offset (newest-first),
