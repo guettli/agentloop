@@ -16,6 +16,12 @@ import (
 // errors.Is.
 var ErrNotFound = errors.New("configdb: repo not found")
 
+// ErrAlreadyExists is returned by CreateRepo when a row with the same name is
+// already present. Distinct from UpsertRepo, which quietly replaces — the
+// "new repo" endpoint uses CreateRepo so a mistyped name cannot silently
+// clobber a live loop.
+var ErrAlreadyExists = errors.New("configdb: repo already exists")
+
 // UpsertRepo writes r and its Prompts into the store, replacing any existing
 // rows for the same repo name. Everything runs in a single transaction so a
 // mid-write crash leaves the repo either fully at the previous version or
@@ -175,6 +181,43 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 		}
 	}
 	return nil
+}
+
+// CreateRepo persists r as a brand-new repo row. It errors with
+// ErrAlreadyExists when a row with r.Name is already present so the
+// "add a new repo" endpoint cannot silently clobber a live loop; use
+// UpsertRepo for the edit surfaces that intentionally replace.
+//
+// r is validated with the same Config.Validate + Prompt.Validate +
+// Repo.Validate contract UpsertRepo enforces, so a malformed row is
+// rejected before the transaction opens.
+func (s *Store) CreateRepo(ctx context.Context, r *config.Repo) error {
+	if r == nil {
+		return fmt.Errorf("configdb: CreateRepo: repo is nil")
+	}
+	if r.Name == "" {
+		return fmt.Errorf("configdb: CreateRepo: repo name is required")
+	}
+	// The existence check runs outside the transaction: UpsertRepo's
+	// DELETE-then-INSERT would silently clobber the row we are guarding
+	// against, so we do the "row absent?" probe first and let UpsertRepo
+	// handle validation + write inside its own transaction. A concurrent
+	// second create would still be caught by the row's PRIMARY KEY, but
+	// UpsertRepo's DELETE-then-INSERT sequence collapses that race into a
+	// silent overwrite. This SELECT resolves the race the store's
+	// single-writer connection guarantees is impossible in practice, and
+	// keeps the acceptance-test error path (409 on duplicate) reachable.
+	var existing string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM repo WHERE name = ?`, r.Name).Scan(&existing)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%w: %q", ErrAlreadyExists, r.Name)
+	case errors.Is(err, sql.ErrNoRows):
+		// Row absent — fall through and persist.
+	default:
+		return fmt.Errorf("configdb: probe repo %q: %w", r.Name, err)
+	}
+	return s.UpsertRepo(ctx, r)
 }
 
 // DeleteRepo removes the repo (and, via ON DELETE CASCADE, every side row

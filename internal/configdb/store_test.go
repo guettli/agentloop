@@ -432,6 +432,76 @@ func TestPromptEditRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCreateRepoPersists is the acceptance test for the "new repo" store
+// helper: CreateRepo writes a fresh row that LoadOne can round-trip.
+func TestCreateRepoPersists(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	repo := minimalRepo("fresh")
+	if err := s.CreateRepo(ctx, repo); err != nil {
+		t.Fatalf("CreateRepo: %v", err)
+	}
+	got, err := s.LoadOne(ctx, repo.Name)
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if got.Name != "fresh" || got.Config.RepoURL != repo.Config.RepoURL {
+		t.Errorf("round-trip mismatch: got=%+v", got)
+	}
+}
+
+// TestCreateRepoRejectsDuplicate pins the "no silent clobber" contract that
+// makes CreateRepo distinct from UpsertRepo (issue #686): a second create
+// with the same name errors with ErrAlreadyExists instead of overwriting.
+func TestCreateRepoRejectsDuplicate(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	first := minimalRepo("dupe")
+	first.Config.WorkerImage = "ghcr.io/example/first:v1"
+	if err := s.CreateRepo(ctx, first); err != nil {
+		t.Fatalf("first CreateRepo: %v", err)
+	}
+	second := minimalRepo("dupe")
+	second.Config.WorkerImage = "ghcr.io/example/second:v2"
+	err := s.CreateRepo(ctx, second)
+	if !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("second CreateRepo: err=%v, want ErrAlreadyExists", err)
+	}
+	// The row on disk must still be the FIRST version — the duplicate call
+	// must not silently clobber it.
+	got, err := s.LoadOne(ctx, "dupe")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if got.Config.WorkerImage != "ghcr.io/example/first:v1" {
+		t.Errorf("WorkerImage = %q, want the first version — duplicate CreateRepo overwrote the row",
+			got.Config.WorkerImage)
+	}
+}
+
+// TestCreateRepoRejectsInvalid guards the "validate before write" contract
+// on CreateRepo the same way TestUpsertRejectsInvalidRepo does for UpsertRepo:
+// a malformed input must not leave rows behind.
+func TestCreateRepoRejectsInvalid(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	bad := minimalRepo("bad-create")
+	bad.Config.Usernames = nil
+	if err := s.CreateRepo(ctx, bad); err == nil {
+		t.Fatal("CreateRepo accepted an invalid repo; want validation error")
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+		t.Fatalf("count repo: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("repo table = %d rows after failed CreateRepo, want 0", n)
+	}
+}
+
 // TestUpsertRejectsInvalidPrompt guards the store's "validate before write"
 // contract for prompts too (not just Config / Repo). A bad prompt must be
 // rejected BEFORE the transaction is opened so a partially-written commit

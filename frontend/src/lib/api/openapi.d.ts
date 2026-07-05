@@ -625,7 +625,28 @@ export interface paths {
          */
         get: operations["listRepos"];
         put?: never;
-        post?: never;
+        /**
+         * Create a new repo row and run onboarding.
+         * @description Persists a new `configdb` repo row, then runs onboarding for it:
+         *     installs the forge webhook via `tracker.EnsureWebhook`, ensures the
+         *     `loop/*` labels exist, and verifies the bot has write access.
+         *
+         *     On any onboarding failure the freshly-persisted row is rolled back
+         *     and a `502 Bad Gateway` names the failing step, so the operator is
+         *     never left with a half-configured repo (no silent partial setup).
+         *
+         *     Built-in prompts (`plan`, `code`) are seeded from the embedded
+         *     defaults unless `seedDefaultPrompts` is `false`; opting out and not
+         *     supplying at least one prompt of your own then fails `Repo.Validate`
+         *     as `400`.
+         *
+         *     Returns `409 Conflict` when a repo with the same name already exists.
+         *     `RepoOnboarder` is optional on the server: when unwired (`serve` on a
+         *     laptop, or a daemon that has not attached one) onboarding is skipped
+         *     and the row is returned as `201 Created` with the daemon's next tick
+         *     left to run the same idempotent setup.
+         */
+        post: operations["createRepo"];
         delete?: never;
         options?: never;
         head?: never;
@@ -932,6 +953,41 @@ export interface components {
              *     write it via `PATCH /api/v1/repos/{name}/webhook`.
              */
             webhookSecretSet: boolean;
+        };
+        /**
+         * @description Body of `POST /api/v1/repos`. Carries the repo name, every editable
+         *     section (identity, alerts, infra), the write-only webhook secret and
+         *     a flag toggling whether the built-in `plan`/`code` prompts are
+         *     seeded from the embedded defaults on creation.
+         */
+        RepoCreate: {
+            /**
+             * @description New repo row name; primary key in the config store. Same
+             *     identifier the tick engine reads back via `GET /api/v1/repos`.
+             *     Must be unique — a duplicate returns `409 Conflict`.
+             */
+            name: string;
+            identity: components["schemas"]["RepoIdentity"];
+            alerts: components["schemas"]["RepoAlerts"];
+            infra: components["schemas"]["RepoInfra"];
+            /**
+             * @description Optional per-repo webhook secret. Empty disables webhook receipt
+             *     for this repo (unless a daemon-wide default is configured). Must
+             *     be at least 16 characters when non-empty. Never returned by any
+             *     read endpoint (see `RepoWebhookView.webhookSecretSet`).
+             */
+            webhookSecret?: string;
+            /**
+             * @description When true (default), the embedded `plan` and `code` prompts are
+             *     seeded as `builtin` rows so the repo is immediately ready for
+             *     the tick engine. When false, no prompts are seeded and the
+             *     request fails `Repo.Validate` unless followed up with a
+             *     `PUT /api/v1/repos/{name}/prompts/{prompt}` before the row is
+             *     usable — an escape hatch for callers seeding a fully custom
+             *     prompt set later in the same session.
+             * @default true
+             */
+            seedDefaultPrompts: boolean;
         };
         /** @description Body of `PATCH /api/v1/repos/{name}/identity`. */
         RepoIdentityUpdate: components["schemas"]["RepoIdentity"];
@@ -2942,6 +2998,64 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    createRepo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoCreate"];
+            };
+        };
+        responses: {
+            /** @description The created repo. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The request failed validation (e.g. empty name, invalid config). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description A repo with the same name already exists. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /**
+             * @description Onboarding failed after the row was persisted; the row has been
+             *     rolled back so a follow-up attempt starts clean. The error message
+             *     names the failing step (webhook, labels, or write-access probe).
+             */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             503: components["responses"]["RepoStoreUnavailable"];
         };
     };
