@@ -3,6 +3,7 @@ package webui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -37,6 +38,110 @@ func (h *apiHandler) ListRepos(w http.ResponseWriter, r *http.Request) {
 		out = append(out, toAPIRepoConfigView(repo))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// CreateRepo persists a new repo row from the body and, if the server has a
+// RepoOnboarder attached, runs it to install the webhook, ensure the loop/*
+// labels exist and verify write access. A duplicate name is a 409; a validation
+// failure is a 400; an onboarding failure rolls the row back and returns a 502
+// naming the failing step so the operator never lands on a half-configured repo.
+func (h *apiHandler) CreateRepo(w http.ResponseWriter, r *http.Request) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	var body apiv1.RepoCreate
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if body.Name == "" {
+		writeJSONError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	repo, err := buildNewRepo(body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx := r.Context()
+	if err := h.s.cfg.ConfigDB.CreateRepo(ctx, repo); err != nil {
+		if errors.Is(err, configdb.ErrAlreadyExists) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		// CreateRepo runs Config/Prompt/Repo.Validate before writing, so a
+		// bad input is a 400. Anything else is a genuine 500.
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.s.cfg.RepoOnboarder != nil {
+		if err := h.s.cfg.RepoOnboarder(ctx, repo); err != nil {
+			// Roll back so a retry from the UI starts clean. DeleteRepo is
+			// idempotent; ignoring its error is fine — a stuck row would
+			// surface as a 409 on the next attempt, which the operator can
+			// resolve by clicking through the existing edit surface.
+			_ = h.s.cfg.ConfigDB.DeleteRepo(ctx, repo.Name)
+			writeJSONError(w, http.StatusBadGateway, "onboarding failed: "+err.Error())
+			return
+		}
+	}
+	// Re-read to normalise duration truncation / builtin-flag rehydration
+	// the same way the edit endpoints do.
+	created, err := h.s.cfg.ConfigDB.LoadOne(ctx, repo.Name)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, toAPIRepoConfigView(created))
+}
+
+// buildNewRepo turns the API body into a *config.Repo ready for CreateRepo.
+// Applies the same defaults the file loader would (so the operator does not
+// have to pass every field) and seeds the built-in plan/code prompts unless
+// the caller opted out via seedDefaultPrompts=false.
+func buildNewRepo(body apiv1.RepoCreate) (*config.Repo, error) {
+	seed := true
+	if body.SeedDefaultPrompts != nil {
+		seed = *body.SeedDefaultPrompts
+	}
+	webhookSecret := ""
+	if body.WebhookSecret != nil {
+		webhookSecret = *body.WebhookSecret
+	}
+	cfg := &config.Config{
+		RepoURL:              body.Identity.RepoURL,
+		Usernames:            cloneNonEmpty(body.Identity.Usernames),
+		BotUsernames:         cloneNonEmpty(body.Identity.BotUsernames),
+		BotUsername:          body.Identity.BotUsername,
+		ExclusionLabels:      cloneNonEmpty(body.Identity.ExclusionLabels),
+		RateLimitWindow:      config.DefaultRateLimitWindow,
+		RateLimitMax:         config.DefaultRateLimitMax,
+		DefaultPrompts:       seed,
+		SupervisorNotifyURLs: cloneNonEmpty(body.Alerts.SupervisorNotifyURLs),
+		IdleAlertWindow:      time.Duration(body.Alerts.IdleAlertWindowSeconds) * time.Second,
+		StuckAlertWindow:     time.Duration(body.Alerts.StuckAlertWindowSeconds) * time.Second,
+		WebhookSecret:        webhookSecret,
+		WorkerImage:          body.Infra.WorkerImage,
+		Devcontainer:         body.Infra.Devcontainer,
+	}
+	cfg.ApplyDefaults()
+	repo := &config.Repo{
+		Name:    body.Name,
+		Config:  cfg,
+		Builtin: map[string]bool{},
+	}
+	if seed {
+		for _, name := range config.DefaultNames {
+			p, err := config.LoadDefaultPrompt(name)
+			if err != nil {
+				return nil, fmt.Errorf("seed default prompt %q: %w", name, err)
+			}
+			repo.Prompts = append(repo.Prompts, p)
+			repo.Builtin[name] = true
+		}
+	}
+	return repo, nil
 }
 
 // GetRepo returns one repo's editable config.

@@ -2,10 +2,12 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,6 +164,7 @@ func TestAPIv1ReposConfigDBUnavailable(t *testing.T) {
 	s, _ := newTestServer(t)
 	for _, e := range []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/repos"},
+		{http.MethodPost, "/api/v1/repos"},
 		{http.MethodGet, "/api/v1/repos/demo"},
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
@@ -398,6 +401,7 @@ func TestAPIv1ReposUnauthenticated(t *testing.T) {
 	s, _ := newTestServerWithConfigDB(t)
 	endpoints := []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/repos"},
+		{http.MethodPost, "/api/v1/repos"},
 		{http.MethodGet, "/api/v1/repos/demo"},
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
@@ -413,5 +417,214 @@ func TestAPIv1ReposUnauthenticated(t *testing.T) {
 				t.Errorf("status %d, want 401 — body=%s", w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+// createRepoBody returns a JSON body ready to POST /api/v1/repos with. The
+// name is parameterised so tests can create several rows without collisions.
+func createRepoBody(name string) string {
+	return `{
+		"name": "` + name + `",
+		"identity": {
+			"repoURL": "https://example.com/x/` + name + `",
+			"usernames": ["alice"],
+			"botUsernames": [],
+			"botUsername": "",
+			"exclusionLabels": []
+		},
+		"alerts": {
+			"idleAlertWindowSeconds": 21600,
+			"stuckAlertWindowSeconds": 1800,
+			"supervisorNotifyURLs": []
+		},
+		"infra": {
+			"workerImage": "",
+			"devcontainer": false
+		},
+		"webhookSecret": "0123456789abcdef0"
+	}`
+}
+
+// TestAPIv1CreateRepo is the acceptance test called out in the issue: POST a
+// new repo, then confirm the tick engine would see it via the same
+// *configdb.Store the daemon reads. Seeds the built-in plan/code prompts by
+// default so Repo.Validate is happy with a fresh row out of the box.
+func TestAPIv1CreateRepo(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", createRepoBody("fresh"))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201 — body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.RepoConfigView
+	decode(t, w, &got)
+	if got.Name != "fresh" {
+		t.Errorf("Name = %q, want %q", got.Name, "fresh")
+	}
+	if got.Identity.RepoURL != "https://example.com/x/fresh" {
+		t.Errorf("Identity.RepoURL = %q", got.Identity.RepoURL)
+	}
+	if !got.Webhook.WebhookSecretSet {
+		t.Errorf("Webhook.WebhookSecretSet = false, want true")
+	}
+	// The plaintext secret must not leak through the create response either.
+	if strings.Contains(w.Body.String(), "0123456789abcdef0") {
+		t.Errorf("POST response leaked plaintext webhook secret: %s", w.Body.String())
+	}
+	// Confirm the tick engine would see the row via the same store the
+	// daemon reads. Default seeding means both plan and code prompts land as
+	// builtin rows on the fresh repo.
+	repo, err := store.LoadOne(context.Background(), "fresh")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if len(repo.Prompts) != len(config.DefaultNames) {
+		t.Errorf("Prompts count = %d, want %d (default seeding)", len(repo.Prompts), len(config.DefaultNames))
+	}
+	for _, name := range config.DefaultNames {
+		if !repo.Builtin[name] {
+			t.Errorf("Builtin[%q] = false, want true for a default-seeded prompt", name)
+		}
+	}
+}
+
+// TestAPIv1CreateRepoDuplicate pins the 409 path: creating a repo with a name
+// that already exists must NOT clobber the existing row, so a mistyped name
+// on retry does not silently trash a live loop.
+func TestAPIv1CreateRepoDuplicate(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	// The demo repo is seeded in newTestServerWithConfigDB; use its name.
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", createRepoBody("demo"))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	// The pre-existing "demo" row must still hold its original values.
+	repo, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if repo.Config.RepoURL != "https://example.com/x/y" {
+		t.Errorf("existing repo was clobbered by a duplicate POST: RepoURL=%q",
+			repo.Config.RepoURL)
+	}
+}
+
+// TestAPIv1CreateRepoRejectsInvalid pins the 400 branch for repos that fail
+// Config.Validate — an empty usernames allowlist here.
+func TestAPIv1CreateRepoRejectsInvalid(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	body := `{
+		"name": "bad",
+		"identity": {
+			"repoURL": "https://example.com/x/y",
+			"usernames": [],
+			"botUsernames": [],
+			"botUsername": "",
+			"exclusionLabels": []
+		},
+		"alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+		"infra": {"workerImage": "", "devcontainer": false}
+	}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	// A failed create must not leave the row behind.
+	if _, err := store.LoadOne(context.Background(), "bad"); !errors.Is(err, configdb.ErrNotFound) {
+		t.Errorf("failed CreateRepo leaked a row: LoadOne err=%v", err)
+	}
+}
+
+// TestAPIv1CreateRepoMissingName pins the 400 for the "name is required"
+// pre-condition. Every other field is fine so only the missing name matters.
+func TestAPIv1CreateRepoMissingName(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	body := `{
+		"name": "",
+		"identity": {"repoURL": "https://example.com/x/y", "usernames": ["alice"], "botUsernames": [], "botUsername": "", "exclusionLabels": []},
+		"alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+		"infra": {"workerImage": "", "devcontainer": false}
+	}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateRepoMalformedJSON asserts that a bad body surfaces as 400
+// rather than crashing the handler.
+func TestAPIv1CreateRepoMalformedJSON(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", "not json")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1CreateRepoOptOutOfDefaultPrompts covers the `seedDefaultPrompts:
+// false` escape hatch: no prompts are seeded, so Repo.Validate rejects the
+// row — the operator is expected to supply prompts via a separate call.
+func TestAPIv1CreateRepoOptOutOfDefaultPrompts(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	body := `{
+		"name": "no-defaults",
+		"identity": {"repoURL": "https://example.com/x/y", "usernames": ["alice"], "botUsernames": [], "botUsername": "", "exclusionLabels": []},
+		"alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+		"infra": {"workerImage": "", "devcontainer": false},
+		"seedDefaultPrompts": false
+	}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 (no prompts → Repo.Validate fails) — body=%s", w.Code, w.Body.String())
+	}
+	if _, err := store.LoadOne(context.Background(), "no-defaults"); !errors.Is(err, configdb.ErrNotFound) {
+		t.Errorf("rejected create leaked a row: LoadOne err=%v", err)
+	}
+}
+
+// TestAPIv1CreateRepoRunsOnboarder pins that the injected RepoOnboarder is
+// invoked with the freshly-persisted repo, and its success leaves the row in
+// place for the tick engine.
+func TestAPIv1CreateRepoRunsOnboarder(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	var calls atomic.Int32
+	var sawName string
+	s.cfg.RepoOnboarder = func(_ context.Context, repo *config.Repo) error {
+		calls.Add(1)
+		sawName = repo.Name
+		return nil
+	}
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", createRepoBody("with-onboard"))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201 — body=%s", w.Code, w.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Errorf("RepoOnboarder call count = %d, want 1", calls.Load())
+	}
+	if sawName != "with-onboard" {
+		t.Errorf("RepoOnboarder saw name = %q, want %q", sawName, "with-onboard")
+	}
+	if _, err := store.LoadOne(context.Background(), "with-onboard"); err != nil {
+		t.Errorf("row absent after successful onboarding: %v", err)
+	}
+}
+
+// TestAPIv1CreateRepoOnboarderRollsBack pins the "no silent partial setup"
+// clause: an onboarding failure MUST roll the just-persisted row back so a
+// retry starts clean instead of tripping over a duplicate name.
+func TestAPIv1CreateRepoOnboarderRollsBack(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	s.cfg.RepoOnboarder = func(_ context.Context, _ *config.Repo) error {
+		return errors.New("simulated: forge token has no admin:repo_hook scope")
+	}
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", createRepoBody("rollback"))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502 — body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "admin:repo_hook") {
+		t.Errorf("502 body missing actionable error text: %s", w.Body.String())
+	}
+	// The row must be gone so the operator's retry does not hit a 409.
+	if _, err := store.LoadOne(context.Background(), "rollback"); !errors.Is(err, configdb.ErrNotFound) {
+		t.Errorf("row survived a failed onboarding: LoadOne err=%v", err)
 	}
 }
