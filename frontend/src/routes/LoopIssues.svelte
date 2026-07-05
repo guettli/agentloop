@@ -11,12 +11,14 @@
 
   let { loop }: { loop: string } = $props();
 
-  // Webhook-configured flag drives the "no webhook" warning banner. Sourced
-  // from listLoops rather than a per-loop endpoint so we do not add a new
-  // API route just for this one bit — the value flips only when an operator
-  // saves a new secret via the repo config page, which is rare enough that
-  // the tab reloads with the new value. See issue #713.
+  // Webhook-wired status drives the "no webhook wired" warning banner.
+  // Sourced from listLoops rather than a per-loop endpoint so we do not add
+  // a new API route just for these two fields. The daemon backs the flag
+  // with mirrorRegistry.webhookStatusFor; a serve-mode server without a
+  // live mirror reports webhookConfigured=true so we stay silent then. See
+  // issue #713.
   let webhookConfigured = $state<boolean | null>(null);
+  let webhookReason = $state<string>("");
 
   // Page size matches DefaultIssuePageSize on the server; first paint stays
   // light even on loops with hundreds of issues. Older issues come in via
@@ -144,10 +146,12 @@
       const loops: LoopView[] = await api.listLoops();
       const lv = loops.find((l) => l.name === loop);
       webhookConfigured = lv ? lv.webhookConfigured : null;
+      webhookReason = lv ? lv.webhookReason : "";
     } catch {
       // Best-effort — a listLoops failure just hides the banner rather than
       // colouring the whole page with an unrelated error.
       webhookConfigured = null;
+      webhookReason = "";
     }
   }
 
@@ -306,13 +310,17 @@
 
 {#if webhookConfigured === false}
   <div class="no-webhook-banner" role="status" aria-live="polite">
-    <strong>No webhook configured</strong>
+    <strong>No webhook wired</strong>
     <span>
       This loop only reacts on the <code>--interval</code> safety-net tick, so
       issue pickup, CI-gate resume and dependency unblocking wait up to that
-      interval. <a href={links.repo(loop)}>Configure a webhook secret</a> for
-      faster response (see the
-      <a href="https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#webhooks" target="_blank" rel="noopener">Kubernetes webhook guide</a>).
+      interval.
+      {#if webhookReason}
+        Reason: <code>{webhookReason}</code>.
+      {/if}
+      See the
+      <a href="https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#webhooks" target="_blank" rel="noopener">Kubernetes webhook guide</a>
+      to wire delivery.
     </span>
   </div>
 {/if}

@@ -627,6 +627,7 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 		RepoURL:           v.RepoURL,
 		Prompts:           prompts,
 		WebhookConfigured: v.WebhookConfigured,
+		WebhookReason:     v.WebhookReason,
 	}
 }
 

@@ -6,8 +6,10 @@
     type RepoIdentity,
     type RepoAlerts,
     type RepoInfra,
+    type PromptView,
   } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
+  import PromptEditor from "./PromptEditor.svelte";
 
   let { repo }: { repo: string } = $props();
 
@@ -15,6 +17,22 @@
   let loadError = $state<string | null>(null);
   let unavailable = $state(false);
   let loading = $state(true);
+
+  // Tab is UI-only for now; a deep-link URL (?tab=prompts) could be added later
+  // but the issue only asks for a Prompts tab on the detail page.
+  let tab = $state<"config" | "prompts">("config");
+
+  // Prompt tab state — the list is loaded lazily the first time the tab opens
+  // so the config-only workflow does not pay for a second fetch.
+  let prompts = $state<PromptView[]>([]);
+  let promptsLoaded = $state(false);
+  let promptsLoading = $state(false);
+  let promptsError = $state<string | null>(null);
+  let editingPrompt = $state<PromptView | null>(null);
+  let resetTarget = $state<PromptView | null>(null);
+  let resetBusy = $state(false);
+  let resetError = $state<string | null>(null);
+  let promptsFlash = $state<string | null>(null);
 
   // Per-section local form state — seeded from the loaded view and rewritten
   // on save so an aborted edit does not leak into the next re-open.
@@ -45,6 +63,14 @@
   let webhookBusy = $state(false);
   let removeBusy = $state(false);
   let showRemove = $state(false);
+
+  // Mirrors `config.DefaultNames`: names the server treats as "reset to
+  // embedded default" on DELETE rather than removing the row. Kept as a small
+  // constant here so the confirm-dialog copy reflects the actual semantics.
+  const BUILTIN_NAMES: readonly string[] = ["plan", "code"];
+  function isBuiltinName(name: string): boolean {
+    return BUILTIN_NAMES.includes(name);
+  }
 
   function blankIdentity(): RepoIdentity {
     return {
@@ -221,6 +247,67 @@
     }
   }
 
+  async function loadPrompts() {
+    promptsLoading = true;
+    promptsError = null;
+    try {
+      prompts = await api.listRepoPrompts(repo);
+      promptsLoaded = true;
+    } catch (err) {
+      promptsError = formatError(err);
+    } finally {
+      promptsLoading = false;
+    }
+  }
+
+  // openTab lazily loads the prompt list the first time the Prompts tab opens.
+  function openTab(name: "config" | "prompts") {
+    tab = name;
+    if (name === "prompts" && !promptsLoaded && !promptsLoading) {
+      void loadPrompts();
+    }
+  }
+
+  function onPromptSaved(updated: PromptView) {
+    // Splice the returned view over the row we edited so the list refresh does
+    // not flicker; a full reload also works but this keeps focus on the row.
+    const i = prompts.findIndex((p) => p.name === updated.name);
+    if (i >= 0) {
+      prompts[i] = updated;
+    } else {
+      prompts = [...prompts, updated].sort((a, b) => a.name.localeCompare(b.name));
+    }
+    editingPrompt = null;
+    promptsFlash = `Saved prompt "${updated.name}"`;
+  }
+
+  async function doReset() {
+    if (!resetTarget) return;
+    resetBusy = true;
+    resetError = null;
+    try {
+      const result = await api.deleteRepoPrompt(repo, resetTarget.name);
+      if (result) {
+        // Built-in name: server returned the reset (embedded default) row.
+        const i = prompts.findIndex((p) => p.name === result.name);
+        if (i >= 0) prompts[i] = result;
+        promptsFlash = `Reset "${result.name}" to the built-in default`;
+      } else {
+        // Custom name: server returned 204 and the row is gone.
+        const name = resetTarget.name;
+        prompts = prompts.filter((p) => p.name !== name);
+        promptsFlash = `Deleted prompt "${name}"`;
+      }
+      resetTarget = null;
+    } catch (err) {
+      // The "last prompt" delete lands here as ApiError(400) — the message the
+      // server sends (e.g. "repo has no prompts left") is surfaced inline.
+      resetError = formatError(err);
+    } finally {
+      resetBusy = false;
+    }
+  }
+
   async function doRemove() {
     removeBusy = true;
     removeError = null;
@@ -254,6 +341,26 @@
     <h2 style="margin-bottom:0.25rem">{view.name}</h2>
     <p class="muted" style="margin:0 0 1rem;word-break:break-all">{view.identity.repoURL || "—"}</p>
 
+    <div class="tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        class:active={tab === "config"}
+        aria-selected={tab === "config"}
+        onclick={() => openTab("config")}
+      >Config</button>
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        class:active={tab === "prompts"}
+        aria-selected={tab === "prompts"}
+        onclick={() => openTab("prompts")}
+      >Prompts</button>
+    </div>
+
+    {#if tab === "config"}
     <form class="card" onsubmit={saveIdentity}>
       <h3>Identity</h3>
       <label class="field">
@@ -376,6 +483,58 @@
         </button>
       </div>
     </div>
+    {:else if tab === "prompts"}
+    <div class="card">
+      <h3 style="margin:0">Prompts</h3>
+      <p class="muted" style="margin:0.25rem 0 0.75rem">
+        Each prompt drives one loop label; the tick engine picks up edits on the
+        next tick. Built-in names (<code>plan</code>, <code>code</code>) can be
+        reset to their embedded default; custom names are removed.
+      </p>
+      {#if promptsError}<p class="error">{promptsError}</p>{/if}
+      {#if promptsFlash}<p class="ok">{promptsFlash}</p>{/if}
+      {#if promptsLoading && prompts.length === 0}
+        <p class="muted">Loading…</p>
+      {:else if prompts.length === 0}
+        <p class="muted">No prompts.</p>
+      {:else}
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Source</th>
+              <th>Input label</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each prompts as p (p.name)}
+              <tr>
+                <td>
+                  <code>{p.name}</code>
+                  {#if p.builtin}
+                    <span class="badge grey" style="margin-left:0.5rem">built-in</span>
+                  {:else}
+                    <span class="badge accent" style="margin-left:0.5rem">override</span>
+                  {/if}
+                </td>
+                <td class="muted" style="word-break:break-all"><code>{p.path}</code></td>
+                <td class="muted"><code>{p.inputLabel}</code></td>
+                <td>
+                  <div class="row" style="gap:0.4rem;justify-content:flex-end">
+                    <button type="button" onclick={() => (editingPrompt = p)}>Edit</button>
+                    <button type="button" onclick={() => { resetError = null; resetTarget = p; }}>
+                      {p.builtin || isBuiltinName(p.name) ? "Reset" : "Delete"}
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
+    </div>
+    {/if}
   {/if}
 {/if}
 
@@ -401,7 +560,67 @@
   </div>
 {/if}
 
+{#if editingPrompt}
+  <PromptEditor
+    {repo}
+    prompt={editingPrompt}
+    onsaved={onPromptSaved}
+    oncancel={() => (editingPrompt = null)}
+  />
+{/if}
+
+{#if resetTarget}
+  {@const target = resetTarget}
+  {@const willReset = isBuiltinName(target.name)}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label={willReset ? "Confirm reset prompt" : "Confirm delete prompt"}>
+    <div class="modal">
+      <h3 style="margin-top:0">
+        {willReset ? "Reset" : "Delete"} prompt <code>{target.name}</code>?
+      </h3>
+      <p>
+        {#if willReset}
+          The row will be replaced with the embedded default and marked as
+          built-in. Any local edits to this prompt are discarded.
+        {:else}
+          The row will be removed from the repo. The tick engine stops
+          dispatching issues under this prompt on the next tick.
+        {/if}
+      </p>
+      {#if resetError}<p class="error">{resetError}</p>{/if}
+      <div class="actions">
+        <button type="button" onclick={() => (resetTarget = null)} disabled={resetBusy}>
+          Cancel
+        </button>
+        <button type="button" class="primary" onclick={doReset} disabled={resetBusy}>
+          {resetBusy ? "Working…" : willReset ? `Reset ${target.name}` : `Delete ${target.name}`}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
+  .tabs {
+    display: flex;
+    gap: 0.25rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    color: var(--muted);
+    padding: 0.5rem 0.9rem;
+  }
+  .tab.active {
+    color: var(--fg);
+    border-bottom-color: var(--accent);
+  }
+  .tab:hover:not(:disabled):not(.active) {
+    color: var(--fg);
+  }
   .ok {
     color: var(--green);
   }

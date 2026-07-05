@@ -861,14 +861,24 @@ export interface components {
             /** @description Names of the prompts declared under the loop. */
             prompts: string[];
             /**
-             * @description True when the loop's config-DB row has a `webhookSecret` set —
-             *     forge webhooks can wake the tick loop. False means the loop only
-             *     reacts on the `--interval` safety-net tick, so issue pickup,
-             *     CI-gate resume and dependency unblocking wait up to that interval
-             *     (issue #713). The SPA surfaces the false case as a banner on the
-             *     per-loop page and as a badge on the dashboard.
+             * @description True when the loop's forge webhook has been auto-installed and
+             *     wired (the daemon's `mirrorRegistry.webhookStatusFor` reports
+             *     `ok`). False means the loop only reacts on the `--interval`
+             *     safety-net tick, so issue pickup, CI-gate resume and dependency
+             *     unblocking wait up to that interval (issue #713). The SPA
+             *     surfaces the false case as a banner on the per-loop page and as
+             *     a badge on the dashboard. On a `serve`-mode server without a
+             *     live mirror this defaults to true — the SPA has no ground truth
+             *     to warn about, so it stays silent.
              */
             webhookConfigured: boolean;
+            /**
+             * @description Short human-readable reason `webhookConfigured` is false, e.g.
+             *     `auto-install failed: …`, `AGENTLOOP_WEBHOOK_SECRET unset on
+             *     the daemon`, `no webhook-base-url configured on the daemon`.
+             *     Empty when `webhookConfigured` is true.
+             */
+            webhookReason: string;
         };
         /**
          * @description One `configdb` repo row as the Web UI sees it. Groups the editable

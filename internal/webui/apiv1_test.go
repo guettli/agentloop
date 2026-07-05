@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -73,11 +72,12 @@ func TestAPIv1ListLoops(t *testing.T) {
 	if got[0].Name != "demo" || got[0].RepoURL != "https://example.com/x/y" {
 		t.Errorf("got=%+v", got[0])
 	}
-	// The default fixture has no webhookSecret set, so the SPA must render the
-	// "no webhook" warning (issue #713). Assert the flag surfaces the false
-	// case verbatim rather than defaulting to true silently.
-	if got[0].WebhookConfigured {
-		t.Errorf("webhookConfigured = true for fixture without webhookSecret; got=%+v", got[0])
+	// The default test server does not wire Data.WebhookStatus (there is no
+	// live mirror to observe), so WebhookConfigured must default to true
+	// with an empty reason — otherwise every serve-mode UI would show a
+	// spurious "no webhook" banner (issue #713).
+	if !got[0].WebhookConfigured || got[0].WebhookReason != "" {
+		t.Errorf("default fixture must report webhookConfigured=true reason=\"\"; got=%+v", got[0])
 	}
 	// The test loop ships only plan.md but does not opt out of the built-in
 	// default prompts — assert that "plan" is among the names rather than
@@ -93,19 +93,18 @@ func TestAPIv1ListLoops(t *testing.T) {
 	}
 }
 
-// TestAPIv1ListLoopsWebhookConfigured verifies the WebhookConfigured flag
-// flips to true once the repo's webhookSecret is set. Guards against the
-// "no webhook" banner sticking on every loop when the operator did configure
-// one (issue #713).
-func TestAPIv1ListLoopsWebhookConfigured(t *testing.T) {
+// TestAPIv1ListLoopsWebhookStatus proves the WebhookConfigured/WebhookReason
+// pair flows straight through from Data.WebhookStatus — the daemon-only
+// signal the SPA uses to draw the "no webhook wired" banner (issue #713).
+func TestAPIv1ListLoopsWebhookStatus(t *testing.T) {
 	s, _ := newTestServer(t)
-	repo, err := s.cfg.Data.FindRepo("demo")
-	if err != nil {
-		t.Fatalf("FindRepo: %v", err)
-	}
-	repo.Config.WebhookSecret = strings.Repeat("s", 16)
-	if err := s.cfg.Data.ConfigStore.UpsertRepo(context.Background(), repo); err != nil {
-		t.Fatalf("UpsertRepo: %v", err)
+	// Simulate the daemon's mirrorRegistry.webhookStatusFor reporting
+	// "auto-install failed" for this loop.
+	s.cfg.Data.WebhookStatus = func(loop string) (bool, string) {
+		if loop == "demo" {
+			return false, "auto-install failed: 403 admin:repo_hook missing"
+		}
+		return true, ""
 	}
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops", "")
 	if w.Code != http.StatusOK {
@@ -113,8 +112,14 @@ func TestAPIv1ListLoopsWebhookConfigured(t *testing.T) {
 	}
 	var got []apiv1.LoopView
 	decode(t, w, &got)
-	if len(got) != 1 || !got[0].WebhookConfigured {
-		t.Errorf("webhookConfigured = false after setting webhookSecret; got=%+v", got)
+	if len(got) != 1 {
+		t.Fatalf("len(loops)=%d, want 1", len(got))
+	}
+	if got[0].WebhookConfigured {
+		t.Errorf("webhookConfigured=true, want false; got=%+v", got[0])
+	}
+	if !strings.Contains(got[0].WebhookReason, "auto-install failed") {
+		t.Errorf("webhookReason=%q, want the daemon's reason", got[0].WebhookReason)
 	}
 }
 

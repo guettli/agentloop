@@ -75,9 +75,14 @@
       {#if !loop.webhookConfigured}
         <div
           class="no-webhook-warning"
-          title="This loop only reacts on the --interval safety-net tick. Configure a webhook secret for faster response."
+          title={loop.webhookReason
+            ? `Webhook not wired: ${loop.webhookReason}. This loop only reacts on the --interval safety-net tick.`
+            : "This loop only reacts on the --interval safety-net tick."}
         >
           ⚠ No webhook — tick-only
+          {#if loop.webhookReason}
+            <span class="reason">({loop.webhookReason})</span>
+          {/if}
         </div>
       {/if}
     </a>
@@ -99,5 +104,9 @@
     border-radius: 4px;
     font-size: 0.8rem;
     display: inline-block;
+  }
+  .no-webhook-warning .reason {
+    opacity: 0.75;
+    font-style: italic;
   }
 </style>
