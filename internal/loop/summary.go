@@ -26,6 +26,13 @@ const WorkerPodLogFile = "worker-pod.log"
 // entries appear last.
 const WorkerPodEventsFile = "worker-pod-events.txt"
 
+// WorkerPodInfoFile is the per-run sidecar carrying the worker Pod's
+// identifying info (namespace, pod name, container name, container image,
+// node name). Written for every run — success or failure — before
+// dispatcher.Cleanup deletes the Job, so the per-run Web UI can render a
+// collapsed "Kubernetes" info box on every run (issue #704).
+const WorkerPodInfoFile = "worker-pod-info.json"
+
 // summaryDelimiter introduced the legacy "Agentloop runs" markdown table that
 // the loop appended to every issue body. The table has been retired in favour
 // of the collapsed agentloop:timeline block (see timeline_render.go), but the
@@ -87,12 +94,51 @@ type startFailure struct {
 	Kind string `json:"kind,omitempty"`
 }
 
+// workerPodInfo is the on-disk shape of worker-pod-info.json. Keep the JSON
+// layout backwards-compatible: existing sidecars on disk must still decode
+// into this struct. See internal/webui/data.go for the read side.
+type workerPodInfo struct {
+	Namespace      string `json:"namespace,omitempty"`
+	PodName        string `json:"podName,omitempty"`
+	ContainerName  string `json:"containerName,omitempty"`
+	ContainerImage string `json:"containerImage,omitempty"`
+	NodeName       string `json:"nodeName,omitempty"`
+}
+
+// writePodInfoSidecar persists worker-pod-info.json when the diagnostics
+// bundle carries at least one identifying field. Errors are swallowed for
+// the same reason writeWorkerDiagnostics swallows its own — a sidecar write
+// failure must not flip the run's outcome.
+func writePodInfoSidecar(runDir string, diag agent.WorkerDiagnostics) {
+	if runDir == "" {
+		return
+	}
+	// Nothing worth persisting: a non-Kubernetes dispatcher (unit tests) or
+	// a Pod that was already GC'd before we asked.
+	if diag.Namespace == "" && diag.PodName == "" && diag.NodeName == "" && diag.ContainerImage == "" && diag.ContainerName == "" {
+		return
+	}
+	body := workerPodInfo{
+		Namespace:      diag.Namespace,
+		PodName:        diag.PodName,
+		ContainerName:  diag.ContainerName,
+		ContainerImage: diag.ContainerImage,
+		NodeName:       diag.NodeName,
+	}
+	if data, err := json.Marshal(body); err == nil {
+		_ = os.WriteFile(filepath.Join(runDir, WorkerPodInfoFile), data, 0o644)
+	}
+}
+
 // writeWorkerDiagnostics fetches whatever post-mortem information the
 // dispatcher can still recover about the worker (container log, Pod/Job
 // Events) and persists it alongside start-failure.json as worker-pod.log and
-// worker-pod-events.txt. Called from every no-output classification site so
-// the per-run Web UI carries the real "why did this fail" signal that used to
-// require `kubectl logs job/<name>` (issue #671).
+// worker-pod-events.txt. It also writes worker-pod-info.json (issue #704) so
+// the per-run Web UI can surface the Pod's namespace / pod name / node /
+// image on a failed run without a second round-trip. Called from every
+// no-output classification site so the per-run Web UI carries the real "why
+// did this fail" signal that used to require `kubectl logs job/<name>`
+// (issue #671).
 //
 // Errors are logged, not returned: a diagnostics-collection failure must
 // never flip the run's outcome. An empty runDir or a nil dispatcher is a
@@ -118,6 +164,29 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 		body := strings.Join(diag.Events, "\n") + "\n"
 		_ = os.WriteFile(filepath.Join(runDir, WorkerPodEventsFile), []byte(body), 0o644)
 	}
+	writePodInfoSidecar(runDir, diag)
+}
+
+// writeWorkerPodInfo persists worker-pod-info.json on the success path.
+// Called from finishOneAndCleanup before dispatcher.Cleanup deletes the Job,
+// so the per-run Web UI can render a "Kubernetes" info box on every run —
+// not just failed ones (issue #704).
+//
+// This is the lightweight counterpart to writeWorkerDiagnostics: it fetches
+// only the identifying Pod fields via Dispatcher.PodInfo, avoiding the
+// several-KiB log fetch a successful run does not need. Errors are logged,
+// not returned; an empty runDir or nil dispatcher is a no-op.
+func writeWorkerPodInfo(ctx context.Context, runDir string, d agent.Dispatcher, info lock.Info) {
+	if runDir == "" || d == nil {
+		return
+	}
+	diag, err := d.PodInfo(ctx, info)
+	if err != nil {
+		log.Printf("worker pod info for %s: %v", filepath.Base(runDir), err)
+		// Fall through: whatever partial diag was populated is still worth
+		// writing.
+	}
+	writePodInfoSidecar(runDir, diag)
 }
 
 // writeStartFailure persists the per-run start-failure.json sidecar. Errors

@@ -3886,6 +3886,16 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 func (r *Runner) finishOneAndCleanup(ctx context.Context, p *config.Prompt, issue forges.Issue, info lock.Info) error {
 	err := r.finishOne(ctx, p, issue)
 	if info.Match != "" {
+		// Capture the worker Pod's identifying info (namespace / pod name /
+		// node / container image) before Cleanup deletes the Job. Every run
+		// — success or failure — gets the sidecar so the per-run Web UI's
+		// "Kubernetes" info box renders on every run (issue #704). Failed
+		// runs may already have written this via writeWorkerDiagnostics;
+		// writePodInfoSidecar is a plain os.WriteFile, so the second call
+		// just overwrites the same content.
+		if runDir, ok, rdErr := r.store(issue.Number).LatestRunDir(); rdErr == nil && ok {
+			writeWorkerPodInfo(ctx, runDir, r.dispatcher(), info)
+		}
 		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
 			log.Printf("issue %d: cleanup worker %q: %v", issue.Number, info.Match, cerr)
 		}

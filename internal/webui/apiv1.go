@@ -725,17 +725,23 @@ func toAPITimelineEvent(e TimelineEvent) apiv1.TimelineEvent {
 
 func toAPIRunDetail(d *RunDetail) apiv1.RunDetail {
 	rd := apiv1.RunDetail{
-		LoopName:        d.LoopName,
-		IssueNum:        int32(d.IssueNum),
-		Name:            d.Name,
-		Start:           d.Start,
-		Result:          toAPIRunResult(d.Result),
-		Transcript:      toAPITranscript(d.Transcript),
-		HasOutput:       d.HasOutput,
-		HasPrompt:       d.HasPrompt,
-		HasStderr:       d.HasStderr,
-		StderrTail:      d.StderrTail,
-		StderrTruncated: d.StderrTruncated,
+		LoopName:           d.LoopName,
+		IssueNum:           int32(d.IssueNum),
+		Name:               d.Name,
+		Start:              d.Start,
+		Result:             toAPIRunResult(d.Result),
+		Transcript:         toAPITranscript(d.Transcript),
+		HasOutput:          d.HasOutput,
+		HasPrompt:          d.HasPrompt,
+		HasStderr:          d.HasStderr,
+		HasPodLog:          d.HasPodLog,
+		HasPodEvents:       d.HasPodEvents,
+		StderrTail:         d.StderrTail,
+		StderrTruncated:    d.StderrTruncated,
+		PodLogTail:         d.PodLogTail,
+		PodLogTruncated:    d.PodLogTruncated,
+		PodEventsTail:      d.PodEventsTail,
+		PodEventsTruncated: d.PodEventsTruncated,
 	}
 	if d.StartFailure != nil {
 		rd.StartFailure = &apiv1.StartFailureView{
@@ -745,6 +751,15 @@ func toAPIRunDetail(d *RunDetail) apiv1.RunDetail {
 			AgentStarted: d.StartFailure.AgentStarted,
 			Timeout:      d.StartFailure.Timeout,
 			Kind:         d.StartFailure.Kind,
+		}
+	}
+	if d.WorkerPodInfo != nil {
+		rd.WorkerPodInfo = &apiv1.WorkerPodInfo{
+			Namespace:      &d.WorkerPodInfo.Namespace,
+			PodName:        &d.WorkerPodInfo.PodName,
+			ContainerName:  &d.WorkerPodInfo.ContainerName,
+			ContainerImage: &d.WorkerPodInfo.ContainerImage,
+			NodeName:       &d.WorkerPodInfo.NodeName,
 		}
 	}
 	return rd

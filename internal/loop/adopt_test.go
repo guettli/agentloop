@@ -50,6 +50,10 @@ func (a *adoptTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.Wor
 	return agent.WorkerDiagnostics{}, nil
 }
 
+func (a *adoptTestDispatcher) PodInfo(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return agent.WorkerDiagnostics{}, nil
+}
+
 func TestAdoptWorkersWritesMissingLockfile(t *testing.T) {
 	// Scenario: the leader rolled mid-tick. The new leader has no lockfile
 	// for issue 5 even though its worker Job is still running. adoptWorkers

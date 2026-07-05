@@ -4935,6 +4935,14 @@ func (d *infraTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.Wor
 	return d.diag, nil
 }
 
+func (d *infraTestDispatcher) PodInfo(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	out := d.diag
+	out.PodLog = nil
+	out.PodLogTruncated = false
+	out.Events = nil
+	return out, nil
+}
+
 // stageInfraFailure prepares the issue's per-issue state to mimic a worker
 // Pod that never produced output.json: a stale lock and a created run dir
 // with no output.json. The caller installs a stub dispatcher that will tell
@@ -5294,6 +5302,14 @@ func (*timeoutTestDispatcher) Cleanup(context.Context, lock.Info) error { return
 
 func (d *timeoutTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
 	return d.diag, nil
+}
+
+func (d *timeoutTestDispatcher) PodInfo(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	out := d.diag
+	out.PodLog = nil
+	out.PodLogTruncated = false
+	out.Events = nil
+	return out, nil
 }
 
 // stageTimeoutMissingOutput is the missing-output variant of the mid-flight

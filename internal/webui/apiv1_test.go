@@ -756,6 +756,51 @@ func TestAPIv1GetRun(t *testing.T) {
 	}
 }
 
+// TestAPIv1GetRunMapsWorkerPodInfo verifies the /api/v1 mapping for the
+// worker-pod-info.json sidecar so the SPA sees the same node / pod / image
+// the loop runner captured (issue #704).
+func TestAPIv1GetRunMapsWorkerPodInfo(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	runStart := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	writeAPITestIssue(t, dataDir, "demo", 8, "plan", runStart)
+
+	metaDir := filepath.Join(dataDir, "demo", "issues", "8"+MetaSuffix)
+	starts, err := meta.New(metaDir).RunStarts()
+	if err != nil || len(starts) != 1 {
+		t.Fatalf("RunStarts: starts=%v err=%v", starts, err)
+	}
+	runName := runDirName(starts[0])
+	runDir := filepath.Join(metaDir, runName)
+	body := `{"namespace":"agentloop","podName":"worker-xyz","containerName":"worker","containerImage":"ghcr.io/example/worker:v9","nodeName":"node-z"}`
+	if err := os.WriteFile(filepath.Join(runDir, "worker-pod-info.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/8/runs/"+runName, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var rd apiv1.RunDetail
+	decode(t, w, &rd)
+	if rd.WorkerPodInfo == nil {
+		t.Fatalf("WorkerPodInfo = nil, want mapped from sidecar")
+	}
+	got := rd.WorkerPodInfo
+	if got.Namespace == nil || *got.Namespace != "agentloop" {
+		t.Errorf("Namespace = %v, want agentloop", got.Namespace)
+	}
+	if got.PodName == nil || *got.PodName != "worker-xyz" {
+		t.Errorf("PodName = %v, want worker-xyz", got.PodName)
+	}
+	if got.NodeName == nil || *got.NodeName != "node-z" {
+		t.Errorf("NodeName = %v, want node-z", got.NodeName)
+	}
+	if got.ContainerImage == nil || *got.ContainerImage != "ghcr.io/example/worker:v9" {
+		t.Errorf("ContainerImage = %v, want ghcr.io/example/worker:v9", got.ContainerImage)
+	}
+}
+
 func TestAPIv1GetRunNotFound(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir

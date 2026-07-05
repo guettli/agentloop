@@ -159,12 +159,30 @@ func (c *Client) DeleteJob(ctx context.Context, namespace, name string) error {
 }
 
 // Pod is the (small) subset of v1.Pod the dispatcher reads to classify a
-// finished Job's worker as an infra failure or an agent failure. We only
-// need the status — name and reason at the Pod level plus the per-container
-// state — so we don't model the full PodSpec here.
+// finished Job's worker as an infra failure or an agent failure, plus the
+// handful of Spec fields that let the per-run Web UI surface which node,
+// container image and pod ran the agent (issue #704).
 type Pod struct {
-	Metadata ObjectMeta `json:"metadata"`
-	Status   PodStatus  `json:"status,omitempty"`
+	Metadata ObjectMeta  `json:"metadata"`
+	Spec     PodSpecView `json:"spec,omitempty"`
+	Status   PodStatus   `json:"status,omitempty"`
+}
+
+// PodSpecView is the (very small) subset of v1.PodSpec we read: NodeName so
+// the per-run Web UI can name the worker's node, and Containers[].Image so
+// the same page can name the container image (issue #704). We don't model
+// the rest of the PodSpec here.
+type PodSpecView struct {
+	NodeName   string          `json:"nodeName,omitempty"`
+	Containers []ContainerSpec `json:"containers,omitempty"`
+}
+
+// ContainerSpec is the minimal per-container Spec entry the Web UI reads:
+// just the image reference. Name/env/args are already captured elsewhere or
+// not needed for the "Kubernetes" info box.
+type ContainerSpec struct {
+	Name  string `json:"name,omitempty"`
+	Image string `json:"image,omitempty"`
 }
 
 // PodStatus is the (small) subset of v1.PodStatus we read.
@@ -172,6 +190,7 @@ type PodStatus struct {
 	Phase             string            `json:"phase,omitempty"`
 	Reason            string            `json:"reason,omitempty"`
 	Message           string            `json:"message,omitempty"`
+	HostIP            string            `json:"hostIP,omitempty"`
 	Conditions        []PodCondition    `json:"conditions,omitempty"`
 	ContainerStatuses []ContainerStatus `json:"containerStatuses,omitempty"`
 }
@@ -188,9 +207,13 @@ type PodCondition struct {
 
 // ContainerStatus is the (small) subset of v1.ContainerStatus we read: the
 // state discriminator tells us whether the container ever reached Running or
-// Terminated (the agent ran) or is stuck in Waiting (infra failure).
+// Terminated (the agent ran) or is stuck in Waiting (infra failure). Image
+// is the actually-pulled image reference — populated once the container has
+// been created and used by the "Kubernetes" info box on the per-run page
+// (issue #704).
 type ContainerStatus struct {
 	Name  string         `json:"name,omitempty"`
+	Image string         `json:"image,omitempty"`
 	State ContainerState `json:"state,omitempty"`
 }
 

@@ -1129,3 +1129,90 @@ func TestRunSurfacesPodDiagnostics(t *testing.T) {
 		t.Errorf("RunFile(worker-pod-events.txt) = (%q, %v), want (%q, nil)", b, err, events)
 	}
 }
+
+// TestRunSurfacesWorkerPodInfo asserts that RunDetail carries the parsed
+// worker-pod-info.json sidecar so the per-run Web UI can render its
+// collapsed "Kubernetes" info box (issue #704).
+func TestRunSurfacesWorkerPodInfo(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "11"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	runDir, err := store.CreateRun(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"namespace":"agentloop","podName":"worker-abc","containerName":"worker","containerImage":"ghcr.io/example/worker:v3","nodeName":"node-c"}`
+	if err := os.WriteFile(filepath.Join(runDir, "worker-pod-info.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	rd, err := d.Run("demo", 11, runDirName(now))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rd.WorkerPodInfo == nil {
+		t.Fatalf("WorkerPodInfo = nil, want populated")
+	}
+	got := rd.WorkerPodInfo
+	if got.Namespace != "agentloop" || got.PodName != "worker-abc" ||
+		got.ContainerName != "worker" || got.NodeName != "node-c" ||
+		got.ContainerImage != "ghcr.io/example/worker:v3" {
+		t.Errorf("WorkerPodInfo = %+v, want the sidecar's fields", *got)
+	}
+}
+
+// TestRunAbsentWorkerPodInfo asserts that RunDetail.WorkerPodInfo stays nil
+// when the sidecar is missing — older runs or a non-Kubernetes dispatcher.
+// The Web UI then hides the "Kubernetes" box entirely.
+func TestRunAbsentWorkerPodInfo(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 6, 12, 0, 0, 0, time.UTC)
+	metaDir := filepath.Join(dataDir, "demo", "issues", "12"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := meta.New(metaDir)
+	if _, err := store.CreateRun(now); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	rd, err := d.Run("demo", 12, runDirName(now))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rd.WorkerPodInfo != nil {
+		t.Errorf("WorkerPodInfo = %+v, want nil when the sidecar is absent", *rd.WorkerPodInfo)
+	}
+}

@@ -18,6 +18,7 @@ export type RunView = Schemas["RunView"];
 export type RunDetail = Schemas["RunDetail"];
 export type RunResult = Schemas["RunResult"];
 export type StartFailureView = Schemas["StartFailureView"];
+export type WorkerPodInfo = Schemas["WorkerPodInfo"];
 export type Transcript = Schemas["Transcript"];
 export type TranscriptEntry = Schemas["TranscriptEntry"];
 export type TimelineSegment = Schemas["TimelineSegment"];

@@ -1426,6 +1426,26 @@ export interface components {
             podEventsTail: string;
             /** @description True when the on-disk events file exceeded the tail cap. */
             podEventsTruncated: boolean;
+            workerPodInfo?: components["schemas"]["WorkerPodInfo"];
+        };
+        /**
+         * @description Identifying info for the Kubernetes Pod that ran one agent run —
+         *     namespace, pod name, container name, container image and node name.
+         *     Loaded from `worker-pod-info.json` in the run directory (written by
+         *     the loop runner before `Dispatcher.Cleanup` deletes the Job). The
+         *     per-run Web UI surfaces this via a collapsed "Kubernetes" info box
+         *     so an operator can see the node / pod / image without shelling into
+         *     the cluster (issue #704). Absent when the sidecar is missing (older
+         *     runs, or a non-Kubernetes dispatcher in tests). Every field is
+         *     optional — the Pod may have been GC'd before the loop asked, or the
+         *     dispatcher may not know a particular field.
+         */
+        WorkerPodInfo: {
+            namespace?: string;
+            podName?: string;
+            containerName?: string;
+            containerImage?: string;
+            nodeName?: string;
         };
         /**
          * @description Persisted classification for a run that never produced a usable

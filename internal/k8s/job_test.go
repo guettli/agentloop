@@ -978,10 +978,15 @@ func diagnosticsHandler(t *testing.T, pods []Pod, podLog string, logStatus int, 
 func TestJobDispatcherDiagnosticsCollectsLogAndEvents(t *testing.T) {
 	pods := []Pod{{
 		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Spec: PodSpecView{
+			NodeName:   "node-a",
+			Containers: []ContainerSpec{{Name: "worker", Image: "ghcr.io/example/worker:v1"}},
+		},
 		Status: PodStatus{
 			Phase: "Failed",
 			ContainerStatuses: []ContainerStatus{{
-				Name: "worker",
+				Name:  "worker",
+				Image: "ghcr.io/example/worker:v1",
 				State: ContainerState{Terminated: &ContainerStateTerminated{
 					ExitCode: 1, Reason: "Error",
 				}},
@@ -1011,6 +1016,15 @@ func TestJobDispatcherDiagnosticsCollectsLogAndEvents(t *testing.T) {
 	}
 	if diag.ContainerName != "worker" {
 		t.Errorf("ContainerName = %q, want worker", diag.ContainerName)
+	}
+	if diag.Namespace != "agentloop" {
+		t.Errorf("Namespace = %q, want agentloop", diag.Namespace)
+	}
+	if diag.NodeName != "node-a" {
+		t.Errorf("NodeName = %q, want node-a", diag.NodeName)
+	}
+	if diag.ContainerImage != "ghcr.io/example/worker:v1" {
+		t.Errorf("ContainerImage = %q, want ghcr.io/example/worker:v1", diag.ContainerImage)
 	}
 	if string(diag.PodLog) != "hello\nworld\n" {
 		t.Errorf("PodLog = %q, want %q", diag.PodLog, "hello\nworld\n")
@@ -1075,6 +1089,120 @@ func TestJobDispatcherDiagnosticsEmptyMatchIsNoop(t *testing.T) {
 	}
 	if diag.PodName != "" || diag.PodLog != nil || len(diag.Events) != 0 {
 		t.Errorf("Diagnostics(empty) should return a zero value, got %+v", diag)
+	}
+}
+
+// TestJobDispatcherPodInfoCollectsNamespaceNodeAndImage covers the success-
+// path helper used by finishOneAndCleanup: only the identifying fields
+// (namespace / pod name / node / image / container name) get populated —
+// the container log and Events must not be fetched (issue #704).
+func TestJobDispatcherPodInfoCollectsNamespaceNodeAndImage(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-ok"},
+		Spec: PodSpecView{
+			NodeName:   "node-x",
+			Containers: []ContainerSpec{{Name: "worker", Image: "ghcr.io/example/worker:v2"}},
+		},
+		Status: PodStatus{
+			Phase: "Succeeded",
+			ContainerStatuses: []ContainerStatus{{
+				Name:  "worker",
+				Image: "ghcr.io/example/worker:v2",
+				State: ContainerState{Terminated: &ContainerStateTerminated{ExitCode: 0}},
+			}},
+		},
+	}}
+	logCalls := 0
+	eventCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(podList{Items: pods})
+	})
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods/", func(w http.ResponseWriter, r *http.Request) {
+		// /pods/<name>/log — must NOT be called by PodInfo.
+		logCalls++
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/v1/namespaces/agentloop/events", func(w http.ResponseWriter, r *http.Request) {
+		// Events endpoint — must NOT be called by PodInfo.
+		eventCalls++
+		w.WriteHeader(http.StatusOK)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	info, err := d.PodInfo(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("PodInfo: %v", err)
+	}
+	if info.Namespace != "agentloop" {
+		t.Errorf("Namespace = %q, want agentloop", info.Namespace)
+	}
+	if info.PodName != "worker-pod-ok" {
+		t.Errorf("PodName = %q, want worker-pod-ok", info.PodName)
+	}
+	if info.NodeName != "node-x" {
+		t.Errorf("NodeName = %q, want node-x", info.NodeName)
+	}
+	if info.ContainerName != "worker" {
+		t.Errorf("ContainerName = %q, want worker", info.ContainerName)
+	}
+	if info.ContainerImage != "ghcr.io/example/worker:v2" {
+		t.Errorf("ContainerImage = %q, want ghcr.io/example/worker:v2", info.ContainerImage)
+	}
+	if info.PodLog != nil || len(info.Events) != 0 {
+		t.Errorf("PodInfo should not populate log/events, got %+v", info)
+	}
+	if logCalls != 0 {
+		t.Errorf("PodInfo must not hit the pod-log endpoint, got %d calls", logCalls)
+	}
+	if eventCalls != 0 {
+		t.Errorf("PodInfo must not hit the events endpoint, got %d calls", eventCalls)
+	}
+}
+
+// TestJobDispatcherPodInfoFallsBackToSpecImage guards the code path where the
+// container never reached a status (image never resolved) — PodInfo should
+// still surface the declared spec.containers[0].image.
+func TestJobDispatcherPodInfoFallsBackToSpecImage(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pending"},
+		Spec: PodSpecView{
+			NodeName:   "node-y",
+			Containers: []ContainerSpec{{Name: "worker", Image: "ghcr.io/example/worker:v3"}},
+		},
+		Status: PodStatus{Phase: "Pending"},
+	}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(podList{Items: pods})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	info, err := d.PodInfo(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("PodInfo: %v", err)
+	}
+	if info.ContainerImage != "ghcr.io/example/worker:v3" {
+		t.Errorf("ContainerImage = %q, want spec fallback ghcr.io/example/worker:v3", info.ContainerImage)
+	}
+	if info.NodeName != "node-y" {
+		t.Errorf("NodeName = %q, want node-y", info.NodeName)
+	}
+}
+
+// TestJobDispatcherPodInfoEmptyMatchIsNoop mirrors the Diagnostics no-op.
+func TestJobDispatcherPodInfoEmptyMatchIsNoop(t *testing.T) {
+	d := &JobDispatcher{Namespace: "agentloop"}
+	info, err := d.PodInfo(context.Background(), lock.Info{})
+	if err != nil {
+		t.Fatalf("PodInfo(empty) err = %v, want nil", err)
+	}
+	if info.PodName != "" || info.ContainerImage != "" || info.NodeName != "" {
+		t.Errorf("PodInfo(empty) should return a zero value, got %+v", info)
 	}
 }
 

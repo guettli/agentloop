@@ -59,6 +59,14 @@ type Dispatcher interface {
 	// diagnostics-collection failure must never flip the run's outcome
 	// (issue #671).
 	Diagnostics(ctx context.Context, info lock.Info) (WorkerDiagnostics, error)
+	// PodInfo returns just the namespace / pod / node / container image
+	// fields of WorkerDiagnostics, without pulling the container log or
+	// Events. The loop runner calls it before dispatcher.Cleanup deletes
+	// the worker Job so the per-run Web UI can render a "Kubernetes" info
+	// box on every run, not just failed ones (issue #704). Errors are
+	// logged, not surfaced — a PodInfo failure must never flip the run's
+	// outcome.
+	PodInfo(ctx context.Context, info lock.Info) (WorkerDiagnostics, error)
 }
 
 // WorkerDiagnostics is the post-mortem bundle Dispatcher.Diagnostics returns
@@ -66,12 +74,28 @@ type Dispatcher interface {
 // (the log endpoint 400s while the container is still Waiting, the Pod may be
 // gone before we ask for Events, ...). The loop runner writes whatever it got.
 type WorkerDiagnostics struct {
+	// Namespace is the Kubernetes namespace the worker Pod lived in. Empty
+	// when the dispatcher is not Kubernetes-backed (unit test dispatchers).
+	// Surfaced by the "Kubernetes" info box on the per-run Web UI (issue
+	// #704).
+	Namespace string
 	// PodName is the worker Pod inspected. Empty when the Job's Pod was
 	// already GC'd (TTL controller / Cleanup ran) or never scheduled.
 	PodName string
 	// ContainerName is the worker container inside PodName. Empty when the
 	// Pod had no ContainerStatuses to point at one.
 	ContainerName string
+	// ContainerImage is the actually-scheduled container image reference for
+	// the worker container. Populated from status.containerStatuses[0].image
+	// once the container has been created (so it carries the resolved image
+	// after ImagePull), falling back to spec.containers[0].image otherwise.
+	// Empty when the Pod was already GC'd. Surfaced by the "Kubernetes"
+	// info box on the per-run Web UI (issue #704).
+	ContainerImage string
+	// NodeName is the Kubernetes node the worker Pod was scheduled onto.
+	// Empty for pending Pods (never scheduled) and for GC'd Pods. Surfaced
+	// by the "Kubernetes" info box on the per-run Web UI (issue #704).
+	NodeName string
 	// PodLog is the raw bytes of the worker container's stdout+stderr, up to
 	// whatever byte cap the dispatcher applied. Empty when the container
 	// never reached Running (log endpoint 400s) or when the Pod is gone.

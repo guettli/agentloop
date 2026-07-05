@@ -280,6 +280,24 @@ type RunDetail struct {
 	PodEventsTail string
 	// PodEventsTruncated mirrors PodLogTruncated for the events sidecar.
 	PodEventsTruncated bool
+	// WorkerPodInfo is the identifying info of the worker Kubernetes Pod
+	// (namespace, pod name, container name, container image, node name),
+	// loaded from runDir/worker-pod-info.json. Populated for every run — the
+	// loop runner captures it before dispatcher.Cleanup deletes the Job.
+	// Nil when the sidecar is absent (older runs, or a non-Kubernetes
+	// dispatcher in tests). See issue #704.
+	WorkerPodInfo *WorkerPodInfo
+}
+
+// WorkerPodInfo mirrors internal/loop.workerPodInfo, decoded for the API
+// boundary. Any field can be empty (the Pod may have been GC'd before we
+// asked, or the dispatcher may not be Kubernetes-backed).
+type WorkerPodInfo struct {
+	Namespace      string
+	PodName        string
+	ContainerName  string
+	ContainerImage string
+	NodeName       string
 }
 
 // StartFailureView mirrors internal/loop.startFailure, decoded for the API
@@ -1662,7 +1680,41 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 		rd.PodEventsTail = tail
 		rd.PodEventsTruncated = truncated
 	}
+	if pi, ok := readWorkerPodInfo(runDir); ok {
+		rd.WorkerPodInfo = pi
+	}
 	return rd, nil
+}
+
+// readWorkerPodInfo loads runDir/worker-pod-info.json into a WorkerPodInfo.
+// The second return value is false when the file is absent or unreadable —
+// or when every field is empty (nothing to show) — so callers can leave the
+// field nil and the per-run Web UI hides the "Kubernetes" box entirely.
+func readWorkerPodInfo(runDir string) (*WorkerPodInfo, bool) {
+	data, err := os.ReadFile(filepath.Join(runDir, loop.WorkerPodInfoFile))
+	if err != nil {
+		return nil, false
+	}
+	var pi struct {
+		Namespace      string `json:"namespace,omitempty"`
+		PodName        string `json:"podName,omitempty"`
+		ContainerName  string `json:"containerName,omitempty"`
+		ContainerImage string `json:"containerImage,omitempty"`
+		NodeName       string `json:"nodeName,omitempty"`
+	}
+	if err := json.Unmarshal(data, &pi); err != nil {
+		return nil, false
+	}
+	if pi.Namespace == "" && pi.PodName == "" && pi.ContainerName == "" && pi.ContainerImage == "" && pi.NodeName == "" {
+		return nil, false
+	}
+	return &WorkerPodInfo{
+		Namespace:      pi.Namespace,
+		PodName:        pi.PodName,
+		ContainerName:  pi.ContainerName,
+		ContainerImage: pi.ContainerImage,
+		NodeName:       pi.NodeName,
+	}, true
 }
 
 // readStartFailure loads runDir/start-failure.json into a StartFailureView.

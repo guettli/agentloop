@@ -128,6 +128,22 @@
     {/if}
   </div>
 
+  {#if r.workerPodInfo}
+    <div class="card" style="margin-top:1rem">
+      <details>
+        <summary><strong>Kubernetes</strong></summary>
+        <div class="muted" style="margin-top:0.4rem">
+          Node: {r.workerPodInfo.nodeName || "—"}
+        </div>
+        <div class="muted">Namespace: {r.workerPodInfo.namespace || "—"}</div>
+        <div class="muted">Pod: {r.workerPodInfo.podName || "—"}</div>
+        <div class="muted">
+          Container image: {r.workerPodInfo.containerImage || "—"}
+        </div>
+      </details>
+    </div>
+  {/if}
+
   {#if r.stderrTail}
     <div class="card" style="margin-top:1rem">
       <h3>Stderr</h3>

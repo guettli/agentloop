@@ -453,7 +453,7 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 	if info.Match == "" {
 		return agent.WorkerDiagnostics{}, nil
 	}
-	out := agent.WorkerDiagnostics{}
+	out := agent.WorkerDiagnostics{Namespace: d.Namespace}
 	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, info.Match)
 	if err != nil && !IsNotFound(err) {
 		return out, err
@@ -464,8 +464,17 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 	}
 	if pod != nil {
 		out.PodName = pod.Metadata.Name
+		out.NodeName = pod.Spec.NodeName
 		if len(pod.Status.ContainerStatuses) > 0 {
 			out.ContainerName = pod.Status.ContainerStatuses[0].Name
+			out.ContainerImage = pod.Status.ContainerStatuses[0].Image
+		}
+		// Fall back to the declared image on the Pod spec when the
+		// container never reached a status (image never resolved, e.g. an
+		// ImagePullBackOff before the first ContainerStatuses entry was
+		// filled in). This is the same image string the scheduler read.
+		if out.ContainerImage == "" && len(pod.Spec.Containers) > 0 {
+			out.ContainerImage = pod.Spec.Containers[0].Image
 		}
 		// The log endpoint only returns anything once the container has been
 		// created — asking while it is still Waiting (ImagePullBackOff etc.)
@@ -489,6 +498,37 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 	events := d.collectEvents(ctx, out.PodName, info.Match)
 	if len(events) > 0 {
 		out.Events = events
+	}
+	return out, nil
+}
+
+// PodInfo returns the worker Pod's namespace / pod name / node name /
+// container image without pulling the container log or Events. Called on the
+// success-path from finishOneAndCleanup so the per-run Web UI's "Kubernetes"
+// info box renders on every run, not just failed ones (issue #704). Errors
+// are best-effort in the same shape as Diagnostics — a missing Pod / GC'd
+// Job returns the partial info the API server still has.
+func (d *JobDispatcher) PodInfo(ctx context.Context, info lock.Info) (agent.WorkerDiagnostics, error) {
+	if info.Match == "" {
+		return agent.WorkerDiagnostics{}, nil
+	}
+	out := agent.WorkerDiagnostics{Namespace: d.Namespace}
+	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, info.Match)
+	if err != nil && !IsNotFound(err) {
+		return out, err
+	}
+	if len(pods) == 0 {
+		return out, nil
+	}
+	pod := pods[0]
+	out.PodName = pod.Metadata.Name
+	out.NodeName = pod.Spec.NodeName
+	if len(pod.Status.ContainerStatuses) > 0 {
+		out.ContainerName = pod.Status.ContainerStatuses[0].Name
+		out.ContainerImage = pod.Status.ContainerStatuses[0].Image
+	}
+	if out.ContainerImage == "" && len(pod.Spec.Containers) > 0 {
+		out.ContainerImage = pod.Spec.Containers[0].Image
 	}
 	return out, nil
 }

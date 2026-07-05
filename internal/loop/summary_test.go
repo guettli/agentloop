@@ -16,11 +16,19 @@ import (
 )
 
 // stubDispatcher is a minimal Dispatcher used by summary tests that only need
-// Diagnostics to return a fixed WorkerDiagnostics — the other methods panic if
-// touched so a misconfigured test is caught immediately.
+// Diagnostics / PodInfo to return a fixed WorkerDiagnostics — the other
+// methods panic if touched so a misconfigured test is caught immediately.
 type stubDispatcher struct {
 	diag    agent.WorkerDiagnostics
 	diagErr error
+
+	// podInfo mirrors diag for the lightweight PodInfo path (issue #704).
+	// When zero-valued, PodInfo returns the same value as Diagnostics but
+	// with the log/events fields cleared, which is what the real
+	// JobDispatcher would do.
+	podInfo    agent.WorkerDiagnostics
+	podInfoErr error
+	usePodInfo bool
 }
 
 func (stubDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
@@ -43,6 +51,19 @@ func (stubDispatcher) Cleanup(context.Context, lock.Info) error {
 
 func (d stubDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
 	return d.diag, d.diagErr
+}
+
+func (d stubDispatcher) PodInfo(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	if d.usePodInfo {
+		return d.podInfo, d.podInfoErr
+	}
+	// Default to the same identifying fields Diagnostics would return,
+	// stripped of the log/events. Mirrors the real JobDispatcher's split.
+	base := d.diag
+	base.PodLog = nil
+	base.PodLogTruncated = false
+	base.Events = nil
+	return base, d.diagErr
 }
 
 // TestWriteRunStatsRoundTrip verifies the per-run sidecar persists the four
@@ -138,6 +159,86 @@ func TestWriteWorkerDiagnosticsSwallowsDispatcherError(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, WorkerPodEventsFile)); err == nil {
 		t.Errorf("worker-pod-events.txt should be absent when Diagnostics fails with no partial output")
+	}
+}
+
+// TestWriteWorkerDiagnosticsAlsoWritesPodInfo verifies the failure-path
+// helper writes worker-pod-info.json from the same Diagnostics payload so
+// the per-run Web UI can render its "Kubernetes" info box on failed runs
+// without a second Pod fetch (issue #704).
+func TestWriteWorkerDiagnosticsAlsoWritesPodInfo(t *testing.T) {
+	dir := t.TempDir()
+	d := stubDispatcher{diag: agent.WorkerDiagnostics{
+		Namespace:      "agentloop",
+		PodName:        "worker-1",
+		ContainerName:  "worker",
+		ContainerImage: "ghcr.io/example/worker:v1",
+		NodeName:       "node-a",
+	}}
+	writeWorkerDiagnostics(context.Background(), dir, d, lock.Info{Match: "worker-job"})
+
+	body, err := os.ReadFile(filepath.Join(dir, WorkerPodInfoFile))
+	if err != nil {
+		t.Fatalf("read worker-pod-info.json: %v", err)
+	}
+	var got workerPodInfo
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Namespace != "agentloop" || got.PodName != "worker-1" ||
+		got.ContainerName != "worker" || got.NodeName != "node-a" ||
+		got.ContainerImage != "ghcr.io/example/worker:v1" {
+		t.Errorf("worker-pod-info.json mismatched: %+v", got)
+	}
+}
+
+// TestWriteWorkerPodInfoWritesSidecar verifies the success-path helper
+// persists worker-pod-info.json from Dispatcher.PodInfo without touching the
+// log/events sidecars (issue #704).
+func TestWriteWorkerPodInfoWritesSidecar(t *testing.T) {
+	dir := t.TempDir()
+	d := stubDispatcher{
+		usePodInfo: true,
+		podInfo: agent.WorkerDiagnostics{
+			Namespace:      "agentloop",
+			PodName:        "worker-ok",
+			ContainerName:  "worker",
+			ContainerImage: "ghcr.io/example/worker:v2",
+			NodeName:       "node-b",
+		},
+	}
+	writeWorkerPodInfo(context.Background(), dir, d, lock.Info{Match: "worker-job"})
+
+	body, err := os.ReadFile(filepath.Join(dir, WorkerPodInfoFile))
+	if err != nil {
+		t.Fatalf("read worker-pod-info.json: %v", err)
+	}
+	var got workerPodInfo
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.PodName != "worker-ok" || got.NodeName != "node-b" ||
+		got.ContainerImage != "ghcr.io/example/worker:v2" {
+		t.Errorf("worker-pod-info.json mismatched: %+v", got)
+	}
+	// The success-path helper must not write the diagnostics sidecars.
+	if _, err := os.Stat(filepath.Join(dir, WorkerPodLogFile)); err == nil {
+		t.Errorf("worker-pod.log should not be written by writeWorkerPodInfo")
+	}
+	if _, err := os.Stat(filepath.Join(dir, WorkerPodEventsFile)); err == nil {
+		t.Errorf("worker-pod-events.txt should not be written by writeWorkerPodInfo")
+	}
+}
+
+// TestWriteWorkerPodInfoSkipsEmptyPayload guards against the sidecar being
+// written when every field is empty — e.g. the local test dispatcher, or a
+// GC'd Pod. The Web UI then hides the "Kubernetes" box entirely.
+func TestWriteWorkerPodInfoSkipsEmptyPayload(t *testing.T) {
+	dir := t.TempDir()
+	d := stubDispatcher{usePodInfo: true}
+	writeWorkerPodInfo(context.Background(), dir, d, lock.Info{Match: "worker-job"})
+	if _, err := os.Stat(filepath.Join(dir, WorkerPodInfoFile)); err == nil {
+		t.Errorf("worker-pod-info.json should be absent when PodInfo has no fields to record")
 	}
 }
 

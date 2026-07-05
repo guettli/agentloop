@@ -59,6 +59,11 @@ func (localTestDispatcher) Diagnostics(context.Context, lock.Info) (agent.Worker
 	return agent.WorkerDiagnostics{}, nil
 }
 
+// PodInfo mirrors Diagnostics: nothing to fetch for a local subprocess.
+func (localTestDispatcher) PodInfo(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return agent.WorkerDiagnostics{}, nil
+}
+
 // startDetached launches acpx via Setsid so it survives the parent test
 // goroutine and the per-issue lock's /proc-based liveness probing has a real
 // detached process to observe. It mirrors the runtime behaviour the deleted
