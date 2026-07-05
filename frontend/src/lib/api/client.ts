@@ -49,6 +49,7 @@ export type RepoIdentityUpdate = Schemas["RepoIdentityUpdate"];
 export type RepoAlertsUpdate = Schemas["RepoAlertsUpdate"];
 export type RepoInfraUpdate = Schemas["RepoInfraUpdate"];
 export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
+export type RepoCreate = Schemas["RepoCreate"];
 export type PromptView = Schemas["PromptView"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 
@@ -202,6 +203,8 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
 
   listRepos: () => request<RepoConfigView[]>("GET", "/api/v1/repos"),
+  createRepo: (body: RepoCreate) =>
+    request<RepoConfigView>("POST", "/api/v1/repos", body),
   getRepo: (name: string) =>
     request<RepoConfigView>("GET", `/api/v1/repos/${encodeURIComponent(name)}`),
   deleteRepo: (name: string) =>
