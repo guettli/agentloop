@@ -40,6 +40,16 @@ export type ForgeAPIUsageView = Schemas["ForgeAPIUsageView"];
 export type ForgeAPIUsageWindow = "1h" | "24h" | "7d" | "30d";
 export type ForgeAPIUsageGroupBy = "op" | "route" | "repo" | "loop";
 export type PlanDiff = Schemas["PlanDiff"];
+export type RepoConfigView = Schemas["RepoConfigView"];
+export type RepoIdentity = Schemas["RepoIdentity"];
+export type RepoAlerts = Schemas["RepoAlerts"];
+export type RepoInfra = Schemas["RepoInfra"];
+export type RepoWebhookView = Schemas["RepoWebhookView"];
+export type RepoIdentityUpdate = Schemas["RepoIdentityUpdate"];
+export type RepoAlertsUpdate = Schemas["RepoAlertsUpdate"];
+export type RepoInfraUpdate = Schemas["RepoInfraUpdate"];
+export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
+export type PromptView = Schemas["PromptView"];
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
@@ -189,6 +199,26 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
   abandon: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
+
+  listRepos: () => request<RepoConfigView[]>("GET", "/api/v1/repos"),
+  getRepo: (name: string) =>
+    request<RepoConfigView>("GET", `/api/v1/repos/${encodeURIComponent(name)}`),
+  deleteRepo: (name: string) =>
+    request<void>("DELETE", `/api/v1/repos/${encodeURIComponent(name)}`),
+  updateRepoIdentity: (name: string, body: RepoIdentityUpdate) =>
+    request<RepoConfigView>(
+      "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/identity`, body),
+  updateRepoAlerts: (name: string, body: RepoAlertsUpdate) =>
+    request<RepoConfigView>(
+      "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/alerts`, body),
+  updateRepoInfra: (name: string, body: RepoInfraUpdate) =>
+    request<RepoConfigView>(
+      "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/infra`, body),
+  updateRepoWebhook: (name: string, body: RepoWebhookUpdate) =>
+    request<RepoConfigView>(
+      "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/webhook`, body),
+  listRepoPrompts: (name: string) =>
+    request<PromptView[]>("GET", `/api/v1/repos/${encodeURIComponent(name)}/prompts`),
 
   logout: () => request<void>("POST", "/logout"),
 

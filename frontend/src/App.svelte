@@ -17,6 +17,8 @@
   import IssueDetail from "./routes/IssueDetail.svelte";
   import PlanDiff from "./routes/PlanDiff.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
+  import ReposList from "./routes/ReposList.svelte";
+  import RepoDetail from "./routes/RepoDetail.svelte";
   import Login from "./routes/Login.svelte";
 
   let showConnect = $state(false);
@@ -69,6 +71,9 @@
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>
+  {#if meState.loaded && meState.me}
+    <a href={links.repos()}>Repos</a>
+  {/if}
   <span class="spacer"></span>
   {#if meState.loaded}
     {#if meState.me}
@@ -101,6 +106,10 @@
     <LoopTokens loop={$route.loop} />
   {:else if $route.name === "stats-runs"}
     <StatsRuns />
+  {:else if $route.name === "repos"}
+    <ReposList />
+  {:else if $route.name === "repo"}
+    <RepoDetail repo={$route.repo} />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
   {:else if $route.name === "plan-diff"}

@@ -1,0 +1,414 @@
+<script lang="ts">
+  import {
+    api,
+    ApiError,
+    type RepoConfigView,
+    type RepoIdentity,
+    type RepoAlerts,
+    type RepoInfra,
+  } from "../lib/api/client";
+  import { links, navigate } from "../lib/router";
+
+  let { repo }: { repo: string } = $props();
+
+  let view = $state<RepoConfigView | null>(null);
+  let loadError = $state<string | null>(null);
+  let unavailable = $state(false);
+  let loading = $state(true);
+
+  // Per-section local form state — seeded from the loaded view and rewritten
+  // on save so an aborted edit does not leak into the next re-open.
+  let identity = $state<RepoIdentity>(blankIdentity());
+  let alerts = $state<RepoAlerts>(blankAlerts());
+  let infra = $state<RepoInfra>(blankInfra());
+  // Comma-separated mirrors of the string[] fields — bound to inputs so the
+  // user types the natural comma-separated form and we split on save.
+  let identityUsernames = $state("");
+  let identityBotUsernames = $state("");
+  let identityExclusionLabels = $state("");
+  let alertsNotifyURLs = $state("");
+  let webhookSecret = $state("");
+
+  let identityError = $state<string | null>(null);
+  let alertsError = $state<string | null>(null);
+  let infraError = $state<string | null>(null);
+  let webhookError = $state<string | null>(null);
+  let identityFlash = $state<string | null>(null);
+  let alertsFlash = $state<string | null>(null);
+  let infraFlash = $state<string | null>(null);
+  let webhookFlash = $state<string | null>(null);
+  let removeError = $state<string | null>(null);
+
+  let identityBusy = $state(false);
+  let alertsBusy = $state(false);
+  let infraBusy = $state(false);
+  let webhookBusy = $state(false);
+  let removeBusy = $state(false);
+  let showRemove = $state(false);
+
+  function blankIdentity(): RepoIdentity {
+    return {
+      repoURL: "",
+      usernames: [],
+      botUsernames: [],
+      botUsername: "",
+      exclusionLabels: [],
+    };
+  }
+  function blankAlerts(): RepoAlerts {
+    return {
+      idleAlertWindowSeconds: 0,
+      stuckAlertWindowSeconds: 0,
+      supervisorNotifyURLs: [],
+    };
+  }
+  function blankInfra(): RepoInfra {
+    return { workerImage: "", devcontainer: false };
+  }
+
+  // splitCSV / joinCSV translate between the string[] the API takes and the
+  // comma-separated free-text a form input holds. Blank entries and leading/
+  // trailing whitespace are stripped so a stray "a, ,b" is not persisted.
+  function splitCSV(s: string): string[] {
+    return s
+      .split(",")
+      .map((v) => v.trim())
+      .filter((v) => v !== "");
+  }
+  function joinCSV(a: string[] | undefined): string {
+    return (a ?? []).join(", ");
+  }
+
+  function seedFromView(v: RepoConfigView) {
+    view = v;
+    identity = { ...v.identity };
+    alerts = { ...v.alerts };
+    infra = { ...v.infra };
+    identityUsernames = joinCSV(v.identity.usernames);
+    identityBotUsernames = joinCSV(v.identity.botUsernames);
+    identityExclusionLabels = joinCSV(v.identity.exclusionLabels);
+    alertsNotifyURLs = joinCSV(v.alerts.supervisorNotifyURLs);
+    webhookSecret = "";
+  }
+
+  async function load() {
+    loading = true;
+    try {
+      const v = await api.getRepo(repo);
+      seedFromView(v);
+      loadError = null;
+      unavailable = false;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 503 && e.code === "config-db-not-configured") {
+        unavailable = true;
+        loadError = null;
+      } else {
+        loadError = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    void repo;
+    load();
+  });
+
+  function formatError(e: unknown): string {
+    if (e instanceof ApiError) return e.message;
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  async function saveIdentity(e: Event) {
+    e.preventDefault();
+    identityBusy = true;
+    identityError = null;
+    identityFlash = null;
+    try {
+      const body = {
+        repoURL: identity.repoURL,
+        usernames: splitCSV(identityUsernames),
+        botUsernames: splitCSV(identityBotUsernames),
+        botUsername: identity.botUsername,
+        exclusionLabels: splitCSV(identityExclusionLabels),
+      };
+      const updated = await api.updateRepoIdentity(repo, body);
+      seedFromView(updated);
+      identityFlash = "Identity saved";
+    } catch (err) {
+      identityError = formatError(err);
+    } finally {
+      identityBusy = false;
+    }
+  }
+
+  async function saveAlerts(e: Event) {
+    e.preventDefault();
+    alertsBusy = true;
+    alertsError = null;
+    alertsFlash = null;
+    try {
+      const body = {
+        idleAlertWindowSeconds: Number(alerts.idleAlertWindowSeconds) || 0,
+        stuckAlertWindowSeconds: Number(alerts.stuckAlertWindowSeconds) || 0,
+        supervisorNotifyURLs: splitCSV(alertsNotifyURLs),
+      };
+      const updated = await api.updateRepoAlerts(repo, body);
+      seedFromView(updated);
+      alertsFlash = "Alerts saved";
+    } catch (err) {
+      alertsError = formatError(err);
+    } finally {
+      alertsBusy = false;
+    }
+  }
+
+  async function saveInfra(e: Event) {
+    e.preventDefault();
+    infraBusy = true;
+    infraError = null;
+    infraFlash = null;
+    try {
+      const body = { workerImage: infra.workerImage, devcontainer: infra.devcontainer };
+      const updated = await api.updateRepoInfra(repo, body);
+      seedFromView(updated);
+      infraFlash = "Infra saved";
+    } catch (err) {
+      infraError = formatError(err);
+    } finally {
+      infraBusy = false;
+    }
+  }
+
+  async function saveWebhook(e: Event) {
+    e.preventDefault();
+    // Empty means "leave the current secret in place" — this is the only place
+    // the plaintext can be written and we deliberately never echo it back.
+    if (webhookSecret === "") {
+      webhookError = "Enter a new secret (blank leaves the current one unchanged; use Clear to disable).";
+      return;
+    }
+    webhookBusy = true;
+    webhookError = null;
+    webhookFlash = null;
+    try {
+      const updated = await api.updateRepoWebhook(repo, { webhookSecret });
+      seedFromView(updated);
+      webhookFlash = "Webhook secret updated";
+    } catch (err) {
+      webhookError = formatError(err);
+    } finally {
+      webhookBusy = false;
+    }
+  }
+
+  async function clearWebhookSecret() {
+    if (!confirm("Clear the webhook secret? This disables webhook receipt for this repo.")) {
+      return;
+    }
+    webhookBusy = true;
+    webhookError = null;
+    webhookFlash = null;
+    try {
+      const updated = await api.updateRepoWebhook(repo, { webhookSecret: "" });
+      seedFromView(updated);
+      webhookFlash = "Webhook receipt disabled";
+    } catch (err) {
+      webhookError = formatError(err);
+    } finally {
+      webhookBusy = false;
+    }
+  }
+
+  async function doRemove() {
+    removeBusy = true;
+    removeError = null;
+    try {
+      await api.deleteRepo(repo);
+      navigate(links.repos());
+    } catch (err) {
+      removeError = formatError(err);
+      removeBusy = false;
+    }
+  }
+</script>
+
+<div class="crumbs">
+  <a href={links.dashboard()}>Dashboard</a> /
+  <a href={links.repos()}>repos</a> / {repo}
+</div>
+
+{#if unavailable}
+  <div class="card">
+    <p class="muted">
+      Config DB not configured on this server. Start the daemon with
+      <code>--config-db</code> to edit repo configuration from the browser.
+    </p>
+  </div>
+{:else}
+  {#if loadError}<p class="error">{loadError}</p>{/if}
+  {#if loading && !view}<p class="muted">Loading…</p>{/if}
+
+  {#if view}
+    <h2 style="margin-bottom:0.25rem">{view.name}</h2>
+    <p class="muted" style="margin:0 0 1rem;word-break:break-all">{view.identity.repoURL || "—"}</p>
+
+    <form class="card" onsubmit={saveIdentity}>
+      <h3>Identity</h3>
+      <label class="field">
+        <span>Repo URL</span>
+        <input bind:value={identity.repoURL} placeholder="https://github.com/owner/repo" />
+      </label>
+      <label class="field">
+        <span>Usernames <span class="muted">(comma-separated allowlist of human issue authors)</span></span>
+        <input bind:value={identityUsernames} placeholder="alice, bob" />
+      </label>
+      <label class="field">
+        <span>Bot usernames <span class="muted">(comma-separated trusted forge automation accounts)</span></span>
+        <input bind:value={identityBotUsernames} placeholder="github-actions[bot], dependabot[bot]" />
+      </label>
+      <label class="field">
+        <span>Bot username <span class="muted">(the login this loop's PAT authenticates as, for @mentions)</span></span>
+        <input bind:value={identity.botUsername} placeholder="agentloop-bot" />
+      </label>
+      <label class="field">
+        <span>Exclusion labels <span class="muted">(comma-separated — issues carrying any are skipped)</span></span>
+        <input bind:value={identityExclusionLabels} placeholder="NeedSupervisor, wontfix" />
+      </label>
+      {#if identityError}<p class="error">{identityError}</p>{/if}
+      {#if identityFlash}<p class="ok">{identityFlash}</p>{/if}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={identityBusy}>
+          {identityBusy ? "Saving…" : "Save identity"}
+        </button>
+      </div>
+    </form>
+
+    <form class="card" style="margin-top:1rem" onsubmit={saveAlerts}>
+      <h3>Alerts</h3>
+      <label class="field">
+        <span>Idle alert window (seconds) <span class="muted">(0 disables)</span></span>
+        <input type="number" min="0" bind:value={alerts.idleAlertWindowSeconds} />
+      </label>
+      <label class="field">
+        <span>Stuck alert window (seconds) <span class="muted">(0 disables)</span></span>
+        <input type="number" min="0" bind:value={alerts.stuckAlertWindowSeconds} />
+      </label>
+      <label class="field">
+        <span>Supervisor notify URLs <span class="muted">(comma-separated shoutrrr URLs)</span></span>
+        <input bind:value={alertsNotifyURLs} placeholder="slack://token@channel, smtp://…" />
+      </label>
+      {#if alertsError}<p class="error">{alertsError}</p>{/if}
+      {#if alertsFlash}<p class="ok">{alertsFlash}</p>{/if}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={alertsBusy}>
+          {alertsBusy ? "Saving…" : "Save alerts"}
+        </button>
+      </div>
+    </form>
+
+    <form class="card" style="margin-top:1rem" onsubmit={saveInfra}>
+      <h3>Infra</h3>
+      <label class="field">
+        <span>Worker image <span class="muted">(empty = cluster default)</span></span>
+        <input bind:value={infra.workerImage} placeholder="ghcr.io/example/worker:latest" />
+      </label>
+      <label class="field row" style="align-items:center;gap:0.5rem">
+        <input type="checkbox" style="width:auto" bind:checked={infra.devcontainer} />
+        <span style="display:inline;margin:0">Devcontainer mode <span class="muted">(build worker from repo's <code>.devcontainer</code>)</span></span>
+      </label>
+      {#if infraError}<p class="error">{infraError}</p>{/if}
+      {#if infraFlash}<p class="ok">{infraFlash}</p>{/if}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={infraBusy}>
+          {infraBusy ? "Saving…" : "Save infra"}
+        </button>
+      </div>
+    </form>
+
+    <form class="card" style="margin-top:1rem" onsubmit={saveWebhook}>
+      <h3>Webhook</h3>
+      <p>
+        {#if view.webhook.webhookSecretSet}
+          <span class="badge green">Set</span>
+        {:else}
+          <span class="badge grey">Not set</span>
+        {/if}
+        <span class="muted" style="margin-left:0.5rem">
+          The current value is never displayed. Enter a new secret to replace it.
+        </span>
+      </p>
+      <label class="field">
+        <span>New webhook secret <span class="muted">(≥ 16 chars; leave blank to keep the current one)</span></span>
+        <input
+          type="password"
+          autocomplete="new-password"
+          bind:value={webhookSecret}
+          placeholder="•••••••••••••••••••"
+        />
+      </label>
+      {#if webhookError}<p class="error">{webhookError}</p>{/if}
+      {#if webhookFlash}<p class="ok">{webhookFlash}</p>{/if}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={webhookBusy || webhookSecret === ""}>
+          {webhookBusy ? "Saving…" : "Change secret"}
+        </button>
+        {#if view.webhook.webhookSecretSet}
+          <button type="button" onclick={clearWebhookSecret} disabled={webhookBusy}>
+            Clear secret (disable webhook)
+          </button>
+        {/if}
+      </div>
+    </form>
+
+    <div class="card danger" style="margin-top:1rem">
+      <h3>Danger zone</h3>
+      <p class="muted">
+        Removing the repo stops the tick engine from processing it. The
+        forge-side webhook is decommissioned best-effort; the runtime data on
+        the PV is left in place as a harmless orphan.
+      </p>
+      {#if removeError}<p class="error">{removeError}</p>{/if}
+      <div class="actions">
+        <button type="button" onclick={() => (showRemove = true)} disabled={removeBusy}>
+          Remove repo…
+        </button>
+      </div>
+    </div>
+  {/if}
+{/if}
+
+{#if showRemove && view}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm remove repo">
+    <div class="modal">
+      <h3 style="margin-top:0">Remove repo {view.name}?</h3>
+      <p>
+        This deletes the repo row and every prompt attached to it. The tick
+        engine stops processing this repo on the next tick. This cannot be
+        undone from the UI.
+      </p>
+      {#if removeError}<p class="error">{removeError}</p>{/if}
+      <div class="actions">
+        <button type="button" onclick={() => (showRemove = false)} disabled={removeBusy}>
+          Cancel
+        </button>
+        <button type="button" class="primary" onclick={doRemove} disabled={removeBusy}>
+          {removeBusy ? "Removing…" : `Remove ${view.name}`}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .ok {
+    color: var(--green);
+  }
+  .card.danger {
+    border-color: rgba(248, 81, 73, 0.4);
+  }
+  .card.danger h3 {
+    color: var(--red);
+  }
+</style>
