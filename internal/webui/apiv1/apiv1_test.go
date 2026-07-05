@@ -92,3 +92,10 @@ func (stubServer) UpdateRepoInfra(http.ResponseWriter, *http.Request, string) {
 }
 func (stubServer) UpdateRepoWebhook(http.ResponseWriter, *http.Request, string) {
 }
+func (stubServer) ListRepoPrompts(http.ResponseWriter, *http.Request, string) {}
+func (stubServer) GetRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
+}
+func (stubServer) UpdateRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
+}
+func (stubServer) DeleteRepoPrompt(http.ResponseWriter, *http.Request, string, string) {
+}

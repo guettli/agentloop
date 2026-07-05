@@ -1263,6 +1263,153 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+  /api/v1/repos/{name}/prompts:
+    get:
+      operationId: listRepoPrompts
+      tags: [repos]
+      summary: List every prompt held by a repo.
+      description: |
+        Returns each prompt's front-matter fields and markdown `body`. Prompt
+        rows seeded from the embedded defaults carry `builtin: true`; user
+        overrides carry `builtin: false`. Sorted by name.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      responses:
+        "200":
+          description: Prompts for the repo.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PromptView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+  /api/v1/repos/{name}/prompts/{prompt}:
+    get:
+      operationId: getRepoPrompt
+      tags: [repos]
+      summary: Read one prompt of a repo.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - $ref: "#/components/parameters/PromptName"
+      responses:
+        "200":
+          description: The prompt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromptView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+    put:
+      operationId: updateRepoPrompt
+      tags: [repos]
+      summary: Create or replace a prompt in a repo.
+      description: |
+        Writes the full desired prompt state — front-matter fields, routes and
+        markdown `body`. Creates the prompt when the name does not exist yet.
+        The stored prompt is marked as a user override (`builtin: false`) so a
+        subsequent `DELETE` re-loads the embedded default when the name is one
+        of the built-in prompts (`plan`, `code`). The write goes through the
+        same `configdb.Store` the tick engine reads, so the change takes
+        effect on the next tick with no reload dance.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - $ref: "#/components/parameters/PromptName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PromptUpdate"
+      responses:
+        "200":
+          description: Updated prompt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromptView"
+        "400":
+          description: The update failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
+    delete:
+      operationId: deleteRepoPrompt
+      tags: [repos]
+      summary: Delete a prompt (or reset a built-in prompt to its embedded default).
+      description: |
+        Behaviour depends on whether the prompt name is one of the built-in
+        names (`plan`, `code`):
+
+        - **Built-in name.** The row is replaced with the embedded default and
+          `builtin` is set back to `true`. This is the "reset to built-in"
+          semantics called out by issue #685: an override is removed and the
+          shipped default takes its place, so the tick engine keeps a valid
+          prompt to run on the next tick.
+        - **Custom name.** The row is removed entirely.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+        - $ref: "#/components/parameters/PromptName"
+      responses:
+        "200":
+          description: |
+            The reset prompt. Only emitted for built-in names, where the row is
+            replaced with the embedded default instead of removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PromptView"
+        "204":
+          description: The custom prompt was deleted.
+        "400":
+          description: The delete would leave the repo without any prompt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
 components:
   parameters:
     LoopName:
@@ -1305,6 +1452,17 @@ components:
       description: |
         Repo row name (matches `RepoConfigView.name`). Same identifier the
         legacy file loader used as the directory basename.
+      schema:
+        type: string
+        minLength: 1
+    PromptName:
+      name: prompt
+      in: path
+      required: true
+      description: |
+        Prompt name inside the repo (matches `PromptView.name`). Same
+        identifier the legacy file loader used as the `.md` filename without
+        the extension.
       schema:
         type: string
         minLength: 1
@@ -1573,6 +1731,248 @@ components:
             Secret authenticating `POST /webhooks/<repo>`. Empty disables
             webhook receipt for this repo (unless a daemon-wide default is
             configured). Must be at least 16 characters when non-empty.
+
+    PromptView:
+      type: object
+      description: |
+        One prompt as the Web UI sees it. Mirrors `internal/config.Prompt`
+        (front-matter fields + markdown `body`) plus the `builtin` flag from
+        `internal/config.Repo.Builtin`.
+      additionalProperties: false
+      required:
+        - name
+        - path
+        - inputLabel
+        - inProcessLabel
+        - outputLabel
+        - openOnly
+        - concurrency
+        - timeoutSeconds
+        - maxRestarts
+        - maxInfraRetries
+        - maxTimeouts
+        - ciGateLabel
+        - maxCIFixes
+        - ciPendingTimeoutSeconds
+        - maxIssueUpdates
+        - maxPRFeedback
+        - ciPassLabel
+        - autoMergeLabel
+        - waitingForReviewLabel
+        - mergeMethod
+        - maxConflictFixes
+        - mergeFixConcurrency
+        - maxUnknownMergeabilityPolls
+        - updateIssueBody
+        - routes
+        - body
+        - builtin
+      properties:
+        name:
+          type: string
+          description: Prompt row name; primary key together with the repo name.
+        path:
+          type: string
+          description: |
+            Provenance of the prompt (source file path for user overrides,
+            `<builtin>/{name}.md` for embedded defaults). Read-only.
+        inputLabel:
+          type: string
+        inProcessLabel:
+          type: string
+        outputLabel:
+          type: string
+        openOnly:
+          type: boolean
+        concurrency:
+          type: integer
+          format: int32
+          minimum: 1
+        timeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+        maxRestarts:
+          type: integer
+          format: int32
+          minimum: 0
+        maxInfraRetries:
+          type: integer
+          format: int32
+          minimum: 0
+        maxTimeouts:
+          type: integer
+          format: int32
+          minimum: 0
+        ciGateLabel:
+          type: string
+        maxCIFixes:
+          type: integer
+          format: int32
+          minimum: 0
+        ciPendingTimeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+        maxIssueUpdates:
+          type: integer
+          format: int32
+          minimum: 0
+        maxPRFeedback:
+          type: integer
+          format: int32
+          minimum: 0
+        ciPassLabel:
+          type: string
+        autoMergeLabel:
+          type: string
+        waitingForReviewLabel:
+          type: string
+        mergeMethod:
+          type: string
+          enum: [squash, merge, rebase]
+        maxConflictFixes:
+          type: integer
+          format: int32
+          minimum: 0
+        mergeFixConcurrency:
+          type: integer
+          format: int32
+          minimum: 1
+        maxUnknownMergeabilityPolls:
+          type: integer
+          format: int32
+          minimum: 0
+        updateIssueBody:
+          type: boolean
+        routes:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Map from the token the agent emits (in a trailing
+            `<!-- loop-route: <token> -->` marker) to the label the issue is
+            transitioned to instead of `outputLabel`. Empty means "always go
+            to outputLabel".
+        body:
+          type: string
+          description: Markdown prompt text; front-matter is stripped.
+        builtin:
+          type: boolean
+          description: |
+            True when the prompt body was seeded from the embedded defaults
+            (see `internal/config/defaults`). False when the prompt is a
+            user override. Read-only; `PUT` always writes `builtin: false`
+            and `DELETE` on a built-in name resets this back to `true`.
+
+    PromptUpdate:
+      type: object
+      description: |
+        Body of `PUT /api/v1/repos/{name}/prompts/{prompt}`. Same field surface
+        as `PromptView` minus the read-only `name`, `path` and `builtin`
+        fields.
+      additionalProperties: false
+      required:
+        - inputLabel
+        - inProcessLabel
+        - outputLabel
+        - openOnly
+        - concurrency
+        - timeoutSeconds
+        - maxRestarts
+        - maxInfraRetries
+        - maxTimeouts
+        - ciGateLabel
+        - maxCIFixes
+        - ciPendingTimeoutSeconds
+        - maxIssueUpdates
+        - maxPRFeedback
+        - ciPassLabel
+        - autoMergeLabel
+        - waitingForReviewLabel
+        - mergeMethod
+        - maxConflictFixes
+        - mergeFixConcurrency
+        - maxUnknownMergeabilityPolls
+        - updateIssueBody
+        - routes
+        - body
+      properties:
+        inputLabel:
+          type: string
+        inProcessLabel:
+          type: string
+        outputLabel:
+          type: string
+        openOnly:
+          type: boolean
+        concurrency:
+          type: integer
+          format: int32
+          minimum: 1
+        timeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+        maxRestarts:
+          type: integer
+          format: int32
+          minimum: 0
+        maxInfraRetries:
+          type: integer
+          format: int32
+          minimum: 0
+        maxTimeouts:
+          type: integer
+          format: int32
+          minimum: 0
+        ciGateLabel:
+          type: string
+        maxCIFixes:
+          type: integer
+          format: int32
+          minimum: 0
+        ciPendingTimeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+        maxIssueUpdates:
+          type: integer
+          format: int32
+          minimum: 0
+        maxPRFeedback:
+          type: integer
+          format: int32
+          minimum: 0
+        ciPassLabel:
+          type: string
+        autoMergeLabel:
+          type: string
+        waitingForReviewLabel:
+          type: string
+        mergeMethod:
+          type: string
+          enum: [squash, merge, rebase]
+        maxConflictFixes:
+          type: integer
+          format: int32
+          minimum: 0
+        mergeFixConcurrency:
+          type: integer
+          format: int32
+          minimum: 1
+        maxUnknownMergeabilityPolls:
+          type: integer
+          format: int32
+          minimum: 0
+        updateIssueBody:
+          type: boolean
+        routes:
+          type: object
+          additionalProperties:
+            type: string
+        body:
+          type: string
 
     IssueView:
       type: object
