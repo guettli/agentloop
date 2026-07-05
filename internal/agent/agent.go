@@ -418,9 +418,9 @@ const AcpxConfigFile = "acpx-config"
 //
 // The Kubernetes JobDispatcher stages the loop's acpx-config next to the
 // rendered prompt on the shared volume so the worker Pod can load it directly
-// with --acpx-config. The worker does not have the loop config tree mounted, so
-// it cannot re-derive the acpx-config path from --loop-dir the way the in-leader
-// dispatch can.
+// with --acpx-config. Since issue #687 the loop/ file tree is gone and the
+// v2 config DB is the sole source of truth; --acpx-config is the only path
+// the worker uses to load its acpx-config.
 func WriteConfig(runDir string, c *Config) (string, error) {
 	data, err := yaml.Marshal(c)
 	if err != nil {

@@ -148,11 +148,11 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		filepath.Base(filepath.Dir(spec.PromptPath)))
 
 	// Stage the loop's acpx-config next to the rendered prompt on the shared
-	// volume so the worker can load it with --acpx-config. The worker Pod does
-	// not have the loop config tree mounted, so without this it cannot locate
-	// the acpx-config (the --loop-dir fallback only works in the leader). See
-	// run-issue: "the worker reads the acpx-config that the leader copied
-	// alongside the prompt".
+	// volume so the worker can load it with --acpx-config. The worker Pod
+	// only ever loads acpx-config through --acpx-config (issue #687 removed
+	// the loop/ file tree and the --loop-dir fallback). See run-issue: "the
+	// worker reads the acpx-config that the leader copied alongside the
+	// prompt".
 	acpxConfigPath, err := agent.WriteConfig(filepath.Dir(spec.PromptPath), spec.Config)
 	if err != nil {
 		return lock.Info{}, fmt.Errorf("k8s: stage acpx-config for worker: %w", err)
@@ -755,8 +755,8 @@ func (d *JobDispatcher) envbuilderImage() string {
 
 // runIssueArgs is the shared "run-issue" argument vector for both worker modes.
 // When acpxConfigPath is non-empty it appends --acpx-config so the worker can
-// load the loop's acpx-config staged on the shared volume (the worker Pod has
-// no loop config tree mounted, so the --loop-dir fallback only works in the leader).
+// load the loop's acpx-config staged on the shared volume (issue #687 removed
+// the --loop-dir fallback; the config DB is the sole source of truth).
 func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string) []string {
 	args := []string{
 		"run-issue",
