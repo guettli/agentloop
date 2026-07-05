@@ -2382,6 +2382,24 @@ func TestEnsureLabelsCreatesAll(t *testing.T) {
 	}
 }
 
+// TestEnsureLabelsPackageFn covers the Runner-free EnsureLabels used by the
+// daemon's inline "add repo" onboarder (issue #700): the same label set the
+// tick engine's Runner.ensureLabels creates must be reachable without
+// building a full Runner, so POST /api/v1/repos can pre-create the labels
+// inline and surface any forge failure in its 502 body.
+func TestEnsureLabelsPackageFn(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	if err := EnsureLabels(context.Background(), f, r.Repo); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []string{SupervisorLabel, "loop/plan", "loop/plan-in-process", "loop/plan-done"} {
+		if !f.ensured[l] {
+			t.Errorf("label %q not ensured", l)
+		}
+	}
+}
+
 // TestEnsureLabelsDoesNotCreatePlanPRLabel is the regression guard for issue
 // #480: the do-not-merge label was retired by #432 when the plan flow moved
 // from a separate review-only PR into the issue body. ensureLabels must not

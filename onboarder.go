@@ -1,0 +1,92 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/loop"
+	"github.com/guettli/agentloop/internal/metrics"
+	"github.com/guettli/agentloop/internal/redact"
+	"github.com/guettli/agentloop/internal/tracker"
+	"github.com/guettli/agentloop/internal/webui"
+)
+
+// newRepoOnboarder returns a webui.RepoOnboarder that runs the "new repo"
+// setup inline for a row freshly persisted by POST /api/v1/repos (issue #700):
+//
+//  1. probe the bot's write access to the repo — the most common failure, and
+//     the one that historically surfaced as the misleading "ensure labels: not
+//     found" once per tick;
+//  2. ensure the loop/* labels exist so the tick engine's label state machine
+//     has something to move between;
+//  3. install (or update) the forge webhook so deliveries wake the tick loop.
+//
+// The steps are ordered so an operator sees the *actionable* error first: a
+// missing write grant is checked before the label / webhook writes fail with
+// their own generic 404s, matching the tick engine's own preflight order (see
+// internal/loop.Runner.RunOnce). Success is idempotent so the daemon's next
+// tick may safely re-run every step.
+//
+// webhookBaseURL / webhookSecret carry the daemon-wide auto-install
+// configuration; when either is empty the webhook install step is skipped with
+// a logged reason — the row is still created and the deliveries just stay
+// disabled until the operator wires the secret / base URL, matching the
+// installWebhookOnce (mirrors.go) behaviour at boot. reg is the shared metrics
+// registry the built tracker reports into.
+func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registry) webui.RepoOnboarder {
+	return func(ctx context.Context, repo *config.Repo) error {
+		opts := []tracker.Option{tracker.WithLoopName(repo.Name)}
+		// tracker.WithObserver stores the argument as a forgeapi.Observer
+		// interface; passing a typed-nil *metrics.Registry would give the
+		// tracker a non-nil interface holding a nil pointer, so guard on the
+		// concrete pointer here rather than inside WithObserver.
+		if reg != nil {
+			opts = append(opts, tracker.WithObserver(reg))
+		}
+		tr, err := tracker.New(ctx, repo.Config.RepoURL, opts...)
+		if err != nil {
+			return fmt.Errorf("bind tracker to %s: %w", redact.URLCredentials(repo.Config.RepoURL), err)
+		}
+		if err := tr.CheckRepoWriteAccess(ctx); err != nil {
+			return err
+		}
+		if err := loop.EnsureLabels(ctx, tr, repo); err != nil {
+			return fmt.Errorf("ensure labels: %w", err)
+		}
+		return ensureWebhookForRepo(ctx, repo, webhookBaseURL, webhookSecret)
+	}
+}
+
+// ensureWebhookForRepo installs the forge webhook for repo when the daemon has
+// an auto-install secret + base URL configured. An unset secret or base URL is
+// non-fatal: the row is created without a hook, deliveries stay disabled, and
+// a log line explains what the operator needs to set. Matches the
+// installWebhookOnce (mirrors.go) disabled-branch behaviour so the CLI setup
+// and the inline "add repo" setup describe the same footgun the same way.
+func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL, webhookSecret string) error {
+	if webhookBaseURL == "" || webhookSecret == "" {
+		switch {
+		case webhookBaseURL == "" && webhookSecret == "":
+			log.Printf("daemon: skip webhook install for repo %s: AGENTLOOP_WEBHOOK_SECRET unset and no webhook-base-url configured on the daemon", repo.Name)
+		case webhookSecret == "":
+			log.Printf("daemon: skip webhook install for repo %s: AGENTLOOP_WEBHOOK_SECRET unset on the daemon", repo.Name)
+		default:
+			log.Printf("daemon: skip webhook install for repo %s: no webhook-base-url configured on the daemon", repo.Name)
+		}
+		return nil
+	}
+	secret := webhookSecret
+	if repo.Config.WebhookSecret != "" {
+		secret = repo.Config.WebhookSecret
+	}
+	delivery := webhookBaseURL + "/webhooks/" + repo.Name
+	if err := tracker.EnsureWebhook(ctx, repo.Config.RepoURL, delivery, secret); err != nil {
+		return fmt.Errorf("install webhook %s -> %s: %w",
+			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
+	}
+	log.Printf("daemon: webhook installed for repo %s: %s -> %s", repo.Name,
+		redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery))
+	return nil
+}
