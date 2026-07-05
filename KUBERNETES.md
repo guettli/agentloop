@@ -52,7 +52,7 @@ bare process did not:
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
 | `loop-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
 | `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
-| The loop config tree | The `loop/` directory, delivered either as a `ConfigMap` (as the shipped manifest does) or by a `git-sync` sidecar pulling your deployment repo. |
+| The config DB (`/data/config.db`) | The v2 SQLite store on the same PVC that holds every repo's `config.yaml`, prompts and `acpx-config`. Populate it once with `agentloop config import <dir>`; subsequent edits go through the Web UI. See "Delivering the loop config" below. |
 | `Deployment` | `agentloop daemon` (1 replica) or `agentloop scheduler` (2+ replicas with leader election). |
 
 ## Building the image
@@ -88,14 +88,14 @@ need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, a
 `ConfigMap`, the `Deployment` and a `PodDisruptionBudget`.
 
 As shipped it runs `agentloop scheduler` with two replicas (one leader, one
-warm standby) and expects the loop config in a `ConfigMap` named
-`agentloop-loop`. To use it, adjust:
+warm standby) and reads its repo set from `--config-db=/data/config.db` (the
+SQLite file that sits on the `loop-data` PVC). To use it, adjust:
 
 - the image reference (if you build your own),
-- the `agentloop-loop` ConfigMap (or swap it for a `git-sync` sidecar — see
-  below),
-- the `storageClassName` on the PVC (pick an RWX-capable class), and
-- the tokens in the `Secret`.
+- the `storageClassName` on the PVC (pick an RWX-capable class),
+- the tokens in the `Secret`, and
+- populate the config DB with `agentloop config import <dir>` — see
+  "Delivering the loop config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
@@ -118,27 +118,28 @@ PVC to `ReadWriteOnce` (see "The deployment model").
 
 ### Delivering the loop config
 
-The shipped manifest mounts `loop/` from a `ConfigMap` (`agentloop-loop`). The
-alternative is a `git-sync` sidecar that pulls your deployment repo so the Pod
-sees the tree at a mounted path — `loop/` is meant to be git-tracked, so this
-keeps it in version control:
+Since issue #687 the daemon reads its repo set from a SQLite config DB at
+`--config-db=/data/config.db` (on the same `loop-data` PVC). The v1 file
+loader and the `git-sync` sidecar are gone — every code path reads through
+the DB.
 
-```yaml
-- name: git-sync
-  image: registry.k8s.io/git-sync/git-sync:v4.3.0
-  args:
-    - --repo=https://github.com/your-org/your-loop-config
-    - --root=/loop
-    - --period=60s
-    - --link=current
-  volumeMounts:
-    - name: loop
-      mountPath: /loop
+Populate the DB once, then edit through the Web UI:
+
+```bash
+# 1. Copy the loops/ tree onto the PVC (via any Pod that mounts it).
+kubectl -n agentloop cp ./loop <leader-pod>:/tmp/loop
+
+# 2. Import it into the DB. Idempotent: re-running against the same tree
+#    replaces each repo's rows in place.
+kubectl -n agentloop exec <leader-pod> -- \
+  agentloop config import /tmp/loop --config-db /data/config.db
 ```
 
-With a sidecar, point the leader's and the worker template's `loop` mount at
-the synced path. `agentloop daemon` already waits for `/loop/current` to appear
-before its first tick.
+Ongoing edits happen through the Web UI's `/repos` page or the
+`/api/v1/repos` endpoints. To back the DB up to a git-tracked tree, run
+`agentloop config export <dir>` — it reconstitutes the old `loops/*/`
+layout (config.yaml, acpx-config, prompts/*.md) so you can commit the
+snapshot alongside your deployment repo.
 
 ### `HOME` and persistence
 
@@ -170,13 +171,17 @@ chmod 600 ~/.kube/agentloop.yaml
 sed -i 's#https://127.0.0.1:6443#https://<vm>:6443#' ~/.kube/agentloop.yaml
 export KUBECONFIG=~/.kube/agentloop.yaml
 
-# 3. Edit contrib/k8s/agentloop.yaml: set the Secret tokens and the
-#    agentloop-loop ConfigMap, and — for single-node k3s — switch the
-#    Deployment to the single-Pod daemon (replicas: 1, command agentloop
-#    daemon; see "Running the single-Pod daemon instead") and relax the PVC to
-#    accessModes: [ReadWriteOnce] with no storageClassName (local-path). k3s
-#    pulls ghcr.io/guettli/agentloop:latest from the registry automatically.
+# 3. Edit contrib/k8s/agentloop.yaml: set the Secret tokens, and — for
+#    single-node k3s — switch the Deployment to the single-Pod daemon
+#    (replicas: 1, command agentloop daemon; see "Running the single-Pod
+#    daemon instead") and relax the PVC to accessModes: [ReadWriteOnce] with
+#    no storageClassName (local-path). k3s pulls ghcr.io/guettli/agentloop:
+#    latest from the registry automatically.
 kubectl apply -f contrib/k8s/agentloop.yaml
+
+# 3a. Populate the config DB with `agentloop config import` (see
+#     "Delivering the loop config"). The Deployment CrashLoops with an
+#     empty DB until at least one repo lands.
 
 # 4. Watch the tick log.
 kubectl -n agentloop logs -f deploy/agentloop
@@ -333,7 +338,6 @@ clone/fetch/push flips to SSH.
        "value": "ssh -i /etc/agentloop-ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/agentloop-ssh/known_hosts" }
    ],
    "volumeMounts": [
-     { "name": "loop",          "mountPath": "/loop",                  "readOnly": true },
      { "name": "data",          "mountPath": "/data" },
      { "name": "home",          "mountPath": "/home/agentloop" },
      { "name": "agentloop-bin", "mountPath": "/usr/local/bin/agentloop", "subPath": "agentloop" },
@@ -344,7 +348,6 @@ clone/fetch/push flips to SSH.
 
    ```jsonc
    "volumes": [
-     { "name": "loop",          "configMap": { "name": "agentloop-loop" } },
      { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
      { "name": "home",          "emptyDir": {} },
      { "name": "agentloop-bin", "emptyDir": {} },

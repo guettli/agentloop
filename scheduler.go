@@ -62,12 +62,12 @@ const defaultJobTemplateConfigMap = "agentloop-job-template"
 // aborted at the next signal-check.
 func newSchedulerCmd() *cobra.Command {
 	var (
-		loopDir, dataDir string
-		configDB         string
-		interval         time.Duration
-		leaseName        string
-		jobTemplate      string
-		workerBinary     string
+		dataDir      string
+		configDB     string
+		interval     time.Duration
+		leaseName    string
+		jobTemplate  string
+		workerBinary string
 	)
 	cmd := &cobra.Command{
 		Use:           "scheduler",
@@ -76,14 +76,22 @@ func newSchedulerCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(loopDir, dataDir)
+			dbPath, err := resolveConfigDBPath(configDB)
 			if err != nil {
 				return err
 			}
+			resolvedData, err := resolveDataDir(dataDir)
+			if err != nil {
+				return err
+			}
+			store, err := configdb.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("scheduler: open --config-db %q: %w", dbPath, err)
+			}
+			defer func() { _ = store.Close() }()
 			return runScheduler(cmd.Context(), schedulerOpts{
-				LoopDir:      loopDir,
 				DataDir:      resolvedData,
-				ConfigDB:     configDB,
+				ConfigDB:     store,
 				Interval:     interval,
 				LeaseName:    leaseName,
 				JobTemplate:  jobTemplate,
@@ -91,9 +99,8 @@ func newSchedulerCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVar(&loopDir, "loop-dir", "loop", "path to the (git-tracked) config directory")
 	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; when set and non-empty its repos are used instead of --loop-dir")
+	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
@@ -103,19 +110,15 @@ func newSchedulerCmd() *cobra.Command {
 
 // schedulerOpts groups the scheduler's plumbing for testability.
 type schedulerOpts struct {
-	LoopDir     string
 	DataDir     string
 	Interval    time.Duration
 	LeaseName   string
 	JobTemplate string
 
-	// ConfigDB, when non-empty, is the SQLite path the tick reads its repo
-	// set from — the v2 "config in the DB" store (issue #661). An empty
-	// ConfigDB (the default) keeps the v1 file loader that walks LoopDir for
-	// */config.yaml. When both are set the DB is preferred, but a DB that
-	// happens to contain zero repos still falls back to the file loader so
-	// a mis-imported deployment does not silently go idle.
-	ConfigDB string
+	// ConfigDB is the v2 "config in the DB" store the tick reads its repo set
+	// from (issue #661). Required: the v1 file loader is gone (issue #687), so
+	// the daemon has no source of truth if this is nil.
+	ConfigDB *configdb.Store
 
 	// WorkerBinary is the path the worker Pod runs as argv[0] (agentloop
 	// run-issue …). Empty falls back to the leader's own os.Executable() path,
@@ -332,64 +335,37 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 	return errors.Join(errs...)
 }
 
-// repoSource points a tick at one repo's config, whether the leader loaded it
-// from the v2 config DB (repo != nil) or is about to LoadRepo the file tree
-// (dir != ""). Exactly one of the two is set per source; keeping both branches
-// in one type lets tickOnce treat webhook-hint routing and error containment
-// uniformly across loaders.
+// repoSource points a tick at one repo's config, already loaded from the v2
+// config DB. Kept as a thin wrapper so tickOnce's webhook-hint routing and
+// error containment can stay indexed by repo name without threading the full
+// *config.Repo through every loop.
 type repoSource struct {
 	name string
 	repo *config.Repo
-	dir  string
 }
 
-// listRepoSources returns the tick's repo set, preferring the v2 config DB
-// when opts.ConfigDB is set and non-empty and falling back to a file glob of
-// opts.LoopDir. A DB with zero repos still falls back so a fresh Pod that
-// mounts an empty database (or an operator halfway through a v1→v2 import)
-// does not silently go idle — issue #683.
+// listRepoSources returns the tick's repo set from the v2 config DB. A nil
+// ConfigDB is a hard configuration error — the v1 file loader is gone (issue
+// #687), so there is no source of truth for the daemon otherwise. A DB with
+// zero repos is not an error — the daemon logs it and returns an empty slice
+// so a mis-populated deployment is easy to spot in the tick log.
 func listRepoSources(ctx context.Context, opts schedulerOpts) ([]repoSource, error) {
-	if opts.ConfigDB != "" {
-		repos, err := loadReposFromDB(ctx, opts.ConfigDB)
-		if err != nil {
-			return nil, err
-		}
-		if len(repos) > 0 {
-			out := make([]repoSource, len(repos))
-			for i, r := range repos {
-				out[i] = repoSource{name: r.Name, repo: r}
-			}
-			return out, nil
-		}
-		log.Printf("scheduler: config-db %s has no repos; falling back to loop-dir %s",
-			opts.ConfigDB, opts.LoopDir)
+	if opts.ConfigDB == nil {
+		return nil, fmt.Errorf("scheduler: --config-db is required (the v1 file loader was removed in issue #687)")
 	}
-	configs, err := filepath.Glob(filepath.Join(opts.LoopDir, "*", "config.yaml"))
+	repos, err := opts.ConfigDB.LoadAll(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("config-db LoadAll: %w", err)
 	}
-	out := make([]repoSource, 0, len(configs))
-	for _, cfgPath := range configs {
-		configDir := filepath.Dir(cfgPath)
-		out = append(out, repoSource{name: filepath.Base(configDir), dir: configDir})
+	if len(repos) == 0 {
+		log.Printf("scheduler: config-db has no repos; nothing to tick this round")
+		return nil, nil
+	}
+	out := make([]repoSource, len(repos))
+	for i, r := range repos {
+		out[i] = repoSource{name: r.Name, repo: r}
 	}
 	return out, nil
-}
-
-// loadReposFromDB opens the config DB at path and returns every repo. Open and
-// LoadAll errors are surfaced verbatim so the tick logs identify the DB as the
-// failing source rather than the loop set.
-func loadReposFromDB(ctx context.Context, path string) ([]*config.Repo, error) {
-	store, err := configdb.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open config-db %s: %w", path, err)
-	}
-	defer func() { _ = store.Close() }()
-	repos, err := store.LoadAll(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("config-db %s LoadAll: %w", path, err)
-	}
-	return repos, nil
 }
 
 // ensureGlobalHelperOnce repairs the global git credential helper for host at
@@ -410,40 +386,18 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 	globalHelperDone[host] = true
 }
 
-// runLoopFromSource picks the right loader for src and delegates to
-// runLoopForRepo. In DB mode src.repo is already populated (LoadAll ran once
-// at the top of the tick); in file mode we still LoadRepo per configDir so a
-// single malformed config.yaml fails only its own loop instead of the whole
-// tick.
+// runLoopFromSource delegates to runLoopForRepo now that every source comes
+// from the v2 config DB (src.repo is always populated). Kept as a thin shim
+// so tickOnce reads the same before/after the file loader was removed.
 func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	repo := src.repo
-	if repo == nil {
-		var err error
-		repo, err = config.LoadRepo(src.dir)
-		if err != nil {
-			return err
-		}
-	}
-	return runLoopForRepo(ctx, repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
+	return runLoopForRepo(ctx, src.repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
 }
 
-// runLoopWithDispatcher is a compatibility wrapper: load configDir via the
-// file loader, then hand the result to runLoopForRepo. Kept so tests that
-// pre-write a config tree on disk still exercise the same tick body a
-// file-based deployment runs.
-func runLoopWithDispatcher(ctx context.Context, configDir, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	repo, err := config.LoadRepo(configDir)
-	if err != nil {
-		return err
-	}
-	return runLoopForRepo(ctx, repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
-}
-
-// runLoopForRepo is the tick body once a *config.Repo is already in hand,
-// whether it came from the v2 config DB (issue #661) or the v1 file loader.
-// The acpx-config still lives next to the repo's config on disk — it is not
-// yet in the DB — so we resolve it via repo.Dir. See k8s/dispatcher.Start for
-// the "acpx-config on the shared volume" pattern the worker Pod reads back.
+// runLoopForRepo is the tick body once a *config.Repo is already in hand.
+// The v2 config DB carries the acpx-config as raw YAML text alongside
+// config.yaml (issue #687), so the tick parses it in-memory instead of
+// re-reading from disk. See k8s/dispatcher.Start for the "acpx-config on
+// the shared volume" pattern the worker Pod reads back.
 func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
@@ -467,9 +421,12 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 			return nil
 		}
 	}
-	acpxConfig, err := agent.LoadConfig(filepath.Join(repo.Dir, "acpx-config"))
+	if repo.AcpxConfigYAML == "" {
+		return fmt.Errorf("loop %s: acpx-config is missing from the config DB; run `agentloop config import` or edit the repo to populate it", repo.Name)
+	}
+	acpxConfig, err := agent.ParseConfig([]byte(repo.AcpxConfigYAML))
 	if err != nil {
-		return err
+		return fmt.Errorf("loop %s: parse acpx-config from DB: %w", repo.Name, err)
 	}
 	// With a mirror registry (daemon mode) the loop reads through the per-loop
 	// mirror-backed CachedClient; otherwise it talks to the forge directly.

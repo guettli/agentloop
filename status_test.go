@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
 )
@@ -32,39 +35,94 @@ func liveSelf(t *testing.T) lock.Info {
 	return lock.Info{PID: os.Getpid(), Match: filepath.Base(exe)}
 }
 
-// writeConfig scaffolds a minimal valid loop directory so printStatus's glob
-// finds it. The contents do not have to parse — printStatus only treats them
-// as discovery markers.
-func writeConfig(t *testing.T, loopDir, name string) {
+// seedConfigDB returns a config DB path prepopulated with the named repos.
+// Used by status_test to exercise printStatus without needing a real loop/
+// tree on disk.
+func seedConfigDB(t *testing.T, names ...string) string {
 	t.Helper()
-	dir := filepath.Join(loopDir, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("repoURL: x\n"), 0o644); err != nil {
-		t.Fatal(err)
+	defer func() { _ = store.Close() }()
+	for _, name := range names {
+		repo := &config.Repo{
+			Name: name,
+			Dir:  "/tmp/" + name,
+			Config: &config.Config{
+				RepoURL:          "https://example.com/x/" + name,
+				Usernames:        []string{"tester"},
+				HeadBranch:       config.DefaultHeadBranch,
+				RateLimitWindow:  config.DefaultRateLimitWindow,
+				RateLimitMax:     config.DefaultRateLimitMax,
+				DefaultPrompts:   false,
+				IdleAlertWindow:  config.DefaultIdleAlertWindow,
+				StuckAlertWindow: config.DefaultStuckAlertWindow,
+			},
+			Prompts: []*config.Prompt{
+				statusValidPrompt("plan"),
+			},
+			Builtin: map[string]bool{},
+		}
+		if err := store.UpsertRepo(context.Background(), repo); err != nil {
+			t.Fatalf("UpsertRepo %s: %v", name, err)
+		}
+	}
+	return dbPath
+}
+
+func statusValidPrompt(name string) *config.Prompt {
+	base := "loop/" + name
+	return &config.Prompt{
+		Name:                        name,
+		Path:                        "/tmp/" + name + ".md",
+		InputLabel:                  base,
+		InProcessLabel:              base + config.InProcessSuffix,
+		OutputLabel:                 base + config.DoneSuffix,
+		OpenOnly:                    true,
+		Concurrency:                 config.DefaultConcurrency,
+		Timeout:                     config.DefaultTimeout,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		MaxInfraRetries:             config.DefaultMaxInfraRetries,
+		MaxTimeouts:                 config.DefaultMaxTimeouts,
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		MaxIssueUpdates:             config.DefaultMaxIssueUpdates,
+		MaxPRFeedback:               config.DefaultMaxPRFeedback,
+		MergeMethod:                 config.DefaultMergeMethod,
+		MaxConflictFixes:            config.DefaultMaxConflictFixes,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Body:                        "body for " + name,
 	}
 }
 
 func TestPrintStatusNoLoops(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "config.db")
+	// Open once so migrations run and the file exists, but leave zero rows.
+	s, err := configdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = s.Close()
+
 	dataDir := t.TempDir()
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
-	if !strings.Contains(buf.String(), "no loops found") {
-		t.Fatalf("expected 'no loops found' in output:\n%s", buf.String())
+	if !strings.Contains(buf.String(), "no repos in config-db") {
+		t.Fatalf("expected 'no repos in config-db' in output:\n%s", buf.String())
 	}
 }
 
 func TestPrintStatusEmptyLoop(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	out := buf.String()
@@ -79,9 +137,8 @@ func TestPrintStatusEmptyLoop(t *testing.T) {
 // per-issue lock, a recorded prompt, two run dirs (so the rate-limit count is
 // > 0) and a parseable successful result.
 func TestPrintStatusLiveLockAndRun(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	metaDir := filepath.Join(dataDir, "demo", "issues", "42.meta")
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
@@ -115,7 +172,7 @@ func TestPrintStatusLiveLockAndRun(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	got := buf.String()
@@ -141,9 +198,8 @@ func TestPrintStatusLiveLockAndRun(t *testing.T) {
 // status command is meant to surface: the lockfile names a long-dead PID and
 // the run produced no parseable output yet.
 func TestPrintStatusStaleLockAndMissingOutput(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	metaDir := filepath.Join(dataDir, "demo", "issues", "7.meta")
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
@@ -159,7 +215,7 @@ func TestPrintStatusStaleLockAndMissingOutput(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	got := buf.String()
@@ -175,9 +231,8 @@ func TestPrintStatusStaleLockAndMissingOutput(t *testing.T) {
 }
 
 func TestPrintStatusReportsGlobalLock(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	info := liveSelf(t)
 	if err := lock.Write(filepath.Join(dataDir, globalLockFile), info); err != nil {
@@ -185,7 +240,7 @@ func TestPrintStatusReportsGlobalLock(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	if !strings.Contains(buf.String(), "Global lock: live") {
@@ -198,9 +253,8 @@ func TestPrintStatusReportsGlobalLock(t *testing.T) {
 // it must show up in the loop's section so operators can see why a loop is
 // quiet.
 func TestPrintStatusReportsCooldown(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	cooldownPath := filepath.Join(dataDir, "demo", "cooldown.json")
 	if err := os.MkdirAll(filepath.Dir(cooldownPath), 0o755); err != nil {
@@ -213,7 +267,7 @@ func TestPrintStatusReportsCooldown(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	got := buf.String()
@@ -229,9 +283,8 @@ func TestPrintStatusReportsCooldown(t *testing.T) {
 // time has already passed) is reported as "expired" so an operator can tell
 // "still pausing" from "the next tick will resume".
 func TestPrintStatusReportsExpiredCooldown(t *testing.T) {
-	loopDir := t.TempDir()
+	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
-	writeConfig(t, loopDir, "demo")
 
 	cooldownPath := filepath.Join(dataDir, "demo", "cooldown.json")
 	if err := os.MkdirAll(filepath.Dir(cooldownPath), 0o755); err != nil {
@@ -244,7 +297,7 @@ func TestPrintStatusReportsExpiredCooldown(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := printStatus(&buf, loopDir, dataDir, now()); err != nil {
+	if err := printStatus(context.Background(), &buf, dbPath, dataDir, now()); err != nil {
 		t.Fatalf("printStatus: %v", err)
 	}
 	if !strings.Contains(buf.String(), "Cooldown: expired") {

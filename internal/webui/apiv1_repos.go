@@ -20,9 +20,7 @@ import (
 const errCodeConfigDBNotConfigured = "config-db-not-configured"
 
 // ListRepos returns every repo held by the config store, sorted by name.
-// Returns 503 when the daemon has no --config-db wired: there is no
-// file-loader fallback for the edit surface because the file layout is
-// read-only via git-sync.
+// Returns 503 when the daemon has no --config-db wired.
 func (h *apiHandler) ListRepos(w http.ResponseWriter, r *http.Request) {
 	if h.s.cfg.ConfigDB == nil {
 		writeConfigDBUnavailable(w)

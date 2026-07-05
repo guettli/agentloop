@@ -10,6 +10,10 @@
 #   * Mounts a shared ReadWriteMany loop-data PVC into both the schedulers and
 #     every worker Job (the agent writes run-XXXX/output.json into it, the
 #     leader reads it back). Adjust storageClassName for your cluster.
+#   * Reads the repo set from a SQLite config DB on the same PVC (issue #687).
+#     Populate it once with `agentloop config import <dir>`; subsequent edits
+#     go through the Web UI. There is no git-sync sidecar and no `agentloop-
+#     loop` ConfigMap any more.
 #
 # Secrets and tokens are pulled from a single Secret by both leader and worker,
 # so there is no handover step (the worker Pod authenticates directly to the
@@ -242,7 +246,6 @@ data:
             { "name": "XDG_CACHE_HOME", "value": "/data" }
           ],
           "volumeMounts": [
-            { "name": "loop",          "mountPath": "/loop",                  "readOnly": true },
             { "name": "data",          "mountPath": "/data" },
             { "name": "home",          "mountPath": "/home/agentloop" },
             { "name": "agentloop-bin", "mountPath": "/usr/local/bin/agentloop", "subPath": "agentloop" }
@@ -250,7 +253,6 @@ data:
         }
       ],
       "volumes": [
-        { "name": "loop",          "configMap": { "name": "agentloop-loop" } },
         { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
         { "name": "home",          "emptyDir": {} },
         { "name": "agentloop-bin", "emptyDir": {} }
@@ -287,8 +289,12 @@ spec:
         - name: scheduler
           image: ghcr.io/guettli/agentloop:latest
           command: ["agentloop", "scheduler"]
+          # Reads the repo set from --config-db (the SQLite file sitting next
+          # to the loop-data PVC — see issue #687). Populate it with
+          # `agentloop config import <dir>` once, then subsequent edits go
+          # through the Web UI (which shares the same DB).
           args:
-            - --loop-dir=/loop
+            - --config-db=/data/config.db
             - --loop-data=/data/agentloop
             - --interval=5m
             - --lease-name=agentloop
@@ -307,17 +313,11 @@ spec:
             - secretRef:
                 name: agentloop-secrets
           volumeMounts:
-            - name: loop
-              mountPath: /loop
-              readOnly: true
             - name: data
               mountPath: /data
             - name: home
               mountPath: /home/agentloop
       volumes:
-        - name: loop
-          configMap:
-            name: agentloop-loop
         - name: data
           persistentVolumeClaim:
             claimName: loop-data

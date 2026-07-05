@@ -30,7 +30,7 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan", runStart: now.Add(-time.Hour), runOutput: stopReasonResult("end_turn")})
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	var gotLoop string
 	var gotN int
 	d.IssueMirror = func(loop string, n int) ([]string, string, string, bool) {
@@ -63,7 +63,7 @@ func TestIssueViewNoMirrorLeavesEmpty(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
 
-	d := NewData(loopDir, dataDir) // no IssueMirror wired
+	d := NewData(storeFromDir(t, loopDir), dataDir) // no IssueMirror wired
 	det, err := d.Issue("demo", 7, now)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
@@ -80,7 +80,7 @@ func TestIssueViewMirrorMissNotFatal(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	// Mirror present but the issue is not mirrored yet (ok=false).
 	d.IssueMirror = func(string, int) ([]string, string, string, bool) { return nil, "", "", false }
 	det, err := d.Issue("demo", 7, now)

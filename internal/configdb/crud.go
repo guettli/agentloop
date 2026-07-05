@@ -78,13 +78,15 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			repo_url, bot_username, head_branch,
 			rate_limit_window_sec, rate_limit_max, default_prompts,
 			idle_alert_window_sec, stuck_alert_window_sec,
-			webhook_secret, worker_image, devcontainer
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			webhook_secret, worker_image, devcontainer,
+			acpx_config
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
 		durationToSec(cfg.IdleAlertWindow), durationToSec(cfg.StuckAlertWindow),
 		cfg.WebhookSecret, cfg.WorkerImage, boolToInt(cfg.Devcontainer),
+		r.AcpxConfigYAML,
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -293,12 +295,14 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		idleAlertWindowSec, stuckAlertWindowSec int64
 		webhookSecret, workerImage              string
 		devcontainer                            int
+		acpxConfig                              string
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
 		       rate_limit_window_sec, rate_limit_max, default_prompts,
 		       idle_alert_window_sec, stuck_alert_window_sec,
-		       webhook_secret, worker_image, devcontainer
+		       webhook_secret, worker_image, devcontainer,
+		       acpx_config
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -307,6 +311,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&rateLimitWindowSec, &rateLimitMax, &defaultPrompts,
 		&idleAlertWindowSec, &stuckAlertWindowSec,
 		&webhookSecret, &workerImage, &devcontainer,
+		&acpxConfig,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -330,7 +335,8 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 			WorkerImage:      workerImage,
 			Devcontainer:     devcontainer != 0,
 		},
-		Builtin: map[string]bool{},
+		Builtin:        map[string]bool{},
+		AcpxConfigYAML: acpxConfig,
 	}, nil
 }
 

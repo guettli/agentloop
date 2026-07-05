@@ -172,7 +172,7 @@ func TestSummariesEndToEnd(t *testing.T) {
 		runOutput: `{"jsonrpc":"2.0","id":2,"error":{"message":"old"}}` + "\n",
 	})
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	perLoop, total, err := d.Summaries(now)
 	if err != nil {
 		t.Fatalf("Summaries: %v", err)
@@ -422,7 +422,7 @@ func TestIssueRunsAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	runs, total, err := d.IssueRuns("demo", 7, 0, 10)
 	if err != nil {
 		t.Fatalf("IssueRuns: %v", err)
@@ -471,7 +471,7 @@ func TestTokenStats(t *testing.T) {
 	// Issue 4: a zero-token run (in-flight or infra failure) — must be excluded.
 	writeRunStatsFile(t, dataDir, "demo", 4, now.Add(-2*time.Hour), now.Add(-time.Hour), 0, 0)
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	d.IssueMirror = func(_ string, n int) ([]string, string, string, bool) {
 		if n == 1 {
 			return nil, "", "Optimize the planner", true
@@ -594,7 +594,7 @@ func TestRunCostStats(t *testing.T) {
 	setPromptForIssue(t, dataDir, "beta", 5, "plan")
 	writeRunStatsFile(t, dataDir, "beta", 5, now.Add(-3*time.Hour), now.Add(-2*time.Hour), 0, 0)
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	d.IssueMirror = func(_ string, n int) ([]string, string, string, bool) {
 		if n == 1 {
 			return nil, "", "Runaway planner", true
@@ -693,7 +693,7 @@ func TestRunCostStatsClampsDays(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	got, err := d.RunCostStats(99999, now)
 	if err != nil {
@@ -725,7 +725,7 @@ func TestTokenStatsClampsDays(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
 	got, err := d.TokenStats("demo", 99999, now)
 	if err != nil {
@@ -767,7 +767,7 @@ func TestEnsureIssueStubCreatesPendingRow(t *testing.T) {
 	dataDir := t.TempDir()
 	minimalLoop(t, loopDir, "demo")
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
 	if err := d.EnsureIssueStub("demo", 99, "fresh ticket", []string{"loop/plan"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
@@ -802,7 +802,7 @@ func TestEnsureIssueStubSkipsIssueWithoutInputLabel(t *testing.T) {
 	dataDir := t.TempDir()
 	minimalLoop(t, loopDir, "demo")
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	now := time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC)
 	if err := d.EnsureIssueStub("demo", 17, "unrelated", []string{"question"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
@@ -832,7 +832,7 @@ func TestEnsureIssueStubDoesNotOverwriteAdoptedIssue(t *testing.T) {
 		runOutput: stopReasonResult("end_turn"),
 	})
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	if err := d.EnsureIssueStub("demo", 5, "stale-replay", []string{"loop/plan"}, now); err != nil {
 		t.Fatalf("EnsureIssueStub: %v", err)
 	}
@@ -875,7 +875,7 @@ func TestReadIssueSurfacesBlocked(t *testing.T) {
 		t.Fatalf("WriteBlocked: %v", err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
 	if err != nil {
 		t.Fatalf("IssuesWindow: %v", err)
@@ -937,7 +937,7 @@ func TestRunSurfacesStartFailure(t *testing.T) {
 	}
 
 	runName := runDirName(now)
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	rd, err := d.Run("demo", 7, runName)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1007,7 +1007,7 @@ func TestRunAbsentStartFailure(t *testing.T) {
 		runOutput: stopReasonResult("end_turn"),
 	})
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	rd, err := d.Run("demo", 8, runDirName(now))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -1053,7 +1053,7 @@ func TestRunFileAllowsStartFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	got, err := d.RunFile("demo", 9, runDirName(now), "start-failure.json")
 	if err != nil {
 		t.Fatalf("RunFile(start-failure.json): %v", err)
@@ -1101,7 +1101,7 @@ func TestRunSurfacesPodDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := NewData(loopDir, dataDir)
+	d := NewData(storeFromDir(t, loopDir), dataDir)
 	rd, err := d.Run("demo", 10, runDirName(now))
 	if err != nil {
 		t.Fatalf("Run: %v", err)

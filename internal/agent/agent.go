@@ -20,6 +20,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -112,17 +113,26 @@ type Config struct {
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
 // unknown fields are an error.
 func LoadConfig(path string) (*Config, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	c, err := ParseConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return c, nil
+}
 
-	dec := yaml.NewDecoder(f)
+// ParseConfig decodes the acpx-config YAML text and applies the same defaults
+// LoadConfig would. Used by the daemon to rehydrate the config from a text
+// column in the config DB (issue #687) without a temporary file.
+func ParseConfig(data []byte) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, err
 	}
 	if len(c.Agents) == 0 {
 		if c.Agent == "" {
@@ -408,9 +418,9 @@ const AcpxConfigFile = "acpx-config"
 //
 // The Kubernetes JobDispatcher stages the loop's acpx-config next to the
 // rendered prompt on the shared volume so the worker Pod can load it directly
-// with --acpx-config. The worker does not have the loop config tree mounted, so
-// it cannot re-derive the acpx-config path from --loop-dir the way the in-leader
-// dispatch can.
+// with --acpx-config. Since issue #687 the loop/ file tree is gone and the
+// v2 config DB is the sole source of truth; --acpx-config is the only path
+// the worker uses to load its acpx-config.
 func WriteConfig(runDir string, c *Config) (string, error) {
 	data, err := yaml.Marshal(c)
 	if err != nil {

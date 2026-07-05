@@ -644,8 +644,9 @@ func fullyPopulatedRepo() *config.Repo {
 			WorkerImage:          "ghcr.io/guettli/agentloop-dev:latest",
 			Devcontainer:         true,
 		},
-		Prompts: []*config.Prompt{codePrompt, planPrompt},
-		Builtin: map[string]bool{"code": true},
+		Prompts:        []*config.Prompt{codePrompt, planPrompt},
+		Builtin:        map[string]bool{"code": true},
+		AcpxConfigYAML: "agent: claude\nglobalArgs: [--approve-all]\n",
 	}
 }
 

@@ -29,7 +29,7 @@ func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {
 	s, err := New(Config{
 		RPID:      "localhost",
 		Origins:   []string{"http://localhost"},
-		Data:      NewData(loopDir, t.TempDir()),
+		Data:      NewData(storeFromDir(t, loopDir), t.TempDir()),
 		Store:     store.New(storeDir),
 		OTelStore: mem,
 	})
@@ -56,7 +56,7 @@ func TestNewRequiresOTelStore(t *testing.T) {
 	_, err := New(Config{
 		RPID:    "localhost",
 		Origins: []string{"http://localhost"},
-		Data:    NewData(loopDir, t.TempDir()),
+		Data:    NewData(storeFromDir(t, loopDir), t.TempDir()),
 		Store:   store.New(storeDir),
 	})
 	if err == nil {
