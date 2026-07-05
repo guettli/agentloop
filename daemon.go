@@ -233,6 +233,11 @@ func newDaemonCmd() *cobra.Command {
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
 				ConfigDB:             repoStore,
+				// Inline "add repo" onboarding (issue #700). Runs the write-access
+				// probe, label ensure and webhook install synchronously so POST
+				// /api/v1/repos surfaces a precise 502 with the fix instead of
+				// leaving the operator to discover the failure on the next tick.
+				RepoOnboarder: newRepoOnboarder(webhookBaseURL, webhookSecret, reg),
 			})
 			if err != nil {
 				return err

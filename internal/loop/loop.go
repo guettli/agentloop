@@ -503,11 +503,22 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 }
 
 func (r *Runner) ensureLabels(ctx context.Context) error {
-	if err := r.Tracker.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
+	return EnsureLabels(ctx, r.Tracker, r.Repo)
+}
+
+// EnsureLabels creates (or updates the description of) every loop/* label the
+// tick engine needs for repo: the global NeedSupervisor label, every prompt's
+// input / in-process / output / CI-gate / auto-merge / waiting-for-review
+// labels, and — when a code prompt is configured — the CI-failure marker
+// label. It is idempotent: repeated calls with the same labels are no-ops.
+// The daemon reuses it for the inline "add repo" onboarding sequence so the
+// operator sees the same label set the next tick would create.
+func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) error {
+	if err := tr.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
-	for _, p := range r.Repo.Prompts {
-		builtin := r.Repo.Builtin[p.Name]
+	for _, p := range repo.Prompts {
+		builtin := repo.Builtin[p.Name]
 		labels := []struct{ name, desc string }{
 			{p.InputLabel, inputLabelDescription(p, builtin)},
 			{p.InProcessLabel, inProcessLabelDescription(p)},
@@ -527,7 +538,7 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 			}
 		}
 		for _, l := range labels {
-			if err := r.Tracker.EnsureLabel(ctx, l.name, l.desc); err != nil {
+			if err := tr.EnsureLabel(ctx, l.name, l.desc); err != nil {
 				return err
 			}
 		}
@@ -535,8 +546,8 @@ func (r *Runner) ensureLabels(ctx context.Context) error {
 	// Marker label for the per-tick CI workflow check (see checkCIWorkflows).
 	// Registered only when there is a code prompt to consume the issues
 	// agentloop would open; otherwise the label and the check are pointless.
-	if r.ciInputLabel() != "" {
-		if err := r.Tracker.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
+	if ciInputLabelFor(repo) != "" {
+		if err := tr.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
 			return err
 		}
 	}
@@ -614,12 +625,18 @@ func ciFailureLabelDescription() string {
 // back to the conventional "loop/code" InputLabel for setups that renamed
 // the prompt but kept the canonical label.
 func (r *Runner) ciInputLabel() string {
-	for _, p := range r.Repo.Prompts {
+	return ciInputLabelFor(r.Repo)
+}
+
+// ciInputLabelFor is the Runner-free variant of ciInputLabel used by the
+// package-level EnsureLabels helper.
+func ciInputLabelFor(repo *config.Repo) string {
+	for _, p := range repo.Prompts {
 		if p.Name == "code" {
 			return p.InputLabel
 		}
 	}
-	for _, p := range r.Repo.Prompts {
+	for _, p := range repo.Prompts {
 		if p.InputLabel == "loop/code" {
 			return p.InputLabel
 		}
