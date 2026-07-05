@@ -166,6 +166,7 @@ func TestAPIv1ReposConfigDBUnavailable(t *testing.T) {
 		{http.MethodGet, "/api/v1/repos"},
 		{http.MethodPost, "/api/v1/repos"},
 		{http.MethodGet, "/api/v1/repos/demo"},
+		{http.MethodDelete, "/api/v1/repos/demo"},
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
@@ -403,6 +404,7 @@ func TestAPIv1ReposUnauthenticated(t *testing.T) {
 		{http.MethodGet, "/api/v1/repos"},
 		{http.MethodPost, "/api/v1/repos"},
 		{http.MethodGet, "/api/v1/repos/demo"},
+		{http.MethodDelete, "/api/v1/repos/demo"},
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
@@ -626,5 +628,88 @@ func TestAPIv1CreateRepoOnboarderRollsBack(t *testing.T) {
 	// The row must be gone so the operator's retry does not hit a 409.
 	if _, err := store.LoadOne(context.Background(), "rollback"); !errors.Is(err, configdb.ErrNotFound) {
 		t.Errorf("row survived a failed onboarding: LoadOne err=%v", err)
+	}
+}
+
+// TestAPIv1DeleteRepo is the acceptance test called out in the issue: DELETE
+// the seeded repo, then confirm both GET /api/v1/repos/{name} returns 404 and
+// LoadAll no longer lists it — proving the tick engine will observe the row
+// gone on the next tick without any reload dance.
+func TestAPIv1DeleteRepo(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("204 response body = %q, want empty", w.Body.String())
+	}
+	// Follow-up GET must 404 so a subsequent client operation surfaces the
+	// missing row instead of returning stale state.
+	w = authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("post-delete GET status = %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+	// LoadAll (the same call the tick engine uses) must not list the repo.
+	repos, err := store.LoadAll(context.Background())
+	if err != nil {
+		t.Fatalf("LoadAll: %v", err)
+	}
+	if len(repos) != 0 {
+		t.Errorf("LoadAll returned %d repos after delete, want 0", len(repos))
+	}
+}
+
+// TestAPIv1DeleteRepoNotFound pins the "unknown name" branch: DeleteRepo in
+// the store is idempotent, so the handler must load-first and return 404
+// rather than silently returning 204 on a typo.
+func TestAPIv1DeleteRepoNotFound(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/repos/nope", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1DeleteRepoRunsOffboarder pins that a wired offboarder is invoked
+// with the just-deleted repo — the daemon uses it to uninstall the forge
+// webhook so deliveries stop hitting the daemon after decommission.
+func TestAPIv1DeleteRepoRunsOffboarder(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	var calls atomic.Int32
+	var sawName string
+	s.cfg.RepoOffboarder = func(_ context.Context, repo *config.Repo) error {
+		calls.Add(1)
+		sawName = repo.Name
+		return nil
+	}
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Errorf("RepoOffboarder call count = %d, want 1", calls.Load())
+	}
+	if sawName != "demo" {
+		t.Errorf("RepoOffboarder saw name = %q, want %q", sawName, "demo")
+	}
+}
+
+// TestAPIv1DeleteRepoOffboarderErrorNonFatal pins the log-and-continue clause:
+// a webhook-cleanup failure MUST NOT fail the delete, or the operator ends
+// up unable to decommission a repo whose forge token has already been
+// revoked. The row must be gone regardless of what the offboarder returned.
+func TestAPIv1DeleteRepoOffboarderErrorNonFatal(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	s.cfg.RepoOffboarder = func(_ context.Context, _ *config.Repo) error {
+		return errors.New("simulated: forge token revoked, HTTP 401 on hooks API")
+	}
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/repos/demo", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 (offboarder error must be swallowed) — body=%s",
+			w.Code, w.Body.String())
+	}
+	if _, err := store.LoadOne(context.Background(), "demo"); !errors.Is(err, configdb.ErrNotFound) {
+		t.Errorf("row survived DELETE even though offboarder failed: LoadOne err=%v", err)
 	}
 }

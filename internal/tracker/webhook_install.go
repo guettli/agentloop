@@ -73,6 +73,66 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 	}
 }
 
+// RemoveWebhook uninstalls the forge hook whose delivery URL matches
+// deliveryURL. It is best-effort and idempotent: a missing hook is not an
+// error, and unsupported forges are surfaced as a plain error the caller can
+// log without aborting the decommission flow (matches EnsureWebhook's shape).
+//
+// It re-resolves the API token the same way EnsureWebhook does, so the daemon
+// can call it without holding a *Client.
+func RemoveWebhook(ctx context.Context, repoURL, deliveryURL string) error {
+	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
+	if err != nil {
+		return fmt.Errorf("remove webhook: parse %q: %w", redact.URLCredentials(repoURL), err)
+	}
+	// Deleting a hook is a privileged operation, so prefer the project-admin
+	// token (issue #313); auth falls back to the regular token when no admin
+	// token is configured.
+	token := auth.AdminTokenForDomain(domain)
+	if token == "" {
+		return fmt.Errorf("remove webhook: no forge admin token for %s", domain)
+	}
+	forgeType, _ := forges.DetectForgeType(ctx, domain)
+
+	switch forgeType {
+	case forges.GitHub:
+		err = removeWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL)
+		return hookScopeHint(err, "the GitHub token needs the 'admin:repo_hook' scope (classic PAT) or 'Webhooks: read & write' repo permission (fine-grained)")
+	case forges.Gitea, forges.Forgejo:
+		err = removeWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL)
+		return hookScopeHint(err, "the Gitea/Forgejo token's user must be a repo owner/admin and the token needs the 'write:repository' scope")
+	default:
+		return fmt.Errorf("remove webhook: forge type %v (%s) not supported for auto-uninstall; remove the hook manually", forgeType, domain)
+	}
+}
+
+// removeWebhookGitHubLike implements the list-then-delete flow against the
+// GitHub-compatible hooks API. A missing hook is a no-op.
+func removeWebhookGitHubLike(ctx context.Context, apiBase, authz, owner, repo, deliveryURL string) error {
+	base := fmt.Sprintf("%s/repos/%s/%s/hooks", apiBase, url.PathEscape(owner), url.PathEscape(repo))
+	existing, err := listHooks(ctx, base, authz)
+	if err != nil {
+		return err
+	}
+	for _, e := range existing {
+		if e.Config.URL == deliveryURL {
+			return deleteHook(ctx, fmt.Sprintf("%s/%d", base, e.ID), authz)
+		}
+	}
+	return nil
+}
+
+func deleteHook(ctx context.Context, hookURL, authz string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, hookURL, nil)
+	if err != nil {
+		return err
+	}
+	if _, _, err := doHookReq(req, authz, nil); err != nil {
+		return fmt.Errorf("remove webhook: delete: %w", err)
+	}
+	return nil
+}
+
 // hookScopeHint appends a permission hint to a 403/404 hook error, the usual
 // symptom of a token without webhook-admin rights.
 func hookScopeHint(err error, hint string) error {

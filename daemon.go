@@ -238,6 +238,11 @@ func newDaemonCmd() *cobra.Command {
 				// /api/v1/repos surfaces a precise 502 with the fix instead of
 				// leaving the operator to discover the failure on the next tick.
 				RepoOnboarder: newRepoOnboarder(webhookBaseURL, webhookSecret, reg),
+				// Inline "remove repo" cleanup (issue #706). Uninstalls the
+				// forge webhook best-effort so DELETE /api/v1/repos/{name}
+				// leaves the forge in a clean state; a failure here is logged
+				// but never fails the delete.
+				RepoOffboarder: newRepoOffboarder(webhookBaseURL, webhookSecret),
 			})
 			if err != nil {
 				return err
