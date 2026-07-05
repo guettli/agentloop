@@ -252,6 +252,75 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// marshalYAML is the "for output" mirror of configYAML: same field mapping,
+// but every field uses omitempty so a Config that only sets a handful of
+// values renders a concise document. Kept separate from configYAML so the
+// load path's strict-decode contract (no zero-vs-omitted ambiguity for the
+// pointer fields) stays untouched.
+type marshalYAML struct {
+	RepoURL              string   `yaml:"repoURL,omitempty"`
+	Usernames            []string `yaml:"usernames,omitempty"`
+	BotUsernames         []string `yaml:"botUsernames,omitempty"`
+	BotUsername          string   `yaml:"botUsername,omitempty"`
+	ExclusionLabels      []string `yaml:"exclusionLabels,omitempty"`
+	HeadBranch           string   `yaml:"headBranch,omitempty"`
+	RateLimitWindow      string   `yaml:"rateLimitWindow,omitempty"`
+	RateLimitMax         int      `yaml:"rateLimitMax,omitempty"`
+	DefaultPrompts       *bool    `yaml:"defaultPrompts,omitempty"`
+	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs,omitempty"`
+	IdleAlertWindow      string   `yaml:"idleAlertWindow,omitempty"`
+	StuckAlertWindow     string   `yaml:"stuckAlertWindow,omitempty"`
+	WebhookSecret        string   `yaml:"webhookSecret,omitempty"`
+	WorkerImage          string   `yaml:"workerImage,omitempty"`
+	Devcontainer         bool     `yaml:"devcontainer,omitempty"`
+}
+
+// Marshal renders c as a config.yaml document ready to write to disk. The
+// output starts with SchemaHeader so yaml-language-server picks up the schema
+// without editor-side configuration. Fields holding their package-level
+// default are omitted so an exported file stays close in shape to what an
+// operator wrote by hand. Used by `agentloop config export` (issue #687).
+func (c *Config) Marshal() ([]byte, error) {
+	y := marshalYAML{
+		RepoURL:              c.RepoURL,
+		Usernames:            c.Usernames,
+		BotUsernames:         c.BotUsernames,
+		BotUsername:          c.BotUsername,
+		ExclusionLabels:      c.ExclusionLabels,
+		HeadBranch:           c.HeadBranch,
+		SupervisorNotifyURLs: c.SupervisorNotifyURLs,
+		WebhookSecret:        c.WebhookSecret,
+		WorkerImage:          c.WorkerImage,
+		Devcontainer:         c.Devcontainer,
+	}
+	if c.HeadBranch == DefaultHeadBranch {
+		y.HeadBranch = ""
+	}
+	if c.RateLimitWindow != 0 && c.RateLimitWindow != DefaultRateLimitWindow {
+		y.RateLimitWindow = c.RateLimitWindow.String()
+	}
+	if c.RateLimitMax != 0 && c.RateLimitMax != DefaultRateLimitMax {
+		y.RateLimitMax = c.RateLimitMax
+	}
+	if !c.DefaultPrompts {
+		b := false
+		y.DefaultPrompts = &b
+	}
+	if c.IdleAlertWindow != DefaultIdleAlertWindow {
+		y.IdleAlertWindow = c.IdleAlertWindow.String()
+	}
+	if c.StuckAlertWindow != DefaultStuckAlertWindow {
+		y.StuckAlertWindow = c.StuckAlertWindow.String()
+	}
+	body, err := yaml.Marshal(y)
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	out := []byte(SchemaHeader + "\n")
+	out = append(out, body...)
+	return out, nil
+}
+
 // ApplyDefaults fills in any unset fields on c with the package-level defaults.
 // Exposed so alternate loaders (e.g. the internal/configdb SQLite store) can
 // rehydrate a Config from persisted columns without duplicating the default
