@@ -664,7 +664,20 @@ export interface paths {
         get: operations["getRepo"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Decommission a repo.
+         * @description Removes the repo row via `configdb.Store.DeleteRepo`, which cascades
+         *     to every side row (prompts, labels, routes). The tick engine stops
+         *     processing the repo on the next tick — the underlying loop mirror /
+         *     runtime data on the PV is left in place as a harmless orphan (a
+         *     separate prune can reclaim it).
+         *
+         *     Symmetric with the create/onboarding path: when a `RepoOffboarder`
+         *     is wired, it is invoked best-effort to uninstall the forge webhook
+         *     for the repo. A webhook-cleanup failure is logged and swallowed so
+         *     it never fails the delete.
+         */
+        delete: operations["deleteRepo"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3084,6 +3097,34 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    deleteRepo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repo was removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["RepoStoreUnavailable"];
         };

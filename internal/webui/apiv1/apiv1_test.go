@@ -85,6 +85,8 @@ func (stubServer) AbandonIssue(http.ResponseWriter, *http.Request, string, int32
 func (stubServer) ListRepos(http.ResponseWriter, *http.Request)       {}
 func (stubServer) CreateRepo(http.ResponseWriter, *http.Request)      {}
 func (stubServer) GetRepo(http.ResponseWriter, *http.Request, string) {}
+func (stubServer) DeleteRepo(http.ResponseWriter, *http.Request, string) {
+}
 func (stubServer) UpdateRepoIdentity(http.ResponseWriter, *http.Request, string) {
 }
 func (stubServer) UpdateRepoAlerts(http.ResponseWriter, *http.Request, string) {

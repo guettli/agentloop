@@ -59,6 +59,38 @@ func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registr
 	}
 }
 
+// newRepoOffboarder returns a webui.RepoOffboarder that runs the "remove repo"
+// cleanup inline for a row DELETE'd via /api/v1/repos/{name} (issue #706): a
+// best-effort forge-webhook uninstall so deliveries stop hitting the daemon
+// with a 404 loop-name after the row is gone.
+//
+// The offboarder is intentionally narrow — the loop's mirror/runtime data on
+// the PV is left in place as a harmless orphan (a separate prune can reclaim
+// it), and the loop/* labels stay on the forge (they are cheap and the same
+// tick engine may onboard the repo again). Errors are logged by the webui
+// layer and never fail the delete: an operator whose forge token has already
+// been revoked must still be able to decommission the row.
+//
+// webhookBaseURL / webhookSecret carry the daemon-wide auto-install
+// configuration; when either is empty the offboarder skips the uninstall with
+// a logged reason — matching newRepoOnboarder's install-skip branch.
+func newRepoOffboarder(webhookBaseURL, webhookSecret string) webui.RepoOffboarder {
+	return func(ctx context.Context, repo *config.Repo) error {
+		if webhookBaseURL == "" || webhookSecret == "" {
+			log.Printf("daemon: skip webhook uninstall for repo %s: no webhook-base-url or webhook secret configured", repo.Name)
+			return nil
+		}
+		delivery := webhookBaseURL + "/webhooks/" + repo.Name
+		if err := tracker.RemoveWebhook(ctx, repo.Config.RepoURL, delivery); err != nil {
+			return fmt.Errorf("remove webhook %s -> %s: %w",
+				redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
+		}
+		log.Printf("daemon: webhook removed for repo %s: %s -> %s", repo.Name,
+			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery))
+		return nil
+	}
+}
+
 // ensureWebhookForRepo installs the forge webhook for repo when the daemon has
 // an auto-install secret + base URL configured. An unset secret or base URL is
 // non-fatal: the row is created without a hook, deliveries stay disabled, and

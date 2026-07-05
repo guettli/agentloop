@@ -1161,6 +1161,38 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+    delete:
+      operationId: deleteRepo
+      tags: [repos]
+      summary: Decommission a repo.
+      description: |
+        Removes the repo row via `configdb.Store.DeleteRepo`, which cascades
+        to every side row (prompts, labels, routes). The tick engine stops
+        processing the repo on the next tick — the underlying loop mirror /
+        runtime data on the PV is left in place as a harmless orphan (a
+        separate prune can reclaim it).
+
+        Symmetric with the create/onboarding path: when a `RepoOffboarder`
+        is wired, it is invoked best-effort to uninstall the forge webhook
+        for the repo. A webhook-cleanup failure is logged and swallowed so
+        it never fails the delete.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      responses:
+        "204":
+          description: The repo was removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
   /api/v1/repos/{name}/identity:
     patch:
       operationId: updateRepoIdentity

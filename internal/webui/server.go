@@ -164,12 +164,26 @@ type Config struct {
 	// nil skips inline onboarding: the row is created and the daemon's next
 	// tick runs the same (idempotent) setup on its own. Tests inject a stub.
 	RepoOnboarder RepoOnboarder
+
+	// RepoOffboarder, when non-nil, runs best-effort cleanup for a row about
+	// to be removed by DELETE /api/v1/repos/{name} (issue #706): uninstall the
+	// forge webhook so the forge stops delivering to /webhooks/{repo}. Errors
+	// are logged and swallowed — a webhook-cleanup failure MUST NOT fail the
+	// delete, or the operator ends up unable to decommission a repo whose
+	// forge token has already been revoked. nil skips webhook uninstall: the
+	// row is removed and a stale hook (if any) starts hitting 404 on the next
+	// delivery. Tests inject a stub.
+	RepoOffboarder RepoOffboarder
 }
 
 // RepoOnboarder abstracts the daemon-side "new repo" onboarding sequence: install
 // the forge webhook, ensure the loop/* labels exist, and verify the bot has
 // write access. See Config.RepoOnboarder.
 type RepoOnboarder func(ctx context.Context, repo *config.Repo) error
+
+// RepoOffboarder abstracts the daemon-side "remove repo" cleanup: uninstall the
+// forge webhook. See Config.RepoOffboarder.
+type RepoOffboarder func(ctx context.Context, repo *config.Repo) error
 
 // Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
 // the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
