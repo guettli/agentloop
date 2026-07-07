@@ -189,11 +189,12 @@ type RepoOffboarder func(ctx context.Context, repo *config.Repo) error
 // the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
 // (issue #255) ahead of the SPA rewrite tracked in #254.
 type Server struct {
-	cfg    Config
-	wa     *webauthn.WebAuthn
-	mux    *http.ServeMux
-	now    func() time.Time
-	broker *Broker
+	cfg        Config
+	wa         *webauthn.WebAuthn
+	mux        *http.ServeMux
+	now        func() time.Time
+	broker     *Broker
+	claudeAuth *claudeAuth
 }
 
 // New constructs a Server.
@@ -231,7 +232,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.NewForgeClient == nil {
 		cfg.NewForgeClient = defaultForgeClientFactory
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker()}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth()}
 	s.routes()
 	return s, nil
 }
@@ -290,7 +291,12 @@ func (s *Server) rateLimitsView(now time.Time) apiv1.RateLimitsView {
 }
 
 // SetClock overrides time.Now for tests.
-func (s *Server) SetClock(now func() time.Time) { s.now = now }
+func (s *Server) SetClock(now func() time.Time) {
+	s.now = now
+	if s.claudeAuth != nil {
+		s.claudeAuth.now = now
+	}
+}
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("POST /logout", s.handleLogout)
@@ -334,6 +340,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/openapi.json", s.handleOpenAPIJSON)
 	s.mux.HandleFunc("GET /api/v1/docs", s.handleAPIDocs)
 
+	// Claude subscription reconnect (issue: self-service re-auth). Hand-written
+	// rather than codegen'd because it drives a stateful `claude setup-token`
+	// pty session that does not fit the CRUD spec surface. Authenticated
+	// per-handler (operator only). Registered before mountAPIv1 so these exact
+	// paths are owned here and never collide with the generated surface.
+	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
+	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
+
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
 
@@ -350,6 +365,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /{$}", s.handleSPAIndex)
 		s.mux.Handle("GET /assets/", fileServer)
 		s.mux.HandleFunc("GET /forge-api", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /reconnect", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}/tokens", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /stats/runs", s.handleSPAIndex)

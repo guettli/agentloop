@@ -1,0 +1,231 @@
+<script lang="ts">
+  // Self-service "Reconnect Claude" page. Drives the daemon-side
+  // `claude setup-token` flow (internal/webui/claudeauth.go): start it to get
+  // the Anthropic sign-in URL, open it, paste the returned authorization code
+  // back here. On success the daemon's credentials file is refreshed and agent
+  // runs authenticate again — no kubectl needed.
+  import { onMount } from "svelte";
+  import { api, ApiError, type ClaudeAuthStatus } from "../lib/api/client";
+  import {
+    claudeAuthState,
+    refreshClaudeAuth,
+    needsReconnect,
+  } from "../lib/claudeAuth.svelte";
+
+  type Phase = "idle" | "starting" | "code" | "submitting" | "done";
+
+  let phase = $state<Phase>("idle");
+  let url = $state("");
+  let code = $state("");
+  let error = $state("");
+  let result = $state<ClaudeAuthStatus | null>(null);
+
+  const status = $derived(claudeAuthState.status);
+
+  onMount(() => {
+    refreshClaudeAuth();
+  });
+
+  function fmtExpiry(s: ClaudeAuthStatus | null): string {
+    if (!s?.expiresAt) return "unknown";
+    const d = new Date(s.expiresAt);
+    if (isNaN(d.getTime())) return s.expiresAt;
+    return d.toLocaleString();
+  }
+
+  async function start() {
+    error = "";
+    phase = "starting";
+    try {
+      const r = await api.startClaudeAuth();
+      url = r.url;
+      phase = "code";
+    } catch (e) {
+      error = e instanceof ApiError ? e.message : String(e);
+      phase = "idle";
+    }
+  }
+
+  async function submit() {
+    if (!code.trim()) return;
+    error = "";
+    phase = "submitting";
+    try {
+      result = await api.submitClaudeAuthCode(code.trim());
+      code = "";
+      await refreshClaudeAuth();
+      phase = "done";
+    } catch (e) {
+      error = e instanceof ApiError ? e.message : String(e);
+      phase = "code";
+    }
+  }
+
+  function reset() {
+    phase = "idle";
+    url = "";
+    code = "";
+    error = "";
+    result = null;
+    refreshClaudeAuth();
+  }
+</script>
+
+<div class="reconnect">
+  <h1>Reconnect Claude</h1>
+
+  <p class="intro">
+    Agent runs authenticate with a Claude subscription token stored on the
+    daemon. When it expires, runs fail with <code>authentication_failed</code>.
+    This flow refreshes it by running <code>claude setup-token</code> and
+    handing you the Anthropic sign-in link.
+  </p>
+
+  <section class="statuscard" class:bad={needsReconnect(status)}>
+    {#if !claudeAuthState.loaded}
+      <span class="muted">Checking current status…</span>
+    {:else if !status?.connected}
+      <strong>Not connected.</strong> No Claude credentials on the daemon.
+    {:else if status.expired}
+      <strong>Token expired.</strong> Expired {fmtExpiry(status)}.
+      {#if status.account}<span class="muted">({status.account})</span>{/if}
+    {:else}
+      <strong class="ok">Connected.</strong>
+      {#if status.account}{status.account}{/if}
+      {#if status.subscriptionType}<span class="badge">{status.subscriptionType}</span>{/if}
+      <span class="muted">valid until {fmtExpiry(status)}</span>
+    {/if}
+  </section>
+
+  {#if error}
+    <div class="error" role="alert">{error}</div>
+  {/if}
+
+  {#if phase === "idle" || phase === "starting"}
+    <button class="primary" onclick={start} disabled={phase === "starting"}>
+      {phase === "starting" ? "Starting…" : "Start reconnect"}
+    </button>
+  {:else if phase === "code" || phase === "submitting"}
+    <ol class="steps">
+      <li>
+        Open the sign-in link and authorize (a Claude subscription is required):
+        <div class="urlbox">
+          <a href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+        </div>
+      </li>
+      <li>
+        Copy the authorization code Anthropic shows you and paste it here:
+        <div class="codebox">
+          <input
+            type="text"
+            bind:value={code}
+            placeholder="Paste authorization code"
+            autocomplete="off"
+            spellcheck="false"
+            onkeydown={(e) => e.key === "Enter" && submit()}
+          />
+          <button
+            class="primary"
+            onclick={submit}
+            disabled={phase === "submitting" || !code.trim()}
+          >
+            {phase === "submitting" ? "Verifying…" : "Submit code"}
+          </button>
+        </div>
+      </li>
+    </ol>
+    <button class="link" onclick={reset}>Cancel</button>
+  {:else if phase === "done"}
+    <div class="success" role="status">
+      <strong>Reconnected.</strong>
+      {#if result?.account}Signed in as {result.account}.{/if}
+      Token valid until {fmtExpiry(result)}. New agent runs will authenticate.
+    </div>
+    <button onclick={reset}>Done</button>
+  {/if}
+</div>
+
+<style>
+  .reconnect {
+    max-width: 720px;
+    margin: 1.5rem auto;
+    padding: 0 1rem;
+  }
+  .intro {
+    color: #444;
+    line-height: 1.5;
+  }
+  .statuscard {
+    border: 1px solid #d7d7d7;
+    border-radius: 6px;
+    padding: 0.75rem 1rem;
+    margin: 1rem 0;
+    background: #fafafa;
+  }
+  .statuscard.bad {
+    border-color: #e0a29b;
+    background: #fdecea;
+  }
+  .ok {
+    color: #1a7f37;
+  }
+  .steps {
+    line-height: 1.6;
+    padding-left: 1.25rem;
+  }
+  .urlbox {
+    margin: 0.4rem 0 0.8rem;
+    padding: 0.5rem;
+    background: #f4f4f4;
+    border-radius: 4px;
+    word-break: break-all;
+    font-size: 0.85rem;
+  }
+  .codebox {
+    display: flex;
+    gap: 0.5rem;
+    margin-top: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .codebox input {
+    flex: 1 1 260px;
+    padding: 0.4rem 0.5rem;
+    font-family: monospace;
+  }
+  .error {
+    background: #fdecea;
+    color: #611a15;
+    border: 1px solid #e0a29b;
+    border-radius: 4px;
+    padding: 0.5rem 0.75rem;
+    margin: 0.75rem 0;
+    white-space: pre-wrap;
+  }
+  .success {
+    background: #e6f4ea;
+    color: #14532d;
+    border: 1px solid #9cccab;
+    border-radius: 4px;
+    padding: 0.5rem 0.75rem;
+    margin: 0.75rem 0;
+  }
+  .badge {
+    display: inline-block;
+    background: #eef;
+    border-radius: 3px;
+    padding: 0 0.35rem;
+    font-size: 0.8rem;
+    margin: 0 0.25rem;
+  }
+  .muted {
+    opacity: 0.7;
+  }
+  button.link {
+    background: none;
+    border: none;
+    color: #06c;
+    cursor: pointer;
+    padding: 0;
+    margin-top: 0.5rem;
+  }
+</style>
