@@ -293,6 +293,46 @@ func TestBuildTimelineTrailingSegmentAfterFailedRunStillAgent(t *testing.T) {
 	}
 }
 
+// TestBuildTimelineNeedSupervisorIsHumanWait reproduces issue #704: after the
+// run retries are exhausted and the issue is escalated to NeedSupervisor, the
+// scheduler skips the issue until a human clears the label, so the trailing
+// gap is a human wait — not the WaitForAgent default that mislabelled the
+// top-of-issue "Current state:" chip as "waiting for agent".
+func TestBuildTimelineNeedSupervisorIsHumanWait(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: false},
+		{Kind: EventLabelAdded, At: at(4), Label: SupervisorLabel},
+	}
+	segs := BuildTimeline(events, at(9))
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.Reason != WaitForDecision {
+		t.Errorf("trailing reason after NeedSupervisor = %q, want %q", last.Reason, WaitForDecision)
+	}
+}
+
+// TestBuildTimelineNeedSupervisorDominatesCIGate ensures a NeedSupervisor'd
+// issue that also still carries a ci-pending label reports the human wait, not
+// the CI gate — the human has to clear NeedSupervisor before anything moves.
+func TestBuildTimelineNeedSupervisorDominatesCIGate(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventLabelAdded, At: at(1), Label: "loop/code-ci-pending"},
+		{Kind: EventRunStart, At: at(2), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: true},
+		{Kind: EventLabelAdded, At: at(4), Label: SupervisorLabel},
+	}
+	segs := BuildTimeline(events, at(9))
+	last := segs[len(segs)-1]
+	if last.Reason != WaitForDecision {
+		t.Errorf("trailing reason with NeedSupervisor + ci-pending = %q, want %q", last.Reason, WaitForDecision)
+	}
+}
+
 func TestClassifyLabelHelpers(t *testing.T) {
 	cases := []struct {
 		name   string
