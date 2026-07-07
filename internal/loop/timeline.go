@@ -321,6 +321,17 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 		return AgentRunning
 	}
 
+	// Escalated to a human: while SupervisorLabel (NeedSupervisor) is set the
+	// scheduler skips the issue entirely — no agent will move it until a human
+	// clears the label. So the gap is a human wait, not scheduler latency;
+	// without this branch it fell through to the WaitForAgent default and the
+	// top-of-issue "Current state:" chip mislabelled a parked issue as
+	// "waiting for agent" (issue #704). This dominates the CI gate too: a
+	// NeedSupervisor'd issue is waiting for the human, not for CI.
+	if active[SupervisorLabel] {
+		return WaitForDecision
+	}
+
 	// CI gate: a successful code run is held in CIGateLabel until CI lands.
 	// We do not require knowing the exact CIGateLabel — any "ci-pending"
 	// label currently active alongside a fresh run-end is enough.
