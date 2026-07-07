@@ -1,0 +1,464 @@
+package webui
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/creack/pty"
+)
+
+// Claude Code (the agent acpx launches for `agent: claude`) authenticates with
+// a Claude subscription OAuth token persisted at $HOME/.claude/.credentials.json
+// (the `claudeAiOauth` block). agentloop never mints or refreshes that token —
+// Claude Code owns it — so when it expires or is revoked every run fails the
+// instant it calls the API with `errorKind: authentication_failed` (a JSON-RPC
+// 401 in the run's output.json). The operator then has to shell into the pod
+// and re-run `claude setup-token` by hand.
+//
+// claudeAuth turns that into a self-service Web UI flow. The reconnect endpoints
+// drive the REAL `claude setup-token` binary under a pty: the binary prints an
+// OAuth authorize URL and waits for the user to paste back the authorization
+// code. We scrape the URL out of the pty and hand it to the browser, take the
+// pasted code back, feed it to the binary's stdin, and confirm the credentials
+// file was refreshed. Delegating to the binary (rather than re-implementing the
+// PKCE flow in Go) keeps us correct across Claude Code updates — the authorize
+// host, scopes and token endpoint have all moved between versions.
+//
+// Only one reconnect is ever in flight: the daemon is a singleton leader with a
+// single credentials file, so a second Start supersedes the first.
+
+// claudeAuthURLTimeout bounds how long Start waits for `setup-token` to print
+// its authorize URL before giving up and killing the child.
+const claudeAuthURLTimeout = 45 * time.Second
+
+// claudeAuthCodeTimeout bounds how long SubmitCode waits for the child to exit
+// after the code is written.
+const claudeAuthCodeTimeout = 90 * time.Second
+
+// claudeAuthSessionTTL is the maximum lifetime of a started-but-not-completed
+// reconnect session before the reaper kills it, so a user who walks away from
+// the "paste code" step never leaks a lingering child process.
+const claudeAuthSessionTTL = 15 * time.Minute
+
+// authorizeURLRE matches the OAuth authorize URL `claude setup-token` prints.
+// The host/path drift between Claude Code versions (claude.ai/oauth →
+// claude.com/cai/oauth), so we key on the stable `oauth/authorize` segment and
+// stop at the first whitespace, ESC (ANSI) or quote so trailing terminal
+// styling never bleeds into the captured URL.
+var authorizeURLRE = regexp.MustCompile(`https://[^\s\x1b"']*oauth/authorize[^\s\x1b"']*`)
+
+// claudeAuth manages the single in-flight `claude setup-token` reconnect
+// session. The zero value is not usable; call newClaudeAuth.
+type claudeAuth struct {
+	// binOverride, when set (AGENTLOOP_CLAUDE_BIN), pins the claude binary and
+	// skips discovery. Empty falls through to PATH then the npx cache scan.
+	binOverride string
+
+	// home is the resolved $HOME whose .claude/ holds the credentials. Read
+	// once at construction so tests can point it at a temp dir.
+	home string
+
+	mu   sync.Mutex
+	sess *claudeAuthSession
+	now  func() time.Time
+}
+
+func newClaudeAuth() *claudeAuth {
+	return &claudeAuth{
+		binOverride: os.Getenv("AGENTLOOP_CLAUDE_BIN"),
+		home:        os.Getenv("HOME"),
+		now:         time.Now,
+	}
+}
+
+// claudeAuthSession is one live `setup-token` invocation.
+type claudeAuthSession struct {
+	cmd     *exec.Cmd
+	ptmx    *os.File
+	started time.Time
+
+	mu     sync.Mutex
+	buf    bytes.Buffer // everything read off the pty so far
+	url    string       // scraped authorize URL, "" until seen
+	urlCh  chan struct{}
+	doneCh chan struct{}
+	wait   error  // cmd.Wait result, valid after doneCh closes
+	output string // full pty output, valid after doneCh closes
+}
+
+// credentialsPath is $HOME/.claude/.credentials.json — the file Claude Code
+// reads its subscription OAuth token from and setup-token rewrites on success.
+func (c *claudeAuth) credentialsPath() string {
+	return filepath.Join(c.home, ".claude", ".credentials.json")
+}
+
+// resolveBin finds the `claude` binary. It prefers an explicit override, then
+// PATH, then the newest npx cache copy (the daemon image does not bake claude
+// in — acpx fetches it into $HOME/.npm/_npx at runtime). Fails loudly with a
+// specific message rather than silently degrading (the daemon's no-silent-
+// fallback rule) so the operator knows exactly what to install.
+func (c *claudeAuth) resolveBin() (string, error) {
+	if c.binOverride != "" {
+		if fi, err := os.Stat(c.binOverride); err == nil && !fi.IsDir() {
+			return c.binOverride, nil
+		}
+		return "", fmt.Errorf("AGENTLOOP_CLAUDE_BIN=%q is not an executable file", c.binOverride)
+	}
+	if p, err := exec.LookPath("claude"); err == nil {
+		return p, nil
+	}
+	// npx cache: $HOME/.npm/_npx/<hash>/node_modules/@anthropic-ai/claude-code/bin/claude*
+	glob := filepath.Join(c.home, ".npm", "_npx", "*", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude*")
+	matches, _ := filepath.Glob(glob)
+	if len(matches) == 0 {
+		return "", fmt.Errorf("claude binary not found: not on PATH and no npx cache copy under %s (set AGENTLOOP_CLAUDE_BIN)", filepath.Dir(glob))
+	}
+	// Newest mtime wins so a version bump's fresh copy is used.
+	sort.Slice(matches, func(i, j int) bool {
+		fi, ei := os.Stat(matches[i])
+		fj, ej := os.Stat(matches[j])
+		if ei != nil || ej != nil {
+			return matches[i] > matches[j]
+		}
+		return fi.ModTime().After(fj.ModTime())
+	})
+	return matches[0], nil
+}
+
+// Start launches `claude setup-token` under a pty and returns the authorize URL
+// it prints. Any prior in-flight session is killed first. The caller must be
+// authenticated (enforced by the HTTP handler).
+func (c *claudeAuth) Start() (string, error) {
+	if c.home == "" {
+		return "", errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	bin, err := c.resolveBin()
+	if err != nil {
+		return "", err
+	}
+
+	c.mu.Lock()
+	if c.sess != nil {
+		c.sess.kill()
+		c.sess = nil
+	}
+	c.mu.Unlock()
+
+	cmd := exec.Command(bin, "setup-token")
+	// BROWSER=echo neutralises the auto-open attempt (we surface the URL in the
+	// UI instead); the process prints the URL regardless.
+	cmd.Env = append(os.Environ(), "BROWSER=echo")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return "", fmt.Errorf("start %s setup-token: %w", bin, err)
+	}
+	// A wide terminal stops the line discipline from wrapping the ~250-char
+	// authorize URL across rows, which would otherwise split it with newlines.
+	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 200, Cols: 4000})
+
+	sess := &claudeAuthSession{
+		cmd:     cmd,
+		ptmx:    ptmx,
+		started: c.now(),
+		urlCh:   make(chan struct{}),
+		doneCh:  make(chan struct{}),
+	}
+	go sess.pump()
+
+	select {
+	case <-sess.urlCh:
+		sess.mu.Lock()
+		url := sess.url
+		sess.mu.Unlock()
+		c.mu.Lock()
+		c.sess = sess
+		c.mu.Unlock()
+		go c.reap(sess)
+		return url, nil
+	case <-sess.doneCh:
+		sess.mu.Lock()
+		out := sess.output
+		sess.mu.Unlock()
+		return "", fmt.Errorf("claude setup-token exited before printing a sign-in URL: %s", lastLine(out))
+	case <-time.After(claudeAuthURLTimeout):
+		sess.kill()
+		return "", errors.New("timed out waiting for claude setup-token to print a sign-in URL")
+	}
+}
+
+// SubmitCode feeds the pasted authorization code to the in-flight session,
+// waits for setup-token to exit, and verifies the credentials file is now
+// valid. On success it returns the refreshed credential status.
+func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
+	c.mu.Lock()
+	sess := c.sess
+	c.mu.Unlock()
+	if sess == nil {
+		return claudeAuthStatus{}, errors.New("no reconnect in progress — start one first")
+	}
+
+	// The pty line discipline (ICRNL) turns the trailing CR into the newline a
+	// line reader wants, while a raw-mode TUI reads it as the Enter keypress.
+	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
+		return claudeAuthStatus{}, fmt.Errorf("send code to claude setup-token: %w", err)
+	}
+
+	select {
+	case <-sess.doneCh:
+	case <-time.After(claudeAuthCodeTimeout):
+		sess.kill()
+		c.clear(sess)
+		return claudeAuthStatus{}, errors.New("timed out waiting for claude setup-token to finish after the code was submitted")
+	}
+	c.clear(sess)
+
+	sess.mu.Lock()
+	waitErr := sess.wait
+	out := sess.output
+	sess.mu.Unlock()
+
+	// Authoritative success check: the credentials file agentloop actually
+	// reads must now hold a non-expired token. A clean exit with stale creds
+	// still counts as failure so we never report a false "reconnected".
+	st := c.Status()
+	if !st.Connected || st.Expired {
+		detail := lastLine(out)
+		if waitErr != nil && detail == "" {
+			detail = waitErr.Error()
+		}
+		if detail == "" {
+			detail = "the authorization code was not accepted"
+		}
+		return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
+	}
+	return st, nil
+}
+
+// clear drops sess as the current session if it still is.
+func (c *claudeAuth) clear(sess *claudeAuthSession) {
+	c.mu.Lock()
+	if c.sess == sess {
+		c.sess = nil
+	}
+	c.mu.Unlock()
+}
+
+// reap kills a session that outlives the TTL without completing.
+func (c *claudeAuth) reap(sess *claudeAuthSession) {
+	select {
+	case <-sess.doneCh:
+		return
+	case <-time.After(claudeAuthSessionTTL):
+		sess.kill()
+		c.clear(sess)
+	}
+}
+
+// pump drains the pty into the session buffer, scraping the authorize URL as
+// soon as it appears, then reaps the child. Runs until the child exits (a pty
+// read returns an error once the slave side closes).
+func (s *claudeAuthSession) pump() {
+	buf := make([]byte, 4096)
+	for {
+		n, err := s.ptmx.Read(buf)
+		if n > 0 {
+			s.mu.Lock()
+			s.buf.Write(buf[:n])
+			if s.url == "" {
+				if u := authorizeURLRE.Find(s.buf.Bytes()); u != nil {
+					s.url = string(u)
+					close(s.urlCh)
+				}
+			}
+			s.mu.Unlock()
+		}
+		if err != nil {
+			break
+		}
+	}
+	werr := s.cmd.Wait()
+	s.mu.Lock()
+	s.wait = werr
+	s.output = s.buf.String()
+	s.mu.Unlock()
+	close(s.doneCh)
+}
+
+// kill terminates the child and closes the pty. Safe to call more than once.
+func (s *claudeAuthSession) kill() {
+	if s.cmd != nil && s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+	if s.ptmx != nil {
+		_ = s.ptmx.Close()
+	}
+}
+
+// claudeAuthStatus is the reconnect/health view of the Claude credentials.
+type claudeAuthStatus struct {
+	// Connected is true when a credentials file with an OAuth token exists.
+	Connected bool `json:"connected"`
+	// Expired is true when the token exists but its expiry is in the past —
+	// the state that makes every run fail with authentication_failed.
+	Expired bool `json:"expired"`
+	// InProgress is true while a reconnect session is awaiting a pasted code.
+	InProgress bool `json:"inProgress"`
+	// Account is the signed-in email (from ~/.claude.json), when known.
+	Account string `json:"account,omitempty"`
+	// SubscriptionType is e.g. "max" / "pro", when known.
+	SubscriptionType string `json:"subscriptionType,omitempty"`
+	// ExpiresAt is the RFC3339 token expiry, when known.
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+// Status reads the credentials file and reports the current auth state. It
+// never fails: a missing/unreadable file is simply "not connected".
+func (c *claudeAuth) Status() claudeAuthStatus {
+	c.mu.Lock()
+	inProgress := c.sess != nil
+	c.mu.Unlock()
+	st := claudeAuthStatus{InProgress: inProgress}
+
+	data, err := os.ReadFile(c.credentialsPath())
+	if err != nil {
+		return st
+	}
+	creds := parseClaudeCreds(data)
+	if creds == nil {
+		return st
+	}
+	st.Connected = true
+	st.SubscriptionType = creds.SubscriptionType
+	if creds.ExpiresAt > 0 {
+		exp := time.UnixMilli(creds.ExpiresAt)
+		st.ExpiresAt = exp.UTC().Format(time.RFC3339)
+		st.Expired = !c.now().Before(exp)
+	}
+	st.Account = readClaudeAccount(c.home)
+	return st
+}
+
+// claudeCreds is the subset of .credentials.json we read.
+type claudeCreds struct {
+	ExpiresAt        int64  `json:"expiresAt"`
+	SubscriptionType string `json:"subscriptionType"`
+}
+
+// parseClaudeCreds pulls the claudeAiOauth block out of a credentials file,
+// returning nil when it is absent or the JSON is malformed.
+func parseClaudeCreds(data []byte) *claudeCreds {
+	var wrapper struct {
+		ClaudeAiOauth *claudeCreds `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		return nil
+	}
+	return wrapper.ClaudeAiOauth
+}
+
+// readClaudeAccount returns the signed-in email from ~/.claude.json, or "".
+func readClaudeAccount(home string) string {
+	if home == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		OauthAccount struct {
+			EmailAddress string `json:"emailAddress"`
+		} `json:"oauthAccount"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return ""
+	}
+	return cfg.OauthAccount.EmailAddress
+}
+
+// lastLine returns the last non-empty, ANSI-stripped line of s — used to turn a
+// wall of terminal output into a short, human error detail.
+func lastLine(s string) string {
+	clean := stripANSI(s)
+	lines := bytes.Split([]byte(clean), []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := bytes.TrimSpace(lines[i])
+		if len(t) > 0 {
+			return string(t)
+		}
+	}
+	return ""
+}
+
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|[\r\x00-\x08\x0b\x0c\x0e-\x1f]`)
+
+// stripANSI removes ANSI escape sequences and stray control bytes so error
+// details and tests read plain text.
+func stripANSI(s string) string {
+	return ansiRE.ReplaceAllString(s, "")
+}
+
+// --- HTTP handlers -----------------------------------------------------------
+
+// handleClaudeAuthStatus (GET /api/v1/claude-auth) reports the credential
+// health so the SPA can show the reconnect banner and page.
+func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.claudeAuth.Status())
+}
+
+// handleClaudeAuthStart (POST /api/v1/claude-auth/start) launches setup-token
+// and returns the authorize URL for the operator to open.
+func (s *Server) handleClaudeAuthStart(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	url, err := s.claudeAuth.Start()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"url": url})
+}
+
+// handleClaudeAuthCode (POST /api/v1/claude-auth/code) submits the pasted
+// authorization code and returns the refreshed status on success.
+func (s *Server) handleClaudeAuthCode(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	code := strings.TrimSpace(req.Code)
+	if code == "" {
+		writeJSONError(w, http.StatusBadRequest, "code is required")
+		return
+	}
+	st, err := s.claudeAuth.SubmitCode(code)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
