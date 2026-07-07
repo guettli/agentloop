@@ -7,10 +7,13 @@
     startRateLimitsSubscription,
   } from "./lib/rateLimits.svelte";
   import { api } from "./lib/api/client";
+  import { refreshClaudeAuth } from "./lib/claudeAuth.svelte";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
+  import ClaudeAuthBanner from "./lib/ClaudeAuthBanner.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
+  import Reconnect from "./routes/Reconnect.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
   import StatsRuns from "./routes/StatsRuns.svelte";
@@ -31,6 +34,10 @@
   // the app's lifetime; the initial refresh seeds the snapshot.
   onMount(() => {
     refreshRateLimits();
+    // Seed the Claude-auth banner. The token is checked once on load (and
+    // refreshed by the Reconnect page); an expiry surfaces on the next load
+    // or when a run fails, which is soon enough for a self-service reconnect.
+    refreshClaudeAuth();
     return startRateLimitsSubscription();
   });
 
@@ -69,6 +76,7 @@
 <svelte:window onclick={onWindowClick} />
 
 <RateLimitBanner />
+<ClaudeAuthBanner />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>
@@ -101,6 +109,8 @@
     <Dashboard />
   {:else if $route.name === "forge-api"}
     <ForgeAPIBudget />
+  {:else if $route.name === "reconnect"}
+    <Reconnect />
   {:else if $route.name === "loop"}
     <LoopIssues loop={$route.loop} />
   {:else if $route.name === "loop-tokens"}

@@ -5,6 +5,7 @@ go 1.26.3
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.46.0
 	github.com/containrrr/shoutrrr v0.8.0
+	github.com/creack/pty v1.1.24
 	github.com/getkin/kin-openapi v0.127.0
 	github.com/git-pkgs/forge v0.5.1
 	github.com/go-webauthn/webauthn v0.17.4

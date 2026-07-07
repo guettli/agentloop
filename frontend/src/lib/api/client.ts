@@ -55,6 +55,17 @@ export type RepoCreate = Schemas["RepoCreate"];
 export type PromptView = Schemas["PromptView"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 
+// ClaudeAuthStatus mirrors the hand-written /api/v1/claude-auth response (not
+// part of the codegen surface — see internal/webui/claudeauth.go).
+export type ClaudeAuthStatus = {
+  connected: boolean;
+  expired: boolean;
+  inProgress: boolean;
+  account?: string;
+  subscriptionType?: string;
+  expiresAt?: string;
+};
+
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
 export class ApiError extends Error {
@@ -245,6 +256,14 @@ export const api = {
       "DELETE",
       `/api/v1/repos/${encodeURIComponent(name)}/prompts/${encodeURIComponent(prompt)}`,
     ),
+
+  // Claude subscription reconnect (internal/webui/claudeauth.go). getClaudeAuth
+  // powers the banner/page; startClaudeAuth drives `claude setup-token` and
+  // returns the authorize URL; submitClaudeAuthCode completes the flow.
+  getClaudeAuth: () => request<ClaudeAuthStatus>("GET", "/api/v1/claude-auth"),
+  startClaudeAuth: () => request<{ url: string }>("POST", "/api/v1/claude-auth/start"),
+  submitClaudeAuthCode: (code: string) =>
+    request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/code", { code }),
 
   logout: () => request<void>("POST", "/logout"),
 
