@@ -10,14 +10,16 @@ author allowlist: only issues filed by a configured user are picked up.
 
 ## Big picture
 
-```
-                labels, comments, PRs      Job dispatch
-    ┌─────────┐  ◀───────────────────    ┌────────────┐  ──────▶  ┌─────────────┐
-    │  Forge  │                          │  daemon /  │           │ worker Pod  │
-    │(issues) │  ─────── webhook ─────▶  │ scheduler  │           │   acpx +    │
-    └─────────┘                          │  (leader)  │  ◀──────  │   agent CLI │
-                                         └────────────┘           └─────────────┘
-                                                     output.json via shared PVC
+```mermaid
+flowchart TD
+    Forge["Forge<br/>(issues)"]
+    Daemon["daemon / scheduler<br/>(leader)"]
+    Worker["worker Pod<br/>acpx + agent CLI"]
+
+    Daemon -->|"labels, comments, PRs"| Forge
+    Forge -->|"webhook"| Daemon
+    Daemon -->|"Job dispatch"| Worker
+    Worker -->|"output.json via shared PVC"| Daemon
 ```
 
 Each tick the leader:
