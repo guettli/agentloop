@@ -236,6 +236,10 @@ default `ghcr.io/guettli/agentloop:latest` image does. Custom worker images
 should set `--worker-binary /agentloop-bin/agentloop` so the injected binary is
 used regardless of the image.
 
+For the repo-side story — how a repo declares its toolchain via
+`.devcontainer/devcontainer.json` (ships) or `flake.nix` / a setup script
+(planned) — see [`docs/dev-environment.md`](docs/dev-environment.md).
+
 ### Auth handover
 
 The leader does not pass tokens through Job env or args (anyone with
