@@ -1,0 +1,43 @@
+# Label state machine
+
+Every issue AgentLoop handles carries at most **one** `loop/*` label at
+a time — that label is the issue's state. A transition removes the
+current label and adds the next one:
+
+```
+loop/plan              (InputLabel — selected, waiting for an agent)
+   │  agent starts → move
+loop/plan-in-process   (InProcessLabel — an agent is working)
+   │  success → move                     │  failure → escalate
+loop/plan-done         (OutputLabel)     │  add NeedSupervisor
+                                         │  (loop/* preserved as a breadcrumb)
+```
+
+`NeedSupervisor` is the escalation label. Any issue carrying it is
+globally excluded until a human removes it; agentloop then restores the
+issue's `InputLabel` and dispatches a fresh agent.
+
+AgentLoop enforces `loop/*` uniqueness itself (most forges have no
+mutually-exclusive label groups). Missing labels are created on first
+run.
+
+## Built-in `plan` and `code` prompts
+
+The default workflow is embedded in the binary:
+
+| Prompt | InputLabel  | OutputLabel      | CI gate                | Concurrency |
+|--------|-------------|------------------|------------------------|-------------|
+| plan   | `loop/plan` | `loop/plan-done` | —                      | >1          |
+| code   | `loop/code` | `loop/code-done` | `loop/code-ci-pending` | 1           |
+
+A human adds `loop/plan` to an issue. The plan agent writes an
+implementation plan into a managed block at the top of the issue body,
+then moves it to `loop/plan-done`. The human reviews (leaving comments
+is enough — they are forwarded on the next tick), then adds `loop/code`.
+The code agent opens a PR; the CI gate holds the issue in
+`loop/code-ci-pending` until CI on that PR is green, resuming the agent
+to fix failures along the way.
+
+Drop a file in `prompts/` to override or extend the built-ins; see
+[`internal/config/defaults/`](https://github.com/guettli/agentloop/tree/main/internal/config/defaults)
+for the built-in sources.
