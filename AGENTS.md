@@ -11,7 +11,7 @@
 - For manual end-to-end testing use this repo itself (guettli/agentloop).
 - See README.md for the design (big picture, components, label state machine).
 - Kubernetes is the only deployment target: agentloop ships only the k8s JobDispatcher, no local fallback.
-- Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod (docs-only pushes don't roll).
+- Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod. Docs-only pushes (`*.md`/`LICENSE`) skip the rebuild and don't roll — **except** `docs/**` and `KUBERNETES.md`, which are served at `/docs` from the binary (embedded via `docsite.go`) and so do roll. See `.github/workflows/version-bump.yml`.
 - The per-loop Tracker (`internal/tracker/cached.go`) is long-lived across ticks; cache repeated forge calls (label ensures, list calls) there behind a TTL/backstop + write-through invalidation so the shared GitHub 5000/hr limit isn't re-hit every tick.
 - All outbound issue/PR/comment text is redacted at the `internal/tracker.Client` write boundary (`CreateComment`, `UpdateIssueBody`, `CreateIssue`, `CreatePR`, `UpdatePRBody`) via `internal/redact.Content` — do not bypass. Add new secret sources to `redact.SecretEnvVars` so they are scrubbed automatically.
 - The config DB `webhook_secret` column is a per-loop *override*; empty is normal (the daemon falls back to the daemon-wide `AGENTLOOP_WEBHOOK_SECRET`). Empty does **not** mean webhooks are off — never gate behaviour or UI on it. The authoritative wired state is `mirrorRegistry.webhookStatusFor`. See KUBERNETES.md "Webhooks".

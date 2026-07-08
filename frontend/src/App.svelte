@@ -83,6 +83,10 @@
   {#if meState.loaded && meState.me}
     <a href={links.repos()}>Repos</a>
   {/if}
+  <!-- Docs are served by the Go binary at /docs, not an SPA route. target=_blank
+       opens them in a new tab, which the window click interceptor leaves alone
+       (it only hijacks same-tab, same-origin anchors). -->
+  <a href="/docs" target="_blank" rel="noopener">Docs ↗</a>
   <span class="spacer"></span>
   {#if meState.loaded}
     {#if meState.me}

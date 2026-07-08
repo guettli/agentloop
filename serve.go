@@ -108,6 +108,7 @@ func newServeCmd() *cobra.Command {
 				Metrics:       metrics.NewRegistry(),
 				OTelStore:     otelStore,
 				SPA:           resolveSPA("serve"),
+				Docs:          resolveDocs("serve"),
 				ConfigDB:      repoStore,
 			})
 			if err != nil {
