@@ -26,10 +26,30 @@ func runIssueGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+// disableBasicToolsCheck neutralises the tool-list assertion so tests
+// exercising the other preflight branches (helper validation, git presence)
+// stay independent of the CI runner having rg/fd/gh installed.
+func disableBasicToolsCheck(t *testing.T) {
+	t.Helper()
+	prev := requiredBasicToolsFn
+	requiredBasicToolsFn = func() []string { return nil }
+	t.Cleanup(func() { requiredBasicToolsFn = prev })
+}
+
+// setBasicToolsForTest swaps the tool list workerPreflight enforces so tests
+// can assert against a specific set without depending on the runner's PATH.
+func setBasicToolsForTest(t *testing.T, tools []string) {
+	t.Helper()
+	prev := requiredBasicToolsFn
+	requiredBasicToolsFn = func() []string { return tools }
+	t.Cleanup(func() { requiredBasicToolsFn = prev })
+}
+
 // TestWorkerPreflightPassesWithAbsoluteHelper covers the happy path: a fresh
 // clone with a valid absolute-path shell-callback credential.helper installed
 // (pointing at any executable file that exists on this machine) is accepted.
 func TestWorkerPreflightPassesWithAbsoluteHelper(t *testing.T) {
+	disableBasicToolsCheck(t)
 	dir := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", dir)
 
@@ -53,6 +73,7 @@ func TestWorkerPreflightPassesWithAbsoluteHelper(t *testing.T) {
 // exist on this Pod. Preflight must surface that specifically so the failure
 // no longer looks like "empty output → watchdog restart".
 func TestWorkerPreflightRejectsMissingHelperBinary(t *testing.T) {
+	disableBasicToolsCheck(t)
 	dir := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", dir)
 
@@ -76,6 +97,7 @@ func TestWorkerPreflightRejectsMissingHelperBinary(t *testing.T) {
 // from issue #603: a helper whose binary is a bare name resolved through
 // $PATH. ValidateHelper flags it, workerPreflight surfaces that.
 func TestWorkerPreflightRejectsBareNameHelper(t *testing.T) {
+	disableBasicToolsCheck(t)
 	dir := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", dir)
 
@@ -94,11 +116,65 @@ func TestWorkerPreflightRejectsBareNameHelper(t *testing.T) {
 // without a credential.helper (public repo, tests using file:// origins) does
 // not fail preflight.
 func TestWorkerPreflightNoHelperIsFine(t *testing.T) {
+	disableBasicToolsCheck(t)
 	dir := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", dir)
 
 	if err := workerPreflight(context.Background(), dir); err != nil {
 		t.Fatalf("workerPreflight on a clone without helper: %v", err)
+	}
+}
+
+// TestMissingBasicToolsAggregatesNames verifies the shared helper used by
+// workerPreflight lists every missing tool in one pass, so a broken worker
+// image can be diagnosed with a single restart. See issue #705.
+func TestMissingBasicToolsAggregatesNames(t *testing.T) {
+	dir := t.TempDir()
+	// git must resolve or bin.git errors first; the tests reuse the ambient
+	// git so we don't stub it. Instead we scope PATH to a dir containing
+	// only one of the requested tools and expect the others to be reported.
+	if err := os.WriteFile(filepath.Join(dir, "grep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	got := missingBasicTools([]string{"grep", "rg", "fd", "gh"})
+	want := []string{"rg", "fd", "gh"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("missingBasicTools = %v, want %v", got, want)
+	}
+}
+
+// TestWorkerPreflightRejectsMissingBasicTools drives workerPreflight itself:
+// with git present but every "basic tool" the agent shells out to missing,
+// preflight fails with a single message that names every missing binary.
+func TestWorkerPreflightRejectsMissingBasicTools(t *testing.T) {
+	// A PATH that contains git only: preflight passes the git check but the
+	// basic-tools check must fail.
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(dir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	setBasicToolsForTest(t, []string{"agentloop-never-installed-rg", "agentloop-never-installed-gh"})
+
+	repo := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", repo)
+
+	err = workerPreflight(context.Background(), repo)
+	if err == nil {
+		t.Fatal("workerPreflight succeeded despite missing basic tools, want error")
+	}
+	if !strings.Contains(err.Error(), "basic tools not found") {
+		t.Errorf("error should mention basic tools, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "agentloop-never-installed-rg") ||
+		!strings.Contains(err.Error(), "agentloop-never-installed-gh") {
+		t.Errorf("error should list every missing tool, got: %v", err)
 	}
 }
 

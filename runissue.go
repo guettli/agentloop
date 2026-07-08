@@ -15,6 +15,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/gitcred"
 )
 
@@ -23,6 +24,12 @@ import (
 // once #602 lands) tell "the worker's environment was broken before the agent
 // ever started" apart from "the agent produced a normal failure".
 const preflightErrorKind = "worker_preflight_failed"
+
+// requiredBasicToolsFn returns the list of basic CLI tools workerPreflight
+// asserts on PATH. Held as a func var (not a const list) so tests running on
+// a CI runner that does not carry the full contract can swap in a shorter
+// list — production always uses doctor.DefaultTools.
+var requiredBasicToolsFn = doctor.DefaultTools
 
 // preflightExitCode is the non-zero exit code the worker returns after a
 // preflight failure. Distinct from acpx's own non-zero codes so operators can
@@ -139,6 +146,14 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 	if err := exec.CommandContext(ctx, "git", "--version").Run(); err != nil {
 		return fmt.Errorf("worker preflight: git --version failed: %w", err)
 	}
+	// The agent routinely shells out to grep, rg, fd, gh, pre-commit and the
+	// other basic tools baked into the worker image. A missing one produces a
+	// silent "the agent tried something and it errored" failure that is hard
+	// to diagnose from the loop logs — so we assert them up front and name
+	// every missing tool in a single message. See issue #705.
+	if missing := missingBasicTools(requiredBasicToolsFn()); len(missing) > 0 {
+		return fmt.Errorf("worker preflight: basic tools not found on PATH: %s", strings.Join(missing, ", "))
+	}
 	// The worker's own binary is what the credential helper on the LEADER
 	// installed as `credential.helper` for each clone. When the leader and
 	// worker share an image (the shipped default) the paths match; when they
@@ -176,6 +191,29 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 		}
 	}
 	return nil
+}
+
+// missingBasicTools returns the subset of tools that are not resolvable as
+// executable regular files on PATH. Order preserved so the error message
+// reports names in the operator-supplied order.
+func missingBasicTools(tools []string) []string {
+	var missing []string
+	for _, name := range tools {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			missing = append(missing, name)
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			missing = append(missing, name)
+			continue
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 // readCredentialHelper returns the value git-config reports for

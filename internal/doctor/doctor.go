@@ -94,6 +94,12 @@ type Options struct {
 	// is empty.
 	Agents []string
 
+	// Tools lists the basic CLI executables (by base name) that must resolve
+	// on PATH under the worker profile — the tools agent prompts routinely
+	// reach for (grep, rg, fd, gh, pre-commit, ...). DefaultTools returns the
+	// baseline. Empty list disables the bin.tools check.
+	Tools []string
+
 	// ShadowRoots lists directory prefixes that MUST NOT precede the resolved
 	// path of any required binary on PATH. This guards against the incident
 	// #597 shape: a gitops PATH override putting a mutable directory (e.g.
@@ -115,6 +121,31 @@ type Options struct {
 	// AgentloopBin overrides os.Executable() for the bin.agentloop check.
 	// Tests set this to a stub; production callers leave it empty.
 	AgentloopBin string
+}
+
+// DefaultTools returns the baseline set of basic CLI tools every worker Pod
+// must have on PATH. Agent prompts routinely shell out to these — a missing
+// one produces a silent "the agent tried something and it errored" failure
+// mode that is much harder to diagnose than a loud preflight failure. Both
+// the doctor's bin.tools check and workerPreflight consume this list so the
+// contract stays in one place.
+func DefaultTools() []string {
+	return []string{
+		"awk",
+		"curl",
+		"fd",
+		"find",
+		"gh",
+		"grep",
+		"gzip",
+		"jq",
+		"ls",
+		"pre-commit",
+		"rg",
+		"sed",
+		"ssh",
+		"tar",
+	}
 }
 
 // Run executes every Check whose Profiles include p, in a deterministic order,
