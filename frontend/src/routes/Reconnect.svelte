@@ -1,6 +1,6 @@
 <script lang="ts">
   // Self-service "Reconnect Claude" page. Drives the daemon-side
-  // `claude setup-token` flow (internal/webui/claudeauth.go): start it to get
+  // `claude auth login` flow (internal/webui/claudeauth.go): start it to get
   // the Anthropic sign-in URL, open it, paste the returned authorization code
   // back here. On success the daemon's credentials file is refreshed and agent
   // runs authenticate again — no kubectl needed.
@@ -77,7 +77,7 @@
   <p class="intro">
     Agent runs authenticate with a Claude subscription token stored on the
     daemon. When it expires, runs fail with <code>authentication_failed</code>.
-    This flow refreshes it by running <code>claude setup-token</code> and
+    This flow refreshes it by running <code>claude auth login</code> and
     handing you the Anthropic sign-in link.
   </p>
 

@@ -25,26 +25,37 @@ import (
 // Claude Code owns it — so when it expires or is revoked every run fails the
 // instant it calls the API with `errorKind: authentication_failed` (a JSON-RPC
 // 401 in the run's output.json). The operator then has to shell into the pod
-// and re-run `claude setup-token` by hand.
+// and re-run `claude auth login` by hand.
 //
 // claudeAuth turns that into a self-service Web UI flow. The reconnect endpoints
-// drive the REAL `claude setup-token` binary under a pty: the binary prints an
-// OAuth authorize URL and waits for the user to paste back the authorization
-// code. We scrape the URL out of the pty and hand it to the browser, take the
-// pasted code back, feed it to the binary's stdin, and confirm the credentials
-// file was refreshed. Delegating to the binary (rather than re-implementing the
-// PKCE flow in Go) keeps us correct across Claude Code updates — the authorize
-// host, scopes and token endpoint have all moved between versions.
+// drive the REAL `claude auth login --claudeai` binary under a pty: the binary
+// prints an OAuth authorize URL and waits for the user to paste back the
+// authorization code. We scrape the URL out of the pty and hand it to the
+// browser, take the pasted code back, feed it to the binary's stdin, and
+// confirm the credentials file was refreshed. Delegating to the binary (rather
+// than re-implementing the PKCE flow in Go) keeps us correct across Claude Code
+// updates — the authorize host, scopes and token endpoint have all moved
+// between versions.
+//
+// NB: it must be `auth login` (the subscription sign-in that rewrites
+// claudeAiOauth with the full scope set), NOT `setup-token` — the latter mints
+// a separate long-lived `sk-ant-oat01` token for CLAUDE_CODE_OAUTH_TOKEN and
+// never touches .credentials.json, so the agent would keep using the expired
+// token (the reconnect would appear to hang, since our success check watches
+// that file).
 //
 // Only one reconnect is ever in flight: the daemon is a singleton leader with a
 // single credentials file, so a second Start supersedes the first.
 
-// claudeAuthURLTimeout bounds how long Start waits for `setup-token` to print
+// claudeLoginArgs is the subcommand that runs the subscription sign-in flow.
+var claudeLoginArgs = []string{"auth", "login", "--claudeai"}
+
+// claudeAuthURLTimeout bounds how long Start waits for the login flow to print
 // its authorize URL before giving up and killing the child.
 const claudeAuthURLTimeout = 45 * time.Second
 
-// claudeAuthCodeTimeout bounds how long SubmitCode waits for the child to exit
-// after the code is written.
+// claudeAuthCodeTimeout bounds how long SubmitCode waits for the login flow to
+// accept the code before giving up.
 const claudeAuthCodeTimeout = 90 * time.Second
 
 // claudeAuthSessionTTL is the maximum lifetime of a started-but-not-completed
@@ -52,14 +63,14 @@ const claudeAuthCodeTimeout = 90 * time.Second
 // the "paste code" step never leaks a lingering child process.
 const claudeAuthSessionTTL = 15 * time.Minute
 
-// authorizeURLRE matches the OAuth authorize URL `claude setup-token` prints.
+// authorizeURLRE matches the OAuth authorize URL the login flow prints.
 // The host/path drift between Claude Code versions (claude.ai/oauth →
 // claude.com/cai/oauth), so we key on the stable `oauth/authorize` segment and
 // stop at the first whitespace, ESC (ANSI) or quote so trailing terminal
 // styling never bleeds into the captured URL.
 var authorizeURLRE = regexp.MustCompile(`https://[^\s\x1b"']*oauth/authorize[^\s\x1b"']*`)
 
-// claudeAuth manages the single in-flight `claude setup-token` reconnect
+// claudeAuth manages the single in-flight `claude auth login` reconnect
 // session. The zero value is not usable; call newClaudeAuth.
 type claudeAuth struct {
 	// binOverride, when set (AGENTLOOP_CLAUDE_BIN), pins the claude binary and
@@ -83,7 +94,7 @@ func newClaudeAuth() *claudeAuth {
 	}
 }
 
-// claudeAuthSession is one live `setup-token` invocation.
+// claudeAuthSession is one live `claude auth login` invocation.
 type claudeAuthSession struct {
 	cmd     *exec.Cmd
 	ptmx    *os.File
@@ -99,7 +110,7 @@ type claudeAuthSession struct {
 }
 
 // credentialsPath is $HOME/.claude/.credentials.json — the file Claude Code
-// reads its subscription OAuth token from and setup-token rewrites on success.
+// reads its subscription OAuth token from and the login flow rewrites on success.
 func (c *claudeAuth) credentialsPath() string {
 	return filepath.Join(c.home, ".claude", ".credentials.json")
 }
@@ -137,7 +148,7 @@ func (c *claudeAuth) resolveBin() (string, error) {
 	return matches[0], nil
 }
 
-// Start launches `claude setup-token` under a pty and returns the authorize URL
+// Start launches `claude auth login` under a pty and returns the authorize URL
 // it prints. Any prior in-flight session is killed first. The caller must be
 // authenticated (enforced by the HTTP handler).
 func (c *claudeAuth) Start() (string, error) {
@@ -156,14 +167,14 @@ func (c *claudeAuth) Start() (string, error) {
 	}
 	c.mu.Unlock()
 
-	log.Printf("webui: claude-auth: starting `%s setup-token`", bin)
-	cmd := exec.Command(bin, "setup-token")
+	log.Printf("webui: claude-auth: starting `%s %s`", bin, strings.Join(claudeLoginArgs, " "))
+	cmd := exec.Command(bin, claudeLoginArgs...)
 	// BROWSER=echo neutralises the auto-open attempt (we surface the URL in the
 	// UI instead); the process prints the URL regardless.
 	cmd.Env = append(os.Environ(), "BROWSER=echo")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
-		return "", fmt.Errorf("start %s setup-token: %w", bin, err)
+		return "", fmt.Errorf("start %s %s: %w", bin, strings.Join(claudeLoginArgs, " "), err)
 	}
 	// A wide terminal stops the line discipline from wrapping the ~250-char
 	// authorize URL across rows, which would otherwise split it with newlines.
@@ -191,24 +202,26 @@ func (c *claudeAuth) Start() (string, error) {
 		return url, nil
 	case <-sess.doneCh:
 		out := sess.snapshot()
-		log.Printf("webui: claude-auth: setup-token exited before printing a sign-in URL: %s", redact(lastLine(out)))
-		return "", fmt.Errorf("claude setup-token exited before printing a sign-in URL: %s", redact(lastLine(out)))
+		log.Printf("webui: claude-auth: login flow exited before printing a sign-in URL: %s", redact(lastLine(out)))
+		return "", fmt.Errorf("claude auth login exited before printing a sign-in URL: %s", redact(lastLine(out)))
 	case <-time.After(claudeAuthURLTimeout):
 		sess.kill()
-		log.Printf("webui: claude-auth: timed out waiting for setup-token to print a sign-in URL")
-		return "", errors.New("timed out waiting for claude setup-token to print a sign-in URL")
+		log.Printf("webui: claude-auth: timed out waiting for the login flow to print a sign-in URL")
+		return "", errors.New("timed out waiting for claude auth login to print a sign-in URL")
 	}
 }
 
 // SubmitCode feeds the pasted authorization code to the in-flight session and
-// waits for setup-token to accept it.
+// waits for the login flow to accept it.
 //
 // Completion is detected by watching the credentials file (the authoritative
 // signal — it is exactly what agentloop reads) and the pty output for an error
 // banner, NOT by process exit: on a rejected code the real binary prints
 // "OAuth error: Invalid code … Press Enter to retry." and keeps running, so
 // waiting on exit would block for the full timeout. Either outcome kills the
-// child and clears the session so a retry starts from a fresh Start.
+// child and clears the session so a retry starts from a fresh Start. On success
+// `claude auth login` rewrites $HOME/.claude/.credentials.json with a fresh
+// claudeAiOauth block, which is what flips credsExpiresAtMS past `pre`.
 func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 	c.mu.Lock()
 	sess := c.sess
@@ -227,7 +240,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
 	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
 		c.finish(sess)
-		return claudeAuthStatus{}, fmt.Errorf("send code to claude setup-token: %w", err)
+		return claudeAuthStatus{}, fmt.Errorf("send code to claude auth login: %w", err)
 	}
 
 	ticker := time.NewTicker(200 * time.Millisecond)
@@ -241,7 +254,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 			return st, nil
 		}
 		if msg := detectAuthError(sess.snapshot()); msg != "" {
-			log.Printf("webui: claude-auth: setup-token rejected the code: %s", msg)
+			log.Printf("webui: claude-auth: login flow rejected the code: %s", msg)
 			c.finish(sess)
 			return claudeAuthStatus{}, fmt.Errorf("claude rejected the code: %s", msg)
 		}
@@ -259,13 +272,13 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 			if detail == "" {
 				detail = "the authorization code was not accepted"
 			}
-			log.Printf("webui: claude-auth: setup-token exited without refreshing creds: %s", detail)
+			log.Printf("webui: claude-auth: login flow exited without refreshing creds: %s", detail)
 			return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
 		case <-ticker.C:
 		case <-deadline:
 			c.finish(sess)
-			log.Printf("webui: claude-auth: timed out waiting for setup-token to accept the code")
-			return claudeAuthStatus{}, errors.New("timed out waiting for claude setup-token to accept the code (check the daemon logs)")
+			log.Printf("webui: claude-auth: timed out waiting for the login flow to accept the code")
+			return claudeAuthStatus{}, errors.New("timed out waiting for claude auth login to accept the code (check the daemon logs)")
 		}
 	}
 }
@@ -291,13 +304,13 @@ func (c *claudeAuth) credsExpiresAtMS() int64 {
 	return creds.ExpiresAt
 }
 
-// authErrorRE matches the error banners setup-token prints for a bad code. Kept
+// authErrorRE matches the error banners the login flow prints for a bad code. Kept
 // narrow (the exact phrases the binary emits) so a success screen mentioning
 // "expire" never trips it — and creds-refresh is checked first regardless.
 var authErrorRE = regexp.MustCompile(`(?i)(oauth error|invalid code|invalid authorization|authentication failed|authorization failed)`)
 
 // detectAuthError returns a short, redacted error message when the pty output
-// shows setup-token rejected the code, or "" when there is no error yet.
+// shows the login flow rejected the code, or "" when there is no error yet.
 func detectAuthError(out string) string {
 	clean := stripANSI(out)
 	for _, ln := range strings.Split(clean, "\n") {
@@ -505,7 +518,7 @@ func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, s.claudeAuth.Status())
 }
 
-// handleClaudeAuthStart (POST /api/v1/claude-auth/start) launches setup-token
+// handleClaudeAuthStart (POST /api/v1/claude-auth/start) launches the login flow
 // and returns the authorize URL for the operator to open.
 func (s *Server) handleClaudeAuthStart(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticatedPrincipal(r); !ok {
