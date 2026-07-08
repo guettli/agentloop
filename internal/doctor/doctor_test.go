@@ -188,6 +188,69 @@ func TestCheckAgentBinsEmptyList(t *testing.T) {
 	}
 }
 
+func TestCheckToolBinsMissingAggregates(t *testing.T) {
+	dir := t.TempDir()
+	makeStubBin(t, dir, "grep", "grep 1.0")
+	isolatedPATH(t, dir)
+	_, err := checkToolBins(context.Background(), ProfileWorker, Options{
+		Tools: []string{"grep", "rg", "fd"},
+	})
+	if err == nil {
+		t.Fatal("expected error when tools are missing")
+	}
+	// Both missing tools must be named in the same message so operators fix
+	// them in one pass.
+	if !strings.Contains(err.Error(), "rg") || !strings.Contains(err.Error(), "fd") {
+		t.Errorf("error should aggregate every missing tool, got %q", err)
+	}
+	if strings.Contains(err.Error(), "grep,") || strings.Contains(err.Error(), ", grep") {
+		t.Errorf("error should not name resolved tools, got %q", err)
+	}
+}
+
+func TestCheckToolBinsOK(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"grep", "rg", "fd"} {
+		makeStubBin(t, dir, name, name)
+	}
+	isolatedPATH(t, dir)
+	detail, err := checkToolBins(context.Background(), ProfileWorker, Options{
+		Tools: []string{"grep", "rg", "fd"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(detail, "grep=") || !strings.Contains(detail, "rg=") || !strings.Contains(detail, "fd=") {
+		t.Errorf("detail should list every resolved tool, got %q", detail)
+	}
+}
+
+func TestCheckToolBinsEmptyList(t *testing.T) {
+	detail, err := checkToolBins(context.Background(), ProfileWorker, Options{})
+	if err != nil {
+		t.Fatalf("empty tools list must not error: %v", err)
+	}
+	if !strings.Contains(detail, "no tools") {
+		t.Errorf("expected skip-shaped detail, got %q", detail)
+	}
+}
+
+func TestDefaultToolsCoversNamedContract(t *testing.T) {
+	// The issue names these seven tools explicitly; the default list must
+	// carry at least each of them.
+	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "pre-commit"}
+	got := DefaultTools()
+	have := make(map[string]bool, len(got))
+	for _, name := range got {
+		have[name] = true
+	}
+	for _, name := range want {
+		if !have[name] {
+			t.Errorf("DefaultTools missing %q; got %v", name, got)
+		}
+	}
+}
+
 func TestCheckCredentialHelperOK(t *testing.T) {
 	isolateAuth(t)
 	t.Setenv("GITHUB_TOKEN", "secret-token")

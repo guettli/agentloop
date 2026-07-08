@@ -123,6 +123,9 @@ func TestDoctorCmdCIProfileHappyPath(t *testing.T) {
 		"--profile", "ci",
 		"--host", "github.com",
 		"--agent", "claude",
+		// Override the default tool list with something already stubbed on
+		// the isolated PATH so bin.tools does not fail on missing rg/fd/gh.
+		"--tool", "git",
 		"--home", tmp,
 		"--agentloop-bin", agentloopStub,
 		"--format", "json",
@@ -144,13 +147,60 @@ func TestDoctorCmdCIProfileHappyPath(t *testing.T) {
 	for _, r := range rep.Results {
 		seen[r.Name] = r.Status
 	}
-	for _, must := range []string{"bin.git", "bin.acpx", "bin.agent", "bin.agentloop", "git.credential-helper"} {
+	for _, must := range []string{"bin.git", "bin.acpx", "bin.agent", "bin.agentloop", "bin.tools", "git.credential-helper"} {
 		if _, ok := seen[must]; !ok {
 			t.Errorf("ci profile is missing check %s", must)
 		}
 		if seen[must] == doctor.StatusFail {
 			t.Errorf("check %s failed unexpectedly", must)
 		}
+	}
+}
+
+// TestDoctorCmdReportsMissingBasicTool proves the --tool wiring drives the
+// bin.tools check: when a required tool is not on PATH, the CLI exits
+// non-zero and the report names the tool. See issue #705.
+func TestDoctorCmdReportsMissingBasicTool(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	makeStubBinForCmd(t, binDir, "acpx", "acpx 0.10.0")
+	makeStubBinForCmd(t, binDir, "claude", "claude 1.0")
+	agentloopStub := makeStubBinForCmd(t, binDir, "agentloop", "agentloop v-test")
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	if err := os.Symlink(gitPath, filepath.Join(binDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/bin/sh", filepath.Join(binDir, "sh")); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	isolatedPATHForCmd(t, binDir)
+	isolateAuthCmd(t)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	if err := os.MkdirAll(os.Getenv("XDG_CACHE_HOME"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := newDoctorCmd()
+	cmd.SetArgs([]string{
+		"--profile", "ci",
+		"--host", "github.com",
+		"--agent", "claude",
+		"--tool", "agentloop-never-installed-tool",
+		"--home", tmp,
+		"--agentloop-bin", agentloopStub,
+		"--format", "json",
+	})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.Execute(); err == nil {
+		t.Fatalf("doctor should fail when a required tool is missing, output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "agentloop-never-installed-tool") {
+		t.Errorf("report should name the missing tool, got:\n%s", out.String())
 	}
 }
 
