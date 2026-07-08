@@ -777,17 +777,57 @@ func TestAPIv1GetRunFile(t *testing.T) {
 	metaDir := filepath.Join(dataDir, "demo", "issues", "7"+MetaSuffix)
 	starts, _ := meta.New(metaDir).RunStarts()
 	runName := runDirName(starts[0])
+	runDir := filepath.Join(metaDir, runName)
 
-	w := authedAPI(t, s, http.MethodGet,
-		"/api/v1/loops/demo/issues/7/runs/"+runName+"/files/output.json", "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	// Seed prompt.md and stderr so we can exercise their MIME types too.
+	if err := os.WriteFile(filepath.Join(runDir, agent.PromptFile), []byte("# hi\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if ct := w.Header().Get("Content-Type"); ct != "application/octet-stream" {
-		t.Errorf("Content-Type=%q, want application/octet-stream", ct)
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte("boom\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(w.Body.String(), `"stopReason"`) {
-		t.Errorf("body did not include the seeded stopReason; got %q", w.Body.String())
+
+	cases := []struct {
+		file    string
+		wantCT  string
+		wantBod string
+	}{
+		{"output.json", "application/json; charset=utf-8", `"stopReason"`},
+		{"prompt.md", "text/markdown; charset=utf-8", "# hi"},
+		{"stderr", "text/plain; charset=utf-8", "boom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			w := authedAPI(t, s, http.MethodGet,
+				"/api/v1/loops/demo/issues/7/runs/"+runName+"/files/"+tc.file, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); ct != tc.wantCT {
+				t.Errorf("Content-Type=%q, want %q", ct, tc.wantCT)
+			}
+			if cd := w.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline;") {
+				t.Errorf("Content-Disposition=%q, want inline", cd)
+			}
+			if xcto := w.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+				t.Errorf("X-Content-Type-Options=%q, want nosniff", xcto)
+			}
+			if !strings.Contains(w.Body.String(), tc.wantBod) {
+				t.Errorf("body did not include %q; got %q", tc.wantBod, w.Body.String())
+			}
+		})
+	}
+
+	// The on-disk files are prompt.md and stderr; the spec enum reflects
+	// that, so a request for the pre-fix names must not silently succeed.
+	for _, legacy := range []string{"prompt.txt", "stderr.log"} {
+		t.Run("legacy_"+legacy, func(t *testing.T) {
+			w := authedAPI(t, s, http.MethodGet,
+				"/api/v1/loops/demo/issues/7/runs/"+runName+"/files/"+legacy, "")
+			if w.Code == http.StatusOK {
+				t.Errorf("legacy name %q returned 200, want 4xx", legacy)
+			}
+		})
 	}
 }
 

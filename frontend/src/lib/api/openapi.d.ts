@@ -182,10 +182,13 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Download one whitelisted raw file from a run.
+         * View one whitelisted raw file from a run.
          * @description `file` is matched against an exact allow-list (`output.json`,
-         *     `prompt.txt`, `stderr.log`, `start-failure.json`,
-         *     `worker-pod.log`, `worker-pod-events.txt`). Anything else returns 404.
+         *     `prompt.md`, `stderr`, `start-failure.json`, `worker-pod.log`,
+         *     `worker-pod-events.txt`). Anything else returns 404. The response
+         *     is served with an inline `Content-Disposition` and the correct
+         *     `Content-Type` for its format, so the browser renders it in-tab
+         *     rather than triggering a download.
          */
         get: operations["getRunFile"];
         put?: never;
@@ -2529,19 +2532,21 @@ export interface operations {
                 /** @description Run directory basename (e.g. `run-20260607T180755.163788196Z`). */
                 run: components["parameters"]["RunName"];
                 /** @description Allow-listed filename. */
-                file: "output.json" | "prompt.txt" | "stderr.log" | "start-failure.json" | "worker-pod.log" | "worker-pod-events.txt";
+                file: "output.json" | "prompt.md" | "stderr" | "start-failure.json" | "worker-pod.log" | "worker-pod-events.txt";
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Raw bytes from the file. */
+            /** @description Raw bytes from the file, served inline. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/octet-stream": string;
+                    "application/json": string;
+                    "text/markdown": string;
+                    "text/plain": string;
                 };
             };
             401: components["responses"]["Unauthorized"];

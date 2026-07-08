@@ -175,29 +175,46 @@
       <h3>Files</h3>
       <div class="actions">
         {#if r.hasPrompt}
-          <a href={api.runFileURL(loop, number, run, "prompt.txt")} download>
-            prompt.txt
+          <a
+            href={api.runFileURL(loop, number, run, "prompt.md")}
+            target="_blank"
+            rel="noopener"
+          >
+            prompt.md
           </a>
         {/if}
         {#if r.hasOutput}
-          <a href={api.runFileURL(loop, number, run, "output.json")} download>
+          <a
+            href={api.runFileURL(loop, number, run, "output.json")}
+            target="_blank"
+            rel="noopener"
+          >
             output.json
           </a>
         {/if}
         {#if r.hasStderr}
-          <a href={api.runFileURL(loop, number, run, "stderr.log")} download>
-            stderr.log
+          <a
+            href={api.runFileURL(loop, number, run, "stderr")}
+            target="_blank"
+            rel="noopener"
+          >
+            stderr
           </a>
         {/if}
         {#if r.hasPodLog}
-          <a href={api.runFileURL(loop, number, run, "worker-pod.log")} download>
+          <a
+            href={api.runFileURL(loop, number, run, "worker-pod.log")}
+            target="_blank"
+            rel="noopener"
+          >
             worker-pod.log
           </a>
         {/if}
         {#if r.hasPodEvents}
           <a
             href={api.runFileURL(loop, number, run, "worker-pod-events.txt")}
-            download
+            target="_blank"
+            rel="noopener"
           >
             worker-pod-events.txt
           </a>
@@ -205,7 +222,8 @@
         {#if sf}
           <a
             href={api.runFileURL(loop, number, run, "start-failure.json")}
-            download
+            target="_blank"
+            rel="noopener"
           >
             start-failure.json
           </a>
