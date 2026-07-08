@@ -384,11 +384,14 @@ paths:
     get:
       operationId: getRunFile
       tags: [runs]
-      summary: Download one whitelisted raw file from a run.
+      summary: View one whitelisted raw file from a run.
       description: |
         `file` is matched against an exact allow-list (`output.json`,
-        `prompt.txt`, `stderr.log`, `start-failure.json`,
-        `worker-pod.log`, `worker-pod-events.txt`). Anything else returns 404.
+        `prompt.md`, `stderr`, `start-failure.json`, `worker-pod.log`,
+        `worker-pod-events.txt`). Anything else returns 404. The response
+        is served with an inline `Content-Disposition` and the correct
+        `Content-Type` for its format, so the browser renders it in-tab
+        rather than triggering a download.
       security:
         - cookieAuth: []
         - bearerAuth: []
@@ -402,15 +405,21 @@ paths:
           description: Allow-listed filename.
           schema:
             type: string
-            enum: [output.json, prompt.txt, stderr.log, start-failure.json, worker-pod.log, worker-pod-events.txt]
+            enum: [output.json, prompt.md, stderr, start-failure.json, worker-pod.log, worker-pod-events.txt]
       responses:
         "200":
-          description: Raw bytes from the file.
+          description: Raw bytes from the file, served inline.
           content:
-            application/octet-stream:
+            application/json:
               schema:
                 type: string
                 format: binary
+            text/markdown:
+              schema:
+                type: string
+            text/plain:
+              schema:
+                type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":

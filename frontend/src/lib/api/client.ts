@@ -153,17 +153,17 @@ export const api = {
       "GET",
       `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/runs/${encodeURIComponent(run)}`,
     ),
-  // runFileURL builds the raw-file download URL. The endpoint streams the file
-  // as application/octet-stream, so callers surface it as an <a href download>
-  // anchor rather than fetching the bytes into memory.
+  // runFileURL builds the raw-file view URL. The endpoint serves the file
+  // inline with its real Content-Type, so callers open it in a new tab
+  // (`target="_blank"`) rather than triggering a download.
   runFileURL: (
     loop: string,
     n: number,
     run: string,
     file:
       | "output.json"
-      | "prompt.txt"
-      | "stderr.log"
+      | "prompt.md"
+      | "stderr"
       | "start-failure.json"
       | "worker-pod.log"
       | "worker-pod-events.txt",

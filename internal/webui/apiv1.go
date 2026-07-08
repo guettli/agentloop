@@ -411,7 +411,10 @@ func (h *apiHandler) GetRun(w http.ResponseWriter, _ *http.Request, loop apiv1.L
 	writeJSON(w, http.StatusOK, toAPIRunDetail(d))
 }
 
-// GetRunFile streams one whitelisted raw file from a run directory.
+// GetRunFile streams one whitelisted raw file from a run directory. The
+// response is served inline with the file's real Content-Type so a browser
+// renders it in-tab instead of triggering a download. nosniff blocks the
+// browser from re-classifying agent-controlled bytes as HTML.
 func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, run apiv1.RunName, file apiv1.GetRunFileParamsFile) {
 	b, err := h.s.cfg.Data.RunFile(loop, int(number), run, string(file))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -422,9 +425,26 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Type", runFileContentType(string(file)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", string(file)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(b)
+}
+
+// runFileContentType maps an allow-listed run filename to the MIME type the
+// browser should use when displaying it inline. Unknown allow-listed names
+// fall back to text/plain rather than octet-stream so the browser still
+// renders them in-tab.
+func runFileContentType(file string) string {
+	switch file {
+	case agent.OutputFile, "start-failure.json":
+		return "application/json; charset=utf-8"
+	case agent.PromptFile:
+		return "text/markdown; charset=utf-8"
+	default:
+		return "text/plain; charset=utf-8"
+	}
 }
 
 // GetForgeAPIBudget returns the process-local view of the forge HTTP call
