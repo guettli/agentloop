@@ -16,7 +16,7 @@ import (
 // docs/ and KUBERNETES.md as code (they roll the Pod) rather than as docs-only
 // pushes that skip the rebuild.
 //
-//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/recommendations.md KUBERNETES.md
+//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/dev-environment.md docs/recommendations.md KUBERNETES.md
 var docsContent embed.FS
 
 // docsPages is the ordered navigation for the /docs site. The first entry is
@@ -28,6 +28,7 @@ var docsPages = []docsite.Page{
 	{Slug: "running", Title: "Running", File: "docs/running.md"},
 	{Slug: "features", Title: "Features", File: "docs/features.md"},
 	{Slug: "web-ui", Title: "Web UI", File: "docs/web-ui.md"},
+	{Slug: "dev-environment", Title: "Dev environment", File: "docs/dev-environment.md"},
 	{Slug: "recommendations", Title: "Recommendations", File: "docs/recommendations.md"},
 	{Slug: "deployment", Title: "Deployment (Kubernetes)", File: "KUBERNETES.md"},
 }
