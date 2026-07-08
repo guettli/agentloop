@@ -2,22 +2,24 @@
 
 **You create issues, agents do it.**
 
-AgentLoop is a Go service that watches an issue tracker (GitHub, GitLab,
-Forgejo, Gitea, Bitbucket) for labelled issues, dispatches an AI agent
-(Claude, Codex, Gemini, …) for each one, and hands the result back as an
-updated issue body or a pull request. Trust is anchored on the issue
-author allowlist: only issues filed by a configured user are picked up.
+AgentLoop is a service that watches an issue tracker (GitHub, Forgejo,
+Gitea) for labelled issues, dispatches an AI agent (Claude, Codex, …)
+for each one, and hands the result back as an updated issue body or a
+pull request. Trust is anchored on the issue author allowlist: only
+issues filed by configured users are picked up.
 
 ## Big picture
 
 ```mermaid
 flowchart TD
-    Forge["Forge<br/>(issues)"]
+    User(["User"])
+    GitHub["GitHub<br/>(issues)"]
     Daemon["daemon / scheduler<br/>(leader)"]
-    Worker["worker Pod<br/>acpx + agent CLI"]
+    Worker["worker Pod<br/>agent CLI"]
 
-    Daemon -->|"labels, comments, PRs"| Forge
-    Forge -->|"webhook"| Daemon
+    User -->|"files issues"| GitHub
+    Daemon -->|"labels, comments, PRs"| GitHub
+    GitHub -->|"webhook"| Daemon
     Daemon -->|"Job dispatch"| Worker
     Worker -->|"output.json via shared PVC"| Daemon
 ```
@@ -26,9 +28,11 @@ Each tick the leader:
 
 1. finds open issues carrying a prompt's `InputLabel` (e.g. `loop/plan`),
 2. moves each to the `InProcessLabel`,
-3. dispatches a worker Pod that runs `acpx` against the configured agent,
+3. dispatches a worker Pod that runs the configured agent,
 4. reads the run's JSON output, posts it back as a comment or PR, and
 5. moves the issue to the `OutputLabel` — or to `NeedSupervisor` on failure.
+
+Merging PRs is up to the user, except when the `automerge` label is set.
 
 The service runs on Kubernetes; per-issue work runs in short-lived
 `batch/v1.Job` worker Pods. See [Deployment](/docs/deployment) for the
