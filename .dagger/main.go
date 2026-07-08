@@ -225,15 +225,18 @@ export XDG_CACHE_HOME=/root/.cache
 
 # Doctor gets the profile=ci contract: everything worker asserts, but the
 # credential helper accepts an injected marker token so this runs without a
-# real forge secret. Agent CLIs live in the worker image, not this CI image;
-# doctor's job here is to guard the agentloop-owned pieces (agentloop, acpx,
-# git, credential helper). --shadow-root points at an empty dir so the
+# real forge secret. Agent CLIs and the basic tools contract (rg/fd/gh/…)
+# live in the worker image, not this CI image; doctor's job here is to guard
+# the agentloop-owned pieces (agentloop, acpx, git, credential helper), so
+# --agent "" and --tool "" disable both bin.agent and bin.tools while every
+# other check still runs. --shadow-root points at an empty dir so the
 # no-shadow check reports pass while still exercising the code path.
 mkdir -p /workspace/ci-shadow-probe
 agentloop doctor \
   --profile ci \
   --host github.com \
   --agent "" \
+  --tool "" \
   --shadow-root /workspace/ci-shadow-probe \
   --home /root \
   --format text
