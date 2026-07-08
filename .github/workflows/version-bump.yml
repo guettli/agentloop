@@ -50,6 +50,11 @@ jobs:
       # the image-retag job below will tag the new vX.Y.Z onto the existing
       # :latest digest instead of rebuilding. :latest stays put, so keel
       # does not roll the leader Pod for README-only pushes.
+      #
+      # Exception: the docs/ pages and KUBERNETES.md are served at /docs by the
+      # binary (they are //go:embed-ed via docsite.go), so a change to them only
+      # reaches agentloop.thomas-guettler.de/docs after an image rebuild. They
+      # are treated as code below so the Pod rolls.
       - name: detect docs-only push
         if: steps.guard.outputs.skip != 'true'
         id: docs
@@ -77,6 +82,9 @@ jobs:
           docs_only=true
           for f in "${changed[@]}"; do
             case "$f" in
+              # Served docs are embedded in the binary — a rebuild is required
+              # for the change to reach /docs, so treat them as code.
+              docs/*|KUBERNETES.md) docs_only=false; break ;;
               *.md|LICENSE) ;;
               *) docs_only=false; break ;;
             esac
