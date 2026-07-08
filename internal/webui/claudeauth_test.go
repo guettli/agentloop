@@ -16,21 +16,29 @@ import (
 func writeFakeClaude(t *testing.T, home string, expiresAtMs int64, wantCode string) string {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "claude")
+	// Mirrors the real `claude setup-token`: on a bad code it prints an error
+	// banner and RE-PROMPTS (does not exit); on the right code it writes the
+	// credentials file, prints success and lingers (the real binary shows a
+	// success screen), so completion must be detected via the creds file rather
+	// than process exit.
 	body := fmt.Sprintf(`#!/bin/sh
 echo "Welcome to Claude Code"
 echo "Browser didn't open? Use the url below to sign in (c to copy)"
 echo "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&code_challenge=xyz&state=st"
-printf "Paste code here if prompted > "
-read code
-if [ "$code" = %q ]; then
-  cat > %q <<JSON
+while true; do
+  printf "Paste code here if prompted > "
+  read code
+  if [ "$code" = %q ]; then
+    cat > %q <<JSON
 {"claudeAiOauth":{"accessToken":"tok","refreshToken":"ref","expiresAt":%d,"scopes":["user:inference"],"subscriptionType":"max"}}
 JSON
-  echo "Login successful"
-  exit 0
-fi
-echo "OAuth error: invalid authorization code"
-exit 1
+    echo "Login successful"
+    sleep 30
+    exit 0
+  fi
+  echo "OAuth error: Invalid code. Please make sure the full code was copied"
+  echo "Press Enter to retry."
+done
 `, wantCode, filepath.Join(home, ".claude", ".credentials.json"), expiresAtMs)
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -104,9 +112,15 @@ func TestClaudeAuthReconnectBadCode(t *testing.T) {
 	if _, err := c.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	// A rejected code must fail fast (the binary re-prompts without exiting);
+	// it must NOT block until claudeAuthCodeTimeout.
+	t0 := time.Now()
 	_, err := c.SubmitCode("wrongcode")
 	if err == nil {
 		t.Fatal("expected error on wrong code")
+	}
+	if elapsed := time.Since(t0); elapsed > 15*time.Second {
+		t.Fatalf("SubmitCode hung on a bad code for %s (should fail fast on the error banner)", elapsed)
 	}
 	// Nothing should have been written.
 	if _, statErr := os.Stat(filepath.Join(home, ".claude", ".credentials.json")); statErr == nil {
@@ -183,6 +197,35 @@ func TestParseClaudeCreds(t *testing.T) {
 	c := parseClaudeCreds([]byte(`{"claudeAiOauth":{"expiresAt":123,"subscriptionType":"pro"}}`))
 	if c == nil || c.ExpiresAt != 123 || c.SubscriptionType != "pro" {
 		t.Fatalf("parseClaudeCreds = %+v", c)
+	}
+}
+
+func TestDetectAuthError(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"Welcome to Claude Code\nPaste code here > ", false},
+		{"\x1b[31mOAuth error: Invalid code. Please make sure the full code was copied\x1b[0m\nPress Enter to retry.", true},
+		{"Some noise\nauthentication failed\n", true},
+		{"Login successful\nToken expires 2027-01-01", false}, // "expire" must not trip it
+	}
+	for _, tc := range cases {
+		got := detectAuthError(tc.in) != ""
+		if got != tc.want {
+			t.Errorf("detectAuthError(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRedact(t *testing.T) {
+	in := "token sk-ant-oat01-AbCdEf123-456_xyz and a plain word"
+	got := redact(in)
+	if contains(got, "sk-ant-oat01") {
+		t.Fatalf("token not redacted: %q", got)
+	}
+	if !contains(got, "plain word") {
+		t.Fatalf("over-redacted: %q", got)
 	}
 }
 
