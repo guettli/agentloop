@@ -30,6 +30,9 @@ authored as markdown under [`docs/`](docs/):
 - [Running](docs/running.md) — build, scaffold a loop, authenticate, webhooks.
 - [Features](docs/features.md) — CI gate, auto-merge, stacked PRs, and more.
 - [Web UI](docs/web-ui.md) — the embedded dashboard.
+- [Dev environment](docs/dev-environment.md) — how the worker Pod
+  picks up your repo's toolchain (devcontainer today; flake.nix and
+  setup script planned).
 - [Deployment](KUBERNETES.md) — the full Kubernetes model.
 
 ## Quick start
