@@ -241,6 +241,7 @@ func newDaemonCmd() *cobra.Command {
 				OTelStore:            otelStore,
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
+				Docs:                 resolveDocs("daemon"),
 				ConfigDB:             repoStore,
 				// Inline "add repo" onboarding (issue #700). Runs the write-access
 				// probe, label ensure and webhook install synchronously so POST

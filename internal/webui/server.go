@@ -146,6 +146,13 @@ type Config struct {
 	// Vite step.
 	SPA fs.FS
 
+	// Docs, when non-nil, is the rendered documentation site served
+	// unauthenticated under /docs (internal/docsite). It is read-only,
+	// first-party content embedded in the binary, so it is public the same
+	// way /api/v1/docs and /metrics are. nil leaves /docs unrouted (the SPA
+	// catch-all does not own that prefix, so it simply 404s).
+	Docs http.Handler
+
 	// ConfigDB is the v2 config-in-DB store backing the /api/v1/repos edit
 	// surface (issue #684). Writes go through the same *configdb.Store the
 	// tick engine reads, so a persisted change is reflected on the next tick
@@ -351,6 +358,18 @@ func (s *Server) routes() {
 
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
+
+	// Public documentation site. Unauthenticated and read-only — the docs are
+	// first-party content embedded in the binary, same posture as /api/v1/docs
+	// and /metrics. Registered before the SPA catch-all so the /docs prefix is
+	// owned here; the trailing-slash subtree pattern serves every page, and the
+	// bare /docs redirects into it.
+	if s.cfg.Docs != nil {
+		s.mux.Handle("GET /docs/", http.StripPrefix("/docs/", s.cfg.Docs))
+		s.mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/docs/", http.StatusMovedPermanently)
+		})
+	}
 
 	// Static SPA, mounted whenever a bundle is embedded. Registered last and
 	// with exact-root / subtree patterns so it never shadows the API,

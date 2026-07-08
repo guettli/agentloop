@@ -1,0 +1,48 @@
+package main
+
+import (
+	"embed"
+	"log"
+	"net/http"
+
+	"github.com/guettli/agentloop/internal/docsite"
+)
+
+// docsContent embeds the markdown documentation served at /docs. The pages
+// under docs/ are the README split into focused topics; the top-level
+// KUBERNETES.md is served verbatim as the Deployment page. Because this content
+// is compiled into the binary, editing any of these files must rebuild the
+// image to take effect — see .github/workflows/version-bump.yml, which treats
+// docs/ and KUBERNETES.md as code (they roll the Pod) rather than as docs-only
+// pushes that skip the rebuild.
+//
+//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/recommendations.md KUBERNETES.md
+var docsContent embed.FS
+
+// docsPages is the ordered navigation for the /docs site. The first entry is
+// also served at /docs/ itself. Slugs are the URL segments under /docs/.
+var docsPages = []docsite.Page{
+	{Slug: "overview", Title: "Overview", File: "docs/overview.md"},
+	{Slug: "concepts", Title: "Concepts", File: "docs/concepts.md"},
+	{Slug: "label-state-machine", Title: "Label state machine", File: "docs/label-state-machine.md"},
+	{Slug: "running", Title: "Running", File: "docs/running.md"},
+	{Slug: "features", Title: "Features", File: "docs/features.md"},
+	{Slug: "web-ui", Title: "Web UI", File: "docs/web-ui.md"},
+	{Slug: "recommendations", Title: "Recommendations", File: "docs/recommendations.md"},
+	{Slug: "deployment", Title: "Deployment (Kubernetes)", File: "KUBERNETES.md"},
+}
+
+// resolveDocs renders the embedded documentation into the /docs handler. The
+// content is embedded at compile time, so a failure here means the manifest and
+// the embedded files drifted — a build bug, caught by TestResolveDocs. Rather
+// than refuse to start the whole daemon over a docs glitch, log it and leave
+// /docs unrouted (the core loop keeps running); the SPA catch-all does not own
+// /docs, so it simply 404s.
+func resolveDocs(role string) http.Handler {
+	site, err := docsite.New(docsContent, docsPages)
+	if err != nil {
+		log.Printf("%s: documentation site unavailable at /docs: %v", role, err)
+		return nil
+	}
+	return site
+}
