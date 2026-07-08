@@ -31,9 +31,23 @@ FROM node:22-slim
 # forge.db in place (dirty_queue, comments, forge_etags) without kubectl cp,
 # and jq reads the JSON the daemon writes across the PV (run-stats.json,
 # output.json, timeline.json). Both are tiny and read-only in practice.
+# ripgrep, fd-find and gh round out the "basic tools" contract enforced by
+# `agentloop doctor --profile worker` and the worker Pod's preflight (see
+# issue #705): agent prompts routinely shell out to rg/fd/gh, and a missing
+# one produced a silent "the agent tried something and got ENOENT" failure
+# rather than a loud preflight error. Debian names the fd binary `fdfind`,
+# so we symlink it to `fd` to match every other distribution.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git openssh-client ca-certificates tini python3-pip curl xz-utils \
-        sqlite3 jq \
+        sqlite3 jq ripgrep fd-find gnupg \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends gh \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 

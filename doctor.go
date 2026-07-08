@@ -23,6 +23,7 @@ func newDoctorCmd() *cobra.Command {
 		profile     string
 		hosts       []string
 		agents      []string
+		tools       []string
 		shadowRoots []string
 		homeDir     string
 		format      string
@@ -49,6 +50,7 @@ it. Passing --format=json prints a stable machine-readable report.`,
 			opts := doctor.Options{
 				Hosts:        hosts,
 				Agents:       agents,
+				Tools:        tools,
 				ShadowRoots:  shadowRoots,
 				HomeDir:      homeDir,
 				AgentloopBin: binPath,
@@ -68,6 +70,8 @@ it. Passing --format=json prints a stable machine-readable report.`,
 		"forge hosts the credential helper must return a credential for (repeat or comma-separate)")
 	cmd.Flags().StringSliceVar(&agents, "agent", []string{"claude"},
 		"agent CLI base names that must resolve on PATH (repeat or comma-separate); ignored under --profile scheduler")
+	cmd.Flags().StringSliceVar(&tools, "tool", doctor.DefaultTools(),
+		"basic CLI tool names that must resolve on PATH (repeat or comma-separate); ignored under --profile scheduler")
 	cmd.Flags().StringSliceVar(&shadowRoots, "shadow-root", nil,
 		"directory prefixes that must NOT resolve any required binary on PATH (e.g. /data/bin); disabled when empty")
 	cmd.Flags().StringVar(&homeDir, "home", "", "directory the writability check probes; default $HOME")

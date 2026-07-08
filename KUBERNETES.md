@@ -454,11 +454,13 @@ attach points as commented-out fields; uncomment the one you want.
 The worker Pod makes several implicit assumptions about its container image
 and PodSpec — that `acpx` and every configured agent CLI resolve on `PATH`,
 that `git` and the agentloop binary are launchable, that the git credential
-helper actually returns a token, that `HOME` is writable. When any of these
-break silently (e.g. a gitops `PATH` override that puts a mutable dir first
-and drops a symlink), the run does not fail loudly: it produces an empty
-`output.json` and the loop simply retries forever. See issue #604 and the
-original incident #597.
+helper actually returns a token, that `HOME` is writable, and that the basic
+CLI tools agent prompts routinely reach for (`gh`, `rg`, `fd`, `grep`, `ls`,
+`find`, `pre-commit`, ...) are on `PATH`. When any of these break silently
+(e.g. a gitops `PATH` override that puts a mutable dir first and drops a
+symlink, or a custom `workerImage` that skips a package), the run does not
+fail loudly: it produces an empty `output.json` and the loop simply retries
+forever. See issues #604 / #705 and the original incident #597.
 
 `agentloop doctor` is the guard. It validates a fixed catalogue of assertions
 against the ambient environment and exits non-zero on any failure; the shipped
@@ -475,7 +477,12 @@ producing an empty run hours later. Adjust its `--agent` list to match the
 `--shadow-root <dir>` for any mutable directory (e.g. a PVC subPath, a
 `/data/bin` you populate at boot) that your PATH puts ahead of the image's
 own binaries. The check then fails if a required binary resolves under that
-directory, which is exactly the incident-#597 shape.
+directory, which is exactly the incident-#597 shape. Use `--tool` to trim or
+extend the basic-tools list (the default carries `gh, rg, fd, grep, ls, find,
+pre-commit, jq, curl, sed, awk, tar, gzip, ssh` — every tool the shipped
+worker image installs); the same list is enforced inside the worker at
+preflight so a missing tool aborts before acpx runs and the failure is posted
+to the issue with `errorKind=worker_preflight_failed`.
 
 **In gitops CI.** The composite Action at
 [`.github/actions/worker-doctor/action.yml`](.github/actions/worker-doctor/action.yml)

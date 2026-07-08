@@ -73,6 +73,11 @@ var catalogue = []Check{
 		runFn:    checkAgentBins,
 	},
 	{
+		Name:     "bin.tools",
+		Profiles: inProfiles(ProfileWorker, ProfileCI),
+		runFn:    checkToolBins,
+	},
+	{
 		Name:     "git.credential-helper",
 		Profiles: inProfiles(ProfileWorker, ProfileScheduler, ProfileCI),
 		runFn:    checkCredentialHelper,
@@ -173,6 +178,40 @@ func checkAgentBins(_ context.Context, _ Profile, opts Options) (string, error) 
 			return "", fmt.Errorf("agent CLI %q at %s is not an executable regular file", name, path)
 		}
 		resolved = append(resolved, name+"="+path)
+	}
+	return strings.Join(resolved, " "), nil
+}
+
+// checkToolBins asserts every name in opts.Tools resolves on PATH and is
+// executable. This is the guard for the "agent shells out to grep/rg/gh/…
+// and gets ENOENT" failure mode — the worker's own preflight uses the same
+// list (see runissue.workerPreflight) so the contract stays in one place.
+// Missing tools are aggregated into one error so operators fix them in a
+// single pass rather than one restart per binary.
+func checkToolBins(_ context.Context, _ Profile, opts Options) (string, error) {
+	if len(opts.Tools) == 0 {
+		return "no tools to check (pass --tool to enable)", nil
+	}
+	var resolved, missing []string
+	for _, name := range opts.Tools {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			missing = append(missing, name)
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			missing = append(missing, name)
+			continue
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			missing = append(missing, name)
+			continue
+		}
+		resolved = append(resolved, name+"="+path)
+	}
+	if len(missing) > 0 {
+		return "", fmt.Errorf("basic tools not found on PATH: %s", strings.Join(missing, ", "))
 	}
 	return strings.Join(resolved, " "), nil
 }
