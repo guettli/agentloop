@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -155,6 +156,7 @@ func (c *claudeAuth) Start() (string, error) {
 	}
 	c.mu.Unlock()
 
+	log.Printf("webui: claude-auth: starting `%s setup-token`", bin)
 	cmd := exec.Command(bin, "setup-token")
 	// BROWSER=echo neutralises the auto-open attempt (we surface the URL in the
 	// UI instead); the process prints the URL regardless.
@@ -185,21 +187,28 @@ func (c *claudeAuth) Start() (string, error) {
 		c.sess = sess
 		c.mu.Unlock()
 		go c.reap(sess)
+		log.Printf("webui: claude-auth: sign-in URL ready (%d chars), awaiting code", len(url))
 		return url, nil
 	case <-sess.doneCh:
-		sess.mu.Lock()
-		out := sess.output
-		sess.mu.Unlock()
-		return "", fmt.Errorf("claude setup-token exited before printing a sign-in URL: %s", lastLine(out))
+		out := sess.snapshot()
+		log.Printf("webui: claude-auth: setup-token exited before printing a sign-in URL: %s", redact(lastLine(out)))
+		return "", fmt.Errorf("claude setup-token exited before printing a sign-in URL: %s", redact(lastLine(out)))
 	case <-time.After(claudeAuthURLTimeout):
 		sess.kill()
+		log.Printf("webui: claude-auth: timed out waiting for setup-token to print a sign-in URL")
 		return "", errors.New("timed out waiting for claude setup-token to print a sign-in URL")
 	}
 }
 
-// SubmitCode feeds the pasted authorization code to the in-flight session,
-// waits for setup-token to exit, and verifies the credentials file is now
-// valid. On success it returns the refreshed credential status.
+// SubmitCode feeds the pasted authorization code to the in-flight session and
+// waits for setup-token to accept it.
+//
+// Completion is detected by watching the credentials file (the authoritative
+// signal — it is exactly what agentloop reads) and the pty output for an error
+// banner, NOT by process exit: on a rejected code the real binary prints
+// "OAuth error: Invalid code … Press Enter to retry." and keeps running, so
+// waiting on exit would block for the full timeout. Either outcome kills the
+// child and clears the session so a retry starts from a fresh Start.
 func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 	c.mu.Lock()
 	sess := c.sess
@@ -208,41 +217,109 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 		return claudeAuthStatus{}, errors.New("no reconnect in progress — start one first")
 	}
 
-	// The pty line discipline (ICRNL) turns the trailing CR into the newline a
-	// line reader wants, while a raw-mode TUI reads it as the Enter keypress.
+	// The token expiry before submission; success is a strictly-newer expiry
+	// (the file rewritten with a fresh login), which is robust even when the
+	// old token was still technically valid.
+	pre := c.credsExpiresAtMS()
+	log.Printf("webui: claude-auth: submitting code (len=%d), prior token expiry=%d", len(code), pre)
+
+	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
+	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
 	if _, err := sess.ptmx.Write([]byte(code + "\r")); err != nil {
+		c.finish(sess)
 		return claudeAuthStatus{}, fmt.Errorf("send code to claude setup-token: %w", err)
 	}
 
-	select {
-	case <-sess.doneCh:
-	case <-time.After(claudeAuthCodeTimeout):
-		sess.kill()
-		c.clear(sess)
-		return claudeAuthStatus{}, errors.New("timed out waiting for claude setup-token to finish after the code was submitted")
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(claudeAuthCodeTimeout)
+	for {
+		if now := c.credsExpiresAtMS(); now > pre {
+			c.finish(sess)
+			st := c.Status()
+			log.Printf("webui: claude-auth: reconnect succeeded, account=%q valid-until=%s", st.Account, st.ExpiresAt)
+			return st, nil
+		}
+		if msg := detectAuthError(sess.snapshot()); msg != "" {
+			log.Printf("webui: claude-auth: setup-token rejected the code: %s", msg)
+			c.finish(sess)
+			return claudeAuthStatus{}, fmt.Errorf("claude rejected the code: %s", msg)
+		}
+		select {
+		case <-sess.doneCh:
+			// Exited on its own — one last check, then report the exit output.
+			if now := c.credsExpiresAtMS(); now > pre {
+				c.finish(sess)
+				st := c.Status()
+				log.Printf("webui: claude-auth: reconnect succeeded on exit, account=%q", st.Account)
+				return st, nil
+			}
+			detail := redact(lastLine(sess.snapshot()))
+			c.finish(sess)
+			if detail == "" {
+				detail = "the authorization code was not accepted"
+			}
+			log.Printf("webui: claude-auth: setup-token exited without refreshing creds: %s", detail)
+			return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
+		case <-ticker.C:
+		case <-deadline:
+			c.finish(sess)
+			log.Printf("webui: claude-auth: timed out waiting for setup-token to accept the code")
+			return claudeAuthStatus{}, errors.New("timed out waiting for claude setup-token to accept the code (check the daemon logs)")
+		}
 	}
+}
+
+// finish kills the child and drops the session — used on every terminal
+// outcome of a submit (success, rejection, exit, timeout).
+func (c *claudeAuth) finish(sess *claudeAuthSession) {
+	sess.kill()
 	c.clear(sess)
+}
 
-	sess.mu.Lock()
-	waitErr := sess.wait
-	out := sess.output
-	sess.mu.Unlock()
-
-	// Authoritative success check: the credentials file agentloop actually
-	// reads must now hold a non-expired token. A clean exit with stale creds
-	// still counts as failure so we never report a false "reconnected".
-	st := c.Status()
-	if !st.Connected || st.Expired {
-		detail := lastLine(out)
-		if waitErr != nil && detail == "" {
-			detail = waitErr.Error()
-		}
-		if detail == "" {
-			detail = "the authorization code was not accepted"
-		}
-		return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
+// credsExpiresAtMS returns the current token expiry (ms epoch) from the
+// credentials file, or 0 when absent/unreadable/malformed.
+func (c *claudeAuth) credsExpiresAtMS() int64 {
+	data, err := os.ReadFile(c.credentialsPath())
+	if err != nil {
+		return 0
 	}
-	return st, nil
+	creds := parseClaudeCreds(data)
+	if creds == nil {
+		return 0
+	}
+	return creds.ExpiresAt
+}
+
+// authErrorRE matches the error banners setup-token prints for a bad code. Kept
+// narrow (the exact phrases the binary emits) so a success screen mentioning
+// "expire" never trips it — and creds-refresh is checked first regardless.
+var authErrorRE = regexp.MustCompile(`(?i)(oauth error|invalid code|invalid authorization|authentication failed|authorization failed)`)
+
+// detectAuthError returns a short, redacted error message when the pty output
+// shows setup-token rejected the code, or "" when there is no error yet.
+func detectAuthError(out string) string {
+	clean := stripANSI(out)
+	for _, ln := range strings.Split(clean, "\n") {
+		t := strings.TrimSpace(ln)
+		if t != "" && authErrorRE.MatchString(t) {
+			return redact(t)
+		}
+	}
+	// The retry hint appears on its own line under the (already-matched) error,
+	// but if only it survived stripping, surface a concise message.
+	if strings.Contains(strings.ToLower(clean), "press enter to retry") {
+		return "invalid code — copy the full code and try again"
+	}
+	return ""
+}
+
+// secretRE redacts OAuth tokens and other long opaque strings so they never
+// reach logs or client error messages.
+var secretRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]+|[A-Za-z0-9_-]{40,}`)
+
+func redact(s string) string {
+	return secretRE.ReplaceAllString(s, "[redacted]")
 }
 
 // clear drops sess as the current session if it still is.
@@ -293,6 +370,13 @@ func (s *claudeAuthSession) pump() {
 	s.output = s.buf.String()
 	s.mu.Unlock()
 	close(s.doneCh)
+}
+
+// snapshot returns everything read off the pty so far.
+func (s *claudeAuthSession) snapshot() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
 }
 
 // kill terminates the child and closes the pty. Safe to call more than once.

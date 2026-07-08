@@ -146,28 +146,39 @@
 </div>
 
 <style>
+  /* Uses the app's dark theme variables (app.css) so text/links stay high
+     contrast — the earlier hardcoded light palette was unreadable on the dark
+     background and made links light-blue-on-light-grey. */
   .reconnect {
     max-width: 720px;
     margin: 1.5rem auto;
     padding: 0 1rem;
+    color: var(--fg);
   }
   .intro {
-    color: #444;
+    color: var(--muted);
     line-height: 1.5;
   }
+  .intro code,
+  code {
+    background: var(--panel-2);
+    border-radius: 4px;
+    padding: 0.05rem 0.3rem;
+    font-size: 0.85em;
+  }
   .statuscard {
-    border: 1px solid #d7d7d7;
-    border-radius: 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
     padding: 0.75rem 1rem;
     margin: 1rem 0;
-    background: #fafafa;
+    background: var(--panel);
   }
   .statuscard.bad {
-    border-color: #e0a29b;
-    background: #fdecea;
+    border-color: var(--red);
+    background: rgba(248, 81, 73, 0.12);
   }
   .ok {
-    color: #1a7f37;
+    color: var(--green);
   }
   .steps {
     line-height: 1.6;
@@ -176,10 +187,14 @@
   .urlbox {
     margin: 0.4rem 0 0.8rem;
     padding: 0.5rem;
-    background: #f4f4f4;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
     border-radius: 4px;
     word-break: break-all;
     font-size: 0.85rem;
+  }
+  .urlbox a {
+    color: var(--accent);
   }
   .codebox {
     display: flex;
@@ -191,39 +206,45 @@
     flex: 1 1 260px;
     padding: 0.4rem 0.5rem;
     font-family: monospace;
+    background: var(--panel-2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
   }
   .error {
-    background: #fdecea;
-    color: #611a15;
-    border: 1px solid #e0a29b;
+    background: rgba(248, 81, 73, 0.15);
+    color: var(--red);
+    border: 1px solid var(--red);
     border-radius: 4px;
     padding: 0.5rem 0.75rem;
     margin: 0.75rem 0;
     white-space: pre-wrap;
   }
   .success {
-    background: #e6f4ea;
-    color: #14532d;
-    border: 1px solid #9cccab;
+    background: rgba(63, 185, 80, 0.15);
+    color: var(--green);
+    border: 1px solid var(--green);
     border-radius: 4px;
     padding: 0.5rem 0.75rem;
     margin: 0.75rem 0;
   }
   .badge {
     display: inline-block;
-    background: #eef;
-    border-radius: 3px;
-    padding: 0 0.35rem;
-    font-size: 0.8rem;
+    background: rgba(79, 140, 255, 0.18);
+    color: var(--accent);
+    border-radius: 999px;
+    padding: 0.1rem 0.5rem;
+    font-size: 0.78rem;
+    font-weight: 600;
     margin: 0 0.25rem;
   }
   .muted {
-    opacity: 0.7;
+    color: var(--muted);
   }
   button.link {
     background: none;
     border: none;
-    color: #06c;
+    color: var(--accent);
     cursor: pointer;
     padding: 0;
     margin-top: 0.5rem;
