@@ -172,6 +172,7 @@ main.content h1,main.content h2,main.content h3{scroll-margin-top:4rem}
 main.content code{background:var(--panel-2);border:1px solid var(--border);border-radius:4px;padding:.1em .35em;font-size:.9em}
 main.content pre{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:1rem;overflow-x:auto}
 main.content pre code{background:none;border:none;padding:0;font-size:.85rem;line-height:1.45}
+main.content pre.mermaid{background:none;border:none;padding:.5rem 0;text-align:center;overflow-x:auto}
 main.content table{border-collapse:collapse;display:block;overflow-x:auto;max-width:100%}
 main.content th,main.content td{border:1px solid var(--border);padding:.45rem .7rem;text-align:left}
 main.content th{background:var(--panel)}
@@ -200,6 +201,21 @@ footer{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem;border-top:1px soli
   <a href="/">← Back to the AgentLoop app</a> ·
   <a href="https://github.com/guettli/agentloop">Source on GitHub</a>
 </footer>
+<script type="module">
+// Goldmark emits fenced mermaid blocks as <pre><code class="language-mermaid">;
+// mermaid.js reads from an element with class "mermaid", so rewrite each block
+// before calling run. Loaded from a CDN like the Swagger UI viewer at
+// /api/v1/docs — same posture as the rest of the app.
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:false,theme:'dark',securityLevel:'strict'});
+document.querySelectorAll('pre > code.language-mermaid').forEach((code) => {
+  const holder = document.createElement('pre');
+  holder.className = 'mermaid';
+  holder.textContent = code.textContent;
+  code.parentElement.replaceWith(holder);
+});
+mermaid.run();
+</script>
 </body>
 </html>
 `))
