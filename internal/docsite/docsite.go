@@ -165,7 +165,7 @@ nav.side li{margin:.15rem 0}
 nav.side a{display:block;padding:.35rem .6rem;border-radius:var(--radius);color:var(--fg)}
 nav.side a:hover{background:var(--panel);text-decoration:none}
 nav.side a.current{background:var(--panel-2);color:var(--accent);font-weight:600}
-main.content{flex:1;min-width:0;max-width:760px}
+main.content{flex:1;min-width:0;max-width:760px;overflow-wrap:break-word}
 main.content h1{margin-top:0;line-height:1.25}
 main.content h2{margin-top:2rem;padding-top:.4rem;border-top:1px solid var(--border)}
 main.content h1,main.content h2,main.content h3{scroll-margin-top:4rem}
@@ -178,7 +178,7 @@ main.content th{background:var(--panel)}
 main.content blockquote{border-left:3px solid var(--border);margin:1rem 0;padding:.2rem 1rem;color:var(--muted)}
 main.content img{max-width:100%}
 footer{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem;border-top:1px solid var(--border);color:var(--muted);font-size:.85rem}
-@media(max-width:720px){.layout{flex-direction:column;gap:1rem}nav.side{position:static;flex-basis:auto;width:100%}}
+@media(max-width:720px){.layout{flex-direction:column;gap:1rem;align-items:stretch}nav.side{position:static;flex-basis:auto;width:auto}main.content{max-width:none}}
 </style>
 </head>
 <body>
