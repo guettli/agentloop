@@ -16,6 +16,7 @@
   import Reconnect from "./routes/Reconnect.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
+  import LoopHealth from "./routes/LoopHealth.svelte";
   import StatsRuns from "./routes/StatsRuns.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
   import PlanDiff from "./routes/PlanDiff.svelte";
@@ -119,6 +120,8 @@
     <LoopIssues loop={$route.loop} />
   {:else if $route.name === "loop-tokens"}
     <LoopTokens loop={$route.loop} />
+  {:else if $route.name === "loop-health"}
+    <LoopHealth loop={$route.loop} />
   {:else if $route.name === "stats-runs"}
     <StatsRuns />
   {:else if $route.name === "repos"}
