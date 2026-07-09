@@ -342,7 +342,10 @@
   {#if loading && !view}<p class="muted">Loading…</p>{/if}
 
   {#if view}
-    <h2 style="margin-bottom:0.25rem">{view.name}</h2>
+    <div class="row" style="align-items:baseline;gap:1rem;margin-bottom:0.25rem">
+      <h2 style="margin:0;margin-right:auto">{view.name}</h2>
+      <a href={links.loop(view.name)}>Issues →</a>
+    </div>
     <p class="muted" style="margin:0 0 1rem;word-break:break-all">
       {#if view.identity.repoURL}
         <a href={view.identity.repoURL} target="_blank" rel="noreferrer">{displayRepoURL(view.identity.repoURL)}</a>
