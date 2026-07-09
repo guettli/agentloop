@@ -72,6 +72,10 @@
     return BUILTIN_NAMES.includes(name);
   }
 
+  function displayRepoURL(u: string): string {
+    return u.replace(/^https?:\/\//, "");
+  }
+
   function blankIdentity(): RepoIdentity {
     return {
       repoURL: "",
@@ -339,7 +343,13 @@
 
   {#if view}
     <h2 style="margin-bottom:0.25rem">{view.name}</h2>
-    <p class="muted" style="margin:0 0 1rem;word-break:break-all">{view.identity.repoURL || "—"}</p>
+    <p class="muted" style="margin:0 0 1rem;word-break:break-all">
+      {#if view.identity.repoURL}
+        <a href={view.identity.repoURL} target="_blank" rel="noreferrer">{displayRepoURL(view.identity.repoURL)}</a>
+      {:else}
+        —
+      {/if}
+    </p>
 
     <div class="tabs" role="tablist">
       <button
