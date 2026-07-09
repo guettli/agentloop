@@ -834,7 +834,10 @@ func TestAPIv1GetRunFile(t *testing.T) {
 func TestAPIv1GetDashboard(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir
+	// Seed two issues on different clocks so the recent-issues strip has
+	// an ordering to assert (freshest first, cross-loop).
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	writeAPITestIssue(t, dataDir, "demo", 8, "plan", time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC))
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/dashboard", "")
 	if w.Code != http.StatusOK {
@@ -845,15 +848,29 @@ func TestAPIv1GetDashboard(t *testing.T) {
 	if _, ok := dv.PerLoop["demo"]; !ok {
 		t.Fatalf("PerLoop missing demo: %+v", dv)
 	}
-	// One issue with a successful plan run → Done=1; no CI gate on plan.
-	if dv.PerLoop["demo"].Total != 1 || dv.PerLoop["demo"].Done != 1 {
-		t.Errorf("PerLoop[demo]=%+v, want Total=1 Done=1", dv.PerLoop["demo"])
+	// Two issues with a successful plan run → Done=2; no CI gate on plan.
+	if dv.PerLoop["demo"].Total != 2 || dv.PerLoop["demo"].Done != 2 {
+		t.Errorf("PerLoop[demo]=%+v, want Total=2 Done=2", dv.PerLoop["demo"])
 	}
-	if dv.Total.Total != 1 {
-		t.Errorf("Total.Total=%d, want 1", dv.Total.Total)
+	if dv.Total.Total != 2 {
+		t.Errorf("Total.Total=%d, want 2", dv.Total.Total)
 	}
 	if string(dv.Total.Health) == "" || string(dv.Total.Badge.Kind) == "" {
 		t.Errorf("Health/Badge missing on aggregated total: %+v", dv.Total)
+	}
+	// Recent-issues strip (issue #755) — freshest first; every row carries
+	// the loop name so the SPA can build the deep link.
+	if len(dv.RecentIssues) != 2 {
+		t.Fatalf("RecentIssues len = %d, want 2 — %+v", len(dv.RecentIssues), dv.RecentIssues)
+	}
+	if dv.RecentIssues[0].Number != 8 || dv.RecentIssues[0].Loop != "demo" {
+		t.Errorf("RecentIssues[0] = %+v, want #8 in loop demo", dv.RecentIssues[0])
+	}
+	if dv.RecentIssues[1].Number != 7 || dv.RecentIssues[1].Loop != "demo" {
+		t.Errorf("RecentIssues[1] = %+v, want #7 in loop demo", dv.RecentIssues[1])
+	}
+	if dv.RecentIssues[0].WaitState == "" {
+		t.Errorf("RecentIssues[0].WaitState is empty, want a bucket")
 	}
 }
 

@@ -8,6 +8,7 @@
     formatCountdown,
     forgeLabelFromRepo,
   } from "../lib/rateLimits.svelte";
+  import { statusOf } from "../lib/issueStatus";
 
   let { loop }: { loop: string } = $props();
 
@@ -246,28 +247,6 @@
     for (const l of activeLabels) seen.delete(l);
     return Array.from(seen).sort();
   });
-
-  function statusOf(iv: IssueView): { label: string; cls: string; detail?: string } {
-    if (iv.blockedReason) {
-      return { label: iv.blockedReason, cls: "amber", detail: iv.blockedDetail };
-    }
-    if (iv.stub) return { label: "pending", cls: "amber" };
-    switch (iv.waitState) {
-      case "running":
-        return { label: "running", cls: "accent" };
-      case "stale":
-        return { label: "stale lock", cls: "red" };
-      case "failed":
-        return { label: "failed", cls: "red" };
-      case "ci":
-        return { label: "waiting for CI", cls: "amber" };
-      case "human":
-        return { label: "waiting for human", cls: "green" };
-      case "agent":
-        return { label: "waiting for agent", cls: "grey" };
-    }
-    return { label: "idle", cls: "grey" };
-  }
 
   // Per-loop forge rate-limit detail (issue #511). When this loop's repo is
   // currently throttled the view shows the kind (primary/secondary) and a
