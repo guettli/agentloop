@@ -97,6 +97,7 @@ func TestSPAServesDeepLinks(t *testing.T) {
 
 	for _, path := range []string{
 		"/loops/agentloop",
+		"/loops/agentloop/health",
 		"/forge-api",
 		"/repos",
 		"/repos/agentloop",
