@@ -1,10 +1,12 @@
 # Features
 
 Configuration for each of these lives on the prompt front-matter or on
-`config.yaml` — see
+the loop config — both stored in the config DB and editable via the
+Web UI, or authored as `loop/<name>/config.yaml` + `prompts/*.md` and
+loaded with `agentloop config import`. See
 [`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
-for the full field list, and [Deployment](/docs/deployment) for anything
-cluster-side:
+for the full field list of the import format, and
+[Deployment](/docs/deployment) for anything cluster-side:
 
 - **CI gate** (`ciGateLabel`) — hold a successful code run until CI on
   its PR is green; resume the same acpx session to fix CI failures
