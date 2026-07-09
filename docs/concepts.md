@@ -16,8 +16,10 @@
   parses after the run.
 - **Agent** — the AI assistant that does the actual work. Picked per
   repo in `acpx-config` and invoked via `acpx <agent> …`. The agent
-  reads only the issue title + body (never comments), so the trust
-  boundary stays at the issue author.
+  reads the issue title, body and comments, but only comments authored
+  by the `usernames` / `botUsernames` allowlist are forwarded — random
+  commenters (and agentloop's own automated notes) are filtered out —
+  so the trust boundary stays at the issue-author allowlist.
 - **Prompt** — a markdown file under `repo/REPO/prompts/` (or one of the
   built-ins embedded in the binary). Its YAML front-matter declares the
   three labels (`InputLabel`, `InProcessLabel`, `OutputLabel`),
