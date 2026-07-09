@@ -167,7 +167,10 @@ func (h *apiHandler) GetRunCostStats(w http.ResponseWriter, _ *http.Request, par
 	writeJSON(w, http.StatusOK, toAPIRunCostStatsView(stats))
 }
 
-// GetDashboard returns the summary strip data (per-loop + aggregated).
+// GetDashboard returns the summary strip data (per-loop + aggregated) plus
+// the cross-loop "last issues" strip (issue #755). The recent-issues field is
+// bundled into the dashboard payload rather than served from a dedicated
+// endpoint so the existing `dashboard` SSE event refreshes it for free.
 func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 	now := h.s.now()
 	perLoop, total, err := h.s.cfg.Data.Summaries(now)
@@ -175,12 +178,21 @@ func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	recent, err := h.s.cfg.Data.RecentIssues(now, MaxRecentIssues)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	out := apiv1.DashboardView{
-		PerLoop: make(map[string]apiv1.SummaryView, len(perLoop)),
-		Total:   toAPISummaryView(total, now),
+		PerLoop:      make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:        toAPISummaryView(total, now),
+		RecentIssues: make([]apiv1.RecentIssueRow, 0, len(recent)),
 	}
 	for name, sv := range perLoop {
 		out.PerLoop[name] = toAPISummaryView(sv, now)
+	}
+	for _, r := range recent {
+		out.RecentIssues = append(out.RecentIssues, toAPIRecentIssueRow(r))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -733,6 +745,27 @@ func toAPIIssueView(v IssueView, ciGateLabel string) apiv1.IssueView {
 		BlockedDetail:          v.BlockedDetail,
 		BlockedUntil:           blockedUntil,
 		WaitState:              apiv1.IssueViewWaitState(ClassifyWait(v, ciGateLabel)),
+	}
+}
+
+func toAPIRecentIssueRow(r RecentIssueRow) apiv1.RecentIssueRow {
+	var blockedUntil *time.Time
+	if !r.BlockedUntil.IsZero() {
+		t := r.BlockedUntil.UTC()
+		blockedUntil = &t
+	}
+	return apiv1.RecentIssueRow{
+		Loop:           r.Loop,
+		Number:         int32(r.Number),
+		Title:          r.Title,
+		Prompt:         r.Prompt,
+		IssueURL:       r.IssueURL,
+		LatestRunStart: r.LatestRunStart,
+		WaitState:      apiv1.RecentIssueRowWaitState(r.WaitState),
+		Stub:           r.Stub,
+		BlockedReason:  r.BlockedReason,
+		BlockedDetail:  r.BlockedDetail,
+		BlockedUntil:   blockedUntil,
 	}
 }
 
