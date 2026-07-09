@@ -416,7 +416,7 @@
         <input type="number" min="0" bind:value={alerts.stuckAlertWindowSeconds} />
       </label>
       <label class="field">
-        <span>Supervisor notify URLs <span class="muted">(comma-separated shoutrrr URLs)</span></span>
+        <span>Supervisor notify URLs <span class="muted">(comma-separated shoutrrr URLs — <a href="/docs/features#supervisor-notifications" target="_blank" rel="noopener">docs ↗</a>)</span></span>
         <input bind:value={alertsNotifyURLs} placeholder="slack://token@channel, smtp://…" />
       </label>
       {#if alertsError}<p class="error">{alertsError}</p>{/if}

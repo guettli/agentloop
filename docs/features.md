@@ -33,9 +33,41 @@ for the full field list of the import format, and
 - **Supervisor notifications** and **idle / stuck alerts** — one-line
   messages via [shoutrrr](https://containrrr.dev/shoutrrr/) URLs on
   every `NeedSupervisor` escalation, on an idle repo, or on an
-  unexplained zero-starts tick.
+  unexplained zero-starts tick. See
+  [Supervisor notifications](#supervisor-notifications) below.
 - **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
   `OPENAI_BASE_URL` on the worker Pod.
+
+## Supervisor notifications
+
+The **Supervisor notify URLs** field on a repo's *Alerts* section (Web
+UI) is a comma-separated list of
+[shoutrrr](https://containrrr.dev/shoutrrr/) URLs. Each URL targets one
+delivery channel (Slack, Telegram, SMTP, generic webhook, …); a single
+event fans out to every configured channel.
+
+Notifications fire when:
+
+- an issue is observed carrying the `NeedSupervisor` label for the
+  first time (an agent asked a human to take over),
+- no agent has been started on the repo for at least the *idle alert
+  window* (default 6h; 0 disables), or
+- input issues are visible but no agent starts and no counter
+  explains the zero for at least the *stuck alert window* (default
+  30m; 0 disables — this is the credential-outage detector).
+
+Example URLs (see the
+[shoutrrr documentation](https://containrrr.dev/shoutrrr/) for the full
+syntax of each service):
+
+- Slack — `slack://token-a/token-b/token-c`
+- Telegram — `telegram://token@telegram?chats=@channel`
+- SMTP — `smtp://user:pass@host:port/?from=a@example.com&to=b@example.com`
+- Generic webhook — `generic://example.com/hook`
+
+URLs are validated when the repo is saved: a malformed URL is rejected
+so the misconfiguration surfaces at edit time rather than on the first
+event.
 
 ## Inspecting state
 
