@@ -320,7 +320,7 @@
         Reason: <code>{webhookReason}</code>.
       {/if}
       See the
-      <a href="https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#webhooks" target="_blank" rel="noopener">Kubernetes webhook guide</a>
+      <a href="/docs/running#webhooks" target="_blank" rel="noopener">webhook guide</a>
       to wire delivery.
     </span>
   </div>

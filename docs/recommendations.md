@@ -1,7 +1,7 @@
 # Recommendations
 
 - Run AgentLoop in a **separate user account** — the agent has shell
-  access inside the worker Pod.
+  access inside the worker.
 - Set `usernames:` conservatively; it is the trust boundary.
 - Keep coding prompts at `concurrency: 1` and prefer letting normal PR
   review / auto-merge handle conflicts.
