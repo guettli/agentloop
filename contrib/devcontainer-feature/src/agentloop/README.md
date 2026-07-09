@@ -4,7 +4,7 @@ Installs the [`acpx`](https://www.npmjs.com/package/acpx) CLI — which agentloo
 calls to launch the coding agent (Claude/Codex/Gemini) — plus `git` and,
 optionally, `pre-commit`, into any devcontainer. This makes a repo's
 `.devcontainer/devcontainer.json` "agentloop-ready" so it can be used as the
-per-issue worker environment when the loop runs with `devcontainer: true`
+per-issue worker environment when the repo runs with `devcontainer: true`
 (see [issue #197](https://github.com/guettli/agentloop/issues/197) and
 `KUBERNETES.md`).
 

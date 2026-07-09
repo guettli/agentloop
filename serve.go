@@ -35,7 +35,7 @@ func resolveSPA(role string) fs.FS {
 	return spa.FS()
 }
 
-// webuiStoreDirName is the subdirectory of loop-data/ that holds Web UI
+// webuiStoreDirName is the subdirectory of repo-data/ that holds Web UI
 // state: approved users, pending registrations, sessions, and in-flight
 // challenge data.
 const webuiStoreDirName = "webui"
@@ -43,7 +43,7 @@ const webuiStoreDirName = "webui"
 // newServeCmd implements: agentloop serve [flags]
 //
 // The server is read-only: it never moves labels, never spawns agents. It
-// reflects the state recorded in the config DB and loop-data/ so the
+// reflects the state recorded in the config DB and repo-data/ so the
 // operator can see what the scheduler is doing.
 func newServeCmd() *cobra.Command {
 	var (
@@ -124,7 +124,7 @@ func newServeCmd() *cobra.Command {
 			return runWebUI(cmd.Context(), ln, s)
 		},
 	}
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "TCP address to listen on")
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")

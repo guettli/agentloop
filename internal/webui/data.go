@@ -1,7 +1,7 @@
 // Package webui serves the AgentLoop Web UI.
 //
 // The UI is read-only with respect to agentloop state: it reads the v2 config
-// DB (issue #661) for the repo set and loop-data/ (runtime meta directories)
+// DB (issue #661) for the repo set and repo-data/ (runtime meta directories)
 // for tick state, but never moves labels or touches the issue tracker.
 // Login uses WebAuthn (passkeys); a freshly registered passkey must be
 // approved via the agentloop CLI before it can log in.
@@ -716,9 +716,9 @@ func NewData(store *configdb.Store, dataDir string) *Data {
 }
 
 // EnsureIssueStub records that the webhook layer saw the issue exist, so a
-// freshly-opened ticket shows up in the loop view immediately — even when the
+// freshly-opened ticket shows up in the repo view immediately — even when the
 // forge API is rate-limited and the regular ListIssuesByLabel discovery path
-// cannot run this tick (#552). Writes loop-data/<loop>/issues/NNNN.meta/stub.json
+// cannot run this tick (#552). Writes repo-data/<repo>/issues/NNNN.meta/stub.json
 // if not already present and is a no-op once any tick has adopted the issue
 // (the meta dir already has an agent.lock, runs or prompt key). Stubs are
 // only ever written for issues whose label set overlaps one of the loop's

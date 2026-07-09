@@ -41,10 +41,10 @@ deployment model.
 ## Where to go next
 
 - **[Concepts](/docs/concepts)** — the components (agentloop, forge, acpx,
-  the agent), what a *loop* and a *prompt* are, and the on-disk layout.
+  the agent), what a *repo* and a *prompt* are, and the on-disk layout.
 - **[Label state machine](/docs/label-state-machine)** — how an issue moves
   through `loop/*` labels, and the built-in `plan` / `code` workflow.
-- **[Running](/docs/running)** — build, scaffold a loop, authenticate, and
+- **[Running](/docs/running)** — build, scaffold a repo, authenticate, and
   wire webhooks.
 - **[Features](/docs/features)** — CI gate, auto-merge, stacked PRs, crash
   recovery, rate limits, and how to inspect live state.

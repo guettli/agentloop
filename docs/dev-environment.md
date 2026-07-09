@@ -8,7 +8,7 @@ tests, project-specific linters — must be present in that Pod.
 Baking every toolchain into the shared agentloop image does not scale
 across a fleet where each repo has its own stack. Instead, each repo
 declares its own build environment through one of three mechanisms
-below and the loop picks it up on every run.
+below and agentloop picks it up on every run.
 
 This page is the **end-user spec**. Some mechanisms already ship; some
 are planned. Each section calls out its status.
@@ -17,14 +17,14 @@ are planned. Each section calls out its status.
 
 The default worker image (`ghcr.io/guettli/agentloop:latest`) ships
 `agentloop`, `acpx` and the agent CLIs (Claude/Codex/Gemini) — enough
-for the loop to execute at all, but not enough for the agent to
+for agentloop to execute at all, but not enough for the agent to
 actually build, test or push the repo. When the agent shells out to
 `go build` and Go is missing, the run reports success (the agent
 "tried") but produces broken commits, or the agent works around the
 missing toolchain in ways that look correct on paper but fail in CI.
 
-Silently missing tools is one of the most expensive failure modes the
-loop has. The three mechanisms below let the repo make its own
+Silently missing tools is one of the most expensive failure modes
+agentloop has. The three mechanisms below let the repo make its own
 declaration, so the failure surfaces at Pod start rather than deep
 inside the agent run.
 
@@ -36,7 +36,7 @@ inside the agent run.
 | flake.nix      | Nix shops, hermetically pinned toolchains | first-run only  | planned |
 | setup script   | small repos, quick bootstrap            | every issue     | planned |
 
-Pick one — the loop does not chain fallbacks. `.devcontainer/` plus a
+Pick one — agentloop does not chain fallbacks. `.devcontainer/` plus a
 `flake.nix` in the same repo is fine (both files exist for their own
 reasons), but agentloop only follows whichever mechanism the loop
 config selects; the other is ignored.
@@ -44,13 +44,13 @@ config selects; the other is ignored.
 The default is "no mechanism": the worker runs
 `containers[0].image` from the Job template as-is. This is the right
 choice for a repo whose default worker image already carries the
-toolchain (a custom `workerImage` per loop, see
+toolchain (a custom `workerImage` per repo, see
 [Deployment](/docs/deployment)).
 
 ## Configuration
 
-Each loop's config (in the config DB, or authored as
-`loop/<name>/config.yaml` and imported with `agentloop config import`)
+Each repo's config (in the config DB, or authored as
+`repo/<name>/config.yaml` and imported with `agentloop config import`)
 selects the mechanism:
 
 ```yaml
@@ -65,8 +65,8 @@ is the source of truth for what actually validates today.
 
 ## Mechanism 1 — devcontainer (ships)
 
-Set `devcontainer: true` on the loop (via the Web UI, or in
-`loop/<name>/config.yaml` before `agentloop config import`). The
+Set `devcontainer: true` on the repo (via the Web UI, or in
+`repo/<name>/config.yaml` before `agentloop config import`). The
 dispatcher then swaps the worker container for [`coder/envbuilder`](https://github.com/coder/envbuilder),
 which reads `.devcontainer/devcontainer.json` from the fresh clone and
 builds an OCI image **inside the worker Pod** — daemonless, no
@@ -146,7 +146,7 @@ resolve to the exact same tools.
 ### Target UX
 
 ```yaml
-# loop/<name>/config.yaml (import format)
+# repo/<name>/config.yaml (import format)
 devEnvironment: flake   # selector name TBD; see current schema
 ```
 
@@ -195,7 +195,7 @@ Every process the agent forks (`go build`, `pytest`, `pre-commit`,
 **Status: not yet implemented.**
 
 The quickest bootstrap: the repo ships a shell script at a
-well-defined path and the loop runs it before invoking `acpx`.
+well-defined path and agentloop runs it before invoking `acpx`.
 
 ### Target UX
 
@@ -206,10 +206,10 @@ Repo layout:
   setup.sh                # executable, POSIX sh or bash
 ```
 
-Loop config (import format):
+Repo config (import format):
 
 ```yaml
-# loop/<name>/config.yaml
+# repo/<name>/config.yaml
 devEnvironment: script   # selector name TBD
 ```
 
@@ -220,7 +220,7 @@ clone, before invoking `acpx`. Contract:
 - **Env** — same as `acpx` (including `GITHUB_TOKEN` for private
   module fetches). Setup runs inside the same PodSpec, so it inherits
   `envFrom` on the template.
-- **Exit code** — non-zero fails the run loudly (the loop treats it
+- **Exit code** — non-zero fails the run loudly (agentloop treats it
   the same as a crash: escalates to `NeedSupervisor` after the retry
   budget rather than silently producing an empty `output.json`).
 - **Output** — stdout and stderr are captured into
@@ -265,7 +265,7 @@ go mod download
 
 ## Non-goals
 
-- **No autodetection.** The loop does not scan the repo for
+- **No autodetection.** agentloop does not scan the repo for
   `.devcontainer/`, `flake.nix` and `.agentloop/setup.sh` and pick
   one. The operator selects explicitly in the loop config — silence
   beats guessing (see AGENTS.md).

@@ -18,7 +18,7 @@ import (
 )
 
 // defaultConfigDBInCluster is the path used for --config-db when the process
-// runs inside a Kubernetes Pod. It sits next to the loop-data PVC mount so
+// runs inside a Kubernetes Pod. It sits next to the repo-data PVC mount so
 // operators reach the SQLite file with a single `kubectl exec sqlite3`.
 const defaultConfigDBInCluster = "/data/config.db"
 
@@ -29,7 +29,7 @@ const configDBFlagHelp = "/data/config.db in a Pod; $XDG_CONFIG_HOME/agentloop/c
 // newConfigCmd implements: agentloop config <import|list|show>
 //
 // The v2 "config in DB" surface (issue #661): the store built in #681 is
-// exposed here as a small CLI so operators can walk an existing loop/ tree
+// exposed here as a small CLI so operators can walk an existing repo/ tree
 // into the DB, list what is inside, and inspect one repo. Later steps will
 // wire the daemon and the Web UI to read from the same store.
 func newConfigCmd() *cobra.Command {
@@ -144,7 +144,7 @@ func newConfigShowCmd() *cobra.Command {
 }
 
 // resolveConfigDBPath returns the flag value verbatim if set, otherwise the
-// platform default: /data/config.db in a Kubernetes Pod (next to the loop-data
+// platform default: /data/config.db in a Kubernetes Pod (next to the repo-data
 // PVC), $XDG_CONFIG_HOME/agentloop/config.db otherwise.
 func resolveConfigDBPath(explicit string) (string, error) {
 	if explicit != "" {

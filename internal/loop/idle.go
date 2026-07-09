@@ -35,7 +35,7 @@ type idleState struct {
 
 // checkIdle emits the "pushme" warning when the loop has not launched any
 // agent within IdleAlertWindow. Disabled when the window is 0 or no notifier
-// is configured. State persists in loop-data/REPO-NAME/idle.json across ticks.
+// is configured. State persists in repo-data/REPO-NAME/idle.json across ticks.
 //
 // On a freshly-installed loop the state file is absent: the first tick seeds
 // LastStart so the operator does not get a false alarm immediately after

@@ -38,7 +38,7 @@ bare process did not:
   `container[0].command` with `agentloop run-issue …` and a few
   `AGENTLOOP_ISSUE_*` env vars; everything else (image, securityContext,
   envFrom, volumes, resources) is passed through verbatim.
-- **A shared `loop-data` PVC** mounted by both the leader Pod and every worker
+- **A shared `repo-data` PVC** mounted by both the leader Pod and every worker
   Pod. Use `ReadWriteMany` for `scheduler` or any multi-node cluster;
   `ReadWriteOnce` works only when the leader and all worker Pods are guaranteed
   to land on one node (e.g. single-node k3s).
@@ -50,9 +50,9 @@ bare process did not:
 | Container image | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
 | `ServiceAccount` + `Role` + `RoleBinding` | Let the process create worker Jobs, read their Pods/logs, read the job-template ConfigMap, and (for `scheduler`) hold the leader Lease. |
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
-| `loop-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
+| `repo-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
 | `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
-| The config DB (`/data/config.db`) | The v2 SQLite store on the same PVC that holds every repo's `config.yaml`, prompts and `acpx-config`. Populate it once with `agentloop config import <dir>`; subsequent edits go through the Web UI. See "Delivering the loop config" below. |
+| The config DB (`/data/config.db`) | The v2 SQLite store on the same PVC that holds every repo's `config.yaml`, prompts and `acpx-config`. Populate it once with `agentloop config import <dir>`; subsequent edits go through the Web UI. See "Delivering the repo config" below. |
 | `Deployment` | `agentloop daemon` (1 replica) or `agentloop scheduler` (2+ replicas with leader election). |
 
 ## Building the image
@@ -84,18 +84,18 @@ A ready-to-apply, end-to-end manifest lives at
 [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). It is the single
 source of truth for a working deployment and bundles everything from "What you
 need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, a
-`ReadWriteMany` `loop-data` PVC, the `agentloop-job-template` worker PodSpec
+`ReadWriteMany` `repo-data` PVC, the `agentloop-job-template` worker PodSpec
 `ConfigMap`, the `Deployment` and a `PodDisruptionBudget`.
 
 As shipped it runs `agentloop scheduler` with two replicas (one leader, one
 warm standby) and reads its repo set from `--config-db=/data/config.db` (the
-SQLite file that sits on the `loop-data` PVC). To use it, adjust:
+SQLite file that sits on the `repo-data` PVC). To use it, adjust:
 
 - the image reference (if you build your own),
 - the `storageClassName` on the PVC (pick an RWX-capable class),
 - the tokens in the `Secret`, and
 - populate the config DB with `agentloop config import <dir>` — see
-  "Delivering the loop config" below.
+  "Delivering the repo config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
@@ -112,32 +112,32 @@ UI — run `agentloop daemon` instead of `scheduler`. Starting from
   daemon does not do).
 
 Everything else — the RBAC, the `agentloop-job-template` ConfigMap, the
-`loop-data` PVC — is still required, because daemon dispatches worker Jobs
+`repo-data` PVC — is still required, because daemon dispatches worker Jobs
 exactly the way scheduler does. On a single-node cluster you can also relax the
 PVC to `ReadWriteOnce` (see "The deployment model").
 
-### Delivering the loop config
+### Delivering the repo config
 
 Since issue #687 the daemon reads its repo set from a SQLite config DB at
-`--config-db=/data/config.db` (on the same `loop-data` PVC). The v1 file
+`--config-db=/data/config.db` (on the same `repo-data` PVC). The v1 file
 loader and the `git-sync` sidecar are gone — every code path reads through
 the DB.
 
 Populate the DB once, then edit through the Web UI:
 
 ```bash
-# 1. Copy the loops/ tree onto the PVC (via any Pod that mounts it).
-kubectl -n agentloop cp ./loop <leader-pod>:/tmp/loop
+# 1. Copy the repo/ tree onto the PVC (via any Pod that mounts it).
+kubectl -n agentloop cp ./repo <leader-pod>:/tmp/repo
 
 # 2. Import it into the DB. Idempotent: re-running against the same tree
 #    replaces each repo's rows in place.
 kubectl -n agentloop exec <leader-pod> -- \
-  agentloop config import /tmp/loop --config-db /data/config.db
+  agentloop config import /tmp/repo --config-db /data/config.db
 ```
 
 Ongoing edits happen through the Web UI's `/repos` page or the
 `/api/v1/repos` endpoints. To back the DB up to a git-tracked tree, run
-`agentloop config export <dir>` — it reconstitutes the old `loops/*/`
+`agentloop config export <dir>` — it reconstitutes the old `repo/*/`
 layout (config.yaml, acpx-config, prompts/*.md) so you can commit the
 snapshot alongside your deployment repo.
 
@@ -149,7 +149,7 @@ lets a crashed run resume without losing context) and the agent CLI's login
 (`~/.claude/`, or the equivalent for other agents) are **lost when the Pod
 restarts** — fine for evaluation, **not** for production. For production,
 back `home` with its own `PersistentVolumeClaim` (or carve a `subPath` out of
-the `loop-data` PVC) so a crashed agent resumes from its real session and the
+the `repo-data` PVC) so a crashed agent resumes from its real session and the
 agent login survives rollouts. See "Agent authentication" below for the full
 model.
 
@@ -180,7 +180,7 @@ export KUBECONFIG=~/.kube/agentloop.yaml
 kubectl apply -f contrib/k8s/agentloop.yaml
 
 # 3a. Populate the config DB with `agentloop config import` (see
-#     "Delivering the loop config"). The Deployment CrashLoops with an
+#     "Delivering the repo config"). The Deployment CrashLoops with an
 #     empty DB until at least one repo lands.
 
 # 4. Watch the tick log.
@@ -203,7 +203,7 @@ leader Pod's logs (the same numbers are exposed on `/metrics` as
 
 Every per-issue agent run — under `daemon` or `scheduler` — is a `batch/v1.Job`
 ("worker Pod"). The leader dispatches the Job, the worker mounts the same
-`loop-data` volume the leader does and writes `run-XXXX/output.json` into it,
+`repo-data` volume the leader does and writes `run-XXXX/output.json` into it,
 and the leader's next tick reads the result. The Job is built from the
 `agentloop-job-template` ConfigMap: the dispatcher overlays
 `container[0].command` with `agentloop run-issue …` and injects a few
@@ -252,7 +252,7 @@ the same `Secret` via `envFrom`:
 * `AGENTLOOP_TOKEN_ENC_KEY` — in `agentloop-secrets`, referenced from the
   leader Deployment only (workers never touch it). A base64-encoded 32-byte
   AES-256 key that seals each Web UI user's personal forge token at rest on
-  the `loop-data` PVC (see the "Web UI" note in README.md). Generate one
+  the `repo-data` PVC (see the "Web UI" note in README.md). Generate one
   with `openssl rand -base64 32`. Leaving it unset disables the interactive
   UI's per-user actions; **rotating it invalidates every stored token** and
   users reconnect. Example:
@@ -269,7 +269,7 @@ the same `Secret` via `envFrom`:
     AGENTLOOP_TOKEN_ENC_KEY: "Wf3v...=="   # openssl rand -base64 32
   ```
 * Agent CLI credentials (Claude/Codex/Gemini config) — these live under
-  `$HOME` on the shared `loop-data` PVC, not in a `Secret`. The worker
+  `$HOME` on the shared `repo-data` PVC, not in a `Secret`. The worker
   PodSpec template mounts the same PVC and sets `HOME` to the same path the
   leader does, so the worker sees the same login the leader uses. See
   "Agent authentication" below for the full model — Claude in particular
@@ -297,7 +297,7 @@ Trade-offs vs the token path:
 | Setup for public repos   | Zero — the image works out of the box                     | Requires generating and uploading a key per repo                      |
 | Least-privilege scope    | Fine-grained PAT can be repo-scoped                       | Per-repo by construction (write access is a checkbox at upload)       |
 | Multi-repo support       | One token covers many repos                               | One key per repo — fleet with N repos needs N keys and N mounts       |
-| Rotation                 | `kubectl apply` the new Secret; the loop picks it up      | Generate new key, upload, remove old; no expiry to force cadence      |
+| Rotation                 | `kubectl apply` the new Secret; agentloop picks it up     | Generate new key, upload, remove old; no expiry to force cadence      |
 | Delivery                 | env var via `envFrom.secretRef`                           | file mount at `~/.ssh/id_ed25519` (mode 0400) + `known_hosts`         |
 | Host-key verification    | N/A (TLS w/ system CA bundle)                             | Preseed `known_hosts` from a ConfigMap                                |
 | Coupling to agentloop    | git push calls back into `agentloop git-credential`       | git shells out to `ssh` directly — agentloop is not in the auth path  |
@@ -352,7 +352,7 @@ clone/fetch/push flips to SSH.
 
    ```jsonc
    "volumes": [
-     { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
+     { "name": "data",          "persistentVolumeClaim": { "claimName": "repo-data" } },
      { "name": "home",          "emptyDir": {} },
      { "name": "agentloop-bin", "emptyDir": {} },
      { "name": "ssh-key",       "secret":    { "secretName": "agentloop-ssh", "defaultMode": 256 } },
@@ -360,7 +360,7 @@ clone/fetch/push flips to SSH.
    ]
    ```
 
-4. Rewrite `https://<host>/` to `git@<host>:` globally so every clone the loop
+4. Rewrite `https://<host>/` to `git@<host>:` globally so every clone agentloop
    makes routes through SSH regardless of the `repoURL` field in
    `config.yaml`. Do it once per Pod (e.g. an initContainer that appends to
    `$HOME/.gitconfig`, or bake the rewrite into a custom worker image):
@@ -380,7 +380,7 @@ uncomment it and drop the credential-helper section to switch a fleet over.
 
 The default worker image (`ghcr.io/guettli/agentloop:latest`) is public, so a
 plain `kubectl apply` works without registry credentials. A per-repo worker
-image — set via `workerImage:` in `loop/<name>/config.yaml` or by replacing
+image — set via `workerImage:` in `repo/<name>/config.yaml` or by replacing
 `containers[0].image` in the `agentloop-job-template` ConfigMap — is often
 private, in which case the kubelet returns `ImagePullBackOff` until a matching
 pull secret is reachable from the worker Pod.
@@ -451,7 +451,7 @@ attach points as commented-out fields; uncomment the one you want.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
-* **PVC backups.** Back up `loop-data/` as you would any stateful volume.
+* **PVC backups.** Back up `repo-data/` as you would any stateful volume.
 
 ### Guarding the worker environment
 
@@ -463,7 +463,7 @@ CLI tools agent prompts routinely reach for (`gh`, `rg`, `fd`, `grep`, `ls`,
 `find`, `pre-commit`, ...) are on `PATH`. When any of these break silently
 (e.g. a gitops `PATH` override that puts a mutable dir first and drops a
 symlink, or a custom `workerImage` that skips a package), the run does not
-fail loudly: it produces an empty `output.json` and the loop simply retries
+fail loudly: it produces an empty `output.json` and agentloop simply retries
 forever. See issues #604 / #705 and the original incident #597.
 
 `agentloop doctor` is the guard. It validates a fixed catalogue of assertions
@@ -476,7 +476,7 @@ gitops CI too.
 initContainer that runs after `inject-agentloop`. A broken environment then
 fails the Pod at `Init:Error` with the failing assertion in logs, instead of
 producing an empty run hours later. Adjust its `--agent` list to match the
-`agents:` (or `agent:`) field of your loop's `acpx-config`; pass an extra
+`agents:` (or `agent:`) field of your repo's `acpx-config`; pass an extra
 `--host` for each forge you push to; and — most importantly — pass
 `--shadow-root <dir>` for any mutable directory (e.g. a PVC subPath, a
 `/data/bin` you populate at boot) that your PATH puts ahead of the image's
@@ -565,7 +565,7 @@ docs for both.
 `agentloop serve` is a separate sub-command (README "Web UI"). To run it in
 the same cluster, add a second container to the Pod (or a second
 `Deployment`) that runs `agentloop serve --addr 0.0.0.0:8080` against the
-same `loop` and `loop-data` volumes, then put a `Service` and `Ingress` in
+same `repo` and `repo-data` volumes, then put a `Service` and `Ingress` in
 front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
@@ -596,27 +596,27 @@ to confuse:
 
 1. **`AGENTLOOP_WEBHOOK_SECRET`** (daemon env, from the `agentloop-secrets`
    Secret) — the **daemon-wide** secret. This is the one that normally matters.
-2. **`webhook_secret`** on a single loop (config DB `repo` column, or
-   `webhookSecret` / `webhookSecretEnv` in a `loop/*/config.yaml` before import)
-   — an **optional per-loop override**. It is empty for almost every loop, and
+2. **`webhook_secret`** on a single repo (config DB `repo` column, or
+   `webhookSecret` / `webhookSecretEnv` in a `repo/*/config.yaml` before import)
+   — an **optional per-repo override**. It is empty for almost every repo, and
    empty means "use the daemon-wide secret", **not** "webhooks off".
 
-On startup the daemon resolves, per loop:
+On startup the daemon resolves, per repo:
 
 ```
-signing/verification secret := per-loop webhook_secret  (if set)
+signing/verification secret := per-repo webhook_secret  (if set)
                              := AGENTLOOP_WEBHOOK_SECRET  (daemon-wide fallback)
                              := <none> → deliveries are rejected 401 "no_secret"
 ```
 
 When the resolved secret is non-empty **and** a public base URL is known
 (`--webhook-base-url`, defaulting to the first `--origins` entry), the daemon
-**auto-installs** the hook on each repo at `<base>/webhooks/<loop>`, signed with
+**auto-installs** the hook on each repo at `<base>/webhooks/<repo>`, signed with
 that secret (`mirrors.go` `installWebhookOnce` → `tracker.EnsureWebhook`,
 idempotent). If `AGENTLOOP_WEBHOOK_SECRET` is unset the daemon logs
-`webhook auto-install disabled (deliveries will 401)` and every loop falls back
+`webhook auto-install disabled (deliveries will 401)` and every repo falls back
 to the tick alone. Auto-install needs the elevated `*_ADMIN_TOKEN` (issue #313);
-a bot without `admin:repo_hook` fails install and the loop stays tick-only.
+a bot without `admin:repo_hook` fails install and the repo stays tick-only.
 
 Full path in the reference deployment:
 
@@ -625,33 +625,33 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
   → Secret agentloop-secrets → Deployment envFrom
   → daemon os.Getenv → cfg.DefaultWebhookSecret
   → installWebhookOnce auto-installs the forge hook, signed with it
-  → handleWebhook verifies each delivery against it (per-loop override wins)
+  → handleWebhook verifies each delivery against it (per-repo override wins)
 ```
 
 ### Where configuration lives
 
 | Setting | Source of truth | Set via | Inspect with |
 | --- | --- | --- | --- |
-| repoURL, usernames, prompts, per-loop `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `loop/*/`) or the web UI | `agentloop config show <loop>` |
+| repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens, ClickHouse creds | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
-Configuration and credentials are deliberately separate stores: loop config
+Configuration and credentials are deliberately separate stores: repo config
 migrated into the config DB (issue #329 lineage), but secrets stay in the
 Kubernetes Secret. An empty `webhook_secret` in the DB tells you nothing about
 whether webhooks work — that is decided by the daemon-wide secret plus a
 successful auto-install.
 
-### Is a loop's webhook actually wired?
+### Is a repo's webhook actually wired?
 
 Do **not** read the config DB `webhook_secret` column to answer this — it is
-empty for healthy loops. Use, in order of reliability:
+empty for healthy repos. Use, in order of reliability:
 
-- `mirrorRegistry.webhookStatusFor(loop)` → `(ok, reason)` — the authoritative
+- `mirrorRegistry.webhookStatusFor(repo)` → `(ok, reason)` — the authoritative
   in-process wired state; `reason` explains a failure (`auto-install failed: …`,
   `AGENTLOOP_WEBHOOK_SECRET unset on the daemon`, `no webhook-base-url …`). It is
   what the UI should surface (issue #713).
-- Daemon logs: one `webhook installed for loop <name>: …` line per loop at
+- Daemon logs: one `webhook installed for repo <name>: …` line per repo at
   startup, or the `auto-install disabled` warning.
 - Metric `agentloop_webhook_received_total{loop,event}` on `/metrics` — proves
   deliveries are actually arriving. A flat series while the repo has activity is
@@ -709,7 +709,7 @@ actually using?".
 | Subject              | Credential                            | Where it lives                              |
 |---|---|---|
 | agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
-| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under `$HOME` on the `loop-data` PVC |
+| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under `$HOME` on the `repo-data` PVC |
 
 The rest of this section focuses on the **agent** half. For the forge half,
 see README "Running" (agentloop reuses the forge CLI's own resolution).
@@ -734,9 +734,9 @@ survive Pod restarts together.
 
 **This requires `$HOME` to be on persistent storage.** The example manifest
 above puts `home` on an `emptyDir` and is therefore evaluation-only — back
-`home` with its own PVC (or a `subPath` of `loop-data`) before relying on
+`home` with its own PVC (or a `subPath` of `repo-data`) before relying on
 the deployment. The production deployment maintained by this repo's authors
-mounts `$HOME=/data/home` directly from the `loop-data` PVC. In scheduler
+mounts `$HOME=/data/home` directly from the `repo-data` PVC. In scheduler
 mode the same path must be set on the worker PodSpec template so every
 worker Pod sees the same login (see "Auth handover" above).
 
@@ -832,16 +832,16 @@ envFrom:
 The dispatcher preserves the template's `env` and `envFrom` lists
 (`internal/k8s/dispatcher.go`), so no agentloop change is required. Pick
 the OpenRouter model slug via `promptArgs: [--model, <slug>]` in the
-loop's `acpx-config`. The slug family must match the route
+repo's `acpx-config`. The slug family must match the route
 (`anthropic/...` for the claude path, `openai/...` etc. for the codex
 path — the full catalogue lives at https://openrouter.ai/models). Model
 fidelity for tool use varies, so stick to first-party Anthropic and
-OpenAI slugs unless the loop is read-only. Set `account: openrouter` in
+OpenAI slugs unless the repo is read-only. Set `account: openrouter` in
 `acpx-config` so the per-comment footer makes the routing visible
 without grepping logs.
 
 The `home` PVC is still useful when the OpenRouter path coexists with a
-Claude Max login (e.g. one loop on each), but it is not required by the
+Claude Max login (e.g. one repo on each), but it is not required by the
 OpenRouter path on its own — the agent CLI reads the API key from env on
 every run and never writes credential state to disk.
 

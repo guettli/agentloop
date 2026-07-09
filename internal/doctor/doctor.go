@@ -5,7 +5,7 @@
 // container image and PodSpec: that the agent CLIs (acpx, claude, ...) are on
 // PATH; that git and the agentloop binary itself are launchable; that the
 // credential helper installed into every clone actually returns a token; that
-// HOME and the loop-data mount are writable. When any of these break silently
+// HOME and the repo-data mount are writable. When any of these break silently
 // — the way incident #597 broke, when a gitops PATH override put a mutable
 // /data/bin dir first and dropped the interpreter symlink the helper depends
 // on — an agent run does not fail loudly, it just quietly produces nothing.

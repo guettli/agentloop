@@ -50,7 +50,7 @@ type Config struct {
 	// "https://agentloop.example.com", "http://localhost:8080"). Required.
 	Origins []string
 
-	// Data exposes loop/loop-data read helpers.
+	// Data exposes repo/repo-data read helpers.
 	Data *Data
 
 	// Store persists users, sessions and transient ceremony data.

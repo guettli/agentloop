@@ -98,7 +98,7 @@ Then drive the read API as that token:
 TOKEN='agl_…'
 curl -sS https://agentloop.example.com/api/v1/dashboard \
   -H "Authorization: Bearer $TOKEN" | jq .
-curl -sS https://agentloop.example.com/api/v1/loops \
+curl -sS https://agentloop.example.com/api/v1/repos \
   -H "Authorization: Bearer $TOKEN" | jq .
 ```
 

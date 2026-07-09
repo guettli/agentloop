@@ -36,7 +36,7 @@ func liveSelf(t *testing.T) lock.Info {
 }
 
 // seedConfigDB returns a config DB path prepopulated with the named repos.
-// Used by status_test to exercise printStatus without needing a real loop/
+// Used by status_test to exercise printStatus without needing a real repo/
 // tree on disk.
 func seedConfigDB(t *testing.T, names ...string) string {
 	t.Helper()
@@ -98,7 +98,7 @@ func statusValidPrompt(name string) *config.Prompt {
 	}
 }
 
-func TestPrintStatusNoLoops(t *testing.T) {
+func TestPrintStatusNoRepos(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "config.db")
 	// Open once so migrations run and the file exists, but leave zero rows.
 	s, err := configdb.Open(dbPath)
@@ -117,7 +117,7 @@ func TestPrintStatusNoLoops(t *testing.T) {
 	}
 }
 
-func TestPrintStatusEmptyLoop(t *testing.T) {
+func TestPrintStatusEmptyRepo(t *testing.T) {
 	dbPath := seedConfigDB(t, "demo")
 	dataDir := t.TempDir()
 
@@ -126,7 +126,7 @@ func TestPrintStatusEmptyLoop(t *testing.T) {
 		t.Fatalf("printStatus: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Global lock: free", "Loop: demo", "(no runtime data yet)"} {
+	for _, want := range []string{"Global lock: free", "Repo: demo", "(no runtime data yet)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in output:\n%s", want, out)
 		}
@@ -177,7 +177,7 @@ func TestPrintStatusLiveLockAndRun(t *testing.T) {
 	}
 	got := buf.String()
 	wants := []string{
-		"Loop: demo",
+		"Repo: demo",
 		"Issue #42",
 		fmt.Sprintf("Lock: live (PID %d", info.PID),
 		"Prompt: plan",
@@ -248,9 +248,9 @@ func TestPrintStatusReportsGlobalLock(t *testing.T) {
 	}
 }
 
-// TestPrintStatusReportsCooldown surfaces the loop-wide Anthropic-quota wait
+// TestPrintStatusReportsCooldown surfaces the repo-wide Anthropic-quota wait
 // finishOne writes (issue #126). When the file is present and in the future,
-// it must show up in the loop's section so operators can see why a loop is
+// it must show up in the repo's section so operators can see why a repo is
 // quiet.
 func TestPrintStatusReportsCooldown(t *testing.T) {
 	dbPath := seedConfigDB(t, "demo")
