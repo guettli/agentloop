@@ -146,12 +146,12 @@ func BuildSchema() map[string]any {
 			},
 			"workerImage": map[string]any{
 				"type":        "string",
-				"description": "Container image for the per-issue worker Pod under the Kubernetes JobDispatcher. Empty means use the cluster-wide template image. When devcontainer is true, this becomes the envbuilder fallback image. Ignored outside Kubernetes.",
+				"description": "Container image for the per-issue worker. Empty means use the cluster-wide default image. When devcontainer is true, this becomes the envbuilder fallback image. Ignored by dispatchers that do not use per-worker container images.",
 				"examples":    []string{"ghcr.io/guettli/agentloop-dev:latest"},
 			},
 			"devcontainer": map[string]any{
 				"type":        "boolean",
-				"description": "Build the per-issue worker Pod from the repo's .devcontainer/devcontainer.json via coder/envbuilder instead of running workerImage directly. Kubernetes only. Defaults to false.",
+				"description": "Build the per-issue worker from the repo's .devcontainer/devcontainer.json via coder/envbuilder instead of running workerImage directly. Only honored by dispatchers that build worker images. Defaults to false.",
 				"default":     false,
 			},
 		},

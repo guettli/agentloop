@@ -101,10 +101,9 @@
       {#if emptyRun}
         <p class="muted" style="margin-top:0.5rem">
           This run produced no parseable output. See the reason above, the captured
-          stderr, the worker Pod log and the Pod events below to distinguish an
-          infrastructure abort (e.g. ImagePullBackOff, FailedMount, OOMKilled) from a
-          mid-flight timeout or a leader-side setup failure — no <code>kubectl</code>
-          required.
+          stderr, the worker log and the worker events below to distinguish an
+          infrastructure abort (image pull failure, mount failure, OOM) from a
+          mid-flight timeout or a leader-side setup failure.
         </p>
       {/if}
     </div>
@@ -144,12 +143,12 @@
 
   {#if r.podLogTail}
     <div class="card" style="margin-top:1rem">
-      <h3>Worker Pod log</h3>
+      <h3>Worker log</h3>
       <p class="muted" style="margin-top:0">
         {#if r.podLogTruncated}
-          Showing the last chunk of the worker container's log.
+          Showing the last chunk of the worker's log.
         {:else}
-          Worker container's stdout+stderr, captured via the Kubernetes pod-log endpoint.
+          Worker's stdout+stderr, captured by the dispatcher.
         {/if}
       </p>
       <pre class="pre">{r.podLogTail}</pre>
@@ -158,12 +157,12 @@
 
   {#if r.podEventsTail}
     <div class="card" style="margin-top:1rem">
-      <h3>Pod events</h3>
+      <h3>Worker events</h3>
       <p class="muted" style="margin-top:0">
         {#if r.podEventsTruncated}
-          Showing the last chunk of Pod and Job events.
+          Showing the last chunk of worker events.
         {:else}
-          Kubernetes Pod and Job events recovered from the API server.
+          Infrastructure events recovered alongside the worker log.
         {/if}
       </p>
       <pre class="pre">{r.podEventsTail}</pre>

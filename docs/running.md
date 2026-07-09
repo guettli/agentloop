@@ -44,34 +44,23 @@ AgentLoop authenticates to the forge the same way [`forge`][forge] does:
 a domain-specific env var (`GITHUB_TOKEN`, `GITLAB_TOKEN`, …), a
 `FORGE_TOKEN` fallback, or `~/.config/forge/config`. Coding prompts
 additionally need push scope. The agent CLI signs in with its own
-credentials, stored under `$HOME` (on the shared PVC in Kubernetes so
-they survive Pod restarts).
+credentials, stored under `$HOME` on shared storage so they survive
+restarts.
 
 Git clone/fetch/push authenticates through the same token by default (a
 per-clone `credential.helper` that calls back into `agentloop
 git-credential`). Operators of private-repo fleets who prefer keeping
 the agentloop binary out of the git auth path can switch git to an SSH
-deploy key instead — see [Deployment](/docs/deployment) "SSH deploy-key
-alternative (issue #603)". The forge API token is still required either
-way.
+deploy key instead. The forge API token is still required either way.
 
 [forge]: https://github.com/git-pkgs/forge
-
-## On Kubernetes
-
-AgentLoop is Kubernetes-only: `daemon` and `scheduler` refuse to start
-outside a Pod. See [Deployment](/docs/deployment) for image, RBAC, the
-worker Job template, the shared `repo-data` PVC, and how to authenticate
-the agent CLI.
 
 ## Webhooks
 
 The long-running modes tick on their configured interval **and** on
 forge webhooks — a labelled issue picks an agent within seconds. The
 daemon signs and verifies deliveries with the `AGENTLOOP_WEBHOOK_SECRET`
-env var (set on the Deployment via `agentloop-secrets`); an optional
-per-repo `webhook_secret` in the config DB overrides it for a single
-repo. On providers without auto-install, run `agentloop webhook info
-<repo> --base-url https://your.host` to print the URL, secret and
-events to register in the forge UI. See [Deployment](/docs/deployment)
-"The webhook secret, end to end" for the full resolution order.
+env var; an optional per-repo `webhook_secret` in the config DB
+overrides it for a single repo. On providers without auto-install, run
+`agentloop webhook info <repo> --base-url https://your.host` to print
+the URL, secret and events to register in the forge UI.

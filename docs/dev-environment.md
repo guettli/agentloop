@@ -1,9 +1,9 @@
 # Dev environment
 
-Every per-issue worker Pod runs the agent CLI against a fresh clone of
+Every per-issue worker runs the agent CLI against a fresh clone of
 the target repo. Anything the agent needs on `PATH` — Go, Node, Python,
 Ruby, a private-registry `pnpm` install, `pre-commit`, `docker` for
-tests, project-specific linters — must be present in that Pod.
+tests, project-specific linters — must be present on that worker.
 
 Baking every toolchain into the shared agentloop image does not scale
 across a fleet where each repo has its own stack. Instead, each repo
@@ -25,7 +25,7 @@ missing toolchain in ways that look correct on paper but fail in CI.
 
 Silently missing tools is one of the most expensive failure modes
 agentloop has. The three mechanisms below let the repo make its own
-declaration, so the failure surfaces at Pod start rather than deep
+declaration, so the failure surfaces at worker start rather than deep
 inside the agent run.
 
 ## Choosing a mechanism
@@ -41,11 +41,10 @@ Pick one — agentloop does not chain fallbacks. `.devcontainer/` plus a
 reasons), but agentloop only follows whichever mechanism the loop
 config selects; the other is ignored.
 
-The default is "no mechanism": the worker runs
-`containers[0].image` from the Job template as-is. This is the right
-choice for a repo whose default worker image already carries the
-toolchain (a custom `workerImage` per repo, see
-[Deployment](/docs/deployment)).
+The default is "no mechanism": the worker runs the cluster-wide
+default image as-is. This is the right choice for a repo whose default
+worker image already carries the toolchain (override with a custom
+`workerImage` on the repo).
 
 ## Configuration
 
@@ -67,16 +66,15 @@ is the source of truth for what actually validates today.
 
 Set `devcontainer: true` on the repo (via the Web UI, or in
 `repo/<name>/config.yaml` before `agentloop config import`). The
-dispatcher then swaps the worker container for [`coder/envbuilder`](https://github.com/coder/envbuilder),
+dispatcher then swaps the worker for [`coder/envbuilder`](https://github.com/coder/envbuilder),
 which reads `.devcontainer/devcontainer.json` from the fresh clone and
-builds an OCI image **inside the worker Pod** — daemonless, no
+builds an OCI image **inside the worker** — daemonless, no
 `docker.sock` mount, no external registry writes. The agent CLI then
 runs inside that just-built image.
 
-The Kubernetes plumbing (envbuilder image reference, PodSpec overlay,
-`--worker-binary` injection) is documented in
-[Deployment](/docs/deployment) under "Worker image". This page covers
-only the repo-side story.
+This page covers only the repo-side story; the deployment-side plumbing
+that wires envbuilder into the worker sits in the repository, not in
+these UI-served docs.
 
 ### Making a repo agentloop-ready
 
@@ -109,25 +107,22 @@ The repo needs two things:
    for the full Feature reference.
 
 The `agentloop` binary itself is **not** installed by the Feature —
-agentloop injects it into every worker Pod from a shared volume via an
-init-container. Same devcontainer therefore works unchanged as a
-local IDE environment.
+agentloop injects it into every worker from a shared volume. Same
+devcontainer therefore works unchanged as a local IDE environment.
 
 ### Agent credentials
 
 Agent credentials (Claude auth, acpx sessions) live under `$HOME` on
-the shared PVC, mounted onto the built devcontainer at runtime. The
+shared storage, mounted onto the built devcontainer at runtime. The
 devcontainer image itself is stateless — rebuilding it does not lose
-the login. See "Agent authentication" in
-[Deployment](/docs/deployment) for the full model.
+the login.
 
 ### Failure modes
 
-- **Build timeout** — envbuilder's build eats into the agent's
-  `activeDeadlineSeconds`; the dispatcher already adds a build margin
-  on top of the prompt's `timeout` (see `internal/k8s/dispatcher.go`),
-  but a very slow first build on a fresh cache can still trip. Bump
-  the prompt's `timeout` if this hits repeatedly.
+- **Build timeout** — envbuilder's build eats into the agent's run
+  budget; the dispatcher already adds a build margin on top of the
+  prompt's `timeout`, but a very slow first build on a fresh cache can
+  still trip. Bump the prompt's `timeout` if this hits repeatedly.
 - **Missing agentloop Feature** — the build succeeds but `acpx` is
   missing on `PATH`, and the agent run fails immediately. Add the
   Feature (see above).
@@ -150,7 +145,7 @@ resolve to the exact same tools.
 devEnvironment: flake   # selector name TBD; see current schema
 ```
 
-The worker Pod would run:
+The worker would run:
 
 ```
 nix develop --command agentloop run-issue <flags>
@@ -187,8 +182,8 @@ Every process the agent forks (`go build`, `pytest`, `pre-commit`,
 - **Nix in the worker image.** The worker image needs a working Nix
   installation. Ship a separate `-nix` worker image tag, or expect the
   operator to point `workerImage:` at their own?
-- **Store persistence.** Reuse a `/nix` PVC across runs so the first
-  run pays the fetch cost and subsequent runs are instant.
+- **Store persistence.** Reuse a shared `/nix` cache across runs so the
+  first run pays the fetch cost and subsequent runs are instant.
 
 ## Mechanism 3 — Setup script (planned)
 
@@ -218,14 +213,14 @@ clone, before invoking `acpx`. Contract:
 
 - **CWD** — the fresh per-issue clone.
 - **Env** — same as `acpx` (including `GITHUB_TOKEN` for private
-  module fetches). Setup runs inside the same PodSpec, so it inherits
-  `envFrom` on the template.
+  module fetches). Setup runs inside the same worker environment, so
+  it inherits the same env variables.
 - **Exit code** — non-zero fails the run loudly (agentloop treats it
   the same as a crash: escalates to `NeedSupervisor` after the retry
   budget rather than silently producing an empty `output.json`).
 - **Output** — stdout and stderr are captured into
-  `run-XXXX/setup.log` on the shared PVC so the failure is
-  inspectable after the fact.
+  `run-XXXX/setup.log` on shared storage so the failure is inspectable
+  after the fact.
 
 ### Example
 
@@ -242,26 +237,25 @@ go mod download
 - **Path.** `.agentloop/setup.sh` (namespaced), `./setup.sh` at repo
   root (visible), or reuse the devcontainer convention of
   `.devcontainer/on-create.sh` / `scripts/setup.sh`?
-- **Cache.** Should the script's effect be cached across runs on the
-  same PVC (mount a subPath for `/opt/tools`), or run fresh every
-  issue for reproducibility?
+- **Cache.** Should the script's effect be cached across runs on a
+  shared tools volume, or run fresh every issue for reproducibility?
 
 ## Debugging
 
-- **Pod is stuck.** `kubectl -n agentloop describe pod <worker>`
-  distinguishes envbuilder build failures (init-container events)
-  from agent hangs (`Running` until deadline).
-- **Agent runs but the toolchain is wrong.** `kubectl exec -it
-  <worker> -- <tool> --version` while the Pod is alive. In scheduler
-  mode, worker Pods are short-lived — inspect via a fresh Pod that
-  mounts the same PVC.
-- **envbuilder logs.** The build log is on the worker Pod's stdout
-  until the agent takes over: `kubectl -n agentloop logs <worker> -f`.
+- **Worker is stuck.** The Web UI's per-run page surfaces the worker's
+  captured stderr, the worker log tail and the recent worker events
+  — enough to distinguish an envbuilder build failure from an agent
+  hang without needing shell access to the worker.
+- **Agent runs but the toolchain is wrong.** Inspect the run's
+  transcript and captured stderr on the run detail page. Missing
+  binaries usually surface there before the run fails.
+- **envbuilder logs.** The build log is captured to the worker log
+  sidecar alongside the agent's stdout+stderr and rendered inline on
+  the run detail page.
 - **`agentloop doctor`** validates a fixed catalogue of assertions
-  against the ambient environment at Pod startup (see "Guarding the
-  worker environment" in [Deployment](/docs/deployment)). It runs
-  once envbuilder is done, so it catches missing binaries in the
-  built environment too.
+  against the ambient environment at worker startup. It runs once
+  envbuilder is done, so it catches missing binaries in the built
+  environment too.
 
 ## Non-goals
 
@@ -272,6 +266,6 @@ go mod download
 - **No fallback chain.** Selecting `script` and shipping a broken
   script does not fall back to devcontainer. The failure is loud.
 - **No secrets in the setup contract.** The setup script inherits the
-  worker Pod's env (which includes the forge token). It does **not**
-  see agent credentials or the encryption key — those stay under
-  `$HOME` on the PVC and in `agentloop-secrets` respectively.
+  worker's env (which includes the forge token). It does **not** see
+  agent credentials or the encryption key — those stay under `$HOME`
+  on shared storage and in the operator's secret store respectively.
