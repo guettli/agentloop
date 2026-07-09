@@ -10,6 +10,7 @@ export type MeView = Schemas["MeView"];
 export type ForgeIdentityView = Schemas["ForgeIdentityView"];
 export type ForgeConnectRequest = Schemas["ForgeConnectRequest"];
 export type DashboardView = Schemas["DashboardView"];
+export type RecentIssueRow = Schemas["RecentIssueRow"];
 export type LoopView = Schemas["LoopView"];
 export type IssueView = Schemas["IssueView"];
 export type IssuesPage = Schemas["IssuesPage"];
