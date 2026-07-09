@@ -88,11 +88,11 @@ func TestSchemaIsValidJSON(t *testing.T) {
 	}
 }
 
-// TestExampleConfigCarriesSchemaHeader ensures the example loop ships the
+// TestExampleConfigCarriesSchemaHeader ensures the example repo ships the
 // yaml-language-server header so users copying it get editor autocomplete
 // out of the box.
 func TestExampleConfigCarriesSchemaHeader(t *testing.T) {
-	path := filepath.Join("..", "..", "example", "loop", "agentloop", "config.yaml")
+	path := filepath.Join("..", "..", "example", "repo", "agentloop", "config.yaml")
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)

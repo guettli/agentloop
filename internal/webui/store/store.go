@@ -1,6 +1,6 @@
 // Package store persists Web UI authentication state on disk.
 //
-// Layout under <dir> (typically loop-data/webui/):
+// Layout under <dir> (typically repo-data/webui/):
 //
 //	users/<username>.json     — approved user with WebAuthn credentials
 //	pending/<username>.json   — registration awaiting operator approval

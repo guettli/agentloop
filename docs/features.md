@@ -1,8 +1,8 @@
 # Features
 
 Configuration for each of these lives on the prompt front-matter or on
-the loop config — both stored in the config DB and editable via the
-Web UI, or authored as `loop/<name>/config.yaml` + `prompts/*.md` and
+the repo config — both stored in the config DB and editable via the
+Web UI, or authored as `repo/<name>/config.yaml` + `prompts/*.md` and
 loaded with `agentloop config import`. See
 [`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
 for the full field list of the import format, and
@@ -32,15 +32,15 @@ for the full field list of the import format, and
   issue for every failing GitHub Actions workflow.
 - **Supervisor notifications** and **idle / stuck alerts** — one-line
   messages via [shoutrrr](https://containrrr.dev/shoutrrr/) URLs on
-  every `NeedSupervisor` escalation, on an idle loop, or on an
+  every `NeedSupervisor` escalation, on an idle repo, or on an
   unexplained zero-starts tick.
 - **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
   `OPENAI_BASE_URL` on the worker Pod.
 
 ## Inspecting state
 
-- `agentloop status` — read-only snapshot of every loop, derived from
-  `loop-data/`. Works offline, only inside the leader Pod.
+- `agentloop status` — read-only snapshot of every repo, derived from
+  `repo-data/`. Works offline, only inside the leader Pod.
 - `agentloop cluster-status` — the laptop-side counterpart. Loads a
   kubeconfig, resolves the leader Pod, fetches the same numbers over
   the API server's pod-proxy.

@@ -18,7 +18,7 @@ import (
 // It manages the Web UI credential store on disk so the operator does not
 // need a running serve process to approve registrations.
 //
-// The --loop-data flag is declared on the parent as a persistent flag so
+// The --repo-data flag is declared on the parent as a persistent flag so
 // every child subcommand inherits it with a single declaration.
 func newPasskeyCmd() *cobra.Command {
 	var dataDir string
@@ -32,7 +32,7 @@ func newPasskeyCmd() *cobra.Command {
 			return fmt.Errorf("passkey: subcommand required (list|approve|reject|delete)")
 		},
 	}
-	cmd.PersistentFlags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.PersistentFlags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 
 	// passkeyStore resolves the credential store from the inherited flags.
 	// Each child re-reads them via the closure so a child's RunE sees the

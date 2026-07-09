@@ -25,12 +25,12 @@ import (
 // inspector with no other coupling to the loop runner.
 const metaSuffix = ".meta"
 
-// newStatusCmd implements: agentloop status [--config-db path] [--loop-data dir]
+// newStatusCmd implements: agentloop status [--config-db path] [--repo-data dir]
 func newStatusCmd() *cobra.Command {
 	var configDB, dataDir string
 	cmd := &cobra.Command{
 		Use:           "status",
-		Short:         "Report on-disk state of every loop (read-only)",
+		Short:         "Report on-disk state of every repo (read-only)",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -47,7 +47,7 @@ func newStatusCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database; default: "+configDBFlagHelp)
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	return cmd
 }
 
@@ -78,7 +78,7 @@ func printStatus(ctx context.Context, w io.Writer, dbPath, dataDir string, now t
 		return sw.err
 	}
 
-	// The global lock is a single file under loop-data/, not per-loop, so it is
+	// The global lock is a single file under repo-data/, not per-repo, so it is
 	// reported once at the top.
 	printGlobalLock(sw, filepath.Join(dataDir, globalLockFile))
 
@@ -86,19 +86,19 @@ func printStatus(ctx context.Context, w io.Writer, dbPath, dataDir string, now t
 		if i > 0 {
 			sw.printf("\n")
 		}
-		sw.printf("Loop: %s\n", repo.Name)
-		printLoopCooldown(sw, filepath.Join(dataDir, repo.Name, "cooldown.json"), now)
-		printLoopStatus(sw, filepath.Join(dataDir, repo.Name, "issues"), now)
+		sw.printf("Repo: %s\n", repo.Name)
+		printRepoCooldown(sw, filepath.Join(dataDir, repo.Name, "cooldown.json"), now)
+		printRepoStatus(sw, filepath.Join(dataDir, repo.Name, "issues"), now)
 	}
 	return sw.err
 }
 
-// printLoopCooldown surfaces the loop-wide Anthropic-quota wait set by
+// printRepoCooldown surfaces the repo-wide Anthropic-quota wait set by
 // finishOne when an agent run hit the rate limit (issue #126). The file is
 // absent in the common case and the line is then suppressed; a wait whose
 // reset time has already passed is reported as such so an operator can tell
 // "still pausing" from "ready to resume on the next tick".
-func printLoopCooldown(sw *statusWriter, path string, now time.Time) {
+func printRepoCooldown(sw *statusWriter, path string, now time.Time) {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return
@@ -159,9 +159,9 @@ func printGlobalLock(sw *statusWriter, path string) {
 	sw.printf("Global lock: %s (PID %d, match %q)\n\n", state, info.PID, info.Match)
 }
 
-// printLoopStatus lists every NNNN.meta directory under issuesDir and reports
+// printRepoStatus lists every NNNN.meta directory under issuesDir and reports
 // its lock, latest run and rate-limit state. Issues are sorted by number.
-func printLoopStatus(sw *statusWriter, issuesDir string, now time.Time) {
+func printRepoStatus(sw *statusWriter, issuesDir string, now time.Time) {
 	entries, err := os.ReadDir(issuesDir)
 	if err != nil {
 		if os.IsNotExist(err) {

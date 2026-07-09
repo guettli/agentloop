@@ -117,7 +117,7 @@ func newRunIssueCmd() *cobra.Command {
 			return agent.Run(cmd.Context(), spec)
 		},
 	}
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source for the --acpx-config fallback); default: "+configDBFlagHelp)
 	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: staged by the leader on the shared volume)")
 	cmd.Flags().IntVar(&issueNumber, "issue", 0, "issue number this worker is running")
