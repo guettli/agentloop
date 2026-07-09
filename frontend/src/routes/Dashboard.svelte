@@ -1,13 +1,25 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type DashboardView, type LoopView } from "../lib/api/client";
+  import {
+    api,
+    type DashboardView,
+    type LoopView,
+    type RecentIssueRow,
+  } from "../lib/api/client";
   import { on } from "../lib/sse";
   import { links, navigate } from "../lib/router";
+  import { statusOf } from "../lib/issueStatus";
+
+  // How many "last issues" rows are shown before the "…" affordance appears
+  // (issue #755). Older rows past this cap ride in the same payload but stay
+  // hidden until the user expands the strip.
+  const RECENT_COLLAPSED = 7;
 
   let dashboard = $state<DashboardView | null>(null);
   let loops = $state<LoopView[]>([]);
   let error = $state<string | null>(null);
   let loading = $state(true);
+  let recentExpanded = $state(false);
 
   async function load() {
     try {
@@ -42,11 +54,77 @@
     e.preventDefault();
     navigate(links.loopHealth(loop));
   }
+
+  const recentIssues = $derived<RecentIssueRow[]>(dashboard?.recentIssues ?? []);
+  const recentVisible = $derived(
+    recentExpanded ? recentIssues : recentIssues.slice(0, RECENT_COLLAPSED),
+  );
+  const recentHiddenCount = $derived(
+    Math.max(0, recentIssues.length - RECENT_COLLAPSED),
+  );
 </script>
 
 <h2>Dashboard</h2>
 {#if error}
   <p class="error">{error}</p>
+{/if}
+
+{#if recentIssues.length > 0}
+  <div class="card" style="margin-bottom:1rem">
+    <h3 style="margin-top:0">Last issues</h3>
+    <table class="recent">
+      <thead>
+        <tr>
+          <th>Repo</th>
+          <th>#</th>
+          <th>Issue</th>
+          <th>Status</th>
+          <th>Latest run</th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each recentVisible as r (r.loop + "#" + r.number)}
+          {@const st = statusOf(r)}
+          <tr
+            class="clickable"
+            onclick={() => navigate(links.issue(r.loop, r.number))}
+          >
+            <td>
+              <a
+                class="badge accent"
+                href={links.loop(r.loop)}
+                onclick={(e) => e.stopPropagation()}
+              >{r.loop}</a>
+            </td>
+            <td>{r.number}</td>
+            <td>
+              <a
+                class="title"
+                href={links.issue(r.loop, r.number)}
+                onclick={(e) => e.stopPropagation()}
+              >{r.title || r.prompt || `Issue #${r.number}`}</a>
+            </td>
+            <td>
+              <span class="badge {st.cls}" title={st.detail || ""}>{st.label}</span>
+            </td>
+            <td class="muted">{new Date(r.latestRunStart).toLocaleString()}</td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+    {#if recentHiddenCount > 0}
+      <div class="row" style="justify-content:center;margin-top:0.5rem">
+        <button
+          type="button"
+          class="expand"
+          onclick={() => (recentExpanded = !recentExpanded)}
+          aria-expanded={recentExpanded}
+        >
+          {recentExpanded ? "Show fewer" : `… show more (${recentHiddenCount})`}
+        </button>
+      </div>
+    {/if}
+  </div>
 {/if}
 
 {#if dashboard}
@@ -135,5 +213,41 @@
   .no-webhook-warning .reason {
     opacity: 0.75;
     font-style: italic;
+  }
+  .recent {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .recent th,
+  .recent td {
+    text-align: left;
+    padding: 0.35rem 0.5rem;
+    border-bottom: 1px solid var(--border, #e1e1e3);
+    vertical-align: middle;
+  }
+  .recent tr.clickable {
+    cursor: pointer;
+  }
+  .recent tr.clickable:hover {
+    background: var(--panel, #f6f6f7);
+  }
+  .recent .title {
+    color: inherit;
+    text-decoration: none;
+    font-weight: 600;
+  }
+  .recent .title:hover {
+    text-decoration: underline;
+  }
+  .expand {
+    background: none;
+    border: none;
+    color: #1f6feb;
+    cursor: pointer;
+    font: inherit;
+    padding: 0.25rem 0.5rem;
+  }
+  .expand:hover {
+    text-decoration: underline;
   }
 </style>

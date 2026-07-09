@@ -311,6 +311,49 @@ func TestPollerEmitsRunEventOnStateTransition(t *testing.T) {
 	}
 }
 
+// TestPollerDashboardCarriesRecentIssues proves the cross-loop "last issues"
+// strip (issue #755) rides on the existing `dashboard` SSE event: a fresh
+// run bumps the affected issue to the top of `recentIssues` on the next
+// tick, without any dedicated event type.
+func TestPollerDashboardCarriesRecentIssues(t *testing.T) {
+	s, _ := newTestServer(t)
+	sub := s.broker.Subscribe()
+	defer s.broker.Unsubscribe(sub)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+	// Establish baseline so the seeded run counts as a state change.
+	p.tick()
+	drainSubscriber(sub)
+
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 99, "plan", now)
+	p.tick()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Name != EventDashboard {
+				continue
+			}
+			var dv apiv1.DashboardView
+			if err := json.Unmarshal(ev.Data, &dv); err != nil {
+				t.Fatalf("decode dashboard event: %v", err)
+			}
+			if len(dv.RecentIssues) == 0 {
+				t.Fatalf("dashboard event carried no recentIssues: %+v", dv)
+			}
+			if dv.RecentIssues[0].Loop != "demo" || dv.RecentIssues[0].Number != 99 {
+				t.Errorf("RecentIssues[0] = %+v, want #99 in loop demo",
+					dv.RecentIssues[0])
+			}
+			return
+		case <-deadline:
+			t.Fatal("did not receive a dashboard event with recentIssues after seeding a fresh run")
+		}
+	}
+}
+
 // TestPollerSuppressesDuplicates proves that two ticks against the same
 // on-disk state emit at most one set of change events — the per-event change
 // detection is what stops the broker from spamming clients every tick.

@@ -53,6 +53,16 @@ const DefaultIssuePageSize = 50
 // of NNNN.meta directories.
 const MaxIssuePageSize = 200
 
+// MaxRecentIssues caps the cross-loop "last issues" strip surfaced on the
+// dashboard (issue #755). The SPA shows 7 rows collapsed and the rest behind
+// a "…" expand — capping at 30 keeps the dashboard payload bounded while
+// leaving room to see meaningful history without paging into per-loop views.
+const MaxRecentIssues = 30
+
+// DefaultRecentIssues is how many rows the dashboard shows collapsed. Also
+// used as the server-side default when a caller omits the limit parameter.
+const DefaultRecentIssues = 7
+
 // runFailureTailBytes caps how many trailing bytes of stderr the per-run
 // endpoint inlines into the response. A failed run posts its stderr to the
 // UI so operators can diagnose an infra failure without a raw-file download
@@ -1331,6 +1341,87 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		return a.Number > b.Number
 	})
 	return out, len(out), nil
+}
+
+// RecentIssueRow is one entry of the cross-loop "last issues" strip surfaced
+// on the dashboard (issue #755). It carries the small subset of IssueView the
+// strip renders (identity, status badge inputs, sort key) so the dashboard
+// payload stays bounded even on a deployment with many loops.
+type RecentIssueRow struct {
+	Loop           string
+	Number         int
+	Title          string
+	Prompt         string
+	IssueURL       string
+	LatestRunStart time.Time
+	WaitState      WaitState
+	Stub           bool
+
+	BlockedReason string
+	BlockedDetail string
+	BlockedUntil  time.Time
+}
+
+// RecentIssues returns the most recently active issues across every loop,
+// sorted by LatestRunStart desc with the issue number as the tiebreaker (same
+// ordering the loop view uses within one loop). Issues without a recorded
+// run are excluded — the strip is meant to show "what has moved lately", and
+// a never-run stub would otherwise pin to the top forever.
+//
+// limit is clamped to (0, MaxRecentIssues]; a non-positive value falls back
+// to DefaultRecentIssues. A loop whose issues cannot be read is skipped
+// silently so one broken loop does not blank the whole strip — the operator
+// still sees the other loops' activity.
+func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) {
+	if limit <= 0 {
+		limit = DefaultRecentIssues
+	}
+	if limit > MaxRecentIssues {
+		limit = MaxRecentIssues
+	}
+	loops, err := d.Loops()
+	if err != nil {
+		return nil, err
+	}
+	// Pre-size for a small number of rows per loop; the actual per-loop
+	// count varies wildly so this is just a hint, not a bound.
+	out := make([]RecentIssueRow, 0, len(loops)*4)
+	for _, lv := range loops {
+		issues, _, err := d.issues(lv.Name, now)
+		if err != nil {
+			continue
+		}
+		ciGates := d.ciGatesFor(lv.Name)
+		for _, iv := range issues {
+			if !iv.HasLatestRun {
+				continue
+			}
+			out = append(out, RecentIssueRow{
+				Loop:           lv.Name,
+				Number:         iv.Number,
+				Title:          iv.Title,
+				Prompt:         iv.Prompt,
+				IssueURL:       iv.IssueURL,
+				LatestRunStart: iv.LatestRunStart,
+				WaitState:      ClassifyWait(iv, ciGates[iv.Prompt]),
+				Stub:           iv.Stub,
+				BlockedReason:  iv.BlockedReason,
+				BlockedDetail:  iv.BlockedDetail,
+				BlockedUntil:   iv.BlockedUntil,
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if !a.LatestRunStart.Equal(b.LatestRunStart) {
+			return a.LatestRunStart.After(b.LatestRunStart)
+		}
+		return a.Number > b.Number
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // Issue returns the detailed view of one issue. Only the first

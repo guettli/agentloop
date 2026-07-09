@@ -1822,12 +1822,66 @@ export interface components {
         /**
          * @description Top-level payload for `GET /api/v1/dashboard`. `perLoop` is keyed by
          *     loop name; `total` is the aggregated view across every loop.
+         *     `recentIssues` is the cross-loop "last issues" strip surfaced at the
+         *     top of the dashboard (issue #755), sorted by activity time so an
+         *     operator sees what has moved lately without paging into individual
+         *     loops.
          */
         DashboardView: {
             perLoop: {
                 [key: string]: components["schemas"]["SummaryView"];
             };
             total: components["schemas"]["SummaryView"];
+            /**
+             * @description Most recently active issues across every loop, sorted by
+             *     `latestRunStart` descending with issue number as the
+             *     tiebreaker. Capped server-side at `MaxRecentIssues` (30). Only
+             *     issues with at least one recorded run appear — a never-run
+             *     stub would otherwise pin to the top forever.
+             */
+            recentIssues: components["schemas"]["RecentIssueRow"][];
+        };
+        /**
+         * @description One row of the cross-loop "last issues" strip on the dashboard
+         *     (issue #755). Carries the small subset of `IssueView` the row
+         *     renders (identity, status badge inputs, sort key) so the dashboard
+         *     payload stays bounded on deployments with many loops.
+         */
+        RecentIssueRow: {
+            /** @description Loop name (config key) the issue belongs to. */
+            loop: string;
+            /** Format: int32 */
+            number: number;
+            /**
+             * @description Issue title as mirrored from the forge, or empty when no mirror
+             *     is available (freshly-started daemon, `agentloop serve`).
+             */
+            title: string;
+            prompt: string;
+            issueURL: string;
+            /** Format: date-time */
+            latestRunStart: string;
+            /**
+             * @description Same `IssueView.waitState` bucket as the loop-view row, so the
+             *     badge on the strip and the badge on the loop view stay in
+             *     lockstep.
+             * @enum {string}
+             */
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed";
+            /**
+             * @description True when the row was first written by the webhook layer
+             *     before any tick adopted the issue. Same field as
+             *     `IssueView.stub`.
+             */
+            stub: boolean;
+            blockedReason: string;
+            blockedDetail: string;
+            /**
+             * Format: date-time
+             * @description Wall-clock time the per-issue block is expected to lift, when
+             *     known. Omitted when the block has no countdown.
+             */
+            blockedUntil?: string;
         };
         /**
          * @description Per-loop "Token Spent" overview (issue #525). `topIssues` answers

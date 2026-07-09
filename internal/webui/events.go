@@ -240,18 +240,29 @@ func (p *Poller) tickRateLimits(now time.Time) {
 }
 
 // tickDashboard rebuilds the DashboardView, emits a "dashboard" event when
-// the JSON encoding differs from the last snapshot.
+// the JSON encoding differs from the last snapshot. The "last issues" strip
+// (issue #755) piggy-backs on this event: any movement in the recent-issues
+// list — a new run starting, an issue's wait state flipping — makes the
+// diffed JSON differ, so the strip refreshes without a dedicated event.
 func (p *Poller) tickDashboard(now time.Time) {
 	perLoop, total, err := p.Data.Summaries(now)
 	if err != nil {
 		return
 	}
+	recent, err := p.Data.RecentIssues(now, MaxRecentIssues)
+	if err != nil {
+		return
+	}
 	dv := apiv1.DashboardView{
-		PerLoop: make(map[string]apiv1.SummaryView, len(perLoop)),
-		Total:   toAPISummaryView(total, now),
+		PerLoop:      make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:        toAPISummaryView(total, now),
+		RecentIssues: make([]apiv1.RecentIssueRow, 0, len(recent)),
 	}
 	for name, sv := range perLoop {
 		dv.PerLoop[name] = toAPISummaryView(sv, now)
+	}
+	for _, r := range recent {
+		dv.RecentIssues = append(dv.RecentIssues, toAPIRecentIssueRow(r))
 	}
 	b, err := json.Marshal(dv)
 	if err != nil {

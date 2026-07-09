@@ -1129,3 +1129,132 @@ func TestRunSurfacesPodDiagnostics(t *testing.T) {
 		t.Errorf("RunFile(worker-pod-events.txt) = (%q, %v), want (%q, nil)", b, err, events)
 	}
 }
+
+// TestRecentIssues drives the cross-loop "last issues" strip (issue #755).
+// It seeds two loops with staggered LatestRunStart times and asserts:
+//   - the returned rows are sorted by LatestRunStart desc (across loops),
+//     with the issue number as a tiebreaker;
+//   - the loop name is carried on every row so the SPA can link the row
+//     back to the correct issue;
+//   - issues without a recorded run are excluded — the strip is meant to
+//     show what has moved lately;
+//   - the limit clamps the returned length.
+func TestRecentIssues(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	writeMinimalLoop(t, loopDir, "alpha")
+	writeMinimalLoop(t, loopDir, "zeta")
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Interleave runs so the returned order can only be correct if the sort
+	// looks across loops — a naive per-loop concat would keep alpha's newer
+	// issue after zeta's fresher one.
+	writeIssue(t, dataDir, "alpha", 1, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-1 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	writeIssue(t, dataDir, "alpha", 2, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-5 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	writeIssue(t, dataDir, "zeta", 3, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-30 * time.Minute),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	writeIssue(t, dataDir, "zeta", 4, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-3 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	// A never-run issue that must be excluded so the strip surfaces only
+	// activity — a stub would otherwise pin to the top forever.
+	writeIssue(t, dataDir, "alpha", 5, issueFixture{prompt: "plan"})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+
+	rows, err := d.RecentIssues(now, 0)
+	if err != nil {
+		t.Fatalf("RecentIssues: %v", err)
+	}
+	// Zero → DefaultRecentIssues (7). Four ran-issue seeds fit under the
+	// default, so all four come back.
+	wantOrder := []struct {
+		loop   string
+		number int
+	}{
+		{"zeta", 3},  // -30m — freshest overall
+		{"alpha", 1}, // -1h
+		{"zeta", 4},  // -3h
+		{"alpha", 2}, // -5h
+	}
+	if len(rows) != len(wantOrder) {
+		t.Fatalf("len(rows) = %d, want %d — rows=%+v", len(rows), len(wantOrder), rows)
+	}
+	for i, w := range wantOrder {
+		if rows[i].Loop != w.loop || rows[i].Number != w.number {
+			t.Errorf("rows[%d] = (%q, %d), want (%q, %d)",
+				i, rows[i].Loop, rows[i].Number, w.loop, w.number)
+		}
+	}
+
+	// Every returned row must carry a non-zero LatestRunStart so the SPA
+	// can render a timestamp without guessing which field to fall back to.
+	for i, r := range rows {
+		if r.LatestRunStart.IsZero() {
+			t.Errorf("rows[%d].LatestRunStart is zero", i)
+		}
+	}
+
+	// A limit smaller than the ran-issue count must clamp; the freshest
+	// rows win.
+	rows2, err := d.RecentIssues(now, 2)
+	if err != nil {
+		t.Fatalf("RecentIssues(limit=2): %v", err)
+	}
+	if len(rows2) != 2 {
+		t.Fatalf("len(rows2) = %d, want 2", len(rows2))
+	}
+	if rows2[0].Loop != "zeta" || rows2[0].Number != 3 || rows2[1].Loop != "alpha" || rows2[1].Number != 1 {
+		t.Errorf("clamped rows = %+v; want zeta#3 then alpha#1", rows2)
+	}
+}
+
+// TestRecentIssues_TiebreakOnIssueNumber pins the tiebreak rule when two
+// issues share the exact same LatestRunStart: the higher issue number wins,
+// matching the loop-view sort order.
+func TestRecentIssues_TiebreakOnIssueNumber(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	writeMinimalLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	same := now.Add(-1 * time.Hour)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{
+		prompt:    "plan",
+		runStart:  same,
+		runOutput: stopReasonResult("end_turn"),
+	})
+	writeIssue(t, dataDir, "demo", 42, issueFixture{
+		prompt:    "plan",
+		runStart:  same,
+		runOutput: stopReasonResult("end_turn"),
+	})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	rows, err := d.RecentIssues(now, 0)
+	if err != nil {
+		t.Fatalf("RecentIssues: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len(rows) = %d, want 2", len(rows))
+	}
+	if rows[0].Number != 42 || rows[1].Number != 7 {
+		t.Errorf("tiebreak order = [%d, %d], want [42, 7]", rows[0].Number, rows[1].Number)
+	}
+}
