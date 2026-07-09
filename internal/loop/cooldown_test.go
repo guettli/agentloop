@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -229,6 +230,164 @@ func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
 	}
 	if !strings.Contains(c, "AgentLoop UI") {
 		t.Errorf("cooldown comment must name the AgentLoop UI: %q", c)
+	}
+}
+
+// TestAuthHoldParksLoop is the issue #733 regression test: a Claude 401 /
+// "needs reconnect" failure must park the loop in cooldown, return the
+// issue to its InputLabel and post a single "reauth needed" comment — not
+// escalate the issue to NeedSupervisor and burn a restart-budget slot the
+// way a genuine failure would.
+func TestAuthHoldParksLoop(t *testing.T) {
+	// Isolate HOME so a real developer-machine .credentials.json cannot
+	// accidentally auto-release the auth cooldown during the test.
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate. API Error: 401 Invalid authentication credentials"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Loop must be in cooldown, and the cooldown must carry the auth reason
+	// so eligibility can auto-release it on Web UI reconnect.
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason != cooldownReasonAuth {
+		t.Errorf("cooldown reason = %q, want %q", cd.Reason, cooldownReasonAuth)
+	}
+	if cd.Until.IsZero() {
+		t.Error("cooldown until must be set (backstop)")
+	}
+
+	// The issue must be back on its InputLabel, NOT on NeedSupervisor.
+	labels := labelsOf(f, 1)
+	if !contains(labels, "loop/plan") {
+		t.Errorf("issue must be returned to InputLabel, got %v", labels)
+	}
+	if contains(labels, SupervisorLabel) {
+		t.Errorf("issue must NOT carry %s on an auth failure, got %v", SupervisorLabel, labels)
+	}
+
+	// Exactly one comment on the originating issue, and it must name the
+	// re-auth condition rather than a rate limit.
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one park comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(strings.ToLower(c), "re-authentication") {
+		t.Errorf("park comment must name the re-auth condition: %q", c)
+	}
+}
+
+// TestAuthHoldDoesNotBurnRestartBudget verifies that a second auth failure
+// does not escalate: the restart budget stays untouched (finishOne short
+// circuits to handleAuthHold before maybeRestart can fire) and the loop
+// stays parked without adding NeedSupervisor.
+func TestAuthHoldDoesNotBurnRestartBudget(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"agent needs reconnect"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	count, err := readRestartCount(r.store(1))
+	if err != nil {
+		t.Fatalf("readRestartCount: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("restart counter = %d, want 0 — auth-hold must not burn per-issue restart budget", count)
+	}
+	if contains(labelsOf(f, 1), SupervisorLabel) {
+		t.Errorf("issue must NOT carry %s after an auth-only failure, got %v", SupervisorLabel, labelsOf(f, 1))
+	}
+}
+
+// TestAuthCooldownReleasedOnValidCredentials covers the resume-on-reconnect
+// path: once .credentials.json reports a token whose expiresAt is in the
+// future, getCooldown must return zero (loop free to dispatch) and the on-
+// disk cooldown must be cleared, so the next tick resumes without waiting
+// for the backstop to elapse (issue #733 acceptance criterion 2).
+func TestAuthCooldownReleasedOnValidCredentials(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+
+	tmp, err := os.MkdirTemp("", "agentloop-authcooldown-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	_ = os.Setenv("HOME", tmp)
+
+	f := newFake()
+	r := newRunner(t, f, "")
+
+	if err := r.setAuthCooldown(now().Add(30 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// With no credentials file yet, the cooldown is in effect.
+	until, err := r.getCooldown()
+	if err != nil {
+		t.Fatalf("getCooldown: %v", err)
+	}
+	if until.IsZero() {
+		t.Fatal("cooldown must be in effect when credentials are still bad")
+	}
+
+	// Simulate a successful Web UI reconnect: .credentials.json now reports
+	// a valid token whose expiresAt is well after now.
+	if err := os.MkdirAll(filepath.Join(tmp, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	future := now().Add(4 * time.Hour).UnixMilli()
+	creds := `{"claudeAiOauth":{"expiresAt":` + strconv.FormatInt(future, 10) + `}}`
+	if err := os.WriteFile(filepath.Join(tmp, ".claude", ".credentials.json"), []byte(creds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	until, err = r.getCooldown()
+	if err != nil {
+		t.Fatalf("getCooldown after refresh: %v", err)
+	}
+	if !until.IsZero() {
+		t.Errorf("cooldown must be cleared once credentials are valid, got %v", until)
+	}
+	if _, err := os.Stat(r.cooldownPath()); !os.IsNotExist(err) {
+		t.Errorf("cooldown file must be removed after auto-release, stat err = %v", err)
 	}
 }
 

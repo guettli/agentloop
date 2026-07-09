@@ -48,6 +48,7 @@ type Snapshot struct {
 	PRFeedbackRelaunched    int
 	CIWorkflowIssuesCreated int
 	RateLimited             int
+	AuthHold                int
 	Waiting                 int
 	Skipped                 int
 	IdleAlerted             int
@@ -95,6 +96,7 @@ var counters = []counterSpec{
 	{"agentloop_tick_pr_feedback_total", "Total number of agent sessions resumed to address new PR review feedback.", func(s Snapshot) int { return s.PRFeedbackRelaunched }},
 	{"agentloop_tick_ci_workflow_issues_created_total", "Total number of CI-failure tracking issues opened.", func(s Snapshot) int { return s.CIWorkflowIssuesCreated }},
 	{"agentloop_tick_rate_limited_total", "Total number of agent runs that hit the Anthropic quota and parked the loop in cooldown.", func(s Snapshot) int { return s.RateLimited }},
+	{"agentloop_tick_auth_hold_total", "Total number of agent runs that failed with a Claude re-auth error and parked the loop in cooldown until an operator reconnects (issue #733).", func(s Snapshot) int { return s.AuthHold }},
 	{"agentloop_tick_waiting_total", "Total number of input issues skipped because at least one dependency was still open.", func(s Snapshot) int { return s.Waiting }},
 	{"agentloop_tick_skipped_total", "Total number of input issues skipped because they failed an eligibility check (author not allowlisted, excluded label, cooldown, infra-retry backoff, live lock, or per-issue rate limit).", func(s Snapshot) int { return s.Skipped }},
 	{"agentloop_tick_idle_alerted_total", "Total number of pushme idle warnings emitted.", func(s Snapshot) int { return s.IdleAlerted }},

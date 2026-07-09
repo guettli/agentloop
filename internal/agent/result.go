@@ -264,17 +264,62 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // clean error with a substantive message (e.g. a tool error) would just hit
 // the same wall on retry and must escalate to a human. Rate-limit / quota
 // errors are matched separately (see RateLimitReset) and are not included here.
-var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|needs? reconnect|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b`)
+// Auth failures ("needs reconnect", 401) are matched by AuthError and must not
+// appear here: a retry against the same session cannot recover from a revoked
+// or expired subscription token — the whole fleet is blocked until an operator
+// re-authenticates, so it is a global pause rather than a per-run retry
+// (issue #733).
+var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b`)
 
 // TransientError reports whether msg looks like a transient infrastructure or
 // API error that is worth retrying (vs. a genuine failure that should escalate).
 // An empty message is not transient — callers classify a result-less stream
-// (a crash) separately via Result.Crashed.
+// (a crash) separately via Result.Crashed. Auth failures are not transient in
+// this sense (see AuthError).
 func TransientError(msg string) bool {
 	if msg == "" {
 		return false
 	}
 	return transientErrorRE.MatchString(msg)
+}
+
+// authErrorRE matches agent error messages that signal the Claude subscription
+// token has expired or been revoked. When the fleet-wide credential is bad
+// every in-flight run fails at the API boundary with a 401, so this is a
+// global operator-fixable condition rather than a per-issue failure — the
+// loop runner parks in cooldown (see setCooldown) and waits for a re-auth
+// instead of burning per-issue restart budgets and escalating to
+// NeedSupervisor (issue #733).
+//
+// Matched signatures:
+//   - "Failed to authenticate. API Error: 401 …" (the acpx wrapper's
+//     wrapper around a Claude 401 — the primary signature observed in
+//     production).
+//   - "401 Invalid authentication credentials" (raw upstream body).
+//   - "invalid api key|token|credentials" (older / bare-Claude error text).
+//   - "agent needs reconnect" (acpx's own signal that the session is
+//     unauthenticated).
+var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed|needs? reconnect`)
+
+// AuthError reports whether msg looks like a Claude re-auth failure. An empty
+// message is not an auth error — callers classify a result-less stream (a
+// crash) separately via Result.Crashed.
+func AuthError(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	return authErrorRE.MatchString(msg)
+}
+
+// IsAuthError reports whether the result represents a Claude auth failure.
+// It checks the classified errorKind first (newer acpx builds surface
+// "authentication_failed" explicitly) and falls back to a text match on
+// ErrorMessage for older builds where only the message text is populated.
+func IsAuthError(res Result) bool {
+	if strings.EqualFold(res.ErrorKind, "authentication_failed") {
+		return true
+	}
+	return AuthError(res.ErrorMessage)
 }
 
 // ReadResult reads and parses runDir/OutputFile.
@@ -314,4 +359,32 @@ func IsRateLimit(res Result) bool {
 	}
 	_, ok := RateLimitReset(res.ErrorMessage, time.Now())
 	return ok
+}
+
+// AuthCredentialsValid reports whether the Claude subscription OAuth token at
+// $HOME/.claude/.credentials.json exists and its expiresAt is strictly after
+// now. It never fails: a missing / unreadable / malformed credentials file is
+// simply "not valid". Used by the loop runner to auto-release an auth-hold
+// cooldown once an operator has re-authenticated via the Web UI reconnect
+// flow (issue #733).
+func AuthCredentialsValid(home string, now time.Time) bool {
+	if home == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".claude", ".credentials.json"))
+	if err != nil {
+		return false
+	}
+	var wrapper struct {
+		ClaudeAiOauth struct {
+			ExpiresAt int64 `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		return false
+	}
+	if wrapper.ClaudeAiOauth.ExpiresAt <= 0 {
+		return false
+	}
+	return time.UnixMilli(wrapper.ClaudeAiOauth.ExpiresAt).After(now)
 }

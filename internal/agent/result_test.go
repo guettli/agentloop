@@ -529,7 +529,6 @@ func TestParseResultSuccessWithUsage(t *testing.T) {
 func TestTransientError(t *testing.T) {
 	transient := []string{
 		"Internal error: API Error: Stream idle timeout - partial response received",
-		"agent needs reconnect",
 		"Overloaded",
 		"connection reset by peer",
 		"i/o timeout",
@@ -552,10 +551,72 @@ func TestTransientError(t *testing.T) {
 		"tool execution failed: file not found",
 		"the model refused to answer",
 		"invalid request: missing field",
+		// "agent needs reconnect" used to be treated as transient. It is
+		// now an auth-error signal (see AuthError / issue #733): a retry
+		// against the same session cannot recover from a revoked or
+		// expired subscription token, so the loop parks in cooldown
+		// rather than burning restart budgets.
+		"agent needs reconnect",
 	}
 	for _, msg := range genuine {
 		if TransientError(msg) {
 			t.Errorf("TransientError(%q) = true, want false", msg)
 		}
+	}
+}
+
+// TestAuthError covers the AuthError classifier (issue #733). Any of the
+// Claude re-auth signatures must trigger the fleet-wide park path in
+// finishOne, and no genuine agent failure or transient error may be
+// misclassified as an auth hold (that would silently pause the loop on
+// every run instead of escalating).
+func TestAuthError(t *testing.T) {
+	authFailures := []string{
+		"Failed to authenticate. API Error: 401 Invalid authentication credentials",
+		"Internal error: Failed to authenticate. API Error: 401",
+		"401 Invalid authentication credentials",
+		"invalid api key",
+		"invalid oauth token",
+		"invalid authentication credentials",
+		"authentication_failed",
+		"agent needs reconnect",
+		"needs reconnect",
+	}
+	for _, msg := range authFailures {
+		if !AuthError(msg) {
+			t.Errorf("AuthError(%q) = false, want true", msg)
+		}
+	}
+	nonAuth := []string{
+		"",
+		"boom",
+		"Internal error: You've hit your limit · resets 9am (UTC)",
+		"tool execution failed: file not found",
+		"the model refused to answer",
+		"invalid request: missing field",
+		"503 Service Unavailable",
+	}
+	for _, msg := range nonAuth {
+		if AuthError(msg) {
+			t.Errorf("AuthError(%q) = true, want false", msg)
+		}
+	}
+}
+
+// TestIsAuthError covers the Result-level auth classifier: the errorKind
+// signal ("authentication_failed") wins on newer acpx builds; older builds
+// only populate the message text so text-only detection must still fire.
+func TestIsAuthError(t *testing.T) {
+	if !IsAuthError(Result{ErrorKind: "authentication_failed"}) {
+		t.Error("IsAuthError should trigger on ErrorKind alone")
+	}
+	if !IsAuthError(Result{ErrorMessage: "Failed to authenticate. API Error: 401"}) {
+		t.Error("IsAuthError should trigger on message-only auth failures (older acpx)")
+	}
+	if IsAuthError(Result{ErrorMessage: "boom"}) {
+		t.Error("IsAuthError must not fire on unrelated failures")
+	}
+	if IsAuthError(Result{}) {
+		t.Error("IsAuthError must not fire on an empty result")
 	}
 }
