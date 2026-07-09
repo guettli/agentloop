@@ -1277,6 +1277,9 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	writeRunStats(runDir, res, res.Success, r.now())
 	if !res.Success {
+		if agent.IsAuthError(res) {
+			return r.handleAuthHold(ctx, p, issue, res)
+		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
 			if err := r.setCooldown(until); err != nil {
 				return err
@@ -1388,6 +1391,81 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	r.cleanup(issue.Number)
 	r.stats.finishedOK++
+	r.refreshAndSummarize(ctx, issue.Number)
+	return nil
+}
+
+// authHoldBackstop is the backstop duration used when parking a loop after
+// a Claude auth failure. It is not the primary release signal: the eligibility
+// check auto-clears the auth cooldown as soon as $HOME/.claude/.credentials.json
+// reports a valid token (typically within seconds of an operator finishing the
+// Web UI reconnect flow). The backstop only bounds the pause when nobody
+// reconnects — the loop then re-tries, fails the same way, and re-arms the
+// cooldown, so parked issues never advance without a healthy credential.
+const authHoldBackstop = 30 * time.Minute
+
+// handleAuthHold parks the loop on a Claude re-auth failure (issue #733): the
+// subscription token has expired or been revoked, so every in-flight run is
+// failing with a 401 at the API boundary. This is a fleet-wide, operator-fixable
+// condition — treating it as a per-issue failure would burn each issue's
+// restart budget and escalate multiple issues to NeedSupervisor, then require
+// an operator to clear each label by hand after reconnecting.
+//
+// The park mirrors the Anthropic quota (rate-limit) path with two important
+// differences: the cooldown is tagged with reason="auth" so the eligibility
+// check auto-releases it once the credentials file reports a valid token, and
+// exactly one supervisor notification is sent per auth-hold event (the
+// per-issue Notifier fanout is deliberately skipped for the parked issues so
+// N-in-flight-issues no longer means N notifications).
+func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue forges.Issue, res agent.Result) error {
+	until := r.now().Add(authHoldBackstop)
+	cd, err := r.readCooldown()
+	if err != nil {
+		return err
+	}
+	// If an auth cooldown is already in effect, keep its until timestamp so
+	// the idempotency key on the notification comment does not roll forward
+	// on every parked run (issue #733 acceptance: exactly one notification
+	// per re-auth event).
+	newHold := true
+	if cd.Reason == cooldownReasonAuth && !cd.Until.IsZero() && r.now().Before(cd.Until) {
+		until = cd.Until
+		newHold = false
+	}
+	if err := r.setAuthCooldown(until); err != nil {
+		return err
+	}
+	_ = lock.Release(r.lockPath(issue.Number))
+	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	r.cleanup(issue.Number)
+	errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
+	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
+	note := fmt.Sprintf(
+		"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
+			"via the AgentLoop UI. Will retry automatically once credentials are refreshed (backstop retry at %s). "+
+			"See [AgentLoop UI](%s) for details.",
+		errMsg, until.Format(time.RFC3339), uiLink)
+	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+		return err
+	}
+	// Mark the originating issue as already notified about this cooldown so
+	// the per-issue start() notification does not post a duplicate comment on
+	// subsequent ticks (issue #469 pattern, reused for the auth hold).
+	if err := r.store(issue.Number).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	if newHold && r.Notifier != nil {
+		title := fmt.Sprintf("[%s] Claude re-auth needed", r.Repo.Name)
+		body := fmt.Sprintf(
+			"Claude subscription authentication is failing on repo %s. Every in-flight run is being parked until an operator reconnects via the AgentLoop UI.\n\n%s",
+			r.Repo.Name, uiLink)
+		if err := r.Notifier.Notify(ctx, title, body); err != nil {
+			log.Printf("auth-hold notify: %s", notify.JoinForLog(err))
+		}
+	}
+	r.stats.authHold++
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }
@@ -4003,45 +4081,93 @@ func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (r *Runner) getCooldown() (time.Time, error) {
-	path := filepath.Join(filepath.Dir(r.IssuesDir), "cooldown.json")
-	data, err := os.ReadFile(path)
+// cooldownReasonAuth marks a cooldown created because the Claude subscription
+// token failed to authenticate (issue #733). The eligibility check auto-clears
+// this reason once the credentials file reports a valid token, so a Web UI
+// reconnect resumes parked loops without waiting for the timed backstop to
+// elapse.
+const cooldownReasonAuth = "auth"
+
+// cooldownFile is the on-disk shape of the loop's cooldown record.
+// Reason is optional: legacy files that only carry Until are rate-limit
+// cooldowns and stay effective until Until elapses.
+type cooldownFile struct {
+	Until  time.Time `json:"until"`
+	Reason string    `json:"reason,omitempty"`
+}
+
+func (r *Runner) cooldownPath() string {
+	return filepath.Join(filepath.Dir(r.IssuesDir), "cooldown.json")
+}
+
+func (r *Runner) readCooldown() (cooldownFile, error) {
+	data, err := os.ReadFile(r.cooldownPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return time.Time{}, nil
+		return cooldownFile{}, nil
 	}
+	if err != nil {
+		return cooldownFile{}, err
+	}
+	var cd cooldownFile
+	if err := json.Unmarshal(data, &cd); err != nil {
+		return cooldownFile{}, err
+	}
+	return cd, nil
+}
+
+// getCooldown returns the effective cooldown expiry, auto-clearing an
+// auth-reason cooldown once the Claude credentials file reports a valid
+// token. A zero value means the loop is free to dispatch.
+func (r *Runner) getCooldown() (time.Time, error) {
+	cd, err := r.readCooldown()
 	if err != nil {
 		return time.Time{}, err
 	}
-	var cd struct {
-		Until time.Time `json:"until"`
-	}
-	if err := json.Unmarshal(data, &cd); err != nil {
-		return time.Time{}, err
+	if cd.Reason == cooldownReasonAuth && agent.AuthCredentialsValid(os.Getenv("HOME"), r.now()) {
+		if err := r.clearCooldown(); err != nil {
+			return time.Time{}, err
+		}
+		return time.Time{}, nil
 	}
 	return cd.Until, nil
 }
 
 func (r *Runner) setCooldown(until time.Time) error {
-	path := filepath.Join(filepath.Dir(r.IssuesDir), "cooldown.json")
-	cd := struct {
-		Until time.Time `json:"until"`
-	}{
-		Until: until,
-	}
+	return r.writeCooldown(cooldownFile{Until: until})
+}
+
+// setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733). The
+// backstop until value covers the operator reconnect window; the effective
+// hold is released as soon as the credentials file reports a valid token
+// (see getCooldown), so an operator who reconnects promptly does not wait
+// for it.
+func (r *Runner) setAuthCooldown(until time.Time) error {
+	return r.writeCooldown(cooldownFile{Until: until, Reason: cooldownReasonAuth})
+}
+
+func (r *Runner) writeCooldown(cd cooldownFile) error {
 	data, err := json.Marshal(cd)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(r.cooldownPath(), data, 0o644)
+}
+
+func (r *Runner) clearCooldown() error {
+	err := os.Remove(r.cooldownPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // noteCooldownPause posts a comment on the issue explaining that the loop is
-// paused because the Anthropic API rate limit was hit and naming the time it
-// will resume. The persisted cooldown-until timestamp acts as the idempotency
-// key, so an issue blocked for many ticks during the same cooldown event
-// receives at most one comment; a fresh cooldown (different until-time) does
-// trigger a new comment. Callers are expected to have already verified that
-// the loop is in cooldown.
+// paused. It renders a rate-limit or auth-hold message depending on the
+// cooldown's persisted reason (see cooldownFile). The persisted
+// cooldown-until timestamp acts as the idempotency key, so an issue blocked
+// for many ticks during the same cooldown event receives at most one comment;
+// a fresh cooldown (different until-time) does trigger a new comment. Callers
+// are expected to have already verified that the loop is in cooldown.
 func (r *Runner) noteCooldownPause(ctx context.Context, n int, until time.Time) error {
 	st := r.store(n)
 	want := until.UTC().Format(time.RFC3339)
@@ -4052,9 +4178,22 @@ func (r *Runner) noteCooldownPause(ctx context.Context, n int, until time.Time) 
 	if strings.TrimSpace(have) == want {
 		return nil
 	}
-	note := fmt.Sprintf(
-		"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
-		until.Format(time.RFC3339))
+	cd, err := r.readCooldown()
+	if err != nil {
+		return err
+	}
+	var note string
+	switch cd.Reason {
+	case cooldownReasonAuth:
+		note = fmt.Sprintf(
+			"agentloop: this loop is paused because the Claude subscription needs re-authentication; "+
+				"an operator must reconnect via the AgentLoop UI. Will otherwise resume after %s.",
+			until.Format(time.RFC3339))
+	default:
+		note = fmt.Sprintf(
+			"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
+			until.Format(time.RFC3339))
+	}
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
