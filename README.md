@@ -45,8 +45,10 @@ agentloop init https://github.com/OWNER/REPO
 
 This scaffolds `repo/REPO/config.yaml`, `acpx-config` and an empty
 `prompts/` directory — the built-in `plan`/`code` prompts run out of the
-box. Add `loop/plan` to an issue and AgentLoop takes it from there. See
-[Running](docs/running.md) for the rest.
+box. Load it into the daemon's config DB with `agentloop config import
+repo/` (or add the repo through the Web UI, which writes into the same
+DB). Then add `loop/plan` to an issue and AgentLoop takes it from
+there. See [Running](docs/running.md) for the rest.
 
 AgentLoop is Kubernetes-only: `daemon` and `scheduler` refuse to start
 outside a Pod. See [Deployment](KUBERNETES.md) for the deployment model.

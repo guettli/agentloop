@@ -26,6 +26,18 @@ This writes `repo/REPO/config.yaml`, `acpx-config` and an empty
 box. A complete example is in
 [`example/repo/`](https://github.com/guettli/agentloop/tree/main/example/repo).
 
+The daemon reads its repo configuration from a SQLite database, not
+from the on-disk tree (issue #687). Load the scaffolded directory into
+that database with:
+
+```
+agentloop config import loop/
+```
+
+Alternatively, add the repo through the Web UI's "add repo" flow —
+which writes into the same database — and skip the on-disk scaffold
+entirely.
+
 ## Authentication
 
 AgentLoop authenticates to the forge the same way [`forge`][forge] does:
@@ -55,7 +67,11 @@ the agent CLI.
 ## Webhooks
 
 The long-running modes tick on their configured interval **and** on
-forge webhooks — a labelled issue picks an agent within seconds. Set
-`webhookSecret` (or `webhookSecretEnv`) in `config.yaml` and run
-`agentloop webhook info <repo> --base-url https://your.host` to print
-the URL, secret and events to register in the forge UI.
+forge webhooks — a labelled issue picks an agent within seconds. The
+daemon signs and verifies deliveries with the `AGENTLOOP_WEBHOOK_SECRET`
+env var (set on the Deployment via `agentloop-secrets`); an optional
+per-repo `webhook_secret` in the config DB overrides it for a single
+repo. On providers without auto-install, run `agentloop webhook info
+<repo> --base-url https://your.host` to print the URL, secret and
+events to register in the forge UI. See [Deployment](/docs/deployment)
+"The webhook secret, end to end" for the full resolution order.

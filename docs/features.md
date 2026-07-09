@@ -1,10 +1,12 @@
 # Features
 
 Configuration for each of these lives on the prompt front-matter or on
-`config.yaml` — see
+the repo config — both stored in the config DB and editable via the
+Web UI, or authored as `repo/<name>/config.yaml` + `prompts/*.md` and
+loaded with `agentloop config import`. See
 [`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
-for the full field list, and [Deployment](/docs/deployment) for anything
-cluster-side:
+for the full field list of the import format, and
+[Deployment](/docs/deployment) for anything cluster-side:
 
 - **CI gate** (`ciGateLabel`) — hold a successful code run until CI on
   its PR is green; resume the same acpx session to fix CI failures
@@ -43,4 +45,4 @@ cluster-side:
   kubeconfig, resolves the leader Pod, fetches the same numbers over
   the API server's pod-proxy.
 - `/metrics` — Prometheus text exposition on `daemon`/`serve`. Every
-  tick summary key is exposed as `agentloop_tick_*_total{repo}`.
+  tick summary key is exposed as `agentloop_tick_*_total{loop}`.

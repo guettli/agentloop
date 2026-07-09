@@ -38,8 +38,8 @@ inside the agent run.
 
 Pick one — agentloop does not chain fallbacks. `.devcontainer/` plus a
 `flake.nix` in the same repo is fine (both files exist for their own
-reasons), but agentloop only follows whichever mechanism `config.yaml`
-selects; the other is ignored.
+reasons), but agentloop only follows whichever mechanism the loop
+config selects; the other is ignored.
 
 The default is "no mechanism": the worker runs
 `containers[0].image` from the Job template as-is. This is the right
@@ -49,7 +49,9 @@ toolchain (a custom `workerImage` per repo, see
 
 ## Configuration
 
-Each repo's `repo/<name>/config.yaml` selects the mechanism:
+Each repo's config (in the config DB, or authored as
+`repo/<name>/config.yaml` and imported with `agentloop config import`)
+selects the mechanism:
 
 ```yaml
 devcontainer: true    # ships today — see Mechanism 1 below
@@ -63,8 +65,9 @@ is the source of truth for what actually validates today.
 
 ## Mechanism 1 — devcontainer (ships)
 
-Set `devcontainer: true` in `repo/<name>/config.yaml`. The dispatcher
-then swaps the worker container for [`coder/envbuilder`](https://github.com/coder/envbuilder),
+Set `devcontainer: true` on the repo (via the Web UI, or in
+`repo/<name>/config.yaml` before `agentloop config import`). The
+dispatcher then swaps the worker container for [`coder/envbuilder`](https://github.com/coder/envbuilder),
 which reads `.devcontainer/devcontainer.json` from the fresh clone and
 builds an OCI image **inside the worker Pod** — daemonless, no
 `docker.sock` mount, no external registry writes. The agent CLI then
@@ -143,7 +146,7 @@ resolve to the exact same tools.
 ### Target UX
 
 ```yaml
-# repo/<name>/config.yaml
+# repo/<name>/config.yaml (import format)
 devEnvironment: flake   # selector name TBD; see current schema
 ```
 
@@ -203,9 +206,10 @@ Repo layout:
   setup.sh                # executable, POSIX sh or bash
 ```
 
-`repo/<name>/config.yaml`:
+Repo config (import format):
 
 ```yaml
+# repo/<name>/config.yaml
 devEnvironment: script   # selector name TBD
 ```
 
@@ -263,7 +267,7 @@ go mod download
 
 - **No autodetection.** agentloop does not scan the repo for
   `.devcontainer/`, `flake.nix` and `.agentloop/setup.sh` and pick
-  one. The operator selects explicitly in `config.yaml` — silence
+  one. The operator selects explicitly in the loop config — silence
   beats guessing (see AGENTS.md).
 - **No fallback chain.** Selecting `script` and shipping a broken
   script does not fall back to devcontainer. The failure is loud.
