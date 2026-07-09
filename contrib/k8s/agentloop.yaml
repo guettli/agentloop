@@ -7,7 +7,7 @@
 #     idle and take over within ~LeaseDuration of a leader failure.
 #   * Dispatches per-issue agent runs to short-lived worker Pods (batch/v1.Job),
 #     so the agent's process tree is decoupled from the leader Pod's lifecycle.
-#   * Mounts a shared ReadWriteMany loop-data PVC into both the schedulers and
+#   * Mounts a shared ReadWriteMany repo-data PVC into both the schedulers and
 #     every worker Job (the agent writes run-XXXX/output.json into it, the
 #     leader reads it back). Adjust storageClassName for your cluster.
 #   * Reads the repo set from a SQLite config DB on the same PVC (issue #687).
@@ -124,7 +124,7 @@ stringData:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: loop-data
+  name: repo-data
   namespace: agentloop
 spec:
   accessModes: [ReadWriteMany]
@@ -253,7 +253,7 @@ data:
         }
       ],
       "volumes": [
-        { "name": "data",          "persistentVolumeClaim": { "claimName": "loop-data" } },
+        { "name": "data",          "persistentVolumeClaim": { "claimName": "repo-data" } },
         { "name": "home",          "emptyDir": {} },
         { "name": "agentloop-bin", "emptyDir": {} }
       ]
@@ -290,12 +290,12 @@ spec:
           image: ghcr.io/guettli/agentloop:latest
           command: ["agentloop", "scheduler"]
           # Reads the repo set from --config-db (the SQLite file sitting next
-          # to the loop-data PVC — see issue #687). Populate it with
+          # to the repo-data PVC — see issue #687). Populate it with
           # `agentloop config import <dir>` once, then subsequent edits go
           # through the Web UI (which shares the same DB).
           args:
             - --config-db=/data/config.db
-            - --loop-data=/data/agentloop
+            - --repo-data=/data/agentloop
             - --interval=5m
             - --lease-name=agentloop
             - --job-template=agentloop-job-template
@@ -320,7 +320,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: loop-data
+            claimName: repo-data
         - name: home
           emptyDir: {}
 ---

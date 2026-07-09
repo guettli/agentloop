@@ -48,7 +48,7 @@ type stuckState struct {
 // on a previous tick keeps the loop legitimately silent without re-asserting
 // the counter every tick.
 //
-// State persists in loop-data/REPO-NAME/stuck.json across ticks and across
+// State persists in repo-data/REPO-NAME/stuck.json across ticks and across
 // restarts, so a crash-loop (which the in-memory tick state would otherwise
 // hide) still alerts once the persisted FirstStuckAt timer crosses the
 // window.

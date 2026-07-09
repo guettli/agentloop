@@ -15,16 +15,16 @@ task install-acpx   # materializes node_modules/.bin/acpx
 `./run task …` wraps the same commands in `direnv exec` so `.env` is
 loaded and `node_modules/.bin` is on PATH.
 
-## Scaffold a new loop
+## Scaffold a new repo
 
 ```
 agentloop init https://github.com/OWNER/REPO
 ```
 
-This writes `loop/REPO/config.yaml`, `acpx-config` and an empty
+This writes `repo/REPO/config.yaml`, `acpx-config` and an empty
 `prompts/` directory — the built-in `plan`/`code` prompts run out of the
 box. A complete example is in
-[`example/loop/`](https://github.com/guettli/agentloop/tree/main/example/loop).
+[`example/repo/`](https://github.com/guettli/agentloop/tree/main/example/repo).
 
 ## Authentication
 
@@ -49,7 +49,7 @@ way.
 
 AgentLoop is Kubernetes-only: `daemon` and `scheduler` refuse to start
 outside a Pod. See [Deployment](/docs/deployment) for image, RBAC, the
-worker Job template, the shared `loop-data` PVC, and how to authenticate
+worker Job template, the shared `repo-data` PVC, and how to authenticate
 the agent CLI.
 
 ## Webhooks
@@ -57,5 +57,5 @@ the agent CLI.
 The long-running modes tick on their configured interval **and** on
 forge webhooks — a labelled issue picks an agent within seconds. Set
 `webhookSecret` (or `webhookSecretEnv`) in `config.yaml` and run
-`agentloop webhook info <loop> --base-url https://your.host` to print
+`agentloop webhook info <repo> --base-url https://your.host` to print
 the URL, secret and events to register in the forge UI.

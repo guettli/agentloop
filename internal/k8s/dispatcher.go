@@ -253,7 +253,7 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 // Adopt enumerates the live worker Jobs this dispatcher's loop owns and
 // returns the lock.Info handle for each one, keyed by issue number. The
 // loop runner calls it at the start of every tick so a freshly-elected
-// leader Pod that inherits the loop-data PVC (which holds per-issue
+// leader Pod that inherits the repo-data PVC (which holds per-issue
 // lockfiles, see KUBERNETES.md) can rewrite a missing or stale lockfile to
 // point at the live Job — without this, the existing finish() pass would
 // treat the Job as a dead lock and escalate the issue to NeedSupervisor

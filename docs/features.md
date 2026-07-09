@@ -30,17 +30,17 @@ cluster-side:
   issue for every failing GitHub Actions workflow.
 - **Supervisor notifications** and **idle / stuck alerts** — one-line
   messages via [shoutrrr](https://containrrr.dev/shoutrrr/) URLs on
-  every `NeedSupervisor` escalation, on an idle loop, or on an
+  every `NeedSupervisor` escalation, on an idle repo, or on an
   unexplained zero-starts tick.
 - **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
   `OPENAI_BASE_URL` on the worker Pod.
 
 ## Inspecting state
 
-- `agentloop status` — read-only snapshot of every loop, derived from
-  `loop-data/`. Works offline, only inside the leader Pod.
+- `agentloop status` — read-only snapshot of every repo, derived from
+  `repo-data/`. Works offline, only inside the leader Pod.
 - `agentloop cluster-status` — the laptop-side counterpart. Loads a
   kubeconfig, resolves the leader Pod, fetches the same numbers over
   the API server's pod-proxy.
 - `/metrics` — Prometheus text exposition on `daemon`/`serve`. Every
-  tick summary key is exposed as `agentloop_tick_*_total{loop}`.
+  tick summary key is exposed as `agentloop_tick_*_total{repo}`.

@@ -99,7 +99,7 @@ func newSchedulerCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
 	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
 	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")

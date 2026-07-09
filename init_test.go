@@ -9,24 +9,24 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 )
 
-func TestInitLoopScaffolds(t *testing.T) {
+func TestInitRepoScaffolds(t *testing.T) {
 	base := t.TempDir()
-	loopDir := filepath.Join(base, "loop")
-	dataDir := filepath.Join(base, "loop-data")
+	repoDir := filepath.Join(base, "repo")
+	dataDir := filepath.Join(base, "repo-data")
 
-	if err := initLoop(loopDir, dataDir, "https://github.com/guettli/agentloop"); err != nil {
-		t.Fatalf("initLoop: %v", err)
+	if err := initRepo(repoDir, dataDir, "https://github.com/guettli/agentloop"); err != nil {
+		t.Fatalf("initRepo: %v", err)
 	}
 
-	// loop-data created.
+	// repo-data created.
 	if fi, err := os.Stat(dataDir); err != nil || !fi.IsDir() {
-		t.Fatalf("loop-data not created: %v", err)
+		t.Fatalf("repo-data not created: %v", err)
 	}
 
 	// The scaffolded prompts/ directory is left empty: the default workflow
 	// lives in the binary, and the directory only exists as a hook for users
 	// who want to customize it.
-	promptsDir := filepath.Join(loopDir, "agentloop", "prompts")
+	promptsDir := filepath.Join(repoDir, "agentloop", "prompts")
 	entries, err := os.ReadDir(promptsDir)
 	if err != nil {
 		t.Fatalf("read prompts dir: %v", err)
@@ -36,7 +36,7 @@ func TestInitLoopScaffolds(t *testing.T) {
 	}
 
 	// The generated repo must load and validate via the built-in defaults.
-	loaded, err := config.LoadRepo(filepath.Join(loopDir, "agentloop"))
+	loaded, err := config.LoadRepo(filepath.Join(repoDir, "agentloop"))
 	if err != nil {
 		t.Fatalf("generated repo is invalid: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestInitLoopScaffolds(t *testing.T) {
 	}
 	// Scaffolded config.yaml carries the yaml-language-server schema
 	// header so editors offer autocomplete for any user who runs `init`.
-	scaffold, err := os.ReadFile(filepath.Join(loopDir, "agentloop", "config.yaml"))
+	scaffold, err := os.ReadFile(filepath.Join(repoDir, "agentloop", "config.yaml"))
 	if err != nil {
 		t.Fatalf("read scaffolded config.yaml: %v", err)
 	}
@@ -72,16 +72,16 @@ func TestInitLoopScaffolds(t *testing.T) {
 	}
 }
 
-func TestInitLoopRefusesExisting(t *testing.T) {
+func TestInitRepoRefusesExisting(t *testing.T) {
 	base := t.TempDir()
-	loopDir := filepath.Join(base, "loop")
-	dataDir := filepath.Join(base, "loop-data")
+	repoDir := filepath.Join(base, "repo")
+	dataDir := filepath.Join(base, "repo-data")
 	url := "https://github.com/guettli/agentloop"
 
-	if err := initLoop(loopDir, dataDir, url); err != nil {
+	if err := initRepo(repoDir, dataDir, url); err != nil {
 		t.Fatal(err)
 	}
-	if err := initLoop(loopDir, dataDir, url); err == nil {
+	if err := initRepo(repoDir, dataDir, url); err == nil {
 		t.Fatal("second init should refuse to overwrite")
 	}
 }

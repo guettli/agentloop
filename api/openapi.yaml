@@ -36,7 +36,11 @@ tags:
   - name: dashboard
     description: Aggregated view that powers the landing page.
   - name: loops
-    description: Configured loops and their issues.
+    description: |
+      Runtime views of configured repos and their issues. The URL path
+      preserves the historical `/loops/` prefix; the concept is a repo (one
+      repository's config + runtime state). See `repos` for the config-CRUD
+      surface on the same entity.
   - name: issues
     description: One issue's on-disk meta directory, including its runs.
   - name: runs

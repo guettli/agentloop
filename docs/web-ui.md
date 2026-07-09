@@ -1,7 +1,7 @@
 # Web UI
 
 `agentloop serve` (or `agentloop daemon`) ships a Svelte SPA embedded in
-the binary at `/`: a dashboard of loop health over SSE, per-issue
+the binary at `/`: a dashboard of repo health over SSE, per-issue
 transitions and feedback comments as buttons. Sign-in is a WebAuthn
 passkey approved out-of-band by the operator
 (`agentloop passkey approve <name>`). Each signed-in user connects

@@ -26,10 +26,10 @@ Full docs live at **<https://agentloop.thomas-guettler.de/docs>** and are
 authored as markdown under [`docs/`](docs/):
 
 - [Overview](docs/overview.md) — what AgentLoop is and the tick lifecycle.
-- [Concepts](docs/concepts.md) — components, loops, prompts, on-disk layout.
+- [Concepts](docs/concepts.md) — components, repos, prompts, on-disk layout.
 - [Label state machine](docs/label-state-machine.md) — `loop/*` states and
   the built-in `plan` / `code` workflow.
-- [Running](docs/running.md) — build, scaffold a loop, authenticate, webhooks.
+- [Running](docs/running.md) — build, scaffold a repo, authenticate, webhooks.
 - [Features](docs/features.md) — CI gate, auto-merge, stacked PRs, and more.
 - [Web UI](docs/web-ui.md) — the embedded dashboard.
 - [Dev environment](docs/dev-environment.md) — how the worker Pod
@@ -43,7 +43,7 @@ authored as markdown under [`docs/`](docs/):
 agentloop init https://github.com/OWNER/REPO
 ```
 
-This scaffolds `loop/REPO/config.yaml`, `acpx-config` and an empty
+This scaffolds `repo/REPO/config.yaml`, `acpx-config` and an empty
 `prompts/` directory — the built-in `plan`/`code` prompts run out of the
 box. Add `loop/plan` to an issue and AgentLoop takes it from there. See
 [Running](docs/running.md) for the rest.

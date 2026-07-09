@@ -3,7 +3,7 @@
 // agentloop is invoked as a long-lived process (`daemon` or `scheduler`
 // subcommands) running inside a Pod. Configuration lives in the config
 // database (SQLite; see internal/configdb and issue #661); runtime state
-// (clones and per-issue metadata) lives in loop-data/.
+// (clones and per-issue metadata) lives in repo-data/.
 package main
 
 import (
@@ -21,12 +21,12 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 )
 
-// dataDirFlagHelp is the trailing default-clause shown in --loop-data flag help.
+// dataDirFlagHelp is the trailing default-clause shown in --repo-data flag help.
 // Kept short so flag usage lines stay readable.
 const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/default"
 
 // globalLockFile is the basename of the historical single-tick lockfile
-// under loop-data/. The K8s deployment uses a Lease for cross-replica
+// under repo-data/. The K8s deployment uses a Lease for cross-replica
 // exclusion, so nothing in this binary creates the file any more — but
 // `agentloop status` still surfaces a stale one if it is present in the data
 // directory (e.g. left over from a previous local run).
@@ -140,9 +140,9 @@ func resolveDataDir(dataDir string) (string, error) {
 
 // defaultDataDir returns "$XDG_CACHE_HOME/agentloop/default" (falling back to
 // "$HOME/.cache/agentloop/default" when XDG_CACHE_HOME is unset). Previously
-// the name was derived from the loop dir's parent; with the v2 config-in-DB
-// cutover (issue #687) there is no loop dir any more, and operators pass
-// --loop-data explicitly in every Kubernetes deployment.
+// the name was derived from the repo dir's parent; with the v2 config-in-DB
+// cutover (issue #687) there is no repo dir any more, and operators pass
+// --repo-data explicitly in every Kubernetes deployment.
 func defaultDataDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

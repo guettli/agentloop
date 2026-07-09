@@ -12,9 +12,9 @@ import (
 	"github.com/guettli/agentloop/internal/loop"
 )
 
-// newInitCmd implements: agentloop init [--out dir] [--loop-data dir] <repo-url>
+// newInitCmd implements: agentloop init [--out dir] [--repo-data dir] <repo-url>
 //
-// Scaffolds a loops/<repo>/ directory on disk (config.yaml, acpx-config,
+// Scaffolds a repo/<repo>/ directory on disk (config.yaml, acpx-config,
 // prompts/) that an operator loads into the config DB via
 // `agentloop config import <dir>`. The daemon itself never reads --out at
 // runtime any more (issue #687: the config DB is the sole source of truth).
@@ -22,7 +22,7 @@ func newInitCmd() *cobra.Command {
 	var outDir, dataDir string
 	cmd := &cobra.Command{
 		Use:           "init <repo-url>",
-		Short:         "Scaffold a loop directory ready for `agentloop config import`",
+		Short:         "Scaffold a repo directory ready for `agentloop config import`",
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -31,11 +31,11 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return initLoop(outDir, resolvedData, args[0])
+			return initRepo(outDir, resolvedData, args[0])
 		},
 	}
-	cmd.Flags().StringVar(&outDir, "out", "loop", "directory to scaffold the loop into")
-	cmd.Flags().StringVar(&dataDir, "loop-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&outDir, "out", "repo", "directory to scaffold the repo into")
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
 	return cmd
 }
 
@@ -47,15 +47,15 @@ func runInit(args []string) error {
 	return cmd.Execute()
 }
 
-// initLoop scaffolds loopDir/<repo> (config.yaml, acpx-config, prompts/) and
-// creates dataDir. It refuses to overwrite an existing loop directory.
-func initLoop(loopDir, dataDir, repoURL string) error {
+// initRepo scaffolds repoDir/<repo> (config.yaml, acpx-config, prompts/) and
+// creates dataDir. It refuses to overwrite an existing repo directory.
+func initRepo(repoDir, dataDir, repoURL string) error {
 	_, owner, repo, err := forges.ParseRepoURL(repoURL)
 	if err != nil {
 		return fmt.Errorf("parse repo URL: %w", err)
 	}
 
-	dest := filepath.Join(loopDir, repo)
+	dest := filepath.Join(repoDir, repo)
 	if _, err := os.Stat(dest); err == nil {
 		return fmt.Errorf("%s already exists", dest)
 	} else if !os.IsNotExist(err) {
