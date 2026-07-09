@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, type DashboardView, type LoopView } from "../lib/api/client";
   import { on } from "../lib/sse";
-  import { links } from "../lib/router";
+  import { links, navigate } from "../lib/router";
 
   let dashboard = $state<DashboardView | null>(null);
   let loops = $state<LoopView[]>([]);
@@ -31,6 +31,16 @@
 
   function badgeClass(health: string): string {
     return health === "red" ? "red" : health === "amber" ? "amber" : "green";
+  }
+
+  // Clicking the health badge should take the user to the per-loop details
+  // page instead of following the surrounding card link, which lands on the
+  // full issues list. preventDefault stops the browser from navigating to the
+  // outer <a>'s href (see App.svelte's window-level interceptor which also
+  // early-returns when defaultPrevented is set).
+  function openLoopHealth(e: Event, loop: string) {
+    e.preventDefault();
+    navigate(links.loopHealth(loop));
   }
 </script>
 
@@ -66,7 +76,16 @@
       <div class="muted" style="word-break:break-all">{loop.repoURL}</div>
       {#if s}
         <div class="row" style="margin-top:0.5rem;gap:0.75rem;flex-wrap:wrap">
-          <span class="badge {badgeClass(s.health)}">{s.health}</span>
+          <span
+            class="badge health-badge {badgeClass(s.health)}"
+            role="link"
+            tabindex="0"
+            title="Show what makes this repo {s.health}"
+            onclick={(e) => openLoopHealth(e, loop.name)}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") openLoopHealth(e, loop.name);
+            }}
+          >{s.health}</span>
           <span class="muted">{s.total} issues</span>
           {#if s.running}<span class="badge accent">{s.running} running</span>{/if}
           {#if s.failed24h}<span class="badge red">{s.failed24h} failed</span>{/if}
@@ -95,6 +114,14 @@
 {/if}
 
 <style>
+  .health-badge {
+    cursor: pointer;
+  }
+  .health-badge:hover,
+  .health-badge:focus {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+  }
   .no-webhook-warning {
     margin-top: 0.5rem;
     padding: 0.25rem 0.5rem;
