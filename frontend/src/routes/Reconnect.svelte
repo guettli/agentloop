@@ -3,7 +3,7 @@
   // `claude auth login` flow (internal/webui/claudeauth.go): start it to get
   // the Anthropic sign-in URL, open it, paste the returned authorization code
   // back here. On success the daemon's credentials file is refreshed and agent
-  // runs authenticate again — no kubectl needed.
+  // runs authenticate again — no shell access to the daemon needed.
   import { onMount } from "svelte";
   import { api, ApiError, type ClaudeAuthStatus } from "../lib/api/client";
   import {

@@ -5,8 +5,7 @@ the repo config — both stored in the config DB and editable via the
 Web UI, or authored as `repo/<name>/config.yaml` + `prompts/*.md` and
 loaded with `agentloop config import`. See
 [`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
-for the full field list of the import format, and
-[Deployment](/docs/deployment) for anything cluster-side:
+for the full field list of the import format:
 
 - **CI gate** (`ciGateLabel`) — hold a successful code run until CI on
   its PR is green; resume the same acpx session to fix CI failures
@@ -36,7 +35,7 @@ for the full field list of the import format, and
   unexplained zero-starts tick. See
   [Supervisor notifications](#supervisor-notifications) below.
 - **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
-  `OPENAI_BASE_URL` on the worker Pod.
+  `OPENAI_BASE_URL` on the worker.
 
 ## Supervisor notifications
 
@@ -72,9 +71,8 @@ event.
 ## Inspecting state
 
 - `agentloop status` — read-only snapshot of every repo, derived from
-  `repo-data/`. Works offline, only inside the leader Pod.
-- `agentloop cluster-status` — the laptop-side counterpart. Loads a
-  kubeconfig, resolves the leader Pod, fetches the same numbers over
-  the API server's pod-proxy.
+  `repo-data/`. Works offline, alongside the leader.
+- `agentloop cluster-status` — the laptop-side counterpart. Resolves the
+  leader and fetches the same numbers over the network.
 - `/metrics` — Prometheus text exposition on `daemon`/`serve`. Every
   tick summary key is exposed as `agentloop_tick_*_total{loop}`.

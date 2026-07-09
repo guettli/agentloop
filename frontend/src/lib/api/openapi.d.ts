@@ -775,7 +775,8 @@ export interface paths {
         /**
          * Update the infra section of a repo config.
          * @description Persists the per-issue worker container image and the devcontainer
-         *     toggle. Ignored by dispatchers that are not running in Kubernetes.
+         *     toggle. Ignored by dispatchers that do not use per-worker container
+         *     images.
          */
         patch: operations["updateRepoInfra"];
         trace?: never;
@@ -989,14 +990,13 @@ export interface components {
          */
         RepoInfra: {
             /**
-             * @description Overrides the container image of the per-issue worker Pod under
-             *     the Kubernetes JobDispatcher. Empty means "use the cluster-wide
-             *     default from the Job template ConfigMap". When `devcontainer` is
+             * @description Overrides the container image of the per-issue worker. Empty
+             *     means "use the cluster-wide default". When `devcontainer` is
              *     true this becomes the envbuilder fallback image instead.
              */
             workerImage: string;
             /**
-             * @description Turn on devcontainer worker mode: the per-issue worker Pod is
+             * @description Turn on devcontainer worker mode: the per-issue worker is
              *     built from the repo's `.devcontainer/devcontainer.json` by
              *     coder/envbuilder instead of running a fixed image.
              */
@@ -1503,8 +1503,8 @@ export interface components {
             hasPodLog: boolean;
             /**
              * @description True when the run directory carries a `worker-pod-events.txt`
-             *     sidecar — the formatted Pod-and-Job Events recovered alongside
-             *     the container log.
+             *     sidecar — the formatted infrastructure events recovered
+             *     alongside the worker log.
              */
             hasPodEvents: boolean;
             startFailure?: components["schemas"]["StartFailureView"];
@@ -1520,15 +1520,15 @@ export interface components {
              */
             stderrTruncated: boolean;
             /**
-             * @description Trailing chunk (last 16 KiB) of the worker container's log
-             *     captured via the Kubernetes pod-log endpoint. Empty when the
-             *     container never ran or the Pod was already GC'd.
+             * @description Trailing chunk (last 16 KiB) of the worker's log, captured by
+             *     the dispatcher. Empty when the worker never ran or its log
+             *     was already GC'd.
              */
             podLogTail: string;
             /** @description True when the on-disk pod log was longer than the tail cap. */
             podLogTruncated: boolean;
             /**
-             * @description Trailing chunk of the formatted Pod-and-Job Events
+             * @description Trailing chunk of the formatted infrastructure events
              *     (`<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE>` per line). Empty
              *     when no events were captured.
              */
@@ -1539,10 +1539,10 @@ export interface components {
         /**
          * @description Persisted classification for a run that never produced a usable
          *     result. Loaded from `start-failure.json` in the run directory.
-         *     Populated for infrastructure failures (Pod ImagePullBackOff,
-         *     FailedMount, Evicted, Unschedulable, OOMKilled, exit-code failures)
-         *     and for mid-flight Job DeadlineExceeded timeouts. Absent when the
-         *     run either succeeded or failed inside the agent proper.
+         *     Populated for infrastructure failures (image pull failure,
+         *     mount failure, eviction, unschedulable, OOM, exit-code failures)
+         *     and for mid-flight timeouts. Absent when the run either succeeded
+         *     or failed inside the agent proper.
          */
         StartFailureView: {
             /** Format: date-time */
@@ -1561,9 +1561,9 @@ export interface components {
              */
             agentStarted: boolean;
             /**
-             * @description True when the worker was killed mid-run by the Job's
-             *     `activeDeadlineSeconds` (SIGTERM); the loop runner resumes the
-             *     same acpx session against its own timeout budget.
+             * @description True when the worker was killed mid-run by the dispatcher's
+             *     deadline (SIGTERM); the loop runner resumes the same acpx
+             *     session against its own timeout budget.
              */
             timeout: boolean;
             /**

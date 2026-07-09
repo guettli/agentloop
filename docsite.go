@@ -9,14 +9,17 @@ import (
 )
 
 // docsContent embeds the markdown documentation served at /docs. The pages
-// under docs/ are the README split into focused topics; the top-level
-// KUBERNETES.md is served verbatim as the Deployment page. Because this content
-// is compiled into the binary, editing any of these files must rebuild the
-// image to take effect — see .github/workflows/version-bump.yml, which treats
-// docs/ and KUBERNETES.md as code (they roll the Pod) rather than as docs-only
-// pushes that skip the rebuild.
+// under docs/ are the README split into focused topics. Deployment specifics
+// (Kubernetes manifests, RBAC, worker Job templates) are deliberately kept
+// out of the UI-served docs and live only in the repository (see
+// KUBERNETES.md) so the Web UI stays neutral about how the daemon is deployed
+// — the Web UI's audience is people filing issues and wiring repos, not
+// operators (issue #753). Because this content is compiled into the binary,
+// editing any of these files must rebuild the image to take effect — see
+// .github/workflows/version-bump.yml, which treats docs/ as code rather than
+// a docs-only push that skips the rebuild.
 //
-//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/dev-environment.md docs/recommendations.md KUBERNETES.md
+//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/dev-environment.md docs/recommendations.md
 var docsContent embed.FS
 
 // docsPages is the ordered navigation for the /docs site. The first entry is
@@ -30,7 +33,6 @@ var docsPages = []docsite.Page{
 	{Slug: "web-ui", Title: "Web UI", File: "docs/web-ui.md"},
 	{Slug: "dev-environment", Title: "Dev environment", File: "docs/dev-environment.md"},
 	{Slug: "recommendations", Title: "Recommendations", File: "docs/recommendations.md"},
-	{Slug: "deployment", Title: "Deployment (Kubernetes)", File: "KUBERNETES.md"},
 }
 
 // resolveDocs renders the embedded documentation into the /docs handler. The

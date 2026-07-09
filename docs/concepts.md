@@ -2,9 +2,10 @@
 
 ## Components
 
-- **agentloop** — the Go binary. Runs as a long-lived Kubernetes
-  Deployment (`agentloop daemon` or `agentloop scheduler`), ticks on an
-  interval and on forge webhooks, and dispatches per-issue worker Jobs.
+- **agentloop** — the Go binary. Runs as a long-lived service
+  (`agentloop daemon` or `agentloop scheduler`), ticks on an interval
+  and on forge webhooks, and dispatches a per-issue worker for each
+  picked-up issue.
 - **[forge](https://github.com/git-pkgs/forge)** — the Go library
   agentloop uses to talk to any issue tracker behind a single interface
   (labels, issues, comments, PRs). No forge-specific branches in the
@@ -34,9 +35,9 @@
 ## Where configuration lives
 
 The daemon and scheduler read all repo configuration from a single
-SQLite database at `--config-db` (default `/data/config.db` in a Pod,
-`$XDG_CONFIG_HOME/agentloop/config.db` off-cluster). This is the sole
-runtime source of truth — the v1 file loader was removed (issue #687).
+SQLite database at `--config-db` (default
+`$XDG_CONFIG_HOME/agentloop/config.db`). This is the sole runtime
+source of truth — the v1 file loader was removed (issue #687).
 
 There are two ways to populate it:
 
@@ -59,8 +60,7 @@ repo/                                  # import/export format — commit to your
     prompts/                           # optional — override built-in plan/code
       some-name.md
 config.db                              # config DB — the daemon's source of truth
-                                       # (default: /data/config.db in a Pod;
-                                       # $XDG_CONFIG_HOME/agentloop/config.db off-cluster)
+                                       # (default: $XDG_CONFIG_HOME/agentloop/config.db)
 repo-data/                             # runtime state — not tracked
   agentloop.lock                       # global lock
   REPO-NAME/
