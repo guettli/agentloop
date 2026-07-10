@@ -29,10 +29,14 @@ const seenMarker = "agentloop:seen"
 //   - A closed issue renders the terminal "closed" chip. Nobody is waiting on
 //     a closed issue, so the live wait vocabulary (renderWaitReason) would be
 //     misleading.
-//   - An open issue with no classified segment yet (freshly opened, no loop/*
-//     label set) renders the "received, queued" acknowledgement the old
-//     agentloop:seen block used to provide, so the reporter still sees an
-//     immediate confirmation before the state machine has classified the wait.
+//   - An open issue with no classified segment yet and no loop/* label
+//     renders a "won't process" note (#625): agentloop only processes issues
+//     that carry a loop/* label, so the reporter needs to see that a human
+//     still has to classify the issue before anything happens.
+//   - An open issue with no classified segment yet but a loop/* label
+//     already set falls back to the "received, queued" acknowledgement — a
+//     defensive fallback for the brief window where the label is on but the
+//     timeline hasn't been rebuilt yet.
 //   - Otherwise the timeline-derived chip (renderWaitReason) wins.
 //
 // `waitingOnDeps` lets the caller specialise the generic WaitForAgent chip
@@ -41,11 +45,14 @@ const seenMarker = "agentloop:seen"
 // detailed dependency list; the top-of-issue note just labels the wait so
 // the two stay in lockstep without the timeline classifier having to learn
 // about cross-issue state.
-func renderWaitStateNote(segs []Segment, waitingOnDeps, open bool) string {
+func renderWaitStateNote(segs []Segment, waitingOnDeps, open, hasLoopLabel bool) string {
 	if !open {
 		return "**Current state:** ✅ closed"
 	}
 	if len(segs) == 0 {
+		if !hasLoopLabel {
+			return "**Current state:** ⚠️ AgentLoop won't process this issue because it has no `loop/…` label."
+		}
 		return "**Current state:** 👀 AgentLoop received this issue and queued it for processing."
 	}
 	last := segs[len(segs)-1]
@@ -68,7 +75,7 @@ func renderWaitStateNote(segs []Segment, waitingOnDeps, open bool) string {
 //
 // Any leftover agentloop:seen block from before the #591 rollout is stripped
 // in the same write so a reader never sees two "Current state:" lines.
-func applyWaitStateNote(body string, segs []Segment, waitingOnDeps, open bool) string {
+func applyWaitStateNote(body string, segs []Segment, waitingOnDeps, open, hasLoopLabel bool) string {
 	body = stripManagedSection(body, seenMarker)
-	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingOnDeps, open))
+	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingOnDeps, open, hasLoopLabel))
 }
