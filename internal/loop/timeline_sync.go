@@ -39,18 +39,25 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	//
 	// There is no len(segs)==0 short-circuit: per #591 the wait-state block
 	// must exist on every open issue even before the first loop/* label is
-	// set (the "received, queued" chip), so we always proceed to the body
-	// build. The newBody == issue.Body guard below still skips the forge
-	// write when nothing actually changed.
+	// set (a "won't process" note when no loop/* label is present, per
+	// #625), so we always proceed to the body build. The newBody ==
+	// issue.Body guard below still skips the forge write when nothing
+	// actually changed.
 	//
 	// The agentloop:waiting block (waiting.go) is upserted earlier in the
 	// tick when a "Depends on" link is unmet. Its presence is the cheap
 	// signal we use to specialise the generic WaitForAgent chip into the
 	// "waiting for depends-on issue" wording listed in #537, without the
 	// timeline classifier having to know about cross-issue state.
+	//
+	// hasLoopLabel lets renderWaitStateNote distinguish a truly unclassified
+	// issue (no loop/* label — a human still has to add one) from the brief
+	// race where a loop/* label is set but the timeline hasn't been rebuilt
+	// yet (#625).
 	waitingOnDeps := strings.Contains(issue.Body, "<!-- "+waitingMarker+" -->")
 	open := issue.State != "closed"
-	newBody := applyWaitStateNote(issue.Body, segs, waitingOnDeps, open)
+	hasLoopLabel := len(loopLabels(*issue)) > 0
+	newBody := applyWaitStateNote(issue.Body, segs, waitingOnDeps, open, hasLoopLabel)
 	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil

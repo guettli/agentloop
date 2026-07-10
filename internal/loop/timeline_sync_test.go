@@ -61,9 +61,9 @@ func TestSyncTimelineSectionUpsertsBlock(t *testing.T) {
 // TestSyncTimelineSectionRefreshesStaleWaitStateBlock: an open issue that
 // previously had a wait-state note but now reports no events (e.g. the loop
 // was reset) keeps the block — per the #591 contract an open issue always
-// carries the "Current state:" line — but its content is refreshed to the
-// "received, queued" early-state wording rather than the stale text, and the
-// block is force-topped to offset 0.
+// carries the "Current state:" line — but its content is refreshed rather
+// than left stale, and the block is force-topped to offset 0. With no
+// loop/* label set the refreshed wording is the "won't process" note (#625).
 func TestSyncTimelineSectionRefreshesStaleWaitStateBlock(t *testing.T) {
 	f := newFake()
 	f.add(17, "guettli", "open")
@@ -82,8 +82,8 @@ func TestSyncTimelineSectionRefreshesStaleWaitStateBlock(t *testing.T) {
 	if strings.Contains(body, "stale") {
 		t.Errorf("stale content should have been refreshed, got:\n%s", body)
 	}
-	if !strings.Contains(body, "received") {
-		t.Errorf("expected the received/queued early-state wording, got:\n%s", body)
+	if !strings.Contains(body, "won't process") || !strings.Contains(body, "`loop/…` label") {
+		t.Errorf("expected the won't-process wording naming the loop/… label, got:\n%s", body)
 	}
 }
 
@@ -114,10 +114,12 @@ func TestSyncTimelineSectionWaitForDependsOn(t *testing.T) {
 }
 
 // TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue: an open issue with
-// no events and no existing block still gets the wait-state block written on
-// the first sync (the "received, queued" early-state chip, #591) — but a
-// second sync against the now byte-identical body makes no further write, so
-// the steady state stays cheap.
+// no events, no loop/* label and no existing block still gets the wait-state
+// block written on the first sync — with the "won't process" wording that
+// tells the reporter agentloop is not going to work on the issue until a
+// loop/* label is set (#591, #625). A second sync against the now
+// byte-identical body makes no further write, so the steady state stays
+// cheap.
 func TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue(t *testing.T) {
 	f := newFake()
 	f.add(11, "guettli", "open")
@@ -133,8 +135,8 @@ func TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue(t *testing.T) {
 	if !strings.HasPrefix(body, "<!-- agentloop:waitstate -->") {
 		t.Errorf("open issue should get the wait-state block at the top, got:\n%s", body)
 	}
-	if !strings.Contains(body, "received") {
-		t.Errorf("expected the received/queued wording, got:\n%s", body)
+	if !strings.Contains(body, "won't process") || !strings.Contains(body, "`loop/…` label") {
+		t.Errorf("expected the won't-process wording naming the loop/… label, got:\n%s", body)
 	}
 	if got := f.bodyUpdates[11]; got != 1 {
 		t.Fatalf("expected exactly one UpdateIssueBody call, got %d", got)
