@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -22,7 +23,7 @@ func newStore(t *testing.T) *Store {
 
 func mustCreate(t *testing.T, s *Store, owner, loop, title string) *Chat {
 	t.Helper()
-	c, err := s.Create(owner, loop, title, fixedTime)
+	c, err := s.Create(owner, loop, 0, title, fixedTime)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -52,11 +53,14 @@ func TestValidateIDRejectsBadInputs(t *testing.T) {
 
 func TestCreateRequiresOwnerAndLoop(t *testing.T) {
 	s := newStore(t)
-	if _, err := s.Create("", "loop", "title", fixedTime); err == nil {
+	if _, err := s.Create("", "loop", 0, "title", fixedTime); err == nil {
 		t.Error("Create with empty owner: want error, got nil")
 	}
-	if _, err := s.Create("alice", "", "title", fixedTime); err == nil {
+	if _, err := s.Create("alice", "", 0, "title", fixedTime); err == nil {
 		t.Error("Create with empty loop: want error, got nil")
+	}
+	if _, err := s.Create("alice", "loop", -1, "title", fixedTime); err == nil {
+		t.Error("Create with negative issue number: want error, got nil")
 	}
 }
 
@@ -72,6 +76,9 @@ func TestCreateThenGetRoundTrip(t *testing.T) {
 	if !c.CreatedAt.Equal(fixedTime) || !c.LastActiveAt.Equal(fixedTime) {
 		t.Errorf("timestamps not stamped: %+v", c)
 	}
+	if c.IssueNumber != 0 {
+		t.Errorf("IssueNumber = %d, want 0 for unattached chat", c.IssueNumber)
+	}
 
 	got, ok, err := s.Get(c.ID)
 	if err != nil || !ok {
@@ -79,6 +86,24 @@ func TestCreateThenGetRoundTrip(t *testing.T) {
 	}
 	if got.OwnerUsername != "alice" || got.LoopName != "agentloop" || got.Title != "first thread" {
 		t.Errorf("Get fields mismatch: %+v", got)
+	}
+}
+
+func TestCreateAttachedToIssueRoundTrip(t *testing.T) {
+	s := newStore(t)
+	c, err := s.Create("alice", "agentloop", 745, "about #745", fixedTime)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if c.IssueNumber != 745 {
+		t.Errorf("Create returned IssueNumber = %d, want 745", c.IssueNumber)
+	}
+	got, ok, err := s.Get(c.ID)
+	if err != nil || !ok {
+		t.Fatalf("Get(%q) = (%+v, %v, %v)", c.ID, got, ok, err)
+	}
+	if got.IssueNumber != 745 {
+		t.Errorf("persisted IssueNumber = %d, want 745", got.IssueNumber)
 	}
 }
 
@@ -95,11 +120,11 @@ func TestGetMissingChat(t *testing.T) {
 
 func TestListSortsByLastActiveDesc(t *testing.T) {
 	s := newStore(t)
-	older, err := s.Create("alice", "agentloop", "older", fixedTime)
+	older, err := s.Create("alice", "agentloop", 0, "older", fixedTime)
 	if err != nil {
 		t.Fatal(err)
 	}
-	newer, err := s.Create("alice", "agentloop", "newer", fixedTime.Add(5*time.Minute))
+	newer, err := s.Create("alice", "agentloop", 0, "newer", fixedTime.Add(5*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,4 +432,168 @@ func TestAppendsAreSerializedAcrossGoroutines(t *testing.T) {
 			break
 		}
 	}
+}
+
+func TestAppendInboxAssignsSeqAndDoesNotTouchTranscript(t *testing.T) {
+	s := newStore(t)
+	c := mustCreate(t, s, "alice", "agentloop", "")
+	first, err := s.AppendInbox(c.ID, "hi", fixedTime)
+	if err != nil {
+		t.Fatalf("AppendInbox 1: %v", err)
+	}
+	if first.Seq != 1 || first.Role != RoleUser || first.Kind != KindUserMessage || first.Body != "hi" {
+		t.Errorf("first inbox msg = %+v", first)
+	}
+	second, err := s.AppendInbox(c.ID, "there", fixedTime.Add(time.Second))
+	if err != nil {
+		t.Fatalf("AppendInbox 2: %v", err)
+	}
+	if second.Seq != 2 {
+		t.Errorf("second inbox Seq = %d, want 2", second.Seq)
+	}
+
+	// AppendInbox must not touch the transcript — the worker writes it back
+	// on its own once the turn has been processed.
+	msgs, _, err := s.Messages(c.ID, 0, 0)
+	if err != nil {
+		t.Fatalf("Messages: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Errorf("transcript = %d entries, want 0 after AppendInbox", len(msgs))
+	}
+}
+
+func TestAppendInboxMissingChat(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.AppendInbox("missing-chat-id", "x", fixedTime); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("AppendInbox on missing chat: got %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestInboxSinceFiltersOlderEntries(t *testing.T) {
+	s := newStore(t)
+	c := mustCreate(t, s, "alice", "agentloop", "")
+	for i := 0; i < 3; i++ {
+		if _, err := s.AppendInbox(c.ID, "x", fixedTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Inbox(c.ID, 1)
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(got) != 2 || got[0].Seq != 2 || got[1].Seq != 3 {
+		t.Errorf("Inbox seqs = %+v, want [2 3]", seqs(got))
+	}
+}
+
+func TestInboxMissingFileIsEmpty(t *testing.T) {
+	s := newStore(t)
+	c := mustCreate(t, s, "alice", "agentloop", "")
+	got, err := s.Inbox(c.ID, 0)
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("Inbox on fresh chat: got %d entries, want 0", len(got))
+	}
+}
+
+func TestInboxMissingChat(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Inbox("missing-chat-id", 0); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Inbox on missing chat: got %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestTailInboxDeliversNewMessagesUntilContextCanceled(t *testing.T) {
+	s := newStore(t)
+	s.SetInboxPollInterval(5 * time.Millisecond)
+	c := mustCreate(t, s, "alice", "agentloop", "")
+	// One message already present before Tail starts — it must be delivered.
+	if _, err := s.AppendInbox(c.ID, "before-tail", fixedTime); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := s.TailInbox(ctx, c.ID, 0)
+	if err != nil {
+		t.Fatalf("TailInbox: %v", err)
+	}
+
+	select {
+	case m := <-ch:
+		if m.Body != "before-tail" || m.Seq != 1 {
+			t.Errorf("first delivered = %+v", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for first message")
+	}
+
+	// New messages appended after Tail starts must also arrive.
+	if _, err := s.AppendInbox(c.ID, "after-tail", fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case m := <-ch:
+		if m.Body != "after-tail" || m.Seq != 2 {
+			t.Errorf("second delivered = %+v", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for second message")
+	}
+
+	// Canceling ctx must close the channel.
+	cancel()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Error("channel produced a value after cancel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for channel close after cancel")
+	}
+}
+
+func TestTailInboxSinceSkipsAlreadySeen(t *testing.T) {
+	s := newStore(t)
+	s.SetInboxPollInterval(5 * time.Millisecond)
+	c := mustCreate(t, s, "alice", "agentloop", "")
+	for i := 0; i < 3; i++ {
+		if _, err := s.AppendInbox(c.ID, "seen", fixedTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := s.TailInbox(ctx, c.ID, 2) // skip seq 1 and 2
+	if err != nil {
+		t.Fatalf("TailInbox: %v", err)
+	}
+	select {
+	case m := <-ch:
+		if m.Seq != 3 {
+			t.Errorf("first delivered Seq = %d, want 3", m.Seq)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for seq 3")
+	}
+}
+
+func TestTailInboxMissingChat(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := s.TailInbox(ctx, "missing-chat-id", 0); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("TailInbox on missing chat: got %v, want fs.ErrNotExist", err)
+	}
+}
+
+func seqs(ms []Message) []int64 {
+	out := make([]int64, len(ms))
+	for i, m := range ms {
+		out[i] = m.Seq
+	}
+	return out
 }
