@@ -23,34 +23,51 @@ func waitStateSegments(reason WaitReason) []Segment {
 }
 
 // TestRenderWaitStateNoteFreshIssue: an open issue with no classified
-// segment yet (freshly opened, no loop/* label) renders the "received,
-// queued" acknowledgement that the old agentloop:seen block used to provide
-// (#591) — never an empty string.
+// segment yet and no loop/* label reads as "won't process" — agentloop only
+// processes issues with a loop/* label, so the reporter needs to see that a
+// human still has to classify the issue (#625).
 func TestRenderWaitStateNoteFreshIssue(t *testing.T) {
-	got := renderWaitStateNote(nil, false, true)
+	got := renderWaitStateNote(nil, false, true, false)
 	if !strings.HasPrefix(got, "**Current state:**") {
 		t.Errorf("expected the Current state prefix, got %q", got)
 	}
-	if !strings.Contains(got, "received") {
-		t.Errorf("expected the received acknowledgement wording, got %q", got)
+	if !strings.Contains(got, "won't process") || !strings.Contains(got, "`loop/…` label") {
+		t.Errorf("expected the won't-process wording naming the loop/… label, got %q", got)
 	}
 	// Same for an empty (non-nil) slice, even with waitingOnDeps set.
-	if got := renderWaitStateNote([]Segment{}, true, true); !strings.Contains(got, "received") {
-		t.Errorf("empty segs should still render the received wording, got %q", got)
+	if got := renderWaitStateNote([]Segment{}, true, true, false); !strings.Contains(got, "won't process") {
+		t.Errorf("empty segs should still render the won't-process wording, got %q", got)
+	}
+}
+
+// TestRenderWaitStateNoteFreshIssueWithLoopLabel pins the defensive fallback
+// (#625): when a loop/* label is already set but the timeline hasn't been
+// rebuilt yet (empty segs), we still render the older "received, queued"
+// acknowledgement rather than the misleading "won't process" note.
+func TestRenderWaitStateNoteFreshIssueWithLoopLabel(t *testing.T) {
+	got := renderWaitStateNote(nil, false, true, true)
+	if !strings.Contains(got, "received") {
+		t.Errorf("with a loop/* label set the fallback should be the received wording, got %q", got)
+	}
+	if strings.Contains(got, "won't process") {
+		t.Errorf("with a loop/* label set we must not render the won't-process wording, got %q", got)
 	}
 }
 
 // TestRenderWaitStateNoteClosed: a closed issue renders the terminal
 // "closed" chip rather than a live wait reason — nobody is waiting on a
-// closed issue (#591).
+// closed issue (#591). "Closed" wins over the labelless "won't process"
+// note too: a closed issue is done, regardless of whether it ever carried
+// a loop/* label.
 func TestRenderWaitStateNoteClosed(t *testing.T) {
-	got := renderWaitStateNote(waitStateSegments(WaitForDecision), false, false)
+	got := renderWaitStateNote(waitStateSegments(WaitForDecision), false, false, true)
 	if !strings.Contains(got, "closed") {
 		t.Errorf("a closed issue should render the closed chip, got %q", got)
 	}
-	// Even with no segments, a closed issue is "closed", never "received".
-	if got := renderWaitStateNote(nil, false, false); strings.Contains(got, "received") {
-		t.Errorf("a closed issue must not render the received wording, got %q", got)
+	// Even with no segments, a closed issue is "closed" — not "received"
+	// and not "won't process", regardless of whether a loop/* label is set.
+	if got := renderWaitStateNote(nil, false, false, false); strings.Contains(got, "received") || strings.Contains(got, "won't process") {
+		t.Errorf("a closed issue must render the closed chip only, got %q", got)
 	}
 }
 
@@ -68,7 +85,7 @@ func TestRenderWaitStateNoteMirrorsTimelineChips(t *testing.T) {
 		AgentRunning,
 	}
 	for _, r := range cases {
-		got := renderWaitStateNote(waitStateSegments(r), false, true)
+		got := renderWaitStateNote(waitStateSegments(r), false, true, true)
 		want := "**Current state:** " + renderWaitReason(r)
 		if got != want {
 			t.Errorf("renderWaitStateNote(%q) = %q, want %q", r, got, want)
@@ -80,7 +97,7 @@ func TestRenderWaitStateNoteMirrorsTimelineChips(t *testing.T) {
 // note diverges from the timeline column: WaitForAgent + an existing
 // agentloop:waiting block becomes "waiting for depends-on issue".
 func TestRenderWaitStateNoteWaitingOnDeps(t *testing.T) {
-	got := renderWaitStateNote(waitStateSegments(WaitForAgent), true, true)
+	got := renderWaitStateNote(waitStateSegments(WaitForAgent), true, true, true)
 	if !strings.Contains(got, "💤 waiting for depends-on issue") {
 		t.Errorf("expected the depends-on specialisation, got %q", got)
 	}
@@ -88,7 +105,7 @@ func TestRenderWaitStateNoteWaitingOnDeps(t *testing.T) {
 	// human-decision wait is still its own thing even when the issue has
 	// unmet deps for some other reason.
 	for _, r := range []WaitReason{WaitForDecision, WaitForCI, AgentRanOk, AgentRanFailed, AgentRunning} {
-		got := renderWaitStateNote(waitStateSegments(r), true, true)
+		got := renderWaitStateNote(waitStateSegments(r), true, true, true)
 		want := "**Current state:** " + renderWaitReason(r)
 		if got != want {
 			t.Errorf("waitingOnDeps must only specialise WaitForAgent; reason=%q got %q want %q", r, got, want)
@@ -100,7 +117,7 @@ func TestApplyWaitStateNoteUpsertsAtTop(t *testing.T) {
 	const open = "<!-- agentloop:waitstate -->"
 	const close = "<!-- /agentloop:waitstate -->"
 	body := "Feature foo.\n\nDescription.\n"
-	got := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true)
+	got := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true, true)
 	if !strings.HasPrefix(got, open) {
 		t.Errorf("wait-state block must sit at the very top of the body, got:\n%q", got)
 	}
@@ -116,17 +133,18 @@ func TestApplyWaitStateNoteUpsertsAtTop(t *testing.T) {
 }
 
 // TestApplyWaitStateNoteFreshIssueWritesBlock: an open issue with no
-// segments still gets the block (the "received, queued" wording) — the
-// block is no longer stripped when segs is empty (#591).
+// segments and no loop/* label still gets the block written — the block is
+// no longer stripped when segs is empty (#591), and the wording explains
+// that agentloop won't process the issue until a loop/* label is set (#625).
 func TestApplyWaitStateNoteFreshIssueWritesBlock(t *testing.T) {
 	const open = "<!-- agentloop:waitstate -->"
 	body := "Feature.\n"
-	got := applyWaitStateNote(body, nil, false, true)
+	got := applyWaitStateNote(body, nil, false, true, false)
 	if !strings.HasPrefix(got, open) {
 		t.Errorf("empty segs on an open issue must still write the block at the top, got:\n%q", got)
 	}
-	if !strings.Contains(got, "received") {
-		t.Errorf("expected the received wording, got:\n%q", got)
+	if !strings.Contains(got, "won't process") || !strings.Contains(got, "`loop/…` label") {
+		t.Errorf("expected the won't-process wording naming the loop/… label, got:\n%q", got)
 	}
 	if !strings.Contains(got, "Feature.") {
 		t.Errorf("original body should survive, got:\n%q", got)
@@ -138,7 +156,7 @@ func TestApplyWaitStateNoteFreshIssueWritesBlock(t *testing.T) {
 // force-tops the wait-state block above it (#591).
 func TestApplyWaitStateNoteForcesTopOverUILink(t *testing.T) {
 	body := "<!-- agentloop:ui-link -->\n[Open in AgentLoop UI](https://example/issues/r/1)\n<!-- /agentloop:ui-link -->\n\nFeature.\n"
-	got := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true)
+	got := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true, true)
 	waitIdx := strings.Index(got, "<!-- agentloop:waitstate -->")
 	uiIdx := strings.Index(got, "<!-- agentloop:ui-link -->")
 	if waitIdx != 0 {
@@ -155,7 +173,7 @@ func TestApplyWaitStateNoteReplacesInPlace(t *testing.T) {
 	const open = "<!-- agentloop:waitstate -->"
 	const close = "<!-- /agentloop:waitstate -->"
 	body := "Feature.\n\n" + open + "\nold content\n" + close + "\n\nMore description.\n"
-	got := applyWaitStateNote(body, waitStateSegments(WaitForAgent), false, true)
+	got := applyWaitStateNote(body, waitStateSegments(WaitForAgent), false, true, true)
 	if strings.Contains(got, "old content") {
 		t.Errorf("stale content should have been replaced, got: %q", got)
 	}
@@ -176,7 +194,7 @@ func TestApplyWaitStateNoteReplacesInPlace(t *testing.T) {
 // "Current state:" lines.
 func TestApplyWaitStateNoteEvictsSeenBlock(t *testing.T) {
 	body := "<!-- agentloop:seen -->\n**Current state:** 👀 AgentLoop received this issue and queued it for processing.\n<!-- /agentloop:seen -->\n\nFeature.\n"
-	got := applyWaitStateNote(body, waitStateSegments(WaitForAgent), false, true)
+	got := applyWaitStateNote(body, waitStateSegments(WaitForAgent), false, true, true)
 	if strings.Contains(got, "<!-- agentloop:seen -->") {
 		t.Errorf("legacy seen block should have been evicted, got:\n%q", got)
 	}
@@ -190,8 +208,8 @@ func TestApplyWaitStateNoteEvictsSeenBlock(t *testing.T) {
 
 func TestApplyWaitStateNoteIdempotent(t *testing.T) {
 	body := "Feature.\n"
-	first := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true)
-	second := applyWaitStateNote(first, waitStateSegments(WaitForDecision), false, true)
+	first := applyWaitStateNote(body, waitStateSegments(WaitForDecision), false, true, true)
+	second := applyWaitStateNote(first, waitStateSegments(WaitForDecision), false, true, true)
 	if first != second {
 		t.Errorf("re-applying the same segments should be byte-identical\nfirst:\n%q\nsecond:\n%q", first, second)
 	}
@@ -204,7 +222,7 @@ func TestApplyWaitStateNoteIdempotent(t *testing.T) {
 func TestApplyWaitStateAndTimelineCoexist(t *testing.T) {
 	segs := waitStateSegments(WaitForDecision)
 	body := "Feature foo.\nDescription.\n"
-	got := applyWaitStateNote(body, segs, false, true)
+	got := applyWaitStateNote(body, segs, false, true, true)
 	got = applyTimelineSection(got, segs, true)
 
 	waitOpen := strings.Index(got, "<!-- agentloop:waitstate -->")
