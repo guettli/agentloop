@@ -4,27 +4,46 @@
   // the Anthropic sign-in URL, open it, paste the returned authorization code
   // back here. On success the daemon's credentials file is refreshed and agent
   // runs authenticate again — no shell access to the daemon needed.
-  import { onMount } from "svelte";
+  import { onMount, onDestroy } from "svelte";
   import { api, ApiError, type ClaudeAuthStatus } from "../lib/api/client";
   import {
     claudeAuthState,
     refreshClaudeAuth,
     needsReconnect,
   } from "../lib/claudeAuth.svelte";
+  import { links, navigate } from "../lib/router";
 
   type Phase = "idle" | "starting" | "code" | "submitting" | "done";
+
+  // redirectDelayMs keeps the "Reconnected." confirmation on screen just long
+  // enough for the user to register that the flow succeeded before the SPA
+  // pushes them back to the dashboard (where the banner is already gone).
+  const redirectDelayMs = 1500;
 
   let phase = $state<Phase>("idle");
   let url = $state("");
   let code = $state("");
   let error = $state("");
   let result = $state<ClaudeAuthStatus | null>(null);
+  let redirectTimer: ReturnType<typeof setTimeout> | undefined;
 
   const status = $derived(claudeAuthState.status);
 
   onMount(() => {
     refreshClaudeAuth();
   });
+
+  onDestroy(() => {
+    if (redirectTimer !== undefined) clearTimeout(redirectTimer);
+  });
+
+  function goToDashboard() {
+    if (redirectTimer !== undefined) {
+      clearTimeout(redirectTimer);
+      redirectTimer = undefined;
+    }
+    navigate(links.dashboard());
+  }
 
   function fmtExpiry(s: ClaudeAuthStatus | null): string {
     if (!s?.expiresAt) return "unknown";
@@ -55,6 +74,10 @@
       code = "";
       await refreshClaudeAuth();
       phase = "done";
+      // Auto-redirect to the dashboard once the token is refreshed — the user
+      // came here from the "Reconnect Claude" banner, and the banner is gone
+      // now, so there is nothing further to do on this page.
+      redirectTimer = setTimeout(goToDashboard, redirectDelayMs);
     } catch (e) {
       error = e instanceof ApiError ? e.message : String(e);
       phase = "code";
@@ -62,6 +85,10 @@
   }
 
   function reset() {
+    if (redirectTimer !== undefined) {
+      clearTimeout(redirectTimer);
+      redirectTimer = undefined;
+    }
     phase = "idle";
     url = "";
     code = "";
@@ -140,8 +167,9 @@
       <strong>Reconnected.</strong>
       {#if result?.account}Signed in as {result.account}.{/if}
       Token valid until {fmtExpiry(result)}. New agent runs will authenticate.
+      Returning to the dashboard…
     </div>
-    <button onclick={reset}>Done</button>
+    <button class="primary" onclick={goToDashboard}>Go to dashboard</button>
   {/if}
 </div>
 
