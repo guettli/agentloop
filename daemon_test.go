@@ -27,9 +27,12 @@ func TestLogStartupBuildInfoEmitsOneLine(t *testing.T) {
 	logStartupBuildInfo()
 
 	got := buf.String()
-	want := "agentloop daemon: build " + buildinfo.Get().String() + "\n"
-	if got != want {
-		t.Fatalf("startup log mismatch\n got: %q\nwant: %q", got, want)
+	// Post-slog-migration the banner is a structured record: a static "starting"
+	// message, the component that is starting, and the build string as an attr.
+	for _, want := range []string{"starting", "component=daemon", buildinfo.Get().String()} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("startup log missing %q\n got: %q", want, got)
+		}
 	}
 	if n := strings.Count(got, "\n"); n != 1 {
 		t.Fatalf("expected exactly one log line, got %d", n)

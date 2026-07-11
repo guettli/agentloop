@@ -30,8 +30,10 @@ func TestResolveSPAReturnsBundleWhenEmbedded(t *testing.T) {
 	if got == nil {
 		t.Fatalf("expected a non-nil fs.FS when the SPA bundle is embedded; got nil. Log:\n%s", buf.String())
 	}
-	if want := "test: serving embedded Web UI at /"; !strings.Contains(buf.String(), want) {
-		t.Errorf("expected startup log to contain %q, got %q", want, buf.String())
+	for _, want := range []string{"serving embedded Web UI at /", "component=test"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("expected startup log to contain %q, got %q", want, buf.String())
+		}
 	}
 	if strings.Contains(buf.String(), "AGENTLOOP_SPA") {
 		t.Errorf("startup log must not reference the removed AGENTLOOP_SPA env var, got %q", buf.String())

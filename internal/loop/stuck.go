@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/guettli/agentloop/internal/notify"
 )
 
 // stuckStateFile is the per-loop stuck-detector state, stored next to issues/
@@ -107,7 +105,8 @@ func (r *Runner) checkStuck(ctx context.Context) error {
 		r.Repo.Name, totalInputs, formatIdleDuration(stalled))
 	body := r.stuckBody(stalled, totalInputs)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {
-		log.Printf("stuck notify loop %s: %s", r.Repo.Name, notify.JoinForLog(err))
+		slog.ErrorContext(ctx, "stuck notification failed",
+			"component", "stuck", "loop", r.Repo.Name, "err", err)
 		return nil
 	}
 	r.stats.stuckAlerted++

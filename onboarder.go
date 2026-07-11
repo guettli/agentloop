@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/loop"
@@ -77,7 +77,8 @@ func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registr
 func newRepoOffboarder(webhookBaseURL, webhookSecret string) webui.RepoOffboarder {
 	return func(ctx context.Context, repo *config.Repo) error {
 		if webhookBaseURL == "" || webhookSecret == "" {
-			log.Printf("daemon: skip webhook uninstall for repo %s: no webhook-base-url or webhook secret configured", repo.Name)
+			slog.WarnContext(ctx, "skipping webhook uninstall: no webhook-base-url or webhook secret configured",
+				"component", "daemon", "repo", repo.Name)
 			return nil
 		}
 		delivery := webhookBaseURL + "/webhooks/" + repo.Name
@@ -85,8 +86,8 @@ func newRepoOffboarder(webhookBaseURL, webhookSecret string) webui.RepoOffboarde
 			return fmt.Errorf("remove webhook %s -> %s: %w",
 				redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
 		}
-		log.Printf("daemon: webhook removed for repo %s: %s -> %s", repo.Name,
-			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery))
+		slog.InfoContext(ctx, "webhook removed", "component", "daemon", "repo", repo.Name,
+			"repo_url", redact.URLCredentials(repo.Config.RepoURL), "delivery", redact.URLCredentials(delivery))
 		return nil
 	}
 }
@@ -101,11 +102,14 @@ func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL
 	if webhookBaseURL == "" || webhookSecret == "" {
 		switch {
 		case webhookBaseURL == "" && webhookSecret == "":
-			log.Printf("daemon: skip webhook install for repo %s: AGENTLOOP_WEBHOOK_SECRET unset and no webhook-base-url configured on the daemon", repo.Name)
+			slog.WarnContext(ctx, "skipping webhook install: AGENTLOOP_WEBHOOK_SECRET unset and no webhook-base-url configured on the daemon",
+				"component", "daemon", "repo", repo.Name)
 		case webhookSecret == "":
-			log.Printf("daemon: skip webhook install for repo %s: AGENTLOOP_WEBHOOK_SECRET unset on the daemon", repo.Name)
+			slog.WarnContext(ctx, "skipping webhook install: AGENTLOOP_WEBHOOK_SECRET unset on the daemon",
+				"component", "daemon", "repo", repo.Name)
 		default:
-			log.Printf("daemon: skip webhook install for repo %s: no webhook-base-url configured on the daemon", repo.Name)
+			slog.WarnContext(ctx, "skipping webhook install: no webhook-base-url configured on the daemon",
+				"component", "daemon", "repo", repo.Name)
 		}
 		return nil
 	}
@@ -118,7 +122,7 @@ func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL
 		return fmt.Errorf("install webhook %s -> %s: %w",
 			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
 	}
-	log.Printf("daemon: webhook installed for repo %s: %s -> %s", repo.Name,
-		redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery))
+	slog.InfoContext(ctx, "webhook installed", "component", "daemon", "repo", repo.Name,
+		"repo_url", redact.URLCredentials(repo.Config.RepoURL), "delivery", redact.URLCredentials(delivery))
 	return nil
 }

@@ -50,10 +50,3 @@ func TestNotifyHonoursCancelledContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
-
-func TestJoinForLogReplacesNewlines(t *testing.T) {
-	got := JoinForLog(errors.Join(errors.New("a"), errors.New("b")))
-	if strings.Contains(got, "\n") {
-		t.Errorf("JoinForLog should collapse newlines, got %q", got)
-	}
-}

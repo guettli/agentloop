@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/containrrr/shoutrrr"
 	"github.com/containrrr/shoutrrr/pkg/router"
@@ -77,13 +76,3 @@ func (n *shoutrrrNotifier) Notify(ctx context.Context, title, body string) error
 type noop struct{}
 
 func (noop) Notify(context.Context, string, string) error { return nil }
-
-// JoinForLog renders a notify error joined from per-channel failures as a
-// single line, so the leader's log stays greppable.
-func JoinForLog(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	return strings.ReplaceAll(msg, "\n", "; ")
-}

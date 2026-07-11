@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -159,7 +159,7 @@ func runScheduler(ctx context.Context, opts schedulerOpts) error {
 		return fmt.Errorf("scheduler: %w", err)
 	}
 	identity := podIdentity()
-	log.Printf("scheduler: joining leader election as %q in namespace %q", identity, client.Namespace)
+	slog.InfoContext(ctx, "joining leader election", "component", "scheduler", "identity", identity, "namespace", client.Namespace)
 
 	dispatcherFactory, err := schedulerDispatcherFactory(ctx, client, opts)
 	if err != nil {
@@ -173,14 +173,14 @@ func runScheduler(ctx context.Context, opts schedulerOpts) error {
 			Name:      opts.LeaseName,
 			Identity:  identity,
 			OnStartedLeading: func(leaderCtx context.Context) {
-				log.Printf("scheduler: became leader; starting tick loop at interval %s", opts.Interval)
+				slog.InfoContext(leaderCtx, "became leader; starting tick loop", "component", "scheduler", "interval", opts.Interval)
 				if err := tickForever(leaderCtx, opts, dispatcherFactory); err != nil &&
 					!errors.Is(err, context.Canceled) {
-					log.Printf("scheduler: tick loop: %v", err)
+					slog.ErrorContext(leaderCtx, "tick loop failed", "component", "scheduler", "err", err)
 				}
 			},
 			OnStoppedLeading: func() {
-				log.Printf("scheduler: lost leadership; the next acquirer will take over")
+				slog.InfoContext(ctx, "lost leadership; the next acquirer will take over", "component", "scheduler")
 			},
 		})
 	}()
@@ -262,7 +262,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 	// The standalone scheduler command has no Web UI / webhook receiver, so it
 	// never accumulates per-issue wake hints — every tick is un-hinted.
 	if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
-		log.Printf("scheduler: tick: %v", err)
+		slog.ErrorContext(ctx, "tick failed", "component", "scheduler", "err", err)
 	}
 	t := time.NewTicker(opts.Interval)
 	defer t.Stop()
@@ -272,7 +272,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 			return ctx.Err()
 		case <-t.C:
 			if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
-				log.Printf("scheduler: tick: %v", err)
+				slog.ErrorContext(ctx, "tick failed", "component", "scheduler", "err", err)
 			}
 		}
 	}
@@ -324,7 +324,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		go func(src repoSource, loopHint, loopOpened *loopHints) {
 			defer wg.Done()
 			if err := runLoopFromSource(ctx, src, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHint, loopOpened); err != nil {
-				log.Printf("loop %s: %v", src.name, err)
+				slog.ErrorContext(ctx, "loop tick failed", "component", "loop", "loop", src.name, "err", err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
 				mu.Unlock()
@@ -358,7 +358,7 @@ func listRepoSources(ctx context.Context, opts schedulerOpts) ([]repoSource, err
 		return nil, fmt.Errorf("config-db LoadAll: %w", err)
 	}
 	if len(repos) == 0 {
-		log.Printf("scheduler: config-db has no repos; nothing to tick this round")
+		slog.InfoContext(ctx, "config-db has no repos; nothing to tick this round", "component", "scheduler")
 		return nil, nil
 	}
 	out := make([]repoSource, len(repos))
@@ -380,7 +380,7 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 		return
 	}
 	if err := gitcred.EnsureGlobalHelper(ctx, host, helperCmd()); err != nil {
-		log.Printf("loop %s: repair global credential helper for %s: %v", loopName, host, err)
+		slog.ErrorContext(ctx, "repair global credential helper failed", "component", "loop", "loop", loopName, "host", host, "err", err)
 		return
 	}
 	globalHelperDone[host] = true
@@ -416,8 +416,9 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 	// wall of repeated 403s.
 	if rateLimits != nil {
 		if st, ok := rateLimits.ActiveFor(repo.Name, repo.Config.RepoURL, time.Now()); ok {
-			log.Printf("loop %s: forge primary rate-limit active until %s (kind=%s); skipping tick",
-				repo.Name, st.LimitedUntil.Format(time.RFC3339), st.Kind)
+			slog.WarnContext(ctx, "forge primary rate-limit active; skipping tick",
+				"component", "loop", "loop", repo.Name,
+				"limited_until", st.LimitedUntil.Format(time.RFC3339), "kind", st.Kind)
 			return nil
 		}
 	}
@@ -446,8 +447,8 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 		// the tick so the daemon stays up while the operator fixes the
 		// configuration; a transient forge outage is bubbled up unchanged.
 		if errors.Is(err, tracker.ErrRepoHostMismatch) {
-			log.Printf("loop %s: repoURL %q is not a live repository on its own host — refusing to start (see issue #449): %v",
-				repo.Name, repo.Config.RepoURL, err)
+			slog.ErrorContext(ctx, "repoURL is not a live repository on its own host — refusing to start (see issue #449)",
+				"component", "loop", "loop", repo.Name, "repo_url", repo.Config.RepoURL, "err", err)
 			return nil
 		}
 		return err

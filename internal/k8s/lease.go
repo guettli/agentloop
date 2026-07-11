@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -112,7 +112,7 @@ func (c *Client) RunLeaderElection(ctx context.Context, cfg LeaderElectionConfig
 			if denied(err) {
 				return fmt.Errorf("k8s: cannot access Lease (check RBAC): %w", err)
 			}
-			log.Printf("leader election: acquire: %v", err)
+			slog.ErrorContext(ctx, "lease acquire failed", "component", "leader-election", "err", err)
 		} else if acquired {
 			c.lead(ctx, cfg)
 		}
@@ -201,11 +201,11 @@ func (c *Client) lead(ctx context.Context, cfg LeaderElectionConfig) {
 		}
 		if err := c.renew(ctx, cfg); err != nil {
 			if time.Since(lastRenew) > cfg.RenewDeadline {
-				log.Printf("leader election: lost lease after renew failures: %v", err)
+				slog.ErrorContext(ctx, "lost lease after renew failures", "component", "leader-election", "err", err)
 				cancel()
 				return
 			}
-			log.Printf("leader election: renew: %v (will retry)", err)
+			slog.WarnContext(ctx, "lease renew failed, will retry", "component", "leader-election", "err", err)
 			continue
 		}
 		lastRenew = time.Now()

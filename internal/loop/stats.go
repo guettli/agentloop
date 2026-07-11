@@ -1,10 +1,8 @@
 package loop
 
 import (
-	"fmt"
-	"log"
+	"log/slog"
 	"sort"
-	"strings"
 
 	"github.com/guettli/agentloop/internal/metrics"
 )
@@ -190,8 +188,7 @@ func newTickStats() *tickStats {
 // stable so the leader Pod's log can be grepped for, e.g., `input.loop/plan=`
 // to see how many issues that prompt saw on each tick.
 func (s *tickStats) log(loopName string) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "tick loop=%s", loopName)
+	attrs := []any{"component", "loop", "loop", loopName}
 
 	keys := make([]string, 0, len(s.inputs))
 	for k := range s.inputs {
@@ -199,22 +196,44 @@ func (s *tickStats) log(loopName string) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Fprintf(&b, " input.%s=%d", k, s.inputs[k])
+		attrs = append(attrs, "input."+k, s.inputs[k])
 	}
 
-	fmt.Fprintf(&b,
-		" started=%d finished_ok=%d finished_fail=%d orphans=%d hung=%d quarantined=%d auto_cleaned=%d"+
-			" ci_held=%d ci_passed=%d ci_failed=%d ci_relaunched=%d ci_pending_timed_out=%d code_pr_closed=%d supervisor_notified=%d issue_updated=%d pr_feedback=%d"+
-			" ci_workflow_issues_created=%d rate_limited=%d auth_hold=%d waiting=%d skipped=%d idle_alerted=%d stuck_alerted=%d"+
-			" merged=%d merge_conflict_fixes=%d waiting_for_review=%d"+
-			" infra_retried=%d infra_escalated=%d timed_out=%d code_prs_reaped=%d stack_retargeted=%d forge_rate_limited=%d",
-		s.started, s.finishedOK, s.finishedFail, s.orphans, s.hung, s.quarantined, s.autoCleaned,
-		s.ciHeld, s.ciPassed, s.ciFailed, s.ciRelaunched, s.ciPendingTimedOut, s.codePRClosed, s.supervisorNotified, s.issueUpdated, s.prFeedbackRelaunched,
-		s.ciWorkflowIssuesCreated, s.rateLimited, s.authHold, s.waiting, s.skipped, s.idleAlerted, s.stuckAlerted,
-		s.merged, s.mergeConflictFixes, s.waitingForReview,
-		s.infraRetried, s.infraEscalated, s.timedOut, s.codePRsReaped, s.stackRetargeted, s.forgeRateLimited)
+	attrs = append(attrs,
+		"started", s.started,
+		"finished_ok", s.finishedOK,
+		"finished_fail", s.finishedFail,
+		"orphans", s.orphans,
+		"hung", s.hung,
+		"quarantined", s.quarantined,
+		"auto_cleaned", s.autoCleaned,
+		"ci_held", s.ciHeld,
+		"ci_passed", s.ciPassed,
+		"ci_failed", s.ciFailed,
+		"ci_relaunched", s.ciRelaunched,
+		"ci_pending_timed_out", s.ciPendingTimedOut,
+		"code_pr_closed", s.codePRClosed,
+		"supervisor_notified", s.supervisorNotified,
+		"issue_updated", s.issueUpdated,
+		"pr_feedback", s.prFeedbackRelaunched,
+		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
+		"rate_limited", s.rateLimited,
+		"auth_hold", s.authHold,
+		"waiting", s.waiting,
+		"skipped", s.skipped,
+		"idle_alerted", s.idleAlerted,
+		"stuck_alerted", s.stuckAlerted,
+		"merged", s.merged,
+		"merge_conflict_fixes", s.mergeConflictFixes,
+		"waiting_for_review", s.waitingForReview,
+		"infra_retried", s.infraRetried,
+		"infra_escalated", s.infraEscalated,
+		"timed_out", s.timedOut,
+		"code_prs_reaped", s.codePRsReaped,
+		"stack_retargeted", s.stackRetargeted,
+		"forge_rate_limited", s.forgeRateLimited)
 
-	log.Println(b.String())
+	slog.Info("tick", attrs...)
 }
 
 // snapshot returns the counters in the package-public metrics.Snapshot shape so

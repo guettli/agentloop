@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -52,11 +52,11 @@ func (r *Runner) adoptWorkers(ctx context.Context) error {
 			return fmt.Errorf("issue %d: write adopted lock: %w", n, err)
 		}
 		if ok {
-			log.Printf("adopt: issue %d: rewrote stale lock (was %q) to live worker %q",
-				n, existing.Match, info.Match)
+			slog.InfoContext(ctx, "rewrote stale lock to live worker",
+				"component", "adopt", "issue", n, "previous_match", existing.Match, "match", info.Match)
 		} else {
-			log.Printf("adopt: issue %d: adopted live worker %q (no prior lock)",
-				n, info.Match)
+			slog.InfoContext(ctx, "adopted live worker (no prior lock)",
+				"component", "adopt", "issue", n, "match", info.Match)
 		}
 	}
 	return nil
@@ -182,8 +182,10 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 		return err
 	}
-	log.Printf("manual-restart: issue %d: reaped stale %s to %s (marker=%v run-dir=%v)",
-		issue.Number, p.InProcessLabel, p.InputLabel, hasMarker, hasRunDir)
+	slog.InfoContext(ctx, "reaped stale in-process label",
+		"component", "manual-restart", "issue", issue.Number,
+		"from", p.InProcessLabel, "to", p.InputLabel,
+		"marker", hasMarker, "run_dir", hasRunDir)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
 }

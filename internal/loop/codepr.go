@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,14 +89,16 @@ func (r *Runner) maybeReapCodePR(ctx context.Context, pr tracker.PR, issueNum in
 // the PR came from a fork, or a previous tick raced on the delete).
 func (r *Runner) closeCodePR(ctx context.Context, pr tracker.PR) error {
 	if err := r.Tracker.CreateComment(ctx, pr.Number, codePRClosedComment); err != nil {
-		log.Printf("code PR #%d: comment: %v", pr.Number, err)
+		slog.ErrorContext(ctx, "comment on orphan code PR failed",
+			"component", "code-pr", "pr", pr.Number, "err", err)
 	}
 	if err := r.Tracker.ClosePR(ctx, pr.Number); err != nil {
 		return fmt.Errorf("close: %w", err)
 	}
 	if pr.Head != "" {
 		if err := r.Tracker.DeleteBranch(ctx, pr.Head); err != nil && !errors.Is(err, forges.ErrNotFound) {
-			log.Printf("code PR #%d: delete branch %q: %v", pr.Number, pr.Head, err)
+			slog.ErrorContext(ctx, "delete code PR branch failed",
+				"component", "code-pr", "pr", pr.Number, "branch", pr.Head, "err", err)
 		}
 	}
 	r.stats.codePRsReaped++
