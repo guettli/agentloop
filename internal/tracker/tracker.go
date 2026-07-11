@@ -491,7 +491,7 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 // client uses an unwrapped transport — production callers always pass a
 // registry; tests that don't care leave it nil.
 func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Client {
-	var inner http.RoundTripper = http.DefaultTransport
+	inner := http.DefaultTransport
 	if obs != nil {
 		inner = &forgeapi.Transport{
 			Next:        http.DefaultTransport,
