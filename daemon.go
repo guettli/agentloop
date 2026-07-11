@@ -136,13 +136,15 @@ func newDaemonCmd() *cobra.Command {
 
 			ctx := cmd.Context()
 
-			// CI viewer backend. The daemon no longer accepts OTLP itself —
-			// a sidecar OpenTelemetry Collector ingests from Dagger and
-			// writes into ClickHouse via the contrib clickhouseexporter.
-			// CLICKHOUSE_DSN tells the daemon which cluster to query for the
-			// /ci/... viewer; it is mandatory (issue #646: agentloop depends
-			// on the otelhouse ClickHouse infra with no fallback). The read
-			// layer and the viewer are the shared
+			// CI viewer backend. The daemon accepts no OTLP itself: it
+			// *pushes* its spans, meters and logs to the multi-tenant
+			// otelhouse gateway, which stamps the tenant from the verified
+			// JWT and writes them into otelhouse's shared ClickHouse with the
+			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
+			// agentloop_ro user (row policies on ResourceAttributes['tenant']
+			// do the isolation); it is mandatory (issue #646: agentloop
+			// depends on the otelhouse ClickHouse infra with no fallback). The
+			// read layer and the viewer are the shared
 			// github.com/guettli/otelhouseview otelstore + ciview packages.
 			otelStore, err := openOTelStore(ctx, os.Getenv("CLICKHOUSE_DSN"))
 			if err != nil {
@@ -366,8 +368,8 @@ func logStartupBuildInfo() {
 // queries otel_metrics_sum over the same connection). CLICKHOUSE_DSN is
 // mandatory: agentloop depends on the otelhouse ClickHouse infra and has no
 // fallback (issue #646), so an empty DSN or an unreachable ClickHouse is a
-// hard startup failure. Retention is handled by the Collector + ClickHouse
-// TTL, not by the daemon.
+// hard startup failure. Retention is handled by otelhouse's ClickHouse TTL,
+// not by the daemon.
 func openOTelStore(ctx context.Context, dsn string) (forgeusage.ClickHouse, error) {
 	if dsn == "" {
 		return forgeusage.ClickHouse{}, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")

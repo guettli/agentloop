@@ -591,9 +591,11 @@ paths:
       summary: Historical forge API call ranking backed by ClickHouse.
       description: |
         Returns the top-N forge callers over a query window, computed from
-        the `agentloop_forge_api_requests_total` counter the OTel Collector's
-        Prometheus receiver scrapes from the daemon's `/metrics` endpoint and
-        writes to ClickHouse (issue #645). Unlike `/forge-api/budget` — which
+        the `agentloop_forge_api_requests_total` counter the daemon itself
+        pushes over OTLP to the otelhouse gateway, which writes it into
+        ClickHouse's `otel_metrics_sum` (issue #645). Nothing scrapes the
+        daemon: the same meter that backs `/metrics` is exported directly.
+        Unlike `/forge-api/budget` — which
         reads a 90-minute in-memory rolling window that resets on daemon
         restart — this endpoint answers "over the last 24h/7d, which part of
         agentloop drove the most calls?" and survives restarts.

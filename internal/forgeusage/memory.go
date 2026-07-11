@@ -18,8 +18,8 @@ type Memory struct {
 }
 
 // Sample is one seeded fixture row for Memory. Tests use Write to load a set
-// of (op, route, repo, loop, calls) samples that stand in for what the OTel
-// Collector's Prometheus scrape would have written to ClickHouse.
+// of (op, route, repo, loop, calls) samples that stand in for what the daemon's
+// OTLP metric push would have landed in ClickHouse via the otelhouse gateway.
 type Sample struct {
 	Op    string
 	Route string

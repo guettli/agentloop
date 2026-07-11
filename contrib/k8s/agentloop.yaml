@@ -86,6 +86,28 @@ stringData:
   GITHUB_TOKEN: "ghp_replace_me"
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
+
+  # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
+  # over OTLP straight to the multi-tenant otelhouse gateway — there is no
+  # collector in this namespace — and reads spans/logs/metrics back out of
+  # otelhouse's shared ClickHouse.
+  #
+  # OTLP_JWT is the per-tenant EdDSA JWT the gateway verifies. It derives the
+  # tenant from the verified claim and stamps ResourceAttributes['tenant']
+  # itself, so a producer cannot write into another tenant's rows. Without it
+  # every export is rejected and all three signals are silently lost (telemetry
+  # never fails the work, so nothing crashes — you just see no data).
+  OTLP_JWT: "replace_me_with_the_tenant_jwt"
+
+  # Read-back DSN for the CI trace viewer (/ci/...) and the forge-API usage
+  # panel. It points at otelhouse's SHARED ClickHouse as the read-only
+  # `agentloop_ro` user; isolation is ClickHouse row policies on
+  # ResourceAttributes['tenant'], not a private database.
+  #
+  # MANDATORY for `agentloop daemon` and `agentloop serve`: an empty or
+  # unopenable DSN is a hard startup failure (issue #646 removed the fallback).
+  # `agentloop scheduler` never reads ClickHouse and ignores it.
+  CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
 # the SSH env + volumes in the worker PodSpec to take the credential helper out
@@ -243,7 +265,12 @@ data:
           ],
           "env": [
             { "name": "HOME", "value": "/home/agentloop" },
-            { "name": "XDG_CACHE_HOME", "value": "/data" }
+            { "name": "XDG_CACHE_HOME", "value": "/data" },
+            { "name": "OTLP_JWT", "valueFrom": { "secretKeyRef": { "name": "agentloop-secrets", "key": "OTLP_JWT" } } },
+            { "name": "OTEL_EXPORTER_OTLP_ENDPOINT",  "value": "http://otelhouse-gateway.otelhouse.svc:4318" },
+            { "name": "OTEL_EXPORTER_OTLP_PROTOCOL",  "value": "http/protobuf" },
+            { "name": "OTEL_EXPORTER_OTLP_HEADERS",   "value": "Authorization=Bearer $(OTLP_JWT)" },
+            { "name": "OTEL_RESOURCE_ATTRIBUTES",     "value": "tenant=agentloop" }
           ],
           "volumeMounts": [
             { "name": "data",          "mountPath": "/data" },
@@ -300,7 +327,8 @@ spec:
             - --lease-name=agentloop
             - --job-template=agentloop-job-template
           env:
-            # Downward API: lease identity == Pod name.
+            # Downward API: lease identity == Pod name. Also stamped onto every
+            # span/metric/log record as agentloop.pod.
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -309,9 +337,48 @@ spec:
               value: /home/agentloop
             - name: XDG_CACHE_HOME
               value: /data
+
+            # Telemetry export (docs/otel.md). Traces, metrics AND logs go
+            # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —
+            # no collector runs in this namespace, and nothing scrapes the Pod.
+            #
+            # OTLP_JWT must be listed here rather than left to `envFrom`: only
+            # variables declared in this `env:` block can be referenced with
+            # $(...) by a later entry, and OTEL_EXPORTER_OTLP_HEADERS needs it.
+            - name: OTLP_JWT
+              valueFrom:
+                secretKeyRef:
+                  name: agentloop-secrets
+                  key: OTLP_JWT
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otelhouse-gateway.otelhouse.svc:4318
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: http/protobuf
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              value: Authorization=Bearer $(OTLP_JWT)
+            # The gateway re-derives the tenant from the verified JWT claim and
+            # overwrites ResourceAttributes['tenant'], so this is a hint, not a
+            # trust boundary. Keep it equal to the tenant the JWT was issued for.
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: tenant=agentloop
+
+            # Logging (internal/logging). JSON is already the default inside a
+            # Pod; uncomment to force a format, or to raise the level.
+            # - name: AGENTLOOP_LOG_FORMAT
+            #   value: json
+            # - name: AGENTLOOP_LOG_LEVEL
+            #   value: debug
           envFrom:
+            # Forge tokens + CLICKHOUSE_DSN. The scheduler serves no HTTP and
+            # never reads ClickHouse, so the DSN is inert here — it is in the
+            # Secret for the `agentloop daemon` variant below.
             - secretRef:
                 name: agentloop-secrets
+          # No probes on this container on purpose: `agentloop scheduler` serves
+          # no HTTP at all (no /livez, no /readyz — those live on daemon/serve).
+          # Liveness here would have nothing to talk to. See "Running the
+          # single-Pod daemon instead" in KUBERNETES.md for the daemon variant,
+          # which does get probes.
           volumeMounts:
             - name: data
               mountPath: /data
@@ -324,6 +391,29 @@ spec:
         - name: home
           emptyDir: {}
 ---
+# The `agentloop daemon` variant (single Pod, webhooks, Web UI, CI viewer).
+# See KUBERNETES.md "Running the single-Pod daemon instead". Change the
+# Deployment above to `replicas: 1`, swap the command to
+# ["agentloop", "daemon"], drop --lease-name and the PodDisruptionBudget, and
+# add the container bits below. CLICKHOUSE_DSN (already in the Secret, arriving
+# via envFrom) is mandatory for daemon: an empty DSN is a hard startup failure.
+#
+#     ports:
+#       - name: http
+#         containerPort: 8080
+#     livenessProbe:
+#       httpGet: { path: /livez, port: http }
+#       periodSeconds: 10
+#       failureThreshold: 3
+#     readinessProbe:
+#       httpGet: { path: /readyz, port: http }
+#       periodSeconds: 10
+#       failureThreshold: 3
+#
+# /livez checks nothing external on purpose (a ClickHouse outage must not
+# restart the daemon and destroy the in-flight tick); /readyz checks the config
+# DB and the passkey store, but not ClickHouse. See docs/otel.md.
+#
 # Keep at least one leader available across voluntary disruptions (node drain,
 # rollout). The Lease takes care of leader handoff; the PDB ensures we never
 # go to zero candidate Pods during a maintenance window.

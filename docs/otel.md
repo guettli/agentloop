@@ -1,24 +1,142 @@
-# OpenTelemetry pipeline and CI viewer
+# Observability: logs, metrics, traces
 
-The agentloop daemon embeds a static HTML CI viewer at `/ci/<traceID>`. The
-viewer reads spans and logs from ClickHouse — written there by a sidecar
-OpenTelemetry Collector that terminates OTLP from Dagger pipelines and any
-other producer.
+agentloop is both an OpenTelemetry *producer* and an OpenTelemetry *reader*.
+It emits all three signals — logs, metrics and traces — over OTLP, and it reads
+spans and logs back out of ClickHouse to render the CI viewer at
+`/ci/<traceID>`.
+
+There is **no collector in agentloop's namespace**. The daemon talks OTLP
+directly to the multi-tenant **otelhouse gateway**, which authenticates the
+tenant, stamps the tenant attribute and writes into a ClickHouse cluster shared
+by all tenants.
 
 ```
- Dagger / agentloop / future apps
-            │ OTLP/HTTP (Bearer auth)
-            ▼
-   OpenTelemetry Collector  ──►  ClickHouse
-     • otlphttp receiver         (otel_traces,
-     • clickhouse exporter        otel_logs,
-     • bearertokenauth            otel_metrics
-     • batch / memory_limiter     — contrib schema)
-            ▲
-            │ SQL (read-only)
-   agentloop daemon
-     • CI viewer reads spans+logs from ClickHouse
+ agentloop daemon / scheduler / worker Pods        Dagger, other producers
+   • traces  (internal/tracing)                             │
+   • metrics (internal/metrics)                             │
+   • logs    (internal/logging)                             │
+            │                                               │
+            └──────── OTLP/HTTP + Bearer <tenant JWT> ──────┘
+                                │
+                                ▼
+                   otelhouse-gateway.otelhouse.svc:4318
+                     • verifies the EdDSA tenant JWT
+                     • stamps ResourceAttributes['tenant']
+                     • stock clickhouseexporter
+                                │
+                                ▼
+                     shared ClickHouse (otelhouse)
+                       otel_traces / otel_logs /
+                       otel_metrics_* — contrib schema
+                                │
+                                │ SQL, read-only, user `agentloop_ro`
+                                │ (row policies scope rows to tenant=agentloop)
+                                ▼
+                          agentloop daemon
+                            • /ci/<traceID> viewer (spans + logs)
+                            • /forge-api historical usage panel (metrics)
 ```
+
+## Configuration
+
+Export is the standard OTel environment, read by the SDK itself. In the
+reference Kubernetes deployment (`contrib/k8s/agentloop.yaml`):
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://otelhouse-gateway.otelhouse.svc:4318"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $OTLP_JWT"
+export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
+```
+
+- **`OTLP_JWT`** is the per-tenant EdDSA JWT, held in the `agentloop-secrets`
+  Secret and injected as an env var. The gateway verifies it and derives the
+  tenant from the *verified claim* — a producer cannot forge a foreign tenant
+  by setting `OTEL_RESOURCE_ATTRIBUTES=tenant=someone-else`, because the
+  gateway overwrites `ResourceAttributes['tenant']`. Without `OTLP_JWT` the
+  gateway rejects the export and the signal is silently lost (telemetry never
+  fails the work).
+- **With no endpoint set, export is off and costs nothing.** That is the normal
+  state for the local subcommands (`doctor`, `init`, `status`). An unreachable
+  gateway never keeps agentloop down: telemetry is not a dependency of doing
+  the work.
+
+Read-back is `CLICKHOUSE_DSN`, pointing at the same shared ClickHouse as the
+read-only `agentloop_ro` user:
+
+```sh
+export CLICKHOUSE_DSN="clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
+```
+
+`CLICKHOUSE_DSN` is **mandatory** for `daemon` and `serve` (issue #646):
+agentloop depends on the otelhouse ClickHouse infra with no fallback, so an
+empty DSN or an unopenable DSN is a hard startup failure. Isolation on the read
+side is *not* a separate database — it is ClickHouse **row policies** on
+`ResourceAttributes['tenant']`, so `agentloop_ro` sees only agentloop's rows of
+the shared tables. `agentloop scheduler` does not read ClickHouse and does not
+need the DSN.
+
+Logging has two knobs of its own:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `AGENTLOOP_LOG_FORMAT` | `json` \| `text` | `json` in a Pod, `text` on a terminal |
+| `AGENTLOOP_LOG_LEVEL` | `debug` \| `info` \| `warn` \| `error` | `info` |
+
+The format default is environment-sensitive rather than fixed: the daemon and
+scheduler only ever run in a Pod, where a parser wants JSON; `doctor` / `init` /
+`status` run in front of a human, where JSON is hostile. Presence of
+`KUBERNETES_SERVICE_HOST` decides. `debug` also turns on `source` (file:line).
+
+## The three signals
+
+### Logs
+
+Everything goes through `log/slog` via `internal/logging` — the stdlib `log`
+package is gone. Two things make the package more than a `slog.New` call:
+
+- **Redaction happens in the handler.** Every message and every attribute value
+  passes through `redact.Content` before it reaches any writer. Log lines are
+  assembled from forge payloads, agent output and error strings, all of which
+  can carry a token; redacting at the handler means a call site *cannot* forget
+  to.
+- **Trace correlation.** The handler reads the span out of the record's
+  context, so a line emitted inside a span carries `trace_id` and `span_id` and
+  lands next to that span in the `/ci/<traceID>` viewer. Call sites get this for
+  free as long as they pass a context — which is why the code uses the
+  `...Context` slog variants wherever a `ctx` is in scope.
+
+Records fan out to **stderr and OTLP**. stderr stays in the list even when OTLP
+is on: `kubectl logs` is the first thing anyone reaches for when a Pod
+misbehaves, and it must not go quiet because the telemetry backend is the thing
+that broke.
+
+### Metrics
+
+`internal/metrics` records agentloop's counters, gauges and histograms into one
+OpenTelemetry `MeterProvider` per process, feeding **two readers**:
+
+- a **Prometheus exporter**, scraped at `GET /metrics` on `daemon` / `serve`
+  (Prometheus text exposition; unauthenticated, like the probes, because a
+  scraper carries no session cookie);
+- an **OTLP periodic reader** that *pushes* the same meters to the gateway
+  whenever `OTEL_EXPORTER_OTLP_ENDPOINT` (or
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set — the same switch that turns
+  tracing on, with the same resource (`service.name=agentloop` plus whatever
+  `OTEL_RESOURCE_ATTRIBUTES` carries).
+
+Nothing scrapes agentloop on the cluster's behalf; the push is how meters reach
+ClickHouse (`otel_metrics_sum` / `otel_metrics_gauge` / `otel_metrics_histogram`).
+With the endpoint unset the MeterProvider keeps only the Prometheus reader, so
+`/metrics` works identically with nothing else deployed.
+
+The registry is process-local: counters accumulate from the first tick after
+start and reset to zero on restart. `rate()` / `increase()` handle the reset.
+
+### Traces
+
+See "agentloop emits its own traces" below. Spans land in `otel_traces`, and
+the log records emitted inside them in `otel_logs`, joined on `TraceId`.
 
 ## agentloop emits its own traces
 
@@ -44,131 +162,71 @@ Dagger's spans while emitting none of its own. It now emits.
 - **Log lines join the trace.** `internal/logging` reads the span from the
   context, so a log emitted inside a span carries `trace_id`/`span_id`.
 
-Configuration is the standard OTel environment — `OTEL_EXPORTER_OTLP_ENDPOINT`,
-`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_RESOURCE_ATTRIBUTES`. **With no endpoint
-set, tracing is off and costs nothing**, which is the normal state for the local
-subcommands (`doctor`, `init`, `status`). A collector that is unreachable never
-keeps agentloop down: telemetry is not a dependency of doing the work.
+## Health probes
 
-## Breaking change from the previous Postgres-backed receiver
+The Web UI server exposes three unauthenticated probe endpoints (the kubelet
+carries no session cookie, and they leak nothing — `ok`, or a store error):
 
-The `DATABASE_URL` + `AGENTLOOP_OTEL_TOKEN` opt-in mode is gone. The daemon no
-longer exposes `POST /v1/traces` or `POST /v1/logs`, and the `otel_spans` /
-`otel_logs` Postgres tables are no longer touched. Operators upgrade by:
+| Endpoint | Checks |
+| --- | --- |
+| `GET /livez` | **Nothing external.** If the mux can answer, the process is alive. |
+| `GET /readyz` | The config DB (a real query) and the passkey store directory. |
+| `GET /healthz` | Alias of `/livez`. |
 
-1. Deploying an OpenTelemetry Collector (see
-   [`contrib/otel-collector/`](../contrib/otel-collector/) for a docker-compose
-   stack and config).
-2. Re-pointing Dagger (and any other producer) at the Collector's `/v1/traces`
-   and `/v1/logs` endpoints.
-3. **Required**: setting `CLICKHOUSE_DSN` on the daemon. Issue #646 removed
-   the "empty DSN silently disables the viewer" fallback — agentloop now
-   depends on the otelhouse ClickHouse infra and refuses to start without it.
-4. Removing `DATABASE_URL` and `AGENTLOOP_OTEL_TOKEN` from the daemon
-   environment — the daemon no longer reads either.
+Liveness depends on nothing on purpose. If it pinged ClickHouse or the config
+DB, an outage in either would fail the probe, Kubernetes would restart the
+daemon, the dependency would still be down, and the daemon would CrashLoop —
+turning someone else's outage into ours while destroying the in-flight tick and
+the adopted worker Jobs.
 
-Historical traces are not migrated. The 30-day retention window means data
-ages out naturally either way.
+ClickHouse is checked by **neither** probe. It backs the CI viewer, which is a
+nice-to-have: with it down the daemon still receives webhooks, still runs ticks,
+still dispatches agents. Failing readiness on it would pull the webhook receiver
+out of the Service and silently stop deliveries over a broken trace page. The
+viewer returns its own 503 instead.
 
-## Daemon configuration
+The reference Deployment wires `livez` as the liveness probe and `readyz` as the
+readiness probe — see [KUBERNETES.md](../KUBERNETES.md).
 
-Set `CLICKHOUSE_DSN` to the clickhouse-go connection string for the cluster
-the Collector writes to. The daemon needs read-only access to the
-`otel_traces` and `otel_logs` tables in the configured database; a dedicated
-ClickHouse user with `SELECT` privileges is recommended.
+## Producing telemetry from another process
 
-```sh
-export CLICKHOUSE_DSN="clickhouse://reader:READPW@clickhouse:9000/otel?dial_timeout=10s"
-```
-
-`CLICKHOUSE_DSN` is mandatory (issue #646): agentloop depends on the
-otelhouse ClickHouse infra with no fallback, so the daemon (and `agentloop
-serve`) exits non-zero if the variable is unset or the DSN cannot be opened.
-
-## Collector configuration
-
-A worked example lives at
-[`contrib/otel-collector/config.yaml`](../contrib/otel-collector/config.yaml).
-Key choices:
-
-- `bearertokenauth` terminates the `AGENTLOOP_OTEL_TOKEN` Bearer token at the
-  Collector. The daemon no longer sees the token; producers continue to set
-  `Authorization=Bearer $AGENTLOOP_OTEL_TOKEN` the same way.
-- `memory_limiter` + `batch` smooth bursty CI traffic before the
-  `clickhouseexporter` writes.
-- `clickhouseexporter` with `create_schema: true` lets the Collector own the
-  tables. `ttl: 720h` replaces the daemon's old hourly purge.
-
-## Pointing Dagger at the Collector
-
-Set the standard OpenTelemetry environment variables to the Collector's
-endpoint (not the daemon's):
+Any process configured with the same `OTEL_EXPORTER_OTLP_*` env vars lands its
+signals in the same ClickHouse, under the tenant its JWT claims — Dagger
+pipelines included:
 
 ```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.example.com
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $AGENTLOOP_OTEL_TOKEN"
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://otelhouse-gateway.otelhouse.svc:4318"
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $OTLP_JWT"
 dagger -m .dagger call check --source=.
 ```
 
-OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is also accepted by the
-contrib Collector; pick whichever your exporter prefers.
+OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is accepted too; pick
+whichever your exporter prefers.
 
-## Producing metrics from an arbitrary OTel SDK
+## The forge API budget dashboard
 
-The Collector pipeline already accepts metrics, so any process configured with
-the same `OTEL_EXPORTER_OTLP_*` env vars lands its meters in ClickHouse's
-`otel_metrics` table. Dagger does not export metrics today; the example here
-is for a Go service using the OTel SDK:
-
-```go
-exporter, _ := otlpmetrichttp.New(ctx,
-    otlpmetrichttp.WithEndpoint("otel.example.com"),
-    otlpmetrichttp.WithHeaders(map[string]string{
-        "Authorization": "Bearer " + os.Getenv("AGENTLOOP_OTEL_TOKEN"),
-    }),
-)
-provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)))
-```
-
-The agentloop UI does not render arbitrary meters yet, but the daemon
-exposes a purpose-built "GitHub API budget" dashboard at `/forge-api`
-(issue #632). It reads the forge HTTP call counters and `X-RateLimit-*`
-gauges the daemon already collects in-memory (see `internal/metrics` and
-`GET /api/v1/forge-api/budget`) and surfaces:
+The agentloop UI does not render arbitrary meters, but the daemon exposes a
+purpose-built "GitHub API budget" dashboard at `/forge-api` (issue #632). It
+reads the forge HTTP call counters and `X-RateLimit-*` gauges the daemon
+collects in-memory (see `internal/metrics` and `GET /api/v1/forge-api/budget`)
+and surfaces:
 
 - calls per hour, broken down by op / route / repo, over a rolling window;
 - the live rate-limit headroom per (loop, repo, resource);
-- a straight-line projection of when the remaining budget hits zero at
-  the current burn rate, with a loud banner when the projection falls
-  under 10 minutes (or remaining under 10% of the limit) — so an operator
-  sees exhaustion coming before a 403 lands.
+- a straight-line projection of when the remaining budget hits zero at the
+  current burn rate, with a loud banner when the projection falls under 10
+  minutes (or remaining under 10% of the limit) — so an operator sees
+  exhaustion coming before a 403 lands.
 
-Since the OTel metric SDK landed in `internal/metrics`, the daemon also
-*pushes* the same meters over OTLP whenever `OTEL_EXPORTER_OTLP_ENDPOINT`
-(or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set — the same switch that
-turns tracing on, with the same resource (`service.name=agentloop` plus
-whatever `OTEL_RESOURCE_ATTRIBUTES` carries). With the endpoint unset the
-MeterProvider keeps only the Prometheus reader, so `/metrics` works
-identically with no collector in sight.
-
-For cross-process aggregation, or a persistent view across restarts,
-scrape the daemon's `/metrics` endpoint into the OTel Collector (a
-`prometheus` receiver on the same Collector) — the forge counters
-(`agentloop_forge_api_requests_total`,
-`agentloop_forge_api_ratelimit_remaining`) then land in ClickHouse's
-`otel_metrics_sum`/`otel_metrics_gauge` tables the same way any other
-meter would. The receiver is committed as part of
-[`contrib/otel-collector/config.yaml`](../contrib/otel-collector/config.yaml);
-point `AGENTLOOP_METRICS_ENDPOINT` at the daemon's `host:port` (default:
-`agentloop:8080`).
-
-The Web UI's `/forge-api` page then adds a **"Historical usage (ClickHouse)"**
-panel underneath the live budget: pick a window (1h / 24h / 7d / 30d) and a
-group-by (`op`, `route`, `repo` or `loop`) and the panel ranks the top-N
-callers over that window (issue #645). The endpoint is
+Underneath it sits a **"Historical usage (ClickHouse)"** panel: pick a window
+(1h / 24h / 7d / 30d) and a group-by (`op`, `route`, `repo` or `loop`) and the
+panel ranks the top-N callers over that window (issue #645). It reads back the
+`agentloop_forge_api_requests_total` counter the daemon **pushed over OTLP**,
+out of `otel_metrics_sum` (`internal/forgeusage`) — so unlike the in-memory
+budget panel it survives restarts and reaches back days. The endpoint is
 `GET /api/v1/forge-api/usage`; it returns `503` with
-`code: "clickhouse-not-configured"` when the daemon has no `CLICKHOUSE_DSN`
+`code: "clickhouse-not-configured"` when the daemon has no usage store wired,
 so the SPA can render a clean "not configured" state.
 
 ## Viewing runs
@@ -180,12 +238,26 @@ so the SPA can render a clean "not configured" state.
   collapsible and the per-span logs hide behind a `Logs` toggle so noisy
   steps don't drown out the rest of the page.
 
-## Storage
+The read layer and the HTML renderer are the shared
+`github.com/guettli/otelhouseview` `otelstore` + `ciview` packages, not
+agentloop code. Only `internal/forgeusage` — the agentloop-specific
+forge-API-usage query — lives here.
 
-Spans and logs land in the contrib clickhouseexporter's `otel_traces` and
-`otel_logs` tables. Resource attributes are stored as
-`Map(LowCardinality(String), String)`, so the viewer can reconstruct a full
-trace with a single `SELECT … WHERE TraceId = ?` per table.
+## Storage and retention
 
-Retention is owned by the Collector / ClickHouse TTL — the daemon does not
-run a purge loop.
+Spans, logs and metrics land in the contrib clickhouseexporter's `otel_traces`,
+`otel_logs` and `otel_metrics_*` tables. Resource attributes are stored as
+`Map(LowCardinality(String), String)`, so the viewer reconstructs a full trace
+with a single `SELECT … WHERE TraceId = ?` per table — and the same map is what
+the row policies filter on.
+
+Retention is owned by the otelhouse ClickHouse TTL. The daemon runs no purge
+loop.
+
+## History
+
+The daemon used to accept OTLP itself (`POST /v1/traces`, `POST /v1/logs`) into
+Postgres, and later fronted ClickHouse with a per-namespace collector. Both are
+gone: there is no OTLP receiver in agentloop, no `/v1/*` ingest path on
+`agentloop.thomas-guettler.de`, and no collector in the namespace. Historical
+data was not migrated; the retention window ages it out either way.

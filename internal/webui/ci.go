@@ -13,9 +13,10 @@ import (
 // every request (the viewer is not paginated yet).
 const ciIndexLimit = 200
 
-// handleCIIndex renders the list of recent CI runs persisted by the OTLP
-// receiver. Available only when cfg.OTelStore is wired (the route is not
-// registered otherwise).
+// handleCIIndex renders the list of recent CI runs read back from otelhouse's
+// shared ClickHouse — where the otelhouse gateway landed the spans agentloop
+// and Dagger exported over OTLP. cfg.OTelStore is mandatory (validated in New),
+// so this route is always registered.
 func (s *Server) handleCIIndex(w http.ResponseWriter, r *http.Request) {
 	summaries, err := s.cfg.OTelStore.ListTraces(r.Context(), ciIndexLimit)
 	if err != nil {

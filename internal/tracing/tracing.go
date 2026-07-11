@@ -11,9 +11,13 @@
 // tenant=agentloop here, which is what scopes an instance to its own rows in
 // the shared otelhouse ClickHouse).
 //
+// Spans go straight to the multi-tenant otelhouse gateway — there is no
+// collector in agentloop's namespace. The gateway verifies the JWT, stamps the
+// tenant it claims and writes through the stock clickhouseexporter.
+//
 // With OTEL_EXPORTER_OTLP_ENDPOINT unset, Setup installs nothing and tracing is
 // a no-op. That is the common case for the local CLI subcommands (doctor, init,
-// status), which must not try to reach a collector that is not there.
+// status), which must not try to reach a gateway that is not there.
 package tracing
 
 import (
