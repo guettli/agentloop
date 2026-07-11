@@ -60,6 +60,21 @@ func TestClassifyWait(t *testing.T) {
 			iv:   IssueView{Result: &agent.Result{Crashed: true}},
 			want: WaitStateFailed,
 		},
+		{
+			name: "closed dominates a no-run issue (issue #763)",
+			iv:   IssueView{Closed: true},
+			want: WaitStateClosed,
+		},
+		{
+			name: "closed dominates a live lock — nothing to wait on once it's done",
+			iv:   IssueView{Closed: true, HasLock: true, LockLive: true, Result: &agent.Result{Success: true}},
+			want: WaitStateClosed,
+		},
+		{
+			name: "closed dominates a prior failure — issue is terminated regardless",
+			iv:   IssueView{Closed: true, Result: &agent.Result{ErrorMessage: "boom"}},
+			want: WaitStateClosed,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -74,7 +89,7 @@ func TestClassifyWait(t *testing.T) {
 // and rejects anything else, since the API handler relies on it to reject
 // bad ?wait= values with 400 instead of silently dropping them.
 func TestParseWaitState(t *testing.T) {
-	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed"} {
+	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed", "closed"} {
 		if _, ok := ParseWaitState(s); !ok {
 			t.Errorf("ParseWaitState(%q) = false, want true", s)
 		}
