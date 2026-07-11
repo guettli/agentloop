@@ -320,6 +320,13 @@ func (s *Server) routes() {
 	// fronts it with a TLS/auth proxy (same pattern as the rest of the Web UI).
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
+	// Probes, unauthenticated for the same reason as /metrics: the kubelet does
+	// not carry a session cookie. They leak nothing — "ok" or a store error.
+	// See health.go for why liveness and readiness check different things.
+	s.mux.HandleFunc("GET /livez", s.handleLivez)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /healthz", s.handleLivez)
+
 	// CI viewer. cfg.OTelStore is required (validated in New), so the routes
 	// are always registered. OTLP ingestion runs in a sidecar OpenTelemetry
 	// Collector that lands data in ClickHouse; the daemon queries those
