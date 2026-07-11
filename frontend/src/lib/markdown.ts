@@ -6,7 +6,7 @@
 // bold/italic, links (http/https only), unordered lists, and GFM tables —
 // which keeps the bundle tiny and the output safe without a parser dependency.
 
-function escapeHtml(s: string): string {
+export function escapeHtml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -14,7 +14,10 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function inline(s: string): string {
+// Exported so callers rendering a single line of markdown (e.g. a plan
+// question in QuestionsForm) can reuse the same inline transforms without
+// invoking the block-level pipeline.
+export function inline(s: string): string {
   // Inline code first so its contents are not further transformed.
   s = s.replace(/`([^`]+)`/g, (_m, code) => `<code>${code}</code>`);
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
