@@ -1,0 +1,133 @@
+package logging
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	otellog "go.opentelemetry.io/otel/log/global"
+	"go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.27.0"
+
+	"github.com/guettli/agentloop/internal/buildinfo"
+)
+
+// otlpShutdownTimeout bounds the final log flush, for the same reason the trace
+// flush is bounded: worth a couple of seconds, never worth hanging a rollout.
+const otlpShutdownTimeout = 5 * time.Second
+
+// serviceName must match internal/tracing.ServiceName. Logs and spans are
+// joined on service.name + trace_id in the viewer, so a mismatch would quietly
+// break correlation.
+const serviceName = "agentloop"
+
+// setupOTLP builds a LoggerProvider that ships log records to the collector,
+// and returns the slog.Handler that feeds it.
+//
+// Why this exists: slog alone writes to stderr, which reaches `kubectl logs`
+// and nothing else. The spans and metrics agentloop emits land in ClickHouse,
+// so without this the one signal you most want beside a span — the log line the
+// code actually wrote — is the one signal missing from the viewer.
+//
+// Returns (nil, no-op) when no OTLP endpoint is configured, which is the normal
+// state for the local subcommands.
+func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, error) {
+	noop := func(context.Context) error { return nil }
+
+	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") == "" {
+		return nil, noop, nil
+	}
+
+	exp, err := otlploghttp.New(ctx)
+	if err != nil {
+		return nil, noop, fmt.Errorf("logging: build OTLP log exporter: %w", err)
+	}
+
+	// Same resource as internal/tracing: WithFromEnv picks up
+	// OTEL_RESOURCE_ATTRIBUTES, which is where the deployment sets
+	// tenant=agentloop — the attribute the otelhouse gateway's row policies
+	// key on.
+	res, err := resource.New(ctx,
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+		resource.WithAttributes(
+			semconv.ServiceName(serviceName),
+			semconv.ServiceVersion(buildinfo.Get().Version),
+			attribute.String("agentloop.pod", os.Getenv("POD_NAME")),
+		),
+	)
+	if err != nil {
+		return nil, noop, fmt.Errorf("logging: build resource: %w", err)
+	}
+
+	lp := log.NewLoggerProvider(
+		log.WithProcessor(log.NewBatchProcessor(exp)),
+		log.WithResource(res),
+	)
+	otellog.SetLoggerProvider(lp)
+
+	// The bridge reads the span from each record's context itself, so a log
+	// emitted inside a tick lands on that tick's trace in the viewer.
+	h := otelslog.NewHandler(serviceName, otelslog.WithLoggerProvider(lp))
+
+	return h, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, otlpShutdownTimeout)
+		defer cancel()
+		return lp.Shutdown(ctx)
+	}, nil
+}
+
+// fanout dispatches every record to each handler.
+//
+// stderr stays in the list even when OTLP is on: `kubectl logs` is the first
+// thing anyone reaches for when a Pod is misbehaving, and it must not go quiet
+// because the collector is the thing that broke.
+type fanout struct {
+	handlers []slog.Handler
+}
+
+func (f *fanout) Enabled(ctx context.Context, l slog.Level) bool {
+	for _, h := range f.handlers {
+		if h.Enabled(ctx, l) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fanout) Handle(ctx context.Context, r slog.Record) error {
+	var firstErr error
+	for _, h := range f.handlers {
+		if !h.Enabled(ctx, r.Level) {
+			continue
+		}
+		// Each handler gets its own clone: a handler may retain or mutate the
+		// record, and slog.Record shares its attribute backing array.
+		if err := h.Handle(ctx, r.Clone()); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (f *fanout) WithAttrs(attrs []slog.Attr) slog.Handler {
+	out := make([]slog.Handler, len(f.handlers))
+	for i, h := range f.handlers {
+		out[i] = h.WithAttrs(attrs)
+	}
+	return &fanout{handlers: out}
+}
+
+func (f *fanout) WithGroup(name string) slog.Handler {
+	out := make([]slog.Handler, len(f.handlers))
+	for i, h := range f.handlers {
+		out[i] = h.WithGroup(name)
+	}
+	return &fanout{handlers: out}
+}

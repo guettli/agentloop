@@ -91,12 +91,46 @@ func New(w io.Writer, o Options) *slog.Logger {
 
 // Setup installs a logger built from the environment as the slog default, so
 // the package-level slog.InfoContext/ErrorContext calls scattered across the
-// codebase route through it. Returns the logger for callers that want to pass
-// it explicitly.
-func Setup() *slog.Logger {
-	l := New(os.Stderr, OptionsFromEnv())
+// codebase route through it.
+//
+// When an OTLP endpoint is configured, records fan out to stderr AND to the
+// collector, so a log line lands beside the span it was emitted under. stderr
+// stays in the fan-out either way: `kubectl logs` is the first thing anyone
+// reaches for when a Pod misbehaves, and it must not go quiet because the
+// collector is the thing that broke.
+//
+// The returned shutdown flushes buffered log records. Call it with a context
+// detached from the one SIGTERM cancels — see main.go.
+func Setup(ctx context.Context) (*slog.Logger, func(context.Context) error) {
+	o := OptionsFromEnv()
+	ho := &slog.HandlerOptions{Level: o.Level, AddSource: o.AddSource}
+
+	var stderr slog.Handler
+	if o.JSON {
+		stderr = slog.NewJSONHandler(os.Stderr, ho)
+	} else {
+		stderr = slog.NewTextHandler(os.Stderr, ho)
+	}
+
+	sinks := []slog.Handler{stderr}
+
+	otlp, shutdown, err := setupOTLP(ctx)
+	if err != nil {
+		// Not fatal, and reported through the stderr-only logger we already
+		// have: a collector that cannot be reached must not keep agentloop
+		// down, and it must certainly not cost us stderr logging too.
+		slog.New(&handler{Handler: stderr}).WarnContext(ctx, "OTLP log export disabled", "err", err)
+	}
+	if otlp != nil {
+		sinks = append(sinks, otlp)
+	}
+
+	// The redacting handler wraps the fan-out rather than each sink, so
+	// redaction and trace correlation happen exactly once and every sink
+	// receives the same scrubbed record.
+	l := slog.New(&handler{Handler: &fanout{handlers: sinks}})
 	slog.SetDefault(l)
-	return l
+	return l, shutdown
 }
 
 // handler redacts every record and stamps trace correlation onto it.
