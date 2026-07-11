@@ -18,6 +18,7 @@ import (
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui"
+
 	"github.com/guettli/agentloop/internal/webui/spa"
 	"github.com/guettli/agentloop/internal/webui/store"
 )
@@ -85,6 +86,13 @@ func newServeCmd() *cobra.Command {
 			}
 			defer func() { _ = otelStore.Close() }()
 
+			// The query workbench reads through the same tenant-scoped DSN.
+			explorer, err := openExplore(cmd.Context(), os.Getenv("CLICKHOUSE_DSN"), resolvedData)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = explorer.Close() }()
+
 			// v2 config-in-DB (issue #687): the config DB is the sole source
 			// of truth. `serve` opens it read/write so the /api/v1/repos edit
 			// endpoints work on a developer laptop the same way they do
@@ -115,6 +123,7 @@ func newServeCmd() *cobra.Command {
 				ForgeUsage:    otelStore,
 				SPA:           resolveSPA("serve"),
 				Docs:          resolveDocs("serve"),
+				Explore:       explorer.Handler(),
 				ConfigDB:      repoStore,
 			})
 			if err != nil {
