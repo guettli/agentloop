@@ -35,10 +35,13 @@ const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/default"
 const globalLockFile = "agentloop.lock"
 
 func main() {
-	logging.Setup()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Logging first: everything below it wants to be able to report failure.
+	// Records go to stderr and, when an OTLP endpoint is configured, to the
+	// collector as well.
+	_, flushLogs := logging.Setup(ctx)
 
 	// A collector that is unreachable or misconfigured must not keep agentloop
 	// down — telemetry is not a dependency of doing the work. Setup is also a
@@ -60,6 +63,10 @@ func main() {
 	// fails instantly and drops the whole batch.
 	if err := flushTraces(context.WithoutCancel(ctx)); err != nil {
 		slog.ErrorContext(ctx, "flushing traces on shutdown failed", "err", err)
+	}
+	// Logs flush last, so anything the trace flush reported still gets shipped.
+	if err := flushLogs(context.WithoutCancel(ctx)); err != nil {
+		slog.ErrorContext(ctx, "flushing logs on shutdown failed", "err", err)
 	}
 
 	// The metric readers are flushed by whoever built the Registry (see
