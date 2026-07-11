@@ -10,6 +10,25 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  // Split an error message on inline URLs (absolute http(s) links and
+  // same-origin /docs/… paths) so the "…AGENTLOOP_TOKEN_ENC_KEY is unset —
+  // see /docs/web-ui#forge-identities" 400 renders the docs path as a real
+  // clickable hyperlink rather than the literal string the server sent.
+  type ErrorPart = { text: string; href?: string };
+  const urlRe = /(https?:\/\/[^\s)]+|\/docs\/[A-Za-z0-9/#_-]+)/g;
+  function errorParts(msg: string): ErrorPart[] {
+    const parts: ErrorPart[] = [];
+    let last = 0;
+    for (const m of msg.matchAll(urlRe)) {
+      const start = m.index ?? 0;
+      if (start > last) parts.push({ text: msg.slice(last, start) });
+      parts.push({ text: m[0], href: m[0] });
+      last = start + m[0].length;
+    }
+    if (last < msg.length) parts.push({ text: msg.slice(last) });
+    return parts;
+  }
+
   // Default the domain to each provider's public host when switched, so the
   // common case needs no typing.
   function onProvider() {
@@ -60,7 +79,15 @@
         <input bind:value={token} type="password" placeholder="ghp_…" autocomplete="off" />
       </label>
       {#if error}
-        <p class="error">{error}</p>
+        <p class="error">
+          {#each errorParts(error) as part}
+            {#if part.href}
+              <a href={part.href} target="_blank" rel="noopener">{part.text}</a>
+            {:else}
+              {part.text}
+            {/if}
+          {/each}
+        </p>
       {/if}
       <div class="actions">
         <button type="submit" class="primary" disabled={busy || !token.trim() || !domain.trim()}>
