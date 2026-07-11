@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -92,12 +92,12 @@ func newDaemonCmd() *cobra.Command {
 			// every configured loop.
 			hints := newTickHints()
 			wake := func(loopName string) {
-				log.Printf("daemon: webhook for loop %s; queueing tick", loopName)
+				slog.Info("webhook received; queueing tick", "component", "daemon", "loop", loopName)
 				hints.markLoopOnly(loopName)
 				queueTick()
 			}
 			wakeIssue := func(loopName string, issue int) {
-				log.Printf("daemon: UI action on loop %s issue %d; queueing prioritised tick", loopName, issue)
+				slog.Info("UI action; queueing prioritised tick", "component", "daemon", "loop", loopName, "issue", issue)
 				hints.add(loopName, issue)
 				queueTick()
 			}
@@ -113,7 +113,7 @@ func newDaemonCmd() *cobra.Command {
 			// reach the prioritised input-queue path).
 			openedHints := newTickHints()
 			ackOpened := func(loopName string, issue int) {
-				log.Printf("daemon: webhook reports loop %s issue %d opened; queueing ack", loopName, issue)
+				slog.Info("webhook reports issue opened; queueing ack", "component", "daemon", "loop", loopName, "issue", issue)
 				openedHints.add(loopName, issue)
 				hints.add(loopName, issue)
 				queueTick()
@@ -148,7 +148,7 @@ func newDaemonCmd() *cobra.Command {
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
 			// scheduler and marked dirty by the webhook handler. See issue #329.
 			if webhookSecret == "" {
-				log.Printf("daemon: AGENTLOOP_WEBHOOK_SECRET unset; webhook auto-install disabled (deliveries will 401)")
+				slog.WarnContext(ctx, "AGENTLOOP_WEBHOOK_SECRET unset; webhook auto-install disabled (deliveries will 401)", "component", "daemon")
 			}
 			mirrors := newMirrorRegistry(ctx, resolvedData, reg, webhookBaseURL, webhookSecret)
 			defer mirrors.Close()
@@ -196,7 +196,7 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("AGENTLOOP_TOKEN_ENC_KEY: %w", err)
 			}
 			if len(tokenEncKey) == 0 {
-				log.Printf("daemon: AGENTLOOP_TOKEN_ENC_KEY unset; forge-identity UI actions disabled")
+				slog.WarnContext(ctx, "AGENTLOOP_TOKEN_ENC_KEY unset; forge-identity UI actions disabled", "component", "daemon")
 			}
 
 			// v2 config-in-DB (issue #687): the config DB is the sole source of
@@ -262,8 +262,8 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			log.Printf("agentloop daemon: web UI listening on http://%s (rp-id=%s, origins=%v)",
-				ln.Addr(), rpID, originList)
+			slog.InfoContext(ctx, "web UI listening",
+				"component", "daemon", "addr", ln.Addr(), "rp_id", rpID, "origins", originList)
 
 			// Ticker for periodic ticks. With forge webhooks waking the loop
 			// on relevant events, the periodic tick is the long-interval
@@ -319,13 +319,13 @@ func newDaemonCmd() *cobra.Command {
 					case <-ctx.Done():
 						return
 					case <-tickChan:
-						log.Printf("daemon: starting agent loop tick")
+						slog.InfoContext(ctx, "starting agent loop tick", "component", "daemon")
 						drained, loopOnly := hints.drain()
 						opened, _ := openedHints.drain()
 						if err := tickOnce(ctx, schedOpts, factory, drained, loopOnly, opened); err != nil {
-							log.Printf("daemon: agent loop tick error: %v", err)
+							slog.ErrorContext(ctx, "agent loop tick failed", "component", "daemon", "err", err)
 						} else {
-							log.Printf("daemon: agent loop tick completed successfully")
+							slog.InfoContext(ctx, "agent loop tick completed successfully", "component", "daemon")
 						}
 					}
 				}
@@ -347,11 +347,10 @@ func newDaemonCmd() *cobra.Command {
 	return cmd
 }
 
-// logStartupBuildInfo writes a single line identifying the running build to
-// the standard logger so an operator inspecting the daemon log can tell which
-// build is deployed.
+// logStartupBuildInfo writes a single line identifying the running build so an
+// operator inspecting the daemon log can tell which build is deployed.
 func logStartupBuildInfo() {
-	log.Printf("agentloop daemon: build %s", buildinfo.Get().String())
+	slog.Info("starting", "component", "daemon", "build", buildinfo.Get().String())
 }
 
 // openOTelStore returns the ClickHouse-backed Store. CLICKHOUSE_DSN is
@@ -367,6 +366,6 @@ func openOTelStore(ctx context.Context, dsn string) (otelstore.Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open otel store: %w", err)
 	}
-	log.Printf("daemon: CI viewer reading OTel data from ClickHouse")
+	slog.InfoContext(ctx, "CI viewer reading OTel data from ClickHouse", "component", "daemon")
 	return store, nil
 }

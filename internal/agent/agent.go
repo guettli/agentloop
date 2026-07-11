@@ -23,7 +23,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -282,12 +282,12 @@ func Run(ctx context.Context, spec StartSpec) error {
 		runSpec.Config = &cfgCopy
 
 		if len(agents) > 1 {
-			log.Printf("Trying agent %q (%d/%d)...", ag, i+1, len(agents))
+			slog.InfoContext(ctx, "trying agent", "agent", ag, "attempt", i+1, "total", len(agents))
 		}
 
 		if err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
-			log.Printf("Agent %q failed to ensure session: %v", ag, err)
+			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
 			break
 		}
 
@@ -331,7 +331,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 			}
 
 			if i < len(agents)-1 && IsRateLimit(res) {
-				log.Printf("Agent %q failed with rate/quota limit, falling back: %v", ag, lastErr)
+				slog.WarnContext(ctx, "agent hit a rate/quota limit, falling back to the next agent", "agent", ag, "err", lastErr)
 				continue
 			}
 			break
@@ -350,7 +350,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		spec.Config.Agent = finalAgent
 		runDir := filepath.Dir(spec.OutputPath)
 		if _, err := WriteConfig(runDir, spec.Config); err != nil {
-			log.Printf("Failed to write final acpx-config: %v", err)
+			slog.ErrorContext(ctx, "failed to write final acpx-config", "err", err)
 		}
 	}
 

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -28,10 +28,10 @@ import (
 // AGENTLOOP_SPA=on soak gate from issue #448 was removed in issue #477.
 func resolveSPA(role string) fs.FS {
 	if !spa.HasIndex() {
-		log.Printf("%s: no SPA bundle is embedded; / stays unrouted (run `task build:spa` to rebuild)", role)
+		slog.Warn("no SPA bundle is embedded; / stays unrouted (run `task build:spa` to rebuild)", "component", role)
 		return nil
 	}
-	log.Printf("%s: serving embedded Web UI at /", role)
+	slog.Info("serving embedded Web UI at /", "component", role)
 	return spa.FS()
 }
 
@@ -119,8 +119,8 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			log.Printf("agentloop serve: listening on http://%s (rp-id=%s, origins=%v)",
-				ln.Addr(), rpID, originList)
+			slog.InfoContext(cmd.Context(), "web UI listening",
+				"component", "serve", "addr", ln.Addr(), "rp_id", rpID, "origins", originList)
 			return runWebUI(cmd.Context(), ln, s)
 		},
 	}

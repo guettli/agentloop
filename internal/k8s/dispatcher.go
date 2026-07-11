@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -213,7 +213,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// Surface the Job name so an operator reading the leader log can jump
 	// straight to `kubectl logs job/<name>` instead of guessing the SafeJobName
 	// hash.
-	log.Printf("k8s: dispatched worker job=%s loop=%s issue=%d", jobName, d.LoopName, issue.Number)
+	slog.InfoContext(ctx, "dispatched worker job", "component", "k8s", "job", jobName, "loop", d.LoopName, "issue", issue.Number)
 	return lock.Info{Match: jobName}, nil
 }
 
@@ -238,7 +238,7 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 			d.cacheLive(info.Match, false)
 			return false
 		}
-		log.Printf("k8s: live(%s): %v", info.Match, err)
+		slog.ErrorContext(ctx, "job liveness check failed", "component", "k8s", "job", info.Match, "err", err)
 		return false
 	}
 	live := !job.Status.Done() && job.Status.Failed == 0
@@ -280,7 +280,7 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 		nStr := j.Metadata.Labels["agentloop.io/issue"]
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
-			log.Printf("k8s: adopt: skipping job %s with bad issue label %q", j.Metadata.Name, nStr)
+			slog.WarnContext(ctx, "adopt: skipping job with a bad issue label", "component", "k8s", "job", j.Metadata.Name, "label", nStr)
 			continue
 		}
 		out[n] = lock.Info{Match: j.Metadata.Name}

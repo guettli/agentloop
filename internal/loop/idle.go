@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/guettli/agentloop/internal/notify"
 )
 
 // idleStateFile is the per-loop "pushme" state, stored next to issues/ so the
@@ -92,7 +90,8 @@ func (r *Runner) checkIdle(ctx context.Context) error {
 	title := fmt.Sprintf("[%s] idle: no agent started in %s", r.Repo.Name, formatIdleDuration(idle))
 	body := r.idleBody(idle)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {
-		log.Printf("idle notify loop %s: %s", r.Repo.Name, notify.JoinForLog(err))
+		slog.ErrorContext(ctx, "idle notification failed",
+			"component", "idle", "loop", r.Repo.Name, "err", err)
 		return nil
 	}
 	r.stats.idleAlerted++

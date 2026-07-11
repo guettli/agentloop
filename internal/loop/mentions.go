@@ -18,7 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -380,7 +380,8 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 		return err
 	}
 	if err := incrementMentionAttempts(st, c.ID); err != nil {
-		log.Printf("issue %d: bump mention attempt counter: %v", n, err)
+		slog.ErrorContext(ctx, "bump mention attempt counter failed",
+			"component", "mentions", "issue", n, "err", err)
 	}
 	return nil
 }
@@ -516,7 +517,8 @@ func (r *Runner) finalizeAnswerRun(ctx context.Context, n int) error {
 		// (mirrors finishOneAndCleanup).
 		if info.Match != "" {
 			if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
-				log.Printf("issue %d: cleanup answer worker: %v", n, cerr)
+				slog.ErrorContext(ctx, "cleanup answer worker failed",
+					"component", "mentions", "issue", n, "err", cerr)
 			}
 		}
 		return nil
@@ -531,7 +533,8 @@ func (r *Runner) finalizeAnswerRun(ctx context.Context, n int) error {
 	_ = st.Delete(pendingMentionKey)
 	if info.Match != "" {
 		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
-			log.Printf("issue %d: cleanup answer worker: %v", n, cerr)
+			slog.ErrorContext(ctx, "cleanup answer worker failed",
+				"component", "mentions", "issue", n, "err", cerr)
 		}
 	}
 	return nil

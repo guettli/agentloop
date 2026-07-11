@@ -3,7 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,7 +103,8 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 	}
 	diag, err := d.Diagnostics(ctx, info)
 	if err != nil {
-		log.Printf("worker diagnostics for %s: %v", filepath.Base(runDir), err)
+		slog.ErrorContext(ctx, "collect worker diagnostics failed",
+			"component", "worker-diagnostics", "run", filepath.Base(runDir), "err", err)
 		// Fall through: whatever partial diag was populated is still worth
 		// writing.
 	}

@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"hash/fnv"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,9 +133,9 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 			stats, err := lm.mirror.ColdSync(ctx, lm.cached, lm.issueLabels, lm.prLabels)
 			lm.metrics.Resynced("startup")
 			if err != nil {
-				log.Printf("forgemirror: loop %s ColdSync: %v", l.Name, err)
+				slog.ErrorContext(ctx, "ColdSync failed", "component", "forgemirror", "loop", l.Name, "err", err)
 			} else {
-				log.Printf("forgemirror: loop %s ColdSync seeded %d issues, %d PRs", l.Name, stats.IssuesSeen, stats.PRsSeen)
+				slog.InfoContext(ctx, "ColdSync seeded the mirror", "component", "forgemirror", "loop", l.Name, "issues", stats.IssuesSeen, "prs", stats.PRsSeen)
 			}
 		})
 	}
@@ -181,14 +181,16 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 		}
 		delivery := r.webhookBaseURL + "/webhooks/" + l.Name
 		if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret); err != nil {
-			log.Printf("daemon: webhook install for loop %s (%s -> %s): %v", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery), err)
+			slog.ErrorContext(ctx, "webhook install failed", "component", "daemon", "loop", l.Name,
+				"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery), "err", err)
 			r.mu.Lock()
 			lm.webhookOK = false
 			lm.webhookReason = "auto-install failed: " + err.Error()
 			r.mu.Unlock()
 			return
 		}
-		log.Printf("daemon: webhook installed for loop %s: %s -> %s", l.Name, redact.URLCredentials(l.Config.RepoURL), redact.URLCredentials(delivery))
+		slog.InfoContext(ctx, "webhook installed", "component", "daemon", "loop", l.Name,
+			"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery))
 		r.mu.Lock()
 		lm.webhookOK = true
 		lm.webhookReason = ""
@@ -216,13 +218,14 @@ func (r *mirrorRegistry) build(l *config.Repo, under tracker.Tracker) *loopMirro
 	mm := forgeMetrics{reg: r.reg, loop: l.Name}
 	dir := filepath.Join(r.dataDir, l.Name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("forgemirror: loop %s mkdir %s: %v; falling back to passthrough", l.Name, dir, err)
+		slog.WarnContext(r.ctx, "mkdir failed; falling back to passthrough", "component", "forgemirror", "loop", l.Name, "dir", dir, "err", err)
 		return &loopMirror{tr: under, metrics: mm}
 	}
 	path := filepath.Join(dir, "forge.db")
 	m, err := forgemirror.Open(path)
 	if err != nil {
-		log.Printf("forgemirror: loop %s DB unreadable (%v); falling back to passthrough. Delete %s to force a fresh ColdSync.", l.Name, err, path)
+		slog.WarnContext(r.ctx, "mirror DB unreadable; falling back to passthrough. Delete the DB file to force a fresh ColdSync.",
+			"component", "forgemirror", "loop", l.Name, "path", path, "err", err)
 		return &loopMirror{tr: under, metrics: mm}
 	}
 	m.AttachMetrics(mm)
@@ -280,7 +283,8 @@ func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
 		go func() {
 			login, err := lm.tr.AuthenticatedLogin(r.ctx)
 			if err != nil {
-				log.Printf("daemon: loop %s: fetch authenticated login for self-suppression: %v (falling through to normal reconcile)", loopName, err)
+				slog.WarnContext(r.ctx, "fetch authenticated login for self-suppression failed; falling through to normal reconcile",
+					"component", "daemon", "loop", loopName, "err", err)
 				return
 			}
 			login = strings.TrimSpace(login)
@@ -290,7 +294,8 @@ func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
 			r.mu.Lock()
 			lm.authLogin = login
 			r.mu.Unlock()
-			log.Printf("daemon: loop %s authenticated as %s (drops self-authored issues-webhook reconciles, #630)", loopName, login)
+			slog.InfoContext(r.ctx, "loop authenticated (drops self-authored issues-webhook reconciles, #630)",
+				"component", "daemon", "loop", loopName, "login", login)
 		}()
 	})
 }
@@ -334,7 +339,8 @@ func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event,
 		if _, isOpened := webhook.IssueOpenedNumber(ev, body); !isOpened {
 			if bot := r.authenticatedLoginFor(loopName); bot != "" {
 				if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
-					log.Printf("daemon: skip reconcile refetch of self-authored issues event for loop %s (sender=%s, keys=%s)", loopName, sender, joinResourceKeys(keys))
+					slog.InfoContext(r.ctx, "skipping reconcile refetch of self-authored issues event",
+						"component", "daemon", "loop", loopName, "sender", sender, "keys", joinResourceKeys(keys))
 					return
 				}
 			}
@@ -342,7 +348,7 @@ func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event,
 	}
 	for _, key := range keys {
 		if err := m.MarkDirty(key); err != nil {
-			log.Printf("daemon: mark dirty %s for loop %s: %v", key, loopName, err)
+			slog.ErrorContext(r.ctx, "mark dirty failed", "component", "daemon", "key", key, "loop", loopName, "err", err)
 		}
 	}
 }
@@ -453,13 +459,14 @@ func (r *mirrorRegistry) resyncAll(ctx context.Context) {
 			stats, err := lm.mirror.ResyncLists(ctx, lm.cached, lm.issueLabels, lm.prLabels)
 			lm.metrics.Resynced("periodic")
 			if cerr := lm.mirror.Compact(ctx); cerr != nil {
-				log.Printf("forgemirror: loop %s compact: %v", name, cerr)
+				slog.ErrorContext(ctx, "compact failed", "component", "forgemirror", "loop", name, "err", cerr)
 			}
 			if err != nil {
-				log.Printf("forgemirror: loop %s hourly resync: %v", name, err)
+				slog.ErrorContext(ctx, "hourly resync failed", "component", "forgemirror", "loop", name, "err", err)
 				return
 			}
-			log.Printf("forgemirror: loop %s hourly resync re-listed %d issues, %d PRs", name, stats.IssuesSeen, stats.PRsSeen)
+			slog.InfoContext(ctx, "hourly resync re-listed the mirror", "component", "forgemirror", "loop", name,
+				"issues", stats.IssuesSeen, "prs", stats.PRsSeen)
 		}(j.name, j.lm)
 	}
 	wg.Wait()
@@ -480,7 +487,7 @@ func (r *mirrorRegistry) Close() {
 	for name, lm := range r.loops {
 		if lm.mirror != nil {
 			if err := lm.mirror.Close(); err != nil {
-				log.Printf("forgemirror: loop %s close: %v", name, err)
+				slog.ErrorContext(r.ctx, "close failed", "component", "forgemirror", "loop", name, "err", err)
 			}
 		}
 	}
