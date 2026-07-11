@@ -8,15 +8,16 @@ import (
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
-// forgeAPICallsMetric is the Prometheus counter the daemon exposes for every
-// forge HTTP call (mirrors internal/metrics.forgeAPICallsMetric). Queries
-// filter on this name so unrelated metrics scraped from the same /metrics
-// endpoint do not pollute the ranking.
+// forgeAPICallsMetric is the counter the daemon records for every forge HTTP
+// call (mirrors internal/metrics.forgeAPICallsMetric). Queries filter on this
+// name so the other meters the daemon exports over the same OTLP stream do not
+// pollute the ranking.
 const forgeAPICallsMetric = "agentloop_forge_api_requests_total"
 
-// forgeAPISumTable is the table the OTel Collector's clickhouseexporter writes
-// counter samples to under its default naming. The daemon queries it read-only;
-// the exporter owns schema creation.
+// forgeAPISumTable is the table the gateway's clickhouseexporter writes counter
+// samples to under its default naming. The daemon queries it read-only (as
+// agentloop_ro, behind the tenant row policies); the exporter owns schema
+// creation.
 const forgeAPISumTable = "otel_metrics_sum"
 
 // ClickHouse implements Store on top of the shared read layer's ClickHouseStore,

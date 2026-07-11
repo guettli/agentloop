@@ -74,5 +74,12 @@ event.
   `repo-data/`. Works offline, alongside the leader.
 - `agentloop cluster-status` — the laptop-side counterpart. Resolves the
   leader and fetches the same numbers over the network.
-- `/metrics` — Prometheus text exposition on `daemon`/`serve`. Every
-  tick summary key is exposed as `agentloop_tick_*_total{loop}`.
+- `/metrics` — Prometheus text exposition on `daemon`/`serve`. Tick
+  summary keys land as `agentloop_tick_*_total{loop}`, but only once
+  observed: a counter that has never been incremented has no series yet,
+  so a fresh daemon exposes far fewer than the full key set.
+  `agentloop_tick_duration_seconds` is a histogram (`_bucket` / `_sum` /
+  `_count`), and a `target_info` series carries the resource attributes.
+  The same meters are *also* pushed over OTLP when an exporter endpoint is
+  configured — nothing scrapes the daemon on the cluster's behalf. See
+  [Observability](otel.md).

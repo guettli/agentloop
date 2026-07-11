@@ -93,11 +93,11 @@ func New(w io.Writer, o Options) *slog.Logger {
 // the package-level slog.InfoContext/ErrorContext calls scattered across the
 // codebase route through it.
 //
-// When an OTLP endpoint is configured, records fan out to stderr AND to the
-// collector, so a log line lands beside the span it was emitted under. stderr
-// stays in the fan-out either way: `kubectl logs` is the first thing anyone
-// reaches for when a Pod misbehaves, and it must not go quiet because the
-// collector is the thing that broke.
+// When an OTLP endpoint is configured, records fan out to stderr AND over OTLP
+// to the otelhouse gateway, so a log line lands beside the span it was emitted
+// under. stderr stays in the fan-out either way: `kubectl logs` is the first
+// thing anyone reaches for when a Pod misbehaves, and it must not go quiet
+// because the telemetry backend is the thing that broke.
 //
 // The returned shutdown flushes buffered log records. Call it with a context
 // detached from the one SIGTERM cancels — see main.go.
@@ -117,7 +117,7 @@ func Setup(ctx context.Context) (*slog.Logger, func(context.Context) error) {
 	otlp, shutdown, err := setupOTLP(ctx)
 	if err != nil {
 		// Not fatal, and reported through the stderr-only logger we already
-		// have: a collector that cannot be reached must not keep agentloop
+		// have: a telemetry backend that cannot be reached must not keep agentloop
 		// down, and it must certainly not cost us stderr logging too.
 		slog.New(&handler{Handler: stderr}).WarnContext(ctx, "OTLP log export disabled", "err", err)
 	}

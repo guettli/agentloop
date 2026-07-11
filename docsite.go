@@ -19,7 +19,7 @@ import (
 // .github/workflows/version-bump.yml, which treats docs/ as code rather than
 // a docs-only push that skips the rebuild.
 //
-//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/dev-environment.md docs/recommendations.md
+//go:embed docs/overview.md docs/concepts.md docs/label-state-machine.md docs/running.md docs/features.md docs/web-ui.md docs/otel.md docs/dev-environment.md docs/recommendations.md
 var docsContent embed.FS
 
 // docsPages is the ordered navigation for the /docs site. The first entry is
@@ -31,6 +31,7 @@ var docsPages = []docsite.Page{
 	{Slug: "running", Title: "Running", File: "docs/running.md"},
 	{Slug: "features", Title: "Features", File: "docs/features.md"},
 	{Slug: "web-ui", Title: "Web UI", File: "docs/web-ui.md"},
+	{Slug: "otel", Title: "Observability", File: "docs/otel.md"},
 	{Slug: "dev-environment", Title: "Dev environment", File: "docs/dev-environment.md"},
 	{Slug: "recommendations", Title: "Recommendations", File: "docs/recommendations.md"},
 }

@@ -24,7 +24,7 @@ func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, pa
 	usageStore := h.s.cfg.ForgeUsage
 	if usageStore == nil {
 		writeJSONErrorCode(w, http.StatusServiceUnavailable,
-			"forge API usage requires CLICKHOUSE_DSN and the OTel Collector's Prometheus scrape wired up",
+			"forge API usage requires CLICKHOUSE_DSN (to read the metrics back) and OTLP metric export configured (to write them)",
 			"clickhouse-not-configured")
 		return
 	}

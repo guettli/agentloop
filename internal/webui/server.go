@@ -119,8 +119,9 @@ type Config struct {
 	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
 	// Required (issue #646): agentloop depends on the otelhouse ClickHouse
 	// infra with no fallback, so New returns an error if this is nil. OTLP
-	// ingestion is handled by a sidecar OpenTelemetry Collector; the daemon
-	// never accepts /v1/traces or /v1/logs itself.
+	// ingestion belongs to the multi-tenant otelhouse gateway, which writes
+	// into the shared ClickHouse this store reads back from; the daemon never
+	// accepts /v1/traces or /v1/logs itself.
 	OTelStore otelstore.Store
 
 	// ForgeUsage backs the forge API usage panel (issue #645): the
@@ -201,9 +202,10 @@ type RepoOnboarder func(ctx context.Context, repo *config.Repo) error
 // forge webhook. See Config.RepoOffboarder.
 type RepoOffboarder func(ctx context.Context, repo *config.Repo) error
 
-// Server is the Web UI HTTP handler. It now exposes only JSON auth endpoints,
-// the forge webhook receiver and Prometheus /metrics; the HTML UI was removed
-// (issue #255) ahead of the SPA rewrite tracked in #254.
+// Server is the Web UI HTTP handler. It serves the JSON API (auth, repos,
+// runs), the forge webhook receiver, Prometheus /metrics, the /livez, /readyz
+// and /healthz probes, the /ci/... CI trace viewer, the embedded /docs site and
+// the SPA (issue #254 replaced the server-rendered HTML removed in #255).
 type Server struct {
 	cfg        Config
 	wa         *webauthn.WebAuthn
@@ -337,11 +339,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleLivez)
 
 	// CI viewer. cfg.OTelStore is required (validated in New), so the routes
-	// are always registered. OTLP ingestion runs in a sidecar OpenTelemetry
-	// Collector that lands data in ClickHouse; the daemon queries those
-	// tables read-only. The viewer reuses the listener so a single TLS /
-	// auth-proxy fronting the Web UI also fronts /ci/... — same posture as
-	// /metrics.
+	// are always registered. Producers (agentloop itself, Dagger) export OTLP
+	// to the multi-tenant otelhouse gateway, which lands the data in the
+	// shared ClickHouse; the daemon queries those tables read-only. The viewer
+	// reuses the listener so a single TLS / auth-proxy fronting the Web UI also
+	// fronts /ci/... — same posture as /metrics.
 	s.mux.HandleFunc("GET /ci/", s.handleCIIndex)
 	s.mux.HandleFunc("GET /ci/{traceID}", s.handleCITrace)
 
@@ -432,9 +434,11 @@ func (s *Server) handleSPAIndex(w http.ResponseWriter, r *http.Request) {
 	_ = r
 }
 
-// handleMetrics serves the Prometheus text-format exposition. Returns 503 when
-// the daemon did not wire a registry — that happens with `agentloop serve`
-// pointing at a data dir whose daemon was not built with metrics enabled.
+// handleMetrics serves the Prometheus text-format exposition of the same
+// OpenTelemetry meters the process pushes over OTLP (internal/metrics feeds one
+// MeterProvider into both readers). Returns 503 when the caller wired no
+// registry into the Config — an embedding without metrics, not a deployment
+// state the daemon ever reaches.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Metrics == nil {
 		http.Error(w, "metrics are not enabled on this server", http.StatusServiceUnavailable)

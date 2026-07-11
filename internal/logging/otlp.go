@@ -27,8 +27,8 @@ const otlpShutdownTimeout = 5 * time.Second
 // break correlation.
 const serviceName = "agentloop"
 
-// setupOTLP builds a LoggerProvider that ships log records to the collector,
-// and returns the slog.Handler that feeds it.
+// setupOTLP builds a LoggerProvider that ships log records over OTLP to the
+// multi-tenant otelhouse gateway, and returns the slog.Handler that feeds it.
 //
 // Why this exists: slog alone writes to stderr, which reaches `kubectl logs`
 // and nothing else. The spans and metrics agentloop emits land in ClickHouse,
@@ -87,7 +87,7 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 //
 // stderr stays in the list even when OTLP is on: `kubectl logs` is the first
 // thing anyone reaches for when a Pod is misbehaving, and it must not go quiet
-// because the collector is the thing that broke.
+// because the telemetry backend is the thing that broke.
 type fanout struct {
 	handlers []slog.Handler
 }

@@ -69,7 +69,7 @@ func TestNewRequiresOTelStore(t *testing.T) {
 
 // TestOTLPEndpointsRemoved pins that the daemon no longer accepts OTLP itself:
 // /v1/traces and /v1/logs must 404 regardless of CI viewer wiring. Ingestion
-// belongs to a sidecar OpenTelemetry Collector now.
+// belongs to the multi-tenant otelhouse gateway now; agentloop only exports.
 func TestOTLPEndpointsRemoved(t *testing.T) {
 	s, _ := newOTelTestServer(t)
 	for _, path := range []string{"/v1/traces", "/v1/logs"} {

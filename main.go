@@ -40,10 +40,10 @@ func main() {
 
 	// Logging first: everything below it wants to be able to report failure.
 	// Records go to stderr and, when an OTLP endpoint is configured, to the
-	// collector as well.
+	// otelhouse gateway as well.
 	_, flushLogs := logging.Setup(ctx)
 
-	// A collector that is unreachable or misconfigured must not keep agentloop
+	// A telemetry endpoint that is unreachable or misconfigured must not keep agentloop
 	// down — telemetry is not a dependency of doing the work. Setup is also a
 	// no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, which is the normal case
 	// for the local subcommands.
