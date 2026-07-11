@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -18,11 +18,11 @@ var forgeAPIUsageWindows = map[apiv1.GetForgeAPIUsageParamsWindow]time.Duration{
 }
 
 // GetForgeAPIUsage returns the ClickHouse-backed ranking of forge API callers
-// over a query window (issue #645). Backends without a metric store 503 so
+// over a query window (issue #645). Deployments without a metric store 503 so
 // the SPA can render a clean "not configured" state.
 func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, params apiv1.GetForgeAPIUsageParams) {
-	usageStore, ok := h.s.cfg.OTelStore.(otelstore.ForgeAPIUsageStore)
-	if !ok || usageStore == nil {
+	usageStore := h.s.cfg.ForgeUsage
+	if usageStore == nil {
 		writeJSONErrorCode(w, http.StatusServiceUnavailable,
 			"forge API usage requires CLICKHOUSE_DSN and the OTel Collector's Prometheus scrape wired up",
 			"clickhouse-not-configured")
@@ -35,9 +35,9 @@ func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, pa
 			window = d
 		}
 	}
-	groupBy := otelstore.ForgeAPIUsageGroupByOp
+	groupBy := forgeusage.GroupByOp
 	if params.GroupBy != nil {
-		groupBy = otelstore.ForgeAPIUsageGroupBy(*params.GroupBy)
+		groupBy = forgeusage.GroupBy(*params.GroupBy)
 	}
 	limit := 20
 	if params.Limit != nil {

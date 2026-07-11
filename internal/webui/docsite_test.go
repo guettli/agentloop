@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // stubDocs records the path it received so the routing test can assert the

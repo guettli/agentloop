@@ -112,6 +112,7 @@ func newServeCmd() *cobra.Command {
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				Metrics:       reg,
 				OTelStore:     otelStore,
+				ForgeUsage:    otelStore,
 				SPA:           resolveSPA("serve"),
 				Docs:          resolveDocs("serve"),
 				ConfigDB:      repoStore,

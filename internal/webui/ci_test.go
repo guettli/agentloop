@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {

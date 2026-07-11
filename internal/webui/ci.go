@@ -4,8 +4,8 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/guettli/agentloop/internal/ciview"
-	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/otelhouseview/ciview"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // ciIndexLimit caps the number of runs listed at /ci/. Large enough to fit a
