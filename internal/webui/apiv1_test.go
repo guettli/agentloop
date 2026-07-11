@@ -399,8 +399,8 @@ func TestAPIv1ListLoopIssuesTitleFromMirror(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
-	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, bool) {
-		return []string{"loop/plan"}, "## Plan\n", "Fix the loop view sort order", true
+	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return []string{"loop/plan"}, "## Plan\n", "Fix the loop view sort order", "open", true
 	}
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
@@ -443,11 +443,11 @@ func TestAPIv1ListLoopIssuesFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mirror labels onto issue 2 only, so the label-filter case is unambiguous.
-	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
 		if loop == "demo" && n == 2 {
-			return []string{"area/infra", "Urgent"}, "", "Fix flaky upload", true
+			return []string{"area/infra", "Urgent"}, "", "Fix flaky upload", "open", true
 		}
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 
 	cases := []struct {
@@ -640,11 +640,11 @@ func TestAPIv1GetPlanDiff(t *testing.T) {
 	writeAPITestIssue(t, dataDir, "demo", 7, "plan", runStart)
 
 	// Case 1: no plan block in the mirrored body → 404.
-	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, string, bool) {
 		if loopName == "demo" && n == 7 {
-			return nil, "no plan here", "", true
+			return nil, "no plan here", "", "open", true
 		}
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
 	if w.Code != http.StatusNotFound {
@@ -653,11 +653,11 @@ func TestAPIv1GetPlanDiff(t *testing.T) {
 
 	// Case 2: plan block present, no prev recorded → 200 with prev="".
 	planBody := "<!-- agentloop:plan -->\ncurrent plan text\n<!-- /agentloop:plan -->"
-	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, bool) {
+	s.cfg.Data.IssueMirror = func(loopName string, n int) ([]string, string, string, string, bool) {
 		if loopName == "demo" && n == 7 {
-			return nil, planBody, "", true
+			return nil, planBody, "", "open", true
 		}
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/7/plan-diff", "")
 	if w.Code != http.StatusOK {

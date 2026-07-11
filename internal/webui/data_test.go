@@ -472,11 +472,11 @@ func TestTokenStats(t *testing.T) {
 	writeRunStatsFile(t, dataDir, "demo", 4, now.Add(-2*time.Hour), now.Add(-time.Hour), 0, 0)
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, bool) {
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
 		if n == 1 {
-			return nil, "", "Optimize the planner", true
+			return nil, "", "Optimize the planner", "open", true
 		}
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 
 	got, err := d.TokenStats("demo", 0, now)
@@ -595,11 +595,11 @@ func TestRunCostStats(t *testing.T) {
 	writeRunStatsFile(t, dataDir, "beta", 5, now.Add(-3*time.Hour), now.Add(-2*time.Hour), 0, 0)
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
-	d.IssueMirror = func(_ string, n int) ([]string, string, string, bool) {
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
 		if n == 1 {
-			return nil, "", "Runaway planner", true
+			return nil, "", "Runaway planner", "open", true
 		}
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 
 	got, err := d.RunCostStats(0, now)

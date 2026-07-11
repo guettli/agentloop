@@ -155,7 +155,14 @@ type IssueView struct {
 
 	// Body is the issue's current body markdown (the plan lives here), or empty
 	// when no mirror is available. Sourced from the same mirror as Labels.
-	Body            string
+	Body string
+
+	// Closed is true when the forge mirror reports the issue as closed. Left
+	// false when no mirror is wired or the issue is not mirrored yet, so a
+	// missing signal defaults to "open" (the previous behaviour). Sourced from
+	// the same mirror as Labels — see Data.IssueMirror.
+	Closed bool
+
 	HasLock         bool
 	LockLive        bool
 	LockPID         int
@@ -681,12 +688,13 @@ type Data struct {
 	// main's globalLockFile constant).
 	GlobalLockFile string
 
-	// IssueMirror, when set, returns the forge-mirrored labels, body and title
-	// for an issue so IssueView can carry the issue's current state. nil leaves
-	// IssueView.Labels/Body/Title empty. The daemon backs this with its live
-	// per-loop forge mirror; the read-only `serve` command leaves it nil. ok is
-	// false when the loop has no mirror yet or the issue is not mirrored.
-	IssueMirror func(loop string, number int) (labels []string, body, title string, ok bool)
+	// IssueMirror, when set, returns the forge-mirrored labels, body, title
+	// and state ("open"/"closed") for an issue so IssueView can carry the
+	// issue's current state. nil leaves IssueView.Labels/Body/Title empty and
+	// IssueView.Closed false. The daemon backs this with its live per-loop
+	// forge mirror; the read-only `serve` command leaves it nil. ok is false
+	// when the loop has no mirror yet or the issue is not mirrored.
+	IssueMirror func(loop string, number int) (labels []string, body, title, state string, ok bool)
 
 	// WebhookStatus, when set, returns whether the loop's forge webhook is
 	// wired (auto-install succeeded) and — when it is not — a short
@@ -1007,7 +1015,7 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	}
 	if d.IssueMirror != nil {
 		for i := range rows {
-			if _, _, title, ok := d.IssueMirror(loopName, rows[i].Number); ok {
+			if _, _, title, _, ok := d.IssueMirror(loopName, rows[i].Number); ok {
 				rows[i].Title = title
 			}
 		}
@@ -1165,7 +1173,7 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 				if !issueTitleLooked {
 					issueTitleLooked = true
 					if d.IssueMirror != nil {
-						if _, _, title, ok := d.IssueMirror(lv.Name, n); ok {
+						if _, _, title, _, ok := d.IssueMirror(lv.Name, n); ok {
 							issueTitle = title
 						}
 					}
@@ -1494,7 +1502,7 @@ func (d *Data) PlanDiff(loopName string, number int) (PlanDiffView, error) {
 	prompt = strings.TrimSpace(prompt)
 	body := ""
 	if d.IssueMirror != nil {
-		if _, b, _, ok := d.IssueMirror(loopName, number); ok {
+		if _, b, _, _, ok := d.IssueMirror(loopName, number); ok {
 			body = b
 		}
 	}
@@ -1851,10 +1859,11 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// leave the fields empty rather than failing the read — the rest of the
 	// view comes from local meta and stays useful.
 	if d.IssueMirror != nil {
-		if labels, body, title, ok := d.IssueMirror(loopName, n); ok {
+		if labels, body, title, state, ok := d.IssueMirror(loopName, n); ok {
 			v.Labels = labels
 			v.Body = body
 			v.Title = title
+			v.Closed = state == "closed"
 		}
 	}
 	return v, nil

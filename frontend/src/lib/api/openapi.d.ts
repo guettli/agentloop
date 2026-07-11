@@ -1271,10 +1271,11 @@ export interface components {
              * @description Coarse bucket describing what the issue is waiting on right now.
              *     Computed server-side (see `internal/webui.ClassifyWait`) so the
              *     chip on a loop-view row and the filter chip that selects it stay
-             *     consistent. Added by issue #541.
+             *     consistent. Added by issue #541. `closed` is a terminal bucket
+             *     for issues the forge reports as closed (issue #763).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed";
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed";
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the
@@ -1864,10 +1865,11 @@ export interface components {
             /**
              * @description Same `IssueView.waitState` bucket as the loop-view row, so the
              *     badge on the strip and the badge on the loop view stay in
-             *     lockstep.
+             *     lockstep. `closed` is a terminal bucket for issues the forge
+             *     reports as closed (issue #763).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed";
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed";
             /**
              * @description True when the row was first written by the webhook layer
              *     before any tick adopted the issue. Same field as
