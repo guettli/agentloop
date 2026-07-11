@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/forgeapi"
-	"github.com/guettli/agentloop/internal/otelstore"
+	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -111,7 +111,7 @@ func TestGetForgeAPIBudgetUnauthenticated(t *testing.T) {
 }
 
 // TestGetForgeAPIUsageNoStore: the historical endpoint returns 503 when the
-// daemon has no OTelStore wired (CLICKHOUSE_DSN unset), so the SPA renders
+// daemon has no forge-usage store wired (CLICKHOUSE_DSN unset), so the SPA renders
 // a clean "not configured" state off the response code.
 func TestGetForgeAPIUsageNoStore(t *testing.T) {
 	s, _ := newTestServer(t)
@@ -131,14 +131,14 @@ func TestGetForgeAPIUsageNoStore(t *testing.T) {
 // window query parameters.
 func TestGetForgeAPIUsageMemoryStore(t *testing.T) {
 	s, _ := newTestServer(t)
-	ms := otelstore.NewMemoryStore()
-	ms.WriteForgeAPIUsage([]otelstore.ForgeAPIUsageSample{
+	ms := &forgeusage.Memory{}
+	ms.Write([]forgeusage.Sample{
 		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 500},
 		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 200},
 		{Op: "tracker.ListOpenPRsConditional", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 300},
 		{Op: "", Route: "/user", Repo: "", Loop: "demo", Calls: 42}, // unattributed — should be filtered out
 	})
-	s.cfg.OTelStore = ms
+	s.cfg.ForgeUsage = ms
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?window=24h&groupBy=op", "")
 	if w.Code != http.StatusOK {
@@ -167,13 +167,13 @@ func TestGetForgeAPIUsageMemoryStore(t *testing.T) {
 // deltas across repos and returns them ranked descending.
 func TestGetForgeAPIUsageGroupByRoute(t *testing.T) {
 	s, _ := newTestServer(t)
-	ms := otelstore.NewMemoryStore()
-	ms.WriteForgeAPIUsage([]otelstore.ForgeAPIUsageSample{
+	ms := &forgeusage.Memory{}
+	ms.Write([]forgeusage.Sample{
 		{Op: "a", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 100},
 		{Op: "b", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 50},
 		{Op: "c", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 200},
 	})
-	s.cfg.OTelStore = ms
+	s.cfg.ForgeUsage = ms
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?groupBy=route", "")
 	if w.Code != http.StatusOK {

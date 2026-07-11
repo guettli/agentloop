@@ -43,15 +43,15 @@ func TestLogStartupBuildInfoEmitsOneLine(t *testing.T) {
 // backend. Issue #646 removed the "empty DSN silently disables the viewer"
 // fallback: agentloop now depends on the otelhouse ClickHouse infra, so an
 // unset CLICKHOUSE_DSN must be a hard startup failure. A non-empty DSN is
-// exercised end-to-end in otelstore.TestClickHouseStoreReadsContribSchema
+// exercised end-to-end in the otelhouseview library's ClickHouse tests
 // (CLICKHOUSE_TEST_DSN gated).
 func TestOpenOTelStoreRequiresDSN(t *testing.T) {
 	s, err := openOTelStore(context.Background(), "")
 	if err == nil {
 		t.Fatal("want error when CLICKHOUSE_DSN is empty, got nil")
 	}
-	if s != nil {
-		t.Errorf("want nil store on error, got %v", s)
+	if s.ClickHouseStore != nil {
+		t.Errorf("want zero store on error, got %v", s)
 	}
 	if !strings.Contains(err.Error(), "CLICKHOUSE_DSN") {
 		t.Errorf("error message should mention CLICKHOUSE_DSN, got %q", err.Error())

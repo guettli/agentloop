@@ -13,13 +13,14 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // newDaemonCmd implements: agentloop daemon [flags]
@@ -140,8 +141,9 @@ func newDaemonCmd() *cobra.Command {
 			// writes into ClickHouse via the contrib clickhouseexporter.
 			// CLICKHOUSE_DSN tells the daemon which cluster to query for the
 			// /ci/... viewer; it is mandatory (issue #646: agentloop depends
-			// on the otelhouse ClickHouse infra with no fallback). See
-			// internal/otelstore and internal/ciview.
+			// on the otelhouse ClickHouse infra with no fallback). The read
+			// layer and the viewer are the shared
+			// github.com/guettli/otelhouseview otelstore + ciview packages.
 			otelStore, err := openOTelStore(ctx, os.Getenv("CLICKHOUSE_DSN"))
 			if err != nil {
 				return err
@@ -243,6 +245,7 @@ func newDaemonCmd() *cobra.Command {
 				Metrics:              reg,
 				RateLimits:           rateLimits,
 				OTelStore:            otelStore,
+				ForgeUsage:           otelStore,
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
 				Docs:                 resolveDocs("daemon"),
@@ -357,19 +360,22 @@ func logStartupBuildInfo() {
 	slog.Info("starting", "component", "daemon", "build", buildinfo.Get().String())
 }
 
-// openOTelStore returns the ClickHouse-backed Store. CLICKHOUSE_DSN is
+// openOTelStore returns the ClickHouse-backed store, wrapped so it serves both
+// read surfaces: the shared otelstore.Store the CI viewer renders from, and
+// agentloop's own forgeusage.Store behind the forge API usage panel (which
+// queries otel_metrics_sum over the same connection). CLICKHOUSE_DSN is
 // mandatory: agentloop depends on the otelhouse ClickHouse infra and has no
 // fallback (issue #646), so an empty DSN or an unreachable ClickHouse is a
 // hard startup failure. Retention is handled by the Collector + ClickHouse
 // TTL, not by the daemon.
-func openOTelStore(ctx context.Context, dsn string) (otelstore.Store, error) {
+func openOTelStore(ctx context.Context, dsn string) (forgeusage.ClickHouse, error) {
 	if dsn == "" {
-		return nil, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
+		return forgeusage.ClickHouse{}, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
 	}
 	store, err := otelstore.OpenClickHouse(ctx, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("daemon: open otel store: %w", err)
+		return forgeusage.ClickHouse{}, fmt.Errorf("daemon: open otel store: %w", err)
 	}
 	slog.InfoContext(ctx, "CI viewer reading OTel data from ClickHouse", "component", "daemon")
-	return store, nil
+	return forgeusage.ClickHouse{ClickHouseStore: store}, nil
 }
