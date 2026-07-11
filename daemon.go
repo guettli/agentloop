@@ -20,6 +20,7 @@ import (
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/explore"
 	"github.com/guettli/otelhouseview/otelstore"
 )
 
@@ -152,6 +153,13 @@ func newDaemonCmd() *cobra.Command {
 			}
 			defer func() { _ = otelStore.Close() }()
 
+			// The query workbench reads through the same tenant-scoped DSN.
+			explorer, err := openExplore(ctx, os.Getenv("CLICKHOUSE_DSN"), resolvedData)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = explorer.Close() }()
+
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
 			// scheduler and marked dirty by the webhook handler. See issue #329.
@@ -251,6 +259,7 @@ func newDaemonCmd() *cobra.Command {
 				TokenEncKey:          tokenEncKey,
 				SPA:                  resolveSPA("daemon"),
 				Docs:                 resolveDocs("daemon"),
+				Explore:              explorer.Handler(),
 				ConfigDB:             repoStore,
 				// Inline "add repo" onboarding (issue #700). Runs the write-access
 				// probe, label ensure and webhook install synchronously so POST
@@ -380,4 +389,29 @@ func openOTelStore(ctx context.Context, dsn string) (forgeusage.ClickHouse, erro
 	}
 	slog.InfoContext(ctx, "CI viewer reading OTel data from ClickHouse", "component", "daemon")
 	return forgeusage.ClickHouse{ClickHouseStore: store}, nil
+}
+
+// openExplore builds otelhouseview's query workbench, which the Web UI mounts
+// at /explore behind its session auth.
+//
+// It gets the same CLICKHOUSE_DSN the CI viewer already uses, and that is the
+// whole tenancy story: the DSN is a <tenant>_ro user whose row policies pin it
+// to this tenant's rows, and whose server-side settings profile caps what any
+// single query may cost. That is what makes it safe to hand a tenant arbitrary
+// read-only SQL. agentloop deliberately filters nothing itself — a predicate in
+// Go would look like a security boundary without being one.
+//
+// Saved queries live in their own SQLite file beside the config DB on the
+// tenant's PVC: per-tenant and durable, like everything else in that directory.
+func openExplore(ctx context.Context, dsn, dataDir string) (*explore.Service, error) {
+	svc, err := explore.New(ctx, explore.Config{
+		DSN:       dsn,
+		StorePath: filepath.Join(dataDir, "explore.db"),
+		Prefix:    webui.ExplorePrefix,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open explore workbench: %w", err)
+	}
+	slog.InfoContext(ctx, "query workbench mounted", "component", "daemon", "path", webui.ExplorePrefix)
+	return svc, nil
 }

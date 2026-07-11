@@ -163,6 +163,21 @@ type Config struct {
 	// catch-all does not own that prefix, so it simply 404s).
 	Docs http.Handler
 
+	// Explore, when non-nil, is otelhouseview's query workbench (an
+	// explore.Service handler) mounted at /explore behind the same session auth
+	// as the rest of the UI. It lets a tenant run read-only SQL against their
+	// own telemetry in the shared otelhouse ClickHouse.
+	//
+	// The server strips the /explore prefix before handing the request over.
+	// nil leaves /explore unrouted — the intended state on a build without a
+	// ClickHouse to point it at.
+	//
+	// This handler authenticates NOTHING on its own; it is a read-only SQL
+	// endpoint that expects its host to decide who may reach it. It is
+	// registered only behind exploreGuard, and must never be registered
+	// without it.
+	Explore http.Handler
+
 	// ConfigDB is the v2 config-in-DB store backing the /api/v1/repos edit
 	// surface (issue #684). Writes go through the same *configdb.Store the
 	// tick engine reads, so a persisted change is reflected on the next tick
@@ -386,6 +401,22 @@ func (s *Server) routes() {
 		s.mux.Handle("GET /docs/", http.StripPrefix("/docs/", s.cfg.Docs))
 		s.mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/docs/", http.StatusMovedPermanently)
+		})
+	}
+
+	// The otelhouseview query workbench. Registered without a method pattern:
+	// unlike /docs it is not read-only navigation — the SPA POSTs SQL to its
+	// own /api routes underneath this prefix.
+	//
+	// exploreGuard is not optional. The handler underneath runs arbitrary
+	// read-only SQL and authenticates nothing itself, so the guard is what
+	// stands between it and the internet. Do not register cfg.Explore without
+	// it, and do not add a "just for local testing" bypass.
+	if s.cfg.Explore != nil {
+		s.mux.Handle(ExplorePrefix+"/", s.exploreGuard(
+			http.StripPrefix(ExplorePrefix, s.cfg.Explore)))
+		s.mux.HandleFunc("GET "+ExplorePrefix, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, ExplorePrefix+"/", http.StatusMovedPermanently)
 		})
 	}
 
