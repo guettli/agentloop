@@ -2,6 +2,7 @@ package webui
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/forgeauth"
@@ -74,12 +75,16 @@ func TestConnectForgeMissingFields(t *testing.T) {
 }
 
 func TestConnectForgeNoEncKey(t *testing.T) {
-	// A server without an encryption key rejects connect with a clear 400.
+	// A server without an encryption key rejects connect with a clear 400
+	// that points operators at the docs section explaining the toggle.
 	s, _ := newTestServer(t)
 	w := authedAPI(t, s, http.MethodPut, "/api/v1/me/forge",
 		`{"provider":"github","domain":"github.com","token":"x"}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "/docs/web-ui#forge-identities") {
+		t.Errorf("body does not link to the docs section: %s", w.Body.String())
 	}
 }
 

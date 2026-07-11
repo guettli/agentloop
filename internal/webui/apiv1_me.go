@@ -51,7 +51,7 @@ func (h *apiHandler) ConnectForge(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(h.s.cfg.TokenEncKey) == 0 {
 		writeJSONError(w, http.StatusBadRequest,
-			"forge identities are not enabled on this server (AGENTLOOP_TOKEN_ENC_KEY is unset)")
+			"forge identities are not enabled on this server (AGENTLOOP_TOKEN_ENC_KEY is unset) — see /docs/web-ui#forge-identities")
 		return
 	}
 	var body apiv1.ForgeConnectRequest
