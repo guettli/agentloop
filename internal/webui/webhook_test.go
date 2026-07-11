@@ -243,13 +243,11 @@ func TestWebhookMetricsInstrumented(t *testing.T) {
 	bad.Header.Set("X-Hub-Signature-256", ghSig("wrong-secret-but-long", body))
 	s.ServeHTTP(httptest.NewRecorder(), bad)
 
-	var b strings.Builder
-	if err := reg.Render(&b); err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	out := b.String()
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	out := rec.Body.String()
 	for _, want := range []string{
-		`agentloop_webhook_received_total{loop="demo",event="issues"} 1`,
+		`agentloop_webhook_received_total{event="issues",loop="demo"} 1`,
 		`agentloop_webhook_rejected_total{reason="bad_signature"} 1`,
 	} {
 		if !strings.Contains(out, want) {

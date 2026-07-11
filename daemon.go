@@ -123,6 +123,10 @@ func newDaemonCmd() *cobra.Command {
 			// the Web UI handler, so /metrics and the dashboard health card
 			// observe the same numbers.
 			reg := metrics.NewRegistry()
+			// Detached from cmd.Context(): that context is already cancelled by
+			// the time this defer runs on SIGTERM, and the OTLP push exporter
+			// has a batch worth keeping at exactly that moment.
+			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
 
 			// One rate-limit tracker per process, shared the same way so
 			// every loop reports into it and the Web UI banner + per-loop
