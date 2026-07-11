@@ -1,7 +1,6 @@
 package metrics
 
 import (
-	"reflect"
 	"testing"
 	"time"
 
@@ -167,19 +166,5 @@ func TestShouldWarnRules(t *testing.T) {
 				t.Errorf("shouldWarn(%+v) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
-	}
-}
-
-// TestSplitSeriesRoundTrip proves the tiny label parser matches the format the
-// registry writes so ForgeAPIBudgetSnapshot's inverse extraction stays correct.
-func TestSplitSeriesRoundTrip(t *testing.T) {
-	series := forgeAPIRateLimitMetric + forgeAPIRateLimitLabels("demo", "foo/bar", "core")
-	name, labels := splitSeries(series)
-	if name != forgeAPIRateLimitMetric {
-		t.Errorf("name: got %q", name)
-	}
-	want := map[string]string{"loop": "demo", "repo": "foo/bar", "resource": "core"}
-	if !reflect.DeepEqual(labels, want) {
-		t.Errorf("labels: got %+v, want %+v", labels, want)
 	}
 }

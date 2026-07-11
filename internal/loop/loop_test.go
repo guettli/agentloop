@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2513,21 +2515,19 @@ func TestRunRecordsMetricsRegistry(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	snaps := reg.Snapshot()
-	if len(snaps) != 1 {
-		t.Fatalf("registry recorded %d loops, want 1", len(snaps))
-	}
-	if snaps[0].Loop != "r" {
-		t.Errorf("loop name: got %q, want %q", snaps[0].Loop, "r")
-	}
-	if snaps[0].Ticks != 1 {
-		t.Errorf("ticks: got %d, want 1", snaps[0].Ticks)
-	}
-	if snaps[0].Counters["agentloop_tick_started_total"] != 1 {
-		t.Errorf("started_total: got %d, want 1", snaps[0].Counters["agentloop_tick_started_total"])
-	}
-	if snaps[0].Inputs["loop/plan"] != 1 {
-		t.Errorf("inputs[loop/plan]: got %d, want 1", snaps[0].Inputs["loop/plan"])
+	// The registry has no read-side API any more: assert on the Prometheus
+	// exposition, which is what the tick actually feeds.
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	out := rec.Body.String()
+	for _, want := range []string{
+		`agentloop_tick_runs_total{loop="r"} 1`,
+		`agentloop_tick_started_total{loop="r"} 1`,
+		`agentloop_tick_input_total{label="loop/plan",loop="r"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q\n---\n%s", want, out)
+		}
 	}
 }
 
