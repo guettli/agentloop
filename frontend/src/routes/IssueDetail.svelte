@@ -5,6 +5,8 @@
   import { links } from "../lib/router";
   import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
+  import { extractQuestions } from "../lib/questions";
+  import QuestionsForm from "../lib/QuestionsForm.svelte";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
 
   let { loop, number }: { loop: string; number: number } = $props();
@@ -24,6 +26,10 @@
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
   let canApprovePlan = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
+  // The planning prompt puts open questions in a `## Questions` list at the
+  // top of the body. Split them out so we can render each with its own input
+  // (issue #774) and keep the raw list from appearing twice on the page.
+  let extracted = $derived(extractQuestions(detail?.issue.body ?? ""));
   let commentPlaceholder = $derived(
     meState.me?.forge?.login
       ? `Comment as forge user ${meState.me.forge.login}…`
@@ -131,6 +137,32 @@
     comment = "";
     flash("Comment posted");
   });
+
+  // Posts the assembled per-question answers as a single forge comment. The
+  // planning agent re-reads comments on the next tick, so no separate handoff
+  // is needed. Returns a Promise so QuestionsForm can `await` it before
+  // clearing its inputs.
+  async function doAnswers(text: string): Promise<void> {
+    if (!forgeConnected()) {
+      window.dispatchEvent(new Event("open-forge-connect"));
+      throw new Error("forge not connected");
+    }
+    busy = true;
+    error = null;
+    try {
+      await api.comment(loop, number, text);
+      flash("Answers posted");
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "forge-not-connected") {
+        window.dispatchEvent(new Event("open-forge-connect"));
+      } else {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      throw e;
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <div class="crumbs">
@@ -203,10 +235,17 @@
     </div>
   </div>
 
-  {#if iv.body}
+  {#if extracted.bodyWithoutQuestions}
     <div class="card" style="margin-top:1rem">
       <h3>Issue body</h3>
-      <div class="md">{@html renderMarkdown(iv.body)}</div>
+      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions)}</div>
+    </div>
+  {/if}
+
+  {#if extracted.questions.length > 0}
+    <div class="card" style="margin-top:1rem">
+      <h3>Answer questions</h3>
+      <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
     </div>
   {/if}
 
