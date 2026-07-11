@@ -164,6 +164,9 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	} else {
 		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
 	}
+	// Hand the worker Pod the current trace so its spans hang under this tick's
+	// rather than starting a trace of their own. See traceparent.go.
+	podSpec = injectTraceparent(ctx, podSpec)
 	// Prefer the per-prompt budget (StartSpec.TimeoutSecs) when set so the
 	// Job's activeDeadlineSeconds matches what the prompt asked for; fall back
 	// to the loop-wide acpx-config default otherwise.

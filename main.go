@@ -20,6 +20,7 @@ import (
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/logging"
+	"github.com/guettli/agentloop/internal/tracing"
 )
 
 // dataDirFlagHelp is the trailing default-clause shown in --repo-data flag help.
@@ -39,8 +40,30 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := newRootCmd().ExecuteContext(ctx); err != nil {
-		slog.ErrorContext(ctx, "agentloop failed", "err", err)
+	// A collector that is unreachable or misconfigured must not keep agentloop
+	// down — telemetry is not a dependency of doing the work. Setup is also a
+	// no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, which is the normal case
+	// for the local subcommands.
+	flushTraces, err := tracing.Setup(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "tracing disabled", "err", err)
+	}
+
+	runErr := newRootCmd().ExecuteContext(ctx)
+
+	// Flush on the way out, on both the success and the failure path. This
+	// cannot be a defer: os.Exit below skips them.
+	//
+	// The flush context is detached from ctx on purpose. ctx is already
+	// cancelled by the time we get here on SIGTERM — which is exactly when
+	// there are spans worth keeping — and exporting with a cancelled context
+	// fails instantly and drops the whole batch.
+	if err := flushTraces(context.WithoutCancel(ctx)); err != nil {
+		slog.ErrorContext(ctx, "flushing traces on shutdown failed", "err", err)
+	}
+
+	if runErr != nil {
+		slog.ErrorContext(ctx, "agentloop failed", "err", runErr)
 		os.Exit(1)
 	}
 }

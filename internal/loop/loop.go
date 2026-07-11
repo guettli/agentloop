@@ -33,7 +33,12 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/ratelimits"
+	"github.com/guettli/agentloop/internal/tracing"
 	"github.com/guettli/agentloop/internal/tracker"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // SupervisorLabel is added to an issue that needs human attention. It is always
@@ -328,6 +333,20 @@ func (r *Runner) abortMerge(ctx context.Context, dir string) error {
 // collected errors are joined and returned, so the caller still learns that
 // something failed (and the overall command exits non-zero).
 func (r *Runner) Run(ctx context.Context) (runErr error) {
+	// The tick is the unit of work, so it is the root span: every forge call,
+	// every dispatched agent Job and every log line below this point hangs
+	// under it. The named return means the deferred End sees the tick's real
+	// outcome, the same way the metrics defer below does.
+	ctx, span := tracing.Tracer().Start(ctx, "tick",
+		trace.WithAttributes(attribute.String("agentloop.loop", r.Repo.Name)))
+	defer func() {
+		if runErr != nil {
+			span.SetStatus(codes.Error, runErr.Error())
+			span.RecordError(runErr)
+		}
+		span.End()
+	}()
+
 	r.stats = newTickStats()
 	// Pre-seed every prompt's InputLabel so the summary line has a stable
 	// shape: it always lists every configured prompt, even when start() never

@@ -24,6 +24,8 @@ import (
 	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/auth"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/guettli/agentloop/internal/forgeapi"
 	"github.com/guettli/agentloop/internal/redact"
 )
@@ -489,19 +491,32 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 // client uses an unwrapped transport — production callers always pass a
 // registry; tests that don't care leave it nil.
 func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Client {
-	if obs == nil {
-		// http.DefaultClient is the same shape; returning a fresh client
-		// keeps the field non-nil so call sites can use c.httpClient.Do
-		// uniformly.
-		return &http.Client{}
-	}
-	return &http.Client{
-		Transport: &forgeapi.Transport{
+	var inner http.RoundTripper = http.DefaultTransport
+	if obs != nil {
+		inner = &forgeapi.Transport{
 			Next:        http.DefaultTransport,
 			Observer:    obs,
 			DefaultLoop: loop,
 			DefaultRepo: repo,
-		},
+		}
+	}
+
+	// otelhttp goes on the outside, so its span brackets the whole call —
+	// including the metrics recording forgeapi.Transport does — and every forge
+	// request a tick makes hangs under that tick's root span. With no tracer
+	// provider installed this is a no-op wrapper, so tests and CLI runs pay
+	// nothing for it.
+	//
+	// Span names come from NormalizeRoute, not the raw path: the raw path
+	// carries issue and PR numbers, and one span name per issue would blow up
+	// cardinality the same way it would for a metric label. forgeapi already
+	// solved this for /metrics; reusing it keeps the two views comparable.
+	return &http.Client{
+		Transport: otelhttp.NewTransport(inner,
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+				return r.Method + " " + forgeapi.NormalizeRoute(r.URL.Path)
+			}),
+		),
 	}
 }
 
