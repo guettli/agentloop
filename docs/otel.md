@@ -20,6 +20,36 @@ other producer.
      • CI viewer reads spans+logs from ClickHouse
 ```
 
+## agentloop emits its own traces
+
+agentloop was an OTel *reader* long before it was a producer: it rendered
+Dagger's spans while emitting none of its own. It now emits.
+
+- **The tick is the root span.** `loop.Runner.Run` opens `tick` (attribute
+  `agentloop.loop`), and everything the tick does hangs under it. The span's
+  status carries the tick's outcome.
+- **Forge calls are child spans.** `internal/forgeapi.Transport` was already an
+  `http.RoundTripper` recording method/route/status/duration — an `otelhttp` in
+  miniature. It is now wrapped in the real one. Span names use
+  `forgeapi.NormalizeRoute`, not the raw path, because the raw path carries
+  issue numbers and one span name per issue is a cardinality bomb — the same
+  reason the metric labels are templated.
+- **Agent runs cross the Pod boundary on the same trace.** A tick dispatches a
+  Job; a worker Pod, in another process on another node, clones the repo and
+  runs the agent. `internal/k8s.injectTraceparent` stamps `TRACEPARENT` onto the
+  worker container, and every OTel SDK reads it on startup. Without this the
+  multi-minute, cross-Pod part of a run — the part that is actually hard to
+  debug — is two unrelated traces. With it, the whole run is one waterfall in
+  the `/ci/<traceID>` viewer that already exists.
+- **Log lines join the trace.** `internal/logging` reads the span from the
+  context, so a log emitted inside a span carries `trace_id`/`span_id`.
+
+Configuration is the standard OTel environment — `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_RESOURCE_ATTRIBUTES`. **With no endpoint
+set, tracing is off and costs nothing**, which is the normal state for the local
+subcommands (`doctor`, `init`, `status`). A collector that is unreachable never
+keeps agentloop down: telemetry is not a dependency of doing the work.
+
 ## Breaking change from the previous Postgres-backed receiver
 
 The `DATABASE_URL` + `AGENTLOOP_OTEL_TOKEN` opt-in mode is gone. The daemon no
