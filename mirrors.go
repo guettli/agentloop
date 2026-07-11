@@ -358,21 +358,22 @@ func joinResourceKeys(keys []forgemirror.ResourceKey) string {
 	return strings.Join(parts, ",")
 }
 
-// issueLabelsBody returns the mirrored label set, body and title for an issue,
-// for the Web UI's read path (webui.Data.IssueMirror). ok is false when the
-// loop has no open mirror yet or the issue is not mirrored, in which case
-// IssueView leaves the fields empty. It never issues a forge GET — the mirror
-// is the read source of truth (see internal/forgemirror).
-func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []string, body, title string, ok bool) {
+// issueLabelsBody returns the mirrored label set, body, title and state
+// ("open"/"closed") for an issue, for the Web UI's read path
+// (webui.Data.IssueMirror). ok is false when the loop has no open mirror yet
+// or the issue is not mirrored, in which case IssueView leaves the fields
+// empty. It never issues a forge GET — the mirror is the read source of truth
+// (see internal/forgemirror).
+func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []string, body, title, state string, ok bool) {
 	m := r.mirrorFor(loop)
 	if m == nil {
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
 	row, err := m.GetIssue(number)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", "", false
 	}
-	return row.Labels, row.Body, row.Title, true
+	return row.Labels, row.Body, row.Title, row.State, true
 }
 
 // prForIssue returns the mirrored PR row for a given PR number, for the Web

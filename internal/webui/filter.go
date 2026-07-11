@@ -32,6 +32,11 @@ const (
 	// WaitStateFailed: the latest run ended in failure (error/crash) and the
 	// outcome is still the most recent signal on the issue.
 	WaitStateFailed WaitState = "failed"
+	// WaitStateClosed: the forge reports the issue as closed. Terminal — no
+	// one is waiting on a closed issue, so the live wait vocabulary would be
+	// misleading (issue #763). Mirrors the "closed" chip rendered on the
+	// issue body by internal/loop.renderWaitStateNote.
+	WaitStateClosed WaitState = "closed"
 )
 
 // allWaitStates is the canonical set the API handler validates against. Kept
@@ -43,6 +48,7 @@ var allWaitStates = map[WaitState]bool{
 	WaitStateHuman:   true,
 	WaitStateAgent:   true,
 	WaitStateFailed:  true,
+	WaitStateClosed:  true,
 }
 
 // ParseWaitState returns the WaitState for the given query-param value, or
@@ -58,11 +64,21 @@ func ParseWaitState(s string) (WaitState, bool) {
 // to tell a "done" run apart from a "parked waiting on PR CI" one, same rule
 // the dashboard summary classifier already uses.
 //
-// The precedence mirrors classify() in data.go: a live lock dominates
-// everything, then a stale lock, then run outcomes. The frontend's badge
-// helper (frontend/src/lib/issueStatus.ts) renders off the same buckets so the
-// chip on a row and the filter chip selecting that row are always consistent.
+// A closed issue always classifies as WaitStateClosed regardless of the live
+// signals (lock, session, run outcome) — the live wait vocabulary reads as
+// "someone is waiting" and would be misleading once the ticket is done (issue
+// #763). This mirrors renderWaitStateNote in internal/loop/waitstate.go, which
+// pins the same terminal chip on the issue body.
+//
+// The rest of the precedence mirrors classify() in data.go: a live lock
+// dominates everything, then a stale lock, then run outcomes. The frontend's
+// badge helper (frontend/src/lib/issueStatus.ts) renders off the same buckets
+// so the chip on a row and the filter chip selecting that row are always
+// consistent.
 func ClassifyWait(iv IssueView, ciGateLabel string) WaitState {
+	if iv.Closed {
+		return WaitStateClosed
+	}
 	if iv.HasLock && iv.LockLive {
 		return WaitStateRunning
 	}

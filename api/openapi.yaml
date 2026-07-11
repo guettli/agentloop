@@ -2315,12 +2315,13 @@ components:
             when the block has no countdown (e.g. a generic forge error).
         waitState:
           type: string
-          enum: [running, stale, ci, human, agent, failed]
+          enum: [running, stale, ci, human, agent, failed, closed]
           description: |
             Coarse bucket describing what the issue is waiting on right now.
             Computed server-side (see `internal/webui.ClassifyWait`) so the
             chip on a loop-view row and the filter chip that selects it stay
-            consistent. Added by issue #541.
+            consistent. Added by issue #541. `closed` is a terminal bucket
+            for issues the forge reports as closed (issue #763).
 
     IssueDetail:
       type: object
@@ -3219,11 +3220,12 @@ components:
           format: date-time
         waitState:
           type: string
-          enum: [running, stale, ci, human, agent, failed]
+          enum: [running, stale, ci, human, agent, failed, closed]
           description: |
             Same `IssueView.waitState` bucket as the loop-view row, so the
             badge on the strip and the badge on the loop view stay in
-            lockstep.
+            lockstep. `closed` is a terminal bucket for issues the forge
+            reports as closed (issue #763).
         stub:
           type: boolean
           description: |

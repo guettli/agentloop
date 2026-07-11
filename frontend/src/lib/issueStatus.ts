@@ -21,6 +21,11 @@ export type IssueStatus = {
 };
 
 export function statusOf(iv: IssueStatusInput): IssueStatus {
+  // "closed" is terminal — the forge has already retired the issue, so no
+  // one is waiting on it. Short-circuit above the stub/blocked branches so
+  // a lingering block record or webhook stub does not mask the real state
+  // (issue #763).
+  if (iv.waitState === "closed") return { label: "closed", cls: "grey" };
   if (iv.blockedReason) {
     return { label: iv.blockedReason, cls: "amber", detail: iv.blockedDetail };
   }

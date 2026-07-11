@@ -33,9 +33,9 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	d := NewData(storeFromDir(t, loopDir), dataDir)
 	var gotLoop string
 	var gotN int
-	d.IssueMirror = func(loop string, n int) ([]string, string, string, bool) {
+	d.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
 		gotLoop, gotN = loop, n
-		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", "Add the thing", true
+		return []string{"loop/plan-done", "bug"}, "## Plan\n\ndo the thing", "Add the thing", "open", true
 	}
 
 	det, err := d.Issue("demo", 7, now)
@@ -53,6 +53,34 @@ func TestIssueViewEnrichedFromMirror(t *testing.T) {
 	}
 	if det.Title != "Add the thing" {
 		t.Errorf("title = %q", det.Title)
+	}
+	if det.Closed {
+		t.Errorf("Closed = true for an open issue")
+	}
+}
+
+// TestIssueViewMirrorClosedStatePropagates asserts that when the forge mirror
+// reports state="closed" the IssueView.Closed bit flips to true (issue #763),
+// so ClassifyWait can render the terminal "closed" chip instead of a stale
+// live wait vocabulary.
+func TestIssueViewMirrorClosedStatePropagates(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan", runStart: now.Add(-time.Hour), runOutput: stopReasonResult("end_turn")})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return nil, "", "Old bug", "closed", true
+	}
+
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if !det.Closed {
+		t.Errorf("Closed = false, want true when mirror reports state=closed")
 	}
 }
 
@@ -82,7 +110,7 @@ func TestIssueViewMirrorMissNotFatal(t *testing.T) {
 
 	d := NewData(storeFromDir(t, loopDir), dataDir)
 	// Mirror present but the issue is not mirrored yet (ok=false).
-	d.IssueMirror = func(string, int) ([]string, string, string, bool) { return nil, "", "", false }
+	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) { return nil, "", "", "", false }
 	det, err := d.Issue("demo", 7, now)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
