@@ -16,12 +16,13 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeauth"
+	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/metrics"
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/ratelimits"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // SessionCookie is the cookie name carrying the authenticated session token.
@@ -121,6 +122,14 @@ type Config struct {
 	// ingestion is handled by a sidecar OpenTelemetry Collector; the daemon
 	// never accepts /v1/traces or /v1/logs itself.
 	OTelStore otelstore.Store
+
+	// ForgeUsage backs the forge API usage panel (issue #645): the
+	// ClickHouse-backed ranking of forge API callers over a query window. It
+	// is separate from OTelStore because it reads agentloop's own metrics out
+	// of otel_metrics_sum rather than the shared trace/log read surface. nil
+	// leaves GET /api/v1/forge-api/usage returning 503 so the SPA renders a
+	// clean "not configured" state.
+	ForgeUsage forgeusage.Store
 
 	// TokenEncKey is the AES-256 key (raw 32 bytes) used to seal per-user
 	// forge Personal Access Tokens at rest (issue #448). Nil disables the

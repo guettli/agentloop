@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/metrics"
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 const testWebhookSecret = "this-is-a-long-secret"

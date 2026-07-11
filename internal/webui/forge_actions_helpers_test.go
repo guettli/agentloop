@@ -12,8 +12,8 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/forgeauth"
-	"github.com/guettli/agentloop/internal/otelstore"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // fakeVerifier is an injectable ForgeVerifier that returns a canned identity
