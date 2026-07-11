@@ -32,6 +32,8 @@ authored as markdown under [`docs/`](docs/):
 - [Running](docs/running.md) — build, scaffold a repo, authenticate, webhooks.
 - [Features](docs/features.md) — CI gate, auto-merge, stacked PRs, and more.
 - [Web UI](docs/web-ui.md) — the embedded dashboard.
+- [Observability](docs/otel.md) — logs, metrics and traces over OTLP; the
+  CI trace viewer; health probes.
 - [Dev environment](docs/dev-environment.md) — how the worker Pod
   picks up your repo's toolchain (devcontainer today; flake.nix and
   setup script planned).

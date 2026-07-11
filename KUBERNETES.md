@@ -93,23 +93,67 @@ SQLite file that sits on the `repo-data` PVC). To use it, adjust:
 
 - the image reference (if you build your own),
 - the `storageClassName` on the PVC (pick an RWX-capable class),
-- the tokens in the `Secret`, and
+- the tokens in the `Secret` — the forge token, the per-tenant `OTLP_JWT` and
+  the `CLICKHOUSE_DSN` (see "Observability" below), and
 - populate the config DB with `agentloop config import <dir>` — see
   "Delivering the repo config" below.
 
 Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
+### Observability
+
+Both the scheduler Pod and every worker Job Pod push traces, metrics **and**
+logs over OTLP straight to the multi-tenant otelhouse gateway
+(`otelhouse-gateway.otelhouse.svc:4318`). There is no collector in the agentloop
+namespace and nothing scrapes the Pods; the manifest sets
+`OTEL_EXPORTER_OTLP_ENDPOINT` / `_PROTOCOL` / `_HEADERS` (a Bearer `OTLP_JWT`)
+and `OTEL_RESOURCE_ATTRIBUTES=tenant=agentloop` on both. The worker Pod gets the
+same env so the `TRACEPARENT` the dispatcher injects actually produces **one**
+trace across the Pod boundary rather than two unrelated ones.
+
+Read-back (the `/ci/<traceID>` viewer and the forge-API usage panel) goes
+through `CLICKHOUSE_DSN`, pointing at otelhouse's shared ClickHouse as the
+read-only `agentloop_ro` user — isolation is ClickHouse row policies on the
+tenant resource attribute, not a private database. The full picture is in
+[docs/otel.md](docs/otel.md).
+
 ### Running the single-Pod daemon instead
 
-For the simplest setup — and to get webhook-driven responsiveness and the Web
-UI — run `agentloop daemon` instead of `scheduler`. Starting from
-`contrib/k8s/agentloop.yaml`, change the `Deployment` only:
+For the simplest setup — and to get webhook-driven responsiveness, the Web UI
+and the CI trace viewer — run `agentloop daemon` instead of `scheduler`.
+Starting from `contrib/k8s/agentloop.yaml`, change the `Deployment` only:
 
 - set `replicas: 1` (daemon has no leader election),
 - set the container `command:` to `["agentloop", "daemon"]` and drop the
   `--lease-name` flag,
+- make sure `CLICKHOUSE_DSN` in the `Secret` is real: unlike `scheduler`,
+  `daemon` **requires** it and exits non-zero at startup when it is empty or
+  cannot be opened (issue #646 removed the fallback),
+- expose the HTTP port and wire the probes — daemon serves HTTP, scheduler does
+  not, which is why the shipped Deployment has no probes:
+
+  ```yaml
+  ports:
+    - name: http
+      containerPort: 8080
+  livenessProbe:
+    httpGet: { path: /livez, port: http }
+    periodSeconds: 10
+    failureThreshold: 3
+  readinessProbe:
+    httpGet: { path: /readyz, port: http }
+    periodSeconds: 10
+    failureThreshold: 3
+  ```
+
 - you may drop the `PodDisruptionBudget` (it guards leader handoff, which
   daemon does not do).
+
+`/livez` (aliased as `/healthz`) deliberately checks **nothing external**: if it
+pinged ClickHouse or the config DB, someone else's outage would restart the
+daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
+checks the config DB and the passkey store — but not ClickHouse, whose loss
+degrades only the trace viewer.
 
 Everything else — the RBAC, the `agentloop-job-template` ConfigMap, the
 `repo-data` PVC — is still required, because daemon dispatches worker Jobs
@@ -195,9 +239,22 @@ docker build -f docker/Dockerfile -t agentloop:dev .
 docker save agentloop:dev | sudo k3s ctr images import -
 ```
 
-You should see one structured `tick loop=…` log line per cycle in the
-leader Pod's logs (the same numbers are exposed on `/metrics` as
-`agentloop_tick_*_total{loop}`).
+You should see one `tick` log record per cycle in the leader Pod's logs. Inside
+a Pod the logger emits JSON (`AGENTLOOP_LOG_FORMAT=text` overrides it), so the
+line looks like this — one attribute per tick summary key, secrets already
+redacted by the handler, and `trace_id`/`span_id` linking it to the tick's span
+in the `/ci/<traceID>` viewer:
+
+```json
+{"time":"2026-07-11T09:15:04.812Z","level":"INFO","msg":"tick","loop":"agentloop",
+ "trace_id":"4b1f…","span_id":"a91c…","runs":1,"input":2,"errors":0,"merged":1,
+ "waiting":0,"skipped":3,"…":0}
+```
+
+Pipe it through `jq` for readability (`kubectl -n agentloop logs -f
+deploy/agentloop | jq -r 'select(.msg=="tick")'`). The same counters are exposed
+on `/metrics` as `agentloop_tick_*_total{loop}` and pushed over OTLP — see
+"Observability".
 
 ## Worker Jobs
 
@@ -570,6 +627,23 @@ front of it with TLS terminated by your ingress controller. Set
 `--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
 origins other than `localhost`.
 
+`serve` needs the same `CLICKHOUSE_DSN` the daemon does (it serves the CI viewer
+too, and refuses to start without it), and it exposes the same probe endpoints —
+wire them the same way:
+
+```yaml
+livenessProbe:
+  httpGet: { path: /livez, port: http }
+readinessProbe:
+  httpGet: { path: /readyz, port: http }
+```
+
+`/livez` checks nothing external, so a ClickHouse or forge outage cannot
+restart the Pod; `/readyz` checks the config DB and the passkey store, so a Pod
+that cannot authenticate anyone leaves the Service endpoints instead of serving
+broken logins. Both are unauthenticated (the kubelet carries no session cookie)
+and leak nothing beyond `ok` or a store error.
+
 ## Webhooks
 
 Forge webhooks (README "Webhooks") wake the tick loop on the `daemon`
@@ -633,7 +707,10 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | Setting | Source of truth | Set via | Inspect with |
 | --- | --- | --- | --- |
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
-| `AGENTLOOP_WEBHOOK_SECRET`, forge tokens, ClickHouse creds | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` scope it), not a private cluster. Mandatory for `daemon`/`serve`, unused by `scheduler` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
 Configuration and credentials are deliberately separate stores: repo config

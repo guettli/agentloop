@@ -1,6 +1,8 @@
 // Package forgeusage ranks agentloop's forge API callers by observed call
-// volume, reading the counter samples the OTel Collector's Prometheus scrape
-// lands in ClickHouse (issue #645).
+// volume, reading back the counter samples the daemon itself pushed over OTLP
+// to the otelhouse gateway, which wrote them into the shared ClickHouse
+// (issue #645). Nothing scrapes the daemon: the meter behind /metrics is the
+// same one the OTLP reader exports.
 //
 // It is agentloop-specific and therefore lives here rather than in the shared
 // github.com/guettli/otelhouseview read layer: the metric name, the label set
@@ -36,10 +38,10 @@ const (
 )
 
 // Store is the read surface for the ClickHouse-backed forge API usage panel
-// (issue #645). Deployments without a metric store — no ClickHouse, or a
-// ClickHouse install where the Prometheus receiver is not wired — leave it
-// unset; the Web UI handler then returns 503 so the SPA can show a clean
-// "not configured" state.
+// (issue #645). Deployments without a metric store — no CLICKHOUSE_DSN to read
+// back through, or no OTLP metric export writing the counters in the first
+// place — leave it unset; the Web UI handler then returns 503 so the SPA can
+// show a clean "not configured" state.
 type Store interface {
 	// ForgeAPIUsage returns the top-N rows for the last window, ranked by the
 	// observed call delta of `agentloop_forge_api_requests_total`. groupBy

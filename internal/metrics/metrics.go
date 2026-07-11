@@ -2,12 +2,14 @@
 // SDK. One MeterProvider per process feeds two readers: a Prometheus exporter
 // backed by a process-local *prometheus.Registry that Handler() scrapes, and —
 // when OTEL_EXPORTER_OTLP_ENDPOINT (or ..._METRICS_ENDPOINT) is set — a periodic
-// OTLP reader that pushes to the same collector internal/tracing sends spans to.
+// OTLP reader that pushes to the same multi-tenant otelhouse gateway
+// internal/tracing sends spans to. Nothing scrapes agentloop on the cluster's
+// behalf; the push is how meters reach ClickHouse.
 //
 // The registry is process-local: counters accumulate from the first tick after
-// start and reset to zero on restart. Prometheus scrapers handle the reset
-// transparently via rate() / increase(); persistence would add complexity for
-// no operational gain.
+// start and reset to zero on restart. Consumers handle the reset transparently
+// via rate() / increase(); persistence would add complexity for no operational
+// gain.
 //
 // Configuration is the standard OTEL_* environment read by the SDK itself, so
 // the resource (service.name=agentloop, service.version, plus whatever

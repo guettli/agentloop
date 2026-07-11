@@ -267,10 +267,9 @@
   <h3>Historical usage (ClickHouse)</h3>
   <p class="muted">
     Ranked forge API callers over a configurable window, computed from the
-    counter samples the OTel Collector's Prometheus receiver scrapes from
-    <code>/metrics</code> and writes to ClickHouse. Unlike the live panels
-    above, this ranking survives daemon restarts and reaches back days
-    (issue #645).
+    counter samples the daemon pushes over OTLP and that land in ClickHouse.
+    Unlike the live panels above, this ranking survives daemon restarts and
+    reaches back days (issue #645).
   </p>
 
   <div class="usage-controls">
@@ -296,9 +295,9 @@
 
   {#if usageUnavailable}
     <p class="muted">
-      ClickHouse is not configured on this daemon (or the OTel Collector's
-      Prometheus scrape is not wired up). See
-      <code>docs/otel.md</code> for the pipeline.
+      ClickHouse read-back is not configured on this daemon (or OTLP metric
+      export is not wired up, so nothing was written). See
+      <a href="/docs/otel">Observability</a> for the pipeline.
     </p>
   {:else if usageError}
     <p class="error">{usageError}</p>
