@@ -2,7 +2,7 @@ package main
 
 import (
 	"embed"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/guettli/agentloop/internal/docsite"
@@ -44,7 +44,7 @@ var docsPages = []docsite.Page{
 func resolveDocs(role string) http.Handler {
 	site, err := docsite.New(docsContent, docsPages)
 	if err != nil {
-		log.Printf("%s: documentation site unavailable at /docs: %v", role, err)
+		slog.Error("documentation site unavailable at /docs", "component", role, "err", err)
 		return nil
 	}
 	return site

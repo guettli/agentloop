@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -332,7 +332,9 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 		// Record the attempt and let the next tick try again. Returning
 		// the forge error would surface a per-issue failure in the tick
 		// summary, which is too noisy for a retry-this-tick situation.
-		log.Printf("loop %s: issue %d: UpdatePRBase(#%d, %q): %v", r.Repo.Name, issue.Number, detail.Number, base, err)
+		slog.ErrorContext(ctx, "update PR base failed",
+			"component", "loop", "loop", r.Repo.Name, "issue", issue.Number,
+			"pr", detail.Number, "base", base, "err", err)
 		if storeErr := st.Set(retargetAttemptsKey, strconv.Itoa(attempts+1)); storeErr != nil {
 			return false, storeErr
 		}

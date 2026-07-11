@@ -2477,7 +2477,7 @@ func TestRunEmitsTickSummary(t *testing.T) {
 
 	out := buf.String()
 	wantTokens := []string{
-		"tick loop=r",
+		"tick component=loop loop=r",
 		// #1 + #2 + #3 (its loop/plan label survives the auto-clean of the
 		// stale loop/plan-done) all match the input listing.
 		"input.loop/plan=3",
@@ -2495,7 +2495,7 @@ func TestRunEmitsTickSummary(t *testing.T) {
 		}
 	}
 	// Exactly one summary line per Run.
-	if got := strings.Count(out, "tick loop="); got != 1 {
+	if got := strings.Count(out, "tick component=loop"); got != 1 {
 		t.Errorf("summary lines = %d, want 1\nfull log:\n%s", got, out)
 	}
 }

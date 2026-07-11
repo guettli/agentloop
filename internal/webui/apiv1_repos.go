@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -194,7 +194,7 @@ func (h *apiHandler) DeleteRepo(w http.ResponseWriter, r *http.Request, name api
 	}
 	if h.s.cfg.RepoOffboarder != nil {
 		if err := h.s.cfg.RepoOffboarder(ctx, repo); err != nil {
-			log.Printf("webui: repo %q deleted but webhook cleanup failed: %v", name, err)
+			slog.ErrorContext(ctx, "repo deleted but webhook cleanup failed", "component", "webui", "repo", name, "err", err)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)

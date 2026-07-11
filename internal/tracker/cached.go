@@ -3,7 +3,7 @@ package tracker
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -202,7 +202,7 @@ func (c *CachedClient) GetIssue(ctx context.Context, number int) (forges.Issue, 
 		return forgeIssueFromRow(row), nil
 	}
 	if !errors.Is(err, forgemirror.ErrNotFound) {
-		log.Printf("forgemirror: GetIssue %d mirror error, falling back to forge: %v", number, err)
+		slog.WarnContext(ctx, "mirror GetIssue failed, falling back to forge", "component", "forgemirror", "issue", number, "err", err)
 	}
 	issue, ferr := c.under.GetIssue(ctx, number)
 	if ferr != nil {
@@ -226,7 +226,7 @@ func (c *CachedClient) GetPR(ctx context.Context, number int) (*PRDetail, error)
 		return prDetailFromRow(row), nil
 	}
 	if !errors.Is(err, forgemirror.ErrNotFound) {
-		log.Printf("forgemirror: GetPR %d mirror error, falling back to forge: %v", number, err)
+		slog.WarnContext(ctx, "mirror GetPR failed, falling back to forge", "component", "forgemirror", "pr", number, "err", err)
 	}
 	d, ferr := c.under.GetPR(ctx, number)
 	if ferr != nil {

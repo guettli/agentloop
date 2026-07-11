@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -106,7 +106,8 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	// existing plan block with an empty one — leave the previous plan in
 	// place so a retried run can revise it (issue #576).
 	if strings.TrimSpace(text) == "" {
-		log.Printf("issue %d: plan text is empty, leaving body unchanged", issue.Number)
+		slog.WarnContext(ctx, "plan text is empty, leaving issue body unchanged",
+			"component", "plan", "issue", issue.Number)
 		return nil
 	}
 	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
@@ -125,7 +126,8 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	// fail the plan update itself — the body is already written.
 	if prev != "" && strings.TrimSpace(prev) != strings.TrimSpace(text) {
 		if err := r.store(issue.Number).Set(planPrevBodyKey, prev); err != nil {
-			log.Printf("issue %d: persist %s: %v", issue.Number, planPrevBodyKey, err)
+			slog.ErrorContext(ctx, "persist previous plan body failed",
+				"component", "plan", "issue", issue.Number, "key", planPrevBodyKey, "err", err)
 		}
 	}
 	// Best-effort: a failure to post the feedback-addressed comment must not
@@ -147,12 +149,14 @@ func (r *Runner) maybePostPlanFeedbackComment(ctx context.Context, number int, n
 	st := r.store(number)
 	rawFeedback, hasFeedback, err := st.Get(pendingPlanFeedbackKey)
 	if err != nil {
-		log.Printf("issue %d: read %s: %v", number, pendingPlanFeedbackKey, err)
+		slog.ErrorContext(ctx, "read pending plan feedback failed",
+			"component", "plan", "issue", number, "key", pendingPlanFeedbackKey, "err", err)
 		return
 	}
 	prevPlan, hasPrev, err := st.Get(pendingPlanPrevKey)
 	if err != nil {
-		log.Printf("issue %d: read %s: %v", number, pendingPlanPrevKey, err)
+		slog.ErrorContext(ctx, "read pending plan revision failed",
+			"component", "plan", "issue", number, "key", pendingPlanPrevKey, "err", err)
 		return
 	}
 	if !hasFeedback || !hasPrev {
@@ -173,12 +177,14 @@ func (r *Runner) maybePostPlanFeedbackComment(ctx context.Context, number int, n
 
 	forwarded, err := decodePendingFeedback(rawFeedback)
 	if err != nil {
-		log.Printf("issue %d: decode %s: %v", number, pendingPlanFeedbackKey, err)
+		slog.ErrorContext(ctx, "decode pending plan feedback failed",
+			"component", "plan", "issue", number, "key", pendingPlanFeedbackKey, "err", err)
 		return
 	}
 	body := renderPlanFeedbackComment(r.Repo.Name, number, forwarded)
 	if err := r.Tracker.CreateComment(ctx, number, body); err != nil {
-		log.Printf("issue %d: post plan-feedback comment: %v", number, err)
+		slog.ErrorContext(ctx, "post plan-feedback comment failed",
+			"component", "plan", "issue", number, "err", err)
 	}
 }
 

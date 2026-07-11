@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -167,7 +167,7 @@ func (c *claudeAuth) Start() (string, error) {
 	}
 	c.mu.Unlock()
 
-	log.Printf("webui: claude-auth: starting `%s %s`", bin, strings.Join(claudeLoginArgs, " "))
+	slog.Info("starting the claude login flow", "component", "webui", "subsystem", "claude-auth", "bin", bin, "args", claudeLoginArgs)
 	cmd := exec.Command(bin, claudeLoginArgs...)
 	// BROWSER=echo neutralises the auto-open attempt (we surface the URL in the
 	// UI instead); the process prints the URL regardless.
@@ -198,15 +198,15 @@ func (c *claudeAuth) Start() (string, error) {
 		c.sess = sess
 		c.mu.Unlock()
 		go c.reap(sess)
-		log.Printf("webui: claude-auth: sign-in URL ready (%d chars), awaiting code", len(url))
+		slog.Info("sign-in URL ready, awaiting code", "component", "webui", "subsystem", "claude-auth", "url_chars", len(url))
 		return url, nil
 	case <-sess.doneCh:
 		out := sess.snapshot()
-		log.Printf("webui: claude-auth: login flow exited before printing a sign-in URL: %s", redact(lastLine(out)))
+		slog.Error("login flow exited before printing a sign-in URL", "component", "webui", "subsystem", "claude-auth", "detail", redact(lastLine(out)))
 		return "", fmt.Errorf("claude auth login exited before printing a sign-in URL: %s", redact(lastLine(out)))
 	case <-time.After(claudeAuthURLTimeout):
 		sess.kill()
-		log.Printf("webui: claude-auth: timed out waiting for the login flow to print a sign-in URL")
+		slog.Error("timed out waiting for the login flow to print a sign-in URL", "component", "webui", "subsystem", "claude-auth")
 		return "", errors.New("timed out waiting for claude auth login to print a sign-in URL")
 	}
 }
@@ -234,7 +234,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 	// (the file rewritten with a fresh login), which is robust even when the
 	// old token was still technically valid.
 	pre := c.credsExpiresAtMS()
-	log.Printf("webui: claude-auth: submitting code (len=%d), prior token expiry=%d", len(code), pre)
+	slog.Info("submitting the authorization code", "component", "webui", "subsystem", "claude-auth", "code_len", len(code), "prior_token_expiry_ms", pre)
 
 	// ICRNL turns the trailing CR into the newline a cooked line reader wants;
 	// a raw-mode TUI reads it as the Enter keypress. Either way it submits.
@@ -250,11 +250,11 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 		if now := c.credsExpiresAtMS(); now > pre {
 			c.finish(sess)
 			st := c.Status()
-			log.Printf("webui: claude-auth: reconnect succeeded, account=%q valid-until=%s", st.Account, st.ExpiresAt)
+			slog.Info("reconnect succeeded", "component", "webui", "subsystem", "claude-auth", "account", st.Account, "valid_until", st.ExpiresAt)
 			return st, nil
 		}
 		if msg := detectAuthError(sess.snapshot()); msg != "" {
-			log.Printf("webui: claude-auth: login flow rejected the code: %s", msg)
+			slog.Error("login flow rejected the code", "component", "webui", "subsystem", "claude-auth", "detail", msg)
 			c.finish(sess)
 			return claudeAuthStatus{}, fmt.Errorf("claude rejected the code: %s", msg)
 		}
@@ -264,7 +264,7 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 			if now := c.credsExpiresAtMS(); now > pre {
 				c.finish(sess)
 				st := c.Status()
-				log.Printf("webui: claude-auth: reconnect succeeded on exit, account=%q", st.Account)
+				slog.Info("reconnect succeeded on exit", "component", "webui", "subsystem", "claude-auth", "account", st.Account)
 				return st, nil
 			}
 			detail := redact(lastLine(sess.snapshot()))
@@ -272,12 +272,12 @@ func (c *claudeAuth) SubmitCode(code string) (claudeAuthStatus, error) {
 			if detail == "" {
 				detail = "the authorization code was not accepted"
 			}
-			log.Printf("webui: claude-auth: login flow exited without refreshing creds: %s", detail)
+			slog.Error("login flow exited without refreshing the credentials", "component", "webui", "subsystem", "claude-auth", "detail", detail)
 			return claudeAuthStatus{}, fmt.Errorf("reconnect did not refresh the credentials: %s", detail)
 		case <-ticker.C:
 		case <-deadline:
 			c.finish(sess)
-			log.Printf("webui: claude-auth: timed out waiting for the login flow to accept the code")
+			slog.Error("timed out waiting for the login flow to accept the code", "component", "webui", "subsystem", "claude-auth")
 			return claudeAuthStatus{}, errors.New("timed out waiting for claude auth login to accept the code (check the daemon logs)")
 		}
 	}

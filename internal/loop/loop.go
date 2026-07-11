@@ -12,7 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -358,7 +358,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			return nil
 		}
 		if errors.Is(err, tracker.ErrNoWriteAccess) {
-			log.Printf("loop %s: %v", r.Repo.Name, err)
+			slog.ErrorContext(ctx, "no write access to repo", "component", "loop", "loop", r.Repo.Name, "err", err)
 			return nil
 		}
 		return fmt.Errorf("check repo write access: %w", err)
@@ -1056,7 +1056,7 @@ func (r *Runner) killOrphan(info lock.Info) {
 	}
 	if info.PID > 0 {
 		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil {
-			log.Printf("orphan agent pid %d: SIGTERM: %v", info.PID, err)
+			slog.Error("SIGTERM to orphan agent failed", "component", "loop", "pid", info.PID, "err", err)
 		}
 	}
 }
@@ -1213,7 +1213,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				Message: fmt.Sprintf("could not read the agent output (%v) and classifying the Pod failed: %v", err, classifyErr),
 			}, "unknown", r.now())
 			writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
-			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else {
 			switch kind {
 			case "infra":
@@ -1245,7 +1245,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// writeRunStats so the per-run stats reflect the timeout outcome.
 	if !res.Success && res.Crashed && res.InputTokens == 0 && res.OutputTokens == 0 {
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
-			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else if kind == "timeout" {
 			return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 		}
@@ -1259,7 +1259,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// produced" fallback (issue #652).
 	if resIsEmpty(res) {
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
-			log.Printf("issue %d: classify run failure: %v", issue.Number, classifyErr)
+			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else {
 			switch kind {
 			case "infra":
@@ -1375,7 +1375,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return err
 		}
 		if err := r.bumpSessionGen(issue.Number); err != nil {
-			log.Printf("issue %d: bump session generation: %v", issue.Number, err)
+			slog.ErrorContext(ctx, "bump session generation failed", "component", "loop", "issue", issue.Number, "err", err)
 		}
 	}
 	// Baseline issue-comment feedback BEFORE the OutputLabel transition so
@@ -1462,7 +1462,7 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 			"Claude subscription authentication is failing on repo %s. Every in-flight run is being parked until an operator reconnects via the AgentLoop UI.\n\n%s",
 			r.Repo.Name, uiLink)
 		if err := r.Notifier.Notify(ctx, title, body); err != nil {
-			log.Printf("auth-hold notify: %s", notify.JoinForLog(err))
+			slog.ErrorContext(ctx, "auth-hold notify failed", "component", "loop", "err", err)
 		}
 	}
 	r.stats.authHold++
@@ -1503,7 +1503,7 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	// the issue is no longer occupying the InProcessLabel slot for it.
 	_ = st.Delete(mergeFixActiveKey)
 	if err := st.PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
-		log.Printf("issue %d: prune runs: %v", issue.Number, err)
+		slog.ErrorContext(ctx, "prune runs failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
 	r.stats.ciHeld++
 	r.refreshAndSummarize(ctx, issue.Number)
@@ -1670,7 +1670,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 
 	prev, ok, err := readSnapshot(r.metaDir(n))
 	if err != nil {
-		log.Printf("issue %d: read snapshot: %v", n, err)
+		slog.ErrorContext(ctx, "read snapshot failed", "component", "loop", "issue", n, "err", err)
 		return false, nil
 	}
 	if !ok {
@@ -1773,7 +1773,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 	// Re-baseline the snapshot so a second update during this resumed
 	// run diffs against the post-update state, not the original.
 	if err := writeSnapshot(r.metaDir(n), curr); err != nil {
-		log.Printf("issue %d: rewrite snapshot: %v", n, err)
+		slog.ErrorContext(ctx, "rewrite snapshot failed", "component", "loop", "issue", n, "err", err)
 	}
 	r.stats.issueUpdated++
 	note := fmt.Sprintf(
@@ -2210,7 +2210,7 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 		return err
 	}
 	if err := r.bumpSessionGen(issue.Number); err != nil {
-		log.Printf("issue %d: bump session generation: %v", issue.Number, err)
+		slog.ErrorContext(ctx, "bump session generation failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
@@ -2273,10 +2273,10 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
-		log.Printf("issue %d: remove clone: %v", n, err)
+		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
 	}
 	if err := r.store(n).PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
-		log.Printf("issue %d: prune runs: %v", n, err)
+		slog.Error("prune runs failed", "component", "loop", "issue", n, "err", err)
 	}
 }
 
@@ -2321,7 +2321,7 @@ func (r *Runner) batchPrefetchPRStatus(ctx context.Context, p *config.Prompt, is
 			r.noteForgeRateLimit(p.Name, 0, "batch PR status", reset, kind)
 			return nil
 		}
-		log.Printf("loop %s: prompt %s: batch PR status: %v", r.Repo.Name, p.Name, err)
+		slog.ErrorContext(ctx, "batch PR status failed", "component", "loop", "loop", r.Repo.Name, "prompt", p.Name, "err", err)
 		return nil
 	}
 	if len(out) == 0 {
@@ -3082,15 +3082,15 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	if p.UpdateIssueBody {
 		forwarded := append(append([]forges.Comment(nil), prNewComments...), issueNewComments...)
 		if encoded, err := encodePendingFeedback(forwarded); err != nil {
-			log.Printf("issue %d: encode pending plan feedback: %v", n, err)
+			slog.ErrorContext(ctx, "encode pending plan feedback failed", "component", "loop", "issue", n, "err", err)
 		} else if encoded != "" {
 			if err := st.Set(pendingPlanFeedbackKey, encoded); err != nil {
-				log.Printf("issue %d: persist %s: %v", n, pendingPlanFeedbackKey, err)
+				slog.ErrorContext(ctx, "persist meta key failed", "component", "loop", "issue", n, "key", pendingPlanFeedbackKey, "err", err)
 			}
 		}
 		prevPlan := extractManagedSection(issue.Body, planSectionMarker(p.Name))
 		if err := st.Set(pendingPlanPrevKey, prevPlan); err != nil {
-			log.Printf("issue %d: persist %s: %v", n, pendingPlanPrevKey, err)
+			slog.ErrorContext(ctx, "persist meta key failed", "component", "loop", "issue", n, "key", pendingPlanPrevKey, "err", err)
 		}
 	}
 
@@ -3226,7 +3226,7 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 	}
 	comments, err := r.Tracker.ListIssueComments(ctx, n)
 	if err != nil {
-		log.Printf("issue %d: baseline issue feedback: list comments: %v", n, err)
+		slog.ErrorContext(ctx, "baseline issue feedback: list comments failed", "component", "loop", "issue", n, "err", err)
 		return
 	}
 	var maxID int64
@@ -3236,7 +3236,7 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 		}
 	}
 	if err := r.store(n).Set(issueFeedbackLastIDKey, strconv.FormatInt(maxID, 10)); err != nil {
-		log.Printf("issue %d: baseline issue feedback: persist: %v", n, err)
+		slog.ErrorContext(ctx, "baseline issue feedback: persist failed", "component", "loop", "issue", n, "err", err)
 	}
 }
 
@@ -3608,7 +3608,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// why). Count it and log the reason so a stuck input issue is
 			// diagnosable (e.g. an author outside the usernames allowlist).
 			r.stats.skipped++
-			log.Printf("loop %s: issue %d (%s): skipped: %s", r.Repo.Name, issue.Number, p.InputLabel, reason)
+			slog.WarnContext(ctx, "issue skipped", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "label", p.InputLabel, "reason", reason)
 			// The author-allowlist skip is permanent (it never clears on its
 			// own, unlike cooldown / rate-limit / infra-backoff), so the issue
 			// silently never progresses. Annotate the issue body with a visible
@@ -3844,10 +3844,10 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// non-fatal: a missing snapshot just skips the diff check on finish.
 	if snap, err := captureSnapshot(ctx, r.Tracker, issue, r.Repo.Config.AllowedAuthors()); err == nil {
 		if err := writeSnapshot(r.metaDir(n), snap); err != nil {
-			log.Printf("issue %d: write snapshot: %v", n, err)
+			slog.ErrorContext(ctx, "write snapshot failed", "component", "loop", "issue", n, "err", err)
 		}
 	} else {
-		log.Printf("issue %d: capture snapshot: %v", n, err)
+		slog.ErrorContext(ctx, "capture snapshot failed", "component", "loop", "issue", n, "err", err)
 	}
 	promptText := agent.RenderPrompt(p.Body, issueToAgent(issue))
 	// When this issue is starting stacked on an open parent PR (issue #293),
@@ -3929,7 +3929,7 @@ func (r *Runner) sessionName(n int) string {
 		// A meta read failure is unexpected; fall back to the base name so the
 		// issue still gets a usable (if possibly stale) session rather than no
 		// session at all. The error is logged so the anomaly is observable.
-		log.Printf("issue %d: read session generation: %v", n, err)
+		slog.Error("read session generation failed", "component", "loop", "issue", n, "err", err)
 		gen = 0
 	}
 	if gen <= 0 {
@@ -3970,7 +3970,7 @@ func (r *Runner) finishOneAndCleanup(ctx context.Context, p *config.Prompt, issu
 	err := r.finishOne(ctx, p, issue)
 	if info.Match != "" {
 		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
-			log.Printf("issue %d: cleanup worker %q: %v", issue.Number, info.Match, cerr)
+			slog.ErrorContext(ctx, "cleanup worker failed", "component", "loop", "issue", issue.Number, "worker", info.Match, "err", cerr)
 		}
 	}
 	return err
@@ -4243,11 +4243,11 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 		when = "now"
 	}
 	if issue != 0 {
-		log.Printf("forge rate-limited (prompt=%s issue=%d op=%s reset=%s); waiting until next tick",
-			promptName, issue, op, when)
+		slog.Warn("forge rate-limited; waiting until next tick",
+			"component", "loop", "prompt", promptName, "issue", issue, "op", op, "reset", when)
 	} else {
-		log.Printf("forge rate-limited (prompt=%s op=%s reset=%s); waiting until next tick",
-			promptName, op, when)
+		slog.Warn("forge rate-limited; waiting until next tick",
+			"component", "loop", "prompt", promptName, "op", op, "reset", when)
 	}
 }
 
@@ -4270,7 +4270,7 @@ func (r *Runner) markIssuesBlocked(reason, detail string, until time.Time) {
 		return
 	}
 	if err != nil {
-		log.Printf("loop %s: mark issues blocked (read %s): %v", r.Repo.Name, r.IssuesDir, err)
+		slog.Error("mark issues blocked: read issues dir failed", "component", "loop", "loop", r.Repo.Name, "dir", r.IssuesDir, "err", err)
 		return
 	}
 	b := meta.Blocked{Reason: reason, Detail: detail, Until: until, ObservedAt: r.now()}
@@ -4280,7 +4280,7 @@ func (r *Runner) markIssuesBlocked(reason, detail string, until time.Time) {
 		}
 		st := meta.New(filepath.Join(r.IssuesDir, e.Name()))
 		if err := st.WriteBlocked(b); err != nil {
-			log.Printf("loop %s: write blocked.json in %s: %v", r.Repo.Name, e.Name(), err)
+			slog.Error("write blocked.json failed", "component", "loop", "loop", r.Repo.Name, "dir", e.Name(), "err", err)
 		}
 	}
 }
@@ -4361,13 +4361,13 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 	}
 	sha, err := r.Tracker.BranchHeadSHA(ctx, r.Repo.Config.HeadBranch)
 	if err != nil {
-		log.Printf("loop %s: BranchHeadSHA(%q) failed; skipping mirror-lag check this tick: %v",
-			r.Repo.Name, r.Repo.Config.HeadBranch, err)
+		slog.WarnContext(ctx, "BranchHeadSHA failed; skipping mirror-lag check this tick",
+			"component", "loop", "loop", r.Repo.Name, "branch", r.Repo.Config.HeadBranch, "err", err)
 		return nil
 	}
 	if err := r.verifyCloneAtSHA(ctx, r.Repo.Config.RepoURL, r.Repo.Config.HeadBranch, r.cloneCacheDir(), sha); err != nil {
 		if isMirrorLag(err) {
-			log.Printf("loop %s: %v", r.Repo.Name, err)
+			slog.ErrorContext(ctx, "clone cache verification failed: mirror lag", "component", "loop", "loop", r.Repo.Name, "err", err)
 		}
 		r.cloneCacheErr = err
 		return err

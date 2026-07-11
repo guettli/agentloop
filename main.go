@@ -9,7 +9,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/logging"
 )
 
 // dataDirFlagHelp is the trailing default-clause shown in --repo-data flag help.
@@ -33,13 +34,14 @@ const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/default"
 const globalLockFile = "agentloop.lock"
 
 func main() {
-	log.SetFlags(0)
+	logging.Setup()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
-		log.Fatalf("agentloop: %v", err)
+		slog.ErrorContext(ctx, "agentloop failed", "err", err)
+		os.Exit(1)
 	}
 }
 
@@ -51,8 +53,8 @@ func newRootCmd() *cobra.Command {
 		Use:   "agentloop",
 		Short: "Run agents on issues (Kubernetes only)",
 		// Cobra would otherwise print the usage block and a duplicate "Error:"
-		// line for every RunE failure. main()'s log.Fatalf already reports the
-		// error, and most failures are not usage errors.
+		// line for every RunE failure. main() already reports the error (and
+		// exits non-zero), and most failures are not usage errors.
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -121,10 +123,12 @@ func newGitCredentialCmd() *cobra.Command {
 func helperCmd() string {
 	exe, err := os.Executable()
 	if err != nil {
-		log.Fatalf("agentloop: resolve own path for git credential helper: %v", err)
+		slog.Error("resolve own path for git credential helper failed", "err", err)
+		os.Exit(1)
 	}
 	if !filepath.IsAbs(exe) {
-		log.Fatalf("agentloop: own binary path %q is not absolute; git credential helper needs an absolute path", exe)
+		slog.Error("own binary path is not absolute; git credential helper needs an absolute path", "path", exe)
+		os.Exit(1)
 	}
 	return "!'" + exe + "' git-credential"
 }

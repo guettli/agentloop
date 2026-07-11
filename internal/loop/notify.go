@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 
 	forges "github.com/git-pkgs/forge"
-
-	"github.com/guettli/agentloop/internal/notify"
 )
 
 // supervisorNotifiedKey is the per-issue meta key set once a notification has
@@ -68,7 +66,8 @@ func (r *Runner) notifySupervisorOne(ctx context.Context, issue forges.Issue) er
 	body := fmt.Sprintf("Issue #%d: %s\n%s\n\nLabel %s set; agentloop will not act on it until cleared.",
 		issue.Number, issue.Title, issue.HTMLURL, SupervisorLabel)
 	if err := r.Notifier.Notify(ctx, title, body); err != nil {
-		log.Printf("supervisor notify issue %d: %s", issue.Number, notify.JoinForLog(err))
+		slog.ErrorContext(ctx, "supervisor notification failed",
+			"component", "supervisor-notify", "issue", issue.Number, "err", err)
 		return nil
 	}
 	r.stats.supervisorNotified++

@@ -3,7 +3,7 @@ package forgemirror
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -110,7 +110,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 func (r *Reconciler) drain(ctx context.Context, ignoreDebounce bool) {
 	due, err := r.m.dueKeys(r.cfg.Debounce, ignoreDebounce)
 	if err != nil {
-		log.Printf("forgemirror: dueKeys: %v", err)
+		slog.ErrorContext(ctx, "dueKeys query failed", "component", "forgemirror", "err", err)
 		return
 	}
 	if len(due) == 0 {
@@ -149,18 +149,18 @@ func (r *Reconciler) reconcileOne(ctx context.Context, it dueItem) {
 			// logged), which let #672 wedge ~35 keys at >6000 attempts for
 			// weeks. Surface a persistently-failing key by name + cause so it
 			// is actionable, and emit the alertable stuck counter.
-			log.Printf("forgemirror: reconcile key %s still failing after %d attempts: %v", it.key, attempts, err)
+			slog.ErrorContext(ctx, "reconcile key still failing", "component", "forgemirror", "key", string(it.key), "attempts", attempts, "err", err)
 			r.m.recordReconcileStuck()
 		}
 		backoff := r.backoff(it.attempts)
 		if ferr := r.m.failDirty(it.key, it.attempts, err, backoff); ferr != nil {
-			log.Printf("forgemirror: failDirty %s: %v", it.key, ferr)
+			slog.ErrorContext(ctx, "failDirty failed", "component", "forgemirror", "key", string(it.key), "err", ferr)
 		}
 		return
 	}
 	r.m.recordReconcile("ok")
 	if err := r.m.clearDirty(it.key, it.seq); err != nil {
-		log.Printf("forgemirror: clearDirty %s: %v", it.key, err)
+		slog.ErrorContext(ctx, "clearDirty failed", "component", "forgemirror", "key", string(it.key), "err", err)
 		return
 	}
 	if r.cfg.OnReconciled != nil {

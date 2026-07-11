@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -88,7 +88,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		// Log just the cause; never echo the signature header back to the
 		// caller. Both ErrNoSignature and ErrBadSignature surface as 401.
 		s.cfg.Metrics.IncWebhookRejected("bad_signature")
-		log.Printf("webui: webhook signature for loop %s: %v", name, err)
+		slog.ErrorContext(r.Context(), "webhook signature verification failed", "component", "webui", "loop", name, "err", err)
 		http.Error(w, "signature verification failed", http.StatusUnauthorized)
 		return
 	}
@@ -159,7 +159,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// the issue.
 	if info, ok := webhook.IssueWebhook(ev, body); ok {
 		if err := s.cfg.Data.EnsureIssueStub(name, info.Number, info.Title, info.Labels, s.now()); err != nil {
-			log.Printf("webui: ensure issue stub loop=%s issue=%d: %v", name, info.Number, err)
+			slog.ErrorContext(r.Context(), "ensure issue stub failed", "component", "webui", "loop", name, "issue", info.Number, "err", err)
 		}
 	}
 

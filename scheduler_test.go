@@ -195,7 +195,7 @@ func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 		t.Errorf("dispatcher factory called %d times, want 0", factoryCalls)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "forge primary rate-limit active until") {
+	if !strings.Contains(out, "forge primary rate-limit active; skipping tick") {
 		t.Errorf("missing backoff log line; got: %q", out)
 	}
 	if !strings.Contains(out, loopName) {
