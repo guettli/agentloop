@@ -278,7 +278,7 @@ func TestMetricsEndpointRendersPrometheusText(t *testing.T) {
 		`agentloop_tick_started_total{loop="demo"} 2`,
 		`agentloop_tick_finished_ok_total{loop="demo"} 1`,
 		`# TYPE agentloop_tick_input_total counter`,
-		`agentloop_tick_input_total{loop="demo",label="loop/plan"} 3`,
+		`agentloop_tick_input_total{label="loop/plan",loop="demo"} 3`,
 		`# TYPE agentloop_build_info gauge`,
 	} {
 		if !strings.Contains(body, want) {

@@ -99,13 +99,18 @@ func newServeCmd() *cobra.Command {
 			// but wiring it lets /metrics still serve build_info and a
 			// well-formed (empty) body so a scraper does not 503 on a
 			// read-only deployment.
+			reg := metrics.NewRegistry()
+			// Detached from cmd.Context() for the same reason as in daemon.go:
+			// it is already cancelled by the time this runs on SIGTERM.
+			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
+
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
 				Origins:       originList,
 				Data:          webui.NewData(repoStore, resolvedData),
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
-				Metrics:       metrics.NewRegistry(),
+				Metrics:       reg,
 				OTelStore:     otelStore,
 				SPA:           resolveSPA("serve"),
 				Docs:          resolveDocs("serve"),

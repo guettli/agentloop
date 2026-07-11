@@ -144,6 +144,14 @@ gauges the daemon already collects in-memory (see `internal/metrics` and
   under 10 minutes (or remaining under 10% of the limit) — so an operator
   sees exhaustion coming before a 403 lands.
 
+Since the OTel metric SDK landed in `internal/metrics`, the daemon also
+*pushes* the same meters over OTLP whenever `OTEL_EXPORTER_OTLP_ENDPOINT`
+(or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) is set — the same switch that
+turns tracing on, with the same resource (`service.name=agentloop` plus
+whatever `OTEL_RESOURCE_ATTRIBUTES` carries). With the endpoint unset the
+MeterProvider keeps only the Prometheus reader, so `/metrics` works
+identically with no collector in sight.
+
 For cross-process aggregation, or a persistent view across restarts,
 scrape the daemon's `/metrics` endpoint into the OTel Collector (a
 `prometheus` receiver on the same Collector) — the forge counters

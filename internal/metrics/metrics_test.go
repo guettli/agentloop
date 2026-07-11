@@ -1,19 +1,42 @@
 package metrics
 
 import (
-	"bytes"
 	"errors"
-	"io"
-	"net/http"
+	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestSnapshotCarriesEveryCounter(t *testing.T) {
-	// Use 1, 2, 3, ... so we can detect any field that gets accidentally
-	// mapped to another field's getter.
+// scrape renders the registry's Prometheus exposition through Handler, which is
+// the only output path the process has — the tests assert on what a scraper
+// would actually see.
+func scrape(t *testing.T, r *Registry) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 {
+		t.Fatalf("/metrics: status %d", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+// mustContain fails with the whole exposition attached — a missing series is
+// almost always a label-shape surprise, and seeing the neighbours explains it.
+func mustContain(t *testing.T, out string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Errorf("exposition missing %q\n--- output ---\n%s", w, out)
+		}
+	}
+}
+
+func TestTickCountsMapsEveryField(t *testing.T) {
+	// Distinct values so a field accidentally wired to another field's key is
+	// caught rather than silently passing.
 	snap := Snapshot{
 		Started:                 1,
 		FinishedOK:              2,
@@ -27,7 +50,6 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		CIFailed:                10,
 		CIRelaunched:            11,
 		CIPendingTimedOut:       12,
-		CodePRClosed:            32,
 		SupervisorNotified:      13,
 		IssueUpdated:            14,
 		PRFeedbackRelaunched:    15,
@@ -42,177 +64,117 @@ func TestSnapshotCarriesEveryCounter(t *testing.T) {
 		InfraRetried:            24,
 		InfraEscalated:          25,
 		TimedOut:                26,
-		CodePRsReaped:           30,
 		StackRetargeted:         28,
 		ForgeRateLimited:        29,
+		CodePRsReaped:           30,
 		StuckAlerted:            31,
+		CodePRClosed:            32,
 		AuthHold:                33,
 	}
+	want := map[string]int64{
+		"started":                    1,
+		"finished_ok":                2,
+		"finished_fail":              3,
+		"orphans":                    4,
+		"hung":                       5,
+		"quarantined":                6,
+		"auto_cleaned":               7,
+		"ci_held":                    8,
+		"ci_passed":                  9,
+		"ci_failed":                  10,
+		"ci_relaunched":              11,
+		"ci_pending_timed_out":       12,
+		"supervisor_notified":        13,
+		"issue_updated":              14,
+		"pr_feedback":                15,
+		"ci_workflow_issues_created": 16,
+		"rate_limited":               17,
+		"waiting":                    18,
+		"skipped":                    19,
+		"idle_alerted":               20,
+		"merged":                     21,
+		"merge_conflict_fixes":       22,
+		"waiting_for_review":         23,
+		"infra_retried":              24,
+		"infra_escalated":            25,
+		"timed_out":                  26,
+		"stack_retargeted":           28,
+		"forge_rate_limited":         29,
+		"code_prs_reaped":            30,
+		"stuck_alerted":              31,
+		"code_pr_closed":             32,
+		"auth_hold":                  33,
+	}
+	if got := tickCounts(snap); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tickCounts mismatch\ngot:  %v\nwant: %v", got, want)
+	}
+
+	// Every key must reach the exposition as its own counter series.
 	r := NewRegistry()
 	r.RecordTick("alpha", snap, 500*time.Millisecond, time.Unix(1700000000, 0), nil)
-	got := r.Snapshot()
-	if len(got) != 1 {
-		t.Fatalf("want 1 loop snapshot, got %d", len(got))
-	}
-	ls := got[0]
-	want := map[string]uint64{
-		"agentloop_tick_started_total":                    1,
-		"agentloop_tick_finished_ok_total":                2,
-		"agentloop_tick_finished_fail_total":              3,
-		"agentloop_tick_orphans_total":                    4,
-		"agentloop_tick_hung_total":                       5,
-		"agentloop_tick_quarantined_total":                6,
-		"agentloop_tick_auto_cleaned_total":               7,
-		"agentloop_tick_ci_held_total":                    8,
-		"agentloop_tick_ci_passed_total":                  9,
-		"agentloop_tick_ci_failed_total":                  10,
-		"agentloop_tick_ci_relaunched_total":              11,
-		"agentloop_tick_ci_pending_timed_out_total":       12,
-		"agentloop_tick_code_pr_closed_total":             32,
-		"agentloop_tick_supervisor_notified_total":        13,
-		"agentloop_tick_issue_updated_total":              14,
-		"agentloop_tick_pr_feedback_total":                15,
-		"agentloop_tick_ci_workflow_issues_created_total": 16,
-		"agentloop_tick_rate_limited_total":               17,
-		"agentloop_tick_waiting_total":                    18,
-		"agentloop_tick_skipped_total":                    19,
-		"agentloop_tick_idle_alerted_total":               20,
-		"agentloop_tick_stuck_alerted_total":              31,
-		"agentloop_tick_merged_total":                     21,
-		"agentloop_tick_merge_conflict_fixes_total":       22,
-		"agentloop_tick_waiting_for_review_total":         23,
-		"agentloop_tick_infra_retried_total":              24,
-		"agentloop_tick_infra_escalated_total":            25,
-		"agentloop_tick_timed_out_total":                  26,
-		"agentloop_tick_stack_retargeted_total":           28,
-		"agentloop_tick_forge_rate_limited_total":         29,
-		"agentloop_tick_code_prs_reaped_total":            30,
-		"agentloop_tick_auth_hold_total":                  33,
-	}
-	if len(want) != len(counters) {
-		t.Fatalf("registry has %d counters but test maps %d — keep them in sync", len(counters), len(want))
-	}
+	out := scrape(t, r)
 	for name, v := range want {
-		if got := ls.Counters[name]; got != v {
-			t.Errorf("counter %s: want %d, got %d", name, v, got)
-		}
+		mustContain(t, out, fmt.Sprintf("agentloop_tick_%s_total{loop=\"alpha\"} %d", name, v))
 	}
 }
 
 func TestRecordTickAccumulates(t *testing.T) {
 	r := NewRegistry()
 	t0 := time.Unix(1700000000, 0)
-	r.RecordTick("alpha", Snapshot{Started: 2, FinishedOK: 1}, 100*time.Millisecond, t0, nil)
-	r.RecordTick("alpha", Snapshot{Started: 3, FinishedFail: 1}, 200*time.Millisecond, t0.Add(time.Minute), errors.New("boom"))
-	got := r.Snapshot()
-	if len(got) != 1 {
-		t.Fatalf("want 1 loop, got %d", len(got))
-	}
-	ls := got[0]
-	if ls.Counters["agentloop_tick_started_total"] != 5 {
-		t.Errorf("started_total: want 5, got %d", ls.Counters["agentloop_tick_started_total"])
-	}
-	if ls.Counters["agentloop_tick_finished_ok_total"] != 1 {
-		t.Errorf("finished_ok_total: want 1, got %d", ls.Counters["agentloop_tick_finished_ok_total"])
-	}
-	if ls.Counters["agentloop_tick_finished_fail_total"] != 1 {
-		t.Errorf("finished_fail_total: want 1, got %d", ls.Counters["agentloop_tick_finished_fail_total"])
-	}
-	if ls.Ticks != 2 {
-		t.Errorf("ticks: want 2, got %d", ls.Ticks)
-	}
-	if ls.Errors != 1 {
-		t.Errorf("errors: want 1, got %d", ls.Errors)
-	}
-	if !ls.LastTickEnd.Equal(t0.Add(time.Minute)) {
-		t.Errorf("LastTickEnd: want %v, got %v", t0.Add(time.Minute), ls.LastTickEnd)
-	}
-	if ls.LastTickDuration != 200*time.Millisecond {
-		t.Errorf("LastTickDuration: want 200ms, got %v", ls.LastTickDuration)
-	}
-}
+	r.RecordTick("alpha", Snapshot{Started: 2, FinishedOK: 1, Inputs: map[string]int{"loop/plan": 1}},
+		100*time.Millisecond, t0, nil)
+	r.RecordTick("alpha", Snapshot{Started: 3, FinishedFail: 1, Inputs: map[string]int{"loop/plan": 2}},
+		200*time.Millisecond, t0.Add(time.Minute), errors.New("boom"))
+	r.RecordTick("bravo", Snapshot{Started: 1}, 300*time.Millisecond, t0, nil)
 
-func TestRenderEmitsExpectedSeries(t *testing.T) {
-	r := NewRegistry()
-	t0 := time.Unix(1700000000, 0)
-	r.RecordTick("alpha", Snapshot{
-		Started:      2,
-		FinishedFail: 1,
-		Inputs:       map[string]int{"loop/code": 4, "loop/plan": 1},
-	}, 250*time.Millisecond, t0, nil)
-	r.RecordTick("bravo", Snapshot{Started: 1}, 100*time.Millisecond, t0, errors.New("boom"))
-
-	var buf bytes.Buffer
-	if err := r.Render(&buf); err != nil {
-		t.Fatalf("Render: %v", err)
-	}
-	out := buf.String()
-
-	mustContain := []string{
-		`# TYPE agentloop_tick_started_total counter`,
-		`agentloop_tick_started_total{loop="alpha"} 2`,
+	mustContain(t, scrape(t, r),
+		`agentloop_tick_started_total{loop="alpha"} 5`,
 		`agentloop_tick_started_total{loop="bravo"} 1`,
+		`agentloop_tick_finished_ok_total{loop="alpha"} 1`,
 		`agentloop_tick_finished_fail_total{loop="alpha"} 1`,
-		`# TYPE agentloop_tick_input_total counter`,
-		`agentloop_tick_input_total{loop="alpha",label="loop/code"} 4`,
-		`agentloop_tick_input_total{loop="alpha",label="loop/plan"} 1`,
-		`# TYPE agentloop_tick_runs_total counter`,
-		`agentloop_tick_runs_total{loop="alpha"} 1`,
-		`# TYPE agentloop_tick_errors_total counter`,
-		`agentloop_tick_errors_total{loop="alpha"} 0`,
-		`agentloop_tick_errors_total{loop="bravo"} 1`,
-		`# TYPE agentloop_tick_duration_seconds gauge`,
-		`agentloop_tick_duration_seconds{loop="alpha"} 0.25`,
-		`# TYPE agentloop_tick_last_finish_timestamp_seconds gauge`,
-		`agentloop_tick_last_finish_timestamp_seconds{loop="alpha"} 1700000000`,
-		`# TYPE agentloop_build_info gauge`,
-		`agentloop_build_info{version=`,
-	}
-	for _, s := range mustContain {
-		if !strings.Contains(out, s) {
-			t.Errorf("rendered output missing %q\n--- output ---\n%s", s, out)
-		}
-	}
+		`agentloop_tick_input_total{label="loop/plan",loop="alpha"} 3`,
+		`agentloop_tick_runs_total{loop="alpha"} 2`,
+		`agentloop_tick_errors_total{loop="alpha"} 1`,
+		`# TYPE agentloop_tick_duration_seconds histogram`,
+		`agentloop_tick_duration_seconds_count{loop="alpha"} 2`,
+		`agentloop_tick_last_finish_timestamp_seconds{loop="alpha"} 1.70000006e+09`,
+	)
 }
 
-func TestHandlerSetsContentTypeAndBody(t *testing.T) {
+func TestHandlerServesPrometheusTextWithBuildInfo(t *testing.T) {
 	r := NewRegistry()
 	r.RecordTick("alpha", Snapshot{Started: 1}, time.Second, time.Unix(1700000000, 0), nil)
 
-	srv := httptest.NewServer(r.Handler())
-	defer srv.Close()
-	resp, err := http.Get(srv.URL)
-	if err != nil {
-		t.Fatal(err)
+	rec := httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status: want 200, got %d", rec.Code)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: want 200, got %d", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "text/plain; version=0.0.4; charset=utf-8" {
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") || !strings.Contains(ct, "version=0.0.4") {
 		t.Errorf("Content-Type: got %q", ct)
 	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(raw)
-	if !strings.Contains(body, `agentloop_tick_started_total{loop="alpha"} 1`) {
-		t.Errorf("body missing started_total line:\n%s", body)
-	}
+	mustContain(t, rec.Body.String(),
+		`agentloop_tick_started_total{loop="alpha"} 1`,
+		`# TYPE agentloop_build_info gauge`,
+		`agentloop_build_info{`,
+		// The OTel resource lands on target_info; it is what ties a scrape to
+		// the same service.name the traces carry.
+		`target_info{`,
+		`service_name="agentloop"`,
+	)
 }
 
-func TestQuoteLabelEscapesSpecialChars(t *testing.T) {
-	for _, tc := range []struct {
-		in, want string
-	}{
-		{`plain`, `"plain"`},
-		{`with "quote"`, `"with \"quote\""`},
-		{`back\slash`, `"back\\slash"`},
-		{"new\nline", `"new\nline"`},
-	} {
-		if got := quoteLabel(tc.in); got != tc.want {
-			t.Errorf("quoteLabel(%q): want %q, got %q", tc.in, tc.want, got)
-		}
-	}
+func TestRegistryNilSafe(t *testing.T) {
+	var r *Registry
+	// The forgemirror adapter and the webhook receiver both wrap a
+	// possibly-nil registry; none of these may panic.
+	r.IncForgeReconcile("agentloop", "ok")
+	r.IncForgeReconcileStuck("agentloop")
+	r.IncForgeDirtyMarked("agentloop")
+	r.IncForgeResync("agentloop", "startup")
+	r.IncWebhookReceived("agentloop", "issues")
+	r.IncWebhookRejected("bad_signature")
+	r.RecordCache("c", "hit")
+	r.RecordTick("agentloop", Snapshot{Started: 1}, time.Second, time.Now(), nil)
+	r.SetClock(time.Now)
 }

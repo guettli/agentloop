@@ -62,6 +62,10 @@ func main() {
 		slog.ErrorContext(ctx, "flushing traces on shutdown failed", "err", err)
 	}
 
+	// The metric readers are flushed by whoever built the Registry (see
+	// daemon.go / serve.go). They own it and already have a scope to defer in,
+	// so there is no process-global list of registries for main to walk.
+
 	if runErr != nil {
 		slog.ErrorContext(ctx, "agentloop failed", "err", runErr)
 		os.Exit(1)

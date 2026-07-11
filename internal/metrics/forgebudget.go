@@ -216,32 +216,17 @@ func (r *Registry) ForgeAPIBudgetSnapshot(now time.Time) ForgeAPIBudget {
 		TopRepos:      topN(byRepo),
 	}
 
-	// Resources: the most recent gauge reading per (loop, repo, resource).
-	// forgeAPILimits is stored as a rendered series suffix; parse it back to
-	// its labels here rather than teach every caller the on-disk format.
-	type resKey struct{ loop, repo, resource string }
-	resources := map[resKey]*ForgeAPIResourceBudget{}
-	for series, v := range r.forgeAPILimits {
-		metric, labels := splitSeries(series)
-		loop := labels["loop"]
-		repo := labels["repo"]
-		resource := labels["resource"]
-		key := resKey{loop, repo, resource}
-		res, ok := resources[key]
-		if !ok {
-			res = &ForgeAPIResourceBudget{Loop: loop, Repo: repo, Resource: resource}
-			resources[key] = res
+	// Resources: the most recent gauge reading per (loop, repo, resource), as
+	// last written by RecordRateLimit.
+	for key, v := range r.forgeLimits {
+		res := ForgeAPIResourceBudget{
+			Loop:      key.loop,
+			Repo:      key.repo,
+			Resource:  key.resource,
+			Remaining: v.remaining,
+			Limit:     v.limit,
+			Used:      v.used,
 		}
-		switch metric {
-		case forgeAPIRateLimitMetric:
-			res.Remaining = v
-		case forgeAPIRateLimitMaxMetric:
-			res.Limit = v
-		case forgeAPIRateLimitUsedMetric:
-			res.Used = v
-		}
-	}
-	for key, res := range resources {
 		burn := perLoopRepoCalls[[2]string{key.loop, key.repo}]
 		if burn > 0 {
 			res.CallsPerHour = float64(burn) * 3600.0 / float64(windowSeconds)
@@ -254,8 +239,8 @@ func (r *Registry) ForgeAPIBudgetSnapshot(now time.Time) ForgeAPIBudget {
 			}
 			res.ProjectedExhaustionSeconds = int64(eta)
 		}
-		res.Warn = shouldWarn(*res)
-		out.Resources = append(out.Resources, *res)
+		res.Warn = shouldWarn(res)
+		out.Resources = append(out.Resources, res)
 	}
 	sort.Slice(out.Resources, func(i, j int) bool {
 		a, b := out.Resources[i], out.Resources[j]
@@ -314,63 +299,4 @@ func topN(m map[string]uint64) []ForgeAPICallBucket {
 		rows = rows[:forgeBudgetTopN]
 	}
 	return rows
-}
-
-// splitSeries parses a rendered series string ("metric{k=\"v\",…}") back into
-// its metric name and label map. Whitespace inside label values is not
-// meaningful for the labels this file consumes, so the parser stays small.
-func splitSeries(series string) (string, map[string]string) {
-	name := series
-	labels := map[string]string{}
-	i := indexByte(series, '{')
-	if i < 0 {
-		return name, labels
-	}
-	name = series[:i]
-	body := series[i+1:]
-	if j := lastIndexByte(body, '}'); j >= 0 {
-		body = body[:j]
-	}
-	for len(body) > 0 {
-		eq := indexByte(body, '=')
-		if eq < 0 {
-			break
-		}
-		k := body[:eq]
-		rest := body[eq+1:]
-		if len(rest) == 0 || rest[0] != '"' {
-			break
-		}
-		rest = rest[1:]
-		end := indexByte(rest, '"')
-		if end < 0 {
-			break
-		}
-		labels[k] = rest[:end]
-		body = rest[end+1:]
-		if len(body) > 0 && body[0] == ',' {
-			body = body[1:]
-		}
-	}
-	return name, labels
-}
-
-// indexByte / lastIndexByte are tiny inline helpers so this file does not have
-// to reach for the strings package for two operations.
-func indexByte(s string, b byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == b {
-			return i
-		}
-	}
-	return -1
-}
-
-func lastIndexByte(s string, b byte) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == b {
-			return i
-		}
-	}
-	return -1
 }
