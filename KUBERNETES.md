@@ -268,6 +268,24 @@ and the leader's next tick reads the result. The Job is built from the
 envFrom, volumes, imagePullSecrets, resource requests) is passed through
 verbatim.
 
+### The acpx queue directory is Pod-local
+
+The dispatcher also adds one `emptyDir`, mounted over `$HOME/.acpx/queues`
+(the dispatcher does this itself, so no ConfigMap change is needed).
+
+acpx writes a queue-owner lock per session there, holding the **PID** of the
+process that owns the session's queue. When it meets a lock whose heartbeat has
+gone stale it SIGTERMs — then SIGKILLs — that PID before taking the lease over,
+and it identifies the process by PID alone: no host, no boot id, no start time.
+A PID is only meaningful inside the Pod that wrote it, so with `$HOME` on the
+shared `repo-data` PVC those locks outlive their Pod and the next worker acts
+on a PID that now belongs to *its own* freshly-started agent — killing it
+within a second of startup, leaving 0 tokens and an empty `output.json`
+(issue #783). The emptyDir means a worker only ever sees locks it wrote itself.
+
+Only `queues/` is isolated. `~/.acpx/sessions/` stays on the PVC: that is the
+conversation record a run resumes from, and it must persist across Pods.
+
 ### Worker image
 
 The worker image (`containers[0].image` in the `agentloop-job-template`
