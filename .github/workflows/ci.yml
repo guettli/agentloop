@@ -35,6 +35,11 @@ jobs:
     # The runner has a Docker-in-Docker sidecar, so the docker steps below work
     # as they did on ubuntu-latest.
     runs-on: agentloop-arc
+    # Without this the job inherits GitHub's 6h default. A `dagger check` that
+    # wedges instead of failing then burns six hours and holds one of the four
+    # agentloop-arc runner slots the whole time -- which is exactly what
+    # happened on the first runs after the move to self-hosted runners.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -50,37 +55,35 @@ jobs:
           echo "TRACE_ID=${TRACE_ID}" >> "$GITHUB_ENV"
           echo "TRACEPARENT=00-${TRACE_ID}-${SPAN_ID}-01" >> "$GITHUB_ENV"
 
-      # Cache the Dagger engine image so CI is independent of
-      # registry.dagger.io's availability (#474). The engine container invokes
-      # `docker pull` with a 15s timeout and no retry, so a brief registry
-      # hiccup fails the whole run (see #462). Loading the image from a
-      # cached tarball lets the engine's own `docker image inspect`
-      # short-circuit and skip the runtime pull entirely. The cache is keyed
-      # on DAGGER_VERSION so bumping the version invalidates it; a cache
-      # miss falls through to a single `docker pull` that populates the
-      # cache for subsequent runs.
-      - name: cache dagger engine image
-        id: engine-cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/dagger-engine.tar
-          key: dagger-engine-v${{ env.DAGGER_VERSION }}
-
-      - name: load dagger engine image from cache
-        if: steps.engine-cache.outputs.cache-hit == 'true'
-        run: docker load --input /tmp/dagger-engine.tar
-
-      - name: pull and save dagger engine image
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          image="registry.dagger.io/engine:v${DAGGER_VERSION}"
-          docker pull "$image"
-          docker save --output /tmp/dagger-engine.tar "$image"
+      # Connect to the remote Dagger engine (SSH tunnel -> tcp://localhost:8080,
+      # exported as _EXPERIMENTAL_DAGGER_RUNNER_HOST) instead of letting the CLI
+      # provision an engine locally.
+      #
+      # Letting it provision its own engine inside the Docker-in-Docker sidecar
+      # wedges most of the time on these runners: the engine container comes up
+      # but the CLI's `docker` attach never returns, so `dagger check` sits at
+      # ~0% CPU until the job times out (3 of 4 runs; the engine reports
+      # session-count=0 throughout and the node is idle, so it is not resource
+      # pressure). The root cause is unknown -- this sidesteps it by not
+      # provisioning an engine on the runner at all, which is what sharedinbox
+      # already does on this same scale set.
+      #
+      # It also means no engine image is pulled or cached here any more, which
+      # retires the registry.dagger.io outage workarounds (#474, #462).
+      - name: setup dagger remote engine
+        env:
+          DAGGER_ENGINE_HOST: ${{ secrets.DAGGER_ENGINE_HOST }}
+          DAGGER_SSH_KEY: ${{ secrets.DAGGER_SSH_KEY }}
+        run: scripts/setup_dagger_remote.sh
 
       # `args:` (not `call:`) carries the function and its flags through to
       # the dagger CLI. The action silently ignores unknown inputs, so using
       # `call:` here produced a no-op `dagger call -m .dagger` that just
       # listed functions while CI reported success.
+      #
+      # DAGGER_VERSION must equal the engine tag pinned in
+      # gitops: ansible/p16/systemd/system/dagger-engine.service -- CLI and
+      # engine are lock-stepped and a mismatch fails the handshake.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         env:
