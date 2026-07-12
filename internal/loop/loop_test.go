@@ -1130,6 +1130,61 @@ func TestRunFinishesSuccessfully(t *testing.T) {
 	}
 }
 
+// TestRunSuccessCapturesWorkerDiagnostics: a successful run must land the
+// worker Pod log and Events sidecars in the run directory alongside the usual
+// output.json, so the Web UI's logs view has something to render even when the
+// run did not fail (issue #777). Regression guard for the "diagnostics only on
+// failure paths" behaviour that used to make pod logs invisible for happy-path
+// runs.
+func TestRunSuccessCapturesWorkerDiagnostics(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{
+		diag: agent.WorkerDiagnostics{
+			PodName:       "worker-1",
+			ContainerName: "worker",
+			PodLog:        []byte("agent: everything went fine\n"),
+			Events:        []string{"2026-01-02T03:04:05Z  Normal  Created  Container created"},
+		},
+	}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "worker-job"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-done") {
+		t.Fatalf("labels after finish = %v, want loop/plan-done", got)
+	}
+	logBody, err := os.ReadFile(filepath.Join(runDir, WorkerPodLogFile))
+	if err != nil {
+		t.Fatalf("read worker-pod.log after successful run: %v", err)
+	}
+	if !strings.Contains(string(logBody), "everything went fine") {
+		t.Errorf("worker-pod.log missing captured log on success: %s", logBody)
+	}
+	eventsBody, err := os.ReadFile(filepath.Join(runDir, WorkerPodEventsFile))
+	if err != nil {
+		t.Fatalf("read worker-pod-events.txt after successful run: %v", err)
+	}
+	if !strings.Contains(string(eventsBody), "Container created") {
+		t.Errorf("worker-pod-events.txt missing captured event on success: %s", eventsBody)
+	}
+}
+
 // TestRunFinishesWithRoute verifies that an agent emitting a loop-route marker
 // makes finishOne move the issue to the routed target instead of OutputLabel.
 func TestRunFinishesWithRoute(t *testing.T) {
@@ -1457,9 +1512,8 @@ func TestRunCrashedAtRestartCap(t *testing.T) {
 		t.Fatalf("expected restart-cap comment, got %v", f.comments[1])
 	}
 	// The escalation comment must deep-link the failing run so a reader can
-	// open the per-run Web UI page to see the worker Pod log / Events —
-	// otherwise the "check the worker Pod / dispatch logs" direction has no
-	// destination (issue #671). fail() now emits this link with its own
+	// open the per-run Web UI page to see the worker Pod log / Events
+	// (issue #671). fail() now emits this link with its own
 	// "View detailed output in AgentLoop UI" wording (issue #703).
 	if !strings.Contains(f.comments[1][0], "[View detailed output in AgentLoop UI](") ||
 		!strings.Contains(f.comments[1][0], "/runs/") {

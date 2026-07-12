@@ -1960,7 +1960,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 // The second return value is false when the file is absent or unreadable so
 // callers can leave the field nil.
 func readStartFailure(runDir string) (*StartFailureView, bool) {
-	data, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	data, err := os.ReadFile(filepath.Join(runDir, loop.StartFailureFile))
 	if err != nil {
 		return nil, false
 	}
@@ -2003,15 +2003,15 @@ func readTail(path string, max int) (string, bool, bool) {
 }
 
 // rawFileAllowList is the explicit set of files the raw endpoint will serve.
-// Anything else (lock files, future per-run artifacts) is a 404 by default.
-var rawFileAllowList = map[string]bool{
-	agent.OutputFile:         true,
-	agent.PromptFile:         true,
-	agent.StderrFile:         true,
-	"start-failure.json":     true,
-	loop.WorkerPodLogFile:    true,
-	loop.WorkerPodEventsFile: true,
-}
+// Derived from loop.Sidecars so adding a new per-run file happens in one
+// place; anything not in the registry is a 404 by default.
+var rawFileAllowList = func() map[string]bool {
+	m := make(map[string]bool, len(loop.Sidecars))
+	for _, s := range loop.Sidecars {
+		m[s.Name] = true
+	}
+	return m
+}()
 
 // RunFile reads one whitelisted file from a run directory. file is matched
 // against rawFileAllowList exactly (no glob), and runName must pass

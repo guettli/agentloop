@@ -136,7 +136,7 @@ func writeStartFailure(runDir string, sf agent.StartFailure, kind string, now ti
 		Timeout:      sf.Timeout,
 		Kind:         kind,
 	}
-	path := filepath.Join(runDir, "start-failure.json")
+	path := filepath.Join(runDir, StartFailureFile)
 	if data, err := json.Marshal(body); err == nil {
 		_ = os.WriteFile(path, data, 0o644)
 	}

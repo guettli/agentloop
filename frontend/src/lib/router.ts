@@ -18,7 +18,8 @@ export type Route =
   | { name: "issue"; loop: string; number: number }
   | { name: "plan-diff"; loop: string; number: number }
   | { name: "pr-diff"; loop: string; number: number }
-  | { name: "run"; loop: string; number: number; run: string };
+  | { name: "run"; loop: string; number: number; run: string }
+  | { name: "run-logs"; loop: string; number: number; run: string };
 
 function parse(pathname: string): Route {
   const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
@@ -56,6 +57,9 @@ function parse(pathname: string): Route {
         return { name: "pr-diff", loop: parts[1], number: n };
       }
       if (parts[3] === "runs" && parts[4]) {
+        if (parts[5] === "logs") {
+          return { name: "run-logs", loop: parts[1], number: n, run: parts[4] };
+        }
         return { name: "run", loop: parts[1], number: n, run: parts[4] };
       }
       return { name: "issue", loop: parts[1], number: n };
@@ -99,4 +103,6 @@ export const links = {
   prDiff: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/pr-diff`,
   run: (loop: string, n: number, run: string) =>
     `/issues/${encodeURIComponent(loop)}/${n}/runs/${encodeURIComponent(run)}`,
+  runLogs: (loop: string, n: number, run: string) =>
+    `/issues/${encodeURIComponent(loop)}/${n}/runs/${encodeURIComponent(run)}/logs`,
 };

@@ -1231,7 +1231,6 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				Reason:  "classifier-error",
 				Message: fmt.Sprintf("could not read the agent output (%v) and classifying the Pod failed: %v", err, classifyErr),
 			}, "unknown", r.now())
-			writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else {
 			switch kind {
@@ -1249,7 +1248,6 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					Reason:  "no-result",
 					Message: fmt.Sprintf("the agent run did not produce a parseable result: %v", err),
 				}, "unknown", r.now())
-				writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			}
 		}
 		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
@@ -1288,9 +1286,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			default:
 				writeStartFailure(runDir, agent.StartFailure{
 					Reason:  "no-output",
-					Message: "the agent produced no output (empty stream, 0 tokens); it most likely failed to start. Check the worker Pod / dispatch logs.",
+					Message: "the agent produced no output (empty stream, 0 tokens); it most likely failed to start. See the worker log and events on this run's page for details.",
 				}, "no-output", r.now())
-				writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
 			}
 		}
 	}
@@ -1935,11 +1932,6 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	st := r.store(n)
 	count, _ := readCounter(st, infraRetriesKey)
 
-	// Capture the worker Pod's container log and Events before releasing the
-	// lock — Cleanup() runs later in finishOne and, once the Job is deleted,
-	// the pod-log endpoint stops returning anything (issue #671).
-	writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
-
 	// Release the lock unconditionally: the worker Pod is gone (or never ran),
 	// so the held lock would otherwise wedge eligibility on this issue.
 	_ = lock.Release(r.lockPath(n))
@@ -2016,10 +2008,6 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// round-trip (issue #602). All paths below finish the timed-out run; the
 	// resume-successful path additionally creates a fresh run under newRunDir.
 	writeStartFailure(runDir, sf, "timeout", r.now())
-	// Capture the worker Pod's container log and Events before the
-	// finishOne Cleanup pass deletes the Job — the pod-log endpoint stops
-	// returning anything after that (issue #671).
-	writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), deadInfo)
 
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
@@ -3462,7 +3450,7 @@ func runningCommandNote(runDir string) string {
 // comment. Returns "" when the sidecar is absent, unreadable or empty.
 // See writeStartFailure (summary.go) for the write side.
 func startFailureTail(runDir string) string {
-	data, err := os.ReadFile(filepath.Join(runDir, "start-failure.json"))
+	data, err := os.ReadFile(filepath.Join(runDir, StartFailureFile))
 	if err != nil {
 		return ""
 	}
@@ -3985,7 +3973,17 @@ func (r *Runner) watchStartup(ctx context.Context, p *config.Prompt, issue forge
 // run" path) and watchStartup (the "agent exited inside the crash-watch
 // window" path), so both paths consistently delete the Job instead of leaving
 // it for ttlSecondsAfterFinished to GC.
+//
+// Before finishOne runs, the worker's Pod log and Events are captured into the
+// current run directory unconditionally — success paths get the same sidecars
+// the failure paths already carried, so the Web UI's logs view always has
+// something to render (issue #777). The capture happens before Cleanup for the
+// same reason writeWorkerDiagnostics existed on the failure paths: once the
+// Job is deleted, the pod-log endpoint stops returning anything (issue #671).
 func (r *Runner) finishOneAndCleanup(ctx context.Context, p *config.Prompt, issue forges.Issue, info lock.Info) error {
+	if runDir, ok, rerr := r.store(issue.Number).LatestRunDir(); rerr == nil && ok {
+		writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
+	}
 	err := r.finishOne(ctx, p, issue)
 	if info.Match != "" {
 		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
