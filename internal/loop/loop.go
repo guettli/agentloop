@@ -1458,19 +1458,29 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	r.cleanup(issue.Number)
 	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
-	note := fmt.Sprintf(
-		"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
-			"via the AgentLoop UI. Will retry automatically once credentials are refreshed (backstop retry at %s). "+
-			"See [AgentLoop UI](%s) for details.",
-		errMsg, until.Format(time.RFC3339), uiLink)
-	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+	// The persisted cooldown-until timestamp is the idempotency key (same
+	// contract as noteCooldownPause): one park comment per issue per auth-hold
+	// event, however many times this issue re-enters the hold. Before #794 the
+	// comment was posted unconditionally, which — combined with a hold that
+	// cleared itself every tick — buried issues under a comment every ~19s.
+	st := r.store(issue.Number)
+	want := until.UTC().Format(time.RFC3339)
+	have, _, err := st.Get(cooldownNotifiedUntilKey)
+	if err != nil {
 		return err
 	}
-	// Mark the originating issue as already notified about this cooldown so
-	// the per-issue start() notification does not post a duplicate comment on
-	// subsequent ticks (issue #469 pattern, reused for the auth hold).
-	if err := r.store(issue.Number).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
-		return err
+	if strings.TrimSpace(have) != want {
+		note := fmt.Sprintf(
+			"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
+				"via the AgentLoop UI. Will retry automatically once credentials are refreshed (backstop retry at %s). "+
+				"See [AgentLoop UI](%s) for details.",
+			errMsg, until.Format(time.RFC3339), uiLink)
+		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+			return err
+		}
+		if err := st.Set(cooldownNotifiedUntilKey, want); err != nil {
+			return err
+		}
 	}
 	if newHold && r.Notifier != nil {
 		title := fmt.Sprintf("[%s] Claude re-auth needed", r.Repo.Name)
@@ -4135,9 +4145,9 @@ func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
 
 // cooldownReasonAuth marks a cooldown created because the Claude subscription
 // token failed to authenticate (issue #733). The eligibility check auto-clears
-// this reason once the credentials file reports a valid token, so a Web UI
-// reconnect resumes parked loops without waiting for the timed backstop to
-// elapse.
+// this reason once the credentials on disk have actually changed — i.e. an
+// operator re-authenticated — so a Web UI reconnect resumes parked loops
+// without waiting for the timed backstop to elapse.
 const cooldownReasonAuth = "auth"
 
 // cooldownFile is the on-disk shape of the loop's cooldown record.
@@ -4146,6 +4156,13 @@ const cooldownReasonAuth = "auth"
 type cooldownFile struct {
 	Until  time.Time `json:"until"`
 	Reason string    `json:"reason,omitempty"`
+
+	// Creds fingerprints the Claude OAuth token that was on disk when an
+	// auth hold was recorded (see setAuthCooldown). The hold releases when
+	// the fingerprint changes, which is the only reliable evidence that
+	// someone re-authenticated. Empty on rate-limit cooldowns and on legacy
+	// auth files written before issue #794.
+	Creds string `json:"creds,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -4168,14 +4185,32 @@ func (r *Runner) readCooldown() (cooldownFile, error) {
 }
 
 // getCooldown returns the effective cooldown expiry, auto-clearing an
-// auth-reason cooldown once the Claude credentials file reports a valid
-// token. A zero value means the loop is free to dispatch.
+// auth-reason cooldown once an operator has re-authenticated. A zero value
+// means the loop is free to dispatch.
+//
+// Releasing on "the credentials file reports an unexpired token" (the issue
+// #733 rule) was wrong, and is what made #794 pathological: a revoked token
+// keeps its future expiresAt on disk, so the hold was cleared on the very next
+// tick, the loop redispatched, acpx failed with "agent needs reconnect" again,
+// and handleAuthHold posted another park comment — roughly one every 19s, for
+// as long as the token stayed bad.
+//
+// The hold now releases only when the token on disk has actually CHANGED since
+// the failure (and is unexpired). A reconnect writes a new token, so that is
+// exactly the operator action we want to resume on; a revoked-but-unexpired
+// token keeps the same fingerprint and the loop stays parked, which is what
+// makes the Web UI banner meaningful rather than a value that flickers off a
+// tick after it appears.
+//
+// Legacy auth cooldowns written before #794 carry no fingerprint; treat them
+// under the old rule so an in-flight hold from a previous binary still
+// releases on reconnect instead of pinning the loop until the backstop.
 func (r *Runner) getCooldown() (time.Time, error) {
 	cd, err := r.readCooldown()
 	if err != nil {
 		return time.Time{}, err
 	}
-	if cd.Reason == cooldownReasonAuth && agent.AuthCredentialsValid(os.Getenv("HOME"), r.now()) {
+	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
 		if err := r.clearCooldown(); err != nil {
 			return time.Time{}, err
 		}
@@ -4184,17 +4219,35 @@ func (r *Runner) getCooldown() (time.Time, error) {
 	return cd.Until, nil
 }
 
+// authHoldReleased reports whether the auth hold recorded in cd is over: the
+// credentials must be unexpired AND different from the ones that failed.
+func (r *Runner) authHoldReleased(cd cooldownFile) bool {
+	home := os.Getenv("HOME")
+	if !agent.AuthCredentialsValid(home, r.now()) {
+		return false
+	}
+	if cd.Creds == "" {
+		// Legacy hold (pre-#794): no fingerprint to compare, so fall back to
+		// the expiry-only rule rather than pinning the loop until the backstop.
+		return true
+	}
+	return agent.CredentialsFingerprint(home) != cd.Creds
+}
+
 func (r *Runner) setCooldown(until time.Time) error {
 	return r.writeCooldown(cooldownFile{Until: until})
 }
 
-// setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733). The
-// backstop until value covers the operator reconnect window; the effective
-// hold is released as soon as the credentials file reports a valid token
-// (see getCooldown), so an operator who reconnects promptly does not wait
-// for it.
+// setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733),
+// fingerprinting the credentials that just failed so the hold survives until
+// they are replaced (issue #794). The backstop until value bounds the wait if
+// nobody ever reconnects.
 func (r *Runner) setAuthCooldown(until time.Time) error {
-	return r.writeCooldown(cooldownFile{Until: until, Reason: cooldownReasonAuth})
+	return r.writeCooldown(cooldownFile{
+		Until:  until,
+		Reason: cooldownReasonAuth,
+		Creds:  agent.CredentialsFingerprint(os.Getenv("HOME")),
+	})
 }
 
 func (r *Runner) writeCooldown(cd cooldownFile) error {

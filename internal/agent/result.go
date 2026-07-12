@@ -3,6 +3,8 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -388,27 +390,59 @@ func IsRateLimit(res Result) bool {
 // AuthCredentialsValid reports whether the Claude subscription OAuth token at
 // $HOME/.claude/.credentials.json exists and its expiresAt is strictly after
 // now. It never fails: a missing / unreadable / malformed credentials file is
-// simply "not valid". Used by the loop runner to auto-release an auth-hold
-// cooldown once an operator has re-authenticated via the Web UI reconnect
-// flow (issue #733).
+// simply "not valid".
+//
+// An unexpired expiresAt does NOT mean the token works: a revoked or
+// server-side-invalidated token keeps its future expiry on disk while every
+// run fails with "agent needs reconnect" (issue #794). So this is a necessary
+// but not sufficient condition for releasing an auth hold — see
+// CredentialsFingerprint.
 func AuthCredentialsValid(home string, now time.Time) bool {
-	if home == "" {
+	creds := readCredentials(home)
+	if creds == nil || creds.ExpiresAt <= 0 {
 		return false
+	}
+	return time.UnixMilli(creds.ExpiresAt).After(now)
+}
+
+// CredentialsFingerprint returns a short, stable digest of the Claude OAuth
+// token currently on disk, or "" when there is none.
+//
+// It is the loop's answer to "have the credentials actually changed?", which
+// is the only trustworthy signal that an operator re-authenticated. The token
+// text itself is never stored — only this digest — so an auth hold recorded
+// against a bad token can be compared with what is on disk later without
+// keeping a secret in the state file.
+func CredentialsFingerprint(home string) string {
+	creds := readCredentials(home)
+	if creds == nil || creds.AccessToken == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(creds.AccessToken))
+	return hex.EncodeToString(sum[:8])
+}
+
+// credentials is the subset of .credentials.json the loop reads.
+type credentials struct {
+	AccessToken string `json:"accessToken"`
+	ExpiresAt   int64  `json:"expiresAt"`
+}
+
+// readCredentials parses $HOME/.claude/.credentials.json, returning nil when
+// it is absent, unreadable or malformed.
+func readCredentials(home string) *credentials {
+	if home == "" {
+		return nil
 	}
 	data, err := os.ReadFile(filepath.Join(home, ".claude", ".credentials.json"))
 	if err != nil {
-		return false
+		return nil
 	}
 	var wrapper struct {
-		ClaudeAiOauth struct {
-			ExpiresAt int64 `json:"expiresAt"`
-		} `json:"claudeAiOauth"`
+		ClaudeAiOauth *credentials `json:"claudeAiOauth"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil {
-		return false
+		return nil
 	}
-	if wrapper.ClaudeAiOauth.ExpiresAt <= 0 {
-		return false
-	}
-	return time.UnixMilli(wrapper.ClaudeAiOauth.ExpiresAt).After(now)
+	return wrapper.ClaudeAiOauth
 }

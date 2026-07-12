@@ -417,6 +417,17 @@ type claudeAuthStatus struct {
 	SubscriptionType string `json:"subscriptionType,omitempty"`
 	// ExpiresAt is the RFC3339 token expiry, when known.
 	ExpiresAt string `json:"expiresAt,omitempty"`
+	// AuthHold is true when at least one loop is parked in an auth-hold
+	// cooldown — i.e. real agent runs are failing to authenticate right now.
+	//
+	// This is the ground truth the file-based fields cannot give us: a revoked
+	// token keeps a future expiresAt on disk, so Connected stays true and
+	// Expired stays false while every run dies with "agent needs reconnect".
+	// That is exactly the state reported in issue #794, where the operator saw
+	// the auth error on the issue but got no reconnect banner in the UI.
+	AuthHold bool `json:"authHold"`
+	// AuthHoldLoops names the parked loops, for the banner's detail line.
+	AuthHoldLoops []string `json:"authHoldLoops,omitempty"`
 }
 
 // Status reads the credentials file and reports the current auth state. It
@@ -515,7 +526,18 @@ func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.claudeAuth.Status())
+	st := s.claudeAuth.Status()
+	// Fold in the loops' observed auth holds. The credentials file can claim a
+	// perfectly healthy, unexpired token while every run fails to authenticate
+	// against it (issue #794) — the parked loops are the only honest signal
+	// that a reconnect is needed, so the banner keys off them too.
+	if s.cfg.Data != nil {
+		if held := s.cfg.Data.AuthHeldLoops(s.now()); len(held) > 0 {
+			st.AuthHold = true
+			st.AuthHoldLoops = held
+		}
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 // handleClaudeAuthStart (POST /api/v1/claude-auth/start) launches the login flow
