@@ -298,6 +298,73 @@ func TestAuthHoldParksLoop(t *testing.T) {
 	}
 }
 
+// TestAuthHoldFromStderrOnlyReconnect is the issue #787 regression test. When
+// acpx fails to start the session, the result carries only a generic startup
+// wrapper ("Session queue owner failed to start for session <uuid>") and the
+// re-auth signature ("agent needs reconnect") reaches nothing but the agent's
+// stderr. That message matches neither the auth nor the transient pattern, so
+// the run used to escalate to NeedSupervisor instead of parking the fleet.
+// The classifier must read the stderr tail and park in an auth cooldown.
+func TestAuthHoldFromStderrOnlyReconnect(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr := "[acpx] starting session\n" +
+		"[acpx] session agentloop-agentloop-issue-787 (b3b30f91-7cb3-4133-be3e-c2e4269addcd) · /data/agentloop/agentloop/issues/787 · agent needs reconnect\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason != cooldownReasonAuth {
+		t.Errorf("cooldown reason = %q, want %q", cd.Reason, cooldownReasonAuth)
+	}
+
+	labels := labelsOf(f, 1)
+	if !contains(labels, "loop/plan") {
+		t.Errorf("issue must be returned to InputLabel, got %v", labels)
+	}
+	if contains(labels, SupervisorLabel) {
+		t.Errorf("issue must NOT carry %s when stderr reports a re-auth, got %v", SupervisorLabel, labels)
+	}
+
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one park comment, got %v", f.comments[1])
+	}
+	c := f.comments[1][0]
+	if !strings.Contains(strings.ToLower(c), "re-authentication") {
+		t.Errorf("park comment must name the re-auth condition: %q", c)
+	}
+	// The comment must quote the stderr line that actually identified the
+	// failure, not just the opaque startup wrapper the operator saw on #787.
+	if !strings.Contains(c, "agent needs reconnect") {
+		t.Errorf("park comment must quote the matching stderr line: %q", c)
+	}
+}
+
 // TestAuthHoldDoesNotBurnRestartBudget verifies that a second auth failure
 // does not escalate: the restart budget stays untouched (finishOne short
 // circuits to handleAuthHold before maybeRestart can fire) and the loop
