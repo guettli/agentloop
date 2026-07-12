@@ -28,7 +28,13 @@ jobs:
     # check suite for them is wasted CI minutes. See #273.
     if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'do-not-merge')
     name: check
-    runs-on: ubuntu-latest
+    # Self-hosted ARC runner (k8s scale set `agentloop-arc`, defined in the
+    # gitops repo: k8s/helm-values/arc-runner-set-agentloop.yaml). agentloop is
+    # a private repo, so GitHub-hosted minutes are metered and CI kept
+    # exhausting the free quota; self-hosted runners consume zero minutes.
+    # The runner has a Docker-in-Docker sidecar, so the docker steps below work
+    # as they did on ubuntu-latest.
+    runs-on: agentloop-arc
     steps:
       - uses: actions/checkout@v5
 

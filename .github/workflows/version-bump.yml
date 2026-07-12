@@ -21,7 +21,9 @@ concurrency:
 jobs:
   bump:
     name: bump patch tag
-    runs-on: ubuntu-latest
+    # Self-hosted ARC runner; see the note in ci.yml. Defined in the gitops
+    # repo as the `agentloop-arc` scale set.
+    runs-on: agentloop-arc
     outputs:
       tag: ${{ steps.next.outputs.next }}
       skip: ${{ steps.guard.outputs.skip }}
@@ -139,7 +141,7 @@ jobs:
     name: build and push container image
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
+    runs-on: agentloop-arc
     permissions:
       contents: read
       packages: write
@@ -219,7 +221,7 @@ jobs:
     name: retag latest as new patch (docs-only)
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only == 'true'
-    runs-on: ubuntu-latest
+    runs-on: agentloop-arc
     permissions:
       contents: read
       packages: write
