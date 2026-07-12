@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -450,7 +451,7 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 // renders them in-tab.
 func runFileContentType(file string) string {
 	switch file {
-	case agent.OutputFile, "start-failure.json":
+	case agent.OutputFile, loop.StartFailureFile:
 		return "application/json; charset=utf-8"
 	case agent.PromptFile:
 		return "text/markdown; charset=utf-8"

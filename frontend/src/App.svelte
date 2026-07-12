@@ -22,6 +22,7 @@
   import PlanDiff from "./routes/PlanDiff.svelte";
   import PRDiff from "./routes/PRDiff.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
+  import RunLogs from "./routes/RunLogs.svelte";
   import ReposList from "./routes/ReposList.svelte";
   import RepoDetail from "./routes/RepoDetail.svelte";
   import Login from "./routes/Login.svelte";
@@ -142,6 +143,8 @@
     <PRDiff loop={$route.loop} number={$route.number} />
   {:else if $route.name === "run"}
     <RunDetail loop={$route.loop} number={$route.number} run={$route.run} />
+  {:else if $route.name === "run-logs"}
+    <RunLogs loop={$route.loop} number={$route.number} run={$route.run} />
   {/if}
 </main>
 
