@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -600,6 +601,28 @@ func TestAuthError(t *testing.T) {
 		if AuthError(msg) {
 			t.Errorf("AuthError(%q) = true, want false", msg)
 		}
+	}
+}
+
+// TestAuthErrorLine covers the multi-line variant used to scan an agent
+// stderr tail (issue #787): it must return the single line carrying the
+// re-auth signature, so the park comment quotes that line rather than the
+// whole blob, and "" when no line matches.
+func TestAuthErrorLine(t *testing.T) {
+	tail := "[acpx] starting session\n" +
+		"[acpx] session agentloop-agentloop-issue-787 (b3b30f91) · /data/issues/787 · agent needs reconnect\n"
+	got := AuthErrorLine(tail)
+	if !strings.Contains(got, "agent needs reconnect") {
+		t.Errorf("AuthErrorLine returned %q, want the line carrying the reconnect signature", got)
+	}
+	if strings.Contains(got, "starting session") {
+		t.Errorf("AuthErrorLine must return only the matching line, got %q", got)
+	}
+	if l := AuthErrorLine("[acpx] starting session\n[acpx] tool failed: file not found\n"); l != "" {
+		t.Errorf("AuthErrorLine on a non-auth tail = %q, want \"\"", l)
+	}
+	if l := AuthErrorLine(""); l != "" {
+		t.Errorf("AuthErrorLine(\"\") = %q, want \"\"", l)
 	}
 }
 

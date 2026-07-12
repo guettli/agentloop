@@ -1293,8 +1293,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	writeRunStats(runDir, res, res.Success, r.now())
 	if !res.Success {
-		if agent.IsAuthError(res) {
-			return r.handleAuthHold(ctx, p, issue, res)
+		if errMsg, ok := authFailure(res, runDir); ok {
+			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
 			if err := r.setCooldown(until); err != nil {
@@ -1433,7 +1433,7 @@ const authHoldBackstop = 30 * time.Minute
 // exactly one supervisor notification is sent per auth-hold event (the
 // per-issue Notifier fanout is deliberately skipped for the parked issues so
 // N-in-flight-issues no longer means N notifications).
-func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue forges.Issue, res agent.Result) error {
+func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue forges.Issue, authMsg string) error {
 	until := r.now().Add(authHoldBackstop)
 	cd, err := r.readCooldown()
 	if err != nil {
@@ -1456,7 +1456,7 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 		return err
 	}
 	r.cleanup(issue.Number)
-	errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
+	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
 	note := fmt.Sprintf(
 		"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
@@ -3506,21 +3506,7 @@ func truncateRunningCommand(s string) string {
 // Returns "" when the file is absent, unreadable or empty so callers can append
 // the result unconditionally.
 func stderrTail(runDir string) string {
-	data, err := os.ReadFile(filepath.Join(runDir, agent.StderrFile))
-	if err != nil {
-		return ""
-	}
-	truncated := false
-	if len(data) > stderrTailMax {
-		data = data[len(data)-stderrTailMax:]
-		truncated = true
-		// Drop the (likely partial) first line so the tail starts on a
-		// record boundary.
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			data = data[i+1:]
-		}
-	}
-	s := strings.TrimRight(string(data), "\n")
+	s, truncated := stderrTailText(runDir)
 	if s == "" {
 		return ""
 	}
@@ -3535,6 +3521,55 @@ func stderrTail(runDir string) string {
 		header = fmt.Sprintf("agent stderr tail (last %d bytes)", stderrTailMax)
 	}
 	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, s, fence)
+}
+
+// stderrTailText reads runDir/StderrFile and returns its trailing
+// stderrTailMax bytes as plain text, plus whether the file was truncated to
+// get there. Returns "" when the file is absent, unreadable or empty.
+func stderrTailText(runDir string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(runDir, agent.StderrFile))
+	if err != nil {
+		return "", false
+	}
+	truncated := false
+	if len(data) > stderrTailMax {
+		data = data[len(data)-stderrTailMax:]
+		truncated = true
+		// Drop the (likely partial) first line so the tail starts on a
+		// record boundary.
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+	}
+	return strings.TrimRight(string(data), "\n"), truncated
+}
+
+// authFailure reports whether a failed run hit a Claude re-auth condition, and
+// returns the message to quote in the park comment.
+//
+// The result alone is not enough (issue #787): when acpx fails while starting
+// the session, Result.ErrorMessage carries only a generic wrapper — "Session
+// queue owner failed to start for session <uuid>" — which matches neither the
+// auth nor the transient pattern, while the actual cause ("agent needs
+// reconnect") is written to the agent's stderr. Classifying on ErrorMessage
+// alone escalated those runs to NeedSupervisor instead of parking the fleet
+// until an operator re-authenticates, so the stderr tail is tested too.
+//
+// Erring towards auth is deliberate: an auth cooldown is self-clearing (it
+// auto-releases as soon as the credentials file reports a valid token), while
+// a wrong NeedSupervisor needs a human to clear the label by hand.
+func authFailure(res agent.Result, runDir string) (string, bool) {
+	if agent.IsAuthError(res) {
+		return res.ErrorMessage, true
+	}
+	stderr, _ := stderrTailText(runDir)
+	if line := agent.AuthErrorLine(stderr); line != "" {
+		if res.ErrorMessage == "" {
+			return line, true
+		}
+		return fmt.Sprintf("%s: %s", res.ErrorMessage, line), true
+	}
+	return "", false
 }
 
 // start launches agents for the prompt's InputLabel issues, respecting the

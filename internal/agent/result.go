@@ -311,10 +311,34 @@ func AuthError(msg string) bool {
 	return authErrorRE.MatchString(msg)
 }
 
+// AuthErrorLine returns the first line of s that looks like a Claude re-auth
+// failure, or "" when none does. It lets a caller that found the signature in
+// a multi-line blob (an agent stderr tail) quote the one line that matched
+// instead of the whole blob.
+func AuthErrorLine(s string) string {
+	if s == "" {
+		return ""
+	}
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if AuthError(line) {
+			return line
+		}
+	}
+	return ""
+}
+
 // IsAuthError reports whether the result represents a Claude auth failure.
 // It checks the classified errorKind first (newer acpx builds surface
 // "authentication_failed" explicitly) and falls back to a text match on
 // ErrorMessage for older builds where only the message text is populated.
+//
+// A re-auth can also fail *outside* the result: when acpx cannot start the
+// session at all, ErrorMessage carries a generic startup wrapper ("Session
+// queue owner failed to start for session <uuid>") and the real cause ("agent
+// needs reconnect") reaches only the agent's stderr. Callers that hold the run
+// directory must therefore also test the stderr tail — see loop.authFailure
+// (issue #787).
 func IsAuthError(res Result) bool {
 	if strings.EqualFold(res.ErrorKind, "authentication_failed") {
 		return true
