@@ -328,7 +328,18 @@ type GlobalLockView struct {
 type CooldownView struct {
 	Held  bool      `json:"held"`
 	Until time.Time `json:"until,omitempty"`
+	// Reason is the loop's persisted cooldown reason — "auth" when the loop is
+	// parked waiting for a Claude re-authentication, empty for a rate-limit
+	// (or legacy) cooldown. Surfaced so the Claude auth status can tell the UI
+	// that runs are really failing to authenticate, which the credentials file
+	// alone cannot (issue #794).
+	Reason string `json:"reason,omitempty"`
 }
+
+// CooldownReasonAuth mirrors the loop package's cooldownReasonAuth. The webui
+// reads cooldown.json directly rather than importing the loop runner, so the
+// value is duplicated here; keep the two in step.
+const CooldownReasonAuth = "auth"
 
 // IssuePhase is the bucket an issue falls into for the dashboard summary
 // strip. Each issue is classified into exactly one phase per tick.
@@ -825,7 +836,8 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 		return CooldownView{}, err
 	}
 	var cd struct {
-		Until time.Time `json:"until"`
+		Until  time.Time `json:"until"`
+		Reason string    `json:"reason"`
 	}
 	if err := json.Unmarshal(data, &cd); err != nil {
 		return CooldownView{}, err
@@ -833,7 +845,29 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 	if cd.Until.IsZero() {
 		return CooldownView{}, nil
 	}
-	return CooldownView{Held: true, Until: cd.Until.UTC()}, nil
+	return CooldownView{Held: true, Until: cd.Until.UTC(), Reason: cd.Reason}, nil
+}
+
+// AuthHeldLoops returns the loops currently parked in an auth-hold cooldown
+// that has not yet lapsed — the loops whose agent runs are failing to
+// authenticate right now. A loop whose cooldown file is missing or malformed
+// is simply not held; a broken file must not hide the banner for the others.
+func (d *Data) AuthHeldLoops(now time.Time) []string {
+	loops, err := d.Loops()
+	if err != nil {
+		return nil
+	}
+	var held []string
+	for _, l := range loops {
+		cd, err := d.Cooldown(l.Name)
+		if err != nil {
+			continue
+		}
+		if cd.Held && cd.Reason == CooldownReasonAuth && now.Before(cd.Until) {
+			held = append(held, l.Name)
+		}
+	}
+	return held
 }
 
 // GlobalLock reads the global lock file.

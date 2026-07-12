@@ -405,6 +405,104 @@ func TestAuthHoldDoesNotBurnRestartBudget(t *testing.T) {
 	}
 }
 
+// writeCreds writes a .credentials.json under home with the given access
+// token and expiry, creating .claude/ as needed.
+func writeCreds(t *testing.T, home, token string, expiresAt time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	creds := `{"claudeAiOauth":{"accessToken":"` + token + `","expiresAt":` +
+		strconv.FormatInt(expiresAt.UnixMilli(), 10) + `}}`
+	if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(creds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuthHoldSurvivesUnexpiredButRejectedToken is the issue #794 regression
+// test. A revoked token keeps its future expiresAt on disk, so the old rule
+// ("release the hold once the credentials file reports an unexpired token")
+// cleared the hold on the very next tick — the loop redispatched, acpx failed
+// with "agent needs reconnect" again, and another park comment was posted,
+// roughly one every 19s. The hold must persist while the token on disk is
+// unchanged, and release only once it is actually replaced.
+func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	home := t.TempDir()
+	_ = os.Setenv("HOME", home)
+
+	f := newFake()
+	r := newRunner(t, f, "")
+
+	// The token that agent runs are failing against: unexpired on disk, but
+	// rejected by the API.
+	writeCreds(t, home, "revoked-token", now().Add(4*time.Hour))
+
+	if err := r.setAuthCooldown(now().Add(30 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	until, err := r.getCooldown()
+	if err != nil {
+		t.Fatalf("getCooldown: %v", err)
+	}
+	if until.IsZero() {
+		t.Fatal("auth hold must persist while the rejected token is still on disk — " +
+			"an unexpired expiresAt does not mean the token works (#794)")
+	}
+
+	// A real reconnect replaces the token. Only now may the hold release.
+	writeCreds(t, home, "fresh-token", now().Add(4*time.Hour))
+	until, err = r.getCooldown()
+	if err != nil {
+		t.Fatalf("getCooldown after reconnect: %v", err)
+	}
+	if !until.IsZero() {
+		t.Error("auth hold must release once the credentials have actually been replaced")
+	}
+}
+
+// TestAuthHoldPostsOneCommentPerEvent guards the other half of #794: the park
+// comment is idempotent per issue per hold. It used to be posted on every
+// entry into handleAuthHold, which — with a hold that cleared itself each tick
+// — buried the issue under a comment every ~19s.
+func TestAuthHoldPostsOneCommentPerEvent(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	home := t.TempDir()
+	_ = os.Setenv("HOME", home)
+	writeCreds(t, home, "revoked-token", now().Add(4*time.Hour))
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	authRun := func() {
+		t.Helper()
+		if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+			t.Fatal(err)
+		}
+		runDir, err := r.store(1).CreateRun(now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"agent needs reconnect"}}` + "\n"
+		if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+
+	authRun()
+	authRun()
+
+	if got := len(f.comments[1]); got != 1 {
+		t.Errorf("auth hold posted %d comments, want exactly 1 per hold event; got %v", got, f.comments[1])
+	}
+}
+
 // TestAuthCooldownReleasedOnValidCredentials covers the resume-on-reconnect
 // path: once .credentials.json reports a token whose expiresAt is in the
 // future, getCooldown must return zero (loop free to dispatch) and the on-

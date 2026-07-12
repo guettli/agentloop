@@ -26,9 +26,16 @@ export async function refreshClaudeAuth(): Promise<void> {
   }
 }
 
-// needsReconnect is true when the token is missing or expired — the states in
-// which agent runs cannot authenticate and the operator must re-auth.
+// needsReconnect is true when the token is missing or expired, or when loops
+// are parked in an auth hold — the states in which agent runs cannot
+// authenticate and the operator must re-auth.
+//
+// The authHold arm is what catches the case the file-based fields miss: a
+// revoked token keeps a future expiresAt on disk, so `connected` stays true
+// and `expired` stays false while every run dies with "agent needs reconnect".
+// Before issue #794 the banner stayed hidden in exactly that state — the
+// operator could see the auth error on the issue but had no reconnect link.
 export function needsReconnect(s: ClaudeAuthStatus | null): boolean {
   if (!s) return false;
-  return !s.connected || s.expired;
+  return !s.connected || s.expired || s.authHold;
 }

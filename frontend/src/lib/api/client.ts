@@ -65,6 +65,12 @@ export type ClaudeAuthStatus = {
   account?: string;
   subscriptionType?: string;
   expiresAt?: string;
+  // authHold is true when loops are parked because real runs are failing to
+  // authenticate. Unlike `expired`, which only reflects the token's stored
+  // expiry, this reports what the agent actually observed — a revoked token
+  // looks unexpired on disk (issue #794).
+  authHold: boolean;
+  authHoldLoops?: string[];
 };
 
 // ApiError carries the HTTP status and the optional machine-readable `code`
