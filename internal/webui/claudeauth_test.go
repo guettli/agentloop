@@ -237,3 +237,79 @@ func contains(s, sub string) bool {
 	}
 	return len(sub) == 0
 }
+
+// TestClaudeAuthStatusReportsAuthHold is the issue #794 regression test.
+//
+// The credentials file is the only thing the status endpoint used to look at,
+// so a revoked-but-unexpired token reported connected=true, expired=false and
+// the SPA's needsReconnect() stayed false: the operator saw "Claude
+// subscription needs re-authentication" comments on the issue but got no
+// reconnect banner or link in the Web UI. The parked loops are the honest
+// signal, so the endpoint must fold them in.
+func TestClaudeAuthStatusReportsAuthHold(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	s := newSummaryTestServer(t, now)
+
+	// A token that looks perfectly healthy on disk: present, unexpired.
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	creds := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"revoked","expiresAt":%d}}`,
+		now.Add(3*time.Hour).UnixMilli())
+	if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(creds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.claudeAuth.home = home
+	s.claudeAuth.now = func() time.Time { return now }
+
+	// Baseline: no loop is parked, so no reconnect is being asked for.
+	var st claudeAuthStatus
+	w := authedAPI(t, s, "GET", "/api/v1/claude-auth", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	decode(t, w, &st)
+	if !st.Connected || st.Expired {
+		t.Fatalf("fixture should look healthy on disk; got %+v", st)
+	}
+	if st.AuthHold {
+		t.Errorf("no loop is parked, so authHold must be false; got %+v", st)
+	}
+
+	// Now the loop parks on an auth hold: real runs are failing to
+	// authenticate against that same unexpired token.
+	writeAuthCooldown(t, s.cfg.Data.DataDir, "demo", now.Add(2*time.Hour))
+
+	w = authedAPI(t, s, "GET", "/api/v1/claude-auth", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	st = claudeAuthStatus{}
+	decode(t, w, &st)
+	if !st.AuthHold {
+		t.Fatal("a parked auth-hold loop must set authHold — otherwise the SPA shows no reconnect banner (#794)")
+	}
+	if len(st.AuthHoldLoops) != 1 || st.AuthHoldLoops[0] != "demo" {
+		t.Errorf("authHoldLoops = %v, want [demo]", st.AuthHoldLoops)
+	}
+	// The disk-derived fields must keep telling the truth: the token really is
+	// present and unexpired. It is simply not accepted.
+	if !st.Connected || st.Expired {
+		t.Errorf("authHold must not fake expiry; got %+v", st)
+	}
+}
+
+// writeAuthCooldown writes a cooldown.json with reason=auth, the shape the
+// loop runner persists when it parks on a Claude re-auth failure.
+func writeAuthCooldown(t *testing.T, dataDir, loopName string, until time.Time) {
+	t.Helper()
+	dir := filepath.Join(dataDir, loopName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"until":%q,"reason":"auth","creds":"deadbeef"}`, until.UTC().Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(dir, "cooldown.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
