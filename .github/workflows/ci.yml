@@ -35,6 +35,11 @@ jobs:
     # The runner has a Docker-in-Docker sidecar, so the docker steps below work
     # as they did on ubuntu-latest.
     runs-on: agentloop-arc
+    # Without this the job inherits GitHub's 6h default. A `dagger check` that
+    # wedges instead of failing then burns six hours and holds one of the four
+    # agentloop-arc runner slots the whole time -- which is exactly what
+    # happened on the first runs after the move to self-hosted runners.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
