@@ -1100,3 +1100,143 @@ func TestFormatEventLine(t *testing.T) {
 		t.Errorf("single-shot event should not carry a count marker: %q", single)
 	}
 }
+
+// acpxQueueMountPath returns the mountPath of the acpx-queues volumeMount on
+// container[0], or "" when the overlay did not add one.
+func acpxQueueMountPath(t *testing.T, out PodSpec) string {
+	t.Helper()
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+	for _, m := range mounts {
+		mm, _ := m.(map[string]any)
+		if mm["name"] == acpxQueueVolume {
+			p, _ := mm["mountPath"].(string)
+			return p
+		}
+	}
+	return ""
+}
+
+// hasAcpxQueueEmptyDir reports whether the PodSpec declares the acpx-queues
+// volume as an emptyDir.
+func hasAcpxQueueEmptyDir(out PodSpec) bool {
+	volumes, _ := out["volumes"].([]any)
+	for _, v := range volumes {
+		vm, _ := v.(map[string]any)
+		if vm["name"] != acpxQueueVolume {
+			continue
+		}
+		_, ok := vm["emptyDir"].(map[string]any)
+		return ok
+	}
+	return false
+}
+
+// A worker Pod must never see another Pod's acpx queue-owner locks: they carry
+// a PID that is only meaningful in the Pod that wrote it, and acpx SIGKILLs
+// that PID when the lock looks stale — killing the new worker's own agent
+// (#783). $HOME is on the shared PVC, so the queue dir gets its own emptyDir.
+func TestOverlayWorkerCommandIsolatesAcpxQueueDir(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name": "worker",
+				"env":  []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+				"volumeMounts": []any{
+					map[string]any{"name": "data", "mountPath": "/data"},
+				},
+			},
+		},
+		"volumes": []any{
+			map[string]any{"name": "data", "persistentVolumeClaim": map[string]any{"claimName": "loop-data"}},
+		},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+	})
+	if got, want := acpxQueueMountPath(t, out), "/data/home/.acpx/queues"; got != want {
+		t.Errorf("acpx queue mountPath = %q, want %q", got, want)
+	}
+	if !hasAcpxQueueEmptyDir(out) {
+		t.Errorf("acpx-queues volume missing or not an emptyDir: %v", out["volumes"])
+	}
+	// The operator's own volumes and mounts must survive.
+	volumes, _ := out["volumes"].([]any)
+	if len(volumes) != 2 {
+		t.Errorf("volumes = %v, want the template's data volume plus acpx-queues", volumes)
+	}
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+	if len(mounts) != 2 {
+		t.Errorf("volumeMounts = %v, want the template's data mount plus acpx-queues", mounts)
+	}
+}
+
+// Sessions must stay on the PVC — only the queues dir is isolated. Guards
+// against a future "just mount an emptyDir over ~/.acpx" shortcut, which would
+// silently break conversation resume.
+func TestOverlayWorkerCommandKeepsAcpxSessionsOnThePVC(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name": "worker",
+				"env":  []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+			},
+		},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+	})
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+	for _, m := range mounts {
+		mm, _ := m.(map[string]any)
+		p, _ := mm["mountPath"].(string)
+		if p == "/data/home" || p == "/data/home/.acpx" || p == "/data/home/.acpx/sessions" {
+			t.Fatalf("mount %q would hide the persisted acpx sessions", p)
+		}
+	}
+}
+
+// Devcontainer mode runs the same acpx under envbuilder and shares the same
+// $HOME on the PVC, so it needs the same isolation.
+func TestOverlayDevcontainerWorkerIsolatesAcpxQueueDir(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name": "worker",
+				"env":  []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+			},
+		},
+	}
+	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		})
+	if got, want := acpxQueueMountPath(t, out), "/data/home/.acpx/queues"; got != want {
+		t.Errorf("acpx queue mountPath = %q, want %q", got, want)
+	}
+	if !hasAcpxQueueEmptyDir(out) {
+		t.Errorf("acpx-queues volume missing or not an emptyDir: %v", out["volumes"])
+	}
+}
+
+// Without HOME, acpx uses the image's own home directory, which is not shared
+// between Pods and cannot carry a foreign PID — nothing to isolate.
+func TestOverlayWorkerCommandWithoutHomeAddsNoQueueVolume(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker"}},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+	})
+	if got := acpxQueueMountPath(t, out); got != "" {
+		t.Errorf("unexpected acpx queue mount %q for a template without HOME", got)
+	}
+	if _, ok := out["volumes"]; ok {
+		t.Errorf("unexpected volumes added: %v", out["volumes"])
+	}
+}
