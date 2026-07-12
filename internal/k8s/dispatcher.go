@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -678,9 +679,60 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath)
 	envs, _ := c0["env"].([]any)
 	c0["env"] = append(envs, issueEnv(issue)...)
+	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
+}
+
+// acpxQueueVolume is the emptyDir that gives every worker Pod a private
+// $HOME/.acpx/queues.
+const acpxQueueVolume = "acpx-queues"
+
+// isolateAcpxQueueDir mounts an emptyDir over $HOME/.acpx/queues in the worker
+// container, so a worker Pod can only ever see queue-owner locks it wrote
+// itself.
+//
+// acpx records the PID of a session's queue-owner process in
+// $HOME/.acpx/queues/<id>.lock. When it finds a lock whose heartbeat has gone
+// stale it SIGTERMs — then SIGKILLs — that PID before taking the lease over,
+// and the only check it makes is a bare kill(pid, 0): no host, no boot id, no
+// process start time.
+//
+// $HOME is on the repo-data PVC, which every worker Pod mounts. Without this
+// isolation the locks are therefore shared across Pods and outlive the Pod
+// that wrote them, while the PID inside them only means anything in that dead
+// Pod's PID namespace. Each worker Pod is a fresh PID namespace in which
+// acpx's own agent tree lands on the same low PIDs (44-50 observed), so a
+// leftover lock reliably names a live process belonging to the *new* worker:
+// acpx kills the agent it just started, and the run dies with "signal:
+// terminated", 0 tokens and an empty output.json — which the loop then
+// misreads as "the agent failed to start" and retries into the same trap
+// (issue #783).
+//
+// The lock is Pod-scoped state by nature: its socketPath points into the Pod's
+// own /tmp, so a lock from another Pod is meaningless by construction. The
+// sessions themselves ($HOME/.acpx/sessions), which must persist for an agent
+// to resume its conversation, stay on the PVC.
+//
+// A template without HOME leaves acpx on the image's own home directory, which
+// is not shared between Pods and so cannot carry a foreign PID; there is
+// nothing to isolate and the PodSpec is returned untouched.
+func isolateAcpxQueueDir(clone PodSpec, c0 map[string]any) {
+	home := envValue(c0["env"], "HOME")
+	if home == "" {
+		return
+	}
+	mounts, _ := c0["volumeMounts"].([]any)
+	c0["volumeMounts"] = append(mounts, map[string]any{
+		"name":      acpxQueueVolume,
+		"mountPath": path.Join(home, ".acpx", "queues"),
+	})
+	volumes, _ := clone["volumes"].([]any)
+	clone["volumes"] = append(volumes, map[string]any{
+		"name":     acpxQueueVolume,
+		"emptyDir": map[string]any{},
+	})
 }
 
 // overlayDevcontainerWorker is the devcontainer-mode counterpart of
@@ -743,6 +795,10 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
 	}
 	c0["env"] = envs
+	// envbuilder lays the built image down over "/", but mounted volumes are
+	// not part of that rootfs, so the emptyDir survives the build exactly like
+	// the init-container's agentloop binary does.
+	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
