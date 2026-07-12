@@ -127,47 +127,15 @@
     {/if}
   </div>
 
-  {#if r.stderrTail}
-    <div class="card" style="margin-top:1rem">
-      <h3>Stderr</h3>
-      <p class="muted" style="margin-top:0">
-        {#if r.stderrTruncated}
-          Showing the last chunk of the worker's captured stderr.
-        {:else}
-          Worker's captured stderr.
-        {/if}
-      </p>
-      <pre class="pre">{r.stderrTail}</pre>
-    </div>
-  {/if}
-
-  {#if r.podLogTail}
-    <div class="card" style="margin-top:1rem">
-      <h3>Worker log</h3>
-      <p class="muted" style="margin-top:0">
-        {#if r.podLogTruncated}
-          Showing the last chunk of the worker's log.
-        {:else}
-          Worker's stdout+stderr, captured by the dispatcher.
-        {/if}
-      </p>
-      <pre class="pre">{r.podLogTail}</pre>
-    </div>
-  {/if}
-
-  {#if r.podEventsTail}
-    <div class="card" style="margin-top:1rem">
-      <h3>Worker events</h3>
-      <p class="muted" style="margin-top:0">
-        {#if r.podEventsTruncated}
-          Showing the last chunk of worker events.
-        {:else}
-          Infrastructure events recovered alongside the worker log.
-        {/if}
-      </p>
-      <pre class="pre">{r.podEventsTail}</pre>
-    </div>
-  {/if}
+  <div class="card" style="margin-top:1rem">
+    <h3>Logs</h3>
+    <p class="muted" style="margin-top:0">
+      Stderr, worker Pod log and Pod events for this run — captured on every
+      terminal transition (success and failure) so an operator does not have
+      to shell into the cluster to see what the worker did.
+    </p>
+    <a href={links.runLogs(loop, number, run)}>View worker logs →</a>
+  </div>
 
   {#if r.hasOutput || r.hasPrompt || r.hasStderr || r.hasPodLog || r.hasPodEvents || sf}
     <div class="card" style="margin-top:1rem">
