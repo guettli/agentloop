@@ -22,12 +22,15 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -262,6 +265,23 @@ func Run(ctx context.Context, spec StartSpec) error {
 		return err
 	}
 
+	// Run acpx's ensureQueueDir() syscalls (mkdir + chmod on
+	// $HOME/.acpx/queues) ourselves before we start ensureSession. On a
+	// permissions failure — the class that killed the 2026-07-12/13 outage
+	// (issue #814) — this fails fast with a self-contained cause, instead of
+	// letting acpx spawn a queue-owner detached with stdio:"ignore" and then
+	// wait ~6s for a process it will never hear from before throwing the
+	// opaque "Session queue owner failed to start" wrapper (issue #815).
+	// A JSON-RPC error is staged into output.json + stderr so the leader's
+	// escalation comment renders the same cause the worker Pod log carries,
+	// mirroring workerPreflight's write-then-exit shape.
+	if err := queueDirPreflight(os.Getenv("HOME")); err != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
+			slog.ErrorContext(ctx, "writing queue-dir preflight failure failed", "component", "agent", "err", wErr)
+		}
+		return err
+	}
+
 	agents := spec.Config.Agents
 	if len(agents) == 0 {
 		agents = []string{spec.Config.Agent}
@@ -325,10 +345,23 @@ func Run(ctx context.Context, spec StartSpec) error {
 		}
 
 		if runErr != nil || !res.Success {
-			lastErr = runErr
-			if lastErr == nil && res.ErrorMessage != "" {
-				lastErr = fmt.Errorf("%s", res.ErrorMessage)
+			// On a queue-owner startup failure acpx swallows the child's
+			// cause (stdio:"ignore"; see issue #815) and reports only a bare
+			// "Session queue owner failed to start". Emit a self-diagnostic on
+			// the failing environment (queue-directory ownership, whether we
+			// can create and chmod a probe file there) and append it to the
+			// stderr file so the leader's escalation surfaces the real cause
+			// instead of the unhelpful wrapper. Best-effort: a diagnostic
+			// write failure is logged and not fatal to the run.
+			if queueOwnerStartupFailed(res, runErr) {
+				if diag := queueDirDiagnostic(os.Getenv("HOME")); diag != "" {
+					if err := appendStartupDiagnostic(spec.StderrPath, diag); err != nil {
+						slog.WarnContext(ctx, "writing acpx queue-dir diagnostic failed", "component", "agent", "err", err)
+					}
+				}
 			}
+
+			lastErr = wrapRunErr(runErr, res, spec.StderrPath)
 
 			if i < len(agents)-1 && IsRateLimit(res) {
 				slog.WarnContext(ctx, "agent hit a rate/quota limit, falling back to the next agent", "agent", ag, "err", lastErr)
@@ -431,4 +464,319 @@ func WriteConfig(runDir string, c *Config) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// queueOwnerStartupSignature is the wrapper acpx throws when the detached
+// queue-owner it spawns does not show up within its ~6s poll (see issue #815).
+// acpx invokes the owner with stdio:"ignore", so the real cause — an EPERM
+// from chmod on the queue directory in the 2026-07-12 outage, for example —
+// is lost. Matching on this substring is what tells Run to emit a
+// self-diagnostic instead of letting the failure stay opaque.
+const queueOwnerStartupSignature = "Session queue owner failed to start"
+
+// queueOwnerStartupFailed reports whether the finished run looks like an
+// acpx queue-owner startup failure. The match is deliberately broad:
+//
+//   - the wrapper substring on ErrorMessage is the specific case (queue owner
+//     never showed up within acpx's ~6s poll), and
+//   - a bare *exec.ExitError with no result and no message will also match —
+//     which will fire for an OOM-killed or SIGKILLed agent too, not only for
+//     a queue-owner death.
+//
+// The follow-up diagnostic (queueDirDiagnostic) is cheap and harmless in the
+// OOM/SIGKILL case: it just prints a healthy queue-dir report. So the broad
+// match trades a couple of extra lines in an unrelated stderr for guaranteed
+// coverage of the actual outage signature. Callers use the answer to decide
+// whether to spend the cost of a queue-directory diagnostic.
+func queueOwnerStartupFailed(res Result, runErr error) bool {
+	if strings.Contains(res.ErrorMessage, queueOwnerStartupSignature) {
+		return true
+	}
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) && res.ErrorMessage == "" && res.StopReason == "" && !res.Success {
+		return true
+	}
+	return false
+}
+
+// wrapRunErr converts the raw error from cmd.Run into a message the worker
+// Pod log can actually diagnose from. Go stringifies *exec.ExitError as a
+// bare "exit status N" which was the whole "the process that knew why the
+// run failed had its output thrown away" complaint in issue #815. When the
+// underlying error is an *exec.ExitError, the return value names the exit
+// code, quotes the JSON-RPC error message acpx wrote (when present) and
+// tacks on a short tail of what acpx wrote to its own stderr (with the
+// cosmetic session banner stripped so a healthy-run status line does not
+// pose as evidence).
+//
+// When runErr is nil but the parsed result reports a failure, the error
+// carries the parsed message so the caller can distinguish "the agent
+// exited zero but reported an error" from a clean success. When both are
+// absent the return is nil (the caller decides "no result" is a failure).
+func wrapRunErr(runErr error, res Result, stderrPath string) error {
+	var parts []string
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) {
+		parts = append(parts, fmt.Sprintf("acpx exited with code %d", ee.ExitCode()))
+	} else if runErr != nil {
+		parts = append(parts, runErr.Error())
+	}
+	if res.ErrorMessage != "" {
+		parts = append(parts, res.ErrorMessage)
+	}
+	if tail := readStderrForErr(stderrPath); tail != "" {
+		parts = append(parts, "stderr: "+tail)
+	}
+	if len(parts) == 0 {
+		return runErr
+	}
+	return fmt.Errorf("%s", strings.Join(parts, ": "))
+}
+
+// stderrForErrMax bounds how many bytes of acpx's own stderr are folded into
+// the wrapped run error. Kept small — the escalation comment already carries
+// the full stderr tail (see internal/loop.stderrTail); this snippet is only
+// for the worker Pod log, which the operator reads before drilling into the
+// per-run page.
+const stderrForErrMax = 512
+
+// readStderrForErr returns the last stderrForErrMax bytes of acpx's stderr
+// with the cosmetic acpx session banner stripped (see
+// stripAcpxSessionBanner, which lives in the loop package and is duplicated
+// here as trimAcpxSessionBannerLines for import-cycle reasons). Empty when
+// the file is missing, empty, or contains only banner chatter.
+func readStderrForErr(stderrPath string) string {
+	if stderrPath == "" {
+		return ""
+	}
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		return ""
+	}
+	if len(data) > stderrForErrMax {
+		data = data[len(data)-stderrForErrMax:]
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+	}
+	return strings.TrimSpace(trimAcpxSessionBannerLines(string(data)))
+}
+
+// trimAcpxSessionBannerLines removes every acpx cosmetic session-banner line
+// from s. The banner is the "[acpx] session <name> (<uuid>) · <cwd> ·
+// (agent needs reconnect|agent starting|connected)" line that acpx prints
+// before every prompt, successful or not (see internal/loop's
+// acpxSessionBannerRE for the same pattern). Filtering it out here keeps the
+// wrapped-run-error snippet honest without pulling in the loop package.
+func trimAcpxSessionBannerLines(s string) string {
+	if s == "" || !strings.Contains(s, "[acpx]") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	out := lines[:0]
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "[acpx]") {
+			out = append(out, line)
+			continue
+		}
+		if strings.HasSuffix(trimmed, "· agent needs reconnect") ||
+			strings.HasSuffix(trimmed, "· agent starting") ||
+			strings.HasSuffix(trimmed, "· connected") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// queueDirPreflight runs the exact syscalls acpx makes on $HOME/.acpx/queues
+// when it starts a queue owner — MkdirAll, then Chmod on the DIRECTORY —
+// and returns a rich error naming the cause on failure. Nil means acpx
+// would sail through the same two calls.
+//
+// This is the preflight the maintainer asked for in the #815 review, and it
+// supersedes the standalone issue #816. Running it before ensureSession
+// converts the opaque, ~6-second "Session queue owner failed to start"
+// wrapper acpx emits into a fast local error that names the syscall, the
+// directory, its owner uid/gid/mode, and the worker's uid — without ever
+// spinning up an acpx child that dies with stdio:"ignore".
+//
+// It is the pair of the post-mortem queueDirDiagnostic: both mirror acpx's
+// ensureQueueDir() ({mkdir 0o700; chmod 0o700}), so a run that trips one
+// would trip the other. That is the whole point — an earlier iteration of
+// this PR only chmod'd a probe FILE we owned, so the probe always succeeded
+// and the diagnostic said "ok" during the outage it exists to explain.
+func queueDirPreflight(home string) error {
+	if home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, ".acpx", "queues")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return queueDirSyscallError(dir, "MkdirAll", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return queueDirSyscallError(dir, "Chmod", err)
+	}
+	return nil
+}
+
+// queueDirSyscallError formats the failure of a queue-dir syscall so the
+// operator reads a self-contained cause: which call failed, which
+// directory, its uid/gid/mode (root-owned emptyDir vs. uid-1000 worker was
+// the 2026-07-12/13 outage — #814), our uid, and the acpx wrapper message
+// this pre-empts. The %w keeps the original error unwrapped for callers
+// that want to inspect it (e.g. errors.Is(err, fs.ErrPermission)).
+func queueDirSyscallError(dir, op string, cause error) error {
+	var ownership string
+	if info, statErr := os.Stat(dir); statErr == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			ownership = fmt.Sprintf(" (dir owner uid=%d gid=%d mode=%v)", st.Uid, st.Gid, info.Mode().Perm())
+		} else {
+			ownership = fmt.Sprintf(" (dir mode=%v)", info.Mode().Perm())
+		}
+	}
+	return fmt.Errorf(
+		"acpx queue-dir preflight: %s %q failed%s "+
+			"(worker uid=%d gid=%d): %w — this is the syscall acpx's "+
+			"ensureQueueDir() would make on startup; naming it here pre-empts "+
+			"the opaque \"Session queue owner failed to start\" wrapper "+
+			"(issues #814, #815)",
+		op, dir, ownership, os.Getuid(), os.Getgid(), cause)
+}
+
+// queueDirDiagnostic returns a plain-text summary of the state of the acpx
+// queue directory under home, suitable for appending to the run's stderr so
+// the leader's escalation comment can name a permissions or ownership
+// problem instead of just "acpx exited with code 1". It runs the two
+// syscalls acpx's ensureQueueDir() runs — MkdirAll on the directory, then
+// Chmod on the directory — because those are the ones that fail in the
+// #815 outage class. Earlier iterations of this diagnostic chmod'd a probe
+// FILE we owned, which always succeeded and made the diagnostic say
+// "ok" during the very outage it was written to explain (see the #815
+// review).
+//
+// Empty result means home was empty or the diagnostic could not run — the
+// caller falls back to whatever it had.
+func queueDirDiagnostic(home string) string {
+	if home == "" {
+		return ""
+	}
+	dir := filepath.Join(home, ".acpx", "queues")
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "acpx queue-dir diagnostic (issue #815):\n")
+	fmt.Fprintf(&buf, "  worker uid=%d gid=%d\n", os.Getuid(), os.Getgid())
+	fmt.Fprintf(&buf, "  HOME=%s\n", home)
+	fmt.Fprintf(&buf, "  queue dir=%s\n", dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		fmt.Fprintf(&buf, "  MkdirAll %q 0700: %v (acpx would fail here too)\n", dir, err)
+		return buf.String()
+	}
+	// Stat AFTER MkdirAll so we see whatever mount/permission the directory
+	// ended up with — the ownership line is what makes a root-owned mount
+	// legible next to the "worker uid=1000" line above (issue #814).
+	if info, err := os.Stat(dir); err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			fmt.Fprintf(&buf, "  owner uid=%d gid=%d mode=%v\n", st.Uid, st.Gid, info.Mode().Perm())
+		} else {
+			fmt.Fprintf(&buf, "  mode=%v\n", info.Mode().Perm())
+		}
+	} else {
+		fmt.Fprintf(&buf, "  stat after MkdirAll: %v\n", err)
+	}
+	// The load-bearing check: Chmod on the directory is what acpx does on
+	// every start (mkdir(0o700) + chmod(0o700)); an EPERM here is what
+	// silently killed every run in the outage. Chmodding a probe file we
+	// created would ALWAYS succeed, because file owners get chmod for
+	// free — that was the false-negative the maintainer flagged in review.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		fmt.Fprintf(&buf, "  chmod %q to 0700: %v (the acpx queue owner's first syscall would fail with the same EPERM)\n", dir, err)
+		return buf.String()
+	}
+	fmt.Fprintf(&buf, "  chmod %q to 0700: ok (the acpx queue owner's first syscall would succeed)\n", dir)
+	return buf.String()
+}
+
+// startupDiagnosticHeader marks the section appendStartupDiagnostic writes
+// so an operator scanning the stderr tail can spot it, and so a second run
+// that also fails does not double the diagnostic in the same file (only the
+// first append actually happens, subsequent appends are no-ops).
+const startupDiagnosticHeader = "--- agentloop startup diagnostic ---"
+
+// QueueDirPreflightErrorKind is the error.data.errorKind tag ParseResult
+// observes on output.json when the pre-run queue-dir preflight (see
+// queueDirPreflight) fails. Distinct from workerPreflight's own
+// worker_preflight_failed so the per-run Web UI (#602) can render "queue
+// dir permission" separate from "worker environment broken", and so a
+// leader-side dashboard can key metrics off the specific class.
+const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
+
+// writeStartupPreflightFailure stages the queue-dir preflight cause into
+// spec.OutputPath (as the JSON-RPC error line ParseResult expects) and
+// spec.StderrPath (as plain text for internal/loop.stderrTail), mirroring
+// runissue.go's writePreflightFailure. The two together are what let the
+// leader's escalation comment name the syscall and directory instead of the
+// generic "the agent run did not produce a parseable result" fallback.
+// Missing paths are a no-op; a write failure is returned so the caller can
+// log it (the outer preflight error still propagates).
+func writeStartupPreflightFailure(outputPath, stderrPath string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	msg := cause.Error()
+	if outputPath != "" {
+		rec := map[string]any{
+			"jsonrpc": "2.0",
+			"error": map[string]any{
+				"message": msg,
+				"data": map[string]any{
+					"errorKind": QueueDirPreflightErrorKind,
+				},
+			},
+		}
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(outputPath, append(line, '\n'), 0o644); err != nil {
+			return err
+		}
+	}
+	if stderrPath != "" {
+		if err := os.MkdirAll(filepath.Dir(stderrPath), 0o755); err != nil {
+			return err
+		}
+		_ = os.WriteFile(stderrPath, []byte(msg+"\n"), 0o644)
+	}
+	return nil
+}
+
+// appendStartupDiagnostic appends the queue-dir diagnostic to the run's
+// stderr file so internal/loop.stderrTail folds it into the escalation
+// comment automatically. A missing or unwritable stderr path is not fatal —
+// the run is already failing; a diagnostic that we cannot persist is logged
+// and dropped by the caller.
+func appendStartupDiagnostic(stderrPath, diag string) error {
+	if stderrPath == "" || diag == "" {
+		return nil
+	}
+	// Read-then-append so we do not repeat the diagnostic if Run is retried
+	// against the same stderr file inside one Kubernetes worker Pod.
+	if existing, err := os.ReadFile(stderrPath); err == nil {
+		if bytes.Contains(existing, []byte(startupDiagnosticHeader)) {
+			return nil
+		}
+	}
+	f, err := os.OpenFile(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := fmt.Fprintf(f, "\n%s\n%s", startupDiagnosticHeader, diag); err != nil {
+		return err
+	}
+	return nil
 }

@@ -3558,6 +3558,11 @@ func stderrTail(runDir string) string {
 // stderrTailText reads runDir/StderrFile and returns its trailing
 // stderrTailMax bytes as plain text, plus whether the file was truncated to
 // get there. Returns "" when the file is absent, unreadable or empty.
+//
+// acpx's cosmetic session banner (see acpxSessionBannerRE) is stripped before
+// the tail is returned: it prints on every prompt, successful or not, and
+// misled two operators into a wrong failure class (issue #815). The stderr
+// tail must show diagnostic output, not chatter that appears on healthy runs.
 func stderrTailText(runDir string) (string, bool) {
 	data, err := os.ReadFile(filepath.Join(runDir, agent.StderrFile))
 	if err != nil {
@@ -3573,7 +3578,25 @@ func stderrTailText(runDir string) (string, bool) {
 			data = data[i+1:]
 		}
 	}
-	return strings.TrimRight(string(data), "\n"), truncated
+	return strings.TrimRight(stripAcpxSessionBanner(string(data)), "\n"), truncated
+}
+
+// acpxSessionBannerRE matches the cosmetic session banner acpx prints to
+// stderr before every prompt, whose trailing "·"-separated field is the
+// SessionConnectionStatus — one of "connected", "agent needs reconnect", or
+// (in the pending upstream rename, see agent.authErrorRE) "agent starting".
+// It is a *status* line, printed on 100% of runs including the ones that
+// succeed, and it has now caused two production misdiagnoses (issues #801
+// and #815). It is never diagnostic and must never appear as a failure
+// reason in an escalation comment.
+var acpxSessionBannerRE = regexp.MustCompile(
+	`(?m)^\s*\[acpx\][^\n]*·\s*(agent needs reconnect|agent starting|connected)\s*$\n?`)
+
+// stripAcpxSessionBanner removes every acpx session-banner line from s so the
+// stderr tail we quote to a supervisor cannot present a healthy-run banner as
+// evidence of a failure. Other stderr content is preserved verbatim.
+func stripAcpxSessionBanner(s string) string {
+	return acpxSessionBannerRE.ReplaceAllString(s, "")
 }
 
 // authFailure reports whether a failed run hit a Claude re-auth condition, and
