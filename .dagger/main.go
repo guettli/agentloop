@@ -48,8 +48,46 @@ func (m *Agentloop) base(source *dagger.Directory) *dagger.Container {
 		WithMountedCache("/root/.cache/golangci-lint", dag.CacheVolume("agentloop-golangci")).
 		WithMountedCache("/root/.local/share/pnpm/store", dag.CacheVolume("agentloop-pnpm")).
 		WithMountedDirectory("/workspace", source).
-		WithWorkdir("/workspace")
+		WithWorkdir("/workspace").
+		WithExec([]string{"sh", "-c", goModDownloadWithRetry})
 }
+
+// goModDownloadWithRetry warms the module cache before any check runs, retrying
+// a failed download instead of failing the build with it.
+//
+// proxy.golang.org intermittently drops HTTP/2 streams mid-download:
+//
+//	github.com/containrrr/shoutrrr@v0.8.0: read "https://proxy.golang.org/.../v0.8.0.zip":
+//	stream error: stream ID 67; INTERNAL_ERROR; received from peer
+//
+// Nothing is wrong with the code or the module — the next attempt succeeds —
+// but every check downloads modules implicitly (go vet / build / test / lint
+// all do), so a single dropped stream failed the whole pipeline. It has now
+// filed four issues on its own (#742, #827, #828 and their predecessors), each
+// costing an agent run to triage and close as a flake. A retry is the honest
+// response to a flaky peer.
+//
+// Doing it here rather than in each check means one warmed download serves the
+// whole fan-out: the checks share this container, so Dagger runs it once, and
+// the go-mod CacheVolume keeps it a no-op on subsequent runs.
+//
+// Backoff is linear (5s, 10s, 15s, 20s) — this is a transient network fault,
+// not a rate limit, so there is nothing to be gentle about; we just need the
+// stream not to break twice in a row.
+const goModDownloadWithRetry = `
+set -eu
+for attempt in 1 2 3 4 5; do
+  if go mod download; then
+    exit 0
+  fi
+  if [ "$attempt" -eq 5 ]; then
+    echo "go mod download failed after 5 attempts" >&2
+    exit 1
+  fi
+  echo "go mod download attempt $attempt failed (module proxy flake?); retrying in $((attempt * 5))s" >&2
+  sleep $((attempt * 5))
+done
+`
 
 // golangciLint returns the pinned golangci-lint binary as a Dagger File.
 //
