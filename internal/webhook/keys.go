@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/guettli/agentloop/internal/forgemirror"
 )
@@ -35,30 +36,119 @@ func ResourceKeys(ev Event, body []byte, resolve PRResolver) []forgemirror.Resou
 	}
 }
 
-// SenderLogin returns the account that authored the delivery — GitHub/Gitea's
-// sender.login or GitLab's user.username. An empty string is returned when the
-// payload does not name the sender, the event is irrelevant, the body is
-// empty, or the body cannot be parsed. Callers use it to detect deliveries the
-// loop itself triggered (issue #630) and skip a redundant reconcile-refetch of
-// state the write-through path already applied to the mirror.
-func SenderLogin(ev Event, body []byte) string {
+// IssueSnapshot is the subset of an issues-webhook payload the daemon compares
+// against the mirror row to decide whether a delivery tells the loop anything
+// new (issue #810). Number is always >0 when ok; the other fields carry the
+// state as the forge saw it at delivery time. Labels are returned in payload
+// order — the caller compares them as a set.
+type IssueSnapshot struct {
+	Number    int
+	Labels    []string
+	State     string // "open" | "closed"
+	Title     string
+	Body      string
+	UpdatedAt time.Time
+}
+
+// IssueSnapshotFromWebhook extracts the issues-webhook payload's view of the
+// issue for state-based self-echo suppression (#810). It returns ok=true only
+// when the payload carries enough to compare against the mirror row (number
+// plus state) — providers/actions that omit those fields fall through to
+// ok=false so the caller marks dirty rather than guesses. The PR sub-form of
+// GitHub's "issues" event (issue.pull_request present) is dropped: PRs are not
+// mirrored as issues.
+func IssueSnapshotFromWebhook(ev Event, body []byte) (IssueSnapshot, bool) {
 	if !ev.Relevant || len(body) == 0 {
-		return ""
+		return IssueSnapshot{}, false
 	}
 	switch ev.Provider {
 	case GitLab:
+		if ev.Name != "issue" {
+			return IssueSnapshot{}, false
+		}
 		var e gitlabEnvelope
 		if err := json.Unmarshal(body, &e); err != nil {
-			return ""
+			return IssueSnapshot{}, false
 		}
-		return e.User.Username
+		if e.ObjectAttributes == nil || e.ObjectAttributes.IID <= 0 {
+			return IssueSnapshot{}, false
+		}
+		state := gitlabIssueState(e.ObjectAttributes.State)
+		if state == "" {
+			return IssueSnapshot{}, false
+		}
+		labels := make([]string, 0, len(e.Labels))
+		for _, l := range e.Labels {
+			if l.Title != "" {
+				labels = append(labels, l.Title)
+			}
+		}
+		return IssueSnapshot{
+			Number:    e.ObjectAttributes.IID,
+			Labels:    labels,
+			State:     state,
+			Title:     e.ObjectAttributes.Title,
+			Body:      e.ObjectAttributes.Description,
+			UpdatedAt: parseWebhookTime(e.ObjectAttributes.UpdatedAt),
+		}, true
 	default: // GitHub and Gitea/Forgejo share envelope shapes
+		if ev.Name != "issues" {
+			return IssueSnapshot{}, false
+		}
 		var e githubEnvelope
 		if err := json.Unmarshal(body, &e); err != nil {
-			return ""
+			return IssueSnapshot{}, false
 		}
-		return e.Sender.Login
+		if e.Issue == nil || e.Issue.Number <= 0 || e.Issue.PullRequest != nil {
+			return IssueSnapshot{}, false
+		}
+		if e.Issue.State == "" {
+			return IssueSnapshot{}, false
+		}
+		labels := make([]string, 0, len(e.Issue.Labels))
+		for _, l := range e.Issue.Labels {
+			if l.Name != "" {
+				labels = append(labels, l.Name)
+			}
+		}
+		return IssueSnapshot{
+			Number:    e.Issue.Number,
+			Labels:    labels,
+			State:     e.Issue.State,
+			Title:     e.Issue.Title,
+			Body:      e.Issue.Body,
+			UpdatedAt: parseWebhookTime(e.Issue.UpdatedAt),
+		}, true
 	}
+}
+
+// gitlabIssueState translates GitLab's issue state names ("opened" / "closed")
+// into the mirror's canonical two ("open" / "closed"). Anything else yields
+// "" so IssueSnapshotFromWebhook returns ok=false and the caller marks dirty.
+func gitlabIssueState(s string) string {
+	switch s {
+	case "opened":
+		return "open"
+	case "closed":
+		return "closed"
+	default:
+		return ""
+	}
+}
+
+// parseWebhookTime parses a webhook-supplied RFC3339 timestamp, returning the
+// zero Time on any failure. The zero Time is a sentinel the caller treats as
+// "no ordering information", so a payload with an unparseable/absent
+// updated_at never masks a real change.
+func parseWebhookTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // prRef is the small shape GitHub/Gitea use to carry a PR cross-reference on
@@ -75,15 +165,12 @@ type githubEnvelope struct {
 	// "labeled" / "closed". IssueOpenedNumber reads this to recognise a
 	// freshly-created issue (#539).
 	Action string `json:"action"`
-	// Sender is the account that triggered the delivery. SenderLogin reads
-	// this to let the daemon skip a reconcile-refetch for a change the loop
-	// itself just made (issue #630).
-	Sender struct {
-		Login string `json:"login"`
-	} `json:"sender"`
-	Issue *struct {
+	Issue  *struct {
 		Number      int       `json:"number"`
 		Title       string    `json:"title"`
+		Body        string    `json:"body"`
+		State       string    `json:"state"`
+		UpdatedAt   string    `json:"updated_at"`
 		PullRequest *struct{} `json:"pull_request"` // present iff the issue is a PR
 		Labels      []struct {
 			Name string `json:"name"`
@@ -172,6 +259,9 @@ type gitlabEnvelope struct {
 	ObjectAttributes *struct {
 		IID          int    `json:"iid"`
 		Title        string `json:"title"`
+		Description  string `json:"description"`
+		State        string `json:"state"`      // "opened" | "closed"
+		UpdatedAt    string `json:"updated_at"` // GitLab uses a non-Z ISO 8601 form; parseWebhookTime tolerates its absence
 		SHA          string `json:"sha"`
 		Ref          string `json:"ref"`
 		NoteableType string `json:"noteable_type"` // "Issue" | "MergeRequest" for notes
@@ -189,12 +279,6 @@ type gitlabEnvelope struct {
 	Labels []struct {
 		Title string `json:"title"`
 	} `json:"labels"`
-	// User is the actor GitLab reports for the delivery. SenderLogin reads
-	// it to give daemon markDirty the same "authored by the bot itself"
-	// signal GitHub/Gitea carry in sender.login (issue #630).
-	User struct {
-		Username string `json:"username"`
-	} `json:"user"`
 }
 
 func gitlabKeys(name string, body []byte, resolve PRResolver) []forgemirror.ResourceKey {

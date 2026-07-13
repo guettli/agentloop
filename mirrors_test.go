@@ -9,7 +9,6 @@ import (
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/forgemirror"
-	"github.com/guettli/agentloop/internal/tracker"
 	"github.com/guettli/agentloop/internal/webhook"
 )
 
@@ -52,14 +51,13 @@ func TestWebhookStatusForUnknownLoop(t *testing.T) {
 	}
 }
 
-// TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues covers the #630 fix:
-// an "issues" delivery whose sender matches the loop's PAT identity (the
-// authLogin the daemon resolved once via Tracker.AuthenticatedLogin) must not
-// mark the issue dirty — the write-through path already applied the mutation
-// in the mirror. Everyone else's delivery, and every non-issues event, still
-// enqueues a reconcile.
-func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
-	newRegistryWithMirror := func(t *testing.T, authLogin string) (*mirrorRegistry, *forgemirror.Mirror) {
+// TestMarkDirtyFromWebhookSuppressesSelfEchoByState covers issue #810: an
+// `issues` delivery is suppressed only when the payload's state matches the
+// mirror row's, regardless of who sent it. That preserves the #630 saving on
+// the loop's own write-through echoes while letting an operator running
+// `gh issue edit` with the bot's own PAT still reach the mirror.
+func TestMarkDirtyFromWebhookSuppressesSelfEchoByState(t *testing.T) {
+	newRegistryWithMirror := func(t *testing.T) (*mirrorRegistry, *forgemirror.Mirror) {
 		t.Helper()
 		r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
 		m, err := forgemirror.Open(filepath.Join(t.TempDir(), "forge.db"))
@@ -67,106 +65,124 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 			t.Fatalf("Open mirror: %v", err)
 		}
 		t.Cleanup(func() { _ = m.Close() })
-		r.loops["demo"] = &loopMirror{mirror: m, authLogin: authLogin}
+		r.loops["demo"] = &loopMirror{mirror: m}
 		return r, m
+	}
+	seedIssue := func(t *testing.T, m *forgemirror.Mirror, row forgemirror.IssueRow) {
+		t.Helper()
+		if _, err := m.UpsertIssue(row); err != nil {
+			t.Fatalf("UpsertIssue: %v", err)
+		}
 	}
 	issueEv := webhook.Event{Provider: webhook.GitHub, Name: "issues", Relevant: true}
 	commentEv := webhook.Event{Provider: webhook.GitHub, Name: "issue_comment", Relevant: true}
+	updatedAt := time.Date(2026, 7, 13, 9, 18, 24, 0, time.UTC)
+	updated := updatedAt.Format(time.RFC3339)
 
-	t.Run("bot's own issues event is skipped", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"labeled","issue":{"number":42},"sender":{"login":"guettlibot"}}`)
+	t.Run("payload matches mirror row: bot's echo dropped (#630)", func(t *testing.T) {
+		// The loop's write-through has already applied labels; the delivery
+		// carries the same state. Skip — no dirty mark, no tick.
+		r, m := newRegistryWithMirror(t)
+		seedIssue(t, m, forgemirror.IssueRow{
+			Number: 42, State: "open", Title: "t", Body: "b",
+			Labels: []string{"loop/code", "automerge"}, UpdatedAt: updatedAt,
+		})
+		body := []byte(`{"action":"labeled","issue":{"number":42,"title":"t","body":"b","state":"open","updated_at":"` + updated + `","labels":[{"name":"loop/code"},{"name":"automerge"}]},"sender":{"login":"guettlibot"}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
 		dirty, err := m.IsDirty(forgemirror.IssueKey(42))
 		if err != nil {
 			t.Fatalf("IsDirty: %v", err)
 		}
 		if dirty {
-			t.Fatalf("self-authored issues event still marked issue dirty; suppression missed")
+			t.Fatalf("delivery matching the mirror row still marked dirty; #630 saving lost")
 		}
 	})
 
-	t.Run("bot's own issues opened event still marks dirty (#663)", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"opened","issue":{"number":142},"sender":{"login":"guettlibot"}}`)
+	t.Run("bot sender but labels differ: mark dirty (#810 regression test)", func(t *testing.T) {
+		// The bot's PAT removed NeedSupervisor externally (`gh issue edit ...
+		// --remove-label`). The delivery reports the new label set. The old
+		// sender==bot check silently dropped this; the state-based check
+		// must not.
+		r, m := newRegistryWithMirror(t)
+		seedIssue(t, m, forgemirror.IssueRow{
+			Number: 807, State: "open",
+			Labels:    []string{"NeedSupervisor", "loop/code", "automerge"},
+			UpdatedAt: updatedAt.Add(-time.Minute),
+		})
+		body := []byte(`{"action":"unlabeled","issue":{"number":807,"state":"open","updated_at":"` + updated + `","labels":[{"name":"loop/code"},{"name":"automerge"}]},"sender":{"login":"guettlibot"}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
-		dirty, err := m.IsDirty(forgemirror.IssueKey(142))
+		dirty, err := m.IsDirty(forgemirror.IssueKey(807))
 		if err != nil {
 			t.Fatalf("IsDirty: %v", err)
 		}
 		if !dirty {
-			t.Fatalf("self-authored opened event was suppressed; a fresh issue has no mirror row and stays invisible to the sweep (#663)")
+			t.Fatalf("real state change under the bot's PAT was dropped; regressed #810")
 		}
 	})
 
-	t.Run("bot's own issues reopened event is still suppressed", func(t *testing.T) {
-		// A reopened issue already has a mirror row from its original open, so
-		// the #630 suppression still applies — only the fresh "opened" is exempt.
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"reopened","issue":{"number":143},"sender":{"login":"guettlibot"}}`)
+	t.Run("human sender differing state: mark dirty (unchanged behaviour)", func(t *testing.T) {
+		r, m := newRegistryWithMirror(t)
+		seedIssue(t, m, forgemirror.IssueRow{
+			Number: 44, State: "open",
+			Labels:    []string{"loop/code"},
+			UpdatedAt: updatedAt.Add(-time.Minute),
+		})
+		body := []byte(`{"action":"labeled","issue":{"number":44,"state":"open","updated_at":"` + updated + `","labels":[{"name":"loop/code"},{"name":"bug"}]},"sender":{"login":"human-user"}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
-		dirty, _ := m.IsDirty(forgemirror.IssueKey(143))
-		if dirty {
-			t.Fatalf("reopened event should stay suppressed for the bot's own PAT; got dirty")
-		}
-	})
-
-	t.Run("bot's own GitLab issue open event still marks dirty (#663)", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		glEv := webhook.Event{Provider: webhook.GitLab, Name: "issue", Relevant: true}
-		body := []byte(`{"object_attributes":{"iid":144,"action":"open"},"user":{"username":"guettlibot"}}`)
-		r.MarkDirtyFromWebhook("demo", glEv, body)
-		dirty, _ := m.IsDirty(forgemirror.IssueKey(144))
+		dirty, _ := m.IsDirty(forgemirror.IssueKey(44))
 		if !dirty {
-			t.Fatalf("self-authored GitLab issue/open was suppressed; a fresh issue stays invisible to the sweep (#663)")
+			t.Fatalf("external state change was not marked dirty")
 		}
 	})
 
-	t.Run("bot's own event with different-cased login is skipped", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"labeled","issue":{"number":43},"sender":{"login":"GuettliBot"}}`)
+	t.Run("no mirror row: mark dirty (opened / never-seen, #663)", func(t *testing.T) {
+		// A brand-new issue has no mirror row, so there is nothing to
+		// suppress against. The delivery must reach the reconciler even if
+		// the bot itself opened it.
+		r, m := newRegistryWithMirror(t)
+		body := []byte(`{"action":"opened","issue":{"number":142,"state":"open","updated_at":"` + updated + `"},"sender":{"login":"guettlibot"}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
-		dirty, _ := m.IsDirty(forgemirror.IssueKey(43))
-		if dirty {
-			t.Fatalf("case-only difference was not treated as self-authored")
-		}
-	})
-
-	t.Run("someone else's issues event still marks dirty", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"labeled","issue":{"number":44},"sender":{"login":"human-user"}}`)
-		r.MarkDirtyFromWebhook("demo", issueEv, body)
-		dirty, err := m.IsDirty(forgemirror.IssueKey(44))
-		if err != nil {
-			t.Fatalf("IsDirty: %v", err)
-		}
+		dirty, _ := m.IsDirty(forgemirror.IssueKey(142))
 		if !dirty {
-			t.Fatalf("external issues event was not marked dirty")
+			t.Fatalf("fresh issue with no mirror row was suppressed; regressed #663")
 		}
 	})
 
-	t.Run("event without sender falls through to normal reconcile", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
-		body := []byte(`{"action":"labeled","issue":{"number":45}}`)
+	t.Run("stale payload older than the row: dropped", func(t *testing.T) {
+		// An out-of-order or duplicate delivery for state the mirror has
+		// already moved past must not trigger a refetch.
+		r, m := newRegistryWithMirror(t)
+		seedIssue(t, m, forgemirror.IssueRow{
+			Number: 45, State: "open",
+			Labels:    []string{"loop/code", "loop/plan-in-process"},
+			UpdatedAt: updatedAt,
+		})
+		older := updatedAt.Add(-time.Minute).Format(time.RFC3339)
+		body := []byte(`{"action":"labeled","issue":{"number":45,"state":"open","updated_at":"` + older + `","labels":[{"name":"loop/plan"}]}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
 		dirty, _ := m.IsDirty(forgemirror.IssueKey(45))
-		if !dirty {
-			t.Fatalf("sender-less event must fall through to MarkDirty; got clean")
+		if dirty {
+			t.Fatalf("stale delivery still marked dirty; a late duplicate must not resurrect old state")
 		}
 	})
 
-	t.Run("unresolved auth login disables the suppression", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "")
-		body := []byte(`{"action":"labeled","issue":{"number":46},"sender":{"login":"guettlibot"}}`)
+	t.Run("payload without a usable snapshot falls back to mark dirty", func(t *testing.T) {
+		// Payload without a state field cannot be compared: fall through to
+		// today's mark-dirty behaviour rather than guess.
+		r, m := newRegistryWithMirror(t)
+		seedIssue(t, m, forgemirror.IssueRow{Number: 46, State: "open", Labels: []string{"loop/code"}})
+		body := []byte(`{"action":"labeled","issue":{"number":46,"labels":[{"name":"loop/code"}]}}`)
 		r.MarkDirtyFromWebhook("demo", issueEv, body)
 		dirty, _ := m.IsDirty(forgemirror.IssueKey(46))
 		if !dirty {
-			t.Fatalf("unresolved authLogin should mean no suppression; got clean")
+			t.Fatalf("snapshot-less payload should fall back to MarkDirty; got clean")
 		}
 	})
 
 	t.Run("comment event by the bot still marks the comments key dirty", func(t *testing.T) {
-		r, m := newRegistryWithMirror(t, "guettlibot")
+		// The state-based suppression is scoped to `issues` events. Every
+		// other event type still marks its key dirty.
+		r, m := newRegistryWithMirror(t)
 		body := []byte(`{"issue":{"number":47},"sender":{"login":"guettlibot"}}`)
 		r.MarkDirtyFromWebhook("demo", commentEv, body)
 		if dirty, _ := m.IsDirty(forgemirror.CommentsKey("issue", 47)); !dirty {
@@ -179,49 +195,6 @@ func TestMarkDirtyFromWebhookSuppressesSelfAuthoredIssues(t *testing.T) {
 		// no panic, no side effect: mirror lookup returns nil.
 		r.MarkDirtyFromWebhook("unknown", issueEv, []byte(`{"issue":{"number":1}}`))
 	})
-}
-
-// TestResolveAuthLoginOnceStoresLogin verifies the async fetch path: on the
-// first trackerFor call the registry calls Tracker.AuthenticatedLogin and
-// caches the returned login on the loopMirror so subsequent webhook deliveries
-// can compare against it.
-func TestResolveAuthLoginOnceStoresLogin(t *testing.T) {
-	r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
-	done := make(chan struct{})
-	tr := &fakeAuthTracker{login: "guettlibot", done: done}
-	lm := &loopMirror{tr: tr}
-	r.loops["demo"] = lm
-	r.resolveAuthLoginOnce(lm, "demo")
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("AuthenticatedLogin was never called")
-	}
-	// Give the goroutine a moment to store the result under r.mu after
-	// signalling done — the fetcher writes after closing done, so a tiny
-	// deadline-bounded poll is safer than an unbounded sleep.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if got := r.authenticatedLoginFor("demo"); got == "guettlibot" {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("authenticatedLoginFor(demo) = %q, want guettlibot", r.authenticatedLoginFor("demo"))
-}
-
-// fakeAuthTracker is a minimal Tracker that only implements AuthenticatedLogin
-// (the fields resolveAuthLoginOnce touches). Every other Tracker method
-// panics — none are called in the tests that use it.
-type fakeAuthTracker struct {
-	tracker.Tracker // panics on any unimplemented call — none of the tests reach one
-	login           string
-	done            chan struct{}
-}
-
-func (f *fakeAuthTracker) AuthenticatedLogin(context.Context) (string, error) {
-	defer close(f.done)
-	return f.login, nil
 }
 
 // When the daemon secret / base URL are unset, installWebhookOnce records the
