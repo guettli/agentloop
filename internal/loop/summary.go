@@ -40,15 +40,27 @@ const summaryDelimiter = "\n\n---\n---\n"
 //   - internal/loop/timeline_collect.go uses EndTime and Success to render the
 //     collapsed agentloop:timeline block.
 //   - internal/webui/data.go uses EndTime, InputTokens and OutputTokens to
-//     drive the per-loop token-spent overview.
+//     drive the per-loop token-spent overview, plus the cache-read /
+//     cache-write / total breakdown that acpx 0.12 started reporting
+//     (issue #809) — the cache-read counter in particular is the number
+//     that explains why a long session was cheap, so it earns per-loop
+//     aggregation.
 //
-// Keep the JSON layout backwards-compatible: existing sidecars on disk decode
-// into this struct without re-writing.
+// Keep the JSON layout backwards-compatible: every new field is `omitempty`
+// so an old sidecar decodes with the new fields as zero, and a freshly
+// written sidecar without any cache activity does not carry a wall of
+// meaningless zero keys.
 type runStats struct {
-	EndTime      time.Time `json:"endTime"`
-	InputTokens  int       `json:"inputTokens"`
-	OutputTokens int       `json:"outputTokens"`
-	Success      bool      `json:"success"`
+	EndTime           time.Time `json:"endTime"`
+	InputTokens       int       `json:"inputTokens"`
+	OutputTokens      int       `json:"outputTokens"`
+	CachedReadTokens  int       `json:"cachedReadTokens,omitempty"`
+	CachedWriteTokens int       `json:"cachedWriteTokens,omitempty"`
+	TotalTokens       int       `json:"totalTokens,omitempty"`
+	ContextUsed       int       `json:"contextUsed,omitempty"`
+	ContextSize       int       `json:"contextSize,omitempty"`
+	CostUSD           float64   `json:"costUSD,omitempty"`
+	Success           bool      `json:"success"`
 }
 
 // writeRunStats persists the per-run sidecar at runDir/run-stats.json. Errors
@@ -56,10 +68,16 @@ type runStats struct {
 // outcome.
 func writeRunStats(runDir string, res agent.Result, success bool, now time.Time) {
 	stats := runStats{
-		EndTime:      now.UTC(),
-		InputTokens:  res.InputTokens,
-		OutputTokens: res.OutputTokens,
-		Success:      success,
+		EndTime:           now.UTC(),
+		InputTokens:       res.InputTokens,
+		OutputTokens:      res.OutputTokens,
+		CachedReadTokens:  res.CachedReadTokens,
+		CachedWriteTokens: res.CachedWriteTokens,
+		TotalTokens:       res.TotalTokens,
+		ContextUsed:       res.ContextUsed,
+		ContextSize:       res.ContextSize,
+		CostUSD:           res.CostUSD,
+		Success:           success,
 	}
 	path := filepath.Join(runDir, "run-stats.json")
 	if data, err := json.Marshal(stats); err == nil {
