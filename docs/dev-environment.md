@@ -96,7 +96,7 @@ The repo needs two things:
        "ghcr.io/devcontainers/features/node:1": {},
        "ghcr.io/devcontainers/features/go:1": {},
        "ghcr.io/guettli/agentloop/agentloop:0": {
-         "acpxVersion": "0.10.0",
+         "acpxVersion": "0.12.0",
          "installPreCommit": true
        }
      }
