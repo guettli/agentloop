@@ -16,6 +16,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.27.0"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/otlpauth"
 )
 
 // otlpShutdownTimeout bounds the final log flush, for the same reason the trace
@@ -44,7 +45,16 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 		return nil, noop, nil
 	}
 
-	exp, err := otlploghttp.New(ctx)
+	var expOpts []otlploghttp.Option
+	client, err := otlpauth.HTTPClient()
+	if err != nil {
+		return nil, noop, fmt.Errorf("logging: build OTLP auth client: %w", err)
+	}
+	if client != nil {
+		expOpts = append(expOpts, otlploghttp.WithHTTPClient(client))
+	}
+
+	exp, err := otlploghttp.New(ctx, expOpts...)
 	if err != nil {
 		return nil, noop, fmt.Errorf("logging: build OTLP log exporter: %w", err)
 	}
