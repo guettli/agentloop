@@ -83,6 +83,19 @@ type tickStats struct {
 	// open issues carrying CIFailureLabel).
 	ciWorkflowIssuesCreated int
 
+	// ciWorkflowRerunsTriggered counts first-attempt CI failures for which
+	// checkCIWorkflows re-ran the failed jobs this tick instead of filing
+	// an issue (issue #830). The rerun lets a transient failure pass
+	// silently on the next tick without burning an agent run.
+	ciWorkflowRerunsTriggered int
+
+	// ciWorkflowFlakesRecovered counts successful re-runs observed by
+	// checkCIWorkflows this tick (run_attempt >= 2, conclusion success):
+	// the previous attempt failed but the retry passed, so no issue is
+	// filed. Surfaced in the tick log so a workflow that keeps needing
+	// a re-run stays visible even though each instance is swallowed.
+	ciWorkflowFlakesRecovered int
+
 	// rateLimited counts agent runs that hit the Anthropic quota and
 	// parked the loop in cooldown instead of escalating to NeedSupervisor
 	// (see finishOne, rateLimitWait).
@@ -222,6 +235,8 @@ func (s *tickStats) log(loopName string) {
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
+		"ci_workflow_reruns_triggered", s.ciWorkflowRerunsTriggered,
+		"ci_workflow_flakes_recovered", s.ciWorkflowFlakesRecovered,
 		"rate_limited", s.rateLimited,
 		"auth_hold", s.authHold,
 		"waiting", s.waiting,
@@ -250,38 +265,40 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		inputs[k] = v
 	}
 	return metrics.Snapshot{
-		Started:                 s.started,
-		FinishedOK:              s.finishedOK,
-		FinishedFail:            s.finishedFail,
-		Orphans:                 s.orphans,
-		Hung:                    s.hung,
-		Quarantined:             s.quarantined,
-		AutoCleaned:             s.autoCleaned,
-		CIHeld:                  s.ciHeld,
-		CIPassed:                s.ciPassed,
-		CIFailed:                s.ciFailed,
-		CIRelaunched:            s.ciRelaunched,
-		CIPendingTimedOut:       s.ciPendingTimedOut,
-		CodePRClosed:            s.codePRClosed,
-		SupervisorNotified:      s.supervisorNotified,
-		IssueUpdated:            s.issueUpdated,
-		PRFeedbackRelaunched:    s.prFeedbackRelaunched,
-		CIWorkflowIssuesCreated: s.ciWorkflowIssuesCreated,
-		RateLimited:             s.rateLimited,
-		AuthHold:                s.authHold,
-		Waiting:                 s.waiting,
-		Skipped:                 s.skipped,
-		IdleAlerted:             s.idleAlerted,
-		StuckAlerted:            s.stuckAlerted,
-		Merged:                  s.merged,
-		MergeConflictFixes:      s.mergeConflictFixes,
-		WaitingForReview:        s.waitingForReview,
-		InfraRetried:            s.infraRetried,
-		InfraEscalated:          s.infraEscalated,
-		TimedOut:                s.timedOut,
-		CodePRsReaped:           s.codePRsReaped,
-		StackRetargeted:         s.stackRetargeted,
-		ForgeRateLimited:        s.forgeRateLimited,
-		Inputs:                  inputs,
+		Started:                   s.started,
+		FinishedOK:                s.finishedOK,
+		FinishedFail:              s.finishedFail,
+		Orphans:                   s.orphans,
+		Hung:                      s.hung,
+		Quarantined:               s.quarantined,
+		AutoCleaned:               s.autoCleaned,
+		CIHeld:                    s.ciHeld,
+		CIPassed:                  s.ciPassed,
+		CIFailed:                  s.ciFailed,
+		CIRelaunched:              s.ciRelaunched,
+		CIPendingTimedOut:         s.ciPendingTimedOut,
+		CodePRClosed:              s.codePRClosed,
+		SupervisorNotified:        s.supervisorNotified,
+		IssueUpdated:              s.issueUpdated,
+		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
+		CIWorkflowIssuesCreated:   s.ciWorkflowIssuesCreated,
+		CIWorkflowRerunsTriggered: s.ciWorkflowRerunsTriggered,
+		CIWorkflowFlakesRecovered: s.ciWorkflowFlakesRecovered,
+		RateLimited:               s.rateLimited,
+		AuthHold:                  s.authHold,
+		Waiting:                   s.waiting,
+		Skipped:                   s.skipped,
+		IdleAlerted:               s.idleAlerted,
+		StuckAlerted:              s.stuckAlerted,
+		Merged:                    s.merged,
+		MergeConflictFixes:        s.mergeConflictFixes,
+		WaitingForReview:          s.waitingForReview,
+		InfraRetried:              s.infraRetried,
+		InfraEscalated:            s.infraEscalated,
+		TimedOut:                  s.timedOut,
+		CodePRsReaped:             s.codePRsReaped,
+		StackRetargeted:           s.stackRetargeted,
+		ForgeRateLimited:          s.forgeRateLimited,
+		Inputs:                    inputs,
 	}
 }

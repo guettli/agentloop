@@ -530,6 +530,22 @@ func (c *CachedClient) stashWorkflowRuns(runs []WorkflowRun) {
 	c.workflowRunsMu.Unlock()
 }
 
+// RerunFailedJobs forwards to the underlying client and drops the
+// ListWorkflowRuns cache so the next poll sees the run's new attempt/status
+// (an in-memory hit would otherwise still report the pre-rerun failure and
+// checkCIWorkflows would keep retriggering the rerun on every tick until the
+// TTL expired).
+func (c *CachedClient) RerunFailedJobs(ctx context.Context, runID int64) error {
+	if err := c.under.RerunFailedJobs(ctx, runID); err != nil {
+		return err
+	}
+	c.workflowRunsMu.Lock()
+	c.workflowRunsHasSeen = false
+	c.workflowRuns = nil
+	c.workflowRunsMu.Unlock()
+	return nil
+}
+
 // ListIssueLabelEvents serves the issue's label timeline from the mirror unless
 // the issue changed since the timeline was last synced. A label add/remove
 // always bumps the issue's updated_at, so an unchanged updated_at means the

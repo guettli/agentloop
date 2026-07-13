@@ -159,6 +159,7 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 			Conclusion string `json:"conclusion"`
 			HTMLURL    string `json:"html_url"`
 			WorkflowID int64  `json:"workflow_id"`
+			RunAttempt int    `json:"run_attempt"`
 		} `json:"workflow_runs"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
@@ -176,6 +177,7 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 			RunID:        r.ID,
 			Conclusion:   r.Conclusion,
 			HTMLURL:      r.HTMLURL,
+			RunAttempt:   r.RunAttempt,
 		})
 	}
 	return out, false, resp.Header.Get("ETag"), nil

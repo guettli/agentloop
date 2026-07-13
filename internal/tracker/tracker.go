@@ -226,6 +226,13 @@ type Tracker interface {
 	// non-GitHub forges or when the repository has no workflows.
 	ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error)
 
+	// RerunFailedJobs re-runs the failed jobs of the given workflow run
+	// (the API equivalent of `gh run rerun <id> --failed`, so jobs that
+	// already succeeded are not restarted). Returns nil on non-GitHub
+	// forges. checkCIWorkflows uses it to see whether a failure is a
+	// flake before filing a tracking issue.
+	RerunFailedJobs(ctx context.Context, runID int64) error
+
 	// CreateIssue opens a new issue with the given title, body and labels.
 	// Returns the created issue (with its assigned Number and HTMLURL).
 	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
