@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -3510,9 +3511,18 @@ func truncateRunningCommand(s string) string {
 	return s
 }
 
-// stderrTail reads runDir/StderrFile and returns its tail formatted as a fenced
-// code block, suitable for appending to a failure note so a supervisor can
-// diagnose the crash from the issue alone instead of SSHing to read run files.
+// stderrTailMaxLines caps how many tail lines are rendered. HTML per-line
+// wrapping (<code>...</code><br>\n) amplifies output size, so bound the line
+// count to keep the failure comment well under the tracker's per-comment
+// length limit even when stderr consists of many very short lines.
+const stderrTailMaxLines = 500
+
+// stderrTail reads runDir/StderrFile and returns its tail formatted as an
+// HTML block that browsers wrap on long lines, suitable for appending to a
+// failure note so a supervisor can diagnose the crash from the issue alone
+// instead of SSHing to read run files. Avoids a fenced code block (rendered as
+// <pre>) because GitHub does not wrap those and long stderr lines force
+// horizontal scroll — see issue #788.
 // Returns "" when the file is absent, unreadable or empty so callers can append
 // the result unconditionally.
 func stderrTail(runDir string) string {
@@ -3520,17 +3530,29 @@ func stderrTail(runDir string) string {
 	if s == "" {
 		return ""
 	}
-	// Pick a fence longer than any backtick run in the body so a stderr line
-	// that happens to contain "```" cannot terminate the code block early.
-	fence := "```"
-	for strings.Contains(s, fence) {
-		fence += "`"
+	lines := strings.Split(s, "\n")
+	if len(lines) > stderrTailMaxLines {
+		lines = lines[len(lines)-stderrTailMaxLines:]
+		truncated = true
 	}
 	header := "agent stderr tail"
 	if truncated {
 		header = fmt.Sprintf("agent stderr tail (last %d bytes)", stderrTailMax)
 	}
-	return fmt.Sprintf("\n\n%s:\n%s\n%s\n%s", header, fence, s, fence)
+	var b strings.Builder
+	b.WriteString("\n\n<details><summary>")
+	b.WriteString(header)
+	b.WriteString("</summary>\n\n")
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteString("<br>\n")
+		}
+		b.WriteString("<code>")
+		b.WriteString(html.EscapeString(line))
+		b.WriteString("</code>")
+	}
+	b.WriteString("\n\n</details>")
+	return b.String()
 }
 
 // stderrTailText reads runDir/StderrFile and returns its trailing
