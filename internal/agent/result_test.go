@@ -527,6 +527,152 @@ func TestParseResultSuccessWithUsage(t *testing.T) {
 	}
 }
 
+// TestParseResultAcpx012Usage covers the acpx 0.12 shape: the terminal
+// result carries the full cache-read / cache-write / total breakdown, and
+// interleaved usage_update ticks carry the live context-window position
+// plus an occasional {cost:{amount,currency:USD}} object. Every new field
+// on Result must survive from a real-world stream shape (issue #809).
+func TestParseResultAcpx012Usage(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":"req-1","method":"session/prompt","params":{"sessionId":"s1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":10000,"size":1000000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":28162,"size":1000000,"cost":{"amount":0.144988,"currency":"USD"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":8,"outputTokens":1638,"cachedReadTokens":66925,"cachedWriteTokens":11086,"totalTokens":79657}}}
+`
+	r := ParseResult([]byte(stream))
+	if !r.Success {
+		t.Fatalf("Success = false, want true (%+v)", r)
+	}
+	if r.InputTokens != 8 || r.OutputTokens != 1638 {
+		t.Errorf("in/out = %d/%d, want 8/1638", r.InputTokens, r.OutputTokens)
+	}
+	if r.CachedReadTokens != 66925 {
+		t.Errorf("CachedReadTokens = %d, want 66925", r.CachedReadTokens)
+	}
+	if r.CachedWriteTokens != 11086 {
+		t.Errorf("CachedWriteTokens = %d, want 11086", r.CachedWriteTokens)
+	}
+	if r.TotalTokens != 79657 {
+		t.Errorf("TotalTokens = %d, want 79657", r.TotalTokens)
+	}
+	if r.ContextUsed != 28162 || r.ContextSize != 1000000 {
+		t.Errorf("context = %d/%d, want 28162/1000000", r.ContextUsed, r.ContextSize)
+	}
+	if r.CostUSD < 0.14498 || r.CostUSD > 0.14499 {
+		t.Errorf("CostUSD = %v, want ~0.144988", r.CostUSD)
+	}
+}
+
+// TestParseResultUsageUpdateOnly: a stream that reports the breakdown only
+// via a usage_update _meta.usage envelope and never emits a terminal result.
+// The tokens must still be captured, so loop.go's hollow-run heuristic (which
+// looks at InputTokens+OutputTokens on a Crashed result) no longer treats
+// this as a hollow run.
+func TestParseResultUsageUpdateOnly(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":50000,"size":200000,"_meta":{"usage":{"inputTokens":42,"outputTokens":17,"cachedReadTokens":10000,"cachedWriteTokens":500,"totalTokens":10559}}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Success {
+		t.Error("Success must be false when no terminal result was seen")
+	}
+	if !r.Crashed {
+		t.Error("Crashed must be true when the stream carried updates but no terminal result")
+	}
+	if r.InputTokens != 42 || r.OutputTokens != 17 {
+		t.Errorf("in/out = %d/%d, want 42/17", r.InputTokens, r.OutputTokens)
+	}
+	if r.CachedReadTokens != 10000 || r.CachedWriteTokens != 500 || r.TotalTokens != 10559 {
+		t.Errorf("breakdown = %d/%d/%d, want 10000/500/10559",
+			r.CachedReadTokens, r.CachedWriteTokens, r.TotalTokens)
+	}
+	if r.ContextUsed != 50000 || r.ContextSize != 200000 {
+		t.Errorf("context = %d/%d, want 50000/200000", r.ContextUsed, r.ContextSize)
+	}
+}
+
+// TestParseResultUsageUpdateSnakeCaseAliases confirms the snake_case aliases
+// acpx's runtime.js normalises are decoded — a future adapter may emit them
+// instead of the camelCase ones (issue #809).
+func TestParseResultUsageUpdateSnakeCaseAliases(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","_meta":{"usage":{"input_tokens":11,"output_tokens":22,"cache_read_input_tokens":33,"cache_creation_input_tokens":44,"total_tokens":110}}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.InputTokens != 11 || r.OutputTokens != 22 {
+		t.Errorf("in/out = %d/%d, want 11/22", r.InputTokens, r.OutputTokens)
+	}
+	if r.CachedReadTokens != 33 || r.CachedWriteTokens != 44 || r.TotalTokens != 110 {
+		t.Errorf("breakdown = %d/%d/%d, want 33/44/110",
+			r.CachedReadTokens, r.CachedWriteTokens, r.TotalTokens)
+	}
+}
+
+// TestParseResultTerminalWinsOverUsageUpdate pins the tie-break rule: a
+// running usage_update reports a partial breakdown, then the terminal
+// prompt result carries the authoritative one. Result must reflect the
+// terminal values — including a zero for a field the running tick had
+// populated, so that a hollow terminal (issue #590) never inherits stale
+// non-zero counts.
+func TestParseResultTerminalWinsOverUsageUpdate(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":9,"size":200000,"_meta":{"usage":{"inputTokens":9999,"outputTokens":8888,"cachedReadTokens":7777,"cachedWriteTokens":6666,"totalTokens":33330}}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"cachedReadTokens":30,"cachedWriteTokens":40,"totalTokens":100}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.InputTokens != 10 || r.OutputTokens != 20 {
+		t.Errorf("in/out = %d/%d, want 10/20", r.InputTokens, r.OutputTokens)
+	}
+	if r.CachedReadTokens != 30 || r.CachedWriteTokens != 40 || r.TotalTokens != 100 {
+		t.Errorf("terminal must overwrite usage_update: got %d/%d/%d, want 30/40/100",
+			r.CachedReadTokens, r.CachedWriteTokens, r.TotalTokens)
+	}
+	// Context position stays from the last usage_update — the terminal
+	// prompt result never carries used/size.
+	if r.ContextUsed != 9 || r.ContextSize != 200000 {
+		t.Errorf("context = %d/%d, want 9/200000", r.ContextUsed, r.ContextSize)
+	}
+}
+
+// TestParseResultNonUSDCostDropped verifies that a hypothetical non-USD cost
+// object is discarded rather than silently converted — a future currency
+// would need explicit handling before we started attributing spend.
+func TestParseResultNonUSDCostDropped(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":1,"size":2,"cost":{"amount":1.23,"currency":"EUR"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.CostUSD != 0 {
+		t.Errorf("CostUSD = %v, want 0 for non-USD currency", r.CostUSD)
+	}
+}
+
+// TestParseResultLegacy010ShapeStillParses confirms the acpx 0.10-shaped
+// stream (no usage_update, only inputTokens/outputTokens in the terminal
+// usage) still lands on the same InputTokens/OutputTokens and leaves every
+// new field at its zero value. This is the regression guard the issue #809
+// acceptance criteria calls out explicitly.
+func TestParseResultLegacy010ShapeStillParses(t *testing.T) {
+	r := ParseResult([]byte(successStream))
+	if !r.Success {
+		t.Fatalf("Success = false (%+v)", r)
+	}
+	if r.CachedReadTokens != 0 || r.CachedWriteTokens != 0 || r.TotalTokens != 0 {
+		t.Errorf("breakdown fields must be zero on 0.10 stream, got %d/%d/%d",
+			r.CachedReadTokens, r.CachedWriteTokens, r.TotalTokens)
+	}
+	if r.CostUSD != 0 {
+		t.Errorf("CostUSD = %v, want 0 on a 0.10 stream", r.CostUSD)
+	}
+	// The successStream fixture *does* carry a usage_update tick with
+	// used/size, which acpx 0.10 already emitted — so ContextUsed/Size are
+	// populated here even though we call the fixture "0.10-shaped". That is
+	// intentional and matches acpx's own runtime: the context position was
+	// always live; only the token breakdown is new in 0.12.
+	if r.ContextUsed == 0 || r.ContextSize == 0 {
+		t.Errorf("context position from usage_update must survive, got %d/%d",
+			r.ContextUsed, r.ContextSize)
+	}
+}
+
 func TestTransientError(t *testing.T) {
 	transient := []string{
 		"Internal error: API Error: Stream idle timeout - partial response received",

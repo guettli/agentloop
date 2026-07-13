@@ -121,6 +121,31 @@ func TestParseTranscriptIgnoresUnknownUpdates(t *testing.T) {
 	}
 }
 
+// TestParseTranscriptAcpx012Usage covers the acpx 0.12 shape: the terminal
+// result carries the full cache-read / cache-write / total breakdown, and
+// interleaved usage_update ticks carry the live context-window position
+// plus a USD cost on the last tick (issue #809). ParseTranscript must
+// expose every field alongside ParseResult so the run detail page can
+// render them without a second decode.
+func TestParseTranscriptAcpx012Usage(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":100,"size":1000000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":28162,"size":1000000,"cost":{"amount":0.144988,"currency":"USD"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":8,"outputTokens":1638,"cachedReadTokens":66925,"cachedWriteTokens":11086,"totalTokens":79657}}}
+`
+	got := ParseTranscript([]byte(stream))
+	if got.CachedReadTokens != 66925 || got.CachedWriteTokens != 11086 || got.TotalTokens != 79657 {
+		t.Errorf("breakdown = %d/%d/%d, want 66925/11086/79657",
+			got.CachedReadTokens, got.CachedWriteTokens, got.TotalTokens)
+	}
+	if got.ContextUsed != 28162 || got.ContextSize != 1000000 {
+		t.Errorf("context = %d/%d, want 28162/1000000", got.ContextUsed, got.ContextSize)
+	}
+	if got.CostUSD < 0.14498 || got.CostUSD > 0.14499 {
+		t.Errorf("CostUSD = %v, want ~0.144988", got.CostUSD)
+	}
+}
+
 // TestParseTranscriptGarbledLineSkipped: a non-JSON line in the middle of the
 // stream is skipped, not fatal — matches ParseResult's behaviour.
 func TestParseTranscriptGarbledLineSkipped(t *testing.T) {
