@@ -775,15 +775,21 @@ func toAPIRunResult(r *agent.Result) *apiv1.RunResult {
 		return nil
 	}
 	return &apiv1.RunResult{
-		Success:      r.Success,
-		StopReason:   r.StopReason,
-		ErrorMessage: r.ErrorMessage,
-		ErrorKind:    r.ErrorKind,
-		Text:         r.Text,
-		Route:        r.Route,
-		Crashed:      r.Crashed,
-		InputTokens:  int32(r.InputTokens),
-		OutputTokens: int32(r.OutputTokens),
+		Success:           r.Success,
+		StopReason:        r.StopReason,
+		ErrorMessage:      r.ErrorMessage,
+		ErrorKind:         r.ErrorKind,
+		Text:              r.Text,
+		Route:             r.Route,
+		Crashed:           r.Crashed,
+		InputTokens:       int32(r.InputTokens),
+		OutputTokens:      int32(r.OutputTokens),
+		CachedReadTokens:  int64(r.CachedReadTokens),
+		CachedWriteTokens: int64(r.CachedWriteTokens),
+		TotalTokens:       int64(r.TotalTokens),
+		ContextUsed:       int32(r.ContextUsed),
+		ContextSize:       int32(r.ContextSize),
+		CostUSD:           r.CostUSD,
 	}
 }
 
@@ -863,15 +869,21 @@ func toAPITranscript(t agent.Transcript) apiv1.Transcript {
 		})
 	}
 	return apiv1.Transcript{
-		Entries:      entries,
-		InputTokens:  int32(t.InputTokens),
-		OutputTokens: int32(t.OutputTokens),
-		StopReason:   t.StopReason,
-		ErrorMessage: t.ErrorMessage,
-		ErrorKind:    t.ErrorKind,
-		Success:      t.Success,
-		Truncated:    t.Truncated,
-		BytesRead:    int64(t.BytesRead),
+		Entries:           entries,
+		InputTokens:       int32(t.InputTokens),
+		OutputTokens:      int32(t.OutputTokens),
+		CachedReadTokens:  int64(t.CachedReadTokens),
+		CachedWriteTokens: int64(t.CachedWriteTokens),
+		TotalTokens:       int64(t.TotalTokens),
+		ContextUsed:       int32(t.ContextUsed),
+		ContextSize:       int32(t.ContextSize),
+		CostUSD:           t.CostUSD,
+		StopReason:        t.StopReason,
+		ErrorMessage:      t.ErrorMessage,
+		ErrorKind:         t.ErrorKind,
+		Success:           t.Success,
+		Truncated:         t.Truncated,
+		BytesRead:         int64(t.BytesRead),
 	}
 }
 
@@ -897,28 +909,32 @@ func toAPITokenStatsView(s TokenStatsView) apiv1.TokenStatsView {
 	rows := make([]apiv1.TokenIssueRow, 0, len(s.TopIssues))
 	for _, r := range s.TopIssues {
 		rows = append(rows, apiv1.TokenIssueRow{
-			Number:       int32(r.Number),
-			Title:        r.Title,
-			InputTokens:  r.InputTokens,
-			OutputTokens: r.OutputTokens,
-			RunCount:     int32(r.RunCount),
+			Number:           int32(r.Number),
+			Title:            r.Title,
+			InputTokens:      r.InputTokens,
+			OutputTokens:     r.OutputTokens,
+			CachedReadTokens: r.CachedReadTokens,
+			RunCount:         int32(r.RunCount),
 		})
 	}
 	tl := make([]apiv1.TokenDayBucket, 0, len(s.Timeline))
 	for _, b := range s.Timeline {
 		tl = append(tl, apiv1.TokenDayBucket{
-			Date:         b.Date,
-			InputTokens:  b.InputTokens,
-			OutputTokens: b.OutputTokens,
+			Date:             b.Date,
+			InputTokens:      b.InputTokens,
+			OutputTokens:     b.OutputTokens,
+			CachedReadTokens: b.CachedReadTokens,
 		})
 	}
 	return apiv1.TokenStatsView{
-		DaysWindow:  int32(s.DaysWindow),
-		TotalInput:  s.TotalInput,
-		TotalOutput: s.TotalOutput,
-		TotalRuns:   int32(s.TotalRuns),
-		TopIssues:   rows,
-		Timeline:    tl,
+		DaysWindow:       int32(s.DaysWindow),
+		TotalInput:       s.TotalInput,
+		TotalOutput:      s.TotalOutput,
+		TotalCachedRead:  s.TotalCachedRead,
+		TotalCachedWrite: s.TotalCachedWrite,
+		TotalRuns:        int32(s.TotalRuns),
+		TopIssues:        rows,
+		Timeline:         tl,
 	}
 }
 

@@ -1459,6 +1459,48 @@ export interface components {
             inputTokens: number;
             /** Format: int32 */
             outputTokens: number;
+            /**
+             * Format: int64
+             * @description Prompt-cache-read tokens acpx reported on the terminal prompt
+             *     result (acpx 0.12+, issue #809). Zero on older runs and on
+             *     adapters that do not surface the breakdown.
+             */
+            cachedReadTokens: number;
+            /**
+             * Format: int64
+             * @description Prompt-cache-write tokens acpx reported on the terminal prompt
+             *     result. See `cachedReadTokens`.
+             */
+            cachedWriteTokens: number;
+            /**
+             * Format: int64
+             * @description Sum acpx reported on the terminal prompt result (matches
+             *     input+output+cachedRead+cachedWrite on every stream observed so
+             *     far). Surfaced verbatim so a future breakdown field is still
+             *     counted.
+             */
+            totalTokens: number;
+            /**
+             * Format: int32
+             * @description Last `used` value from a session/update `usage_update` tick —
+             *     how many context-window tokens the session had consumed at the
+             *     end of the run. Zero when no `usage_update` was seen.
+             */
+            contextUsed: number;
+            /**
+             * Format: int32
+             * @description Last `size` value from a session/update `usage_update` tick —
+             *     the context-window capacity acpx reported for the session.
+             */
+            contextSize: number;
+            /**
+             * Format: double
+             * @description Last `cost.amount` value from a `usage_update` tick whose
+             *     currency was `USD`. Zero for streams that never carried a cost
+             *     payload (which is most of them; acpx only emits it on some
+             *     final ticks). Non-USD costs are dropped rather than converted.
+             */
+            costUSD: number;
         };
         /** @description One `run-XXXX/` directory as the UI sees it. */
         RunView: {
@@ -1583,6 +1625,38 @@ export interface components {
             inputTokens: number;
             /** Format: int32 */
             outputTokens: number;
+            /**
+             * Format: int64
+             * @description Prompt-cache-read tokens from the terminal prompt result
+             *     (acpx 0.12+, issue #809).
+             */
+            cachedReadTokens: number;
+            /**
+             * Format: int64
+             * @description Prompt-cache-write tokens from the terminal prompt result.
+             */
+            cachedWriteTokens: number;
+            /**
+             * Format: int64
+             * @description Total-token sum acpx reported on the terminal prompt result.
+             */
+            totalTokens: number;
+            /**
+             * Format: int32
+             * @description Last `used` value from a `usage_update` tick.
+             */
+            contextUsed: number;
+            /**
+             * Format: int32
+             * @description Last `size` value from a `usage_update` tick.
+             */
+            contextSize: number;
+            /**
+             * Format: double
+             * @description Last USD `cost.amount` from a `usage_update` tick. See
+             *     `RunResult.costUSD` for the semantics.
+             */
+            costUSD: number;
             stopReason: string;
             errorMessage: string;
             errorKind: string;
@@ -1903,6 +1977,23 @@ export interface components {
             /** Format: int64 */
             totalOutput: number;
             /**
+             * Format: int64
+             * @description Sum of prompt-cache-read tokens across every run in the window
+             *     (acpx 0.12+, issue #809). This is the number that explains why
+             *     a long-lived session is cheap — cache reads bill at ~10% of a
+             *     regular input token, so a large value here alongside a small
+             *     `totalInput` is the "the cache is doing the work" signal.
+             *     Zero for runs whose stats file predates the widening.
+             */
+            totalCachedRead: number;
+            /**
+             * Format: int64
+             * @description Sum of prompt-cache-write tokens across every run in the window.
+             *     Cache writes bill at ~125% of a regular input token, so this is
+             *     what pays for the cache the read side benefits from.
+             */
+            totalCachedWrite: number;
+            /**
              * Format: int32
              * @description Number of runs that contributed token data (non-zero token count,
              *     non-zero endTime) within the look-back window.
@@ -1933,6 +2024,13 @@ export interface components {
             /** Format: int64 */
             outputTokens: number;
             /**
+             * Format: int64
+             * @description Prompt-cache-read tokens summed across this issue's runs
+             *     (acpx 0.12+, issue #809). Zero on runs whose stats file
+             *     predates the widening.
+             */
+            cachedReadTokens: number;
+            /**
              * Format: int32
              * @description Number of runs that contributed to this row's totals.
              */
@@ -1946,6 +2044,12 @@ export interface components {
             inputTokens: number;
             /** Format: int64 */
             outputTokens: number;
+            /**
+             * Format: int64
+             * @description Prompt-cache-read tokens summed across every run whose end
+             *     time falls in this day.
+             */
+            cachedReadTokens: number;
         };
         /**
          * @description Cross-loop per-run cost / token / duration dashboard (issue #633).

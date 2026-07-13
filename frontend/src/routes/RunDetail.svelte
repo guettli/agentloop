@@ -123,7 +123,22 @@
       {/if}
       <div class="muted">
         Tokens: input {r.result.inputTokens} · output {r.result.outputTokens}
+        {#if r.result.cachedReadTokens || r.result.cachedWriteTokens || r.result.totalTokens}
+          · cache read {r.result.cachedReadTokens}
+          · cache write {r.result.cachedWriteTokens}
+          · total {r.result.totalTokens}
+        {/if}
       </div>
+      {#if r.result.contextUsed || r.result.contextSize}
+        <div class="muted">
+          Context: {r.result.contextUsed} / {r.result.contextSize}
+        </div>
+      {/if}
+      {#if r.result.costUSD}
+        <div class="muted">
+          Cost: ${r.result.costUSD.toFixed(4)}
+        </div>
+      {/if}
     {/if}
   </div>
 

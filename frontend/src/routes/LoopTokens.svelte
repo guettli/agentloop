@@ -109,6 +109,18 @@
       <div class="label">Output</div>
       <div class="value">{fmt(stats.totalOutput)}</div>
     </div>
+    {#if stats.totalCachedRead}
+      <div class="stat">
+        <div class="label">Cache read</div>
+        <div class="value">{fmt(stats.totalCachedRead)}</div>
+      </div>
+    {/if}
+    {#if stats.totalCachedWrite}
+      <div class="stat">
+        <div class="label">Cache write</div>
+        <div class="value">{fmt(stats.totalCachedWrite)}</div>
+      </div>
+    {/if}
     <div class="stat">
       <div class="label">Runs ({stats.daysWindow}d)</div>
       <div class="value">{fmt(stats.totalRuns)}</div>
@@ -172,7 +184,7 @@
     {:else}
       <table>
         <thead>
-          <tr><th>#</th><th>Issue</th><th>Runs</th><th>Input</th><th>Output</th><th>Total</th></tr>
+          <tr><th>#</th><th>Issue</th><th>Runs</th><th>Input</th><th>Output</th><th>Cache read</th><th>Total</th></tr>
         </thead>
         <tbody>
           {#each stats.topIssues as row (row.number)}
@@ -182,6 +194,7 @@
               <td>{row.runCount}</td>
               <td>{fmt(row.inputTokens)}</td>
               <td>{fmt(row.outputTokens)}</td>
+              <td>{fmt(row.cachedReadTokens)}</td>
               <td><b>{fmt(row.inputTokens + row.outputTokens)}</b></td>
             </tr>
           {/each}

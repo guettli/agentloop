@@ -411,6 +411,18 @@ type TokenStatsView struct {
 	TotalInput  int64
 	TotalOutput int64
 
+	// TotalCachedRead / TotalCachedWrite sum the prompt-cache token counts
+	// acpx started reporting on the terminal prompt result in 0.12 (issue
+	// #809). Cache-read tokens in particular are the number that explains
+	// why a long session was cheap — a session that walked the codebase
+	// through the cache can burn tens of millions of them for less than a
+	// million billed input tokens. Aggregating them per loop lets the SPA
+	// tell operators "your input volume looks flat, but the cache is doing
+	// N× the work of the raw input" at a glance. Zero on runs that predate
+	// acpx 0.12 (a missing field on run-stats.json decodes as zero).
+	TotalCachedRead  int64
+	TotalCachedWrite int64
+
 	// TotalRuns is the count of runs that contributed token data within the
 	// window (i.e. runs whose stats file recorded a non-zero token count).
 	TotalRuns int
@@ -428,20 +440,22 @@ type TokenStatsView struct {
 // Title is populated from the forge mirror when one is wired and the issue is
 // mirrored; otherwise it is empty (the SPA falls back to "#N").
 type TokenIssueRow struct {
-	Number       int
-	Title        string
-	InputTokens  int64
-	OutputTokens int64
-	RunCount     int
+	Number           int
+	Title            string
+	InputTokens      int64
+	OutputTokens     int64
+	CachedReadTokens int64
+	RunCount         int
 }
 
 // TokenDayBucket carries the per-day input/output token total for one UTC day.
 // Date is the bucket key formatted as YYYY-MM-DD so the SPA can render axis
 // labels without re-parsing a timestamp.
 type TokenDayBucket struct {
-	Date         string
-	InputTokens  int64
-	OutputTokens int64
+	Date             string
+	InputTokens      int64
+	OutputTokens     int64
+	CachedReadTokens int64
 }
 
 // RunCostStatsView is the cross-loop per-run cost / token / duration dashboard
@@ -914,10 +928,18 @@ func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 // internal/loop) that the token-overview cares about. Kept private so the
 // read-only viewer does not import the loop package; the on-disk format is the
 // stable contract.
+//
+// The cache-read / cache-write / total fields were added with acpx 0.12
+// (issue #809). Older sidecars have them absent, which decodes as zero —
+// aggregations must therefore continue to work off InputTokens+OutputTokens
+// so a history that predates the widening still contributes.
 type runStatsOnDisk struct {
-	EndTime      time.Time `json:"endTime"`
-	InputTokens  int       `json:"inputTokens"`
-	OutputTokens int       `json:"outputTokens"`
+	EndTime           time.Time `json:"endTime"`
+	InputTokens       int       `json:"inputTokens"`
+	OutputTokens      int       `json:"outputTokens"`
+	CachedReadTokens  int       `json:"cachedReadTokens"`
+	CachedWriteTokens int       `json:"cachedWriteTokens"`
+	TotalTokens       int       `json:"totalTokens"`
 }
 
 // TokenStats aggregates per-issue and per-day token spend for one loop over
@@ -959,12 +981,12 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	}
 
 	type issueAccum struct {
-		number   int
-		in, out  int64
-		runCount int
+		number             int
+		in, out, cacheRead int64
+		runCount           int
 	}
 	perIssue := make(map[int]*issueAccum, len(entries))
-	var totalIn, totalOut int64
+	var totalIn, totalOut, totalCacheRead, totalCacheWrite int64
 	var totalRuns int
 
 	for _, e := range entries {
@@ -1013,14 +1035,18 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 			}
 			acc.in += int64(st.InputTokens)
 			acc.out += int64(st.OutputTokens)
+			acc.cacheRead += int64(st.CachedReadTokens)
 			acc.runCount++
 			totalIn += int64(st.InputTokens)
 			totalOut += int64(st.OutputTokens)
+			totalCacheRead += int64(st.CachedReadTokens)
+			totalCacheWrite += int64(st.CachedWriteTokens)
 			totalRuns++
 			dayIdx := int(endUTCRun.Truncate(24*time.Hour).Sub(startDay) / (24 * time.Hour))
 			if dayIdx >= 0 && dayIdx < days {
 				buckets[dayIdx].InputTokens += int64(st.InputTokens)
 				buckets[dayIdx].OutputTokens += int64(st.OutputTokens)
+				buckets[dayIdx].CachedReadTokens += int64(st.CachedReadTokens)
 			}
 		}
 	}
@@ -1028,10 +1054,11 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	rows := make([]TokenIssueRow, 0, len(perIssue))
 	for _, acc := range perIssue {
 		rows = append(rows, TokenIssueRow{
-			Number:       acc.number,
-			InputTokens:  acc.in,
-			OutputTokens: acc.out,
-			RunCount:     acc.runCount,
+			Number:           acc.number,
+			InputTokens:      acc.in,
+			OutputTokens:     acc.out,
+			CachedReadTokens: acc.cacheRead,
+			RunCount:         acc.runCount,
 		})
 	}
 	// Heaviest first; tiebreak on issue number desc so the table is
@@ -1056,12 +1083,14 @@ func (d *Data) TokenStats(loopName string, days int, now time.Time) (TokenStatsV
 	}
 
 	return TokenStatsView{
-		DaysWindow:  days,
-		TotalInput:  totalIn,
-		TotalOutput: totalOut,
-		TotalRuns:   totalRuns,
-		TopIssues:   rows,
-		Timeline:    buckets,
+		DaysWindow:       days,
+		TotalInput:       totalIn,
+		TotalOutput:      totalOut,
+		TotalCachedRead:  totalCacheRead,
+		TotalCachedWrite: totalCacheWrite,
+		TotalRuns:        totalRuns,
+		TopIssues:        rows,
+		Timeline:         buckets,
 	}, nil
 }
 

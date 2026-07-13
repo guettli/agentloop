@@ -371,6 +371,15 @@ func stopReasonResult(reason string) string {
 // loop dependency.
 func writeRunStatsFile(t *testing.T, dataDir, loopName string, issueNum int, start, end time.Time, inTokens, outTokens int) {
 	t.Helper()
+	writeRunStatsFileWithCache(t, dataDir, loopName, issueNum, start, end, inTokens, outTokens, 0, 0)
+}
+
+// writeRunStatsFileWithCache is the widened variant used by tests that need
+// to seed the acpx 0.12+ cache-read / cache-write breakdown alongside the
+// input / output tokens (issue #809). Omitting the cache fields (via
+// writeRunStatsFile) exercises the "run predates the widening" path.
+func writeRunStatsFileWithCache(t *testing.T, dataDir, loopName string, issueNum int, start, end time.Time, inTokens, outTokens, cachedRead, cachedWrite int) {
+	t.Helper()
 	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(issueNum)+MetaSuffix)
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -382,7 +391,14 @@ func writeRunStatsFile(t *testing.T, dataDir, loopName string, issueNum int, sta
 	}
 	body := `{"endTime":"` + end.UTC().Format(time.RFC3339Nano) +
 		`","inputTokens":` + strconv.Itoa(inTokens) +
-		`,"outputTokens":` + strconv.Itoa(outTokens) + `}`
+		`,"outputTokens":` + strconv.Itoa(outTokens)
+	if cachedRead != 0 {
+		body += `,"cachedReadTokens":` + strconv.Itoa(cachedRead)
+	}
+	if cachedWrite != 0 {
+		body += `,"cachedWriteTokens":` + strconv.Itoa(cachedWrite)
+	}
+	body += `}`
 	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -538,6 +554,86 @@ func TestTokenStats(t *testing.T) {
 	day2 := got.Timeline[len(got.Timeline)-3]
 	if day2.InputTokens != 0 || day2.OutputTokens != 0 {
 		t.Errorf("2-days-ago bucket should be zero-filled, got (in=%d, out=%d)", day2.InputTokens, day2.OutputTokens)
+	}
+}
+
+// TestTokenStatsCachedTokensAggregate covers the acpx 0.12 cache breakdown
+// (issue #809): a mixed workload with one cache-heavy run, one legacy run
+// with no cache fields, and one zero-token run. The per-loop totals must sum
+// the cache-read / cache-write tokens across only the runs that reported
+// them, and the per-issue row / per-day bucket must surface the cache-read
+// number so an operator can see which issue is "cheap because of the cache".
+func TestTokenStatsCachedTokensAggregate(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+
+	// Issue 1: two acpx 0.12-shaped runs today with a large cache read/write.
+	writeRunStatsFileWithCache(t, dataDir, "demo", 1, now.Add(-3*time.Hour), now.Add(-3*time.Hour+5*time.Minute), 100, 200, 5000, 400)
+	writeRunStatsFileWithCache(t, dataDir, "demo", 1, now.Add(-2*time.Hour), now.Add(-2*time.Hour+5*time.Minute), 50, 300, 8000, 100)
+	// Issue 2: a legacy 0.10-shaped run yesterday (no cache fields at all).
+	writeRunStatsFile(t, dataDir, "demo", 2, now.Add(-25*time.Hour), now.Add(-25*time.Hour+2*time.Minute), 1000, 500)
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+
+	got, err := d.TokenStats("demo", 0, now)
+	if err != nil {
+		t.Fatalf("TokenStats: %v", err)
+	}
+
+	if got.TotalInput != 1150 || got.TotalOutput != 1000 {
+		t.Errorf("totals in/out = %d/%d, want 1150/1000", got.TotalInput, got.TotalOutput)
+	}
+	if got.TotalCachedRead != 13000 {
+		t.Errorf("TotalCachedRead = %d, want 13000 (sum only over acpx 0.12 runs)", got.TotalCachedRead)
+	}
+	if got.TotalCachedWrite != 500 {
+		t.Errorf("TotalCachedWrite = %d, want 500", got.TotalCachedWrite)
+	}
+
+	// Issue 1 is the cache-heavy issue and must carry both runs' cache-read
+	// totals. Issue 2 (legacy) carries zero cache-read.
+	if len(got.TopIssues) != 2 {
+		t.Fatalf("TopIssues len = %d, want 2", len(got.TopIssues))
+	}
+	var issue1, issue2 TokenIssueRow
+	for _, r := range got.TopIssues {
+		if r.Number == 1 {
+			issue1 = r
+		}
+		if r.Number == 2 {
+			issue2 = r
+		}
+	}
+	if issue1.CachedReadTokens != 13000 {
+		t.Errorf("issue 1 CachedReadTokens = %d, want 13000", issue1.CachedReadTokens)
+	}
+	if issue2.CachedReadTokens != 0 {
+		t.Errorf("issue 2 CachedReadTokens = %d, want 0 (legacy run)", issue2.CachedReadTokens)
+	}
+
+	// Timeline: today's bucket carries the cache-read sum from issue 1;
+	// yesterday's carries zero cache-read (issue 2 predates the widening).
+	today := got.Timeline[len(got.Timeline)-1]
+	if today.CachedReadTokens != 13000 {
+		t.Errorf("today CachedReadTokens = %d, want 13000", today.CachedReadTokens)
+	}
+	yesterday := got.Timeline[len(got.Timeline)-2]
+	if yesterday.CachedReadTokens != 0 {
+		t.Errorf("yesterday CachedReadTokens = %d, want 0 (legacy run has no cache)", yesterday.CachedReadTokens)
 	}
 }
 
