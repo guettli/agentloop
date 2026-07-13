@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,18 +64,6 @@ type loopMirror struct {
 	issueLabels []string
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
-
-	// authLoginOnce gates the one-off "resolve the loop's authenticated
-	// identity via Tracker.AuthenticatedLogin" so the webhook-driven
-	// MarkDirtyFromWebhook can compare sender.login against it without a
-	// per-delivery /user round-trip (issue #630). Populated asynchronously
-	// on the first trackerFor call from the loop's own PAT — not from
-	// Config.BotUsername, which also gates the unrelated mention-answer
-	// lane and would silently switch it on if a rate-limit fix keyed off
-	// it. The read side takes a snapshot under r.mu and falls through to
-	// the normal reconcile when the value has not resolved yet.
-	authLoginOnce sync.Once
-	authLogin     string
 
 	// webhookOK is true once installWebhookOnce has confirmed delivery is
 	// wired (auto-install succeeded). webhookReason carries a short
@@ -144,13 +134,6 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 	// this runs on the first tick that actually finds the loop config, so it
 	// runs after the config DB has been read. EnsureWebhook is idempotent.
 	r.installWebhookOnce(ctx, lm, l)
-
-	// Kick off the one-off "who am I?" fetch for the loop's PAT so the
-	// webhook-driven markDirty path can drop reconcile-refetches of changes
-	// the loop itself just made (issue #630). Async because a failed /user
-	// call must not block the tick, and the webhook path safely falls
-	// through until the cached value is populated.
-	r.resolveAuthLoginOnce(lm, l.Name)
 
 	return lm.tr, nil
 }
@@ -256,101 +239,112 @@ func (r *mirrorRegistry) mirrorFor(name string) *forgemirror.Mirror {
 	return nil
 }
 
-// authenticatedLoginFor returns the loop's cached authenticated identity, or
-// "" when the loop has no mirror yet or the async fetch has not resolved. Used
-// by MarkDirtyFromWebhook to decide whether a delivery is self-authored
-// (issue #630). Empty is the safe direction — the caller falls through to the
-// normal reconcile rather than silently skipping a real change.
-func (r *mirrorRegistry) authenticatedLoginFor(name string) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if lm, ok := r.loops[name]; ok {
-		return lm.authLogin
-	}
-	return ""
-}
-
-// resolveAuthLoginOnce kicks off the one-off "who am I?" fetch for the loop's
-// PAT in a background goroutine. The webhook path reads the cached value
-// under r.mu; while it is empty (first webhook lands before the /user call
-// completes, or the fetch failed) MarkDirtyFromWebhook falls through to the
-// normal reconcile. The goroutine is bounded by r.ctx (daemon lifetime).
-func (r *mirrorRegistry) resolveAuthLoginOnce(lm *loopMirror, loopName string) {
-	if lm == nil || lm.tr == nil {
-		return
-	}
-	lm.authLoginOnce.Do(func() {
-		go func() {
-			login, err := lm.tr.AuthenticatedLogin(r.ctx)
-			if err != nil {
-				slog.WarnContext(r.ctx, "fetch authenticated login for self-suppression failed; falling through to normal reconcile",
-					"component", "daemon", "loop", loopName, "err", err)
-				return
-			}
-			login = strings.TrimSpace(login)
-			if login == "" {
-				return
-			}
-			r.mu.Lock()
-			lm.authLogin = login
-			r.mu.Unlock()
-			slog.InfoContext(r.ctx, "loop authenticated (drops self-authored issues-webhook reconciles, #630)",
-				"component", "daemon", "loop", loopName, "login", login)
-		}()
-	})
-}
-
 // MarkDirtyFromWebhook turns a verified webhook envelope into mirror
 // cache-invalidation hints for loopName: it resolves the affected resource
 // key(s) and marks them dirty so the loop's Reconciler re-fetches. No-op when
 // the loop has no open mirror yet (first tick pending, or passthrough mode).
 //
-// Self-authored `issues` deliveries — where sender.login matches the loop's
-// authenticated identity resolved from its own PAT (Tracker.AuthenticatedLogin) —
-// are dropped instead: the write-through path already applied the mutation to
-// the mirror in place, so a reconcile-refetch would only burn a REST call to
-// re-learn a change the loop itself just made (issue #630). Every other event
-// still marks its key(s) dirty, and the hourly resync corrects any divergence
-// within its window if the suppression ever mistakes an external change for a
-// self-authored one.
+// For `issues` events, self-echo is filtered by state, not by sender identity
+// (issue #810). The payload carries the issue's post-change labels/state/
+// title/body/updated_at, and the mirror row (as updated by any prior
+// write-through) carries the same fields. If the two agree the delivery tells
+// the loop nothing new — dropping is the #630 saving. If they differ, the
+// change is real, no matter who sent it, and the key is marked dirty so the
+// next tick sees the new state. This lets an operator running `gh issue edit`
+// with the bot's own PAT reach the mirror promptly, which the old
+// sender==bot check silently dropped on the floor.
 //
-// The one self-authored exception is a fresh `opened` delivery (issue #663):
-// write-through only pre-applies mutations to rows the mirror already holds, but
-// a brand-new issue has no row yet, so suppressing its reconcile leaves it
-// invisible to the mirror-backed sweep (Tracker.ListIssues) until the hourly
-// resync — and the user sees no "received & queued" ack chip for up to an hour.
-// So an `issues`/`opened` (GitLab "issue"/"open") event is never suppressed,
-// even when the bot authored it. `reopened` stays suppressed: that issue already
-// has a mirror row from its original open, and its state flip went through
-// write-through.
+// A payload whose updated_at is strictly older than the mirror row's is
+// treated as a duplicate/out-of-order delivery and dropped: the row already
+// reflects a newer truth, so a refetch would just re-learn what we know.
+//
+// A payload that doesn't parse into an IssueSnapshot (rare — GitLab-style
+// notes, or a shape surprise) falls through to a plain MarkDirty, exactly
+// like today. The hourly resync is still the backstop for anything the
+// comparison mishandles.
 func (r *mirrorRegistry) MarkDirtyFromWebhook(loopName string, ev webhook.Event, body []byte) {
 	m := r.mirrorFor(loopName)
 	if m == nil {
 		return
 	}
 	keys := webhook.ResourceKeys(ev, body, m.ResolvePR)
-	if ev.Name == "issues" && len(keys) > 0 {
-		// #663: never suppress a fresh "opened" delivery — the mirror has no row
-		// for a brand-new issue, so dropping its reconcile would keep it out of
-		// the mirror-backed sweep (and its ack chip) until the hourly resync.
-		// IssueOpenedNumber already narrows to exactly issues/opened (GitLab
-		// issue/open); labeled/edited/closed/reopened still fall through to the
-		// #630 self-suppression below.
-		if _, isOpened := webhook.IssueOpenedNumber(ev, body); !isOpened {
-			if bot := r.authenticatedLoginFor(loopName); bot != "" {
-				if sender := webhook.SenderLogin(ev, body); sender != "" && strings.EqualFold(sender, bot) {
-					slog.InfoContext(r.ctx, "skipping reconcile refetch of self-authored issues event",
-						"component", "daemon", "loop", loopName, "sender", sender, "keys", joinResourceKeys(keys))
-					return
-				}
-			}
-		}
+	if r.suppressAsSelfEcho(loopName, m, ev, body, keys) {
+		return
 	}
 	for _, key := range keys {
 		if err := m.MarkDirty(key); err != nil {
 			slog.ErrorContext(r.ctx, "mark dirty failed", "component", "daemon", "key", key, "loop", loopName, "err", err)
 		}
 	}
+}
+
+// suppressAsSelfEcho decides whether an `issues` delivery is a self-echo of a
+// mutation the mirror already reflects and should be dropped without marking
+// dirty. Returns false — "apply as normal" — for every non-issues event, every
+// payload without an extractable snapshot, and every case where the mirror
+// row differs from the payload or is missing entirely. Returns true only when
+// the two snapshots agree, or when the delivery is a strictly-older duplicate
+// of a state we already have.
+func (r *mirrorRegistry) suppressAsSelfEcho(loopName string, m *forgemirror.Mirror, ev webhook.Event, body []byte, keys []forgemirror.ResourceKey) bool {
+	if ev.Name != "issues" && ev.Name != "issue" {
+		return false
+	}
+	snap, ok := webhook.IssueSnapshotFromWebhook(ev, body)
+	if !ok {
+		return false
+	}
+	row, err := m.GetIssue(snap.Number)
+	if errors.Is(err, forgemirror.ErrNotFound) {
+		// No mirror row yet: the "opened" / never-seen case (#663). MarkDirty
+		// so the reconciler pulls the fresh issue into the mirror — dropping
+		// here would keep it invisible to the sweep until the hourly resync.
+		return false
+	}
+	if err != nil {
+		slog.ErrorContext(r.ctx, "get issue for self-echo check failed", "component", "daemon",
+			"loop", loopName, "issue", snap.Number, "err", err)
+		return false
+	}
+	if issueMatchesSnapshot(row, snap) {
+		slog.InfoContext(r.ctx, "skipping reconcile refetch of issues event that matches mirror row",
+			"component", "daemon", "loop", loopName, "issue", snap.Number, "keys", joinResourceKeys(keys))
+		return true
+	}
+	if !snap.UpdatedAt.IsZero() && !row.UpdatedAt.IsZero() && row.UpdatedAt.After(snap.UpdatedAt) {
+		slog.InfoContext(r.ctx, "skipping stale issues event older than mirror row",
+			"component", "daemon", "loop", loopName, "issue", snap.Number,
+			"payload_updated_at", snap.UpdatedAt, "row_updated_at", row.UpdatedAt)
+		return true
+	}
+	return false
+}
+
+// issueMatchesSnapshot reports whether the mirror row already reflects the
+// state the webhook payload carries. Labels are compared as sets — GitHub
+// stably orders them but the mirror stores them in payload order too, so
+// this is defence in depth against any provider that shuffles them.
+func issueMatchesSnapshot(row forgemirror.IssueRow, snap webhook.IssueSnapshot) bool {
+	if row.State != snap.State {
+		return false
+	}
+	if row.Title != snap.Title {
+		return false
+	}
+	if row.Body != snap.Body {
+		return false
+	}
+	return equalLabelSets(row.Labels, snap.Labels)
+}
+
+func equalLabelSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
 }
 
 // joinResourceKeys renders a slice of resource keys as a comma-separated

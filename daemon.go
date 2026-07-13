@@ -176,7 +176,7 @@ func newDaemonCmd() *cobra.Command {
 
 			// markDirty turns a verified webhook into mirror cache-invalidation
 			// hints via the mirror registry. See mirrorRegistry.MarkDirtyFromWebhook
-			// for the self-authored-suppression logic (#630).
+			// for the state-based self-echo suppression (#630, #810).
 			markDirty := mirrors.MarkDirtyFromWebhook
 
 			// webhookHint extracts the affected issue / PR number from a
