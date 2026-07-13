@@ -876,9 +876,24 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 }
 
 // checkCIWorkflows polls the latest run of every configured CI workflow and
-// opens a tracking issue (labelled with the code prompt's InputLabel and the
-// global CIFailureLabel marker) for any whose conclusion is "failure". The
-// title is deterministic per workflow ("CI workflow failed: <name>"), and
+// decides, per failing run, whether to trigger a "re-run failed jobs" or open
+// a tracking issue.
+//
+// A large share of CI failures on this project turn out to be transient (a
+// dropped proxy.golang.org stream, a runner evicted mid-job, a registry blip);
+// filing an issue for each one burns a full agent run to discover the fix was
+// "click rerun" (issue #830). So on the first-attempt failure we re-run the
+// failed jobs and wait: on the next tick, if the re-run passed the failure is
+// counted as a recovered flake and no issue is filed; if the re-run failed
+// again the issue is filed as before, with a note that it was reproduced.
+//
+// One re-run only — not a retry loop. RunAttempt >= 2 with a failure
+// conclusion is treated as "already re-run, still broken → file". Successful
+// runs at RunAttempt >= 2 are logged and counted so a job that keeps needing
+// a re-run stays visible in the per-tick stats even though each instance was
+// silently swallowed here.
+//
+// The title is deterministic per workflow ("CI workflow failed: <name>"), and
 // every existing open issue carrying CIFailureLabel is consulted before
 // creating a new one, so a single failing workflow does not pile up
 // duplicates tick after tick.
@@ -908,14 +923,58 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 	}
 	var errs []error
 	for _, run := range runs {
+		// A successful re-run (attempt >= 2) means the previous failure
+		// on this run was a flake the operator would otherwise never
+		// have seen: log and count so a workflow that keeps needing a
+		// re-run stays visible even without an issue being filed.
+		if run.Conclusion == "success" && run.RunAttempt >= 2 {
+			slog.Info("ci workflow flake recovered on re-run",
+				"component", "loop",
+				"workflow", run.WorkflowName,
+				"run_id", run.RunID,
+				"run_attempt", run.RunAttempt,
+				"run_url", run.HTMLURL)
+			r.stats.ciWorkflowFlakesRecovered++
+			continue
+		}
 		if run.Conclusion != "failure" {
 			continue
+		}
+		// First-attempt failure: this may just be a flake. Re-run the
+		// failed jobs (a POST /rerun-failed-jobs; jobs that already
+		// succeeded are not restarted) and wait for the next tick to
+		// see whether the failure reproduces. No issue this tick.
+		if run.RunAttempt < 2 {
+			if err := r.Tracker.RerunFailedJobs(ctx, run.RunID); err != nil {
+				// The forge refused the rerun (e.g. rerun window
+				// expired, permission missing). Fall through and
+				// file as we would have before, so a genuine
+				// breakage still reaches a human.
+				slog.Warn("ci workflow rerun failed to trigger",
+					"component", "loop",
+					"workflow", run.WorkflowName,
+					"run_id", run.RunID,
+					"err", err.Error())
+			} else {
+				slog.Info("ci workflow failure: triggered re-run",
+					"component", "loop",
+					"workflow", run.WorkflowName,
+					"run_id", run.RunID,
+					"run_url", run.HTMLURL)
+				r.stats.ciWorkflowRerunsTriggered++
+				continue
+			}
 		}
 		title := ciFailureIssueTitle(run.WorkflowName)
 		if openTitles[title] {
 			continue
 		}
-		body := ciFailureIssueBody(run.WorkflowName, run.HTMLURL)
+		// RunAttempt >= 2 with a failure conclusion means the re-run
+		// reproduced the failure, so record that in the issue body:
+		// materially more useful to the reader than "the most recent
+		// run failed".
+		reproduced := run.RunAttempt >= 2
+		body := ciFailureIssueBody(run.WorkflowName, run.HTMLURL, reproduced)
 		if _, err := r.Tracker.CreateIssue(ctx, title, body, []string{codeLabel, config.CIFailureLabel}); err != nil {
 			errs = append(errs, fmt.Errorf("create issue for workflow %q: %w", run.WorkflowName, err))
 			continue
@@ -938,12 +997,18 @@ func ciFailureIssueTitle(workflowName string) string {
 
 // ciFailureIssueBody is the body checkCIWorkflows writes into the issue it
 // opens. The run URL is included so the code agent can navigate straight to
-// the failing run.
-func ciFailureIssueBody(workflowName, runURL string) string {
-	if runURL == "" {
-		return fmt.Sprintf("The most recent run of CI workflow **%s** failed.\n\nPlease investigate and fix.", workflowName)
+// the failing run. When reproduced is true the run failed again on a re-run
+// of the failed jobs: this is worth calling out so the reader knows the
+// failure is not a one-off flake before spending an agent run on it.
+func ciFailureIssueBody(workflowName, runURL string, reproduced bool) string {
+	lead := fmt.Sprintf("The most recent run of CI workflow **%s** failed.", workflowName)
+	if reproduced {
+		lead = fmt.Sprintf("CI workflow **%s** failed, and the failure reproduced on a re-run of the failed jobs.", workflowName)
 	}
-	return fmt.Sprintf("The most recent run of CI workflow **%s** failed.\n\nRun: %s\n\nPlease investigate and fix.", workflowName, runURL)
+	if runURL == "" {
+		return lead + "\n\nPlease investigate and fix."
+	}
+	return fmt.Sprintf("%s\n\nRun: %s\n\nPlease investigate and fix.", lead, runURL)
 }
 
 // outputLabelSet is the set of every prompt's OutputLabel, used to recognise

@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,14 +11,56 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// TestCheckCIWorkflowsOpensIssueOnFailure verifies that a failing workflow
-// run causes checkCIWorkflows to open a new issue carrying both the code
-// prompt's InputLabel (so the agent picks it up) and the CIFailureLabel
-// dedup marker.
-func TestCheckCIWorkflowsOpensIssueOnFailure(t *testing.T) {
+// errRerunRefused models the forge rejecting a rerun request (e.g. the
+// rerun window has expired, or the token lacks permission). Its identity
+// is what tests care about — the message is not asserted.
+var errRerunRefused = errors.New("rerun refused by forge")
+
+// TestCheckCIWorkflowsRerunsBeforeFiling verifies that a first-attempt
+// failure triggers a "re-run failed jobs" call and does NOT file an issue.
+// Most CI failures on this project turn out to be transient flakes; filing
+// straight away burns a full agent run to conclude "click rerun" (issue
+// #830), so we let the re-run's outcome on a later tick decide.
+func TestCheckCIWorkflowsRerunsBeforeFiling(t *testing.T) {
 	f := newFake()
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 1, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+		{WorkflowName: "build", RunID: 1, RunAttempt: 1, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 0 {
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 0 (a first-attempt failure must re-run, not file)", r.stats.ciWorkflowIssuesCreated)
+	}
+	if r.stats.ciWorkflowRerunsTriggered != 1 {
+		t.Fatalf("ciWorkflowRerunsTriggered = %d, want 1", r.stats.ciWorkflowRerunsTriggered)
+	}
+	if _, ok := f.issues[1000]; ok {
+		t.Fatalf("first-attempt failure must not open an issue, got %v", issueNumbers(f))
+	}
+	if len(f.rerunFailedRuns) != 1 || f.rerunFailedRuns[0] != 1 {
+		t.Fatalf("rerunFailedRuns = %v, want [1]", f.rerunFailedRuns)
+	}
+	// The dedup marker label is still ensured because a reproduced failure
+	// on the next tick will need it — registration should not depend on
+	// this tick's outcome.
+	if !f.ensured[config.CIFailureLabel] {
+		t.Fatalf("ensureLabels did not register %q", config.CIFailureLabel)
+	}
+}
+
+// TestCheckCIWorkflowsFilesOnReproducedFailure verifies that a workflow
+// that failed a second time (RunAttempt >= 2) files the tracking issue as
+// before, and that the body records the failure was reproduced on a
+// re-run — materially more useful to whoever picks it up than "the most
+// recent run failed".
+func TestCheckCIWorkflowsFilesOnReproducedFailure(t *testing.T) {
+	f := newFake()
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -26,9 +69,14 @@ func TestCheckCIWorkflowsOpensIssueOnFailure(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if r.stats.ciWorkflowIssuesCreated != 1 {
-		t.Fatalf("ciWorkflowIssuesCreated = %d, want 1", r.stats.ciWorkflowIssuesCreated)
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 1 (reproduced failure must file)", r.stats.ciWorkflowIssuesCreated)
 	}
-	// Find the issue created by checkCIWorkflows (nextIssueNumber starts at 1000).
+	if r.stats.ciWorkflowRerunsTriggered != 0 {
+		t.Fatalf("ciWorkflowRerunsTriggered = %d, want 0 (already re-run)", r.stats.ciWorkflowRerunsTriggered)
+	}
+	if len(f.rerunFailedRuns) != 0 {
+		t.Fatalf("RerunFailedJobs called for an already-re-run run: %v", f.rerunFailedRuns)
+	}
 	got, ok := f.issues[1000]
 	if !ok {
 		t.Fatalf("expected issue 1000 to exist, issues = %v", issueNumbers(f))
@@ -46,24 +94,89 @@ func TestCheckCIWorkflowsOpensIssueOnFailure(t *testing.T) {
 	if !strings.Contains(got.Body, "https://example.test/runs/1") {
 		t.Fatalf("body should reference run URL, got %q", got.Body)
 	}
-	// The dedup marker label must have been ensured.
+	// The reproduced marker is the whole point of this issue: without it a
+	// reviewer sees the same body they always saw and cannot tell "the
+	// runner blipped once" apart from "this build is genuinely broken".
+	if !strings.Contains(got.Body, "reproduced on a re-run") {
+		t.Fatalf("body should note the failure was reproduced on re-run, got %q", got.Body)
+	}
 	if !f.ensured[config.CIFailureLabel] {
 		t.Fatalf("ensureLabels did not register %q", config.CIFailureLabel)
 	}
 }
 
+// TestCheckCIWorkflowsFilesWhenRerunTriggerFails verifies the fallback:
+// when the forge refuses the "rerun failed jobs" call (e.g. the rerun
+// window has expired, the token lacks permission), checkCIWorkflows still
+// files the issue so a genuine breakage reaches a human. Silently
+// swallowing a failure whose rerun could not be triggered would defeat the
+// point of the feature.
+func TestCheckCIWorkflowsFilesWhenRerunTriggerFails(t *testing.T) {
+	f := newFake()
+	f.rerunFailedErr = errRerunRefused
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 1, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 1 {
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 1 (rerun refused must fall back to filing)", r.stats.ciWorkflowIssuesCreated)
+	}
+	got, ok := f.issues[1000]
+	if !ok {
+		t.Fatalf("expected issue 1000 to exist, issues = %v", issueNumbers(f))
+	}
+	// The fallback body must NOT claim the failure was reproduced — no
+	// re-run happened. This keeps the "reproduced" signal honest.
+	if strings.Contains(got.Body, "reproduced on a re-run") {
+		t.Fatalf("body should not claim reproduction when the rerun was refused, got %q", got.Body)
+	}
+}
+
+// TestCheckCIWorkflowsFlakeRecovered verifies that a successful re-run
+// (RunAttempt >= 2, conclusion "success") is counted as a recovered flake:
+// no issue is filed, and the stats counter goes up so a workflow that keeps
+// needing a re-run stays visible.
+func TestCheckCIWorkflowsFlakeRecovered(t *testing.T) {
+	f := newFake()
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "success", HTMLURL: "https://example.test/runs/1"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 0 {
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 0 (successful re-run is a recovered flake)", r.stats.ciWorkflowIssuesCreated)
+	}
+	if r.stats.ciWorkflowFlakesRecovered != 1 {
+		t.Fatalf("ciWorkflowFlakesRecovered = %d, want 1", r.stats.ciWorkflowFlakesRecovered)
+	}
+	if _, ok := f.issues[1000]; ok {
+		t.Fatalf("recovered flake must not open an issue, got %v", issueNumbers(f))
+	}
+}
+
 // TestCheckCIWorkflowsDedupesAgainstOpenIssue verifies that a second
 // failing tick for the same workflow does NOT open a duplicate issue while
-// the first one is still open. By the time the dedup query runs on a later
-// tick the issue's loop/code label has typically already been promoted to
-// loop/code-in-process by start(), so the fixture mirrors that with a live
-// lock; the marker label (and not the loop/* state) is what carries dedup.
+// the first one is still open. The reproduced-on-re-run failure is the
+// path that reaches CreateIssue, so the fixture models that state.
+// By the time the dedup query runs on a later tick the issue's loop/code
+// label has typically already been promoted to loop/code-in-process by
+// start(), so the fixture mirrors that with a live lock; the marker label
+// (and not the loop/* state) is what carries dedup.
 func TestCheckCIWorkflowsDedupesAgainstOpenIssue(t *testing.T) {
 	f := newFake()
 	f.add(7, "guettli", "open", "loop/code-in-process", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 9, Conclusion: "failure", HTMLURL: "https://example.test/runs/9"},
+		{WorkflowName: "build", RunID: 9, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/9"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -87,14 +200,17 @@ func TestCheckCIWorkflowsDedupesAgainstOpenIssue(t *testing.T) {
 
 // TestCheckCIWorkflowsSkipsNonFailingRuns verifies that a workflow whose
 // most recent run succeeded does not produce any issue, even when other
-// workflows on the repository failed.
+// workflows on the repository failed. The failing workflow is set at
+// RunAttempt=2 so it takes the file-on-reproduction path; the successful
+// workflow's RunAttempt=1 is the ordinary "green" state that must not be
+// treated as a recovered flake.
 func TestCheckCIWorkflowsSkipsNonFailingRuns(t *testing.T) {
 	f := newFake()
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/1"},
-		{WorkflowName: "test", RunID: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/2"},
-		{WorkflowName: "lint", RunID: 3, Conclusion: "cancelled", HTMLURL: "https://example.test/runs/3"},
-		{WorkflowName: "deploy", RunID: 4, Conclusion: "", HTMLURL: "https://example.test/runs/4"}, // in-progress
+		{WorkflowName: "build", RunID: 1, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/1"},
+		{WorkflowName: "test", RunID: 2, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/2"},
+		{WorkflowName: "lint", RunID: 3, RunAttempt: 1, Conclusion: "cancelled", HTMLURL: "https://example.test/runs/3"},
+		{WorkflowName: "deploy", RunID: 4, RunAttempt: 1, Conclusion: "", HTMLURL: "https://example.test/runs/4"}, // in-progress
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
@@ -104,6 +220,9 @@ func TestCheckCIWorkflowsSkipsNonFailingRuns(t *testing.T) {
 	}
 	if r.stats.ciWorkflowIssuesCreated != 1 {
 		t.Fatalf("ciWorkflowIssuesCreated = %d, want 1 (only \"test\" failed)", r.stats.ciWorkflowIssuesCreated)
+	}
+	if r.stats.ciWorkflowFlakesRecovered != 0 {
+		t.Fatalf("ciWorkflowFlakesRecovered = %d, want 0 (a first-attempt success is not a recovered flake)", r.stats.ciWorkflowFlakesRecovered)
 	}
 	got, ok := f.issues[1000]
 	if !ok {
@@ -120,7 +239,7 @@ func TestCheckCIWorkflowsSkipsNonFailingRuns(t *testing.T) {
 func TestCheckCIWorkflowsRequiresCodePrompt(t *testing.T) {
 	f := newFake()
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 1, Conclusion: "failure"},
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure"},
 	}
 	r := newRunner(t, f, "")
 	// Only the plan prompt — no code prompt, no "loop/code" InputLabel.
@@ -143,15 +262,15 @@ func TestCheckCIWorkflowsRequiresCodePrompt(t *testing.T) {
 
 // TestCheckCIWorkflowsClosedDuplicateDoesNotDedup verifies the documented
 // re-open semantics: when the previous tracking issue was closed (perhaps
-// without actually fixing CI), a new failing tick opens a fresh issue.
-// Without this, a workflow that broke again after a misguided close would
-// silently stop being reported.
+// without actually fixing CI), a new reproduced-on-re-run failing tick
+// opens a fresh issue. Without this, a workflow that broke again after a
+// misguided close would silently stop being reported.
 func TestCheckCIWorkflowsClosedDuplicateDoesNotDedup(t *testing.T) {
 	f := newFake()
 	f.add(7, "guettli", "closed", config.CIFailureLabel)
 	f.issues[7].Title = "CI workflow failed: build"
 	f.workflowRuns = []tracker.WorkflowRun{
-		{WorkflowName: "build", RunID: 9, Conclusion: "failure"},
+		{WorkflowName: "build", RunID: 9, RunAttempt: 2, Conclusion: "failure"},
 	}
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}

@@ -70,38 +70,40 @@ var tickDurationBuckets = []float64{0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 6
 // each Runner.Run. It mirrors the unexported tickStats fields one-for-one so
 // the metrics package never depends on internal/loop.
 type Snapshot struct {
-	Started                 int
-	FinishedOK              int
-	FinishedFail            int
-	Orphans                 int
-	Hung                    int
-	Quarantined             int
-	AutoCleaned             int
-	CIHeld                  int
-	CIPassed                int
-	CIFailed                int
-	CIRelaunched            int
-	CIPendingTimedOut       int
-	CodePRClosed            int
-	SupervisorNotified      int
-	IssueUpdated            int
-	PRFeedbackRelaunched    int
-	CIWorkflowIssuesCreated int
-	RateLimited             int
-	AuthHold                int
-	Waiting                 int
-	Skipped                 int
-	IdleAlerted             int
-	StuckAlerted            int
-	Merged                  int
-	MergeConflictFixes      int
-	WaitingForReview        int
-	InfraRetried            int
-	InfraEscalated          int
-	TimedOut                int
-	CodePRsReaped           int
-	StackRetargeted         int
-	ForgeRateLimited        int
+	Started                   int
+	FinishedOK                int
+	FinishedFail              int
+	Orphans                   int
+	Hung                      int
+	Quarantined               int
+	AutoCleaned               int
+	CIHeld                    int
+	CIPassed                  int
+	CIFailed                  int
+	CIRelaunched              int
+	CIPendingTimedOut         int
+	CodePRClosed              int
+	SupervisorNotified        int
+	IssueUpdated              int
+	PRFeedbackRelaunched      int
+	CIWorkflowIssuesCreated   int
+	CIWorkflowRerunsTriggered int
+	CIWorkflowFlakesRecovered int
+	RateLimited               int
+	AuthHold                  int
+	Waiting                   int
+	Skipped                   int
+	IdleAlerted               int
+	StuckAlerted              int
+	Merged                    int
+	MergeConflictFixes        int
+	WaitingForReview          int
+	InfraRetried              int
+	InfraEscalated            int
+	TimedOut                  int
+	CodePRsReaped             int
+	StackRetargeted           int
+	ForgeRateLimited          int
 
 	// Inputs maps each prompt's InputLabel to the number of issues that were
 	// observed carrying it during the tick.
@@ -117,38 +119,40 @@ type Snapshot struct {
 // Prometheus exporter renders as agentloop_tick_<k>_total{loop="…"}.
 func tickCounts(s Snapshot) map[string]int64 {
 	return map[string]int64{
-		"started":                    int64(s.Started),
-		"finished_ok":                int64(s.FinishedOK),
-		"finished_fail":              int64(s.FinishedFail),
-		"orphans":                    int64(s.Orphans),
-		"hung":                       int64(s.Hung),
-		"quarantined":                int64(s.Quarantined),
-		"auto_cleaned":               int64(s.AutoCleaned),
-		"ci_held":                    int64(s.CIHeld),
-		"ci_passed":                  int64(s.CIPassed),
-		"ci_failed":                  int64(s.CIFailed),
-		"ci_relaunched":              int64(s.CIRelaunched),
-		"ci_pending_timed_out":       int64(s.CIPendingTimedOut),
-		"code_pr_closed":             int64(s.CodePRClosed),
-		"supervisor_notified":        int64(s.SupervisorNotified),
-		"issue_updated":              int64(s.IssueUpdated),
-		"pr_feedback":                int64(s.PRFeedbackRelaunched),
-		"ci_workflow_issues_created": int64(s.CIWorkflowIssuesCreated),
-		"rate_limited":               int64(s.RateLimited),
-		"auth_hold":                  int64(s.AuthHold),
-		"waiting":                    int64(s.Waiting),
-		"skipped":                    int64(s.Skipped),
-		"idle_alerted":               int64(s.IdleAlerted),
-		"stuck_alerted":              int64(s.StuckAlerted),
-		"merged":                     int64(s.Merged),
-		"merge_conflict_fixes":       int64(s.MergeConflictFixes),
-		"waiting_for_review":         int64(s.WaitingForReview),
-		"infra_retried":              int64(s.InfraRetried),
-		"infra_escalated":            int64(s.InfraEscalated),
-		"timed_out":                  int64(s.TimedOut),
-		"code_prs_reaped":            int64(s.CodePRsReaped),
-		"stack_retargeted":           int64(s.StackRetargeted),
-		"forge_rate_limited":         int64(s.ForgeRateLimited),
+		"started":                      int64(s.Started),
+		"finished_ok":                  int64(s.FinishedOK),
+		"finished_fail":                int64(s.FinishedFail),
+		"orphans":                      int64(s.Orphans),
+		"hung":                         int64(s.Hung),
+		"quarantined":                  int64(s.Quarantined),
+		"auto_cleaned":                 int64(s.AutoCleaned),
+		"ci_held":                      int64(s.CIHeld),
+		"ci_passed":                    int64(s.CIPassed),
+		"ci_failed":                    int64(s.CIFailed),
+		"ci_relaunched":                int64(s.CIRelaunched),
+		"ci_pending_timed_out":         int64(s.CIPendingTimedOut),
+		"code_pr_closed":               int64(s.CodePRClosed),
+		"supervisor_notified":          int64(s.SupervisorNotified),
+		"issue_updated":                int64(s.IssueUpdated),
+		"pr_feedback":                  int64(s.PRFeedbackRelaunched),
+		"ci_workflow_issues_created":   int64(s.CIWorkflowIssuesCreated),
+		"ci_workflow_reruns_triggered": int64(s.CIWorkflowRerunsTriggered),
+		"ci_workflow_flakes_recovered": int64(s.CIWorkflowFlakesRecovered),
+		"rate_limited":                 int64(s.RateLimited),
+		"auth_hold":                    int64(s.AuthHold),
+		"waiting":                      int64(s.Waiting),
+		"skipped":                      int64(s.Skipped),
+		"idle_alerted":                 int64(s.IdleAlerted),
+		"stuck_alerted":                int64(s.StuckAlerted),
+		"merged":                       int64(s.Merged),
+		"merge_conflict_fixes":         int64(s.MergeConflictFixes),
+		"waiting_for_review":           int64(s.WaitingForReview),
+		"infra_retried":                int64(s.InfraRetried),
+		"infra_escalated":              int64(s.InfraEscalated),
+		"timed_out":                    int64(s.TimedOut),
+		"code_prs_reaped":              int64(s.CodePRsReaped),
+		"stack_retargeted":             int64(s.StackRetargeted),
+		"forge_rate_limited":           int64(s.ForgeRateLimited),
 	}
 }
 

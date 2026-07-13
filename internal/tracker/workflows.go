@@ -26,6 +26,12 @@ type WorkflowRun struct {
 
 	// HTMLURL points at the run in the web UI.
 	HTMLURL string
+
+	// RunAttempt is 1 for the first attempt and 2+ after the run has been
+	// re-run (by us or a human). checkCIWorkflows uses it to distinguish
+	// a fresh failure (rerun-and-wait) from one that reproduced on a
+	// re-run (file the issue).
+	RunAttempt int
 }
 
 // listGitHubWorkflowRuns fetches recent workflow runs from the GitHub Actions
@@ -66,9 +72,24 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 			RunID:        r.GetID(),
 			Conclusion:   r.GetConclusion(),
 			HTMLURL:      r.GetHTMLURL(),
+			RunAttempt:   r.GetRunAttempt(),
 		})
 	}
 	return out, nil
+}
+
+// RerunFailedJobs re-runs the failed jobs (and their dependents) of the given
+// workflow run. It is the API equivalent of `gh run rerun <id> --failed`, so
+// jobs that already succeeded are not restarted. Returns nil for non-GitHub
+// backends.
+func (c *Client) RerunFailedJobs(ctx context.Context, runID int64) error {
+	if !c.isGitHub() {
+		return nil
+	}
+	if _, err := c.gh.Actions.RerunFailedJobsByID(ctx, c.owner, c.repo, runID); err != nil {
+		return fmt.Errorf("rerun failed jobs on run %d: %w", runID, err)
+	}
+	return nil
 }
 
 // isGitHub reports whether this Client is bound to github.com only. GitHub
