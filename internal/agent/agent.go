@@ -262,6 +262,15 @@ func Run(ctx context.Context, spec StartSpec) error {
 		return err
 	}
 
+	// Prove acpx can prepare its queue directory before handing it the run. Its
+	// queue owner is spawned with stdio:"ignore", so when it dies on a bad
+	// queue dir acpx reports only a timeout — "Session queue owner failed to
+	// start" — with no exit code and no output, and the run is unexplainable
+	// (issue #815). Fail here instead, saying exactly what is wrong.
+	if err := preflightQueueDir(os.Getenv("HOME")); err != nil {
+		return err
+	}
+
 	// Drop queue-owner locks no live owner could be serving before acpx reads
 	// them. In the k8s dispatcher every worker Pod shares $HOME on a PV while
 	// the pids and sockets those locks name are pod-local, so acpx's liveness
