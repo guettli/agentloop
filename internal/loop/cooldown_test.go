@@ -233,11 +233,14 @@ func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
 	}
 }
 
-// TestAuthHoldParksLoop is the issue #733 regression test: a Claude 401 /
-// "needs reconnect" failure must park the loop in cooldown, return the
-// issue to its InputLabel and post a single "reauth needed" comment — not
-// escalate the issue to NeedSupervisor and burn a restart-budget slot the
-// way a genuine failure would.
+// TestAuthHoldParksLoop is the issue #733 regression test: a genuine Claude 401
+// must park the loop in cooldown, return the issue to its InputLabel and post a
+// single "reauth needed" comment — not escalate the issue to NeedSupervisor and
+// burn a restart-budget slot the way a genuine failure would.
+//
+// A real 401 is the ONLY thing that may reach this path. See
+// TestQueueOwnerStartFailureRetriesInsteadOfAuthHold for the counterpart that
+// pins what must not (issue #801).
 func TestAuthHoldParksLoop(t *testing.T) {
 	// Isolate HOME so a real developer-machine .credentials.json cannot
 	// accidentally auto-release the auth cooldown during the test.
@@ -298,14 +301,102 @@ func TestAuthHoldParksLoop(t *testing.T) {
 	}
 }
 
-// TestAuthHoldFromStderrOnlyReconnect is the issue #787 regression test. When
-// acpx fails to start the session, the result carries only a generic startup
+// TestQueueOwnerStartFailureRetriesInsteadOfAuthHold is the issue #801
+// regression test, and it inverts the assertion #787 used to make here.
+//
+// When acpx cannot start its queue owner, the result carries a generic startup
 // wrapper ("Session queue owner failed to start for session <uuid>") and the
-// re-auth signature ("agent needs reconnect") reaches nothing but the agent's
-// stderr. That message matches neither the auth nor the transient pattern, so
-// the run used to escalate to NeedSupervisor instead of parking the fleet.
-// The classifier must read the stderr tail and park in an auth cooldown.
-func TestAuthHoldFromStderrOnlyReconnect(t *testing.T) {
+// stderr tail carries acpx's session banner, whose trailing field reads "agent
+// needs reconnect". #787 read that banner as the "real cause" and parked the
+// whole fleet in an auth cooldown.
+//
+// It is not a cause at all: the banner is acpx's SessionConnectionStatus and
+// says only that no queue owner is running for this session yet — true on every
+// run we make, including the successful ones. Parking on it took three loops
+// down while the Claude credential was provably healthy, told the operator to
+// re-authenticate, and then re-armed the hold each time they did.
+//
+// The run must now be treated as what it is: a transient startup failure,
+// retried against the same session. No auth cooldown, no fleet-wide park.
+func TestQueueOwnerStartFailureRetriesInsteadOfAuthHold(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	// A restart dispatches a fresh acpx run in the existing clone against the
+	// persisted session, so both must be present for the retry path to engage.
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr := "[acpx] starting session\n" +
+		"[acpx] session agentloop-agentloop-issue-799 (b3b30f91-7cb3-4133-be3e-c2e4269addcd) · /data/agentloop/agentloop/issues/799 · agent needs reconnect\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// The loop must NOT be parked: no cooldown at all, and above all not an
+	// auth one. This is the assertion that would have caught the outage.
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason == cooldownReasonAuth {
+		t.Errorf("acpx queue-owner startup failure must not park the loop in an auth cooldown (issue #801); cooldown = %+v", cd)
+	}
+	if !cd.Until.IsZero() {
+		t.Errorf("acpx queue-owner startup failure must not park the loop at all; cooldown until = %v", cd.Until)
+	}
+
+	// It is retried against the same session, not escalated to a human.
+	labels := labelsOf(f, 1)
+	if !contains(labels, "loop/plan-in-process") {
+		t.Errorf("issue must stay in-process for the retry, got %v", labels)
+	}
+	if contains(labels, SupervisorLabel) {
+		t.Errorf("issue must NOT carry %s for a transient startup failure, got %v", SupervisorLabel, labels)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
+		t.Errorf("restart counter = (%q, %v), want (\"1\", true) — the run should be retried", v, ok)
+	}
+
+	// And the operator is never told to re-authenticate a healthy credential.
+	for _, c := range f.comments[1] {
+		if strings.Contains(strings.ToLower(c), "re-authentication") {
+			t.Errorf("must not ask the operator to re-authenticate on a queue-owner failure: %q", c)
+		}
+	}
+}
+
+// TestSuccessfulRunWithReconnectBannerDoesNotPark guards the plain case: acpx
+// writes its "agent needs reconnect" banner to stderr on runs that succeed
+// (issue #801 — it is printed on 100% of runs). A successful run must be
+// completely unaffected by it.
+func TestSuccessfulRunWithReconnectBannerDoesNotPark(t *testing.T) {
 	origHome := os.Getenv("HOME")
 	defer func() { _ = os.Setenv("HOME", origHome) }()
 	_ = os.Setenv("HOME", t.TempDir())
@@ -321,12 +412,13 @@ func TestAuthHoldFromStderrOnlyReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"}}` + "\n"
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stderr := "[acpx] starting session\n" +
-		"[acpx] session agentloop-agentloop-issue-787 (b3b30f91-7cb3-4133-be3e-c2e4269addcd) · /data/agentloop/agentloop/issues/787 · agent needs reconnect\n"
+	stderr := "[acpx] session agentloop-agentloop-issue-1 (b3b30f91) · /data/agentloop/agentloop/issues/1 · agent needs reconnect\n"
 	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -339,35 +431,21 @@ func TestAuthHoldFromStderrOnlyReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readCooldown: %v", err)
 	}
-	if cd.Reason != cooldownReasonAuth {
-		t.Errorf("cooldown reason = %q, want %q", cd.Reason, cooldownReasonAuth)
+	if !cd.Until.IsZero() || cd.Reason == cooldownReasonAuth {
+		t.Errorf("a successful run must never park the loop, cooldown = %+v", cd)
 	}
-
 	labels := labelsOf(f, 1)
-	if !contains(labels, "loop/plan") {
-		t.Errorf("issue must be returned to InputLabel, got %v", labels)
-	}
 	if contains(labels, SupervisorLabel) {
-		t.Errorf("issue must NOT carry %s when stderr reports a re-auth, got %v", SupervisorLabel, labels)
+		t.Errorf("a successful run must not escalate, labels = %v", labels)
 	}
-
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("expected one park comment, got %v", f.comments[1])
-	}
-	c := f.comments[1][0]
-	if !strings.Contains(strings.ToLower(c), "re-authentication") {
-		t.Errorf("park comment must name the re-auth condition: %q", c)
-	}
-	// The comment must quote the stderr line that actually identified the
-	// failure, not just the opaque startup wrapper the operator saw on #787.
-	if !strings.Contains(c, "agent needs reconnect") {
-		t.Errorf("park comment must quote the matching stderr line: %q", c)
+	if !contains(labels, "loop/plan-done") {
+		t.Errorf("a successful run must advance to the done label, got %v", labels)
 	}
 }
 
-// TestAuthHoldDoesNotBurnRestartBudget verifies that a second auth failure
-// does not escalate: the restart budget stays untouched (finishOne short
-// circuits to handleAuthHold before maybeRestart can fire) and the loop
+// TestAuthHoldDoesNotBurnRestartBudget verifies that a second genuine auth
+// failure does not escalate: the restart budget stays untouched (finishOne
+// short circuits to handleAuthHold before maybeRestart can fire) and the loop
 // stays parked without adding NeedSupervisor.
 func TestAuthHoldDoesNotBurnRestartBudget(t *testing.T) {
 	origHome := os.Getenv("HOME")
@@ -385,7 +463,7 @@ func TestAuthHoldDoesNotBurnRestartBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"agent needs reconnect"}}` + "\n"
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate. API Error: 401 Invalid authentication credentials"}}` + "\n"
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -420,12 +498,20 @@ func writeCreds(t *testing.T, home, token string, expiresAt time.Time) {
 }
 
 // TestAuthHoldSurvivesUnexpiredButRejectedToken is the issue #794 regression
-// test. A revoked token keeps its future expiresAt on disk, so the old rule
-// ("release the hold once the credentials file reports an unexpired token")
-// cleared the hold on the very next tick — the loop redispatched, acpx failed
-// with "agent needs reconnect" again, and another park comment was posted,
-// roughly one every 19s. The hold must persist while the token on disk is
-// unchanged, and release only once it is actually replaced.
+// test. A token revoked server-side keeps its future expiresAt on disk, so the
+// old rule ("release the hold once the credentials file reports an unexpired
+// token") cleared the hold on the very next tick — the loop redispatched, hit
+// the same 401, and posted another park comment, roughly one every 19s. The
+// hold must persist while the token on disk is unchanged, and release only once
+// it is actually replaced.
+//
+// Correction (#801): the failures that originally motivated #794 were NOT a
+// rejected token. They were acpx queue-owner startup failures misread as auth
+// errors via the "agent needs reconnect" session banner, on a credential that
+// was provably healthy. Server-side revocation is still a real thing and this
+// rule is still the right one for it, so the test stays — but it is now
+// exercised with a genuine 401 rather than that banner, because the banner must
+// never arm an auth hold again.
 func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
 	origHome := os.Getenv("HOME")
 	defer func() { _ = os.Setenv("HOME", origHome) }()
@@ -486,7 +572,7 @@ func TestAuthHoldPostsOneCommentPerEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"agent needs reconnect"}}` + "\n"
+		out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate. API Error: 401 Invalid authentication credentials"}}` + "\n"
 		if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
 			t.Fatal(err)
 		}

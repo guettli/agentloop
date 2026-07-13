@@ -266,12 +266,19 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // clean error with a substantive message (e.g. a tool error) would just hit
 // the same wall on retry and must escalate to a human. Rate-limit / quota
 // errors are matched separately (see RateLimitReset) and are not included here.
-// Auth failures ("needs reconnect", 401) are matched by AuthError and must not
-// appear here: a retry against the same session cannot recover from a revoked
-// or expired subscription token — the whole fleet is blocked until an operator
-// re-authenticates, so it is a global pause rather than a per-run retry
-// (issue #733).
-var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b`)
+// Auth failures (a real 401 / authentication_failed) are matched by AuthError
+// and must not appear here: a retry against the same session cannot recover
+// from a revoked or expired subscription token — the whole fleet is blocked
+// until an operator re-authenticates, so it is a global pause rather than a
+// per-run retry (issue #733).
+//
+// "Session queue owner failed to start" IS transient (issue #801). acpx starts
+// a detached queue-owner process on demand and polls ~6s for it to take its
+// lease; if it does not come up in time acpx throws that message. It is a
+// per-run startup hiccup — a fresh attempt normally succeeds — so it is
+// retried against the same session rather than escalated to a human. It is
+// emphatically NOT an auth failure; see authErrorRE for the history there.
+var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b|session queue owner failed to start`)
 
 // TransientError reports whether msg looks like a transient infrastructure or
 // API error that is worth retrying (vs. a genuine failure that should escalate).
@@ -299,9 +306,33 @@ func TransientError(msg string) bool {
 //     production).
 //   - "401 Invalid authentication credentials" (raw upstream body).
 //   - "invalid api key|token|credentials" (older / bare-Claude error text).
-//   - "agent needs reconnect" (acpx's own signal that the session is
-//     unauthenticated).
-var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed|needs? reconnect`)
+//   - "authentication_failed" (acpx's classified errorKind).
+//
+// DO NOT add "needs reconnect" back (issue #801). It reads like an auth error
+// and it is not one. acpx prints a cosmetic session banner on stderr before
+// every prompt:
+//
+//	[acpx] session <name> (<uuid>) · <cwd> · agent needs reconnect
+//
+// The trailing field is acpx's SessionConnectionStatus, which is only ever
+// "connected" or "needs reconnect", and it means nothing more than "no queue
+// owner process is running for this session yet" — acpx then starts one on
+// demand. agentloop runs acpx once per issue in a fresh worker Pod, so there
+// is never a live queue owner and the banner says "needs reconnect" on 100%
+// of runs, including the ones that succeed.
+//
+// Matching it here meant that ANY startup failure (whose ErrorMessage is the
+// generic "Session queue owner failed to start" wrapper) was read off the
+// stderr tail as a Claude auth failure, parking every loop fleet-wide on a
+// perfectly healthy credential and telling the operator to re-authenticate.
+// Re-authenticating then released the hold (it changes the credentials
+// fingerprint), the loop redispatched, hit the same runtime failure, and
+// re-parked — so the one remedy the UI offered kept the loop churning.
+//
+// Upstream renamed the field to "agent starting" in openclaw/acpx#444, but the
+// regex must not depend on that: older acpx builds still print the old wording,
+// and it is harmless as long as nothing treats it as an error.
+var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed`)
 
 // AuthError reports whether msg looks like a Claude re-auth failure. An empty
 // message is not an auth error — callers classify a result-less stream (a
@@ -335,12 +366,13 @@ func AuthErrorLine(s string) string {
 // "authentication_failed" explicitly) and falls back to a text match on
 // ErrorMessage for older builds where only the message text is populated.
 //
-// A re-auth can also fail *outside* the result: when acpx cannot start the
-// session at all, ErrorMessage carries a generic startup wrapper ("Session
-// queue owner failed to start for session <uuid>") and the real cause ("agent
-// needs reconnect") reaches only the agent's stderr. Callers that hold the run
-// directory must therefore also test the stderr tail — see loop.authFailure
-// (issue #787).
+// Callers holding the run directory also scan the agent's stderr tail via
+// AuthErrorLine (loop.authFailure), which still earns its keep: an agent that
+// dies before writing output.json can leave a real "Failed to authenticate" on
+// stderr and nowhere else. What that scan must NOT do is treat acpx's "agent
+// needs reconnect" session banner as an auth signal — that is what #787 did,
+// and it is why a healthy credential parked the fleet (see authErrorRE and
+// issue #801).
 func IsAuthError(res Result) bool {
 	if strings.EqualFold(res.ErrorKind, "authentication_failed") {
 		return true
@@ -392,11 +424,17 @@ func IsRateLimit(res Result) bool {
 // now. It never fails: a missing / unreadable / malformed credentials file is
 // simply "not valid".
 //
-// An unexpired expiresAt does NOT mean the token works: a revoked or
-// server-side-invalidated token keeps its future expiry on disk while every
-// run fails with "agent needs reconnect" (issue #794). So this is a necessary
-// but not sufficient condition for releasing an auth hold — see
-// CredentialsFingerprint.
+// An unexpired expiresAt does NOT mean the token works: a token revoked
+// server-side keeps its future expiry on disk while every run fails with a
+// genuine 401. So this is a necessary but not sufficient condition for
+// releasing an auth hold — see CredentialsFingerprint.
+//
+// Historical note (#794, corrected by #801): the "unexpired but rejected"
+// state was originally diagnosed from runs failing with "agent needs
+// reconnect". That was a misreading — the token was fine and the message was
+// acpx's cosmetic session banner (see authErrorRE). Server-side revocation is
+// still real and still possible, so the fingerprint rule below stays; only the
+// evidence that motivated it was wrong.
 func AuthCredentialsValid(home string, now time.Time) bool {
 	creds := readCredentials(home)
 	if creds == nil || creds.ExpiresAt <= 0 {
