@@ -2311,8 +2311,8 @@ func TestWatchdogLeavesRecentAgent(t *testing.T) {
 
 // TestRunFailureCommentIncludesStderrTail verifies that the NeedSupervisor
 // comment posted on agent failure carries the tail of run-XXXX/stderr in a
-// fenced code block, so a supervisor can diagnose the crash from the issue
-// alone (issue #14).
+// wrappable HTML block, so a supervisor can diagnose the crash from the issue
+// alone (issue #14) without horizontal scroll (issue #788).
 func TestRunFailureCommentIncludesStderrTail(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")
@@ -2344,11 +2344,44 @@ func TestRunFailureCommentIncludesStderrTail(t *testing.T) {
 	if !strings.Contains(c, "panic: segfault") || !strings.Contains(c, "goroutine 1 [running]") {
 		t.Fatalf("comment should include stderr tail: %q", c)
 	}
-	if !strings.Contains(c, "```") {
-		t.Fatalf("comment should fence stderr in a code block: %q", c)
+	if strings.Contains(c, "```") {
+		t.Fatalf("comment should not use a fenced code block (renders as non-wrapping <pre>): %q", c)
 	}
-	if !strings.Contains(c, "agent stderr tail") {
-		t.Fatalf("comment should label the stderr section: %q", c)
+	if !strings.Contains(c, "<details><summary>agent stderr tail</summary>") {
+		t.Fatalf("comment should wrap stderr in a <details> block labelled 'agent stderr tail': %q", c)
+	}
+	if !strings.Contains(c, "</details>") {
+		t.Fatalf("comment should close the <details> block: %q", c)
+	}
+}
+
+// TestStderrTailEscapesHTMLAndWraps verifies that stderrTail HTML-escapes each
+// line, wraps every line in <code>, joins them with <br>, and uses a <details>
+// block instead of a fenced code block — so long lines wrap in the browser
+// (issue #788).
+func TestStderrTailEscapesHTMLAndWraps(t *testing.T) {
+	dir := t.TempDir()
+	stderr := "boom: <html> & \"quotes\"\nline 2 with `backticks`\n"
+	if err := os.WriteFile(filepath.Join(dir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := stderrTail(dir)
+	if strings.Contains(got, "```") {
+		t.Fatalf("stderrTail should not emit a fenced code block: %q", got)
+	}
+	if strings.Contains(got, "<pre") {
+		t.Fatalf("stderrTail should not emit a <pre> tag: %q", got)
+	}
+	for _, want := range []string{
+		"<details><summary>agent stderr tail</summary>",
+		"<code>boom: &lt;html&gt; &amp; &#34;quotes&#34;</code>",
+		"<br>",
+		"<code>line 2 with `backticks`</code>",
+		"</details>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stderrTail output missing %q\ngot: %s", want, got)
+		}
 	}
 }
 
@@ -2422,7 +2455,7 @@ func TestRunFailureCommentWithoutStderrOmitsTail(t *testing.T) {
 		t.Fatalf("expected one comment, got %v", f.comments[1])
 	}
 	c := f.comments[1][0]
-	if strings.Contains(c, "agent stderr tail") || strings.Contains(c, "```") {
+	if strings.Contains(c, "agent stderr tail") || strings.Contains(c, "<details><summary>agent stderr tail") {
 		t.Fatalf("comment should not include a stderr section when stderr is empty: %q", c)
 	}
 }
