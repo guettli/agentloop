@@ -11,6 +11,12 @@
 // tenant=agentloop here, which is what scopes an instance to its own rows in
 // the shared otelhouse ClickHouse).
 //
+// When AGENTLOOP_OTLP_TOKEN_FILE is set (see internal/otlpauth), the exporter
+// presents the file's contents as a bearer token on every request rather than
+// baking the static OTEL_EXPORTER_OTLP_HEADERS into the client — the projected
+// ServiceAccount token the kubelet rotates hourly cannot survive being read
+// once at pod start.
+//
 // Spans go straight to the multi-tenant otelhouse gateway — there is no
 // collector in agentloop's namespace. The gateway verifies the JWT, stamps the
 // tenant it claims and writes through the stock clickhouseexporter.
@@ -36,6 +42,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/guettli/agentloop/internal/buildinfo"
+	"github.com/guettli/agentloop/internal/otlpauth"
 )
 
 // ServiceName is the service.name every span, log and metric from this process
@@ -84,7 +91,16 @@ func Setup(ctx context.Context) (shutdown func(context.Context) error, err error
 		return noop, nil
 	}
 
-	exp, err := otlptracehttp.New(ctx)
+	var opts []otlptracehttp.Option
+	client, err := otlpauth.HTTPClient()
+	if err != nil {
+		return noop, fmt.Errorf("tracing: build OTLP auth client: %w", err)
+	}
+	if client != nil {
+		opts = append(opts, otlptracehttp.WithHTTPClient(client))
+	}
+
+	exp, err := otlptracehttp.New(ctx, opts...)
 	if err != nil {
 		return noop, fmt.Errorf("tracing: build OTLP exporter: %w", err)
 	}

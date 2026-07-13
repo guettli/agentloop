@@ -39,6 +39,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/forgeapi"
+	"github.com/guettli/agentloop/internal/otlpauth"
 )
 
 // scopeName namespaces the meter, matching internal/tracing's tracer scope.
@@ -226,11 +227,20 @@ func NewRegistry() *Registry {
 		opts = append(opts, sdkmetric.WithReader(promExp))
 	}
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") != "" {
-		otlpExp, err := otlpmetrichttp.New(ctx)
+		var expOpts []otlpmetrichttp.Option
+		client, err := otlpauth.HTTPClient()
 		if err != nil {
 			slog.Warn("metrics: OTLP push exporter disabled", "err", err)
 		} else {
-			opts = append(opts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(otlpExp)))
+			if client != nil {
+				expOpts = append(expOpts, otlpmetrichttp.WithHTTPClient(client))
+			}
+			otlpExp, err := otlpmetrichttp.New(ctx, expOpts...)
+			if err != nil {
+				slog.Warn("metrics: OTLP push exporter disabled", "err", err)
+			} else {
+				opts = append(opts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(otlpExp)))
+			}
 		}
 	}
 
