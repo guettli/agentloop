@@ -552,17 +552,29 @@ func TestTransientError(t *testing.T) {
 		"tool execution failed: file not found",
 		"the model refused to answer",
 		"invalid request: missing field",
-		// "agent needs reconnect" used to be treated as transient. It is
-		// now an auth-error signal (see AuthError / issue #733): a retry
-		// against the same session cannot recover from a revoked or
-		// expired subscription token, so the loop parks in cooldown
-		// rather than burning restart budgets.
-		"agent needs reconnect",
 	}
 	for _, msg := range genuine {
 		if TransientError(msg) {
 			t.Errorf("TransientError(%q) = true, want false", msg)
 		}
+	}
+}
+
+// TestTransientErrorQueueOwnerStartFailure pins the classification of acpx's
+// queue-owner startup failure (issue #801). acpx spawns a detached queue-owner
+// process and polls ~6s for it to take its lease; when it does not come up in
+// time the run fails with this wrapper and no tokens are consumed. It is a
+// per-run startup hiccup — retry against the same session — and must be
+// classified as transient rather than as an auth failure (which parked the
+// whole fleet on a healthy credential) or a genuine failure (which would
+// escalate the issue to a human for something a retry fixes).
+func TestTransientErrorQueueOwnerStartFailure(t *testing.T) {
+	msg := "Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"
+	if !TransientError(msg) {
+		t.Errorf("TransientError(%q) = false, want true", msg)
+	}
+	if AuthError(msg) {
+		t.Errorf("AuthError(%q) = true, want false — a queue-owner startup failure is not an auth failure", msg)
 	}
 }
 
@@ -580,8 +592,6 @@ func TestAuthError(t *testing.T) {
 		"invalid oauth token",
 		"invalid authentication credentials",
 		"authentication_failed",
-		"agent needs reconnect",
-		"needs reconnect",
 	}
 	for _, msg := range authFailures {
 		if !AuthError(msg) {
@@ -596,6 +606,19 @@ func TestAuthError(t *testing.T) {
 		"the model refused to answer",
 		"invalid request: missing field",
 		"503 Service Unavailable",
+		// Issue #801. acpx prints a session banner before every prompt whose
+		// trailing field is its SessionConnectionStatus — only ever
+		// "connected" or "needs reconnect". "needs reconnect" means no queue
+		// owner is running for this session yet, which is true on 100% of our
+		// runs (one fresh worker Pod per issue) including the ones that
+		// succeed. Treating it as an auth error parked every loop fleet-wide
+		// on a healthy token. It must never match again.
+		"agent needs reconnect",
+		"needs reconnect",
+		"[acpx] session agentloop-agentloop-issue-799 (b3b30f91) · /data/issues/799 · agent needs reconnect",
+		// The generic startup wrapper that accompanied it is not auth either;
+		// it is transient (see TestTransientErrorQueueOwnerStartFailure).
+		"Session queue owner failed to start for session b3b30f91",
 	}
 	for _, msg := range nonAuth {
 		if AuthError(msg) {
@@ -604,19 +627,35 @@ func TestAuthError(t *testing.T) {
 	}
 }
 
-// TestAuthErrorLine covers the multi-line variant used to scan an agent
-// stderr tail (issue #787): it must return the single line carrying the
-// re-auth signature, so the park comment quotes that line rather than the
-// whole blob, and "" when no line matches.
+// TestAuthErrorLine covers the multi-line variant used to scan an agent stderr
+// tail: it must return the single line carrying a genuine re-auth signature, so
+// the park comment quotes that line rather than the whole blob, and "" when no
+// line matches.
+//
+// The scan still earns its keep — an agent that dies before writing output.json
+// can leave a real 401 on stderr and nowhere else — but it must ignore acpx's
+// session banner, which is on every stderr tail we ever collect (issue #801).
 func TestAuthErrorLine(t *testing.T) {
 	tail := "[acpx] starting session\n" +
-		"[acpx] session agentloop-agentloop-issue-787 (b3b30f91) · /data/issues/787 · agent needs reconnect\n"
+		"[acpx] session agentloop-agentloop-issue-787 (b3b30f91) · /data/issues/787 · agent needs reconnect\n" +
+		"Failed to authenticate. API Error: 401 Invalid authentication credentials\n"
 	got := AuthErrorLine(tail)
-	if !strings.Contains(got, "agent needs reconnect") {
-		t.Errorf("AuthErrorLine returned %q, want the line carrying the reconnect signature", got)
+	if !strings.Contains(got, "Failed to authenticate") {
+		t.Errorf("AuthErrorLine returned %q, want the line carrying the genuine 401", got)
+	}
+	if strings.Contains(got, "needs reconnect") {
+		t.Errorf("AuthErrorLine must not treat the acpx session banner as auth, got %q", got)
 	}
 	if strings.Contains(got, "starting session") {
 		t.Errorf("AuthErrorLine must return only the matching line, got %q", got)
+	}
+	// A stderr tail carrying nothing but the banner (the shape of every
+	// startup failure we saw in production) must yield no auth signature at
+	// all — this is the regression that parked the fleet.
+	bannerOnly := "[acpx] starting session\n" +
+		"[acpx] session agentloop-agentloop-issue-799 (b3b30f91) · /data/issues/799 · agent needs reconnect\n"
+	if l := AuthErrorLine(bannerOnly); l != "" {
+		t.Errorf("AuthErrorLine on a banner-only tail = %q, want \"\" (issue #801)", l)
 	}
 	if l := AuthErrorLine("[acpx] starting session\n[acpx] tool failed: file not found\n"); l != "" {
 		t.Errorf("AuthErrorLine on a non-auth tail = %q, want \"\"", l)

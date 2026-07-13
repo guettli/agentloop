@@ -88,12 +88,17 @@ type tickStats struct {
 	// (see finishOne, rateLimitWait).
 	rateLimited int
 
-	// authHold counts agent runs that failed with a Claude re-auth error
-	// (subscription token expired or revoked) and parked the loop in cooldown
-	// instead of escalating to NeedSupervisor. The cooldown is auto-released
-	// when the credentials file reports a valid token, so a Web UI reconnect
-	// resumes parked issues without waiting for the timed backstop (issue
-	// #733).
+	// authHold counts agent runs that failed with a genuine Claude re-auth
+	// error (a 401 / authentication_failed — the subscription token is expired
+	// or revoked) and parked the loop in cooldown instead of escalating to
+	// NeedSupervisor. The cooldown is released once the credentials on disk
+	// actually change, so a Web UI reconnect resumes parked issues without
+	// waiting for the timed backstop (issues #733, #794).
+	//
+	// A non-zero value here means the credential really is being rejected. It
+	// must never be reachable from acpx's "agent needs reconnect" session
+	// banner, which is printed on every run and means nothing (issue #801) —
+	// see agent.authErrorRE.
 	authHold int
 
 	// waiting counts InputLabel issues that were skipped this tick because
