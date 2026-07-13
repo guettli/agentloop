@@ -706,14 +706,16 @@ func TestTransientError(t *testing.T) {
 	}
 }
 
-// TestTransientErrorQueueOwnerStartFailure pins the classification of acpx's
-// queue-owner startup failure (issue #801). acpx spawns a detached queue-owner
-// process and polls ~6s for it to take its lease; when it does not come up in
-// time the run fails with this wrapper and no tokens are consumed. It is a
-// per-run startup hiccup — retry against the same session — and must be
-// classified as transient rather than as an auth failure (which parked the
-// whole fleet on a healthy credential) or a genuine failure (which would
-// escalate the issue to a human for something a retry fixes).
+// TestTransientErrorQueueOwnerStartFailure pins the retry classification of
+// acpx's "Session queue owner failed to start" wrapper. The deterministic
+// permission failure that produced this message across the 2026-07-12/13
+// outage (root-owned $HOME/.acpx/queues emptyDir → uid-1000 chmod EPERM →
+// queue-owner dies silently) is now fixed at the mount (#814) and caught
+// before acpx runs by the worker preflight (#816). What remains — a
+// hypothesised startup race we have never observed — is retried against the
+// same session; see transientErrorRE for the full rationale. It must never be
+// classified as an auth failure (which parked the whole fleet on a healthy
+// credential) or a genuine failure (which would escalate on a race).
 func TestTransientErrorQueueOwnerStartFailure(t *testing.T) {
 	msg := "Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"
 	if !TransientError(msg) {
