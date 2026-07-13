@@ -46,6 +46,9 @@ type countingTracker struct {
 	workflowRunsErr     error
 	listWorkflowRunsHit int32
 
+	rerunFailedRuns []int64
+	rerunFailedErr  error
+
 	openPRs        []PR
 	openPRsErr     error
 	listOpenPRsHit int32
@@ -144,6 +147,10 @@ func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, erro
 		return nil, c.workflowRunsErr
 	}
 	return c.workflowRuns, nil
+}
+func (c *countingTracker) RerunFailedJobs(_ context.Context, runID int64) error {
+	c.rerunFailedRuns = append(c.rerunFailedRuns, runID)
+	return c.rerunFailedErr
 }
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
 	return forges.Issue{}, nil

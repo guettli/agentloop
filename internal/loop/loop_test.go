@@ -135,6 +135,16 @@ type fakeTracker struct {
 	// exercise the CI workflow check).
 	workflowRuns []tracker.WorkflowRun
 
+	// rerunFailedRuns records every RerunFailedJobs invocation in call
+	// order, so tests can assert that checkCIWorkflows re-ran the right
+	// run (and only failing ones) before filing an issue.
+	rerunFailedRuns []int64
+
+	// rerunFailedErr, when non-nil, is the error RerunFailedJobs returns.
+	// Tests use it to model a rerun that the forge refused (e.g. a 403
+	// "not allowed to rerun") so checkCIWorkflows falls back to filing.
+	rerunFailedErr error
+
 	// nextIssueNumber is the number assigned to the next CreateIssue
 	// call. It starts at 1000 to keep auto-created issue numbers well
 	// clear of the small literal numbers tests use for fixtures.
@@ -509,6 +519,27 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 
 func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
 	return append([]tracker.WorkflowRun(nil), f.workflowRuns...), nil
+}
+
+func (f *fakeTracker) RerunFailedJobs(_ context.Context, runID int64) error {
+	if f.rerunFailedErr != nil {
+		return f.rerunFailedErr
+	}
+	f.rerunFailedRuns = append(f.rerunFailedRuns, runID)
+	// Model the forge's own state change: after RerunFailedJobsByID the
+	// same run's attempt increments and its conclusion is cleared until
+	// the new attempt completes. Tests that want to observe the "re-run
+	// still failing" path set run_attempt >= 2 directly in workflowRuns.
+	for i := range f.workflowRuns {
+		if f.workflowRuns[i].RunID == runID {
+			if f.workflowRuns[i].RunAttempt < 1 {
+				f.workflowRuns[i].RunAttempt = 1
+			}
+			f.workflowRuns[i].RunAttempt++
+			f.workflowRuns[i].Conclusion = ""
+		}
+	}
+	return nil
 }
 
 func (f *fakeTracker) GetPR(_ context.Context, number int) (*tracker.PRDetail, error) {
