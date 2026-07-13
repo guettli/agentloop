@@ -278,6 +278,21 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // per-run startup hiccup — a fresh attempt normally succeeds — so it is
 // retried against the same session rather than escalated to a human. It is
 // emphatically NOT an auth failure; see authErrorRE for the history there.
+//
+// WORKAROUND, upstream: https://github.com/openclaw/acpx/pull/444 (see its
+// "Notes" section) and our issue #804.
+//
+// Retrying is a coping mechanism, not a diagnosis. acpx spawns the queue owner
+// with stdio:"ignore", so when it dies we get this message and nothing else —
+// no exit code, no stderr, no cause. The 2026-07-13 outage was never explained
+// for exactly that reason and could not be reproduced afterwards. We retry
+// because a blind retry is the best available response to an error we are not
+// allowed to see.
+//
+// Remove this clause once acpx surfaces the owner's failure cause and we can
+// classify on it properly (a spawn error handler, the owner's exit code in the
+// thrown error, a configurable startup budget). Until then, deleting it would
+// send every startup hiccup to NeedSupervisor.
 var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b|session queue owner failed to start`)
 
 // TransientError reports whether msg looks like a transient infrastructure or
@@ -329,9 +344,14 @@ func TransientError(msg string) bool {
 // fingerprint), the loop redispatched, hit the same runtime failure, and
 // re-parked — so the one remedy the UI offered kept the loop churning.
 //
-// Upstream renamed the field to "agent starting" in openclaw/acpx#444, but the
-// regex must not depend on that: older acpx builds still print the old wording,
-// and it is harmless as long as nothing treats it as an error.
+// Upstream fix (pending): https://github.com/openclaw/acpx/pull/444 renames the
+// status to "agent starting".
+//
+// That PR does NOT make this exclusion removable, and it never will. Two
+// reasons: older acpx builds still print the old wording, and matching it was
+// wrong on its own terms — a session-connection status is not an auth signal,
+// whatever it is called. Keep the negative match here permanently; the upstream
+// rename only stops the string being alarming in logs.
 var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed`)
 
 // AuthError reports whether msg looks like a Claude re-auth failure. An empty
