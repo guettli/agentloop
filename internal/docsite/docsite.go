@@ -11,6 +11,7 @@ package docsite
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -18,8 +19,10 @@ import (
 	"strings"
 
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
 )
 
 // Page is one entry in the documentation navigation. Slug is the URL segment
@@ -37,9 +40,31 @@ type Page struct {
 // rendered once at New so a request only writes bytes and a bad manifest fails
 // at startup rather than on the first visitor.
 type Site struct {
-	pages     []Page
-	rendered  map[string][]byte // slug -> full HTML page
-	indexSlug string
+	pages       []Page
+	rendered    map[string][]byte // slug -> full HTML page
+	indexSlug   string
+	searchIndex []byte // JSON payload served at /search-index.json
+}
+
+// searchHeading is one heading captured for the client-side search index. The
+// ID field is goldmark's auto-generated slug so the client can link directly to
+// /docs/<page>#<id>.
+type searchHeading struct {
+	Level int    `json:"level"`
+	Text  string `json:"text"`
+	ID    string `json:"id"`
+}
+
+// searchEntry is one page's contribution to the search index. Text is the raw
+// markdown source so a query like "config.yaml" hits code samples verbatim; the
+// corpus is tiny (the whole embedded docs tree is well under 100 KB) so we
+// ship the whole thing to the browser rather than building a real inverted
+// index.
+type searchEntry struct {
+	Slug     string          `json:"slug"`
+	Title    string          `json:"title"`
+	Headings []searchHeading `json:"headings"`
+	Text     string          `json:"text"`
 }
 
 // New renders every page in the manifest from content and returns the site.
@@ -59,6 +84,7 @@ func New(content fs.FS, pages []Page) (*Site, error) {
 		rendered:  make(map[string][]byte, len(pages)),
 		indexSlug: pages[0].Slug,
 	}
+	entries := make([]searchEntry, 0, len(pages))
 	for _, p := range pages {
 		if p.Slug == "" {
 			return nil, fmt.Errorf("docsite: page %q has an empty slug", p.Title)
@@ -70,8 +96,12 @@ func New(content fs.FS, pages []Page) (*Site, error) {
 		if err != nil {
 			return nil, fmt.Errorf("docsite: read %q: %w", p.File, err)
 		}
+		// Parse once so we can both render HTML and walk the AST for headings —
+		// avoiding a second parse pass and keeping the auto-generated heading
+		// IDs consistent between the rendered page and the search results.
+		doc := md.Parser().Parse(text.NewReader(src))
 		var body bytes.Buffer
-		if err := md.Convert(src, &body); err != nil {
+		if err := md.Renderer().Render(&body, src, doc); err != nil {
 			return nil, fmt.Errorf("docsite: render %q: %w", p.File, err)
 		}
 		// body is goldmark output from first-party markdown embedded in the
@@ -81,8 +111,63 @@ func New(content fs.FS, pages []Page) (*Site, error) {
 			return nil, fmt.Errorf("docsite: shell %q: %w", p.File, err)
 		}
 		s.rendered[p.Slug] = full
+		entries = append(entries, searchEntry{
+			Slug:     p.Slug,
+			Title:    p.Title,
+			Headings: extractHeadings(doc, src),
+			Text:     string(src),
+		})
 	}
+	idxJSON, err := json.Marshal(entries)
+	if err != nil {
+		return nil, fmt.Errorf("docsite: build search index: %w", err)
+	}
+	s.searchIndex = idxJSON
 	return s, nil
+}
+
+// extractHeadings walks doc and collects every heading with its rendered text
+// and auto-generated ID. Text nodes inside inline formatting (emphasis, links,
+// code spans) are concatenated so the search snippet matches what the reader
+// sees.
+func extractHeadings(doc ast.Node, src []byte) []searchHeading {
+	var out []searchHeading
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		h, ok := n.(*ast.Heading)
+		if !ok {
+			return ast.WalkContinue, nil
+		}
+		var buf strings.Builder
+		collectText(h, src, &buf)
+		id := ""
+		if v, ok := h.AttributeString("id"); ok {
+			if b, ok := v.([]byte); ok {
+				id = string(b)
+			}
+		}
+		out = append(out, searchHeading{
+			Level: h.Level,
+			Text:  strings.TrimSpace(buf.String()),
+			ID:    id,
+		})
+		return ast.WalkSkipChildren, nil
+	})
+	return out
+}
+
+// collectText concatenates every ast.Text descendant of n into buf, using the
+// original source bytes referenced by each text segment.
+func collectText(n ast.Node, src []byte, buf *strings.Builder) {
+	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+		if t, ok := child.(*ast.Text); ok {
+			buf.Write(t.Segment.Value(src))
+			continue
+		}
+		collectText(child, src, buf)
+	}
 }
 
 // ServeHTTP resolves the request path (already stripped of the /docs/ prefix by
@@ -90,6 +175,12 @@ func New(content fs.FS, pages []Page) (*Site, error) {
 // bare index slug both serve the first page; anything else 404s.
 func (s *Site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slug := strings.Trim(r.URL.Path, "/")
+	if slug == searchIndexPath {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write(s.searchIndex)
+		return
+	}
 	slug = strings.TrimSuffix(slug, ".md") // tolerate links written as page.md
 	if slug == "" {
 		slug = s.indexSlug
@@ -105,6 +196,11 @@ func (s *Site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	_, _ = w.Write(html)
 }
+
+// searchIndexPath is the URL segment (under /docs/) that serves the JSON
+// search corpus. Kept in a constant so the template and the handler can not
+// drift.
+const searchIndexPath = "search-index.json"
 
 // navLink is one rendered sidebar entry.
 type navLink struct {
@@ -160,11 +256,25 @@ header.topbar .brand{font-weight:700;letter-spacing:.02em;font-size:1.05rem}
 header.topbar .muted{color:var(--muted)}
 .layout{display:flex;max-width:1100px;margin:0 auto;gap:2rem;padding:1.5rem 1.25rem;align-items:flex-start}
 nav.side{flex:0 0 220px;position:sticky;top:4rem}
-nav.side ul{list-style:none;margin:0;padding:0}
-nav.side li{margin:.15rem 0}
-nav.side a{display:block;padding:.35rem .6rem;border-radius:var(--radius);color:var(--fg)}
-nav.side a:hover{background:var(--panel);text-decoration:none}
-nav.side a.current{background:var(--panel-2);color:var(--accent);font-weight:600}
+nav.side ul.docnav{list-style:none;margin:0;padding:0}
+nav.side ul.docnav li{margin:.15rem 0}
+nav.side ul.docnav a{display:block;padding:.35rem .6rem;border-radius:var(--radius);color:var(--fg)}
+nav.side ul.docnav a:hover{background:var(--panel);text-decoration:none}
+nav.side ul.docnav a.current{background:var(--panel-2);color:var(--accent);font-weight:600}
+.docsearch{margin:0 0 1rem}
+.docsearch input{width:100%;padding:.4rem .6rem;background:var(--panel);color:var(--fg);border:1px solid var(--border);border-radius:var(--radius);font:inherit}
+.docsearch input:focus{outline:none;border-color:var(--accent)}
+.docsearch-results{margin:.5rem 0 0;padding:0;list-style:none;max-height:60vh;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel)}
+.docsearch-results[hidden]{display:none}
+.docsearch-results li{border-bottom:1px solid var(--border)}
+.docsearch-results li:last-child{border-bottom:none}
+.docsearch-results a{display:block;padding:.5rem .6rem;color:var(--fg)}
+.docsearch-results a:hover,.docsearch-results a:focus{background:var(--panel-2);text-decoration:none}
+.docsearch-results .title{display:block;color:var(--accent);font-weight:600;font-size:.9rem}
+.docsearch-results .heading{display:block;color:var(--muted);font-size:.8rem;margin-top:.1rem}
+.docsearch-results .snippet{display:block;color:var(--muted);font-size:.8rem;margin-top:.2rem;line-height:1.4;overflow-wrap:break-word}
+.docsearch-results .snippet mark{background:rgba(79,140,255,.25);color:var(--fg);padding:0 .1em;border-radius:3px}
+.docsearch-results .empty{padding:.5rem .6rem;color:var(--muted);font-size:.85rem}
 main.content{flex:1;min-width:0;max-width:760px;overflow-wrap:break-word}
 main.content h1{margin-top:0;line-height:1.25}
 main.content h2{margin-top:2rem;padding-top:.4rem;border-top:1px solid var(--border)}
@@ -189,7 +299,12 @@ footer{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem;border-top:1px soli
 </header>
 <div class="layout">
   <nav class="side">
-    <ul>
+    <form class="docsearch" role="search" onsubmit="return false">
+      <label for="docsearch-input" class="sr-only" style="position:absolute;left:-9999px">Search the docs</label>
+      <input id="docsearch-input" type="search" placeholder="Search docs…" autocomplete="off" spellcheck="false">
+      <ul id="docsearch-results" class="docsearch-results" hidden></ul>
+    </form>
+    <ul class="docnav">
       {{range .Nav}}<li><a href="{{.Href}}"{{if .Current}} class="current" aria-current="page"{{end}}>{{.Title}}</a></li>{{end}}
     </ul>
   </nav>
@@ -201,6 +316,118 @@ footer{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem;border-top:1px soli
   <a href="/">← Back to the AgentLoop app</a> ·
   <a href="https://github.com/guettli/agentloop">Source on GitHub</a>
 </footer>
+<script>
+// Client-side search: fetch the prebuilt JSON index on first keystroke, then
+// filter with case-insensitive substring matching. The corpus is tiny (whole
+// docs tree well under 100 KB) so no library, no fuzzy matching — the reader's
+// typed string appears verbatim in the doc or it does not. Ranks title >
+// heading > body so "features" hits the Features page first.
+(function(){
+  var input = document.getElementById('docsearch-input');
+  var results = document.getElementById('docsearch-results');
+  if (!input || !results) return;
+  var indexPromise = null;
+  function loadIndex(){
+    if (!indexPromise){
+      indexPromise = fetch('/docs/search-index.json',{credentials:'same-origin'})
+        .then(function(r){ if(!r.ok) throw new Error('index '+r.status); return r.json(); });
+    }
+    return indexPromise;
+  }
+  function escapeHTML(s){
+    return String(s).replace(/[&<>"']/g,function(c){
+      return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
+    });
+  }
+  function snippet(text, q, radius){
+    var lower = text.toLowerCase();
+    var qlower = q.toLowerCase();
+    var idx = lower.indexOf(qlower);
+    if (idx < 0) return '';
+    var start = Math.max(0, idx - radius);
+    var end = Math.min(text.length, idx + q.length + radius);
+    var raw = text.slice(start, end);
+    var rawLower = raw.toLowerCase();
+    var out = '';
+    var cursor = 0;
+    var pos = rawLower.indexOf(qlower, 0);
+    while (pos !== -1){
+      out += escapeHTML(raw.slice(cursor, pos)) + '<mark>' + escapeHTML(raw.slice(pos, pos + qlower.length)) + '</mark>';
+      cursor = pos + qlower.length;
+      pos = rawLower.indexOf(qlower, cursor);
+    }
+    out += escapeHTML(raw.slice(cursor));
+    return (start > 0 ? '…' : '') + out.replace(/\s+/g,' ').trim() + (end < text.length ? '…' : '');
+  }
+  function rank(pages, q){
+    var qlower = q.toLowerCase();
+    var hits = [];
+    for (var i = 0; i < pages.length; i++){
+      var page = pages[i];
+      var titleHit = page.title.toLowerCase().indexOf(qlower) >= 0;
+      var headingHit = null;
+      var headings = page.headings || [];
+      for (var j = 0; j < headings.length; j++){
+        if (headings[j].text.toLowerCase().indexOf(qlower) >= 0){ headingHit = headings[j]; break; }
+      }
+      var bodyHit = page.text.toLowerCase().indexOf(qlower) >= 0;
+      if (!titleHit && !headingHit && !bodyHit) continue;
+      var score = 0;
+      if (titleHit) score += 100;
+      if (headingHit) score += 50;
+      if (bodyHit) score += 10;
+      hits.push({page:page, score:score, heading:headingHit, body:bodyHit});
+    }
+    hits.sort(function(a,b){ return b.score - a.score; });
+    return hits.slice(0, 10);
+  }
+  function render(hits, q){
+    if (!hits.length){
+      results.innerHTML = '<li class="empty">No matches for “' + escapeHTML(q) + '”.</li>';
+      results.hidden = false;
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < hits.length; i++){
+      var h = hits[i];
+      var href = '/docs/' + encodeURIComponent(h.page.slug);
+      var headingLine = '';
+      var snip = '';
+      if (h.heading){
+        if (h.heading.id) href += '#' + encodeURIComponent(h.heading.id);
+        headingLine = '<span class="heading">' + escapeHTML(h.heading.text) + '</span>';
+        snip = snippet(h.heading.text, q, 40) || snippet(h.page.text, q, 40);
+      } else if (h.body){
+        snip = snippet(h.page.text, q, 40);
+      }
+      html += '<li><a href="' + href + '">' +
+        '<span class="title">' + escapeHTML(h.page.title) + '</span>' +
+        headingLine +
+        (snip ? '<span class="snippet">' + snip + '</span>' : '') +
+        '</a></li>';
+    }
+    results.innerHTML = html;
+    results.hidden = false;
+  }
+  var debounce;
+  input.addEventListener('input', function(){
+    clearTimeout(debounce);
+    var q = input.value.trim();
+    if (!q){ results.hidden = true; results.innerHTML = ''; return; }
+    debounce = setTimeout(function(){
+      loadIndex().then(function(idx){ render(rank(idx, q), q); })
+        .catch(function(){ results.innerHTML = '<li class="empty">Search unavailable.</li>'; results.hidden = false; });
+    }, 80);
+  });
+  input.addEventListener('keydown', function(e){
+    if (e.key === 'Escape'){ input.value = ''; results.hidden = true; results.innerHTML = ''; }
+  });
+  document.addEventListener('click', function(e){
+    if (!results.contains(e.target) && e.target !== input){ results.hidden = true; }
+  });
+  input.addEventListener('focus', function(){ if (input.value.trim()) results.hidden = false; });
+})();
+</script>
 <script type="module">
 // Goldmark emits fenced mermaid blocks as <pre><code class="language-mermaid">;
 // mermaid.js reads from an element with class "mermaid", so rewrite each block
