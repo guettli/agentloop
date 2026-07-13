@@ -589,6 +589,82 @@ func TestAuthHoldPostsOneCommentPerEvent(t *testing.T) {
 	}
 }
 
+// TestAuthHoldStaysQuietAcrossBackstopRetries is the issue #799 regression
+// test. TestAuthHoldPostsOneCommentPerEvent above only exercises retries inside
+// one backstop window, which is not how the loop actually behaves over hours:
+// the backstop elapses on purpose (so a transient failure is eventually
+// retried), the loop redispatches into the same broken credentials, and parks
+// again. Keying the park comment on the cooldown's until-timestamp made every
+// one of those retries look like a fresh event — issue #799 collected an
+// identical "needs re-authentication" comment every ~35 minutes for 13 hours.
+//
+// The auth event is identified by the credentials that are failing, so as long
+// as nobody reconnects, there is exactly one comment and one supervisor
+// notification, however many backstop windows come and go.
+func TestAuthHoldStaysQuietAcrossBackstopRetries(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	home := t.TempDir()
+	_ = os.Setenv("HOME", home)
+	writeCreds(t, home, "revoked-token", now().Add(400*time.Hour))
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	n := &recordedNotifier{}
+	r.Notifier = n
+	clk := setStuckNow(r, now())
+
+	// One park: the backstop has elapsed, so the loop redispatched the issue
+	// (in-process) and the run failed against the same rejected token again.
+	authRun := func() {
+		t.Helper()
+		if err := f.SetLabels(context.Background(), 1, []string{"loop/plan-in-process"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+			t.Fatal(err)
+		}
+		runDir, err := r.store(1).CreateRun(r.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate. API Error: 401 Invalid authentication credentials"}}` + "\n"
+		if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+
+	// Six parks spread over ~3.5h: each one lands after the previous hold's
+	// backstop has elapsed, which is exactly the cadence from #799.
+	for range 6 {
+		authRun()
+		*clk = clk.Add(authHoldBackstop + 5*time.Minute)
+	}
+
+	if got := len(f.comments[1]); got != 1 {
+		t.Errorf("auth hold posted %d comments across backstop retries, want exactly 1 per auth event (#799); got %v",
+			got, f.comments[1])
+	}
+	if got := len(n.snapshot()); got != 1 {
+		t.Errorf("auth hold sent %d supervisor notifications, want exactly 1 per auth event", got)
+	}
+
+	// A reconnect that does not fix things (a fresh token that is itself
+	// rejected) is a new auth event and must be reported: it is new information
+	// for the operator who just reconnected.
+	writeCreds(t, home, "still-bad-token", clk.Add(400*time.Hour))
+	authRun()
+
+	if got := len(f.comments[1]); got != 2 {
+		t.Errorf("a failure against replaced credentials is a new auth event and must be reported: got %d comments, want 2; %v",
+			got, f.comments[1])
+	}
+}
+
 // TestAuthCooldownReleasedOnValidCredentials covers the resume-on-reconnect
 // path: once .credentials.json reports a token whose expiresAt is in the
 // future, getCooldown must return zero (loop free to dispatch) and the on-
