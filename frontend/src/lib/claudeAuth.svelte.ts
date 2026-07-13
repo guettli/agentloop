@@ -31,10 +31,15 @@ export async function refreshClaudeAuth(): Promise<void> {
 // authenticate and the operator must re-auth.
 //
 // The authHold arm is what catches the case the file-based fields miss: a
-// revoked token keeps a future expiresAt on disk, so `connected` stays true
-// and `expired` stays false while every run dies with "agent needs reconnect".
+// token revoked server-side keeps a future expiresAt on disk, so `connected`
+// stays true and `expired` stays false while every run dies with a real 401.
 // Before issue #794 the banner stayed hidden in exactly that state — the
 // operator could see the auth error on the issue but had no reconnect link.
+//
+// authHold is only trustworthy because the loop now arms it on a genuine 401
+// alone. It used to also arm on acpx's "agent needs reconnect" session banner,
+// which is printed on every run and says nothing about the credential, so this
+// banner routinely demanded a reconnect for a perfectly good token (#801).
 export function needsReconnect(s: ClaudeAuthStatus | null): boolean {
   if (!s) return false;
   return !s.connected || s.expired || s.authHold;

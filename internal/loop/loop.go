@@ -1325,10 +1325,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
-		// output produced — ErrorMessage is empty), or a transient API error
-		// (stream idle timeout, reconnect, overload, 5xx). A clean failure
-		// with a substantive error message is NOT transient — relaunching
-		// would just hit the same error — so it escalates immediately.
+		// output produced — ErrorMessage is empty), a transient API error
+		// (stream idle timeout, dropped connection, overload, 5xx), or an
+		// acpx queue-owner that failed to start. A clean failure with a
+		// substantive error message is NOT transient — relaunching would just
+		// hit the same error — so it escalates immediately.
 		if res.ErrorMessage == "" || agent.TransientError(res.ErrorMessage) {
 			return r.retryOrFail(ctx, p, issue, failNote(res)+stderrTail(runDir))
 		}
@@ -2206,9 +2207,10 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 //
 // fail also bumps the issue's session generation so the resumed run gets a
 // fresh acpx session (the previous session may have been the reason for the
-// escalation — e.g. acpx reporting "agent needs reconnect", issue #36 — and
-// would otherwise be resumed forever). cleanup then clears every per-run
-// meta key so start() dispatches a genuinely fresh run.
+// escalation and would otherwise be resumed forever). cleanup then clears every
+// per-run meta key so start() dispatches a genuinely fresh run. See
+// bumpSessionGen in locks.go — including why acpx's "agent needs reconnect"
+// banner is NOT an example of a broken session (issue #801).
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
@@ -3557,17 +3559,24 @@ func stderrTailText(runDir string) (string, bool) {
 // authFailure reports whether a failed run hit a Claude re-auth condition, and
 // returns the message to quote in the park comment.
 //
-// The result alone is not enough (issue #787): when acpx fails while starting
-// the session, Result.ErrorMessage carries only a generic wrapper — "Session
-// queue owner failed to start for session <uuid>" — which matches neither the
-// auth nor the transient pattern, while the actual cause ("agent needs
-// reconnect") is written to the agent's stderr. Classifying on ErrorMessage
-// alone escalated those runs to NeedSupervisor instead of parking the fleet
-// until an operator re-authenticates, so the stderr tail is tested too.
+// The stderr tail is tested as well as the result, because an agent that dies
+// before writing output.json can leave a real auth error ("Failed to
+// authenticate", a 401 body) on stderr and nowhere else.
 //
-// Erring towards auth is deliberate: an auth cooldown is self-clearing (it
-// auto-releases as soon as the credentials file reports a valid token), while
-// a wrong NeedSupervisor needs a human to clear the label by hand.
+// This must stay strict about what counts as auth (issue #801). It used to err
+// deliberately *towards* auth, on the reasoning that an auth cooldown
+// self-clears while a wrong NeedSupervisor needs a human. That reasoning was
+// inverted by the facts: acpx prints "agent needs reconnect" on stderr before
+// every single run (it is a session banner, not an error — see
+// agent.authErrorRE), so "err towards auth" turned every acpx startup hiccup
+// into a fleet-wide park on healthy credentials, and the auth cooldown did not
+// self-clear because each re-auth simply re-armed it. A false auth hold is the
+// expensive mistake here, not a false escalation.
+//
+// The startup wrapper that #787 saw ("Session queue owner failed to start") is
+// now classified as transient in agent.TransientError, so those runs retry
+// against the same session instead of escalating — which is what #787 actually
+// wanted, without the auth misclassification.
 func authFailure(res agent.Result, runDir string) (string, bool) {
 	if agent.IsAuthError(res) {
 		return res.ErrorMessage, true
@@ -4201,6 +4210,13 @@ func (r *Runner) readCooldown() (cooldownFile, error) {
 // token keeps the same fingerprint and the loop stays parked, which is what
 // makes the Web UI banner meaningful rather than a value that flickers off a
 // tick after it appears.
+//
+// Note (#801): this rule is only safe because an auth hold now requires a
+// genuine 401. While acpx's "agent needs reconnect" banner still counted as an
+// auth error, this same rule made re-authentication actively counterproductive
+// — the new token changed the fingerprint, released the hold, the loop
+// redispatched into the same non-auth failure and re-parked. Anything that
+// widens what may arm an auth hold has to be weighed against that.
 //
 // Legacy auth cooldowns written before #794 carry no fingerprint; treat them
 // under the old rule so an in-flight hold from a previous binary still

@@ -10,9 +10,17 @@
   const show = $derived(needsReconnect(claudeAuthState.status));
   const expired = $derived(claudeAuthState.status?.expired ?? false);
   const connected = $derived(claudeAuthState.status?.connected ?? false);
-  // A token that is present and unexpired but still rejected by every run: the
-  // loops are parked in an auth hold. Name that state explicitly rather than
-  // claiming the token "expired", which the file says it has not (issue #794).
+  // A token that is present and unexpired but still rejected by the API with a
+  // 401: the loops are parked in an auth hold. Name that state explicitly
+  // rather than claiming the token "expired", which the file says it has not
+  // (issue #794).
+  //
+  // This banner used to tell the operator that "runs are failing with 'needs
+  // reconnect'". They were — but that string is acpx's session banner, printed
+  // on every run, and it never meant the credential was bad (issue #801). The
+  // banner accused a healthy token and sent operators to re-authenticate, which
+  // could not help. An auth hold now only arms on a real 401, so the copy below
+  // describes the credential, not an acpx log line.
   const rejected = $derived(
     (claudeAuthState.status?.authHold ?? false) && connected && !expired,
   );
@@ -31,8 +39,9 @@
   <div class="claudeauth-banner" role="status" aria-live="polite">
     <strong>{headline}</strong>
     {#if rejected}
-      — agent runs are failing with “needs reconnect” even though the stored
-      token has not expired.
+      — the Claude API is rejecting the stored token with a 401, even though it
+      has not expired. It was most likely revoked; reconnecting will issue a new
+      one.
       {#if heldLoops.length > 0}
         Paused: {heldLoops.join(", ")}.
       {/if}

@@ -28,14 +28,19 @@ const sessionKey = "session"
 // unrecoverable, acpx session and forces the next start()/resume to create a
 // brand-new one instead of resuming the old record.
 //
-// fail() bumps it at escalation time (issue #662): the run escalated
-// precisely because resuming the existing session kept failing — the classic
-// case is acpx reporting "agent needs reconnect", where the persisted
-// session's agent process is gone and every resume of that stable session
-// name hits the same wall (issue #36). Because the session name is otherwise
-// deterministic, a plain re-dispatch after NeedSupervisor is cleared would
-// resume the same broken session forever; the generation bump at escalation
-// is what makes the eventual "fresh run" actually fresh.
+// fail() bumps it at escalation time (issue #662): the run escalated precisely
+// because resuming the existing session kept failing, and because the session
+// name is otherwise deterministic, a plain re-dispatch after NeedSupervisor is
+// cleared would resume the same broken session forever. The generation bump at
+// escalation is what makes the eventual "fresh run" actually fresh.
+//
+// This used to cite acpx's "agent needs reconnect" as the classic example of
+// such a broken session (issue #36). It is not one, and it never was (issue
+// #801): that line is acpx's session banner, printed before every prompt, and
+// it means only that no queue-owner process is running for the session yet —
+// acpx starts one on demand and the run proceeds. It appears on successful runs
+// too. The generation bump is still right for genuinely unresumable sessions;
+// the example was simply wrong. See agent.authErrorRE.
 //
 // adoptManualRestart bumps it too, for issues that were escalated before the
 // #662 rollout (marker present, no session-gen bump was recorded).
