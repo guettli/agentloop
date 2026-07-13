@@ -615,11 +615,18 @@ func queueDirPreflight(home string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return queueDirSyscallError(dir, "MkdirAll", err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := queueChmod(dir, 0o700); err != nil {
 		return queueDirSyscallError(dir, "Chmod", err)
 	}
 	return nil
 }
+
+// queueChmod is os.Chmod, as a seam. The failure being guarded needs a
+// directory this process can write to but does not own, and an unprivileged
+// test cannot create one: everything it makes, it owns. Overriding this is
+// the only honest way to exercise the branch that took the fleet down
+// (issue #831; the outage class is #814).
+var queueChmod = os.Chmod
 
 // queueDirSyscallError formats the failure of a queue-dir syscall so the
 // operator reads a self-contained cause: which call failed, which
@@ -689,7 +696,7 @@ func queueDirDiagnostic(home string) string {
 	// silently killed every run in the outage. Chmodding a probe file we
 	// created would ALWAYS succeed, because file owners get chmod for
 	// free — that was the false-negative the maintainer flagged in review.
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := queueChmod(dir, 0o700); err != nil {
 		fmt.Fprintf(&buf, "  chmod %q to 0700: %v (the acpx queue owner's first syscall would fail with the same EPERM)\n", dir, err)
 		return buf.String()
 	}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -384,6 +385,95 @@ func TestQueueDirPreflightFailsWhenMkdirBlocked(t *testing.T) {
 	}
 	if !strings.Contains(got, "worker uid=") {
 		t.Errorf("preflight error missing the worker uid: %v", err)
+	}
+}
+
+// TestQueueDirPreflightFailsWhenChmodRefused is the branch that took the
+// fleet down (#814): the queue dir already existed and was writable, so
+// MkdirAll returned nil, and only the Chmod failed. An unprivileged test
+// cannot spoof the ownership asymmetry that would reproduce EPERM on chmod
+// naturally, so the preflight routes its Chmod through the queueChmod seam
+// (see agent.go) and this test injects EPERM there. The directory is left
+// genuinely writable — the whole trap in the prior test was that a probe
+// which only writes a file, or a test whose directory refuses mkdir, never
+// sees the branch we care about.
+func TestQueueDirPreflightFailsWhenChmodRefused(t *testing.T) {
+	home := t.TempDir()
+	prev := queueChmod
+	queueChmod = func(string, os.FileMode) error { return syscall.EPERM }
+	t.Cleanup(func() { queueChmod = prev })
+
+	err := queueDirPreflight(home)
+	if err == nil {
+		t.Fatal("queueDirPreflight = nil, want the seam's EPERM to surface")
+	}
+
+	// The directory must still be writable so this test cannot pass for
+	// the wrong reason — e.g. because MkdirAll refused, which is a
+	// different branch already covered by TestQueueDirPreflightFailsWhenMkdirBlocked.
+	dir := filepath.Join(home, ".acpx", "queues")
+	probe := filepath.Join(dir, "still-writable")
+	if writeErr := os.WriteFile(probe, []byte("ok"), 0o600); writeErr != nil {
+		t.Fatalf("queue dir became unwritable, test would pass for the wrong reason: %v", writeErr)
+	}
+
+	got := err.Error()
+	// The error must name the DIRECTORY that failed, not a probe file
+	// under it. The syscall label ("Chmod") matches Go's os.Chmod (which
+	// is why the substring is case-sensitive on that word), and the
+	// quoted-dir-followed-by-"failed" shape catches the #822 regression:
+	// a probe path like "<dir>/probe" would produce a different quoted
+	// string here, and the test fails.
+	wantSubstring := "Chmod \"" + dir + "\" failed"
+	if !strings.Contains(got, wantSubstring) {
+		t.Errorf("preflight error did not name the failing Chmod on the directory itself; got:\n%v\nwant substring: %q", err, wantSubstring)
+	}
+	// The owner-uid-versus-our-uid asymmetry that made the outage legible
+	// must be spelled out on both sides.
+	if !strings.Contains(got, "dir owner uid=") {
+		t.Errorf("preflight error missing the dir owner uid (asymmetry side): %v", err)
+	}
+	if !strings.Contains(got, "worker uid=") {
+		t.Errorf("preflight error missing the worker uid (asymmetry side): %v", err)
+	}
+	// Cross-reference the acpx wrapper message this pre-empts, so a
+	// grep for either string finds the other.
+	if !strings.Contains(got, "Session queue owner failed to start") {
+		t.Errorf("preflight error missing the acpx wrapper cross-reference: %v", err)
+	}
+}
+
+// TestQueueDirDiagnosticReportsChmodRefused mirrors the preflight test on the
+// post-mortem diagnostic path: with a writable queue dir and the queueChmod
+// seam returning EPERM, the diagnostic must NOT report the healthy "ok" line
+// and MUST report the chmod failure on the DIRECTORY. If someone regresses
+// the diagnostic to chmod a probe file inside the dir (the #822 false
+// negative), the reported path would not match the queue dir and this test
+// would fail.
+func TestQueueDirDiagnosticReportsChmodRefused(t *testing.T) {
+	home := t.TempDir()
+	prev := queueChmod
+	queueChmod = func(string, os.FileMode) error { return syscall.EPERM }
+	t.Cleanup(func() { queueChmod = prev })
+
+	got := queueDirDiagnostic(home)
+
+	dir := filepath.Join(home, ".acpx", "queues")
+	// Guard against pass-for-the-wrong-reason: the directory must remain
+	// writable so the only reason we see a failing chmod line is the seam.
+	probe := filepath.Join(dir, "still-writable")
+	if writeErr := os.WriteFile(probe, []byte("ok"), 0o600); writeErr != nil {
+		t.Fatalf("queue dir became unwritable, test would pass for the wrong reason: %v", writeErr)
+	}
+
+	if strings.Contains(got, "0700: ok") {
+		t.Errorf("diagnostic falsely reported a healthy chmod under injected EPERM:\n%s", got)
+	}
+	// The chmod line must name the DIRECTORY itself. A regression to
+	// chmod'ing a probe file inside dir would put a different path here.
+	wantSubstring := "chmod \"" + dir + "\" to 0700"
+	if !strings.Contains(got, wantSubstring) {
+		t.Errorf("diagnostic did not report the failing chmod on the directory; got:\n%s\nwant substring: %q", got, wantSubstring)
 	}
 }
 
