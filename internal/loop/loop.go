@@ -3572,9 +3572,12 @@ func stderrTailText(runDir string) (string, bool) {
 // expensive mistake here, not a false escalation.
 //
 // The startup wrapper that #787 saw ("Session queue owner failed to start") is
-// now classified as transient in agent.TransientError, so those runs retry
-// against the same session instead of escalating — which is what #787 actually
-// wanted, without the auth misclassification.
+// matched by agent.TransientError, so those runs retry against the same session
+// instead of escalating — which is what #787 actually wanted, without the auth
+// misclassification. See agent.transientErrorRE for the honest rationale now
+// that the 2026-07-12/13 outage is understood: the deterministic permission
+// class it produced then is fixed at the mount (#814) and caught before acpx
+// runs by the worker preflight (#816).
 func authFailure(res agent.Result, runDir string) (string, bool) {
 	if agent.IsAuthError(res) {
 		return res.ErrorMessage, true

@@ -316,8 +316,11 @@ func TestAuthHoldParksLoop(t *testing.T) {
 // down while the Claude credential was provably healthy, told the operator to
 // re-authenticate, and then re-armed the hold each time they did.
 //
-// The run must now be treated as what it is: a transient startup failure,
-// retried against the same session. No auth cooldown, no fleet-wide park.
+// The run must be retried against the same session — never parked in an auth
+// cooldown on the strength of the banner. See transientErrorRE for the honest
+// rationale behind the retry itself now that the 2026-07-12/13 outage is
+// understood (deterministic permission failure, fixed at the mount in #814
+// and caught before acpx runs by the worker preflight in #816).
 func TestQueueOwnerStartFailureRetriesInsteadOfAuthHold(t *testing.T) {
 	origHome := os.Getenv("HOME")
 	defer func() { _ = os.Setenv("HOME", origHome) }()

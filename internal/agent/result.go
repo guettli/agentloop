@@ -272,27 +272,29 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // until an operator re-authenticates, so it is a global pause rather than a
 // per-run retry (issue #733).
 //
-// "Session queue owner failed to start" IS transient (issue #801). acpx starts
-// a detached queue-owner process on demand and polls ~6s for it to take its
-// lease; if it does not come up in time acpx throws that message. It is a
-// per-run startup hiccup — a fresh attempt normally succeeds — so it is
-// retried against the same session rather than escalated to a human. It is
-// emphatically NOT an auth failure; see authErrorRE for the history there.
+// "Session queue owner failed to start" is retried here, but not because it is
+// truly transient — it is emphatically NOT an auth failure (see authErrorRE
+// for the history there), and it is emphatically NOT the shape it took on
+// 2026-07-12/13. That outage was deterministic: the worker Pod mounted a
+// root-owned emptyDir directly at $HOME/.acpx/queues, so acpx's uid-1000
+// ensureQueueDir chmod hit EPERM and the queue-owner process died silently on
+// every single run for ~15 hours across the fleet. No retry ever succeeded.
+// That class is now fixed at the mount (see internal/k8s.isolateAcpxQueueDir
+// and issue #814) and caught at the worker preflight (issue #816) with a
+// message that names the cause outright, before acpx is even invoked.
 //
-// WORKAROUND, upstream: https://github.com/openclaw/acpx/pull/444 (see its
-// "Notes" section) and our issue #804.
+// What remains matched by this substring is a hypothesised startup race we
+// have never observed in production: acpx spawns the queue-owner detached with
+// stdio:"ignore" and polls ~6s for it to take its lease, and if the owner
+// really is just slow to bind its socket a fresh attempt against the same
+// session should succeed. A blind retry is a defensible response to that
+// hypothetical — removing this clause would send a genuine flake straight to
+// NeedSupervisor — but the justification is "if the race ever materialises,
+// retry is cheap"; it is not "we know this to be transient".
 //
-// Retrying is a coping mechanism, not a diagnosis. acpx spawns the queue owner
-// with stdio:"ignore", so when it dies we get this message and nothing else —
-// no exit code, no stderr, no cause. The 2026-07-13 outage was never explained
-// for exactly that reason and could not be reproduced afterwards. We retry
-// because a blind retry is the best available response to an error we are not
-// allowed to see.
-//
-// Remove this clause once acpx surfaces the owner's failure cause and we can
-// classify on it properly (a spawn error handler, the owner's exit code in the
-// thrown error, a configurable startup budget). Until then, deleting it would
-// send every startup hiccup to NeedSupervisor.
+// The upstream fix (https://github.com/openclaw/acpx/pull/444, tracked as our
+// issue #804) surfaces the owner's failure cause so we can classify precisely
+// instead of matching on the wrapper string; this clause goes away then.
 var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b|session queue owner failed to start`)
 
 // TransientError reports whether msg looks like a transient infrastructure or
