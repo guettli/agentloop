@@ -49,6 +49,12 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $OTLP_JWT"
 export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
 ```
 
+The gateway accepts two identity sources. Which one the daemon presents is
+picked by a single env var — `AGENTLOOP_OTLP_TOKEN_FILE` — and everything else
+about the config is identical.
+
+### Identity: minted tenant JWT (default)
+
 - **`OTLP_JWT`** is the per-tenant EdDSA JWT, held in the `agentloop-secrets`
   Secret and injected as an env var. The gateway verifies it and derives the
   tenant from the *verified claim* — a producer cannot forge a foreign tenant
@@ -56,10 +62,62 @@ export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
   gateway overwrites `ResourceAttributes['tenant']`. Without `OTLP_JWT` the
   gateway rejects the export and the signal is silently lost (telemetry never
   fails the work).
-- **With no endpoint set, export is off and costs nothing.** That is the normal
-  state for the local subcommands (`doctor`, `init`, `status`). An unreachable
-  gateway never keeps agentloop down: telemetry is not a dependency of doing
-  the work.
+- This is what CI and Dagger use, and it stays the answer for any producer
+  that is not an in-cluster Pod — Dagger cannot present a rotating token, and
+  a mint-and-rotate pipeline is the only way to give it identity.
+
+### Identity: projected ServiceAccount token (in-cluster)
+
+The gateway also accepts a Kubernetes ServiceAccount token as tenant identity
+(issue #791). When agentloop runs in-cluster, that removes the whole
+mint-a-JWT-and-rotate-it apparatus — the kubelet already rotates the token
+for us.
+
+- Set **`AGENTLOOP_OTLP_TOKEN_FILE`** to the path of the projected token file
+  (`/var/run/secrets/otlp/token` in the reference deployment). When it is
+  set it **wins**: `internal/otlpauth` installs an `http.RoundTripper` that
+  reads the file on **every** OTLP request and stamps
+  `Authorization: Bearer <token>` onto it, and the exporters use that client
+  instead of the default one.
+- **Per request, not once at startup.** The kubelet rewrites the projected
+  token file (hourly by default). A header baked in at pod start is stale
+  the moment it is rotated, and the gateway will 401 the batch. That is the
+  entire reason this env var exists — a static `OTEL_EXPORTER_OTLP_HEADERS`
+  cannot express a rotating credential.
+- When it is unset, today's behaviour is unchanged: the SDK honours
+  `OTEL_EXPORTER_OTLP_HEADERS` as-is.
+- **Audience matters.** A *default* SA token has
+  `aud: [kubernetes.default.svc, k3s]`, which the gateway rejects. The
+  projected volume must request an audience the gateway allows
+  (`otelhouse-gateway` in this deployment):
+
+  ```yaml
+  volumes:
+    - name: otlp-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: otelhouse-gateway   # the gateway REQUIRES this audience
+              expirationSeconds: 3600
+              path: token
+  ```
+
+  mounted at `/var/run/secrets/otlp`, with
+  `AGENTLOOP_OTLP_TOKEN_FILE=/var/run/secrets/otlp/token`.
+- **The worker Job needs the same volume.** `agentloop run-issue` in the
+  per-issue worker Pod is a producer too — the tick's `TRACEPARENT` gets
+  propagated into it so a cross-Pod agent run is one trace — so if only the
+  daemon has the projected volume, half of every trace goes dark. Add the
+  volume to the worker Job template as well.
+- **Fail loud.** If `AGENTLOOP_OTLP_TOKEN_FILE` is set but the file is
+  missing/unreadable, the exporter fails to wire and telemetry is disabled
+  with a logged error, rather than sending unauthenticated batches the
+  gateway silently drops. The token itself is never logged.
+
+**With no endpoint set, export is off and costs nothing.** That is the normal
+state for the local subcommands (`doctor`, `init`, `status`). An unreachable
+gateway never keeps agentloop down: telemetry is not a dependency of doing
+the work.
 
 Read-back is `CLICKHOUSE_DSN`, pointing at the same shared ClickHouse as the
 read-only `agentloop_ro` user:
@@ -203,6 +261,12 @@ dagger -m .dagger call check --source=.
 
 OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is accepted too; pick
 whichever your exporter prefers.
+
+Dagger / CI stays on the minted JWT and does **not** use
+`AGENTLOOP_OTLP_TOKEN_FILE`: only an in-cluster Pod has a projected
+ServiceAccount token to read, and Dagger cannot present a per-request
+rotating credential from a build container anyway. The static header is the
+right answer there.
 
 ## The forge API budget dashboard
 
