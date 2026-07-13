@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/forgemirror"
 )
@@ -77,65 +78,120 @@ func TestResourceKeysGitLab(t *testing.T) {
 	}
 }
 
-// TestSenderLogin covers the helper the daemon uses to detect deliveries
-// authored by the loop's own bot account so the reconcile-refetch of a change
-// the write-path already applied to the mirror can be skipped (#630). Return
-// "" for irrelevant / empty / malformed / sender-less payloads so the caller
-// always falls through to the normal reconcile on any doubt.
-func TestSenderLogin(t *testing.T) {
+// TestIssueSnapshotFromWebhook covers the helper daemon MarkDirtyFromWebhook
+// uses to compare a delivery against the mirror row for state-based self-echo
+// suppression (#810). Ok=true is reserved for parseable "issues" (GitHub /
+// Gitea) or "issue" (GitLab) deliveries carrying at least an issue number and
+// a state; every other shape (missing state, PR sub-form, malformed body,
+// other event types) must return ok=false so the caller falls back to
+// MarkDirty rather than guess.
+func TestIssueSnapshotFromWebhook(t *testing.T) {
+	updated := "2026-07-13T09:18:24Z"
+	updatedT, _ := time.Parse(time.RFC3339, updated)
 	cases := []struct {
-		name string
-		ev   Event
-		body string
-		want string
+		name       string
+		ev         Event
+		body       string
+		wantOK     bool
+		wantNumber int
+		wantState  string
+		wantLabels []string
+		wantTitle  string
+		wantBody   string
+		wantTime   time.Time
 	}{
 		{
-			name: "github issues carries sender.login",
-			ev:   evt(GitHub, "issues"),
-			body: `{"action":"labeled","issue":{"number":1},"sender":{"login":"guettlibot"}}`,
-			want: "guettlibot",
+			name:   "github issues labeled",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":807,"title":"t","body":"b","state":"open","updated_at":"` + updated + `","labels":[{"name":"loop/code"},{"name":"automerge"}]}}`,
+			wantOK: true, wantNumber: 807, wantState: "open",
+			wantLabels: []string{"loop/code", "automerge"},
+			wantTitle:  "t", wantBody: "b", wantTime: updatedT,
 		},
 		{
-			name: "gitea shares the github envelope shape",
-			ev:   evt(Gitea, "issues"),
-			body: `{"action":"labeled","issue":{"number":9},"sender":{"login":"agentloopbot"}}`,
-			want: "agentloopbot",
+			name:   "gitea shares the github envelope shape",
+			ev:     evt(Gitea, "issues"),
+			body:   `{"action":"labeled","issue":{"number":9,"state":"open","labels":[{"name":"loop/code"}]}}`,
+			wantOK: true, wantNumber: 9, wantState: "open",
+			wantLabels: []string{"loop/code"},
 		},
 		{
-			name: "gitlab uses user.username",
-			ev:   evt(GitLab, "issue"),
-			body: `{"object_attributes":{"iid":12,"action":"update"},"user":{"username":"gl-bot"}}`,
-			want: "gl-bot",
+			name:   "gitlab issue update translates state",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":12,"action":"update","state":"opened","title":"t","description":"b","updated_at":"` + updated + `"},"labels":[{"title":"loop/code"}]}`,
+			wantOK: true, wantNumber: 12, wantState: "open",
+			wantLabels: []string{"loop/code"},
+			wantTitle:  "t", wantBody: "b", wantTime: updatedT,
 		},
 		{
-			name: "missing sender",
-			ev:   evt(GitHub, "issues"),
-			body: `{"action":"labeled","issue":{"number":1}}`,
-			want: "",
+			name:   "github PR-as-issue sub-form dropped",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":7,"state":"open","pull_request":{}}}`,
+			wantOK: false,
 		},
 		{
-			name: "empty body",
-			ev:   evt(GitHub, "issues"),
-			body: ``,
-			want: "",
+			name:   "github missing state falls back to mark dirty",
+			ev:     evt(GitHub, "issues"),
+			body:   `{"action":"labeled","issue":{"number":8,"labels":[{"name":"loop/code"}]}}`,
+			wantOK: false,
 		},
 		{
-			name: "malformed body",
-			ev:   evt(GitHub, "issues"),
-			body: `{not-json`,
-			want: "",
+			name:   "gitlab unknown state falls back to mark dirty",
+			ev:     evt(GitLab, "issue"),
+			body:   `{"object_attributes":{"iid":12,"action":"update","state":"locked"}}`,
+			wantOK: false,
 		},
 		{
-			name: "irrelevant event short-circuits",
-			ev:   Event{Provider: GitHub, Name: "push"},
-			body: `{"sender":{"login":"whoever"}}`,
-			want: "",
+			name:   "wrong event type",
+			ev:     evt(GitHub, "issue_comment"),
+			body:   `{"issue":{"number":1,"state":"open"}}`,
+			wantOK: false,
+		},
+		{
+			name:   "empty body",
+			ev:     evt(GitHub, "issues"),
+			body:   ``,
+			wantOK: false,
+		},
+		{
+			name:   "malformed body",
+			ev:     evt(GitHub, "issues"),
+			body:   `{not-json`,
+			wantOK: false,
+		},
+		{
+			name:   "irrelevant event short-circuits",
+			ev:     Event{Provider: GitHub, Name: "issues"},
+			body:   `{"issue":{"number":1,"state":"open"}}`,
+			wantOK: false,
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := SenderLogin(c.ev, []byte(c.body)); got != c.want {
-				t.Fatalf("SenderLogin = %q, want %q", got, c.want)
+			snap, ok := IssueSnapshotFromWebhook(c.ev, []byte(c.body))
+			if ok != c.wantOK {
+				t.Fatalf("ok = %v, want %v (snap=%+v)", ok, c.wantOK, snap)
+			}
+			if !ok {
+				return
+			}
+			if snap.Number != c.wantNumber {
+				t.Errorf("Number = %d, want %d", snap.Number, c.wantNumber)
+			}
+			if snap.State != c.wantState {
+				t.Errorf("State = %q, want %q", snap.State, c.wantState)
+			}
+			if c.wantTitle != "" && snap.Title != c.wantTitle {
+				t.Errorf("Title = %q, want %q", snap.Title, c.wantTitle)
+			}
+			if c.wantBody != "" && snap.Body != c.wantBody {
+				t.Errorf("Body = %q, want %q", snap.Body, c.wantBody)
+			}
+			if !equalStrings(snap.Labels, c.wantLabels) {
+				t.Errorf("Labels = %v, want %v", snap.Labels, c.wantLabels)
+			}
+			if !c.wantTime.IsZero() && !snap.UpdatedAt.Equal(c.wantTime) {
+				t.Errorf("UpdatedAt = %v, want %v", snap.UpdatedAt, c.wantTime)
 			}
 		})
 	}

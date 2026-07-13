@@ -270,21 +270,48 @@ verbatim.
 
 ### The acpx queue directory is Pod-local
 
-The dispatcher also adds one `emptyDir`, mounted over `$HOME/.acpx/queues`
-(the dispatcher does this itself, so no ConfigMap change is needed).
+The dispatcher adds one `emptyDir` named `acpx-home`, mounted at
+`$HOME/.acpx`, and re-mounts `$HOME/.acpx/sessions/` on top of it from the
+`repo-data` PVC by `subPath`. The whole change is applied by the dispatcher —
+no ConfigMap edit is needed.
 
-acpx writes a queue-owner lock per session there, holding the **PID** of the
-process that owns the session's queue. When it meets a lock whose heartbeat has
-gone stale it SIGTERMs — then SIGKILLs — that PID before taking the lease over,
-and it identifies the process by PID alone: no host, no boot id, no start time.
-A PID is only meaningful inside the Pod that wrote it, so with `$HOME` on the
-shared `repo-data` PVC those locks outlive their Pod and the next worker acts
-on a PID that now belongs to *its own* freshly-started agent — killing it
-within a second of startup, leaving 0 tokens and an empty `output.json`
-(issue #783). The emptyDir means a worker only ever sees locks it wrote itself.
+acpx writes a queue-owner lock per session under `$HOME/.acpx/queues/`,
+holding the **PID** of the process that owns the session's queue. When it
+meets a lock whose heartbeat has gone stale it SIGTERMs — then SIGKILLs — that
+PID before taking the lease over, and it identifies the process by PID alone:
+no host, no boot id, no start time. A PID is only meaningful inside the Pod
+that wrote it, so with `$HOME` on the shared `repo-data` PVC those locks would
+outlive their Pod and the next worker would act on a PID that now belongs to
+*its own* freshly-started agent — killing it within a second of startup,
+leaving 0 tokens and an empty `output.json` (issue #783). The private `.acpx`
+emptyDir means a worker only ever sees locks it wrote itself.
 
-Only `queues/` is isolated. `~/.acpx/sessions/` stays on the PVC: that is the
-conversation record a run resumes from, and it must persist across Pods.
+`~/.acpx/sessions/` is deliberately mounted back from the PVC on top of the
+emptyDir: that is the conversation record a run resumes from and it must
+persist across Pods. acpx never chmods it, so the PVC's own ownership is fine.
+
+#### Why the emptyDir is at `.acpx`, not at `.acpx/queues/`
+
+This is the trap the 2026-07-12/13 outage taught us and it is worth spelling
+out: the mount point most people reach for first — the queue directory itself —
+is the **wrong** one.
+
+acpx's `ensureQueueDir()` calls `fs.mkdir(baseDir, {mode: 0o700})` **and then
+`fs.chmod(baseDir, 0o700)`** on every start. `chmod` is permitted to the file's
+owner or to root, nobody else. Kubernetes creates an `emptyDir` owned by
+**root**; `fsGroup` only adds group ownership (2777 root:fsGroup). Mount that
+directly at `$HOME/.acpx/queues/` and acpx — running as uid 1000 — can write
+inside it but cannot chmod it. It gets `EPERM`, the queue-owner child process
+(spawned detached with `stdio:"ignore"`, so its stderr is discarded) dies
+silently, and every run fails with `Session queue owner failed to start`. That
+was the fleet-wide outage.
+
+Mounting one level up at `$HOME/.acpx` sidesteps it without a root container:
+the emptyDir is world-writable, so acpx creates `queues/` inside it as the
+worker's own uid, owns it, and its chmod succeeds. Sessions are then nested
+back by `subPath`, addressing the same directory the PVC already holds.
+Chowning the volume from a root init container would also work but is rejected
+on purpose: it would need root in a Pod that otherwise never has it.
 
 ### Worker image
 

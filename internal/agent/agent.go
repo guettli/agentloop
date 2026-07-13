@@ -264,16 +264,6 @@ func Run(ctx context.Context, spec StartSpec) error {
 		return err
 	}
 
-	// Drop queue-owner locks no live owner could be serving before acpx reads
-	// them. In the k8s dispatcher every worker Pod shares $HOME on a PV while
-	// the pids and sockets those locks name are pod-local, so acpx's liveness
-	// check reads a previous pod's lock as a live owner in this one — and
-	// either fails the run with "Session queue owner failed to start" or
-	// SIGKILLs the innocent process now holding that pid (issue #811).
-	if n := pruneStaleQueueLocks(os.Getenv("HOME"), time.Now()); n > 0 {
-		slog.InfoContext(ctx, "pruned unreachable acpx queue locks before run", "component", "agent", "count", n)
-	}
-
 	agents := spec.Config.Agents
 	if len(agents) == 0 {
 		agents = []string{spec.Config.Agent}

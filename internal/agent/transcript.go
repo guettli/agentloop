@@ -40,9 +40,23 @@ type Entry struct {
 
 // Transcript is the full ordered timeline of one run's output.json.
 type Transcript struct {
-	Entries      []Entry
-	InputTokens  int
-	OutputTokens int
+	Entries []Entry
+
+	// Terminal usage breakdown from the session/prompt result — mirrors the
+	// same names on Result. See Result for the semantics of each field
+	// (issue #809).
+	InputTokens       int
+	OutputTokens      int
+	CachedReadTokens  int
+	CachedWriteTokens int
+	TotalTokens       int
+
+	// Live session/update usage_update fields: the context-window position
+	// at the end of the run and the last USD cost acpx reported (if any).
+	ContextUsed int
+	ContextSize int
+	CostUSD     float64
+
 	StopReason   string
 	ErrorMessage string
 	ErrorKind    string
@@ -60,11 +74,8 @@ type transcriptMsg struct {
 		Update json.RawMessage `json:"update"`
 	} `json:"params"`
 	Result *struct {
-		StopReason string `json:"stopReason"`
-		Usage      *struct {
-			InputTokens  int `json:"inputTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
+		StopReason string          `json:"stopReason"`
+		Usage      *usageBreakdown `json:"usage"`
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
@@ -90,7 +101,15 @@ type updateMsg struct {
 		ClaudeCode struct {
 			ToolName string `json:"toolName"`
 		} `json:"claudeCode"`
+		// Usage is populated on usage_update notifications whose sender
+		// used the documented envelope; nil otherwise.
+		Usage *usageBreakdown `json:"usage"`
 	} `json:"_meta"`
+	// Fields carried by usage_update notifications. See Result for the
+	// semantics of each field.
+	Used int             `json:"used"`
+	Size int             `json:"size"`
+	Cost *usageCostField `json:"cost"`
 }
 
 // chunkContent is the {type, text} object inside message/thought updates.
@@ -197,6 +216,25 @@ func ParseTranscript(data []byte) Transcript {
 				} else {
 					t.appendEntry(e)
 				}
+			case "usage_update":
+				// See ParseResult for the semantics: usage_update is a
+				// running notification, so the last value wins. Terminal
+				// usage from the prompt result overwrites the token
+				// breakdown further down.
+				if u.Used != 0 {
+					t.ContextUsed = u.Used
+				}
+				if u.Size != 0 {
+					t.ContextSize = u.Size
+				}
+				if u.Cost != nil && strings.EqualFold(u.Cost.Currency, "USD") && u.Cost.Amount > 0 {
+					t.CostUSD = u.Cost.Amount
+				}
+				if u.Meta.Usage != nil {
+					mergeTranscriptUsage(&t, *u.Meta.Usage)
+				} else if probe := probeUsage(m.Params.Update); probe != nil {
+					mergeTranscriptUsage(&t, *probe)
+				}
 			case "tool_call_update":
 				// Merge into the existing entry if we have one; otherwise the
 				// update arrived before its tool_call (or past the cap) and we
@@ -237,8 +275,12 @@ func ParseTranscript(data []byte) Transcript {
 			t.StopReason = m.Result.StopReason
 			t.Success = t.ErrorMessage == ""
 			if m.Result.Usage != nil {
-				t.InputTokens = m.Result.Usage.InputTokens
-				t.OutputTokens = m.Result.Usage.OutputTokens
+				u := *m.Result.Usage
+				t.InputTokens = u.InputTokens
+				t.OutputTokens = u.OutputTokens
+				t.CachedReadTokens = u.CachedReadTokens
+				t.CachedWriteTokens = u.CachedWriteTokens
+				t.TotalTokens = u.TotalTokens
 			}
 			t.appendEntry(Entry{Kind: EntryResult, Text: m.Result.StopReason})
 		}
@@ -256,6 +298,28 @@ func ParseTranscript(data []byte) Transcript {
 	flushMessage()
 	flushThought()
 	return t
+}
+
+// mergeTranscriptUsage folds a running usage_update's breakdown into the
+// transcript. Non-zero fields overwrite an earlier tick's value (the last
+// tick wins); zero fields never clobber a non-zero one. Mirrors
+// mergeUsageBreakdown on the Result side.
+func mergeTranscriptUsage(t *Transcript, u usageBreakdown) {
+	if u.InputTokens != 0 {
+		t.InputTokens = u.InputTokens
+	}
+	if u.OutputTokens != 0 {
+		t.OutputTokens = u.OutputTokens
+	}
+	if u.CachedReadTokens != 0 {
+		t.CachedReadTokens = u.CachedReadTokens
+	}
+	if u.CachedWriteTokens != 0 {
+		t.CachedWriteTokens = u.CachedWriteTokens
+	}
+	if u.TotalTokens != 0 {
+		t.TotalTokens = u.TotalTokens
+	}
 }
 
 // appendEntry adds e unless the cap has been reached, in which case the

@@ -54,6 +54,45 @@ type Result struct {
 
 	// OutputTokens is the number of output tokens consumed by the agent.
 	OutputTokens int
+
+	// CachedReadTokens is the number of prompt-cache-read tokens acpx reports
+	// on the terminal prompt result. The Anthropic API bills these at ~10% of
+	// a regular input token, so a session that walks a large repo through the
+	// cache can look cheap despite reading many megabytes — this is the
+	// number that explains why (issue #809).
+	CachedReadTokens int
+
+	// CachedWriteTokens is the number of prompt-cache-write tokens acpx
+	// reports on the terminal prompt result. Cache writes are billed at ~125%
+	// of a regular input token, so this is what pays for the cache the read
+	// side benefits from.
+	CachedWriteTokens int
+
+	// TotalTokens is the sum acpx reports on the terminal prompt result. It
+	// matches inputTokens + outputTokens + cachedReadTokens + cachedWriteTokens
+	// for the streams we have seen; we surface acpx's number verbatim rather
+	// than recompute it so a future breakdown field (e.g. thoughtTokens) is
+	// still counted without a code change here.
+	TotalTokens int
+
+	// ContextUsed is the last "used" value from a session/update
+	// usage_update, i.e. how many context-window tokens the session had
+	// consumed at the end of the run. Zero when the stream carried no
+	// usage_update (older acpx builds or a stream that stopped before the
+	// first tick).
+	ContextUsed int
+
+	// ContextSize is the last "size" value from a session/update usage_update,
+	// i.e. the context-window capacity acpx reported for the session. Zero
+	// when no usage_update was seen.
+	ContextSize int
+
+	// CostUSD is the last "cost.amount" value from a session/update
+	// usage_update whose currency was "USD" — acpx currently emits a cost
+	// only on the final usage_update of some runs, so this is often zero
+	// even on a genuine run. A non-USD currency is dropped rather than
+	// silently converted.
+	CostUSD float64
 }
 
 // routeMarker matches "<!-- loop-route: TOKEN -->" with surrounding whitespace.
@@ -77,23 +116,28 @@ var taskUpdateMarker = regexp.MustCompile(`^\s*(<strong>)?\[Task Update\]`)
 // params.update (params = {sessionId, update: {sessionUpdate, content, ...}}),
 // not directly under params — confirmed against acpx 0.10.0 /
 // claude-agent-acp 0.36.1 output.
+//
+// The usage payload appears in two places and they mean different things:
+//
+//   - session/prompt result.usage — terminal totals for the prompt turn,
+//     including the cache-read / cache-write / total-token breakdown acpx
+//     started reporting in 0.12 (issue #809). Authoritative.
+//   - session/update sessionUpdate="usage_update" — a running notification
+//     that acpx (via runtime.js normalise) accepts a breakdown from, but
+//     which claude-agent-acp 0.36.1 currently emits with only {used, size}
+//     and an optional {cost:{amount,currency}} on the final tick. We accept
+//     the breakdown aliases anyway so a future adapter that populates them
+//     lights up without a code change here. The token-breakdown fields on
+//     the terminal result win when both are present; usage_update is the
+//     only source for the context-window position and the cost amount.
 type rpcMsg struct {
 	Method string `json:"method"`
 	Params struct {
-		Update struct {
-			SessionUpdate string `json:"sessionUpdate"`
-			Content       struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"update"`
+		Update updateEnvelope `json:"update"`
 	} `json:"params"`
 	Result *struct {
-		StopReason string `json:"stopReason"`
-		Usage      *struct {
-			InputTokens  int `json:"inputTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
+		StopReason string          `json:"stopReason"`
+		Usage      *usageBreakdown `json:"usage"`
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
@@ -101,6 +145,152 @@ type rpcMsg struct {
 			ErrorKind string `json:"errorKind"`
 		} `json:"data"`
 	} `json:"error"`
+}
+
+// updateEnvelope is the params.update payload of a session/update. It carries
+// the discriminator, the chunk content for message/thought updates and the
+// running-notification fields for usage_update. The breakdown aliases at the
+// top level are decoded through a *usageBreakdown so its custom UnmarshalJSON
+// resolves the acpx alias set — it is only populated when the sender skipped
+// the documented _meta.usage envelope.
+type updateEnvelope struct {
+	SessionUpdate string `json:"sessionUpdate"`
+	Content       struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Used int             `json:"used"`
+	Size int             `json:"size"`
+	Cost *usageCostField `json:"cost"`
+	Meta *struct {
+		Usage *usageBreakdown `json:"usage"`
+	} `json:"_meta"`
+	// Top-level breakdown fields for adapters that skip the _meta envelope.
+	// A pointer so an absent field decodes as nil and we can tell "no
+	// breakdown at the top level" from "top-level breakdown of all zeros".
+	Usage *usageBreakdown `json:"-"`
+}
+
+// UnmarshalJSON re-decodes an update payload with a second pass that reads
+// the breakdown aliases at the top level. The default decoder cannot do this
+// alongside the other named fields because usageBreakdown has its own
+// UnmarshalJSON — embedding it would promote the method and shadow every
+// other field on the envelope. A second pass keeps the aliases in one place.
+func (u *updateEnvelope) UnmarshalJSON(data []byte) error {
+	type raw updateEnvelope
+	var r raw
+	if err := json.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	*u = updateEnvelope(r)
+	// Try the breakdown at the top level only when no _meta.usage envelope
+	// was present. probeUsage picks out the aliases and returns nil when the
+	// payload carries none of them.
+	if u.Meta == nil || u.Meta.Usage == nil {
+		if probe := probeUsage(data); probe != nil {
+			u.Usage = probe
+		}
+	}
+	return nil
+}
+
+// probeUsage looks for any of the acpx alias keys at the top level of an
+// update payload and returns the decoded breakdown, or nil when none of them
+// is present. It skips the object when neither cache nor total keys are
+// present — the plain inputTokens/outputTokens on a claude-agent-acp update
+// have never been observed, so decoding one would only produce a spurious
+// zero-value breakdown that overwrote something else.
+func probeUsage(data []byte) *usageBreakdown {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return nil
+	}
+	has := func(names ...string) bool {
+		for _, n := range names {
+			if _, ok := keys[n]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(
+		"cachedReadTokens", "cacheReadInputTokens", "cache_read_input_tokens",
+		"cachedWriteTokens", "cacheCreationInputTokens", "cache_creation_input_tokens",
+		"totalTokens", "total_tokens",
+	) {
+		return nil
+	}
+	var u usageBreakdown
+	if err := json.Unmarshal(data, &u); err != nil {
+		return nil
+	}
+	return &u
+}
+
+// usageBreakdown is the token-count payload acpx normalises out of either the
+// terminal session/prompt result.usage or a usage_update notification's
+// _meta.usage / top-level fields. The camelCase and snake_case aliases match
+// the USAGE_BREAKDOWN_FIELDS list in acpx 0.12 dist/runtime.js — the adapter
+// (not acpx) decides which one arrives, so both must decode into the same
+// slot. UnmarshalJSON below preserves the highest-signal value across aliases
+// so a partial payload does not overwrite a full one with a zero.
+type usageBreakdown struct {
+	InputTokens       int
+	OutputTokens      int
+	CachedReadTokens  int
+	CachedWriteTokens int
+	TotalTokens       int
+}
+
+// UnmarshalJSON accepts every alias acpx normalises. A field wins if it is
+// non-zero — later aliases with a zero value do not clobber an earlier
+// non-zero one, so the JSON object order does not affect the outcome.
+func (u *usageBreakdown) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		InputTokens             *int `json:"inputTokens"`
+		InputTokensSnake        *int `json:"input_tokens"`
+		OutputTokens            *int `json:"outputTokens"`
+		OutputTokensSnake       *int `json:"output_tokens"`
+		CachedReadTokens        *int `json:"cachedReadTokens"`
+		CacheReadInputTokens    *int `json:"cacheReadInputTokens"`
+		CacheReadInputSnake     *int `json:"cache_read_input_tokens"`
+		CachedWriteTokens       *int `json:"cachedWriteTokens"`
+		CacheCreationInputCamel *int `json:"cacheCreationInputTokens"`
+		CacheCreationInputSnake *int `json:"cache_creation_input_tokens"`
+		TotalTokens             *int `json:"totalTokens"`
+		TotalTokensSnake        *int `json:"total_tokens"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	pick := func(dst *int, srcs ...*int) {
+		for _, s := range srcs {
+			if s != nil && *s != 0 {
+				*dst = *s
+				return
+			}
+		}
+		for _, s := range srcs {
+			if s != nil {
+				*dst = *s
+				return
+			}
+		}
+	}
+	pick(&u.InputTokens, raw.InputTokens, raw.InputTokensSnake)
+	pick(&u.OutputTokens, raw.OutputTokens, raw.OutputTokensSnake)
+	pick(&u.CachedReadTokens, raw.CachedReadTokens, raw.CacheReadInputTokens, raw.CacheReadInputSnake)
+	pick(&u.CachedWriteTokens, raw.CachedWriteTokens, raw.CacheCreationInputCamel, raw.CacheCreationInputSnake)
+	pick(&u.TotalTokens, raw.TotalTokens, raw.TotalTokensSnake)
+	return nil
+}
+
+// usageCostField is the {amount, currency} object acpx emits on the final
+// usage_update of some runs. Non-USD currencies are dropped rather than
+// silently converted — a future currency would need explicit handling.
+type usageCostField struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
 }
 
 // ParseResult parses acpx --format json NDJSON output. A truncated or
@@ -161,6 +351,40 @@ func ParseResult(data []byte) Result {
 				if text.Len() > 0 {
 					text.Reset()
 				}
+			case "usage_update":
+				// acpx 0.12 introduced a running usage_update notification
+				// carrying the session's context-window position (used/size)
+				// and, on some final ticks, a {cost:{amount,currency}}
+				// object. The token breakdown (cache-read / cache-write /
+				// total) is accepted from _meta.usage or the top-level
+				// aliases too so a future adapter that reports it under the
+				// running notification lights up without a code change. The
+				// terminal prompt result stays authoritative for the
+				// breakdown when it is present (see below); usage_update
+				// only fills in fields the terminal result never carried,
+				// so a stream with both agrees with acpx's own runtime.
+				// Reasoning: acpx renders the last usage_update as the
+				// live counter; taking the last one here matches the UI.
+				u := m.Params.Update
+				if u.Used != 0 {
+					res.ContextUsed = u.Used
+				}
+				if u.Size != 0 {
+					res.ContextSize = u.Size
+				}
+				if u.Cost != nil && strings.EqualFold(u.Cost.Currency, "USD") && u.Cost.Amount > 0 {
+					res.CostUSD = u.Cost.Amount
+				}
+				// Prefer the documented _meta.usage envelope; fall back to
+				// the top-level breakdown adapters that skip the envelope
+				// still emit. The terminal result's breakdown wins later,
+				// so this only matters for a usage_update-only stream.
+				switch {
+				case u.Meta != nil && u.Meta.Usage != nil:
+					mergeUsageBreakdown(&res, *u.Meta.Usage)
+				case u.Usage != nil:
+					mergeUsageBreakdown(&res, *u.Usage)
+				}
 			}
 		}
 		// Only the terminal session/prompt result counts as success. The
@@ -173,8 +397,10 @@ func ParseResult(data []byte) Result {
 			sawResult = true
 			res.StopReason = m.Result.StopReason
 			if m.Result.Usage != nil {
-				res.InputTokens = m.Result.Usage.InputTokens
-				res.OutputTokens = m.Result.Usage.OutputTokens
+				// Terminal usage is authoritative — a running usage_update
+				// may have reported a partial breakdown earlier in the same
+				// stream, but the prompt result is the one acpx bills against.
+				overwriteUsageBreakdown(&res, *m.Result.Usage)
 			}
 		}
 		if m.Error != nil {
@@ -208,6 +434,41 @@ func ParseResult(data []byte) Result {
 	// resume — the loop runner must escalate instead of relaunching.
 	res.Crashed = sawJSON && !sawResult && res.ErrorMessage == ""
 	return res
+}
+
+// mergeUsageBreakdown copies each non-zero field from a running usage_update
+// into the result. Zero-valued fields never overwrite an earlier non-zero
+// one, so a partial usage_update tick (e.g. one carrying only inputTokens)
+// does not clobber the breakdown collected from a fuller tick before it.
+func mergeUsageBreakdown(res *Result, u usageBreakdown) {
+	if u.InputTokens != 0 {
+		res.InputTokens = u.InputTokens
+	}
+	if u.OutputTokens != 0 {
+		res.OutputTokens = u.OutputTokens
+	}
+	if u.CachedReadTokens != 0 {
+		res.CachedReadTokens = u.CachedReadTokens
+	}
+	if u.CachedWriteTokens != 0 {
+		res.CachedWriteTokens = u.CachedWriteTokens
+	}
+	if u.TotalTokens != 0 {
+		res.TotalTokens = u.TotalTokens
+	}
+}
+
+// overwriteUsageBreakdown copies every field from the terminal session/prompt
+// result.usage into res, including zero values. The terminal usage is
+// authoritative: a genuine end_turn that consumed zero output tokens (the
+// hollow-run signature) must not inherit a leftover non-zero count from an
+// earlier usage_update tick, or issue #590's guard misfires.
+func overwriteUsageBreakdown(res *Result, u usageBreakdown) {
+	res.InputTokens = u.InputTokens
+	res.OutputTokens = u.OutputTokens
+	res.CachedReadTokens = u.CachedReadTokens
+	res.CachedWriteTokens = u.CachedWriteTokens
+	res.TotalTokens = u.TotalTokens
 }
 
 // rateLimitResetRE matches the "resets <H>(:MM)? (am|pm) (UTC)" tail of an
@@ -272,27 +533,29 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // until an operator re-authenticates, so it is a global pause rather than a
 // per-run retry (issue #733).
 //
-// "Session queue owner failed to start" IS transient (issue #801). acpx starts
-// a detached queue-owner process on demand and polls ~6s for it to take its
-// lease; if it does not come up in time acpx throws that message. It is a
-// per-run startup hiccup — a fresh attempt normally succeeds — so it is
-// retried against the same session rather than escalated to a human. It is
-// emphatically NOT an auth failure; see authErrorRE for the history there.
+// "Session queue owner failed to start" is retried here, but not because it is
+// truly transient — it is emphatically NOT an auth failure (see authErrorRE
+// for the history there), and it is emphatically NOT the shape it took on
+// 2026-07-12/13. That outage was deterministic: the worker Pod mounted a
+// root-owned emptyDir directly at $HOME/.acpx/queues, so acpx's uid-1000
+// ensureQueueDir chmod hit EPERM and the queue-owner process died silently on
+// every single run for ~15 hours across the fleet. No retry ever succeeded.
+// That class is now fixed at the mount (see internal/k8s.isolateAcpxQueueDir
+// and issue #814) and caught at the worker preflight (issue #816) with a
+// message that names the cause outright, before acpx is even invoked.
 //
-// WORKAROUND, upstream: https://github.com/openclaw/acpx/pull/444 (see its
-// "Notes" section) and our issue #804.
+// What remains matched by this substring is a hypothesised startup race we
+// have never observed in production: acpx spawns the queue-owner detached with
+// stdio:"ignore" and polls ~6s for it to take its lease, and if the owner
+// really is just slow to bind its socket a fresh attempt against the same
+// session should succeed. A blind retry is a defensible response to that
+// hypothetical — removing this clause would send a genuine flake straight to
+// NeedSupervisor — but the justification is "if the race ever materialises,
+// retry is cheap"; it is not "we know this to be transient".
 //
-// Retrying is a coping mechanism, not a diagnosis. acpx spawns the queue owner
-// with stdio:"ignore", so when it dies we get this message and nothing else —
-// no exit code, no stderr, no cause. The 2026-07-13 outage was never explained
-// for exactly that reason and could not be reproduced afterwards. We retry
-// because a blind retry is the best available response to an error we are not
-// allowed to see.
-//
-// Remove this clause once acpx surfaces the owner's failure cause and we can
-// classify on it properly (a spawn error handler, the owner's exit code in the
-// thrown error, a configurable startup budget). Until then, deleting it would
-// send every startup hiccup to NeedSupervisor.
+// The upstream fix (https://github.com/openclaw/acpx/pull/444, tracked as our
+// issue #804) surfaces the owner's failure cause so we can classify precisely
+// instead of matching on the wrapper string; this clause goes away then.
 var transientErrorRE = regexp.MustCompile(`(?i)stream idle timeout|partial response|overloaded|connection (error|reset|closed|refused)|i/o timeout|\btimed? ?out\b|\btimeout\b|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|deadline exceeded|broken pipe|unexpected eof|\beof\b|\b50[234]\b|\b529\b|session queue owner failed to start`)
 
 // TransientError reports whether msg looks like a transient infrastructure or
