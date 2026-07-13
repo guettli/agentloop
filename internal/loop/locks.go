@@ -230,6 +230,20 @@ const maxRetargetAttempts = 3
 // overwrite it.
 const cooldownNotifiedUntilKey = "cooldown-notified-until"
 
+// authNotifiedCredsKey is the per-issue meta key recording the auth episode
+// (the credentials fingerprint, see authEpisode) the issue was most recently
+// notified about. It is the idempotency key for the auth-hold park comment.
+//
+// The until-timestamp cannot serve that role here (issue #799): an auth hold
+// re-arms its backstop every time it elapses, the loop retries into the same
+// broken credentials, and a rolling until-time makes every retry look like a
+// fresh event — one identical "needs re-authentication" comment every ~35
+// minutes for as long as nobody reconnects. The fingerprint does not roll: it
+// changes only when the credentials are actually replaced, which is exactly
+// the boundary between one auth event and the next. Intentionally NOT reset
+// by cleanup, for the same reason as cooldownNotifiedUntilKey.
+const authNotifiedCredsKey = "auth-notified-creds"
+
 // manualRestartPendingKey is the per-issue meta marker recording that this
 // issue was escalated to NeedSupervisor by a pre-#662 fail(), which left the
 // *-in-process label in place alongside NeedSupervisor. adoptManualRestart

@@ -1440,15 +1440,14 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	if err != nil {
 		return err
 	}
-	// If an auth cooldown is already in effect, keep its until timestamp so
-	// the idempotency key on the notification comment does not roll forward
-	// on every parked run (issue #733 acceptance: exactly one notification
-	// per re-auth event).
-	newHold := true
-	if cd.Reason == cooldownReasonAuth && !cd.Until.IsZero() && r.now().Before(cd.Until) {
-		until = cd.Until
-		newHold = false
-	}
+	// Is this the same auth event we are already parked on, or a new one? The
+	// credentials fingerprint answers that and the until-timestamp does not:
+	// the backstop deliberately elapses and re-arms so a transient failure is
+	// eventually retried, so "the hold expired and we failed again" must not
+	// read as a fresh event (issue #799). Only replaced credentials start a
+	// new event — for notification and for the park comment below.
+	episode := r.authEpisode()
+	newHold := cd.Reason != cooldownReasonAuth || authEpisodeOf(cd) != episode
 	if err := r.setAuthCooldown(until); err != nil {
 		return err
 	}
@@ -1459,27 +1458,26 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	r.cleanup(issue.Number)
 	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
-	// The persisted cooldown-until timestamp is the idempotency key (same
-	// contract as noteCooldownPause): one park comment per issue per auth-hold
-	// event, however many times this issue re-enters the hold. Before #794 the
-	// comment was posted unconditionally, which — combined with a hold that
-	// cleared itself every tick — buried issues under a comment every ~19s.
+	// One park comment per issue per auth event: the fingerprint of the failing
+	// credentials is the idempotency key, so re-entering the hold after the
+	// backstop elapses stays silent and only a genuinely different credential
+	// failing again earns a new comment (issue #799). The note therefore
+	// mentions no retry deadline — it would be stale minutes after posting.
 	st := r.store(issue.Number)
-	want := until.UTC().Format(time.RFC3339)
-	have, _, err := st.Get(cooldownNotifiedUntilKey)
+	have, _, err := st.Get(authNotifiedCredsKey)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(have) != want {
+	if strings.TrimSpace(have) != episode {
 		note := fmt.Sprintf(
 			"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
-				"via the AgentLoop UI. Will retry automatically once credentials are refreshed (backstop retry at %s). "+
+				"via the AgentLoop UI. Will resume automatically once credentials are refreshed. "+
 				"See [AgentLoop UI](%s) for details.",
-			errMsg, until.Format(time.RFC3339), uiLink)
+			errMsg, uiLink)
 		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 			return err
 		}
-		if err := st.Set(cooldownNotifiedUntilKey, want); err != nil {
+		if err := st.Set(authNotifiedCredsKey, episode); err != nil {
 			return err
 		}
 	}
@@ -4250,6 +4248,27 @@ func (r *Runner) authHoldReleased(cd cooldownFile) bool {
 	return agent.CredentialsFingerprint(home) != cd.Creds
 }
 
+// authEpisode identifies the current auth event by the credentials on disk:
+// two auth failures belong to the same event exactly when they are failing
+// against the same token. Used as the idempotency key for the park comment and
+// the supervisor notification (issue #799), which is why an unreadable
+// credentials file collapses to a single "unknown" episode rather than a fresh
+// one each time — repeating the notification is the failure mode being fixed.
+func (r *Runner) authEpisode() string {
+	return authEpisodeOf(cooldownFile{Creds: agent.CredentialsFingerprint(os.Getenv("HOME"))})
+}
+
+// authEpisodeOf reports the auth episode a recorded cooldown belongs to. A
+// legacy auth hold written before #794 carries no fingerprint and reads as
+// "unknown", so it matches the unknown-credentials episode instead of forcing
+// a comment on the next park.
+func authEpisodeOf(cd cooldownFile) string {
+	if cd.Creds == "" {
+		return "unknown"
+	}
+	return cd.Creds
+}
+
 func (r *Runner) setCooldown(until time.Time) error {
 	return r.writeCooldown(cooldownFile{Until: until})
 }
@@ -4284,41 +4303,47 @@ func (r *Runner) clearCooldown() error {
 
 // noteCooldownPause posts a comment on the issue explaining that the loop is
 // paused. It renders a rate-limit or auth-hold message depending on the
-// cooldown's persisted reason (see cooldownFile). The persisted
-// cooldown-until timestamp acts as the idempotency key, so an issue blocked
-// for many ticks during the same cooldown event receives at most one comment;
-// a fresh cooldown (different until-time) does trigger a new comment. Callers
-// are expected to have already verified that the loop is in cooldown.
+// cooldown's persisted reason (see cooldownFile), and is idempotent per issue
+// per cooldown event. Callers are expected to have already verified that the
+// loop is in cooldown.
+//
+// What counts as "one event" differs by reason. A rate-limit cooldown has a
+// meaningful deadline: it is set once, it expires, and the loop carries on, so
+// the until-timestamp identifies it and a later cooldown (different until)
+// legitimately earns a fresh comment. An auth hold has no such deadline — its
+// backstop re-arms for as long as the credentials stay broken — so it is
+// identified by the credentials fingerprint instead (issue #799). That key is
+// shared with handleAuthHold's park comment, so an issue that already reported
+// the auth failure does not also report being blocked by it.
 func (r *Runner) noteCooldownPause(ctx context.Context, n int, until time.Time) error {
+	cd, err := r.readCooldown()
+	if err != nil {
+		return err
+	}
+	var note, key, want string
+	switch cd.Reason {
+	case cooldownReasonAuth:
+		key, want = authNotifiedCredsKey, authEpisodeOf(cd)
+		note = "agentloop: this loop is paused because the Claude subscription needs re-authentication; " +
+			"an operator must reconnect via the AgentLoop UI. Will resume automatically once credentials are refreshed."
+	default:
+		key, want = cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)
+		note = fmt.Sprintf(
+			"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
+			until.Format(time.RFC3339))
+	}
 	st := r.store(n)
-	want := until.UTC().Format(time.RFC3339)
-	have, _, err := st.Get(cooldownNotifiedUntilKey)
+	have, _, err := st.Get(key)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(have) == want {
 		return nil
 	}
-	cd, err := r.readCooldown()
-	if err != nil {
-		return err
-	}
-	var note string
-	switch cd.Reason {
-	case cooldownReasonAuth:
-		note = fmt.Sprintf(
-			"agentloop: this loop is paused because the Claude subscription needs re-authentication; "+
-				"an operator must reconnect via the AgentLoop UI. Will otherwise resume after %s.",
-			until.Format(time.RFC3339))
-	default:
-		note = fmt.Sprintf(
-			"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
-			until.Format(time.RFC3339))
-	}
 	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
 		return err
 	}
-	return st.Set(cooldownNotifiedUntilKey, want)
+	return st.Set(key, want)
 }
 
 func (r *Runner) now() time.Time {
