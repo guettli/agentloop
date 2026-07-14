@@ -32,10 +32,7 @@ actions: the "Connect forge" flow returns a 400 with the message
 per-user buttons stay disabled. The read-only dashboard still works.
 
 Rotating the key invalidates every stored PAT — users need to
-reconnect. See [`KUBERNETES.md`][k8s-secrets] for the Kubernetes
-secret layout the leader Deployment expects.
-
-[k8s-secrets]: https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#auth-handover
+reconnect.
 
 ## API documentation
 

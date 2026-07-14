@@ -1,29 +1,14 @@
 # Running
 
-Install dependencies pinned by the repo:
-
-- Go — version from `go.mod` (https://go.dev/dl/).
-- `pnpm` — for `acpx` (https://pnpm.io/installation).
-- `task` — https://taskfile.dev/installation/.
-
-```
-task check          # gofmt + go vet + golangci-lint + go test
-task build          # build ./...
-task install-acpx   # materializes node_modules/.bin/acpx
-```
-
-`./run task …` wraps the same commands in `direnv exec` so `.env` is
-loaded and `node_modules/.bin` is on PATH.
-
 ## Scaffold a new repo
 
 ```
 agentloop init https://github.com/OWNER/REPO
 ```
 
-This writes `repo/REPO/config.yaml`, `acpx-config` and an empty
-`prompts/` directory — the built-in `plan`/`code` prompts run out of the
-box. A complete example is in
+This writes `repo/REPO/config.yaml`, an agent-selection file and an
+empty `prompts/` directory — the built-in `plan`/`code` prompts run
+out of the box. A complete example is in
 [`example/repo/`](https://github.com/guettli/agentloop/tree/main/example/repo).
 
 The daemon reads its repo configuration from a SQLite database, not
@@ -43,7 +28,7 @@ entirely.
 AgentLoop authenticates to the forge the same way [`forge`][forge] does:
 a domain-specific env var (`GITHUB_TOKEN`, `GITLAB_TOKEN`, …), a
 `FORGE_TOKEN` fallback, or `~/.config/forge/config`. Coding prompts
-additionally need push scope. The agent CLI signs in with its own
+additionally need push scope. The agent signs in with its own
 credentials, stored under `$HOME` on shared storage so they survive
 restarts.
 

@@ -8,7 +8,7 @@ removed in [#255][1].
 
 ## Where the contract lives
 
-- `api/openapi.yaml` — the source of truth. The Go server interface
+- `api/openapi.yaml` — the source of truth. The server-side interface
   (`internal/webui/apiv1/zz_generated.go`) and the TypeScript client
   (`frontend/src/lib/api/openapi.d.ts`) are regenerated from it via `task
   generate`; CI fails if the regenerated output diverges from what is

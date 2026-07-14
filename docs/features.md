@@ -8,7 +8,7 @@ loaded with `agentloop config import`. See
 for the full field list of the import format:
 
 - **CI gate** (`ciGateLabel`) — hold a successful code run until CI on
-  its PR is green; resume the same acpx session to fix CI failures
+  its PR is green; resume the same agent session to fix CI failures
   (`maxCIFixes`).
 - **Auto-merge and `waiting-for-review`** — heal a code PR (fix CI,
   merge base on conflict) and either auto-merge on the `automerge`
@@ -17,7 +17,7 @@ for the full field list of the import format:
   parent PR's branch and retarget it once the parent merges.
 - **Routing** (`routes:`) — let the agent pick the next label itself
   by emitting `<!-- loop-route: <token> -->`.
-- **Crash recovery** — a mid-run acpx crash is transparently resumed
+- **Crash recovery** — a mid-run agent crash is transparently resumed
   against the same session (`maxRestarts`, `maxInfraRetries`,
   `maxTimeouts` — each budget independent).
 - **Mid-run diff check** — if the user edits the issue while the agent
