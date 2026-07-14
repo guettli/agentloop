@@ -35,6 +35,29 @@ const DefaultIdleAlertWindow = 6 * time.Hour
 // stuckAlertWindow. See Config.StuckAlertWindow.
 const DefaultStuckAlertWindow = 30 * time.Minute
 
+// Chat defaults. The `chat:` block is optional; when absent the ChatConfig
+// zero value is used and Enabled stays false, so the feature stays fully
+// off. When only some fields of a present block are omitted, these defaults
+// fill in the rest so an operator only has to set what they want to
+// override.
+const (
+	// DefaultChatIdleTimeout is how long the chat worker waits for a fresh
+	// user turn before sending SIGTERM to acpx and exiting. The next
+	// message re-dispatches the worker Job and acpx resumes the session
+	// from disk; the user only pays the cold-start latency.
+	DefaultChatIdleTimeout = 10 * time.Minute
+
+	// DefaultChatMaxRunSeconds is the Job activeDeadlineSeconds ceiling,
+	// a safety net above the idle-timeout window. Chosen so the worker
+	// has budget for a graceful shutdown after the idle SIGTERM lands.
+	DefaultChatMaxRunSeconds = 900
+
+	// DefaultChatMaxConcurrent caps the number of live chat worker Pods a
+	// loop can hold at once. Zero would let a runaway UI ballot the
+	// cluster; a small default keeps the blast radius bounded.
+	DefaultChatMaxConcurrent = 4
+)
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
@@ -137,28 +160,84 @@ type Config struct {
 	// from the repo's chosen base image or an agentloop devcontainer Feature.
 	// Ignored outside Kubernetes.
 	Devcontainer bool
+
+	// Chat governs the per-issue chat feature (see issue #745). Zero value
+	// is "chat disabled"; operators opt in per loop by setting
+	// `chat.enabled: true`.
+	Chat ChatConfig
+}
+
+// ChatConfig configures the per-issue chat feature — a live conversation
+// with an acpx-backed worker Pod that transparently resumes after an idle
+// teardown. Every field carries a sensible default so a loop only needs
+// `chat: { enabled: true }` to opt in.
+type ChatConfig struct {
+	// Enabled turns the feature on for this loop. When false, the chat HTTP
+	// endpoints reject with 404 for this loop's chats and the SPA hides
+	// the "chat about issue" affordance, so a loop that has not opted in
+	// stays exactly as it was before this feature landed.
+	Enabled bool
+
+	// IdleTimeout is how long the chat worker waits for a fresh user turn
+	// before sending SIGTERM to acpx and exiting. The next message
+	// re-dispatches the worker Job and acpx resumes the session from
+	// disk. Defaults to DefaultChatIdleTimeout. Must be > 0 when Enabled.
+	IdleTimeout time.Duration
+
+	// MaxRunSeconds is the Job activeDeadlineSeconds ceiling, a safety net
+	// above IdleTimeout so a wedged worker cannot outlive the cluster's
+	// patience. Defaults to DefaultChatMaxRunSeconds. Must be greater than
+	// IdleTimeout so an idle SIGTERM actually gets a chance to fire before
+	// the Kubernetes deadline kicks in.
+	MaxRunSeconds int
+
+	// MaxConcurrent caps the number of live chat worker Pods this loop may
+	// hold at once. Defaults to DefaultChatMaxConcurrent. Must be >= 1
+	// when Enabled — a zero cap would defeat the feature.
+	MaxConcurrent int
+
+	// CanUpdateIssue toggles the "chat-only" vs "full forge access" prompt
+	// profile for the worker. When false (the default), the agent is
+	// instructed that it may only reply into the chat — it must not
+	// comment on / label / close the issue. When true, the full forge
+	// tool set (matching the run-issue path) is unlocked.
+	CanUpdateIssue bool
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
 // from Config so the duration field can be parsed from a Go duration string
 // (e.g. "30m", "2h") rather than yaml's untyped integer/string ambiguity.
 type configYAML struct {
-	RepoURL              string   `yaml:"repoURL"`
-	Usernames            []string `yaml:"usernames"`
-	BotUsernames         []string `yaml:"botUsernames"`
-	BotUsername          string   `yaml:"botUsername"`
-	ExclusionLabels      []string `yaml:"exclusionLabels"`
-	HeadBranch           string   `yaml:"headBranch"`
-	RateLimitWindow      *string  `yaml:"rateLimitWindow"`
-	RateLimitMax         *int     `yaml:"rateLimitMax"`
-	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
-	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
-	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
-	StuckAlertWindow     *string  `yaml:"stuckAlertWindow"`
-	WebhookSecret        string   `yaml:"webhookSecret"`
-	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
-	WorkerImage          string   `yaml:"workerImage"`
-	Devcontainer         *bool    `yaml:"devcontainer"`
+	RepoURL              string    `yaml:"repoURL"`
+	Usernames            []string  `yaml:"usernames"`
+	BotUsernames         []string  `yaml:"botUsernames"`
+	BotUsername          string    `yaml:"botUsername"`
+	ExclusionLabels      []string  `yaml:"exclusionLabels"`
+	HeadBranch           string    `yaml:"headBranch"`
+	RateLimitWindow      *string   `yaml:"rateLimitWindow"`
+	RateLimitMax         *int      `yaml:"rateLimitMax"`
+	DefaultPrompts       *bool     `yaml:"defaultPrompts"`
+	SupervisorNotifyURLs []string  `yaml:"supervisorNotifyURLs"`
+	IdleAlertWindow      *string   `yaml:"idleAlertWindow"`
+	StuckAlertWindow     *string   `yaml:"stuckAlertWindow"`
+	WebhookSecret        string    `yaml:"webhookSecret"`
+	WebhookSecretEnv     string    `yaml:"webhookSecretEnv"`
+	WorkerImage          string    `yaml:"workerImage"`
+	Devcontainer         *bool     `yaml:"devcontainer"`
+	Chat                 *chatYAML `yaml:"chat"`
+}
+
+// chatYAML is the strict on-disk shape of the `chat:` block. Every field is
+// a pointer so "omitted" is distinguishable from "explicitly set to zero"
+// — writing `enabled: false` behaves the same as omitting the block, but
+// writing `idleTimeout: 0s` on an enabled chat is caught by validate as an
+// error rather than silently replaced by the default.
+type chatYAML struct {
+	Enabled        *bool   `yaml:"enabled"`
+	IdleTimeout    *string `yaml:"idleTimeout"`
+	MaxRunSeconds  *int    `yaml:"maxRunSeconds"`
+	MaxConcurrent  *int    `yaml:"maxConcurrent"`
+	CanUpdateIssue *bool   `yaml:"canUpdateIssue"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -238,6 +317,11 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("invalid %s: webhookSecretEnv %q is unset or empty", path, y.WebhookSecretEnv)
 		}
 	}
+	if y.Chat != nil {
+		if err := hydrateChat(&c.Chat, y.Chat, path); err != nil {
+			return nil, err
+		}
+	}
 
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
@@ -252,27 +336,73 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// hydrateChat copies the on-disk chatYAML block onto the typed ChatConfig,
+// parsing durations and filling in the built-in defaults for every field
+// the operator omitted. An explicit zero (e.g. `idleTimeout: 0s`) is
+// preserved verbatim so validate() can reject the invariant violation
+// rather than silently rewriting the operator's value.
+func hydrateChat(dst *ChatConfig, src *chatYAML, path string) error {
+	if src.Enabled != nil {
+		dst.Enabled = *src.Enabled
+	}
+	if src.IdleTimeout != nil {
+		d, err := time.ParseDuration(*src.IdleTimeout)
+		if err != nil {
+			return fmt.Errorf("parse %s chat.idleTimeout: %w", path, err)
+		}
+		dst.IdleTimeout = d
+	} else {
+		dst.IdleTimeout = DefaultChatIdleTimeout
+	}
+	if src.MaxRunSeconds != nil {
+		dst.MaxRunSeconds = *src.MaxRunSeconds
+	} else {
+		dst.MaxRunSeconds = DefaultChatMaxRunSeconds
+	}
+	if src.MaxConcurrent != nil {
+		dst.MaxConcurrent = *src.MaxConcurrent
+	} else {
+		dst.MaxConcurrent = DefaultChatMaxConcurrent
+	}
+	if src.CanUpdateIssue != nil {
+		dst.CanUpdateIssue = *src.CanUpdateIssue
+	}
+	return nil
+}
+
 // marshalYAML is the "for output" mirror of configYAML: same field mapping,
 // but every field uses omitempty so a Config that only sets a handful of
 // values renders a concise document. Kept separate from configYAML so the
 // load path's strict-decode contract (no zero-vs-omitted ambiguity for the
 // pointer fields) stays untouched.
 type marshalYAML struct {
-	RepoURL              string   `yaml:"repoURL,omitempty"`
-	Usernames            []string `yaml:"usernames,omitempty"`
-	BotUsernames         []string `yaml:"botUsernames,omitempty"`
-	BotUsername          string   `yaml:"botUsername,omitempty"`
-	ExclusionLabels      []string `yaml:"exclusionLabels,omitempty"`
-	HeadBranch           string   `yaml:"headBranch,omitempty"`
-	RateLimitWindow      string   `yaml:"rateLimitWindow,omitempty"`
-	RateLimitMax         int      `yaml:"rateLimitMax,omitempty"`
-	DefaultPrompts       *bool    `yaml:"defaultPrompts,omitempty"`
-	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs,omitempty"`
-	IdleAlertWindow      string   `yaml:"idleAlertWindow,omitempty"`
-	StuckAlertWindow     string   `yaml:"stuckAlertWindow,omitempty"`
-	WebhookSecret        string   `yaml:"webhookSecret,omitempty"`
-	WorkerImage          string   `yaml:"workerImage,omitempty"`
-	Devcontainer         bool     `yaml:"devcontainer,omitempty"`
+	RepoURL              string           `yaml:"repoURL,omitempty"`
+	Usernames            []string         `yaml:"usernames,omitempty"`
+	BotUsernames         []string         `yaml:"botUsernames,omitempty"`
+	BotUsername          string           `yaml:"botUsername,omitempty"`
+	ExclusionLabels      []string         `yaml:"exclusionLabels,omitempty"`
+	HeadBranch           string           `yaml:"headBranch,omitempty"`
+	RateLimitWindow      string           `yaml:"rateLimitWindow,omitempty"`
+	RateLimitMax         int              `yaml:"rateLimitMax,omitempty"`
+	DefaultPrompts       *bool            `yaml:"defaultPrompts,omitempty"`
+	SupervisorNotifyURLs []string         `yaml:"supervisorNotifyURLs,omitempty"`
+	IdleAlertWindow      string           `yaml:"idleAlertWindow,omitempty"`
+	StuckAlertWindow     string           `yaml:"stuckAlertWindow,omitempty"`
+	WebhookSecret        string           `yaml:"webhookSecret,omitempty"`
+	WorkerImage          string           `yaml:"workerImage,omitempty"`
+	Devcontainer         bool             `yaml:"devcontainer,omitempty"`
+	Chat                 *chatMarshalYAML `yaml:"chat,omitempty"`
+}
+
+// chatMarshalYAML mirrors chatYAML for the export path. Every field carries
+// omitempty so a chat block that only differs from defaults in one place
+// still renders concisely.
+type chatMarshalYAML struct {
+	Enabled        bool   `yaml:"enabled,omitempty"`
+	IdleTimeout    string `yaml:"idleTimeout,omitempty"`
+	MaxRunSeconds  int    `yaml:"maxRunSeconds,omitempty"`
+	MaxConcurrent  int    `yaml:"maxConcurrent,omitempty"`
+	CanUpdateIssue bool   `yaml:"canUpdateIssue,omitempty"`
 }
 
 // Marshal renders c as a config.yaml document ready to write to disk. The
@@ -312,6 +442,9 @@ func (c *Config) Marshal() ([]byte, error) {
 	if c.StuckAlertWindow != DefaultStuckAlertWindow {
 		y.StuckAlertWindow = c.StuckAlertWindow.String()
 	}
+	if cm := marshalChat(c.Chat); cm != nil {
+		y.Chat = cm
+	}
 	body, err := yaml.Marshal(y)
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
@@ -319,6 +452,30 @@ func (c *Config) Marshal() ([]byte, error) {
 	out := []byte(SchemaHeader + "\n")
 	out = append(out, body...)
 	return out, nil
+}
+
+// marshalChat renders cc as its export form, or nil when cc holds the
+// package-level zero value (chat block absent from config.yaml). Fields
+// that carry the built-in default are omitted so an exported document
+// stays close in shape to what an operator wrote by hand.
+func marshalChat(cc ChatConfig) *chatMarshalYAML {
+	if cc == (ChatConfig{}) {
+		return nil
+	}
+	m := &chatMarshalYAML{
+		Enabled:        cc.Enabled,
+		CanUpdateIssue: cc.CanUpdateIssue,
+	}
+	if cc.IdleTimeout != 0 && cc.IdleTimeout != DefaultChatIdleTimeout {
+		m.IdleTimeout = cc.IdleTimeout.String()
+	}
+	if cc.MaxRunSeconds != 0 && cc.MaxRunSeconds != DefaultChatMaxRunSeconds {
+		m.MaxRunSeconds = cc.MaxRunSeconds
+	}
+	if cc.MaxConcurrent != 0 && cc.MaxConcurrent != DefaultChatMaxConcurrent {
+		m.MaxConcurrent = cc.MaxConcurrent
+	}
+	return m
 }
 
 // ApplyDefaults fills in any unset fields on c with the package-level defaults.
@@ -383,6 +540,32 @@ func (c *Config) validate() error {
 	}
 	if c.WebhookSecret != "" && len(c.WebhookSecret) < 16 {
 		return fmt.Errorf("webhookSecret must be at least 16 characters, got %d", len(c.WebhookSecret))
+	}
+	if err := c.Chat.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validate reports whether cc is a well-formed ChatConfig. Only exercised
+// when Enabled is true: a disabled chat block is a no-op, so its fields
+// need not satisfy the runtime invariants.
+func (cc *ChatConfig) validate() error {
+	if !cc.Enabled {
+		return nil
+	}
+	if cc.IdleTimeout <= 0 {
+		return fmt.Errorf("chat.idleTimeout must be > 0, got %s", cc.IdleTimeout)
+	}
+	if cc.MaxRunSeconds < 1 {
+		return fmt.Errorf("chat.maxRunSeconds must be >= 1, got %d", cc.MaxRunSeconds)
+	}
+	if idle := int(cc.IdleTimeout / time.Second); cc.MaxRunSeconds <= idle {
+		return fmt.Errorf("chat.maxRunSeconds (%d) must exceed chat.idleTimeout (%s) so an idle SIGTERM can fire before the Job deadline",
+			cc.MaxRunSeconds, cc.IdleTimeout)
+	}
+	if cc.MaxConcurrent < 1 {
+		return fmt.Errorf("chat.maxConcurrent must be >= 1, got %d", cc.MaxConcurrent)
 	}
 	return nil
 }

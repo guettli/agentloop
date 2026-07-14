@@ -154,6 +154,42 @@ func BuildSchema() map[string]any {
 				"description": "Build the per-issue worker from the repo's .devcontainer/devcontainer.json via coder/envbuilder instead of running workerImage directly. Only honored by dispatchers that build worker images. Defaults to false.",
 				"default":     false,
 			},
+			"chat": map[string]any{
+				"type":                 "object",
+				"description":          "Per-issue chat feature: a live acpx-backed conversation attached to a forge issue. Omitted or with enabled:false the feature stays off; when enabled, the daemon dispatches a short-lived worker Pod per chat that resumes its acpx session transparently across idle-teardowns.",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"enabled": map[string]any{
+						"type":        "boolean",
+						"description": "Opt-in switch. Chat endpoints and UI stay hidden for this loop until enabled is true.",
+						"default":     false,
+					},
+					"idleTimeout": map[string]any{
+						"type":        "string",
+						"description": "Silence window before the worker sends SIGTERM to acpx and exits. A subsequent user message re-dispatches a fresh worker Pod that resumes the acpx session. Defaults to 10m. Must be > 0.",
+						"pattern":     goDurationPattern,
+						"default":     "10m",
+						"examples":    []string{"10m", "5m", "30m"},
+					},
+					"maxRunSeconds": map[string]any{
+						"type":        "integer",
+						"description": "Hard ceiling (Job activeDeadlineSeconds) above idleTimeout so a wedged worker cannot outlive the cluster's patience. Must exceed idleTimeout in seconds. Defaults to 900 (15 minutes).",
+						"minimum":     1,
+						"default":     900,
+					},
+					"maxConcurrent": map[string]any{
+						"type":        "integer",
+						"description": "Cap on the number of live chat worker Pods this loop may hold at once. Defaults to 4.",
+						"minimum":     1,
+						"default":     4,
+					},
+					"canUpdateIssue": map[string]any{
+						"type":        "boolean",
+						"description": "When true, the chat agent may comment on / label / close the attached issue (full forge tool set). When false (default), the agent may only reply into the chat.",
+						"default":     false,
+					},
+				},
+			},
 		},
 	}
 }
