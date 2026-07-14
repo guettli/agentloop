@@ -2,21 +2,18 @@
 
 ## Components
 
-- **agentloop** — the Go binary. Runs as a long-lived service
+- **agentloop** — the service. Runs as a long-lived process
   (`agentloop daemon` or `agentloop scheduler`), ticks on an interval
   and on forge webhooks, and dispatches a per-issue worker for each
   picked-up issue.
-- **[forge](https://github.com/git-pkgs/forge)** — the Go library
-  agentloop uses to talk to any issue tracker behind a single interface
-  (labels, issues, comments, PRs). No forge-specific branches in the
-  per-repo code.
-- **[acpx](https://github.com/openclaw/acpx)** — the CLI agentloop
-  launches to talk to an agent. Abstracts over agent providers (Claude,
-  Codex, Gemini, …), owns the persistent session store at
-  `~/.acpx/sessions/`, and emits machine-readable JSON that agentloop
-  parses after the run.
+- **[forge](https://github.com/git-pkgs/forge)** — the library agentloop
+  uses to talk to any issue tracker behind a single interface (labels,
+  issues, comments, PRs). No forge-specific branches in the per-repo
+  code.
 - **Agent** — the AI assistant that does the actual work. Picked per
-  repo in `acpx-config` and invoked via `acpx <agent> …`. The agent
+  repo and invoked through an adapter that abstracts over agent
+  providers (Claude, Codex, Gemini, …) and keeps a persistent session
+  per issue so a mid-run crash can resume where it left off. The agent
   reads the issue title, body and comments, but only comments authored
   by the `usernames` / `botUsernames` allowlist are forwarded — random
   commenters (and agentloop's own automated notes) are filtered out —
@@ -26,8 +23,8 @@
   (`InputLabel`, `InProcessLabel`, `OutputLabel`), concurrency, timeout,
   restart / CI-fix budgets and any routes. Prompts are edited via the
   Web UI or authored as `repo/REPO/prompts/*.md` files and loaded with
-  `agentloop config import`; built-in `plan` / `code` prompts are
-  embedded in the binary.
+  `agentloop config import`; built-in `plan` / `code` prompts ship with
+  the service.
 - **Repo** — one repository's config + runtime state: one row-set in the
   config DB (`config.db`) plus its matching `repo-data/REPO/` runtime
   state. Each repo is ticked concurrently.
@@ -56,7 +53,6 @@ Runtime state and the (optional) import-format layout are kept apart:
 repo/                                  # import/export format — commit to your deployment repo
   REPO-NAME/
     config.yaml                        # repoURL, usernames, headBranch, …
-    acpx-config                        # selects the agent and its flags
     prompts/                           # optional — override built-in plan/code
       some-name.md
 config.db                              # config DB — the daemon's source of truth
