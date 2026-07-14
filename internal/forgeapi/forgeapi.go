@@ -10,17 +10,16 @@
 //
 // The data flow is:
 //
-//	loop Runner → ctx with WithLoop(ctx, loopName)
-//	            → tracker.Client.httpClient (Transport wraps the underlying RT)
-//	            → Transport.RoundTrip records (method, route, repo, loop,
-//	              status, duration, ratelimit-remaining) to Observer
+//	daemon → tracker.WithLoopName(loopName) sets Transport.DefaultLoop
+//	       → tracker.Client.httpClient (Transport wraps the underlying RT)
+//	       → Transport.RoundTrip records (method, route, repo, loop,
+//	         status, duration, ratelimit-remaining) to Observer
 //
 // CachedClient additionally calls Observer.RecordCache(name, hit) for each of
 // its lookups so the cache-hit ratio rolls up in the same registry.
 package forgeapi
 
 import (
-	"context"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -56,9 +55,9 @@ type Observer interface {
 // so cardinality stays bounded — never embed raw owner/repo/numbers/SHAs in a
 // label value, that would explode the Prometheus series count.
 //
-// Loop is the loop name extracted from the request context (LoopFromContext);
-// callers may set "" when no loop is attributed (e.g. an interactive WebUI
-// call).
+// Loop is the loop name the issuing Transport was built for
+// (Transport.DefaultLoop, set by the daemon via tracker.WithLoopName); it is ""
+// when no loop is attributed (e.g. an interactive WebUI call).
 //
 // Op names the agentloop function that issued the call (e.g.
 // "tracker.ListOpenPRsConditional"), so `sum by (op)` ranks code paths by call
@@ -97,56 +96,6 @@ type RateLimitEvent struct {
 // HasBudget reports whether r carries a meaningful primary rate-limit budget.
 // A zero Limit is the "no budget surfaced" sentinel.
 func (r RateLimitEvent) HasBudget() bool { return r.Limit > 0 }
-
-// ctxKey identifies values stashed in a request context by this package.
-type ctxKey int
-
-const (
-	loopCtxKey ctxKey = iota + 1
-	opCtxKey
-)
-
-// WithLoop returns a copy of ctx that carries loop as the attribution label
-// for any forge call issued under it. The empty string clears the attribution.
-func WithLoop(ctx context.Context, loop string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, loopCtxKey, loop)
-}
-
-// LoopFromContext returns the loop name set by WithLoop, or "" when none.
-func LoopFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	if v, _ := ctx.Value(loopCtxKey).(string); v != "" {
-		return v
-	}
-	return ""
-}
-
-// WithOp returns a copy of ctx that carries op as the issuing-code attribution
-// for any forge call issued under it, overriding the stack-based auto-detection
-// (issue #620). Use it when the auto-detected function name is not the
-// meaningful caller. The empty string clears the override.
-func WithOp(ctx context.Context, op string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, opCtxKey, op)
-}
-
-// OpFromContext returns the op set by WithOp, or "" when none.
-func OpFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	if v, _ := ctx.Value(opCtxKey).(string); v != "" {
-		return v
-	}
-	return ""
-}
 
 // agentloopModulePrefix is the import-path prefix of this module's packages;
 // callerOp uses it to find the first application frame in a call stack.

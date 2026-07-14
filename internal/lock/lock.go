@@ -40,21 +40,6 @@ type Info struct {
 	Start uint64 `json:"start,omitempty"`
 }
 
-// Self returns the Info for the current process, matching on its executable
-// base name (used by the global lock).
-func Self() (Info, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return Info{}, err
-	}
-	pid := os.Getpid()
-	info := Info{PID: pid, Match: filepath.Base(exe)}
-	if start, ok := ProcStarttime(pid); ok {
-		info.Start = start
-	}
-	return info, nil
-}
-
 // Live reports whether the process described by info is currently running and
 // its command line still contains info.Match.
 func Live(info Info) bool {
@@ -161,37 +146,6 @@ func Write(path string, info Info) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
-}
-
-// IsHeldLive reads the lock at path and reports whether its owner is alive.
-func IsHeldLive(path string) (Info, bool, error) {
-	info, ok, err := Read(path)
-	if err != nil || !ok {
-		return Info{}, false, err
-	}
-	return info, Live(info), nil
-}
-
-// TryAcquire takes the lock at path for self. It succeeds (true) when the lock
-// is free or stale, writing self as the new owner. It fails (false) when the
-// lock is held by a live process. A corrupt lockfile is an error rather than a
-// silent reclaim.
-//
-// There is a small time-of-check/time-of-use window between reading and
-// writing; the per-issue agent lock is acquired once per dispatch and not
-// raced against itself, so this is acceptable.
-func TryAcquire(path string, self Info) (bool, error) {
-	info, ok, err := Read(path)
-	if err != nil {
-		return false, err
-	}
-	if ok && Live(info) {
-		return false, nil
-	}
-	if err := Write(path, self); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // Release removes the lockfile. Removing a missing lock is not an error.

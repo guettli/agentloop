@@ -82,10 +82,11 @@ func newHTTPRateLimitError(resp *http.Response, resource string) error {
 	return e
 }
 
-// IsRateLimit reports whether err is a forge rate-limit / abuse response and,
-// when known, the time at which the limit resets. The caller should treat a
-// rate-limited operation as "wait and try next tick" rather than a failure: the
-// reset time is advisory (zero when the forge did not surface one).
+// IsRateLimitDetail reports whether err is a forge rate-limit / abuse response
+// and, when known, the time at which the limit resets plus a Kind
+// classification. The caller should treat a rate-limited operation as "wait and
+// try next tick" rather than a failure: the reset time is advisory (zero when
+// the forge did not surface one).
 //
 // Detection covers:
 //   - go-github's typed *RateLimitError (primary 403 with X-RateLimit-Reset).
@@ -95,17 +96,9 @@ func newHTTPRateLimitError(resp *http.Response, resource string) error {
 //     "rate limit" / "too many requests" / "429" strings and parse a
 //     "[rate reset in Ns]" hint when present.
 //
-// See IsRateLimitDetail for the same detection plus a Kind classification
-// (primary/secondary/unknown) used by the Web UI banner (issue #511).
-func IsRateLimit(err error) (bool, time.Time) {
-	ok, at, _ := IsRateLimitDetail(err)
-	return ok, at
-}
-
-// IsRateLimitDetail is IsRateLimit plus a Kind classification for the Web UI
-// rate-limit indicator (issue #511): primary (5k/h quota), secondary
-// (anti-abuse burst throttle) or unknown when the backend's error shape does
-// not let us tell them apart.
+// The Kind feeds the Web UI rate-limit indicator (issue #511): primary (5k/h
+// quota), secondary (anti-abuse burst throttle) or unknown when the backend's
+// error shape does not let us tell them apart.
 func IsRateLimitDetail(err error) (bool, time.Time, RateLimitKind) {
 	if err == nil {
 		return false, time.Time{}, ""

@@ -2,7 +2,6 @@ package forgeapi
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net/http"
 	"sync"
@@ -67,11 +66,11 @@ func TestTransportRecordsCallWithLoopAndRoute(t *testing.T) {
 			Body:          io.NopCloser(bytes.NewReader([]byte("{}"))),
 			ContentLength: 2,
 		}},
-		Observer: obs,
+		Observer:    obs,
+		DefaultLoop: "agentloop",
 	}
 
-	ctx := WithLoop(context.Background(), "agentloop")
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+	req, _ := http.NewRequest(http.MethodGet,
 		"https://api.github.com/repos/foo/bar/issues/42?per_page=1", nil)
 	resp, err := tr.RoundTrip(req)
 	if err != nil || resp == nil {

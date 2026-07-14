@@ -180,9 +180,9 @@ func TestGithubBranchSHASingleRequest(t *testing.T) {
 }
 
 // TestGithubBranchSHARateLimit covers the integration between branchSHA and
-// IsRateLimit: a 403 rate-limit response on the single-branch endpoint must
-// produce an error that IsRateLimit recognises so callers can degrade to
-// "wait next tick" instead of failing the tick.
+// IsRateLimitDetail: a 403 rate-limit response on the single-branch endpoint
+// must produce an error that IsRateLimitDetail recognises so callers can
+// degrade to "wait next tick" instead of failing the tick.
 func TestGithubBranchSHARateLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Mimic GitHub's primary rate-limit response shape.
@@ -204,8 +204,8 @@ func TestGithubBranchSHARateLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on 403 rate-limit response")
 	}
-	if ok, _ := IsRateLimit(err); !ok {
-		t.Errorf("IsRateLimit(branchSHA err) = false; err = %v", err)
+	if ok, _, _ := IsRateLimitDetail(err); !ok {
+		t.Errorf("IsRateLimitDetail(branchSHA err) = false; err = %v", err)
 	}
 }
 

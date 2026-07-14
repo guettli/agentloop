@@ -16,10 +16,10 @@ type Transport struct {
 	Next     http.RoundTripper
 	Observer Observer
 
-	// DefaultLoop labels calls whose context has no LoopFromContext value. The
-	// daemon sets this to the loop name when it builds the per-loop Tracker so
-	// every call from that loop is attributed even when the caller forgot to
-	// thread WithLoop into the request context.
+	// DefaultLoop is the loop label for every call this Transport records. The
+	// daemon sets it to the loop name when it builds the per-loop Tracker (via
+	// tracker.WithLoopName), so every call from that loop is attributed without
+	// callers having to thread anything through the request context.
 	DefaultLoop string
 
 	// DefaultRepo is the same fallback for the repo label.
@@ -51,18 +51,12 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 
-	loop := LoopFromContext(req.Context())
-	if loop == "" {
-		loop = t.DefaultLoop
-	}
+	loop := t.DefaultLoop
 	repo, ok := SplitRepo(req.URL.Path)
 	if !ok {
 		repo = t.DefaultRepo
 	}
-	op := OpFromContext(req.Context())
-	if op == "" {
-		op = callerOp()
-	}
+	op := callerOp()
 
 	ev := CallEvent{
 		Method:   req.Method,

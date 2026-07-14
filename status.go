@@ -51,14 +51,6 @@ func newStatusCmd() *cobra.Command {
 	return cmd
 }
 
-// runStatus lets tests exercise the status command without constructing the
-// full root command tree.
-func runStatus(args []string) error {
-	cmd := newStatusCmd()
-	cmd.SetArgs(args)
-	return cmd.Execute()
-}
-
 // printStatus enumerates every repo held in the v2 config DB and reports the
 // on-disk state of its per-issue meta directories. It does not contact the
 // tracker, so it works offline and never modifies anything.

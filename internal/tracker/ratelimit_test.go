@@ -12,10 +12,10 @@ import (
 )
 
 func TestIsRateLimitNilAndPlain(t *testing.T) {
-	if ok, _ := IsRateLimit(nil); ok {
+	if ok, _, _ := IsRateLimitDetail(nil); ok {
 		t.Fatal("nil error should not be classified as rate-limited")
 	}
-	if ok, _ := IsRateLimit(errors.New("boom: 500 internal server error")); ok {
+	if ok, _, _ := IsRateLimitDetail(errors.New("boom: 500 internal server error")); ok {
 		t.Fatal("unrelated error should not be classified as rate-limited")
 	}
 }
@@ -36,7 +36,7 @@ func TestIsRateLimitGoGitHubTypedError(t *testing.T) {
 	}
 	// Wrap to make sure errors.As is used (not direct comparison).
 	wrapped := fmt.Errorf("list branches: %w", rle)
-	ok, at := IsRateLimit(wrapped)
+	ok, at, _ := IsRateLimitDetail(wrapped)
 	if !ok {
 		t.Fatalf("expected rate-limited; err = %v", wrapped)
 	}
@@ -57,7 +57,7 @@ func TestIsRateLimitGoGitHubAbuseError(t *testing.T) {
 		},
 	}
 	before := time.Now().Add(d - time.Second)
-	ok, at := IsRateLimit(arle)
+	ok, at, _ := IsRateLimitDetail(arle)
 	if !ok {
 		t.Fatalf("expected rate-limited; err = %v", arle)
 	}
@@ -75,7 +75,7 @@ func TestIsRateLimitAbuseWithoutRetryAfter(t *testing.T) {
 			StatusCode: http.StatusForbidden,
 		},
 	}
-	ok, at := IsRateLimit(arle)
+	ok, at, _ := IsRateLimitDetail(arle)
 	if !ok {
 		t.Fatalf("expected rate-limited; err = %v", arle)
 	}
@@ -101,9 +101,9 @@ func TestIsRateLimitStringFallback(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ok, _ := IsRateLimit(errors.New(tc.msg))
+			ok, _, _ := IsRateLimitDetail(errors.New(tc.msg))
 			if ok != tc.want {
-				t.Errorf("IsRateLimit(%q) = %v, want %v", tc.msg, ok, tc.want)
+				t.Errorf("IsRateLimitDetail(%q) = %v, want %v", tc.msg, ok, tc.want)
 			}
 		})
 	}
@@ -112,7 +112,7 @@ func TestIsRateLimitStringFallback(t *testing.T) {
 func TestIsRateLimitParsesResetIn(t *testing.T) {
 	before := time.Now().Add(25 * time.Second)
 	err := errors.New("GET /branches: 403 API rate limit exceeded [rate reset in 27s]")
-	ok, at := IsRateLimit(err)
+	ok, at, _ := IsRateLimitDetail(err)
 	if !ok {
 		t.Fatalf("expected rate-limited; err = %v", err)
 	}
@@ -168,7 +168,7 @@ func TestIsRateLimitParseMinutesAndHours(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.msg, func(t *testing.T) {
-			ok, at := IsRateLimit(errors.New(tc.msg))
+			ok, at, _ := IsRateLimitDetail(errors.New(tc.msg))
 			if !ok {
 				t.Fatalf("expected rate-limited")
 			}

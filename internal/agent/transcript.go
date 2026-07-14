@@ -479,27 +479,6 @@ func ToolCommand(e Entry) string {
 	return e.Title
 }
 
-// LastRunningCommand reads runDir/OutputFile and returns the command (plus
-// tool name) for the tool call that was still in flight when the stream
-// ended — i.e. the thing the agent was busy on when the run was stopped.
-// ok=false when the transcript cannot be read, the agent was generating a
-// response (no tool running), or the tool's command is empty.
-func LastRunningCommand(runDir string) (cmd, tool string, ok bool) {
-	t, err := ReadTranscript(runDir)
-	if err != nil {
-		return "", "", false
-	}
-	e, ok := t.LastRunningTool()
-	if !ok {
-		return "", "", false
-	}
-	cmd = ToolCommand(e)
-	if cmd == "" {
-		return "", "", false
-	}
-	return cmd, e.Tool, true
-}
-
 // EndState describes what happened at the end of a run's transcript.
 // Callers use it to distinguish an empty stream (agent never wrote anything)
 // from a mid-response state (agent was generating text) from an in-flight

@@ -6,10 +6,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
 )
+
+// New returns a logger writing to w.
+func New(w io.Writer, o Options) *slog.Logger {
+	ho := &slog.HandlerOptions{Level: o.Level, AddSource: o.AddSource}
+
+	var base slog.Handler
+	if o.JSON {
+		base = slog.NewJSONHandler(w, ho)
+	} else {
+		base = slog.NewTextHandler(w, ho)
+	}
+
+	return slog.New(&handler{Handler: base})
+}
 
 // ghToken is a syntactically valid GitHub PAT shape. It is fake, but it must
 // match redact's token pattern or these tests prove nothing.
