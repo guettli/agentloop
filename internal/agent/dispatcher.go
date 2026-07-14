@@ -39,6 +39,12 @@ type Dispatcher interface {
 	// lockfile to point at the live worker — instead of treating them as
 	// dead and escalating the issue to NeedSupervisor (issue #222). An empty
 	// map (or a nil one) means the dispatcher has no live runs to adopt.
+	//
+	// Implementations must surface only label-state-machine runs
+	// (StartSpec.Kind == KindIssue, or the empty default that Start
+	// normalises to KindIssue). The mention-answer lane owns its own
+	// answer.lock and is intentionally hidden from adoption so the returned
+	// map is never mistaken for the issue's agent.lock (issue #852).
 	Adopt(ctx context.Context) (map[int]lock.Info, error)
 	// Cleanup releases dispatcher-side resources held by a finished run —
 	// for the Kubernetes JobDispatcher this deletes the worker Job so it

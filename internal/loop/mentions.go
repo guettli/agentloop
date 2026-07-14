@@ -372,6 +372,10 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 		OutputPath:  filepath.Join(runDir, agent.OutputFile),
 		StderrPath:  filepath.Join(runDir, agent.StderrFile),
 		TimeoutSecs: 0, // fall back to the acpx-config default
+		// Answer-lane Jobs share loop and issue labels with the label-lane
+		// Jobs; the kind label tells Adopt to leave this one alone so its
+		// name never overwrites agent.lock (issue #852).
+		Kind: agent.KindAnswer,
 	})
 	if err != nil {
 		return err

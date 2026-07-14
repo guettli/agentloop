@@ -184,7 +184,22 @@ type StartSpec struct {
 	// raise its budget without also raising the loop-wide acpx-config
 	// default. Zero falls back to Config.Timeout.
 	TimeoutSecs int
+
+	// Kind names the lane this run belongs to: KindIssue for the label state
+	// machine (agent.lock) or KindAnswer for the mention-answer lane
+	// (answer.lock). The Kubernetes dispatcher stamps this on the worker Job
+	// so Adopt can filter out answer-lane Jobs — the two lanes share issue
+	// and loop labels but must never be conflated (issue #852). Empty is
+	// treated as KindIssue.
+	Kind string
 }
+
+// KindIssue and KindAnswer are the recognised values for StartSpec.Kind. See
+// the Kind field for the invariant they preserve.
+const (
+	KindIssue  = "issue"
+	KindAnswer = "answer"
+)
 
 // effectiveTimeoutSecs returns the per-run timeout in seconds: the prompt
 // override (TimeoutSecs) when set, otherwise the loop-wide Config.Timeout.
