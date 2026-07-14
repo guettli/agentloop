@@ -29,6 +29,34 @@
       },
       "type": "array"
     },
+    "chat": {
+      "additionalProperties": false,
+      "description": "Private per-issue chat: the AgentLoop UI shows a mobile-friendly thread that lets a human answer an agent's question and (eventually) interrupt a running agent. See issue #851.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Turn the chat feature on. When false, the REST endpoints return 404 and finishOne does not treat the question route specially.",
+          "type": "boolean"
+        },
+        "questionRoute": {
+          "default": "question",
+          "description": "Loop-route token the agent emits to say \"I have a question\". A prompt wires this token to a waiting label in its routes: map; the waiting label must not be any prompt's inputLabel so start() never re-picks the parked issue up.",
+          "type": "string"
+        },
+        "retention": {
+          "default": "720h",
+          "description": "How long chat threads on closed issues are kept before the periodic sweeper removes them. Go duration string (e.g. \"720h\"). Zero disables the sweep.",
+          "examples": [
+            "720h",
+            "168h",
+            "0s"
+          ],
+          "pattern": "^-?(\\d+(\\.\\d+)?(ns|us|µs|ms|s|m|h))+$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "defaultPrompts": {
       "default": true,
       "description": "Toggle whether the built-in plan/code prompts are merged into the loop when not overridden by a user file. Defaults to true. Set to false to require all prompts to come from prompts/*.md.",

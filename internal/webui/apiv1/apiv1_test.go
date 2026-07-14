@@ -84,6 +84,10 @@ func (stubServer) CommentOnIssue(http.ResponseWriter, *http.Request, string, int
 }
 func (stubServer) AbandonIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) GetIssueChat(http.ResponseWriter, *http.Request, string, int32, apiv1.GetIssueChatParams) {
+}
+func (stubServer) PostIssueChatMessage(http.ResponseWriter, *http.Request, string, int32) {
+}
 func (stubServer) ListRepos(http.ResponseWriter, *http.Request)       {}
 func (stubServer) CreateRepo(http.ResponseWriter, *http.Request)      {}
 func (stubServer) GetRepo(http.ResponseWriter, *http.Request, string) {}
