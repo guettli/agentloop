@@ -83,6 +83,11 @@ tasks:
     cmds:
       - golangci-lint run ./...
 
+  deadcode:
+    desc: Fail on whole-program dead code (funcs unreachable from main() and every test)
+    cmds:
+      - ./scripts/deadcode.sh
+
   build:
     desc: Build all packages
     cmds:
@@ -100,6 +105,7 @@ tasks:
       - task: fmt
       - task: vet
       - task: lint
+      - task: deadcode
       - task: test
 
   ci:
