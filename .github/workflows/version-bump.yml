@@ -24,6 +24,11 @@ jobs:
     # Self-hosted ARC runner; see the note in ci.yml. Defined in the gitops
     # repo as the `agentloop-arc` scale set.
     runs-on: agentloop-arc
+    # Without this the job inherits GitHub's 6h default. `cancel-in-progress`
+    # is off for this workflow, so a wedged run also blocks every queued bump
+    # behind it -- cap conservatively against the ~10s healthy baseline. See
+    # #800 (and the equivalent fix on ci.yml's check job, #798).
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.next.outputs.next }}
       skip: ${{ steps.guard.outputs.skip }}
@@ -142,6 +147,9 @@ jobs:
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only != 'true'
     runs-on: agentloop-arc
+    # See the note on `bump` above. Healthy baseline here is ~4m; cap at 30m
+    # to swallow a slow Docker Hub / GHCR without hitting the 6h default.
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -222,6 +230,9 @@ jobs:
     needs: bump
     if: needs.bump.outputs.skip != 'true' && needs.bump.outputs.docs_only == 'true'
     runs-on: agentloop-arc
+    # See the note on `bump` above. No image build here, only a manifest
+    # copy, but the buildkit pre-pull can still hang on Docker Hub.
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
