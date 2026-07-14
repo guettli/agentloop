@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,6 +156,28 @@ func TestIsRateLimitDetailClassifiesKind(t *testing.T) {
 			t.Errorf("got kind=%q ok=%v, want unknown/true", k, ok)
 		}
 	})
+}
+
+// TestHTTPRateLimitErrorMessage locks in the human-readable Error() form.
+// The message is what surfaces in slog / the Web UI banner when a forge
+// hits us with a rate-limit response, so it must include both the resource
+// and the reset hint.
+func TestHTTPRateLimitErrorMessage(t *testing.T) {
+	e := &httpRateLimitError{
+		statusCode: http.StatusForbidden,
+		resource:   "GET /repos/o/r/pulls",
+		resetAt:    time.Now().Add(30 * time.Second),
+		kind:       RateLimitPrimary,
+	}
+	msg := e.Error()
+	if !strings.Contains(msg, "403") || !strings.Contains(msg, "GET /repos/o/r/pulls") || !strings.Contains(msg, "rate reset in") {
+		t.Errorf("Error() = %q; expected status, resource and reset hint", msg)
+	}
+
+	e2 := &httpRateLimitError{statusCode: 429, resource: "list PRs"}
+	if got := e2.Error(); !strings.Contains(got, "rate reset unknown") {
+		t.Errorf("Error() with zero resetAt = %q, want 'rate reset unknown'", got)
+	}
 }
 
 func TestIsRateLimitParseMinutesAndHours(t *testing.T) {
