@@ -505,3 +505,240 @@ usernames:
 		t.Fatalf("expected empty-username error, got: %v", err)
 	}
 }
+
+// TestChatDisabledByDefault covers the omitted `chat:` block: the feature
+// must stay fully off so existing loop configs upgrade behaviour-preserving.
+func TestChatDisabledByDefault(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Chat.Enabled {
+		t.Errorf("Chat.Enabled = true, want false when chat block is omitted")
+	}
+	if c.Chat != (ChatConfig{}) {
+		t.Errorf("Chat = %+v, want zero value when block omitted", c.Chat)
+	}
+}
+
+// TestChatEnabledAppliesDefaults proves an operator only has to opt in;
+// the defaults for the runtime knobs fill in without further ceremony.
+func TestChatEnabledAppliesDefaults(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.Chat.Enabled {
+		t.Fatalf("Chat.Enabled = false, want true")
+	}
+	if c.Chat.IdleTimeout != DefaultChatIdleTimeout {
+		t.Errorf("Chat.IdleTimeout = %s, want %s", c.Chat.IdleTimeout, DefaultChatIdleTimeout)
+	}
+	if c.Chat.MaxRunSeconds != DefaultChatMaxRunSeconds {
+		t.Errorf("Chat.MaxRunSeconds = %d, want %d", c.Chat.MaxRunSeconds, DefaultChatMaxRunSeconds)
+	}
+	if c.Chat.MaxConcurrent != DefaultChatMaxConcurrent {
+		t.Errorf("Chat.MaxConcurrent = %d, want %d", c.Chat.MaxConcurrent, DefaultChatMaxConcurrent)
+	}
+	if c.Chat.CanUpdateIssue {
+		t.Errorf("Chat.CanUpdateIssue = true, want false by default")
+	}
+}
+
+func TestChatFullOverride(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  idleTimeout: 5m
+  maxRunSeconds: 600
+  maxConcurrent: 2
+  canUpdateIssue: true
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Chat.IdleTimeout != 5*time.Minute {
+		t.Errorf("Chat.IdleTimeout = %s, want 5m", c.Chat.IdleTimeout)
+	}
+	if c.Chat.MaxRunSeconds != 600 {
+		t.Errorf("Chat.MaxRunSeconds = %d, want 600", c.Chat.MaxRunSeconds)
+	}
+	if c.Chat.MaxConcurrent != 2 {
+		t.Errorf("Chat.MaxConcurrent = %d, want 2", c.Chat.MaxConcurrent)
+	}
+	if !c.Chat.CanUpdateIssue {
+		t.Errorf("Chat.CanUpdateIssue = false, want true")
+	}
+}
+
+// TestChatDisabledFieldsAreNotValidated ensures the runtime invariants
+// only bite when the block is actually turned on. A loop that carries a
+// disabled block (e.g. left over from an experiment) must still load.
+func TestChatDisabledFieldsAreNotValidated(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: false
+  idleTimeout: 0s
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Chat.Enabled {
+		t.Errorf("Chat.Enabled = true, want false")
+	}
+	// Explicit override of a single field survives even when the block is
+	// disabled — the field value is preserved verbatim.
+	if c.Chat.IdleTimeout != 0 {
+		t.Errorf("Chat.IdleTimeout = %s, want 0 (operator wrote 0s)", c.Chat.IdleTimeout)
+	}
+}
+
+func TestChatIdleTimeoutZeroFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  idleTimeout: 0s
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "chat.idleTimeout") {
+		t.Fatalf("expected chat.idleTimeout validation error, got: %v", err)
+	}
+}
+
+func TestChatIdleTimeoutUnparseableFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  idleTimeout: not-a-duration
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "chat.idleTimeout") {
+		t.Fatalf("expected chat.idleTimeout parse error, got: %v", err)
+	}
+}
+
+func TestChatMaxRunSecondsMustExceedIdleTimeout(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  idleTimeout: 10m
+  maxRunSeconds: 300
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "chat.maxRunSeconds") {
+		t.Fatalf("expected chat.maxRunSeconds ordering error, got: %v", err)
+	}
+}
+
+func TestChatMaxConcurrentZeroFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  maxConcurrent: 0
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "chat.maxConcurrent") {
+		t.Fatalf("expected chat.maxConcurrent validation error, got: %v", err)
+	}
+}
+
+func TestChatUnknownFieldFails(t *testing.T) {
+	path := writeTemp(t, `
+repoURL: https://github.com/guettli/agentloop
+usernames: [guettli]
+chat:
+  enabled: true
+  bogus: 42
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "bogus") {
+		t.Fatalf("expected unknown-field error inside chat block, got: %v", err)
+	}
+}
+
+// TestChatMarshalRoundTripEnabled proves an exported config carries the
+// chat block so `agentloop config export` produces a document that reloads
+// with the same runtime settings.
+func TestChatMarshalRoundTripEnabled(t *testing.T) {
+	src := &Config{
+		RepoURL:          "https://github.com/guettli/agentloop",
+		Usernames:        []string{"guettli"},
+		RateLimitWindow:  DefaultRateLimitWindow,
+		RateLimitMax:     DefaultRateLimitMax,
+		DefaultPrompts:   true,
+		IdleAlertWindow:  DefaultIdleAlertWindow,
+		StuckAlertWindow: DefaultStuckAlertWindow,
+		Chat: ChatConfig{
+			Enabled:        true,
+			IdleTimeout:    5 * time.Minute,
+			MaxRunSeconds:  600,
+			MaxConcurrent:  2,
+			CanUpdateIssue: true,
+		},
+	}
+	src.ApplyDefaults()
+	if err := src.Validate(); err != nil {
+		t.Fatalf("source Validate: %v", err)
+	}
+	body, err := src.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(body), "chat:") {
+		t.Fatalf("marshalled config missing chat block:\n%s", body)
+	}
+	path := writeTemp(t, string(body))
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load roundtrip: %v\n---\n%s", err, body)
+	}
+	if got.Chat != src.Chat {
+		t.Errorf("Chat roundtrip mismatch:\n got  = %+v\n want = %+v", got.Chat, src.Chat)
+	}
+}
+
+// TestChatMarshalOmitsBlockWhenDisabled ensures an untouched Chat block
+// does not clutter exports of loops that never opted in.
+func TestChatMarshalOmitsBlockWhenDisabled(t *testing.T) {
+	src := &Config{
+		RepoURL:          "https://github.com/guettli/agentloop",
+		Usernames:        []string{"guettli"},
+		RateLimitWindow:  DefaultRateLimitWindow,
+		RateLimitMax:     DefaultRateLimitMax,
+		DefaultPrompts:   true,
+		IdleAlertWindow:  DefaultIdleAlertWindow,
+		StuckAlertWindow: DefaultStuckAlertWindow,
+	}
+	src.ApplyDefaults()
+	body, err := src.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(body), "chat:") {
+		t.Fatalf("marshalled config should omit disabled chat block, got:\n%s", body)
+	}
+}
