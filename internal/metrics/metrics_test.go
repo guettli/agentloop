@@ -3,6 +3,7 @@ package metrics
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -16,7 +17,7 @@ import (
 func scrape(t *testing.T, r *Registry) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	r.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	r.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != 200 {
 		t.Fatalf("/metrics: status %d", rec.Code)
 	}
@@ -150,7 +151,7 @@ func TestHandlerServesPrometheusTextWithBuildInfo(t *testing.T) {
 	r.RecordTick("alpha", Snapshot{Started: 1}, time.Second, time.Unix(1700000000, 0), nil)
 
 	rec := httptest.NewRecorder()
-	r.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	r.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != 200 {
 		t.Fatalf("status: want 200, got %d", rec.Code)
 	}

@@ -3,6 +3,29 @@
 version: "2"
 
 linters:
-  # Default set: errcheck, govet, ineffassign, staticcheck, unused.
-  # Keep this minimal and lean on golangci-lint upstream defaults.
+  # Start from the upstream default set (errcheck, govet, ineffassign,
+  # staticcheck, unused) and add linters that catch real bugs or enforce
+  # small style rules with low false-positive rates. Recommendations follow
+  # https://golangci-lint.run/docs/linters/.
   default: standard
+  enable:
+    # Bug-catchers
+    - bodyclose        # HTTP response bodies must be closed
+    - copyloopvar      # loop variables no longer need to be copied on Go 1.22+
+    - errorlint        # use %w / errors.Is / errors.As for wrapped errors
+    - intrange         # prefer `for i := range n` over `for i := 0; i < n; i++`
+    - rowserrcheck     # check sql.Rows.Err after iterating
+    - sqlclosecheck    # sql.Rows / sql.Stmt must be closed
+    - unconvert        # remove redundant type conversions
+    - wastedassign     # detect assignments whose value is never read
+
+    # Style / hygiene
+    - misspell         # catch common English misspellings in comments and strings
+    - usestdlibvars    # prefer stdlib constants (http.StatusOK) over magic numbers
+
+  settings:
+    misspell:
+      # GitLab's webhook payload uses "noteable_type" (their spelling); we
+      # cannot rename that JSON field, so allow the word.
+      ignore-rules:
+        - noteable

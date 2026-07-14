@@ -209,7 +209,7 @@ func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loop
 	}
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
-	_ = h.s.broker.Publish(EventFeedback, apiv1.FeedbackReceived{Loop: loopName, Number: int32(number)})
+	_ = h.s.broker.Publish(EventFeedback, apiv1.FeedbackReceived{Loop: loopName, Number: number})
 	w.WriteHeader(http.StatusAccepted)
 }
 

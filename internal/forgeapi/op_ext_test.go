@@ -16,7 +16,7 @@ func (c *capObs) RecordCache(string, string)              {}
 type okRT struct{}
 
 func (okRT) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}, nil
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
 }
 
 // issueViaTransport is a named, application-style caller in a package outside
@@ -26,7 +26,10 @@ func (okRT) RoundTrip(*http.Request) (*http.Response, error) {
 //go:noinline
 func issueViaTransport(tr *forgeapi.Transport) error {
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/foo/bar/issues", nil)
-	_, err := tr.RoundTrip(req)
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 	return err
 }
 

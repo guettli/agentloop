@@ -16,7 +16,7 @@ func TestLivezIsAlwaysOK(t *testing.T) {
 	s := &Server{mux: http.NewServeMux()}
 
 	rec := httptest.NewRecorder()
-	s.handleLivez(rec, httptest.NewRequest("GET", "/livez", nil))
+	s.handleLivez(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("livez = %d, want 200 with every dependency absent", rec.Code)
@@ -31,7 +31,7 @@ func TestReadyzIgnoresOTelStore(t *testing.T) {
 	s := &Server{cfg: Config{Store: store.New(dir), OTelStore: nil}}
 
 	rec := httptest.NewRecorder()
-	s.handleReadyz(rec, httptest.NewRequest("GET", "/readyz", nil))
+	s.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("readyz = %d with no OTelStore, want 200 (body: %s)", rec.Code, rec.Body)
@@ -48,7 +48,7 @@ func TestReadyzFailsWhenPasskeyStoreIsGone(t *testing.T) {
 	s := &Server{cfg: Config{Store: st}}
 
 	rec := httptest.NewRecorder()
-	s.handleReadyz(rec, httptest.NewRequest("GET", "/readyz", nil))
+	s.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("readyz = %d with the store dir deleted, want 503", rec.Code)

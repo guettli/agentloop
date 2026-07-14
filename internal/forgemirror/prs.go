@@ -2,6 +2,7 @@ package forgemirror
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -64,7 +65,7 @@ const prSelect = `SELECT number, state, merged, mergeability, head_branch, head_
 // GetPR returns the mirrored PR row for n, or ErrNotFound.
 func (m *Mirror) GetPR(n int) (PRRow, error) {
 	row, err := m.scanPR(m.db.QueryRow(prSelect+` WHERE number=?`, n).Scan)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return PRRow{}, ErrNotFound
 	}
 	if err != nil {

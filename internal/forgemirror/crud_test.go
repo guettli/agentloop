@@ -1,6 +1,7 @@
 package forgemirror
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestUpsertGetIssue(t *testing.T) {
 
 func TestGetIssueNotFound(t *testing.T) {
 	m, _ := testMirror(t)
-	if _, err := m.GetIssue(999); err != ErrNotFound {
+	if _, err := m.GetIssue(999); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetIssue missing: err = %v, want ErrNotFound", err)
 	}
 }
@@ -146,7 +147,7 @@ func TestUpsertGetPRAndFind(t *testing.T) {
 	if found.Number != 77 {
 		t.Fatalf("prefix find wrong: %+v", found)
 	}
-	if _, err := m.FindPRByBranchPrefix("issue-99-"); err != ErrNotFound {
+	if _, err := m.FindPRByBranchPrefix("issue-99-"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing prefix: err = %v, want ErrNotFound", err)
 	}
 	byLabel, _ := m.ListPRsByLabel("plan")

@@ -63,7 +63,7 @@ func TestConfigImportIsIdempotent(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "config.db")
 
 	var buf bytes.Buffer
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		buf.Reset()
 		if err := configImport(context.Background(), &buf, loopDir, dbPath); err != nil {
 			t.Fatalf("configImport pass %d: %v", i, err)
