@@ -1,32 +1,31 @@
 # Dev environment
 
-Every per-issue worker runs the agent CLI against a fresh clone of
-the target repo. Anything the agent needs on `PATH` — Go, Node, Python,
-Ruby, a private-registry `pnpm` install, `pre-commit`, `docker` for
-tests, project-specific linters — must be present on that worker.
+Every per-issue worker runs the agent against a fresh clone of the target
+repo. Anything the agent needs on `PATH` — language runtimes, private
+package installs, `pre-commit`, containers for tests, project-specific
+linters — must be present on that worker.
 
 Baking every toolchain into the shared agentloop image does not scale
 across a fleet where each repo has its own stack. Instead, each repo
-declares its own build environment through one of three mechanisms
-below and agentloop picks it up on every run.
+declares its own build environment through one of three mechanisms below
+and agentloop picks it up on every run.
 
-This page is the **end-user spec**. Some mechanisms already ship; some
-are planned. Each section calls out its status.
+This page is the **end-user spec**. Some mechanisms already ship; some are
+planned. Each section calls out its status.
 
 ## Why not "just use the default image"?
 
-The default worker image (`ghcr.io/guettli/agentloop:latest`) ships
-`agentloop`, `acpx` and the agent CLIs (Claude/Codex/Gemini) — enough
-for agentloop to execute at all, but not enough for the agent to
-actually build, test or push the repo. When the agent shells out to
-`go build` and Go is missing, the run reports success (the agent
-"tried") but produces broken commits, or the agent works around the
-missing toolchain in ways that look correct on paper but fail in CI.
+The default worker image ships the agentloop service and the agent
+runtimes (Claude/Codex/Gemini) — enough for agentloop to execute at all,
+but not enough for the agent to actually build, test or push the repo.
+When the agent shells out to a build command and the toolchain is missing,
+the run reports success (the agent "tried") but produces broken commits,
+or the agent works around the missing toolchain in ways that look correct
+on paper but fail in CI.
 
-Silently missing tools is one of the most expensive failure modes
-agentloop has. The three mechanisms below let the repo make its own
-declaration, so the failure surfaces at worker start rather than deep
-inside the agent run.
+Silently missing tools is one of the most expensive failure modes agentloop
+has. The three mechanisms below let the repo make its own declaration, so
+the failure surfaces at worker start rather than deep inside the agent run.
 
 ## Choosing a mechanism
 
@@ -38,13 +37,12 @@ inside the agent run.
 
 Pick one — agentloop does not chain fallbacks. `.devcontainer/` plus a
 `flake.nix` in the same repo is fine (both files exist for their own
-reasons), but agentloop only follows whichever mechanism the loop
-config selects; the other is ignored.
+reasons), but agentloop only follows whichever mechanism the loop config
+selects; the other is ignored.
 
-The default is "no mechanism": the worker runs the cluster-wide
-default image as-is. This is the right choice for a repo whose default
-worker image already carries the toolchain (override with a custom
-`workerImage` on the repo).
+The default is "no mechanism": the worker runs the default image as-is.
+This is the right choice for a repo whose default worker image already
+carries the toolchain (override with a custom `workerImage` on the repo).
 
 ## Configuration
 
@@ -57,8 +55,8 @@ devcontainer: true    # ships today — see Mechanism 1 below
 ```
 
 Future mechanisms are planned to piggyback on the same field or a new
-`devEnvironment:` selector; the exact key name will be finalised when
-that work lands. This page tracks the target UX; the JSON schema at
+`devEnvironment:` selector; the exact key name will be finalised when that
+work lands. This page tracks the target UX; the JSON schema at
 [`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
 is the source of truth for what actually validates today.
 
@@ -66,11 +64,11 @@ is the source of truth for what actually validates today.
 
 Set `devcontainer: true` on the repo (via the Web UI, or in
 `repo/<name>/config.yaml` before `agentloop config import`). The
-dispatcher then swaps the worker for [`coder/envbuilder`](https://github.com/coder/envbuilder),
-which reads `.devcontainer/devcontainer.json` from the fresh clone and
-builds an OCI image **inside the worker** — daemonless, no
-`docker.sock` mount, no external registry writes. The agent CLI then
-runs inside that just-built image.
+dispatcher then swaps the worker for
+[`coder/envbuilder`](https://github.com/coder/envbuilder), which reads
+`.devcontainer/devcontainer.json` from the fresh clone and builds an OCI
+image **inside the worker** — daemonless, no external registry writes.
+The agent then runs inside that just-built image.
 
 This page covers only the repo-side story; the deployment-side plumbing
 that wires envbuilder into the worker sits in the repository, not in
@@ -82,11 +80,11 @@ The repo needs two things:
 
 1. A `.devcontainer/devcontainer.json` that works locally (in VS Code,
    Codespaces, or `devcontainer build`). Any base image supported by
-   envbuilder works; glibc-based bases (debian, ubuntu) are the
-   safest because the injected `agentloop` binary is glibc.
+   envbuilder works; glibc-based bases (debian, ubuntu) are the safest
+   because the injected `agentloop` binary is glibc.
 
-2. The agentloop devcontainer Feature, which installs `acpx` and (by
-   default) `pre-commit`:
+2. The agentloop devcontainer Feature, which installs the agent runner
+   and (by default) `pre-commit`:
 
    ```jsonc
    // .devcontainer/devcontainer.json
@@ -94,9 +92,7 @@ The repo needs two things:
      "image": "mcr.microsoft.com/devcontainers/base:debian",
      "features": {
        "ghcr.io/devcontainers/features/node:1": {},
-       "ghcr.io/devcontainers/features/go:1": {},
        "ghcr.io/guettli/agentloop/agentloop:0": {
-         "acpxVersion": "0.12.0",
          "installPreCommit": true
        }
      }
@@ -107,15 +103,14 @@ The repo needs two things:
    for the full Feature reference.
 
 The `agentloop` binary itself is **not** installed by the Feature —
-agentloop injects it into every worker from a shared volume. Same
+agentloop injects it into every worker from a shared volume. The same
 devcontainer therefore works unchanged as a local IDE environment.
 
 ### Agent credentials
 
-Agent credentials (Claude auth, acpx sessions) live under `$HOME` on
-shared storage, mounted onto the built devcontainer at runtime. The
-devcontainer image itself is stateless — rebuilding it does not lose
-the login.
+Agent credentials live under `$HOME` on shared storage, mounted onto the
+built devcontainer at runtime. The devcontainer image itself is
+stateless — rebuilding it does not lose the login.
 
 ### Failure modes
 
@@ -123,9 +118,9 @@ the login.
   budget; the dispatcher already adds a build margin on top of the
   prompt's `timeout`, but a very slow first build on a fresh cache can
   still trip. Bump the prompt's `timeout` if this hits repeatedly.
-- **Missing agentloop Feature** — the build succeeds but `acpx` is
-  missing on `PATH`, and the agent run fails immediately. Add the
-  Feature (see above).
+- **Missing agentloop Feature** — the build succeeds but the agent runner
+  is missing on `PATH`, and the run fails immediately. Add the Feature
+  (see above).
 - **Alpine/musl base** — the injected `agentloop` binary refuses to
   execute on musl. Switch to a glibc base image.
 
@@ -134,9 +129,9 @@ the login.
 **Status: not yet implemented.**
 
 Repos that pin their toolchain with Nix ship a `flake.nix` with a
-`devShell`. Every dependency version is content-addressed, so a
-CI run in April and an agentloop run in November of the same commit
-resolve to the exact same tools.
+`devShell`. Every dependency version is content-addressed, so a CI run
+in April and an agentloop run in November of the same commit resolve to
+the exact same tools.
 
 ### Target UX
 
@@ -151,7 +146,7 @@ The worker would run:
 nix develop --command agentloop run-issue <flags>
 ```
 
-Every process the agent forks (`go build`, `pytest`, `pre-commit`,
+Every process the agent forks (build commands, `pytest`, `pre-commit`,
 `git`) then inherits the devShell environment.
 
 ### Example flake
@@ -165,7 +160,6 @@ Every process the agent forks (`go build`, `pytest`, `pre-commit`,
     in {
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = [
-          pkgs.go_1_22
           pkgs.nodejs_20
           pkgs.pre-commit
         ];
@@ -176,9 +170,9 @@ Every process the agent forks (`go build`, `pytest`, `pre-commit`,
 
 ### Open questions (design decisions before implementation)
 
-- **Ephemeral vs. baked.** Build a Nix-derived image once (like
-  envbuilder does for devcontainer) or invoke `nix develop --command`
-  on every run? Baked caches better; on-demand is simpler.
+- **Ephemeral vs. baked.** Build a Nix-derived image once (like envbuilder
+  does for devcontainer) or invoke `nix develop --command` on every run?
+  Baked caches better; on-demand is simpler.
 - **Nix in the worker image.** The worker image needs a working Nix
   installation. Ship a separate `-nix` worker image tag, or expect the
   operator to point `workerImage:` at their own?
@@ -189,8 +183,8 @@ Every process the agent forks (`go build`, `pytest`, `pre-commit`,
 
 **Status: not yet implemented.**
 
-The quickest bootstrap: the repo ships a shell script at a
-well-defined path and agentloop runs it before invoking `acpx`.
+The quickest bootstrap: the repo ships a shell script at a well-defined
+path and agentloop runs it before invoking the agent.
 
 ### Target UX
 
@@ -208,19 +202,18 @@ Repo config (import format):
 devEnvironment: script   # selector name TBD
 ```
 
-The worker then executes `.agentloop/setup.sh` once per per-issue
-clone, before invoking `acpx`. Contract:
+The worker then executes `.agentloop/setup.sh` once per per-issue clone,
+before invoking the agent. Contract:
 
 - **CWD** — the fresh per-issue clone.
-- **Env** — same as `acpx` (including `GITHUB_TOKEN` for private
-  module fetches). Setup runs inside the same worker environment, so
-  it inherits the same env variables.
-- **Exit code** — non-zero fails the run loudly (agentloop treats it
-  the same as a crash: escalates to `NeedSupervisor` after the retry
-  budget rather than silently producing an empty `output.json`).
-- **Output** — stdout and stderr are captured into
-  `run-XXXX/setup.log` on shared storage so the failure is inspectable
-  after the fact.
+- **Env** — same as the agent (including `GITHUB_TOKEN` for private
+  package fetches). Setup runs inside the same worker environment, so it
+  inherits the same env variables.
+- **Exit code** — non-zero fails the run loudly (agentloop treats it the
+  same as a crash: escalates to `NeedSupervisor` after the retry budget
+  rather than silently producing an empty `output.json`).
+- **Output** — stdout and stderr are captured into `run-XXXX/setup.log`
+  on shared storage so the failure is inspectable after the fact.
 
 ### Example
 
@@ -229,29 +222,28 @@ clone, before invoking `acpx`. Contract:
 set -euo pipefail
 apt-get update
 apt-get install -y --no-install-recommends libpq-dev
-go mod download
 ```
 
 ### Open questions
 
-- **Path.** `.agentloop/setup.sh` (namespaced), `./setup.sh` at repo
-  root (visible), or reuse the devcontainer convention of
+- **Path.** `.agentloop/setup.sh` (namespaced), `./setup.sh` at repo root
+  (visible), or reuse the devcontainer convention of
   `.devcontainer/on-create.sh` / `scripts/setup.sh`?
-- **Cache.** Should the script's effect be cached across runs on a
-  shared tools volume, or run fresh every issue for reproducibility?
+- **Cache.** Should the script's effect be cached across runs on a shared
+  tools volume, or run fresh every issue for reproducibility?
 
 ## Debugging
 
 - **Worker is stuck.** The Web UI's per-run page surfaces the worker's
-  captured stderr, the worker log tail and the recent worker events
-  — enough to distinguish an envbuilder build failure from an agent
-  hang without needing shell access to the worker.
-- **Agent runs but the toolchain is wrong.** Inspect the run's
-  transcript and captured stderr on the run detail page. Missing
-  binaries usually surface there before the run fails.
+  captured stderr, the worker log tail and the recent worker events —
+  enough to distinguish an envbuilder build failure from an agent hang
+  without needing shell access to the worker.
+- **Agent runs but the toolchain is wrong.** Inspect the run's transcript
+  and captured stderr on the run detail page. Missing binaries usually
+  surface there before the run fails.
 - **envbuilder logs.** The build log is captured to the worker log
-  sidecar alongside the agent's stdout+stderr and rendered inline on
-  the run detail page.
+  sidecar alongside the agent's stdout+stderr and rendered inline on the
+  run detail page.
 - **`agentloop doctor`** validates a fixed catalogue of assertions
   against the ambient environment at worker startup. It runs once
   envbuilder is done, so it catches missing binaries in the built
@@ -260,12 +252,12 @@ go mod download
 ## Non-goals
 
 - **No autodetection.** agentloop does not scan the repo for
-  `.devcontainer/`, `flake.nix` and `.agentloop/setup.sh` and pick
-  one. The operator selects explicitly in the loop config — silence
-  beats guessing (see AGENTS.md).
-- **No fallback chain.** Selecting `script` and shipping a broken
-  script does not fall back to devcontainer. The failure is loud.
+  `.devcontainer/`, `flake.nix` and `.agentloop/setup.sh` and pick one.
+  The operator selects explicitly in the loop config — silence beats
+  guessing (see AGENTS.md).
+- **No fallback chain.** Selecting `script` and shipping a broken script
+  does not fall back to devcontainer. The failure is loud.
 - **No secrets in the setup contract.** The setup script inherits the
   worker's env (which includes the forge token). It does **not** see
-  agent credentials or the encryption key — those stay under `$HOME`
-  on shared storage and in the operator's secret store respectively.
+  agent credentials or the encryption key — those stay under `$HOME` on
+  shared storage and in the operator's secret store respectively.

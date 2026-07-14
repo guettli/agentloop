@@ -36,7 +36,7 @@ Merging PRs is up to the user, except when the `automerge` label is set.
 
 ## Where to go next
 
-- **[Concepts](/docs/concepts)** — the components (agentloop, forge, acpx,
+- **[Concepts](/docs/concepts)** — the components (agentloop, forge,
   the agent), what a *repo* and a *prompt* are, and the on-disk layout.
 - **[Label state machine](/docs/label-state-machine)** — how an issue moves
   through `loop/*` labels, and the built-in `plan` / `code` workflow.
