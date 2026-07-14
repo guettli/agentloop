@@ -113,6 +113,11 @@ func TestResourceKeyConstructors(t *testing.T) {
 		{PRCIKey(77), "pulls/77/ci"},
 		{CommentsKey("issue", 142), "issues/142/comments"},
 		{CommentsKey("pr", 77), "pulls/77/comments"},
+		{LabelEventsKey(9), "issues/9/labelevents"},
+		{WorkflowRunsKey(), "actions/runs"},
+		{OpenPRsKey(), "pulls/open"},
+		{RepoAccessKey(), "repo/access"},
+		{IssueLabelListKey("loop/plan"), "issues-by-label/loop/plan"},
 	}
 	for _, c := range cases {
 		if c.got.String() != c.want {
