@@ -41,7 +41,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # build.
 RUN apt-get -o Acquire::Retries=10 update \
     && apt-get -o Acquire::Retries=10 install -y --no-install-recommends \
-        git ca-certificates curl xz-utils jq make \
+        git ca-certificates curl xz-utils jq make shellcheck \
     && rm -rf /var/lib/apt/lists/*
 
 # Node + corepack-managed pnpm. NodeSource ships Debian packages so we avoid a
