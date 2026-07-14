@@ -24,15 +24,7 @@ set -euo pipefail
 
 DEADCODE_VERSION="v0.48.0"
 
-# TEMPORARY EXCLUSION — internal/chat is work in progress (#745). The Store is
-# complete and tested, but the chat-server runner that drives it from main() has
-# not landed yet, so the whole package reads as unreachable. Delete this
-# exclusion (and the grep below) the moment #745 wires the runner up; the gate
-# will then hold chat to the same standard as everything else.
-EXCLUDE='^internal/chat/'
-
-dead="$(go run "golang.org/x/tools/cmd/deadcode@${DEADCODE_VERSION}" -test=false ./... \
-  | grep -vE "${EXCLUDE}" || true)"
+dead="$(go run "golang.org/x/tools/cmd/deadcode@${DEADCODE_VERSION}" -test=false ./...)"
 
 if [ -n "${dead}" ]; then
   echo "::error::dead code — functions unreachable from main():" >&2

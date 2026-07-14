@@ -29,46 +29,6 @@
       },
       "type": "array"
     },
-    "chat": {
-      "additionalProperties": false,
-      "description": "Per-issue chat feature: a live acpx-backed conversation attached to a forge issue. Omitted or with enabled:false the feature stays off; when enabled, the daemon dispatches a short-lived worker Pod per chat that resumes its acpx session transparently across idle-teardowns.",
-      "properties": {
-        "canUpdateIssue": {
-          "default": false,
-          "description": "When true, the chat agent may comment on / label / close the attached issue (full forge tool set). When false (default), the agent may only reply into the chat.",
-          "type": "boolean"
-        },
-        "enabled": {
-          "default": false,
-          "description": "Opt-in switch. Chat endpoints and UI stay hidden for this loop until enabled is true.",
-          "type": "boolean"
-        },
-        "idleTimeout": {
-          "default": "10m",
-          "description": "Silence window before the worker sends SIGTERM to acpx and exits. A subsequent user message re-dispatches a fresh worker Pod that resumes the acpx session. Defaults to 10m. Must be \u003e 0.",
-          "examples": [
-            "10m",
-            "5m",
-            "30m"
-          ],
-          "pattern": "^-?(\\d+(\\.\\d+)?(ns|us|µs|ms|s|m|h))+$",
-          "type": "string"
-        },
-        "maxConcurrent": {
-          "default": 4,
-          "description": "Cap on the number of live chat worker Pods this loop may hold at once. Defaults to 4.",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "maxRunSeconds": {
-          "default": 900,
-          "description": "Hard ceiling (Job activeDeadlineSeconds) above idleTimeout so a wedged worker cannot outlive the cluster's patience. Must exceed idleTimeout in seconds. Defaults to 900 (15 minutes).",
-          "minimum": 1,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
     "defaultPrompts": {
       "default": true,
       "description": "Toggle whether the built-in plan/code prompts are merged into the loop when not overridden by a user file. Defaults to true. Set to false to require all prompts to come from prompts/*.md.",
