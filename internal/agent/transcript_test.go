@@ -178,7 +178,7 @@ func TestParseTranscriptEmpty(t *testing.T) {
 // stream past the cap).
 func TestParseTranscriptTruncation(t *testing.T) {
 	var b strings.Builder
-	for i := 0; i < EntryCap+10; i++ {
+	for i := range EntryCap + 10 {
 		// Each tool_call is its own Entry — easiest way to overflow.
 		b.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"`)
 		b.WriteString("t" + strings.Repeat("x", 0))

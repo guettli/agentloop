@@ -30,7 +30,7 @@ func TestForgeAPIBudgetSnapshotComputesCallsPerHour(t *testing.T) {
 	clock := base
 	r.SetClock(func() time.Time { return clock })
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		r.RecordCall(forgeapi.CallEvent{
 			Method: "GET", Route: "/repos/{owner}/{repo}/issues",
 			Repo: "foo/bar", Loop: "demo", Op: "tracker.ListIssues",
@@ -69,7 +69,7 @@ func TestForgeAPIBudgetSnapshotPairsRateLimitGauge(t *testing.T) {
 	r.SetClock(func() time.Time { return clock })
 
 	// 120 calls over 2 minutes → 3600 calls/hour extrapolated.
-	for i := 0; i < 120; i++ {
+	for i := range 120 {
 		r.RecordCall(forgeapi.CallEvent{
 			Method: "GET", Route: "/repos/{owner}/{repo}/issues",
 			Repo: "foo/bar", Loop: "demo", Op: "tracker.ListIssues",

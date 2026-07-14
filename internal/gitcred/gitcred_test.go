@@ -172,7 +172,7 @@ func TestEnsureGlobalHelperReplacesBrokenHelper(t *testing.T) {
 	want := []string{"", helper}
 
 	// Two calls: the second must converge on the same two lines (idempotent).
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := EnsureGlobalHelper(context.Background(), "github.com", helper); err != nil {
 			t.Fatalf("EnsureGlobalHelper (call %d): %v", i+1, err)
 		}

@@ -76,7 +76,7 @@ func TestCachedClientReportsCacheHitMiss(t *testing.T) {
 	c.observer = obs
 
 	under.openPRs = []PR{{Number: 1}, {Number: 2}}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := c.ListOpenPRs(context.Background()); err != nil {
 			t.Fatalf("ListOpenPRs iter %d: %v", i, err)
 		}
@@ -86,7 +86,7 @@ func TestCachedClientReportsCacheHitMiss(t *testing.T) {
 		t.Errorf("ListOpenPRs cache: want miss=1 hit=2; got %+v", got)
 	}
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := c.ListWorkflowRuns(context.Background()); err != nil {
 			t.Fatalf("ListWorkflowRuns iter %d: %v", i, err)
 		}
@@ -104,7 +104,7 @@ func TestCachedClientEnsureLabelCacheCounted(t *testing.T) {
 	c, _, _ := cachedTestClient(t)
 	obs := newFakeObserver()
 	c.observer = obs
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := c.EnsureLabel(context.Background(), "loop/code", "desc"); err != nil {
 			t.Fatalf("EnsureLabel iter %d: %v", i, err)
 		}

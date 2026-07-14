@@ -353,7 +353,7 @@ func TestCachedGetCIStatusCachesTerminalVerdict(t *testing.T) {
 func TestCachedGetCIStatusPendingNotCached(t *testing.T) {
 	c, under, _ := cachedTestClient(t)
 	under.ciStatus = "pending"
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if _, err := c.GetCIStatus(context.Background(), "main", "xyz"); err != nil {
 			t.Fatalf("GetCIStatus: %v", err)
 		}
@@ -434,7 +434,7 @@ func TestCachedListIssueCommentsEmptyPopulatedNoGet(t *testing.T) {
 	if err := m.ReplaceComments("issue", 10, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		got, err := c.ListIssueComments(context.Background(), 10)
 		if err != nil {
 			t.Fatalf("ListIssueComments[%d]: %v", i, err)
@@ -483,7 +483,7 @@ func TestCachedListPRCommentsEmptyPopulatedNoGet(t *testing.T) {
 	if err := m.ReplaceComments("pr", 12, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		got, err := c.ListPRComments(context.Background(), 12)
 		if err != nil {
 			t.Fatalf("ListPRComments[%d]: %v", i, err)
@@ -587,7 +587,7 @@ func TestCachedEnsureLabelDedupedWithinBackstop(t *testing.T) {
 	}
 	// A bunch of follow-up calls (simulating the per-tick pass on later ticks)
 	// must be served from the cache, with zero additional forwards.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if err := c.EnsureLabel(context.Background(), "loop/code", "code prompt input"); err != nil {
 			t.Fatalf("repeat EnsureLabel[%d]: %v", i, err)
 		}
@@ -666,7 +666,7 @@ func TestCachedListWorkflowRunsCachedWithinTTL(t *testing.T) {
 	// to the underlying source is not yet visible.
 	under.workflowRuns = []WorkflowRun{{WorkflowName: "build", RunID: 2, Conclusion: "failure"}}
 	c.now = func() time.Time { return base.Add(workflowRunsTTL - time.Second) }
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		got, err = c.ListWorkflowRuns(context.Background())
 		if err != nil {
 			t.Fatalf("cached ListWorkflowRuns[%d]: %v", i, err)
@@ -761,7 +761,7 @@ func TestCachedListOpenPRsCachedWithinTTL(t *testing.T) {
 	// underlying source is not yet visible.
 	under.openPRs = []PR{{Number: 2, Head: "issue-2-bar"}}
 	c.now = func() time.Time { return base.Add(openPRsTTL - time.Second) }
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		got, err = c.ListOpenPRs(context.Background())
 		if err != nil {
 			t.Fatalf("cached ListOpenPRs[%d]: %v", i, err)

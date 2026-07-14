@@ -191,7 +191,7 @@ func (r *Runner) dependencyState(ctx context.Context, issue forges.Issue) (Depen
 func (r *Runner) detectStackCycle(ctx context.Context, self, start int) (bool, error) {
 	visited := map[int]bool{}
 	current := start
-	for depth := 0; depth < stackMaxDepth; depth++ {
+	for range stackMaxDepth {
 		if current == self {
 			return true, nil
 		}

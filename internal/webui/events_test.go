@@ -88,7 +88,7 @@ func TestBrokerPublishNonBlocking(t *testing.T) {
 	defer b.Unsubscribe(slow)
 	defer b.Unsubscribe(fast)
 	// Fill `slow`'s buffer.
-	for i := 0; i < sseSubscriberBuffer; i++ {
+	for range sseSubscriberBuffer {
 		if err := b.Publish(EventLock, apiv1.GlobalLockView{}); err != nil {
 			t.Fatal(err)
 		}
@@ -229,7 +229,7 @@ func TestGetEventsCancelDoesNotLeak(t *testing.T) {
 	const n = 8
 	var wg sync.WaitGroup
 	cancels := make([]context.CancelFunc, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancels[i] = cancel
 		wg.Add(1)

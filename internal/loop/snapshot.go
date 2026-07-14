@@ -213,7 +213,7 @@ func diffComments(prev, curr []snapshotComment) string {
 	if len(curr) > n {
 		n = len(curr)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		switch {
 		case i >= len(prev):
 			entries = append(entries, fmt.Sprintf(

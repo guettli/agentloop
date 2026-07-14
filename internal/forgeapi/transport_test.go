@@ -61,7 +61,7 @@ func TestTransportRecordsCallWithLoopAndRoute(t *testing.T) {
 
 	tr := &Transport{
 		Next: &stubRT{resp: &http.Response{
-			StatusCode:    200,
+			StatusCode:    http.StatusOK,
 			Header:        header,
 			Body:          io.NopCloser(bytes.NewReader([]byte("{}"))),
 			ContentLength: 2,
@@ -82,7 +82,7 @@ func TestTransportRecordsCallWithLoopAndRoute(t *testing.T) {
 		t.Fatalf("want 1 call recorded, got %d", len(obs.calls))
 	}
 	c := obs.calls[0]
-	if c.Method != "GET" {
+	if c.Method != http.MethodGet {
 		t.Errorf("method: %q", c.Method)
 	}
 	if c.Route != "/repos/{owner}/{repo}/issues/{n}" {
@@ -94,7 +94,7 @@ func TestTransportRecordsCallWithLoopAndRoute(t *testing.T) {
 	if c.Loop != "agentloop" {
 		t.Errorf("loop: %q", c.Loop)
 	}
-	if c.StatusCode != 200 {
+	if c.StatusCode != http.StatusOK {
 		t.Errorf("status: %d", c.StatusCode)
 	}
 	if c.BytesOut != 2 {
@@ -113,16 +113,17 @@ func TestTransportRecordsCallWithLoopAndRoute(t *testing.T) {
 func TestTransportFallsBackToDefaultLoop(t *testing.T) {
 	obs := &recordObserver{}
 	tr := &Transport{
-		Next:        &stubRT{resp: &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}},
+		Next:        &stubRT{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}},
 		Observer:    obs,
 		DefaultLoop: "webui",
 		DefaultRepo: "fallback/repo",
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/user", nil)
-	_, err := tr.RoundTrip(req)
+	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = resp.Body.Close()
 	if len(obs.calls) != 1 || obs.calls[0].Loop != "webui" {
 		t.Errorf("calls: %+v", obs.calls)
 	}
@@ -141,9 +142,12 @@ func TestTransportRecordsNetworkError(t *testing.T) {
 		Observer: obs,
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/foo/bar/pulls", nil)
-	_, err := tr.RoundTrip(req)
+	resp, err := tr.RoundTrip(req)
 	if err == nil {
 		t.Fatal("want error")
+	}
+	if resp != nil {
+		_ = resp.Body.Close()
 	}
 	if len(obs.calls) != 1 {
 		t.Fatalf("want one call recorded, got %d", len(obs.calls))
@@ -158,12 +162,14 @@ func TestTransportRecordsNetworkError(t *testing.T) {
 
 func TestTransportNilObserverNoPanic(t *testing.T) {
 	tr := &Transport{
-		Next: &stubRT{resp: &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}},
+		Next: &stubRT{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}},
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/user", nil)
-	if _, err := tr.RoundTrip(req); err != nil {
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = resp.Body.Close()
 }
 
 func TestTransportClockOverride(t *testing.T) {
@@ -172,7 +178,7 @@ func TestTransportClockOverride(t *testing.T) {
 	clock := []time.Time{t0, t0.Add(150 * time.Millisecond)}
 	idx := 0
 	tr := &Transport{
-		Next:     &stubRT{resp: &http.Response{StatusCode: 200, Header: http.Header{}, Body: http.NoBody}},
+		Next:     &stubRT{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}},
 		Observer: obs,
 		Now: func() time.Time {
 			t := clock[idx]
@@ -181,9 +187,11 @@ func TestTransportClockOverride(t *testing.T) {
 		},
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/foo/bar/issues", nil)
-	if _, err := tr.RoundTrip(req); err != nil {
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
 		t.Fatal(err)
 	}
+	_ = resp.Body.Close()
 	if got := obs.calls[0].Duration; got != 150*time.Millisecond {
 		t.Errorf("duration: want 150ms, got %v", got)
 	}

@@ -15,7 +15,7 @@ import (
 func schemaYAMLFields() []string {
 	t := reflect.TypeOf(configYAML{})
 	out := make([]string, 0, t.NumField())
-	for i := 0; i < t.NumField(); i++ {
+	for i := range t.NumField() {
 		tag := t.Field(i).Tag.Get("yaml")
 		if tag == "" || tag == "-" {
 			continue
