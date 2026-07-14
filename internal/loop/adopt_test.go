@@ -151,6 +151,42 @@ func TestAdoptWorkersNoLiveWorkersIsNoop(t *testing.T) {
 	}
 }
 
+// TestAdoptWorkersLeavesAgentLockAloneWhenOnlyAnswerLockLives: an issue with
+// a live mention-answer Job (answer.lock present) and no label-lane run
+// must not gain an agent.lock via adoption. The real filter lives in
+// JobDispatcher.Adopt (see the k8s package tests); this test locks in the
+// runner-side contract that if Adopt hides answer-lane Jobs, adoptWorkers
+// preserves the two-lane invariant asserted at internal/loop/locks.go:296
+// (issue #852). Without the filter, adoption would write the answer Job's
+// name into agent.lock and block the label lane until the answer finished.
+func TestAdoptWorkersLeavesAgentLockAloneWhenOnlyAnswerLockLives(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	// The dispatcher hides answer-lane Jobs (the real k8s Adopt filters on
+	// agentloop.io/kind), so from adoptWorkers' point of view there is no
+	// live worker for issue 5 even though an answer.lock exists on disk.
+	r.Dispatcher = &adoptTestDispatcher{live: map[int]lock.Info{}}
+
+	if err := lock.Write(r.answerLockPath(5), lock.Info{Match: "answer-worker-5"}); err != nil {
+		t.Fatalf("seed answer.lock: %v", err)
+	}
+	if err := r.adoptWorkers(context.Background()); err != nil {
+		t.Fatalf("adoptWorkers: %v", err)
+	}
+	if _, ok, err := lock.Read(r.lockPath(5)); err != nil {
+		t.Fatalf("read agent.lock: %v", err)
+	} else if ok {
+		t.Fatal("adoptWorkers must not create agent.lock when only answer.lock is live")
+	}
+	got, ok, err := lock.Read(r.answerLockPath(5))
+	if err != nil || !ok {
+		t.Fatalf("answer.lock should still exist (ok=%v, err=%v)", ok, err)
+	}
+	if got.Match != "answer-worker-5" {
+		t.Errorf("answer.lock was clobbered: Match = %q", got.Match)
+	}
+}
+
 func TestAdoptWorkersDispatcherErrorPropagates(t *testing.T) {
 	// A transient list error must be returned up so Run() can collect it.
 	// Run() then logs/returns the joined error but continues with the rest
