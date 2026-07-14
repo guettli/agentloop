@@ -17,6 +17,14 @@ import (
 	"github.com/guettli/agentloop/internal/meta"
 )
 
+// runStatus drives the status command the way main() does, without
+// constructing the full root command tree.
+func runStatus(args []string) error {
+	cmd := newStatusCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
+}
+
 // fixedNow is the wall clock used by the status tests so "started X ago"
 // numbers are deterministic.
 var fixedNow = time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC)

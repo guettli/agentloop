@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// TestMemoryForgeAPIUsageUnconfigured guards the "no data yet" branch: a bare
-// Memory mirrors production where CLICKHOUSE_DSN is unset and ForgeAPIUsage
-// returns a diagnostic error the webui handler translates to 503. Once Write
-// is called the store flips to the "configured" branch and returns rows.
+// TestMemoryForgeAPIUsageUnconfigured guards the fake's "no data yet" branch:
+// a bare Memory returns a diagnostic error of the shape the webui handler
+// translates to 503. Once Write is called the fake flips to the "configured"
+// branch and returns rows.
 func TestMemoryForgeAPIUsageUnconfigured(t *testing.T) {
 	m := &Memory{}
 	rows, err := m.ForgeAPIUsage(context.Background(), time.Hour, GroupByOp, 10)

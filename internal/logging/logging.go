@@ -19,7 +19,6 @@ package logging
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -74,20 +73,6 @@ func OptionsFromEnv() Options {
 // inCluster reports whether the process is running inside a Kubernetes Pod.
 // The API server always injects KUBERNETES_SERVICE_HOST into every container.
 func inCluster() bool { return os.Getenv("KUBERNETES_SERVICE_HOST") != "" }
-
-// New returns a logger writing to w.
-func New(w io.Writer, o Options) *slog.Logger {
-	ho := &slog.HandlerOptions{Level: o.Level, AddSource: o.AddSource}
-
-	var base slog.Handler
-	if o.JSON {
-		base = slog.NewJSONHandler(w, ho)
-	} else {
-		base = slog.NewTextHandler(w, ho)
-	}
-
-	return slog.New(&handler{Handler: base})
-}
 
 // Setup installs a logger built from the environment as the slog default, so
 // the package-level slog.InfoContext/ErrorContext calls scattered across the

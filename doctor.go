@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/spf13/cobra"
 
@@ -100,13 +99,4 @@ func writeReport(w io.Writer, rep doctor.Report, format string) error {
 		return enc.Encode(rep)
 	}
 	return fmt.Errorf("unknown --format %q: expected text or json", format)
-}
-
-// runDoctor lets tests exercise the command without building the full root
-// command tree, matching the pattern used by runInit/runStatus.
-func runDoctor(args []string) error {
-	cmd := newDoctorCmd()
-	cmd.SetArgs(args)
-	cmd.SetOut(os.Stdout)
-	return cmd.Execute()
 }

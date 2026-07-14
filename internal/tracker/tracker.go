@@ -397,8 +397,8 @@ type clientOptions struct {
 }
 
 // WithLoopName labels every forge call this Client issues with loop, so the
-// /metrics counters split by loop without the caller having to thread
-// forgeapi.WithLoop through every request context.
+// /metrics counters split by loop. It sets forgeapi.Transport.DefaultLoop,
+// which is the sole source of the loop label.
 func WithLoopName(loop string) Option {
 	return func(o *clientOptions) { o.loop = loop }
 }

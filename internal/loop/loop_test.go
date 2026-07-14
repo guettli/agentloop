@@ -836,7 +836,8 @@ func TestRunStartsAgent(t *testing.T) {
 		t.Fatalf("should not be NeedSupervisor: %v", got)
 	}
 	// Lock recorded and live (stub still sleeping).
-	if _, live, err := lock.IsHeldLive(r.lockPath(1)); err != nil || !live {
+	info, held, err := lock.Read(r.lockPath(1))
+	if live := held && lock.Live(info); err != nil || !live {
 		t.Fatalf("lock live = (%v, %v)", live, err)
 	}
 	// Run dir + prompt written.
@@ -907,7 +908,8 @@ func TestRunStartsAgentForBotAuthor(t *testing.T) {
 	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan") {
 		t.Fatalf("labels after start = %v", got)
 	}
-	if _, live, err := lock.IsHeldLive(r.lockPath(1)); err != nil || !live {
+	info, held, err := lock.Read(r.lockPath(1))
+	if live := held && lock.Live(info); err != nil || !live {
 		t.Fatalf("lock live = (%v, %v)", live, err)
 	}
 }
@@ -1030,7 +1032,7 @@ func TestRunRespectsConcurrency(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	f.add(2, "guettli", "open", "loop/plan")
 	// Make #1 look like it has a live agent so finish() leaves it in place.
-	self, _ := lock.Self()
+	self := selfLock()
 	r := newRunner(t, f, stub(t, "sleep 0.5"))
 	if err := lock.Write(r.lockPath(1), self); err != nil {
 		t.Fatal(err)
@@ -1052,7 +1054,7 @@ func TestRunUrgentBypassesConcurrency(t *testing.T) {
 	// Concurrency=1 budget; issue #2 carries Urgent and must still start.
 	f.add(1, "guettli", "open", "loop/plan-in-process")
 	f.add(2, "guettli", "open", "loop/plan", UrgentLabel)
-	self, _ := lock.Self()
+	self := selfLock()
 	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
 	if err := lock.Write(r.lockPath(1), self); err != nil {
 		t.Fatal(err)
@@ -2084,10 +2086,17 @@ func TestRunPreservesNonLoopLabelsWhenAutoResolving(t *testing.T) {
 	}
 }
 
+// selfLock builds the lock.Info of a lock owned by this (live) test process:
+// our PID plus a Match that appears in our own /proc cmdline. Tests use it to
+// make an issue look like it has a live agent attached.
+func selfLock() lock.Info {
+	return lock.Info{PID: os.Getpid(), Match: filepath.Base(os.Args[0])}
+}
+
 // liveProc starts a harmless real child process and returns a lock.Info that
-// lock.IsHeldLive will report as live (its cmdline contains "sleep"). Using a
-// real process lets reconcile's best-effort SIGTERM target it instead of the
-// test process (which lock.Self would point at).
+// lock.Live will report as live (its cmdline contains "sleep"). Using a real
+// process lets reconcile's best-effort SIGTERM target it instead of the test
+// process (which selfLock points at).
 //
 // cmd.Start returns once execve has succeeded, but on a loaded kernel
 // /proc/<pid>/cmdline can be briefly empty before the new mm's arg_start /

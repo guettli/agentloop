@@ -39,14 +39,6 @@ func newInitCmd() *cobra.Command {
 	return cmd
 }
 
-// runInit lets tests exercise the init command without constructing the full
-// root command tree. It mirrors what main() does for a real invocation.
-func runInit(args []string) error {
-	cmd := newInitCmd()
-	cmd.SetArgs(args)
-	return cmd.Execute()
-}
-
 // initRepo scaffolds repoDir/<repo> (config.yaml, acpx-config, prompts/) and
 // creates dataDir. It refuses to overwrite an existing repo directory.
 func initRepo(repoDir, dataDir, repoURL string) error {

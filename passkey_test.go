@@ -10,6 +10,14 @@ import (
 	"github.com/guettli/agentloop/internal/webui/store"
 )
 
+// runPasskey drives the passkey command the way main() does, without
+// constructing the full root command tree.
+func runPasskey(args []string) error {
+	cmd := newPasskeyCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
+}
+
 func newPasskeyStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
 	dataDir := t.TempDir()

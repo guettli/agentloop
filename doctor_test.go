@@ -12,6 +12,15 @@ import (
 	"github.com/guettli/agentloop/internal/doctor"
 )
 
+// runDoctor drives the doctor command the way main() does, without building
+// the full root command tree.
+func runDoctor(args []string) error {
+	cmd := newDoctorCmd()
+	cmd.SetArgs(args)
+	cmd.SetOut(os.Stdout)
+	return cmd.Execute()
+}
+
 // isolatedPATHForCmd matches the helper in internal/doctor's tests: scope
 // exec.LookPath to a temp dir, with sh symlinked in so shebang stubs still
 // execute.

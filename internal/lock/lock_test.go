@@ -10,13 +10,22 @@ import (
 // sandbox. Linux default pid_max is 32768; this is well above it.
 const deadPID = 4000000
 
-func TestSelfIsLive(t *testing.T) {
-	self, err := Self()
-	if err != nil {
-		t.Fatalf("Self: %v", err)
+// selfInfo builds the Info a live lock owned by this test process would carry:
+// our PID, a Match that appears in our own /proc cmdline (the test binary's
+// base name), and our real start time.
+func selfInfo() Info {
+	pid := os.Getpid()
+	info := Info{PID: pid, Match: filepath.Base(os.Args[0])}
+	if start, ok := ProcStarttime(pid); ok {
+		info.Start = start
 	}
+	return info
+}
+
+func TestLiveTrueForCurrentProcess(t *testing.T) {
+	self := selfInfo()
 	if !Live(self) {
-		t.Fatalf("Self() %+v should be Live", self)
+		t.Fatalf("current process %+v should be Live", self)
 	}
 }
 
@@ -33,20 +42,20 @@ func TestLiveFalseForDeadPID(t *testing.T) {
 }
 
 func TestLiveFalseForUnmatchedCmdline(t *testing.T) {
-	self, _ := Self()
+	self := selfInfo()
 	self.Match = "definitely-not-in-our-cmdline-xyz"
 	if Live(self) {
 		t.Fatal("matching PID but unmatched cmdline should not be Live")
 	}
 }
 
-func TestSelfRecordsStart(t *testing.T) {
-	self, err := Self()
-	if err != nil {
-		t.Fatalf("Self: %v", err)
+func TestProcStarttime(t *testing.T) {
+	start, ok := ProcStarttime(os.Getpid())
+	if !ok || start == 0 {
+		t.Fatalf("ProcStarttime(self) = (%d, %v), want non-zero, true", start, ok)
 	}
-	if self.Start == 0 {
-		t.Fatal("Self() should record a non-zero Start on Linux")
+	if _, ok := ProcStarttime(deadPID); ok {
+		t.Fatal("ProcStarttime(dead PID) should report false")
 	}
 }
 
@@ -55,9 +64,9 @@ func TestSelfRecordsStart(t *testing.T) {
 // same PID and executable name), but the recorded start time differs, so the
 // lock must be treated as stale rather than perpetually "live".
 func TestLiveFalseForReusedPID(t *testing.T) {
-	self, err := Self()
-	if err != nil {
-		t.Fatalf("Self: %v", err)
+	self := selfInfo()
+	if self.Start == 0 {
+		t.Fatal("expected a non-zero Start for the current process on Linux")
 	}
 	stale := self
 	stale.Start = self.Start + 1 // start time of an earlier process at this PID
@@ -81,38 +90,6 @@ func TestReadWriteRoundTrip(t *testing.T) {
 	}
 }
 
-func TestTryAcquireFreeThenHeld(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "global.lock")
-	self, _ := Self()
-
-	ok, err := TryAcquire(path, self)
-	if err != nil || !ok {
-		t.Fatalf("first TryAcquire = (%v, %v), want true", ok, err)
-	}
-	// Held by a live process (ourselves): second attempt fails.
-	ok, err = TryAcquire(path, self)
-	if err != nil || ok {
-		t.Fatalf("second TryAcquire = (%v, %v), want false", ok, err)
-	}
-}
-
-func TestTryAcquireReclaimsStale(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "global.lock")
-	// Pre-populate with a dead owner.
-	if err := Write(path, Info{PID: deadPID, Match: "agentloop"}); err != nil {
-		t.Fatal(err)
-	}
-	self, _ := Self()
-	ok, err := TryAcquire(path, self)
-	if err != nil || !ok {
-		t.Fatalf("TryAcquire stale = (%v, %v), want true", ok, err)
-	}
-	got, _, _ := Read(path)
-	if got.PID != self.PID {
-		t.Fatalf("lock not reclaimed: owner PID = %d", got.PID)
-	}
-}
-
 func TestReleaseIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	_ = Write(path, Info{PID: 1, Match: "x"})
@@ -131,9 +108,5 @@ func TestCorruptLockIsError(t *testing.T) {
 	}
 	if _, _, err := Read(path); err == nil {
 		t.Fatal("corrupt lock should error")
-	}
-	self, _ := Self()
-	if _, err := TryAcquire(path, self); err == nil {
-		t.Fatal("TryAcquire on corrupt lock should error")
 	}
 }
