@@ -365,12 +365,20 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	if labels["agentloop.io/issue"] != "42" || labels["agentloop.io/loop"] != "acme" {
 		t.Errorf("template labels missing or wrong: %v", labels)
 	}
+	// An unset StartSpec.Kind must default to the label-state-machine lane
+	// so pre-#852 callers keep dispatching label-lane runs (issue #852).
+	if labels[kindLabel] != agent.KindIssue {
+		t.Errorf("template kind label = %q, want %q", labels[kindLabel], agent.KindIssue)
+	}
 	// Adopt's labelSelector List matches on the Job's own labels, not the Pod
 	// template's, so a leader rollover can only re-attach to live workers
 	// when both label sets are populated (issue #222).
 	jobLabels := lastJob.Metadata.Labels
 	if jobLabels["agentloop.io/issue"] != "42" || jobLabels["agentloop.io/loop"] != "acme" {
 		t.Errorf("Job metadata labels missing or wrong: %v", jobLabels)
+	}
+	if jobLabels[kindLabel] != agent.KindIssue {
+		t.Errorf("Job kind label = %q, want %q", jobLabels[kindLabel], agent.KindIssue)
 	}
 	// The dispatcher must log the worker Job name so an operator reading the
 	// leader log can run `kubectl logs job/<name>` without guessing.
@@ -606,6 +614,119 @@ func TestJobDispatcherAdoptSkipsUnparseableIssueLabel(t *testing.T) {
 	}
 	if len(got) != 1 || got[7].Match != "good" {
 		t.Fatalf("Adopt should keep only the well-labelled live worker; got %+v", got)
+	}
+}
+
+// TestJobDispatcherAdoptIgnoresAnswerLane: the mention-answer lane creates
+// worker Jobs with identical loop+issue labels but is tracked by its own
+// answer.lock; Adopt must skip those so their names never overwrite the
+// issue's agent.lock (issue #852). A Job with no kind label is still
+// adopted for rollout compatibility with Jobs that predate the label.
+func TestJobDispatcherAdoptIgnoresAnswerLane(t *testing.T) {
+	items := []Job{
+		{
+			Metadata: ObjectMeta{Name: "issue-lane", Labels: map[string]string{
+				"agentloop.io/issue": "42",
+				kindLabel:            agent.KindIssue,
+			}},
+			Status: JobStatus{Active: 1},
+		},
+		{
+			Metadata: ObjectMeta{Name: "answer-lane", Labels: map[string]string{
+				"agentloop.io/issue": "42",
+				kindLabel:            agent.KindAnswer,
+			}},
+			Status: JobStatus{Active: 1},
+		},
+		{
+			// Pre-#852 Job in flight during a rollout: no kind label.
+			Metadata: ObjectMeta{Name: "pre-852", Labels: map[string]string{
+				"agentloop.io/issue": "77",
+			}},
+			Status: JobStatus{Active: 1},
+		},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(JobList{Items: items})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:    newTestClient(t, ts.URL),
+		Namespace: "agentloop",
+		LoopName:  "acme",
+	}
+	got, err := d.Adopt(context.Background())
+	if err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if info, ok := got[42]; !ok || info.Match != "issue-lane" {
+		t.Errorf("issue 42 = %+v, want Match=issue-lane", info)
+	}
+	if info, ok := got[77]; !ok || info.Match != "pre-852" {
+		t.Errorf("issue 77 (missing kind label) = %+v, want Match=pre-852 for rollout compat", info)
+	}
+	for _, info := range got {
+		if info.Match == "answer-lane" {
+			t.Fatalf("Adopt returned answer-lane Job: %+v", got)
+		}
+	}
+}
+
+// TestJobDispatcherStartStampsKindAnswer: StartSpec.Kind must appear as the
+// agentloop.io/kind label on both the Job and its Pod template, so Adopt
+// on the next tick can filter it out (issue #852).
+func TestJobDispatcherStartStampsKindAnswer(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		PollInterval: time.Second,
+		liveCache:    newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42-answer",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+		Kind:       agent.KindAnswer,
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got := lastJob.Metadata.Labels[kindLabel]; got != agent.KindAnswer {
+		t.Errorf("Job kind label = %q, want %q", got, agent.KindAnswer)
+	}
+	if got := lastJob.Spec.Template.Metadata.Labels[kindLabel]; got != agent.KindAnswer {
+		t.Errorf("template kind label = %q, want %q", got, agent.KindAnswer)
 	}
 }
 

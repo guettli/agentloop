@@ -26,6 +26,14 @@ const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 // so build time is not charged against the agent's own timeout budget.
 const devcontainerBuildMarginSecs = 600
 
+// kindLabel identifies which agentloop lane a worker Job belongs to
+// (agent.KindIssue for the label state machine, agent.KindAnswer for the
+// mention-answer lane). Both lanes share loop and issue labels, so Adopt
+// relies on this label to keep answer-lane Jobs out of the issue's
+// agent.lock (issue #852). Jobs created before the label existed have no
+// kind label and are treated as KindIssue for rollout compatibility.
+const kindLabel = "agentloop.io/kind"
+
 // JobDispatcher launches each agent run as its own batch/v1.Job and reports
 // liveness by polling the Job's status. It is agentloop's only dispatcher
 // implementation: one Job per run gives us per-run resource accounting,
@@ -190,14 +198,22 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	}
 	ttl := int32(3600)
 	backoff := int32(0)
+	kind := spec.Kind
+	if kind == "" {
+		kind = agent.KindIssue
+	}
 	// The same labels go on the Job itself (so Adopt's labelSelector List can
 	// find them after a leader rollover) and on the Pod template (so a kubectl
 	// "-l app.kubernetes.io/name=agentloop-worker" selects worker Pods directly).
+	// kindLabel splits the label-state-machine lane from the mention-answer
+	// lane so Adopt does not write an answer-Job name into agent.lock
+	// (issue #852).
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "agentloop-worker",
 		"app.kubernetes.io/managed-by": "agentloop",
 		"agentloop.io/loop":            d.LoopName,
 		"agentloop.io/issue":           strconv.Itoa(issue.Number),
+		kindLabel:                      kind,
 	}
 	job := &Job{
 		Metadata: ObjectMeta{Name: jobName, Namespace: d.Namespace, Labels: labels},
@@ -270,6 +286,12 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 // agentloop.io/issue label is missing or unparseable is logged and skipped
 // — better to leave an oddly-labelled Job in place than to mis-attribute it
 // to the wrong issue.
+//
+// Only Jobs on the label-state-machine lane (agentloop.io/kind=issue or a
+// missing kind label, for rollout compatibility) are returned. The
+// mention-answer lane owns its own answer.lock and is intentionally hidden
+// from adoption so an answer-Job name is never written into an issue's
+// agent.lock (issue #852).
 func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 	selector := "agentloop.io/loop=" + d.LoopName
 	jobs, err := d.Client.ListJobs(ctx, d.Namespace, selector)
@@ -285,6 +307,14 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n <= 0 {
 			slog.WarnContext(ctx, "adopt: skipping job with a bad issue label", "component", "k8s", "job", j.Metadata.Name, "label", nStr)
+			continue
+		}
+		kind := j.Metadata.Labels[kindLabel]
+		if kind == "" {
+			kind = agent.KindIssue
+		}
+		if kind != agent.KindIssue {
+			slog.DebugContext(ctx, "adopt: skipping non-issue-lane job", "component", "k8s", "job", j.Metadata.Name, "kind", kind)
 			continue
 		}
 		out[n] = lock.Info{Match: j.Metadata.Name}
