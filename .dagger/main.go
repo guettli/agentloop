@@ -158,6 +158,37 @@ func (m *Agentloop) OpenAPILint(ctx context.Context, source *dagger.Directory) (
 		Stdout(ctx)
 }
 
+// Shellcheck lints every shell script tracked in the repo. The file list is
+// enumerated explicitly (rather than via a `find` glob) so a script added in
+// the future without also being registered here fails review, matching how
+// each check in this file names its inputs directly.
+func (m *Agentloop) Shellcheck(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{
+			"shellcheck",
+			"./run",
+			"scripts/deadcode.sh",
+			"scripts/setup_dagger_remote.sh",
+			"contrib/devcontainer-feature/src/agentloop/install.sh",
+		}).
+		Stdout(ctx)
+}
+
+// SvelteCheck runs svelte-check (a TypeScript + Svelte type checker / linter)
+// over the frontend. The check:spa script is defined in package.json; running
+// it through pnpm reuses the frontend's own toolchain pinning rather than
+// installing svelte-check separately here.
+func (m *Agentloop) SvelteCheck(ctx context.Context, source *dagger.Directory) (string, error) {
+	const script = `
+set -eu
+pnpm install --frozen-lockfile
+pnpm run check:spa
+`
+	return m.base(source).
+		WithExec([]string{"sh", "-c", script}).
+		Stdout(ctx)
+}
+
 // CodegenDrift regenerates the API clients (Go + TS) and the config JSON
 // schema, then fails if any of the committed sources differ. This is the
 // contract that keeps api/openapi.yaml the single source of truth.
@@ -310,6 +341,8 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"lint", m.Lint},
 		{"deadcode", m.Deadcode},
 		{"openapi-lint", m.OpenAPILint},
+		{"shellcheck", m.Shellcheck},
+		{"svelte-check", m.SvelteCheck},
 		{"codegen-drift", m.CodegenDrift},
 		{"spa-drift", m.SPADrift},
 		{"build", m.Build},
