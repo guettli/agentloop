@@ -83,6 +83,17 @@ tasks:
     cmds:
       - golangci-lint run ./...
 
+  lint-shell:
+    desc: Run shellcheck against the repo's shell scripts
+    cmds:
+      - shellcheck ./run scripts/deadcode.sh scripts/setup_dagger_remote.sh contrib/devcontainer-feature/src/agentloop/install.sh
+
+  svelte-check:
+    desc: Run svelte-check (TypeScript + Svelte type checker) against the frontend
+    cmds:
+      - pnpm install --frozen-lockfile
+      - pnpm run check:spa
+
   deadcode:
     desc: Fail on whole-program dead code (funcs unreachable from main() and every test)
     cmds:
@@ -105,6 +116,8 @@ tasks:
       - task: fmt
       - task: vet
       - task: lint
+      - task: lint-shell
+      - task: svelte-check
       - task: deadcode
       - task: test
 

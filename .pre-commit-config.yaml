@@ -40,3 +40,11 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+      # shellcheck is installed by apt in the devcontainer image — .dagger
+      # runs off that same image, so CI and dev see the same version. Devs
+      # outside the devcontainer install it themselves (apt, brew, nix).
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck
+        language: system
+        types: [shell]
