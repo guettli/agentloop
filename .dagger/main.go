@@ -139,6 +139,16 @@ func (m *Agentloop) Lint(ctx context.Context, source *dagger.Directory) (string,
 		Stdout(ctx)
 }
 
+// Deadcode fails on whole-program dead code: functions unreachable from the
+// agentloop binary's main() AND from every test. golangci-lint's `unused`
+// linter cannot see this class (it only flags unexported symbols unused within
+// their own package). See scripts/deadcode.sh for the -test=true rationale.
+func (m *Agentloop) Deadcode(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.base(source).
+		WithExec([]string{"bash", "scripts/deadcode.sh"}).
+		Stdout(ctx)
+}
+
 // OpenAPILint runs the redocly linter against api/openapi.yaml using the
 // project's redocly config.
 func (m *Agentloop) OpenAPILint(ctx context.Context, source *dagger.Directory) (string, error) {
@@ -297,6 +307,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"fmt", m.Fmt},
 		{"vet", m.Vet},
 		{"lint", m.Lint},
+		{"deadcode", m.Deadcode},
 		{"openapi-lint", m.OpenAPILint},
 		{"codegen-drift", m.CodegenDrift},
 		{"spa-drift", m.SPADrift},
