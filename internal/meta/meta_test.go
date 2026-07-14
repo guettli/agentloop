@@ -58,7 +58,7 @@ func TestRunStartsAndRateLimit(t *testing.T) {
 	}
 
 	// Create max runs within the last hour.
-	for i := 0; i < max; i++ {
+	for i := range max {
 		start := now.Add(-time.Duration(i+1) * time.Minute)
 		if _, err := s.CreateRun(start); err != nil {
 			t.Fatalf("CreateRun: %v", err)
@@ -90,7 +90,7 @@ func TestRateLimitOKConfigurable(t *testing.T) {
 	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
 
 	// Two starts a minute apart.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := s.CreateRun(now.Add(-time.Duration(i+1) * time.Minute)); err != nil {
 			t.Fatalf("CreateRun: %v", err)
 		}
@@ -116,7 +116,7 @@ func TestLatestRunDir(t *testing.T) {
 		t.Fatalf("LatestRunDir empty = (_, %v, %v)", ok, err)
 	}
 	base := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := s.CreateRun(base.Add(time.Duration(i) * time.Minute)); err != nil {
 			t.Fatal(err)
 		}
@@ -224,12 +224,12 @@ func TestPruneRunsKeepsWindowAndLatest(t *testing.T) {
 	now := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
 
 	// 4 recent runs (within the last hour) and 4 old runs (~2h ago).
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if _, err := s.CreateRun(now.Add(-time.Duration(i+1) * time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if _, err := s.CreateRun(now.Add(-2*time.Hour - time.Duration(i)*time.Minute)); err != nil {
 			t.Fatal(err)
 		}

@@ -54,7 +54,7 @@ func TestMemoryForgeAPIUsageGroupByOp(t *testing.T) {
 func TestMemoryForgeAPIUsageLimit(t *testing.T) {
 	m := &Memory{}
 	samples := make([]Sample, 0, 50)
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		samples = append(samples, Sample{
 			Op: string(rune('A' + i%26)), Calls: int64(50 - i),
 		})

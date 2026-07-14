@@ -103,7 +103,7 @@ func TestReconcilerCoalescesBurst(t *testing.T) {
 	cfg.Debounce = time.Nanosecond // every queued row is immediately due
 	r := NewReconciler(m, f, cfg)
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		if err := m.MarkDirty(IssueKey(7)); err != nil {
 			t.Fatalf("MarkDirty: %v", err)
 		}
@@ -142,7 +142,7 @@ func TestReconcilerBacksOffOnFailure(t *testing.T) {
 		_ = m.db.QueryRow(`SELECT attempts FROM dirty_queue WHERE resource_key=?`, IssueKey(99).String()).Scan(&attempts)
 		return attempts >= 2
 	})
-	if _, err := m.GetIssue(99); err != ErrNotFound {
+	if _, err := m.GetIssue(99); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("failing issue should not be stored: err=%v", err)
 	}
 	var lastErr string

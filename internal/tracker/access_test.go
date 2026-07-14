@@ -172,7 +172,7 @@ func TestWrapWriteNotFoundAnnotatesNotFound(t *testing.T) {
 	}
 
 	other := errors.New("network blip")
-	if wrapWriteNotFound(other, "x") != other {
+	if !errors.Is(wrapWriteNotFound(other, "x"), other) {
 		t.Error("non-NotFound errors should be returned unchanged")
 	}
 	if wrapWriteNotFound(nil, "x") != nil {
@@ -186,7 +186,7 @@ func TestWrapWriteNotFoundAnnotatesNotFound(t *testing.T) {
 func TestCheckRepoWriteAccessCachedReplaysFailure(t *testing.T) {
 	c, under, _ := cachedTestClient(t)
 	under.checkAccessErr = ErrNoWriteAccess
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		err := c.CheckRepoWriteAccess(context.Background())
 		if !errors.Is(err, ErrNoWriteAccess) {
 			t.Fatalf("iter %d: expected ErrNoWriteAccess, got %v", i, err)
@@ -203,7 +203,7 @@ func TestCheckRepoWriteAccessCachedReplaysFailure(t *testing.T) {
 func TestCheckRepoWriteAccessCachedReplaysSuccess(t *testing.T) {
 	c, under, _ := cachedTestClient(t)
 	under.checkAccessErr = nil
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := c.CheckRepoWriteAccess(context.Background()); err != nil {
 			t.Fatalf("iter %d: %v", i, err)
 		}
@@ -219,7 +219,7 @@ func TestCheckRepoWriteAccessCachedReplaysSuccess(t *testing.T) {
 func TestCheckRepoWriteAccessCachedTransientNotCached(t *testing.T) {
 	c, under, _ := cachedTestClient(t)
 	under.checkAccessErr = errors.New("boom")
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := c.CheckRepoWriteAccess(context.Background()); err == nil {
 			t.Fatalf("iter %d: expected error", i)
 		}

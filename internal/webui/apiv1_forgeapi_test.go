@@ -64,7 +64,7 @@ func TestGetForgeAPIBudgetReportsRateAndProjection(t *testing.T) {
 	clock := base
 	reg.SetClock(func() time.Time { return clock })
 
-	for i := 0; i < 120; i++ {
+	for i := range 120 {
 		reg.RecordCall(forgeapi.CallEvent{
 			Method:     "GET",
 			Route:      "/repos/{owner}/{repo}/issues",

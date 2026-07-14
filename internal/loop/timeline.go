@@ -168,7 +168,7 @@ func BuildTimeline(events []Event, now time.Time) []Segment {
 	// active set as it was *between* prev and next.
 	active := map[string]bool{}
 	var segs []Segment
-	for i := 0; i < len(transitions)-1; i++ {
+	for i := range len(transitions) - 1 {
 		prev := transitions[i]
 		next := transitions[i+1]
 		for _, e := range prev {

@@ -32,7 +32,7 @@ func TestExploreIsUnreachableWhenLoggedOut(t *testing.T) {
 	probe := &exploreProbe{}
 	s := newExploreServer(t, probe)
 
-	req := httptest.NewRequest("POST", ExplorePrefix+"/api/query", nil)
+	req := httptest.NewRequest(http.MethodPost, ExplorePrefix+"/api/query", nil)
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, req)
 
@@ -50,7 +50,7 @@ func TestExploreRedirectsBrowserToLogin(t *testing.T) {
 	probe := &exploreProbe{}
 	s := newExploreServer(t, probe)
 
-	req := httptest.NewRequest("GET", ExplorePrefix+"/", nil)
+	req := httptest.NewRequest(http.MethodGet, ExplorePrefix+"/", nil)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, req)
@@ -77,7 +77,7 @@ func TestExploreStripsPrefixForAuthedRequests(t *testing.T) {
 	s.mux = http.NewServeMux()
 	s.mux.Handle(ExplorePrefix+"/", http.StripPrefix(ExplorePrefix, probe))
 
-	req := httptest.NewRequest("POST", ExplorePrefix+"/api/query", nil)
+	req := httptest.NewRequest(http.MethodPost, ExplorePrefix+"/api/query", nil)
 	rec := httptest.NewRecorder()
 	s.mux.ServeHTTP(rec, req)
 

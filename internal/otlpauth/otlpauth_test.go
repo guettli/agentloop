@@ -64,8 +64,12 @@ func TestTokenRoundTripperFailsLoudlyOnMissingFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Do(req); err == nil {
+	resp, err := client.Do(req)
+	if err == nil {
 		t.Fatal("expected an error when the token file is missing, got nil")
+	}
+	if resp != nil {
+		_ = resp.Body.Close()
 	}
 	if sent {
 		t.Fatal("an unauthenticated request reached the server when the token was unreadable")
@@ -178,9 +182,12 @@ func TestRoundTripErrorDoesNotLeakToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.RoundTrip(req)
+	resp, err := rt.RoundTrip(req)
 	if err == nil {
 		t.Fatal("expected transport error, got nil")
+	}
+	if resp != nil {
+		_ = resp.Body.Close()
 	}
 	if strings.Contains(err.Error(), "super-secret-token") {
 		t.Errorf("token leaked into transport error: %v", err)
