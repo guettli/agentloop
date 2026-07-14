@@ -13,6 +13,9 @@
 # Built binary (go build .)
 /agentloop
 
+# Go coverage profile written by `task coverage`.
+/coverage.out
+
 # nix build output
 /result
 

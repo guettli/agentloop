@@ -109,6 +109,12 @@ tasks:
     cmds:
       - go test ./...
 
+  coverage:
+    desc: Report per-package Go test coverage (writes coverage.out; totals at the end)
+    cmds:
+      - go test -coverprofile=coverage.out ./...
+      - go tool cover -func=coverage.out | tail -n 1
+
   check:
     desc: Format, vet and test
     deps: [_precommit-check]
