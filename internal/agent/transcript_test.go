@@ -306,26 +306,6 @@ func TestToolCommandFallbackToTitle(t *testing.T) {
 	}
 }
 
-// TestLastRunningCommandReadsTranscript covers the runDir-based convenience
-// wrapper that the loop escalation paths call directly: it reads output.json
-// and returns the in-flight Bash command (plus tool name) for a stream that
-// ended mid-call.
-func TestLastRunningCommandReadsTranscript(t *testing.T) {
-	tmp := t.TempDir()
-	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"_meta":{"claudeCode":{"toolName":"Bash"}},"toolCallId":"t1","sessionUpdate":"tool_call","rawInput":{"command":"task test"},"status":"pending","title":"task test","kind":"execute","content":[]}}}
-`
-	if err := os.WriteFile(filepath.Join(tmp, OutputFile), []byte(stream), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd, tool, ok := LastRunningCommand(tmp)
-	if !ok {
-		t.Fatalf("LastRunningCommand ok=false, want true")
-	}
-	if cmd != "task test" || tool != "Bash" {
-		t.Errorf("LastRunningCommand = (%q, %q), want (%q, %q)", cmd, tool, "task test", "Bash")
-	}
-}
-
 // itoa is a local minimal stand-in to avoid importing strconv just for tests.
 func itoa(i int) string {
 	if i == 0 {

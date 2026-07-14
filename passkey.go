@@ -106,14 +106,6 @@ func newPasskeyCmd() *cobra.Command {
 	return cmd
 }
 
-// runPasskey lets tests exercise the passkey command without constructing the
-// full root command tree.
-func runPasskey(args []string) error {
-	cmd := newPasskeyCmd()
-	cmd.SetArgs(args)
-	return cmd.Execute()
-}
-
 // passkeyList prints both approved users and pending registrations. Pending
 // entries lead so the operator sees the work that needs their action first.
 func passkeyList(w io.Writer, s *store.Store) error {

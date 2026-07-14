@@ -3,7 +3,6 @@ package buildinfo
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGetFallbacksToDevWhenUnstamped(t *testing.T) {
@@ -46,14 +45,6 @@ func TestGetHonoursLdflagOverrides(t *testing.T) {
 	}
 	if info.Date != "2026-06-07T12:00:00Z" {
 		t.Errorf("Date = %q, want override", info.Date)
-	}
-}
-
-func TestUptimeRoundsToSecond(t *testing.T) {
-	i := Info{StartTime: time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)}
-	now := i.StartTime.Add(3*time.Minute + 567*time.Millisecond)
-	if got, want := i.Uptime(now), 3*time.Minute+1*time.Second; got != want {
-		t.Errorf("Uptime = %v, want %v", got, want)
 	}
 }
 

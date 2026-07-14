@@ -277,9 +277,10 @@ func (r *Runner) live(info lock.Info) bool {
 	return r.dispatcher().Live(info)
 }
 
-// isHeldLive is the dispatcher-aware analogue of lock.IsHeldLive: read the
-// lockfile and ask the dispatcher whether its owner is alive. Returns the
-// Info, a liveness bool, and any I/O error.
+// isHeldLive is the dispatcher-aware liveness check: read the lockfile and ask
+// the dispatcher (rather than lock.Live directly, so tests can fake liveness)
+// whether its owner is alive. Returns the Info, a liveness bool, and any I/O
+// error.
 func (r *Runner) isHeldLive(path string) (lock.Info, bool, error) {
 	info, ok, err := lock.Read(path)
 	if err != nil || !ok {

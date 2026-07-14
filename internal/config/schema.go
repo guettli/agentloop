@@ -2,7 +2,6 @@ package config
 
 import (
 	"encoding/json"
-	"reflect"
 )
 
 // SchemaURL is the canonical location of the generated JSON Schema for
@@ -203,19 +202,4 @@ func MarshalSchema() ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
-}
-
-// schemaYAMLFields returns every yaml tag declared on configYAML. It is
-// used by the test that proves the schema covers every loader field.
-func schemaYAMLFields() []string {
-	t := reflect.TypeOf(configYAML{})
-	out := make([]string, 0, t.NumField())
-	for i := 0; i < t.NumField(); i++ {
-		tag := t.Field(i).Tag.Get("yaml")
-		if tag == "" || tag == "-" {
-			continue
-		}
-		out = append(out, tag)
-	}
-	return out
 }

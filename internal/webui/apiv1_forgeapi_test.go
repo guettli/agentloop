@@ -1,6 +1,8 @@
 package webui
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +12,29 @@ import (
 	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
+
+// stubUsageStore is this package's fake forgeusage.Store. The real ranking and
+// aggregation happen in ClickHouse (SQL), not in the handler, so the stub just
+// serves canned per-group-by rows and records the arguments it was handed —
+// which is exactly the handler contract these tests are about: forward the
+// window/group-by/limit to the store, then echo the effective params back and
+// pass the rows through in order.
+type stubUsageStore struct {
+	rows map[forgeusage.GroupBy][]forgeusage.Row
+	err  error
+
+	gotWindow  time.Duration
+	gotGroupBy forgeusage.GroupBy
+	gotLimit   int
+}
+
+func (s *stubUsageStore) ForgeAPIUsage(_ context.Context, window time.Duration, groupBy forgeusage.GroupBy, limit int) ([]forgeusage.Row, error) {
+	s.gotWindow, s.gotGroupBy, s.gotLimit = window, groupBy, limit
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.rows[groupBy], nil
+}
 
 // TestGetForgeAPIBudgetNoRegistry: a server started without a metrics
 // registry returns 200 with an empty snapshot so the SPA can render the
@@ -126,23 +151,28 @@ func TestGetForgeAPIUsageNoStore(t *testing.T) {
 	}
 }
 
-// TestGetForgeAPIUsageMemoryStore: when the store carries fixture rows the
-// endpoint returns them ranked by call count and honours the group-by and
-// window query parameters.
-func TestGetForgeAPIUsageMemoryStore(t *testing.T) {
+// TestGetForgeAPIUsageWithStore: when the store carries rows the endpoint
+// returns them ranked by call count and honours the group-by and window query
+// parameters — both echoed back on the view and forwarded to the store.
+func TestGetForgeAPIUsageWithStore(t *testing.T) {
 	s, _ := newTestServer(t)
-	ms := &forgeusage.Memory{}
-	ms.Write([]forgeusage.Sample{
-		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 500},
-		{Op: "tracker.ListIssues", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 200},
-		{Op: "tracker.ListOpenPRsConditional", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 300},
-		{Op: "", Route: "/user", Repo: "", Loop: "demo", Calls: 42}, // unattributed — should be filtered out
-	})
+	ms := &stubUsageStore{rows: map[forgeusage.GroupBy][]forgeusage.Row{
+		forgeusage.GroupByOp: {
+			{Key: "tracker.ListIssues", Calls: 700},
+			{Key: "tracker.ListOpenPRsConditional", Calls: 300},
+		},
+	}}
 	s.cfg.ForgeUsage = ms
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?window=24h&groupBy=op", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if ms.gotWindow != 24*time.Hour {
+		t.Errorf("store window: got %v, want 24h", ms.gotWindow)
+	}
+	if ms.gotGroupBy != forgeusage.GroupByOp {
+		t.Errorf("store groupBy: got %q, want op", ms.gotGroupBy)
 	}
 	var v apiv1.ForgeAPIUsageView
 	decode(t, w, &v)
@@ -163,21 +193,28 @@ func TestGetForgeAPIUsageMemoryStore(t *testing.T) {
 	}
 }
 
-// TestGetForgeAPIUsageGroupByRoute checks the route group-by aggregates
-// deltas across repos and returns them ranked descending.
+// TestGetForgeAPIUsageGroupByRoute checks the route group-by reaches the store
+// and its rows are passed through ranked descending. With no window param the
+// handler must fall back to the 24h default.
 func TestGetForgeAPIUsageGroupByRoute(t *testing.T) {
 	s, _ := newTestServer(t)
-	ms := &forgeusage.Memory{}
-	ms.Write([]forgeusage.Sample{
-		{Op: "a", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/bar", Loop: "demo", Calls: 100},
-		{Op: "b", Route: "/repos/{owner}/{repo}/issues", Repo: "foo/baz", Loop: "demo", Calls: 50},
-		{Op: "c", Route: "/repos/{owner}/{repo}/pulls", Repo: "foo/bar", Loop: "demo", Calls: 200},
-	})
+	ms := &stubUsageStore{rows: map[forgeusage.GroupBy][]forgeusage.Row{
+		forgeusage.GroupByRoute: {
+			{Key: "/repos/{owner}/{repo}/pulls", Calls: 200},
+			{Key: "/repos/{owner}/{repo}/issues", Calls: 150},
+		},
+	}}
 	s.cfg.ForgeUsage = ms
 
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage?groupBy=route", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if ms.gotGroupBy != forgeusage.GroupByRoute {
+		t.Errorf("store groupBy: got %q, want route", ms.gotGroupBy)
+	}
+	if ms.gotWindow != 24*time.Hour {
+		t.Errorf("store window: got %v, want the 24h default", ms.gotWindow)
 	}
 	var v apiv1.ForgeAPIUsageView
 	decode(t, w, &v)
@@ -189,6 +226,24 @@ func TestGetForgeAPIUsageGroupByRoute(t *testing.T) {
 	}
 	if v.Rows[0].Key != "/repos/{owner}/{repo}/pulls" || v.Rows[0].Calls != 200 {
 		t.Errorf("Rows[0] = %+v", v.Rows[0])
+	}
+}
+
+// TestGetForgeAPIUsageStoreError: a store that fails the query (bad DSN, dead
+// ClickHouse, no samples ingested yet) also 503s with the same error code, so
+// the SPA branches on the response code rather than the message body.
+func TestGetForgeAPIUsageStoreError(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.cfg.ForgeUsage = &stubUsageStore{err: errors.New("forgeusage: forge api usage not configured")}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage", "")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503; body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "clickhouse-not-configured" {
+		t.Errorf("expected error code clickhouse-not-configured, got %v", e.Code)
 	}
 }
 

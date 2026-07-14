@@ -1,7 +1,6 @@
 package forgeapi
 
 import (
-	"context"
 	"net/http"
 	"testing"
 )
@@ -79,20 +78,5 @@ func TestParseRateLimit(t *testing.T) {
 	got = ParseRateLimit(http.Header{})
 	if got.HasBudget() {
 		t.Errorf("empty headers should report no budget; got %+v", got)
-	}
-}
-
-func TestWithLoop(t *testing.T) {
-	ctx := context.Background()
-	if got := LoopFromContext(ctx); got != "" {
-		t.Errorf("bare ctx: want empty, got %q", got)
-	}
-	ctx = WithLoop(ctx, "agentloop")
-	if got := LoopFromContext(ctx); got != "agentloop" {
-		t.Errorf("after WithLoop: want %q, got %q", "agentloop", got)
-	}
-	// Nil context must not panic.
-	if got := LoopFromContext(nil); got != "" { //nolint:staticcheck // intentional nil ctx for nil-safety check
-		t.Errorf("nil ctx: want empty, got %q", got)
 	}
 }

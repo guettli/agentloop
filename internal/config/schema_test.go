@@ -4,10 +4,26 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 )
+
+// schemaYAMLFields returns every yaml tag declared on configYAML. It is
+// used by the test that proves the schema covers every loader field.
+func schemaYAMLFields() []string {
+	t := reflect.TypeOf(configYAML{})
+	out := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag.Get("yaml")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		out = append(out, tag)
+	}
+	return out
+}
 
 // TestSchemaCoversAllYAMLFields proves the in-code schema in BuildSchema
 // covers every field the loader knows about. If someone adds a field to

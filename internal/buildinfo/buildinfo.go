@@ -97,12 +97,6 @@ func Get() Info {
 	return i
 }
 
-// Uptime returns the duration between now and the process start time. The
-// result is rounded to the nearest second so it stays readable in the UI.
-func (i Info) Uptime(now time.Time) time.Duration {
-	return now.Sub(i.StartTime).Round(time.Second)
-}
-
 // String returns a one-line summary suitable for copy-pasting into a bug
 // report.
 func (i Info) String() string {

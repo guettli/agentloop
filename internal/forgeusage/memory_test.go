@@ -8,9 +8,14 @@ import (
 	"time"
 )
 
-// Memory is the in-memory fake used by tests in place of a live ClickHouse.
+// Memory is the in-memory fake this package's tests use in place of a live
+// ClickHouse. It is test-only: production always builds a ClickHouse store
+// (CLICKHOUSE_DSN is required, with no fallback), so nothing outside _test.go
+// files constructs a Memory.
+//
 // The zero value is ready to use and reports "not configured" until Write is
-// called, mirroring the production posture where CLICKHOUSE_DSN is unset.
+// called, which lets a test exercise both the "no data yet" branch the webui
+// handler translates to 503 and the populated read path.
 type Memory struct {
 	mu     sync.Mutex
 	rows   []Sample
@@ -31,8 +36,7 @@ type Sample struct {
 // Write seeds a fixture set of forge-API call samples so tests can exercise
 // the ForgeAPIUsage read path without a live ClickHouse. Calling this flips
 // Memory into "forge-api-usage capable" mode: before the first write
-// ForgeAPIUsage reports a "not configured" style error the webui handler
-// translates to 503.
+// ForgeAPIUsage reports a "not configured" style error.
 func (m *Memory) Write(samples []Sample) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

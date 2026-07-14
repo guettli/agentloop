@@ -9,6 +9,14 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 )
 
+// runInit drives the init command the way main() does for a real invocation,
+// without constructing the full root command tree.
+func runInit(args []string) error {
+	cmd := newInitCmd()
+	cmd.SetArgs(args)
+	return cmd.Execute()
+}
+
 func TestInitRepoScaffolds(t *testing.T) {
 	base := t.TempDir()
 	repoDir := filepath.Join(base, "repo")
