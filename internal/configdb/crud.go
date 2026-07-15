@@ -79,14 +79,16 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			rate_limit_window_sec, rate_limit_max, default_prompts,
 			idle_alert_window_sec, stuck_alert_window_sec,
 			webhook_secret, worker_image, devcontainer,
-			acpx_config
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			acpx_config,
+			chat_enabled, chat_question_route, chat_retention_sec
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
 		durationToSec(cfg.IdleAlertWindow), durationToSec(cfg.StuckAlertWindow),
 		cfg.WebhookSecret, cfg.WorkerImage, boolToInt(cfg.Devcontainer),
 		r.AcpxConfigYAML,
+		boolToInt(cfg.Chat.Enabled), cfg.Chat.QuestionRoute, durationToSec(cfg.Chat.Retention),
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -296,13 +298,17 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		webhookSecret, workerImage              string
 		devcontainer                            int
 		acpxConfig                              string
+		chatEnabled                             int
+		chatQuestionRoute                       string
+		chatRetentionSec                        int64
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
 		       rate_limit_window_sec, rate_limit_max, default_prompts,
 		       idle_alert_window_sec, stuck_alert_window_sec,
 		       webhook_secret, worker_image, devcontainer,
-		       acpx_config
+		       acpx_config,
+		       chat_enabled, chat_question_route, chat_retention_sec
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -312,6 +318,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&idleAlertWindowSec, &stuckAlertWindowSec,
 		&webhookSecret, &workerImage, &devcontainer,
 		&acpxConfig,
+		&chatEnabled, &chatQuestionRoute, &chatRetentionSec,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -334,6 +341,11 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 			WebhookSecret:    webhookSecret,
 			WorkerImage:      workerImage,
 			Devcontainer:     devcontainer != 0,
+			Chat: config.ChatConfig{
+				Enabled:       chatEnabled != 0,
+				QuestionRoute: chatQuestionRoute,
+				Retention:     secToDuration(chatRetentionSec),
+			},
 		},
 		Builtin:        map[string]bool{},
 		AcpxConfigYAML: acpxConfig,

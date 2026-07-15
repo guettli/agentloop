@@ -43,6 +43,11 @@ export type ForgeAPIUsageGroupBy = "op" | "route" | "repo" | "loop";
 export type PlanDiff = Schemas["PlanDiff"];
 export type PRDiff = Schemas["PRDiff"];
 export type PRDiffFile = Schemas["PRDiffFile"];
+export type ChatView = Schemas["ChatView"];
+export type ChatThreadView = Schemas["ChatThreadView"];
+export type ChatMessageView = Schemas["ChatMessageView"];
+export type ChatMessageRequest = Schemas["ChatMessageRequest"];
+export type ChatChanged = Schemas["ChatChanged"];
 export type RepoConfigView = Schemas["RepoConfigView"];
 export type RepoIdentity = Schemas["RepoIdentity"];
 export type RepoAlerts = Schemas["RepoAlerts"];
@@ -223,6 +228,22 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
   abandon: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
+
+  getChat: (loop: string, n: number, opts?: { since?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.since != null) params.set("since", String(opts.since));
+    const qs = params.toString();
+    return request<ChatView>(
+      "GET",
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/chat${qs ? `?${qs}` : ""}`,
+    );
+  },
+  postChatMessage: (loop: string, n: number, text: string) =>
+    request<ChatMessageView>(
+      "POST",
+      `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/chat/messages`,
+      { text },
+    ),
 
   listRepos: () => request<RepoConfigView[]>("GET", "/api/v1/repos"),
   createRepo: (body: RepoCreate) =>

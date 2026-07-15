@@ -621,6 +621,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/chat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the private per-issue chat thread.
+         * @description Returns the full thread state and every message on the private
+         *     AgentLoop chat thread for one issue. Pass `?since=<seq>` to tail
+         *     only messages beyond a previously-observed seq (the client polls
+         *     this after receiving a `chat` SSE event). Issue #851.
+         */
+        get: operations["getIssueChat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/issues/{number}/chat/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Append a user message to the private per-issue chat thread.
+         * @description Appends one message to the chat's append-only log. On the next
+         *     tick the loop restores the parked prompt's InputLabel so the same
+         *     acpx session is resumed with this message folded into its prompt.
+         *     Issue #851.
+         */
+        post: operations["postIssueChatMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/abandon": {
         parameters: {
             query?: never;
@@ -2308,6 +2354,54 @@ export interface components {
             /** @description Comment markdown, posted as the caller's forge user. */
             body: string;
         };
+        /** @description Body for `POST .../chat/messages`. */
+        ChatMessageRequest: {
+            /** @description Markdown-formatted message text. Never leaves the PVC. */
+            text: string;
+        };
+        /** @description Chat thread + messages returned by `GET .../chat`. */
+        ChatView: {
+            loop: string;
+            /** Format: int32 */
+            number: number;
+            thread: components["schemas"]["ChatThreadView"];
+            messages: components["schemas"]["ChatMessageView"][];
+        };
+        /** @description Small metadata about a chat thread. */
+        ChatThreadView: {
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            lastActiveAt: string;
+            /**
+             * Format: int32
+             * @description High-water mark of messages already folded into an agent
+             *     prompt. The UI renders a "pending" indicator on messages
+             *     beyond this seq.
+             */
+            deliveredSeq: number;
+        };
+        /** @description One line in the chat's append-only log. */
+        ChatMessageView: {
+            /**
+             * Format: int32
+             * @description Monotonic sequence starting from 1. Unique per issue.
+             */
+            seq: number;
+            /**
+             * @description Who authored the message.
+             * @enum {string}
+             */
+            role: "user" | "agent" | "system";
+            /**
+             * @description Forge login for a `user` message; agent name (or empty) for
+             *     `agent`; empty for `system`.
+             */
+            author?: string;
+            /** Format: date-time */
+            time: string;
+            text: string;
+        };
         /**
          * @description Envelope for one server-sent event on the `GET /api/v1/events`
          *     stream. `event` matches the SSE `event:` field and discriminates
@@ -2319,8 +2413,18 @@ export interface components {
              * @description Discriminator matching the SSE `event:` field.
              * @enum {string}
              */
-            event: "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits";
-            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"] | components["schemas"]["FeedbackReceived"] | components["schemas"]["RateLimitsView"];
+            event: "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits" | "chat";
+            data: components["schemas"]["DashboardView"] | components["schemas"]["IssueView"] | components["schemas"]["RunView"] | components["schemas"]["GlobalLockView"] | components["schemas"]["FeedbackReceived"] | components["schemas"]["RateLimitsView"] | components["schemas"]["ChatChanged"];
+        };
+        /**
+         * @description Payload of the `chat` SSE event: cache-invalidation ping emitted
+         *     when the on-disk chat thread state for one issue changes. Clients
+         *     re-fetch the thread via `GET .../chat?since=<seq>` (issue #851).
+         */
+        ChatChanged: {
+            loop: string;
+            /** Format: int32 */
+            number: number;
         };
         /**
          * @description Payload of the `feedback-received` SSE event: emitted the instant a
@@ -3279,6 +3383,83 @@ export interface operations {
                 content?: never;
             };
             /** @description Empty or invalid comment body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    getIssueChat: {
+        parameters: {
+            query?: {
+                /**
+                 * @description When set, omit messages whose `seq` is less than or equal to
+                 *     this value. Zero (the default) returns the full log.
+                 */
+                since?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Chat thread and messages. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    postIssueChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Message appended; agent resume queued. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatMessageView"];
+                };
+            };
+            /** @description Empty or invalid message text. */
             400: {
                 headers: {
                     [name: string]: unknown;

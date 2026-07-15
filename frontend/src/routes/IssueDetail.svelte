@@ -8,6 +8,7 @@
   import { extractQuestions } from "../lib/questions";
   import QuestionsForm from "../lib/QuestionsForm.svelte";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
+  import Chat from "../lib/Chat.svelte";
 
   let { loop, number }: { loop: string; number: number } = $props();
 
@@ -248,6 +249,14 @@
       <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
     </div>
   {/if}
+
+  <div class="card" style="margin-top:1rem">
+    <h3>
+      Chat
+      <a href={links.issueChat(loop, number)} title="Open in a phone-friendly full-screen view" style="font-size:0.85rem;font-weight:normal;margin-left:0.5rem">↗ open full screen</a>
+    </h3>
+    <Chat {loop} {number} {running} />
+  </div>
 
   <div class="card" style="margin-top:1rem">
     <h3>Feedback</h3>

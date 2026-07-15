@@ -643,6 +643,11 @@ func fullyPopulatedRepo() *config.Repo {
 			WebhookSecret:        "this-secret-is-long-enough",
 			WorkerImage:          "ghcr.io/guettli/agentloop-dev:latest",
 			Devcontainer:         true,
+			Chat: config.ChatConfig{
+				Enabled:       true,
+				QuestionRoute: "question",
+				Retention:     720 * time.Hour,
+			},
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},
 		Builtin:        map[string]bool{"code": true},
