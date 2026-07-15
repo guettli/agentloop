@@ -153,6 +153,35 @@ func TestSyncTimelineSectionWritesWaitStateOnEmptyOpenIssue(t *testing.T) {
 	}
 }
 
+// TestSyncTimelineSectionWaitStateForUnknownAuthor: an open issue whose
+// author is not in the configured usernames/botUsernames allowlist gets the
+// wait-state block written with wording that names the author verdict —
+// #872: the earlier "won't process because no loop/… label" note would be
+// misleading here, because adding a loop/* label later would not change the
+// author verdict.
+func TestSyncTimelineSectionWaitStateForUnknownAuthor(t *testing.T) {
+	f := newFake()
+	f.add(23, "stranger", "open", "loop/plan")
+	f.issues[23].Body = "Feature.\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
+	if err := r.syncTimelineSection(context.Background(), f.issues[23]); err != nil {
+		t.Fatalf("syncTimelineSection: %v", err)
+	}
+	body := f.issues[23].Body
+	if !strings.HasPrefix(body, "<!-- agentloop:waitstate -->") {
+		t.Errorf("open issue should get the wait-state block at the top, got:\n%s", body)
+	}
+	if !strings.Contains(body, "won't process") || !strings.Contains(body, "`usernames` allowlist") {
+		t.Errorf("expected the won't-process wording naming the usernames allowlist, got:\n%s", body)
+	}
+	if strings.Contains(body, "`loop/…` label") {
+		t.Errorf("must not blame the loop/… label when the author is the real reason, got:\n%s", body)
+	}
+}
+
 // TestSyncTimelineSectionNoChurnAsClockAdvances is the sync-level regression
 // guard for #665: an open issue that already carries a timeline block must not
 // be rewritten just because wall-clock time passed. The trailing segment ends
