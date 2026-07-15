@@ -22,3 +22,12 @@
 # pnpm install output (acpx is materialized here from pnpm-lock.yaml)
 /node_modules
 /*.kubeconfig
+
+# Web UI SPA bundle: Vite output (`task build:spa`) embedded into the Go
+# binary by internal/webui/spa/embed.go. It is a build artifact — produced in
+# CI, the Docker image and on-demand locally — so it is not committed; its
+# hashed filenames churned every PR diff otherwise. The tracked .gitkeep keeps
+# the directory present so `//go:embed all:dist` still compiles when no bundle
+# has been built.
+/internal/webui/spa/dist/*
+!/internal/webui/spa/dist/.gitkeep
