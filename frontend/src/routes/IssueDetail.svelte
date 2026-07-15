@@ -236,17 +236,17 @@
     </div>
   </div>
 
-  {#if extracted.bodyWithoutQuestions}
-    <div class="card" style="margin-top:1rem">
-      <h3>Issue body</h3>
-      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions)}</div>
-    </div>
-  {/if}
-
   {#if extracted.questions.length > 0}
     <div class="card" style="margin-top:1rem">
       <h3>Answer questions</h3>
       <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
+    </div>
+  {/if}
+
+  {#if extracted.bodyWithoutQuestions}
+    <div class="card" style="margin-top:1rem">
+      <h3>Issue body</h3>
+      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions)}</div>
     </div>
   {/if}
 
