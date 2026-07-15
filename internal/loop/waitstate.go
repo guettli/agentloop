@@ -34,6 +34,11 @@ const seenMarker = "agentloop:seen"
 //   - A closed issue renders the terminal "closed" chip. Nobody is waiting on
 //     a closed issue, so the live wait vocabulary (renderWaitReason) would be
 //     misleading.
+//   - An open issue whose author is not in the configured usernames /
+//     botUsernames allowlist renders a "won't process" note that names the
+//     author as the reason (#872): agentloop skips the issue outright, so a
+//     comment about a missing loop/* label would be misleading — a label
+//     added later would not change the author verdict.
 //   - An open issue with no classified segment yet and no loop/* label
 //     renders a "won't process" note (#625): agentloop only processes issues
 //     that carry a loop/* label, so the reporter needs to see that a human
@@ -53,9 +58,12 @@ const seenMarker = "agentloop:seen"
 // referenced issue, which is why we emit "#N" tokens rather than explicit
 // markdown links: it keeps the wording readable in the raw source and works
 // without knowing the repository URL.
-func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel bool) string {
+func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool) string {
 	if !open {
 		return "**Current state:** ✅ closed"
+	}
+	if !authorAllowed {
+		return "**Current state:** ⚠️ AgentLoop won't process this issue because its author is not in the `usernames` allowlist."
 	}
 	if len(segs) == 0 {
 		if !hasLoopLabel {
@@ -98,7 +106,7 @@ func formatDependsOnRefs(deps []int) string {
 //
 // Any leftover agentloop:seen block from before the #591 rollout is stripped
 // in the same write so a reader never sees two "Current state:" lines.
-func applyWaitStateNote(body string, segs []Segment, waitingDeps []int, open, hasLoopLabel bool) string {
+func applyWaitStateNote(body string, segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool) string {
 	body = stripManagedSection(body, seenMarker)
-	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingDeps, open, hasLoopLabel))
+	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingDeps, open, hasLoopLabel, authorAllowed))
 }
