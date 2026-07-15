@@ -8,9 +8,9 @@ import (
 // TestEmbedHasBundle asserts that when a Vite build is embedded it is
 // well-formed (index.html at the FS root, a non-empty assets dir). The bundle
 // is a build artifact, not committed (see embed.go), so a checkout that has not
-// run `task build:spa` embeds only the .gitkeep placeholder — this skips there
-// rather than failing. CI builds the SPA before `go test` (.dagger withSPA), so
-// the assertions still run in the pipeline.
+// run `task build:spa` embeds only the tracked README.md placeholder — this
+// skips there rather than failing. CI builds the SPA before `go test` (.dagger
+// withSPA), so the assertions still run in the pipeline.
 func TestEmbedHasBundle(t *testing.T) {
 	if !HasIndex() {
 		t.Skip("no bundle embedded; run `task build:spa` to build the Web UI (CI builds it before testing)")

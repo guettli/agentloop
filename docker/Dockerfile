@@ -29,7 +29,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 # Overlay the freshly built SPA bundle so `//go:embed all:dist` embeds a real
-# UI. This lands after `COPY . .` so it wins over the tracked .gitkeep
+# UI. This lands after `COPY . .` so it wins over the tracked README.md
 # placeholder that keeps the embed compilable when no bundle is present.
 COPY --from=spa /src/internal/webui/spa/dist ./internal/webui/spa/dist
 ARG TARGETOS TARGETARCH

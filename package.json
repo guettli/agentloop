@@ -17,7 +17,7 @@
   },
   "scripts": {
     "generate:api-ts": "openapi-typescript api/openapi.yaml --output frontend/src/lib/api/openapi.d.ts",
-    "build:spa": "vite build && touch internal/webui/spa/dist/.gitkeep",
+    "build:spa": "rm -rf internal/webui/spa/dist/assets internal/webui/spa/dist/index.html && vite build",
     "check:spa": "svelte-check --tsconfig ./tsconfig.json"
   },
   "pnpm": {
