@@ -185,7 +185,7 @@
   </div>
 
   <div class="row" style="gap:1rem;flex-wrap:wrap;margin:0.5rem 0 1rem">
-    <a href={iv.issueURL} target="_blank" rel="noreferrer">Open issue ↗</a>
+    <a href={iv.issueURL} target="_blank" rel="noreferrer">Issue ↗</a>
     {#if iv.planPRURL}<a href={iv.planPRURL} target="_blank" rel="noreferrer">Plan PR #{iv.planPRNumber} ↗</a>{/if}
     {#if iv.codePRURL}<a href={iv.codePRURL} target="_blank" rel="noreferrer">Code PR #{iv.codePRNumber} ↗</a>{/if}
     <a href={links.planDiff(loop, number)}>Plan diff</a>
