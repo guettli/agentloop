@@ -55,10 +55,17 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	// issue (no loop/* label — a human still has to add one) from the brief
 	// race where a loop/* label is set but the timeline hasn't been rebuilt
 	// yet (#625).
+	//
+	// authorAllowed pins the "won't process because the author is not in the
+	// usernames allowlist" wording for issues filed by strangers (#872): a
+	// loop label added later cannot change the author verdict, so the note
+	// must name the real reason instead of the misleading "no loop/… label"
+	// text.
 	waitingDeps := parseWaitingSectionDeps(issue.Body)
 	open := issue.State != "closed"
 	hasLoopLabel := len(loopLabels(*issue)) > 0
-	newBody := applyWaitStateNote(issue.Body, segs, waitingDeps, open, hasLoopLabel)
+	authorAllowed := r.authorAllowed(*issue)
+	newBody := applyWaitStateNote(issue.Body, segs, waitingDeps, open, hasLoopLabel, authorAllowed)
 	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil
