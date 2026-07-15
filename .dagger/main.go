@@ -120,7 +120,7 @@ func (m *Agentloop) golangciLint() *dagger.File {
 // internal/webui/spa/dist. The bundle is a build artifact, not committed (see
 // internal/webui/spa/embed.go), so every check that compiles or runs the
 // agentloop binary must build it first — otherwise `//go:embed all:dist`
-// embeds only the .gitkeep placeholder and the binary ships no UI.
+// embeds only the tracked README.md placeholder and the binary ships no UI.
 //
 // The command is identical across the Build/Test/Doctor call sites, so Dagger's
 // content-addressed cache runs it once and reuses the layer for the others.

@@ -16,7 +16,12 @@ export default defineConfig({
   plugins: [svelte()],
   build: {
     outDir: "../internal/webui/spa/dist",
-    emptyOutDir: true,
+    // Do NOT empty the whole dir: it holds a committed, gitignored README.md
+    // that keeps `//go:embed all:dist` compilable when no bundle is built (see
+    // that README). The build:spa script removes only Vite's own outputs
+    // (assets/, index.html) before building, so stale hashed assets are still
+    // cleared without deleting the placeholder.
+    emptyOutDir: false,
     target: "es2022",
     // The dev proxy below talks to a local daemon; production builds embed.
     sourcemap: false,
