@@ -3,7 +3,6 @@ package loop
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -45,19 +44,21 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	// actually changed.
 	//
 	// The agentloop:waiting block (waiting.go) is upserted earlier in the
-	// tick when a "Depends on" link is unmet. Its presence is the cheap
-	// signal we use to specialise the generic WaitForAgent chip into the
-	// "waiting for depends-on issue" wording listed in #537, without the
-	// timeline classifier having to know about cross-issue state.
+	// tick when a "Depends on" link is unmet. Its listed issue numbers are
+	// the cheap signal we use to specialise the generic WaitForAgent chip
+	// into the "waiting for depends-on issue #N" wording listed in #537 —
+	// naming the blocking issue(s) so the reader can click straight through
+	// on the auto-linked reference (#862) — without the timeline classifier
+	// having to know about cross-issue state.
 	//
 	// hasLoopLabel lets renderWaitStateNote distinguish a truly unclassified
 	// issue (no loop/* label — a human still has to add one) from the brief
 	// race where a loop/* label is set but the timeline hasn't been rebuilt
 	// yet (#625).
-	waitingOnDeps := strings.Contains(issue.Body, "<!-- "+waitingMarker+" -->")
+	waitingDeps := parseWaitingSectionDeps(issue.Body)
 	open := issue.State != "closed"
 	hasLoopLabel := len(loopLabels(*issue)) > 0
-	newBody := applyWaitStateNote(issue.Body, segs, waitingOnDeps, open, hasLoopLabel)
+	newBody := applyWaitStateNote(issue.Body, segs, waitingDeps, open, hasLoopLabel)
 	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil
