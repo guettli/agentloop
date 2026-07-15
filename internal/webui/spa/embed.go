@@ -4,11 +4,12 @@
 //
 // The bundle is a build artifact and is NOT committed — its content-hashed
 // filenames churned every PR diff. It is built in CI (.dagger withSPA), in the
-// Docker image (docker/Dockerfile spa stage) and on demand locally. Only a
-// .gitkeep placeholder is tracked, which keeps `//go:embed all:dist`
-// compilable when no bundle has been built; such a binary compiles and runs
-// but serves no UI (HasIndex reports false and the daemon logs a warning).
-// Run `task build:spa` before `go build` / `go run` to get a working UI.
+// Docker image (docker/Dockerfile spa stage) and on demand locally. Only
+// dist/README.md is tracked, which keeps `//go:embed all:dist` compilable when
+// no bundle has been built (and documents the setup in place); such a binary
+// compiles and runs but serves no UI (HasIndex reports false and the daemon
+// logs a warning). Run `task build:spa` before `go build` / `go run` to get a
+// working UI.
 //
 // The daemon mounts this from internal/webui.Server.routes whenever a bundle
 // is embedded; the original AGENTLOOP_SPA=on soak gate was removed in #477.
