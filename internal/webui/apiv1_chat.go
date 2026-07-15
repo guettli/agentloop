@@ -84,7 +84,7 @@ func (h *apiHandler) PostIssueChatMessage(w http.ResponseWriter, r *http.Request
 	// Nudge every open UI tab immediately — the Poller notices on its
 	// next tick too, but a direct publish makes the sender's own message
 	// appear without a poll-interval wait.
-	_ = h.s.broker.Publish(EventChat, apiv1.ChatChanged{Loop: loopName, Number: int32(number)})
+	_ = h.s.broker.Publish(EventChat, apiv1.ChatChanged{Loop: loopName, Number: number})
 	mv := apiv1.ChatMessageView{
 		Seq:  int32(msg.Seq),
 		Role: apiv1.ChatMessageViewRole(msg.Role),
