@@ -53,6 +53,10 @@ const (
 	// changes so the SPA's global banner appears (and clears) within one
 	// poll interval (issue #511).
 	EventRateLimits EventName = "rate-limits"
+	// EventChat carries an apiv1.ChatChanged payload — emitted whenever
+	// the byte-fingerprint of an issue's chat thread changes so the SPA's
+	// chat card re-fetches without waiting an interval (issue #851).
+	EventChat EventName = "chat"
 )
 
 // Event is one broker-side SSE event ready to be framed onto the wire.
@@ -163,6 +167,7 @@ type Poller struct {
 	lastIssues     map[string][]byte
 	lastRuns       map[string][]byte
 	lastRateLimits []byte
+	lastChats      map[string][]byte
 }
 
 // RateLimitsSnapshotter is the read-only subset of *ratelimits.Tracker the
@@ -208,11 +213,50 @@ func (p *Poller) tick() {
 	if p.lastRuns == nil {
 		p.lastRuns = make(map[string][]byte)
 	}
+	if p.lastChats == nil {
+		p.lastChats = make(map[string][]byte)
+	}
 	now := p.Now()
 	p.tickDashboard(now)
 	p.tickLock()
 	p.tickIssuesAndRuns(now)
 	p.tickRateLimits(now)
+	p.tickChats()
+}
+
+// tickChats emits a "chat" event whenever the on-disk fingerprint of an
+// issue's chat thread changes. The payload carries only {loop, number} —
+// the SPA re-fetches the thread via GET .../chat?since=<seq>, matching
+// the existing "SSE is a cache-invalidation ping, REST is the truth"
+// pattern. Issue #851.
+func (p *Poller) tickChats() {
+	loops, err := p.Data.Loops()
+	if err != nil {
+		return
+	}
+	for _, lv := range loops {
+		issuesDir := filepath.Join(p.Data.DataDir, lv.Name, "issues")
+		metas, err := p.Data.chatMetaEntries(issuesDir)
+		if err != nil {
+			continue
+		}
+		for _, m := range metas {
+			key := fmt.Sprintf("%s/%d", lv.Name, m.number)
+			fp, err := readChatFingerprint(m.metaDir)
+			if err != nil {
+				continue
+			}
+			if bytes.Equal(fp, p.lastChats[key]) {
+				continue
+			}
+			p.lastChats[key] = fp
+			payload, err := json.Marshal(apiv1.ChatChanged{Loop: lv.Name, Number: int32(m.number)})
+			if err != nil {
+				continue
+			}
+			p.Broker.publishRaw(EventChat, payload)
+		}
+	}
 }
 
 // tickRateLimits emits a "rate-limits" event whenever the daemon's set of

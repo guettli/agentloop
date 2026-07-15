@@ -437,6 +437,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.adoptManualRestart(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("adopt manual restart: %w", err))
 	}
+	// Chat-park resume: an issue parked on a chat waiting label (or idle
+	// on a done label) whose thread has a pending human reply is nudged
+	// back to the parked prompt's InputLabel BEFORE the per-prompt loop
+	// so start() re-dispatches against the recorded acpx session in this
+	// same tick. Disabled when Chat.Enabled is false (issue #851).
+	if err := r.resumeParkedChats(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("resume parked chats: %w", err))
+	}
 	for _, p := range r.Repo.Prompts {
 		if err := r.finish(ctx, p); err != nil {
 			errs = append(errs, fmt.Errorf("prompt %s finish: %w", p.Name, err))
@@ -563,6 +571,21 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 				return err
 			}
 		}
+		// Ensure every route target the prompt declares exists on the forge.
+		// finishOne's SetLabels would otherwise fail with "label does not
+		// exist" when the target is nobody's InputLabel — the chat-park
+		// waiting label (issue #851) is the motivating case. SupervisorLabel
+		// is already ensured above; labels also declared as an input/
+		// in-process/output/gate/merge label are visited a second time, but
+		// EnsureLabel is idempotent so the extra call is a no-op.
+		for token, target := range p.Routes {
+			if target == "" || target == SupervisorLabel {
+				continue
+			}
+			if err := tr.EnsureLabel(ctx, target, routeLabelDescription(p, token, target)); err != nil {
+				return err
+			}
+		}
 	}
 	// Marker label for the per-tick CI workflow check (see checkCIWorkflows).
 	// Registered only when there is a code prompt to consume the issues
@@ -635,6 +658,15 @@ func waitingForReviewLabelDescription(p *config.Prompt) string {
 // issues it opens to report a failing CI workflow (see checkCIWorkflows).
 func ciFailureLabelDescription() string {
 	return "Issue opened by agentloop to track a failing CI workflow; used for deduplication."
+}
+
+// routeLabelDescription describes a per-prompt route target label. Covers
+// both the "handoff to another prompt" case (target is that prompt's
+// InputLabel) and the chat-park waiting label (see finishOne's chat-park
+// path, issue #851). The token gives an operator a hint about which
+// agent-emitted marker moves the issue here.
+func routeLabelDescription(p *config.Prompt, token, target string) string {
+	return fmt.Sprintf("Prompt %q finished with route %q; issue advanced to %s.", p.Name, token, target)
 }
 
 // ciInputLabel returns the InputLabel of the code prompt — the one
@@ -1408,6 +1440,18 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	if err != nil {
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
+	}
+
+	// Chat-park route: the agent emitted the configured question-route
+	// token to ask the human something (issue #851). Fold the question
+	// into the private chat thread, post a one-line ping so a mobile
+	// notification lands, and swap the label to the parking target —
+	// start() never re-picks the parked label because it is nobody's
+	// InputLabel. cleanup() is deliberately NOT called so promptKey +
+	// sessionKey survive for resumeParkedChats to restore the InputLabel
+	// and resume the same acpx session on the next tick.
+	if r.chatEnabled() && res.Route != "" && res.Route == r.Repo.Config.Chat.QuestionRoute {
+		return r.parkForChat(ctx, p, issue, target, res.Text)
 	}
 
 	// CI gate: a CIGateLabel-configured prompt that succeeded without
@@ -4035,6 +4079,23 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			return err
 		}
 	}
+	// Chat context: if the human posted any messages beyond deliveredSeq
+	// (usually because they replied to a parked question), fold them into
+	// the prompt so the resumed agent responds in this run. The delivered
+	// mark is advanced AFTER the dispatch + lock write succeed below — a
+	// crash between prompt-write and dispatch re-includes the same
+	// messages on the next tick rather than dropping them (issue #851).
+	chatPendingSeq := 0
+	if r.chatEnabled() {
+		section, seq, err := r.buildChatSection(n)
+		if err != nil {
+			return err
+		}
+		if section != "" {
+			promptText += section
+			chatPendingSeq = seq
+		}
+	}
 	promptPath, err := agent.WritePrompt(runDir, promptText)
 	if err != nil {
 		return err
@@ -4079,6 +4140,16 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	}
 	if err := st.Set(sessionKey, session); err != nil {
 		return err
+	}
+	// Chat delivered mark: only advanced after the dispatch + lock write
+	// + session-key set have all succeeded, so a crash upstream re-includes
+	// the same messages in the next prompt. A duplicated user message is
+	// harmless; a dropped one is not (issue #851).
+	if chatPendingSeq > 0 {
+		if err := r.chatStoreFor(n).AdvanceDelivered(chatPendingSeq); err != nil {
+			slog.ErrorContext(ctx, "advance chat delivered failed",
+				"component", "loop", "issue", n, "err", err)
+		}
 	}
 	r.refreshAndSummarize(ctx, n)
 
@@ -4637,6 +4708,12 @@ func (r *Runner) ensureCloneCache(ctx context.Context) error {
 
 func (r *Runner) store(n int) *meta.Store {
 	return meta.New(r.metaDir(n))
+}
+
+// chatStoreFor returns the per-issue chat thread store (issue #851). The
+// underlying directory is created lazily on first write.
+func (r *Runner) chatStoreFor(n int) *chatStore {
+	return newChatStore(r.metaDir(n))
 }
 
 // latestRunName returns the bare directory name of the most recent run under
