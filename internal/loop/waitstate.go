@@ -1,5 +1,10 @@
 package loop
 
+import (
+	"fmt"
+	"strings"
+)
+
 // waitStateMarker delimits the agentloop-managed section that pins a
 // one-line "current wait state" note to the TOP of an issue body (#537,
 // #591). The note mirrors the chip the timeline table shows on its trailing
@@ -39,13 +44,16 @@ const seenMarker = "agentloop:seen"
 //     timeline hasn't been rebuilt yet.
 //   - Otherwise the timeline-derived chip (renderWaitReason) wins.
 //
-// `waitingOnDeps` lets the caller specialise the generic WaitForAgent chip
+// `waitingDeps` lets the caller specialise the generic WaitForAgent chip
 // when the issue is parked because of an unmet "Depends on" — the
 // agentloop:waiting block (renderWaitingSection in waiting.go) carries the
-// detailed dependency list; the top-of-issue note just labels the wait so
-// the two stay in lockstep without the timeline classifier having to learn
-// about cross-issue state.
-func renderWaitStateNote(segs []Segment, waitingOnDeps, open, hasLoopLabel bool) string {
+// detailed dependency list; the top-of-issue note names the same issues so
+// the reader can click straight through to what is blocking this one. On
+// GitHub a bare "#N" reference in an issue body is auto-linked to the
+// referenced issue, which is why we emit "#N" tokens rather than explicit
+// markdown links: it keeps the wording readable in the raw source and works
+// without knowing the repository URL.
+func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel bool) string {
 	if !open {
 		return "**Current state:** ✅ closed"
 	}
@@ -57,10 +65,25 @@ func renderWaitStateNote(segs []Segment, waitingOnDeps, open, hasLoopLabel bool)
 	}
 	last := segs[len(segs)-1]
 	chip := renderWaitReason(last.Reason)
-	if waitingOnDeps && last.Reason == WaitForAgent {
-		chip = "💤 waiting for depends-on issue"
+	if len(waitingDeps) > 0 && last.Reason == WaitForAgent {
+		chip = "💤 waiting for depends-on " + formatDependsOnRefs(waitingDeps)
 	}
 	return "**Current state:** " + chip
+}
+
+// formatDependsOnRefs renders the trailing "issue #N" / "issues #A, #B"
+// fragment of the depends-on chip. The issue numbers arrive already sorted
+// and deduplicated from parseWaitingSectionDeps; a bare "#N" is enough for
+// the forge to auto-link to the referenced issue.
+func formatDependsOnRefs(deps []int) string {
+	if len(deps) == 1 {
+		return fmt.Sprintf("issue #%d", deps[0])
+	}
+	refs := make([]string, len(deps))
+	for i, n := range deps {
+		refs[i] = fmt.Sprintf("#%d", n)
+	}
+	return "issues " + strings.Join(refs, ", ")
 }
 
 // applyWaitStateNote upserts the agentloop:waitstate block at the very TOP of
@@ -75,7 +98,7 @@ func renderWaitStateNote(segs []Segment, waitingOnDeps, open, hasLoopLabel bool)
 //
 // Any leftover agentloop:seen block from before the #591 rollout is stripped
 // in the same write so a reader never sees two "Current state:" lines.
-func applyWaitStateNote(body string, segs []Segment, waitingOnDeps, open, hasLoopLabel bool) string {
+func applyWaitStateNote(body string, segs []Segment, waitingDeps []int, open, hasLoopLabel bool) string {
 	body = stripManagedSection(body, seenMarker)
-	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingOnDeps, open, hasLoopLabel))
+	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingDeps, open, hasLoopLabel))
 }

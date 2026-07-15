@@ -3,6 +3,8 @@ package loop
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	forges "github.com/git-pkgs/forge"
@@ -42,6 +44,39 @@ func applyWaitingSection(body string, unmet []UnmetDep) string {
 		return stripManagedSection(body, waitingMarker)
 	}
 	return appendManagedSection(body, waitingMarker, renderWaitingSection(unmet))
+}
+
+// parseWaitingSectionDeps extracts the ascending, deduplicated list of issue
+// numbers listed in the agentloop:waiting block of body. Returns nil when the
+// block is absent or empty — renderWaitStateNote uses the resulting slice to
+// decide whether to specialise its chip into "waiting for depends-on issue".
+//
+// The block content is written by renderWaitingSection as one "- #N (reason)"
+// line per unmet dependency; we only need the issue numbers here so the note
+// at the top of the issue can name (and, on GitHub, auto-link to) the same
+// issues the waiting block already lists in full.
+func parseWaitingSectionDeps(body string) []int {
+	inner := extractManagedSection(body, waitingMarker)
+	if inner == "" {
+		return nil
+	}
+	seen := map[int]bool{}
+	for _, m := range issueRef.FindAllStringSubmatch(inner, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n <= 0 {
+			continue
+		}
+		seen[n] = true
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // syncWaitingSection upserts (or removes) the agentloop:waiting block on
