@@ -204,15 +204,15 @@ func newDaemonCmd() *cobra.Command {
 			}
 
 			// Per-user forge PATs are sealed at rest with this daemon-wide
-			// AES-256 key (issue #448). Unset leaves the forge-identity
-			// endpoints inert (PUT /api/v1/me/forge returns 400); a malformed
-			// key is a hard configuration error rather than a silent downgrade.
+			// AES-256 key (issue #448). The key is required: both an unset and
+			// a malformed key are hard configuration errors rather than a
+			// silent downgrade to disabled forge-identity endpoints.
 			tokenEncKey, err := store.ParseEncryptionKey(os.Getenv("AGENTLOOP_TOKEN_ENC_KEY"))
 			if err != nil {
 				return fmt.Errorf("AGENTLOOP_TOKEN_ENC_KEY: %w", err)
 			}
 			if len(tokenEncKey) == 0 {
-				slog.WarnContext(ctx, "AGENTLOOP_TOKEN_ENC_KEY unset; forge-identity UI actions disabled", "component", "daemon")
+				return fmt.Errorf("AGENTLOOP_TOKEN_ENC_KEY is required (generate one with `openssl rand -base64 32`)")
 			}
 
 			// v2 config-in-DB (issue #687): the config DB is the sole source of
