@@ -153,6 +153,30 @@ func BuildSchema() map[string]any {
 				"description": "Build the per-issue worker from the repo's .devcontainer/devcontainer.json via coder/envbuilder instead of running workerImage directly. Only honored by dispatchers that build worker images. Defaults to false.",
 				"default":     false,
 			},
+			"chat": map[string]any{
+				"type":                 "object",
+				"description":          "Private per-issue chat: the AgentLoop UI shows a mobile-friendly thread that lets a human answer an agent's question and (eventually) interrupt a running agent. See issue #851.",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"enabled": map[string]any{
+						"type":        "boolean",
+						"description": "Turn the chat feature on. When false, the REST endpoints return 404 and finishOne does not treat the question route specially.",
+						"default":     false,
+					},
+					"questionRoute": map[string]any{
+						"type":        "string",
+						"description": "Loop-route token the agent emits to say \"I have a question\". A prompt wires this token to a waiting label in its routes: map; the waiting label must not be any prompt's inputLabel so start() never re-picks the parked issue up.",
+						"default":     "question",
+					},
+					"retention": map[string]any{
+						"type":        "string",
+						"description": "How long chat threads on closed issues are kept before the periodic sweeper removes them. Go duration string (e.g. \"720h\"). Zero disables the sweep.",
+						"pattern":     goDurationPattern,
+						"default":     "720h",
+						"examples":    []string{"720h", "168h", "0s"},
+					},
+				},
+			},
 		},
 	}
 }

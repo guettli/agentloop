@@ -1067,6 +1067,92 @@ paths:
         "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
+  /api/v1/loops/{loop}/issues/{number}/chat:
+    get:
+      operationId: getIssueChat
+      tags: [actions]
+      summary: Read the private per-issue chat thread.
+      description: |
+        Returns the full thread state and every message on the private
+        AgentLoop chat thread for one issue. Pass `?since=<seq>` to tail
+        only messages beyond a previously-observed seq (the client polls
+        this after receiving a `chat` SSE event). Issue #851.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+          description: |
+            When set, omit messages whose `seq` is less than or equal to
+            this value. Zero (the default) returns the full log.
+      responses:
+        "200":
+          description: Chat thread and messages.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/issues/{number}/chat/messages:
+    post:
+      operationId: postIssueChatMessage
+      tags: [actions]
+      summary: Append a user message to the private per-issue chat thread.
+      description: |
+        Appends one message to the chat's append-only log. On the next
+        tick the loop restores the parked prompt's InputLabel so the same
+        acpx session is resumed with this message folded into its prompt.
+        Issue #851.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatMessageRequest"
+      responses:
+        "202":
+          description: Message appended; agent resume queued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatMessageView"
+        "400":
+          description: Empty or invalid message text.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
   /api/v1/loops/{loop}/issues/{number}/abandon:
     post:
       operationId: abandonIssue
@@ -3863,6 +3949,80 @@ components:
           minLength: 1
           description: Comment markdown, posted as the caller's forge user.
 
+    ChatMessageRequest:
+      type: object
+      description: Body for `POST .../chat/messages`.
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: Markdown-formatted message text. Never leaves the PVC.
+
+    ChatView:
+      type: object
+      description: Chat thread + messages returned by `GET .../chat`.
+      additionalProperties: false
+      required: [loop, number, thread, messages]
+      properties:
+        loop:
+          type: string
+        number:
+          type: integer
+          format: int32
+        thread:
+          $ref: "#/components/schemas/ChatThreadView"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessageView"
+
+    ChatThreadView:
+      type: object
+      description: Small metadata about a chat thread.
+      additionalProperties: false
+      required: [createdAt, lastActiveAt, deliveredSeq]
+      properties:
+        createdAt:
+          type: string
+          format: date-time
+        lastActiveAt:
+          type: string
+          format: date-time
+        deliveredSeq:
+          type: integer
+          format: int32
+          description: |
+            High-water mark of messages already folded into an agent
+            prompt. The UI renders a "pending" indicator on messages
+            beyond this seq.
+
+    ChatMessageView:
+      type: object
+      description: One line in the chat's append-only log.
+      additionalProperties: false
+      required: [seq, role, time, text]
+      properties:
+        seq:
+          type: integer
+          format: int32
+          description: Monotonic sequence starting from 1. Unique per issue.
+        role:
+          type: string
+          enum: [user, agent, system]
+          description: Who authored the message.
+        author:
+          type: string
+          description: |
+            Forge login for a `user` message; agent name (or empty) for
+            `agent`; empty for `system`.
+        time:
+          type: string
+          format: date-time
+        text:
+          type: string
+
     SSEEvent:
       type: object
       description: |
@@ -3882,6 +4042,7 @@ components:
             - lock
             - feedback-received
             - rate-limits
+            - chat
           description: Discriminator matching the SSE `event:` field.
         data:
           oneOf:
@@ -3891,6 +4052,22 @@ components:
             - $ref: "#/components/schemas/GlobalLockView"
             - $ref: "#/components/schemas/FeedbackReceived"
             - $ref: "#/components/schemas/RateLimitsView"
+            - $ref: "#/components/schemas/ChatChanged"
+
+    ChatChanged:
+      type: object
+      description: |
+        Payload of the `chat` SSE event: cache-invalidation ping emitted
+        when the on-disk chat thread state for one issue changes. Clients
+        re-fetch the thread via `GET .../chat?since=<seq>` (issue #851).
+      additionalProperties: false
+      required: [loop, number]
+      properties:
+        loop:
+          type: string
+        number:
+          type: integer
+          format: int32
 
     FeedbackReceived:
       type: object

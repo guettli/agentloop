@@ -35,6 +35,15 @@ const DefaultIdleAlertWindow = 6 * time.Hour
 // stuckAlertWindow. See Config.StuckAlertWindow.
 const DefaultStuckAlertWindow = 30 * time.Minute
 
+// DefaultChatQuestionRoute is the loop-route token finishOne treats as "the
+// agent has a question for the human — park the issue and let the human
+// answer via the AgentLoop UI chat" (issue #851).
+const DefaultChatQuestionRoute = "question"
+
+// DefaultChatRetention is the sliding window after which a chat thread on a
+// closed issue is swept from disk (issue #851). Zero disables the sweep.
+const DefaultChatRetention = 720 * time.Hour
+
 // Config is the parsed loops/REPO-NAME/config.yaml.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
@@ -137,28 +146,65 @@ type Config struct {
 	// from the repo's chosen base image or an agentloop devcontainer Feature.
 	// Ignored outside Kubernetes.
 	Devcontainer bool
+
+	// Chat configures the private "answer an agent's question from your phone"
+	// surface (issue #851). The zero value keeps existing loops on today's
+	// behaviour; setting Enabled=true wires the label-park + resume flow.
+	Chat ChatConfig
+}
+
+// ChatConfig configures the AgentLoop UI's private per-issue chat thread.
+// The mechanism is a thin veneer over the existing label state machine: an
+// agent that emits the QuestionRoute route parks its issue on a "waiting"
+// label, a chat message from the human restores the input label, and the
+// same acpx session is resumed with the human's message folded into the
+// next prompt. Issue #851.
+type ChatConfig struct {
+	// Enabled turns the feature on. When false, finishOne does not treat the
+	// question route specially, resumeParkedChats is a no-op, and the REST
+	// endpoints return 404.
+	Enabled bool
+	// QuestionRoute is the loop-route token that means "I have a question".
+	// A prompt declares its question-parking transition by wiring this
+	// token to a waiting label in Prompt.Routes; that label must not be
+	// the InputLabel of any prompt so start() never picks the parked issue
+	// up. Defaults to DefaultChatQuestionRoute.
+	QuestionRoute string
+	// Retention is how long chat threads on closed issues are kept before
+	// the periodic sweeper removes them. Defaults to DefaultChatRetention.
+	// Zero disables the sweep.
+	Retention time.Duration
 }
 
 // configYAML is the strict on-disk shape of config.yaml. It is kept separate
 // from Config so the duration field can be parsed from a Go duration string
 // (e.g. "30m", "2h") rather than yaml's untyped integer/string ambiguity.
 type configYAML struct {
-	RepoURL              string   `yaml:"repoURL"`
-	Usernames            []string `yaml:"usernames"`
-	BotUsernames         []string `yaml:"botUsernames"`
-	BotUsername          string   `yaml:"botUsername"`
-	ExclusionLabels      []string `yaml:"exclusionLabels"`
-	HeadBranch           string   `yaml:"headBranch"`
-	RateLimitWindow      *string  `yaml:"rateLimitWindow"`
-	RateLimitMax         *int     `yaml:"rateLimitMax"`
-	DefaultPrompts       *bool    `yaml:"defaultPrompts"`
-	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs"`
-	IdleAlertWindow      *string  `yaml:"idleAlertWindow"`
-	StuckAlertWindow     *string  `yaml:"stuckAlertWindow"`
-	WebhookSecret        string   `yaml:"webhookSecret"`
-	WebhookSecretEnv     string   `yaml:"webhookSecretEnv"`
-	WorkerImage          string   `yaml:"workerImage"`
-	Devcontainer         *bool    `yaml:"devcontainer"`
+	RepoURL              string    `yaml:"repoURL"`
+	Usernames            []string  `yaml:"usernames"`
+	BotUsernames         []string  `yaml:"botUsernames"`
+	BotUsername          string    `yaml:"botUsername"`
+	ExclusionLabels      []string  `yaml:"exclusionLabels"`
+	HeadBranch           string    `yaml:"headBranch"`
+	RateLimitWindow      *string   `yaml:"rateLimitWindow"`
+	RateLimitMax         *int      `yaml:"rateLimitMax"`
+	DefaultPrompts       *bool     `yaml:"defaultPrompts"`
+	SupervisorNotifyURLs []string  `yaml:"supervisorNotifyURLs"`
+	IdleAlertWindow      *string   `yaml:"idleAlertWindow"`
+	StuckAlertWindow     *string   `yaml:"stuckAlertWindow"`
+	WebhookSecret        string    `yaml:"webhookSecret"`
+	WebhookSecretEnv     string    `yaml:"webhookSecretEnv"`
+	WorkerImage          string    `yaml:"workerImage"`
+	Devcontainer         *bool     `yaml:"devcontainer"`
+	Chat                 *chatYAML `yaml:"chat"`
+}
+
+// chatYAML is the strict on-disk shape of the chat: block; fields mirror
+// ChatConfig but the duration is parsed from a Go duration string.
+type chatYAML struct {
+	Enabled       *bool   `yaml:"enabled"`
+	QuestionRoute string  `yaml:"questionRoute"`
+	Retention     *string `yaml:"retention"`
 }
 
 // Load reads and validates config.yaml at path. Parsing is strict: unknown
@@ -226,6 +272,21 @@ func Load(path string) (*Config, error) {
 		}
 		c.StuckAlertWindow = d
 	}
+	if y.Chat != nil {
+		if y.Chat.Enabled != nil {
+			c.Chat.Enabled = *y.Chat.Enabled
+		}
+		if y.Chat.QuestionRoute != "" {
+			c.Chat.QuestionRoute = y.Chat.QuestionRoute
+		}
+		if y.Chat.Retention != nil {
+			d, err := time.ParseDuration(*y.Chat.Retention)
+			if err != nil {
+				return nil, fmt.Errorf("parse %s chat.retention: %w", path, err)
+			}
+			c.Chat.Retention = d
+		}
+	}
 	if y.WebhookSecret != "" && y.WebhookSecretEnv != "" {
 		return nil, fmt.Errorf("invalid %s: webhookSecret and webhookSecretEnv are mutually exclusive", path)
 	}
@@ -249,6 +310,12 @@ func (c *Config) applyDefaults() {
 	if c.HeadBranch == "" {
 		c.HeadBranch = DefaultHeadBranch
 	}
+	if c.Chat.QuestionRoute == "" {
+		c.Chat.QuestionRoute = DefaultChatQuestionRoute
+	}
+	if c.Chat.Retention == 0 {
+		c.Chat.Retention = DefaultChatRetention
+	}
 }
 
 // marshalYAML is the "for output" mirror of configYAML: same field mapping,
@@ -257,21 +324,30 @@ func (c *Config) applyDefaults() {
 // load path's strict-decode contract (no zero-vs-omitted ambiguity for the
 // pointer fields) stays untouched.
 type marshalYAML struct {
-	RepoURL              string   `yaml:"repoURL,omitempty"`
-	Usernames            []string `yaml:"usernames,omitempty"`
-	BotUsernames         []string `yaml:"botUsernames,omitempty"`
-	BotUsername          string   `yaml:"botUsername,omitempty"`
-	ExclusionLabels      []string `yaml:"exclusionLabels,omitempty"`
-	HeadBranch           string   `yaml:"headBranch,omitempty"`
-	RateLimitWindow      string   `yaml:"rateLimitWindow,omitempty"`
-	RateLimitMax         int      `yaml:"rateLimitMax,omitempty"`
-	DefaultPrompts       *bool    `yaml:"defaultPrompts,omitempty"`
-	SupervisorNotifyURLs []string `yaml:"supervisorNotifyURLs,omitempty"`
-	IdleAlertWindow      string   `yaml:"idleAlertWindow,omitempty"`
-	StuckAlertWindow     string   `yaml:"stuckAlertWindow,omitempty"`
-	WebhookSecret        string   `yaml:"webhookSecret,omitempty"`
-	WorkerImage          string   `yaml:"workerImage,omitempty"`
-	Devcontainer         bool     `yaml:"devcontainer,omitempty"`
+	RepoURL              string           `yaml:"repoURL,omitempty"`
+	Usernames            []string         `yaml:"usernames,omitempty"`
+	BotUsernames         []string         `yaml:"botUsernames,omitempty"`
+	BotUsername          string           `yaml:"botUsername,omitempty"`
+	ExclusionLabels      []string         `yaml:"exclusionLabels,omitempty"`
+	HeadBranch           string           `yaml:"headBranch,omitempty"`
+	RateLimitWindow      string           `yaml:"rateLimitWindow,omitempty"`
+	RateLimitMax         int              `yaml:"rateLimitMax,omitempty"`
+	DefaultPrompts       *bool            `yaml:"defaultPrompts,omitempty"`
+	SupervisorNotifyURLs []string         `yaml:"supervisorNotifyURLs,omitempty"`
+	IdleAlertWindow      string           `yaml:"idleAlertWindow,omitempty"`
+	StuckAlertWindow     string           `yaml:"stuckAlertWindow,omitempty"`
+	WebhookSecret        string           `yaml:"webhookSecret,omitempty"`
+	WorkerImage          string           `yaml:"workerImage,omitempty"`
+	Devcontainer         bool             `yaml:"devcontainer,omitempty"`
+	Chat                 *chatMarshalYAML `yaml:"chat,omitempty"`
+}
+
+// chatMarshalYAML is the omitempty mirror of chatYAML so a Config with a
+// default-shaped Chat block renders no chat: key at all.
+type chatMarshalYAML struct {
+	Enabled       bool   `yaml:"enabled,omitempty"`
+	QuestionRoute string `yaml:"questionRoute,omitempty"`
+	Retention     string `yaml:"retention,omitempty"`
 }
 
 // Marshal renders c as a config.yaml document ready to write to disk. The
@@ -311,6 +387,9 @@ func (c *Config) Marshal() ([]byte, error) {
 	if c.StuckAlertWindow != DefaultStuckAlertWindow {
 		y.StuckAlertWindow = c.StuckAlertWindow.String()
 	}
+	if cy := marshalChat(c.Chat); cy != nil {
+		y.Chat = cy
+	}
 	body, err := yaml.Marshal(y)
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
@@ -318,6 +397,30 @@ func (c *Config) Marshal() ([]byte, error) {
 	out := []byte(SchemaHeader + "\n")
 	out = append(out, body...)
 	return out, nil
+}
+
+// marshalChat renders cc as its yaml counterpart, or returns nil when every
+// field holds the package-level default so the exported document omits the
+// chat: block entirely.
+func marshalChat(cc ChatConfig) *chatMarshalYAML {
+	out := &chatMarshalYAML{}
+	touched := false
+	if cc.Enabled {
+		out.Enabled = true
+		touched = true
+	}
+	if cc.QuestionRoute != "" && cc.QuestionRoute != DefaultChatQuestionRoute {
+		out.QuestionRoute = cc.QuestionRoute
+		touched = true
+	}
+	if cc.Retention != 0 && cc.Retention != DefaultChatRetention {
+		out.Retention = cc.Retention.String()
+		touched = true
+	}
+	if !touched {
+		return nil
+	}
+	return out
 }
 
 // ApplyDefaults fills in any unset fields on c with the package-level defaults.
@@ -382,6 +485,9 @@ func (c *Config) validate() error {
 	}
 	if c.WebhookSecret != "" && len(c.WebhookSecret) < 16 {
 		return fmt.Errorf("webhookSecret must be at least 16 characters, got %d", len(c.WebhookSecret))
+	}
+	if c.Chat.Retention < 0 {
+		return fmt.Errorf("chat.retention must be >= 0, got %s", c.Chat.Retention)
 	}
 	return nil
 }

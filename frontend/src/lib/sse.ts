@@ -3,9 +3,9 @@
 // transport error the browser's EventSource reconnects automatically, and the
 // server replays a full snapshot on the next poll so a missed event self-heals.
 
-import type { FeedbackReceived } from "./api/client";
+import type { FeedbackReceived, ChatChanged } from "./api/client";
 
-export type EventName = "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits";
+export type EventName = "dashboard" | "issue" | "run" | "lock" | "feedback-received" | "rate-limits" | "chat";
 
 type Handler = (data: unknown) => void;
 
@@ -15,7 +15,7 @@ let source: EventSource | null = null;
 function ensureOpen() {
   if (source) return;
   source = new EventSource("/api/v1/events", { withCredentials: true });
-  const names: EventName[] = ["dashboard", "issue", "run", "lock", "feedback-received", "rate-limits"];
+  const names: EventName[] = ["dashboard", "issue", "run", "lock", "feedback-received", "rate-limits", "chat"];
   for (const name of names) {
     source.addEventListener(name, (ev) => {
       const set = handlers.get(name);
@@ -43,4 +43,4 @@ export function on(event: EventName, handler: Handler): () => void {
   return () => set!.delete(handler);
 }
 
-export type { FeedbackReceived };
+export type { FeedbackReceived, ChatChanged };

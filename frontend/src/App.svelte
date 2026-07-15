@@ -19,6 +19,7 @@
   import LoopHealth from "./routes/LoopHealth.svelte";
   import StatsRuns from "./routes/StatsRuns.svelte";
   import IssueDetail from "./routes/IssueDetail.svelte";
+  import IssueChat from "./routes/IssueChat.svelte";
   import PlanDiff from "./routes/PlanDiff.svelte";
   import PRDiff from "./routes/PRDiff.svelte";
   import RunDetail from "./routes/RunDetail.svelte";
@@ -137,6 +138,8 @@
     <RepoDetail repo={$route.repo} />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
+  {:else if $route.name === "issue-chat"}
+    <IssueChat loop={$route.loop} number={$route.number} />
   {:else if $route.name === "plan-diff"}
     <PlanDiff loop={$route.loop} number={$route.number} />
   {:else if $route.name === "pr-diff"}
