@@ -3,6 +3,23 @@
 # Codex, Gemini, …) is launched by acpx and is not baked into this image.
 # See KUBERNETES.md for the Kubernetes deployment that consumes the image.
 
+# SPA stage. The Web UI bundle is a build artifact (not committed — see
+# internal/webui/spa/embed.go), so it is built here with the pinned pnpm/Vite
+# toolchain and handed to the Go stage to embed. Kept separate so the Go build
+# stage needs no Node toolchain. Native-arch only: Vite output is
+# platform-independent, so there is no reason to run it under QEMU per target.
+FROM --platform=$BUILDPLATFORM node:22-slim AS spa
+RUN corepack enable
+WORKDIR /src
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+# The exact inputs `vite build` reads. Naming them (rather than `COPY . .`)
+# keeps this layer's cache keyed to the frontend, so a Go-only change does not
+# rebuild the SPA.
+COPY vite.config.ts tsconfig.json ./
+COPY frontend ./frontend
+RUN pnpm run build:spa
+
 # Build stage. Pin to the build host's native arch (BUILDPLATFORM) and
 # cross-compile to the target arch so the Go toolchain never runs under
 # QEMU emulation — only the lightweight runtime stage does.
@@ -11,6 +28,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+# Overlay the freshly built SPA bundle so `//go:embed all:dist` embeds a real
+# UI. This lands after `COPY . .` so it wins over the tracked .gitkeep
+# placeholder that keeps the embed compilable when no bundle is present.
+COPY --from=spa /src/internal/webui/spa/dist ./internal/webui/spa/dist
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 

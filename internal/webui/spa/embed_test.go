@@ -5,12 +5,15 @@ import (
 	"testing"
 )
 
-// TestEmbedHasBundle asserts the committed Vite build is present and embedded —
-// the same guarantee the CI build-check enforces, but at `go test` time so a
-// stale/empty dist fails fast.
+// TestEmbedHasBundle asserts that when a Vite build is embedded it is
+// well-formed (index.html at the FS root, a non-empty assets dir). The bundle
+// is a build artifact, not committed (see embed.go), so a checkout that has not
+// run `task build:spa` embeds only the .gitkeep placeholder — this skips there
+// rather than failing. CI builds the SPA before `go test` (.dagger withSPA), so
+// the assertions still run in the pipeline.
 func TestEmbedHasBundle(t *testing.T) {
 	if !HasIndex() {
-		t.Fatal("no index.html embedded; run `task build:spa` and commit internal/webui/spa/dist")
+		t.Skip("no bundle embedded; run `task build:spa` to build the Web UI (CI builds it before testing)")
 	}
 	root := FS()
 	if _, err := fs.Stat(root, "index.html"); err != nil {
