@@ -31,6 +31,15 @@
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
   let extracted = $derived(extractQuestions(detail?.issue.body ?? ""));
+  // Hide the form once the user has posted answers so it does not linger with
+  // empty inputs while we wait for the planning agent to re-read the thread
+  // (issue #881). Keyed on the question list so a subsequent re-plan that
+  // asks a different set of questions brings the form back.
+  let answeredQuestionsKey = $state<string | null>(null);
+  let questionsKey = $derived(JSON.stringify(extracted.questions));
+  let showQuestions = $derived(
+    extracted.questions.length > 0 && answeredQuestionsKey !== questionsKey,
+  );
   let commentPlaceholder = $derived(
     meState.me?.forge?.login
       ? `Comment as forge user ${meState.me.forge.login}…`
@@ -152,6 +161,7 @@
     error = null;
     try {
       await api.comment(loop, number, text);
+      answeredQuestionsKey = questionsKey;
       flash("Answers posted");
     } catch (e) {
       if (e instanceof ApiError && e.code === "forge-not-connected") {
@@ -236,7 +246,7 @@
     </div>
   </div>
 
-  {#if extracted.questions.length > 0}
+  {#if showQuestions}
     <div class="card" style="margin-top:1rem">
       <h3>Answer questions</h3>
       <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
