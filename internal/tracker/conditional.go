@@ -154,12 +154,15 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 	}
 	var body struct {
 		WorkflowRuns []struct {
-			ID         int64  `json:"id"`
-			Name       string `json:"name"`
-			Conclusion string `json:"conclusion"`
-			HTMLURL    string `json:"html_url"`
-			WorkflowID int64  `json:"workflow_id"`
-			RunAttempt int    `json:"run_attempt"`
+			ID           int64  `json:"id"`
+			Name         string `json:"name"`
+			Conclusion   string `json:"conclusion"`
+			HTMLURL      string `json:"html_url"`
+			WorkflowID   int64  `json:"workflow_id"`
+			RunAttempt   int    `json:"run_attempt"`
+			PullRequests []struct {
+				Number int `json:"number"`
+			} `json:"pull_requests"`
 		} `json:"workflow_runs"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
@@ -172,12 +175,20 @@ func (c *Client) ListWorkflowRunsConditional(ctx context.Context, prevEtag strin
 			continue
 		}
 		seen[r.WorkflowID] = true
+		prNumber := 0
+		for _, pr := range r.PullRequests {
+			if pr.Number > 0 {
+				prNumber = pr.Number
+				break
+			}
+		}
 		out = append(out, WorkflowRun{
 			WorkflowName: r.Name,
 			RunID:        r.ID,
 			Conclusion:   r.Conclusion,
 			HTMLURL:      r.HTMLURL,
 			RunAttempt:   r.RunAttempt,
+			PRNumber:     prNumber,
 		})
 	}
 	return out, false, resp.Header.Get("ETag"), nil

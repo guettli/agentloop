@@ -322,6 +322,140 @@ func TestCheckCIWorkflowsMarkerSurvivesStateTransition(t *testing.T) {
 	}
 }
 
+// TestCheckCIWorkflowsBodyLinksPRAndIssue verifies that when the failing run
+// was triggered by a pull_request event, the tracking issue's body carries
+// both a link to that PR and — parsed from the PR body's "Closes #N"
+// reference — a link to the originating issue. Without these links whoever
+// reads the tracking issue has to hunt through the run's URL to find the
+// PR, and from there through the PR body to find the issue (issue #869).
+func TestCheckCIWorkflowsBodyLinksPRAndIssue(t *testing.T) {
+	f := newFake()
+	// A PR that closes issue #42, mirroring the shape agentloop's own
+	// issue-link block produces at the top of every code PR's body.
+	f.prsByNumber[57] = &fakePR{
+		Number:  57,
+		Head:    "issue-42-fix",
+		HTMLURL: "https://example.test/pr/57",
+		Body:    "<!-- agentloop:issue-link -->\nCloses #42 — Broken thing\n<!-- /agentloop:issue-link -->\n\nSome description.",
+	}
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/1", PRNumber: 57},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got, ok := f.issues[1000]
+	if !ok {
+		t.Fatalf("expected issue 1000 to exist, issues = %v", issueNumbers(f))
+	}
+	if !strings.Contains(got.Body, "PR: #57") {
+		t.Fatalf("body should link the failing PR as #57, got %q", got.Body)
+	}
+	if !strings.Contains(got.Body, "Issue: #42") {
+		t.Fatalf("body should link the originating issue as #42, got %q", got.Body)
+	}
+}
+
+// TestCheckCIWorkflowsBodyOmitsPRLinkWithoutPR verifies the push-to-default
+// case: when a workflow run has no associated pull_request (e.g. the run was
+// triggered by a push to main, a schedule, or workflow_dispatch), the
+// tracking issue's body must not carry a "PR: #0" line — the previous
+// behaviour of a plain run-URL body is preserved.
+func TestCheckCIWorkflowsBodyOmitsPRLinkWithoutPR(t *testing.T) {
+	f := newFake()
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got, ok := f.issues[1000]
+	if !ok {
+		t.Fatalf("expected issue 1000 to exist, issues = %v", issueNumbers(f))
+	}
+	if strings.Contains(got.Body, "PR:") {
+		t.Fatalf("body must not carry a PR line when the run has no PR: %q", got.Body)
+	}
+	if strings.Contains(got.Body, "Issue:") {
+		t.Fatalf("body must not carry an Issue line when the run has no PR: %q", got.Body)
+	}
+}
+
+// TestCheckCIWorkflowsBodyOmitsIssueLinkWithoutCloses verifies that a PR
+// whose body carries no "Closes #N" reference yields a body with the PR
+// link only — we do not invent an issue number when the PR does not
+// self-declare one.
+func TestCheckCIWorkflowsBodyOmitsIssueLinkWithoutCloses(t *testing.T) {
+	f := newFake()
+	f.prsByNumber[57] = &fakePR{
+		Number:  57,
+		Head:    "chore/rename-thing",
+		HTMLURL: "https://example.test/pr/57",
+		Body:    "A chore PR with no issue linkage.",
+	}
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/1", PRNumber: 57},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got, ok := f.issues[1000]
+	if !ok {
+		t.Fatalf("expected issue 1000 to exist, issues = %v", issueNumbers(f))
+	}
+	if !strings.Contains(got.Body, "PR: #57") {
+		t.Fatalf("body should link the failing PR, got %q", got.Body)
+	}
+	if strings.Contains(got.Body, "Issue:") {
+		t.Fatalf("body must not carry an Issue line when the PR has no Closes reference: %q", got.Body)
+	}
+}
+
+// TestParseClosesIssueNumber covers the phrasings GitHub honours as the
+// "closes #N" linkage. Anything not matching a supported keyword yields 0
+// so the caller falls back to filing the tracking issue without an issue
+// link (rather than pointing at a bystander number).
+func TestParseClosesIssueNumber(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"empty", "", 0},
+		{"closes", "Closes #42", 42},
+		{"closes-lower", "closes #42", 42},
+		{"closed", "Closed #7", 7},
+		{"fix", "fix #12", 12},
+		{"fixes", "Fixes #123", 123},
+		{"fixed", "fixed #99", 99},
+		{"resolves", "Resolves #101", 101},
+		{"resolved", "resolved #202", 202},
+		{"em-dash-suffix", "Closes #42 — Some title", 42},
+		{"colon", "Closes: #42", 42},
+		{"embedded", "This PR closes #42, which was flaky.", 42},
+		{"first-of-many", "Closes #42\nCloses #43", 42},
+		{"managed-block", "<!-- agentloop:issue-link -->\nCloses #321 — Title\n<!-- /agentloop:issue-link -->", 321},
+		{"unrelated", "Bumps some dep.", 0},
+		{"bare-hash", "See #42 for context.", 0},
+		{"unclosed-prose", "The unclosed session was reopened", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseClosesIssueNumber(tc.body); got != tc.want {
+				t.Errorf("parseClosesIssueNumber(%q) = %d, want %d", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
 // issueNumbers extracts the numbers of every issue currently in the fake,
 // for human-readable test diagnostics.
 func issueNumbers(f *fakeTracker) []int {

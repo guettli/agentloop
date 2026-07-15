@@ -1007,7 +1007,24 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 		// materially more useful to the reader than "the most recent
 		// run failed".
 		reproduced := run.RunAttempt >= 2
-		body := ciFailureIssueBody(run.WorkflowName, run.HTMLURL, reproduced)
+		// When the run was triggered by a pull_request event, resolve the
+		// linked issue by parsing the PR body's "Closes #N" reference so
+		// the tracking issue can point straight at both. A failure to
+		// read the PR body is non-fatal: the tracking issue is still
+		// filed, just without the PR/issue links (issue #869).
+		issueNumber := 0
+		if run.PRNumber > 0 {
+			if prBody, err := r.Tracker.GetPRBody(ctx, run.PRNumber); err == nil {
+				issueNumber = parseClosesIssueNumber(prBody)
+			} else {
+				slog.Warn("ci failure: could not read PR body to resolve linked issue",
+					"component", "loop",
+					"workflow", run.WorkflowName,
+					"pr", run.PRNumber,
+					"err", err.Error())
+			}
+		}
+		body := ciFailureIssueBody(run.WorkflowName, run.HTMLURL, reproduced, run.PRNumber, issueNumber)
 		if _, err := r.Tracker.CreateIssue(ctx, title, body, []string{codeLabel, config.CIFailureLabel}); err != nil {
 			errs = append(errs, fmt.Errorf("create issue for workflow %q: %w", run.WorkflowName, err))
 			continue
@@ -1033,15 +1050,55 @@ func ciFailureIssueTitle(workflowName string) string {
 // the failing run. When reproduced is true the run failed again on a re-run
 // of the failed jobs: this is worth calling out so the reader knows the
 // failure is not a one-off flake before spending an agent run on it.
-func ciFailureIssueBody(workflowName, runURL string, reproduced bool) string {
+//
+// prNumber is the PR whose CI failed, and issueNumber is the issue that PR
+// closes (parsed from the PR body's "Closes #N" reference). Either may be 0,
+// in which case the corresponding line is omitted — a failure on a push to
+// the default branch has no PR, and a PR without a "Closes #N" reference
+// has no linked issue. GitHub auto-renders `#N` as a link to the same
+// repository's PR/issue, so we do not construct full URLs here (issue #869).
+func ciFailureIssueBody(workflowName, runURL string, reproduced bool, prNumber, issueNumber int) string {
 	lead := fmt.Sprintf("The most recent run of CI workflow **%s** failed.", workflowName)
 	if reproduced {
 		lead = fmt.Sprintf("CI workflow **%s** failed, and the failure reproduced on a re-run of the failed jobs.", workflowName)
 	}
-	if runURL == "" {
-		return lead + "\n\nPlease investigate and fix."
+	var parts []string
+	parts = append(parts, lead)
+	if runURL != "" {
+		parts = append(parts, "Run: "+runURL)
 	}
-	return fmt.Sprintf("%s\n\nRun: %s\n\nPlease investigate and fix.", lead, runURL)
+	if prNumber > 0 {
+		parts = append(parts, fmt.Sprintf("PR: #%d", prNumber))
+	}
+	if issueNumber > 0 {
+		parts = append(parts, fmt.Sprintf("Issue: #%d", issueNumber))
+	}
+	parts = append(parts, "Please investigate and fix.")
+	return strings.Join(parts, "\n\n")
+}
+
+// closesRefRE matches the "closes/fixes/resolves #N" linkage GitHub honours
+// to auto-close an issue when its PR merges. The match is case-insensitive
+// and anchored to a word boundary so a phrase like "unclosed" in prose does
+// not match. checkCIWorkflows uses it to find the issue a failing PR is
+// meant to close so the tracking issue can point at both.
+var closesRefRE = regexp.MustCompile(`(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolves?|resolved)\b[\s:]+#(\d+)`)
+
+// parseClosesIssueNumber returns the first issue number referenced by a
+// "Closes/Fixes/Resolves #N" phrase in body, or 0 when the body carries no
+// such reference. The scan stops at the first match: a PR body typically
+// only closes one issue, and the agentloop:issue-link block always renders
+// exactly one "Closes #N" line at the top of the body.
+func parseClosesIssueNumber(body string) int {
+	m := closesRefRE.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // outputLabelSet is the set of every prompt's OutputLabel, used to recognise

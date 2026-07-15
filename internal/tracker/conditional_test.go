@@ -388,7 +388,7 @@ func TestClientListWorkflowRunsConditionalSendsIfNoneMatch(t *testing.T) {
 		}
 		w.Header().Set("ETag", `"wf-1"`)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"workflow_runs":[{"id":1,"name":"build","conclusion":"success","html_url":"u","workflow_id":10}]}`))
+		_, _ = w.Write([]byte(`{"workflow_runs":[{"id":1,"name":"build","conclusion":"success","html_url":"u","workflow_id":10,"pull_requests":[{"number":42}]}]}`))
 	}))
 	defer srv.Close()
 	cli := &Client{owner: "o", repo: "r", token: "t", domain: "github.com", forgeType: forges.GitHub, apiBase: srv.URL}
@@ -402,6 +402,11 @@ func TestClientListWorkflowRunsConditionalSendsIfNoneMatch(t *testing.T) {
 	}
 	if len(runs) != 1 || runs[0].WorkflowName != "build" {
 		t.Fatalf("first result wrong: %+v", runs)
+	}
+	// The pull_requests array is decoded so a failing run's tracking issue
+	// can link back to the PR whose CI broke (issue #869).
+	if runs[0].PRNumber != 42 {
+		t.Fatalf("first result PRNumber = %d, want 42", runs[0].PRNumber)
 	}
 	if etag != `"wf-1"` {
 		t.Fatalf("first ETag = %q, want %q", etag, `"wf-1"`)

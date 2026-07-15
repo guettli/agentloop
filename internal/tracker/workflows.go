@@ -32,6 +32,14 @@ type WorkflowRun struct {
 	// a fresh failure (rerun-and-wait) from one that reproduced on a
 	// re-run (file the issue).
 	RunAttempt int
+
+	// PRNumber is the number of the first pull request associated with the
+	// run, or 0 when the run was not triggered by a pull_request event (a
+	// push to the default branch, a scheduled run, ...). GitHub only
+	// populates workflow_run.pull_requests for PRs from the same repository,
+	// so a run on a fork's branch also reports 0. checkCIWorkflows uses it
+	// to link the tracking issue to the PR whose CI broke (issue #869).
+	PRNumber int
 }
 
 // listGitHubWorkflowRuns fetches recent workflow runs from the GitHub Actions
@@ -73,9 +81,26 @@ func (c *Client) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 			Conclusion:   r.GetConclusion(),
 			HTMLURL:      r.GetHTMLURL(),
 			RunAttempt:   r.GetRunAttempt(),
+			PRNumber:     firstPRNumber(r.PullRequests),
 		})
 	}
 	return out, nil
+}
+
+// firstPRNumber returns the number of the first PR entry with a non-zero
+// number, or 0 when the slice is empty or contains only entries with a
+// missing number. The GitHub API omits pull_requests on runs that were
+// not triggered by a pull_request event, so 0 is the common case.
+func firstPRNumber(prs []*gogithub.PullRequest) int {
+	for _, p := range prs {
+		if p == nil {
+			continue
+		}
+		if n := p.GetNumber(); n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // RerunFailedJobs re-runs the failed jobs (and their dependents) of the given
