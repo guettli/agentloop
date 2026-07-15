@@ -91,12 +91,13 @@ func TestSyncTimelineSectionRefreshesStaleWaitStateBlock(t *testing.T) {
 // listed in #537: when the agentloop:waiting block is already present on
 // the body (the dependency-waiting flow upserts it earlier in the tick)
 // and the trailing segment classifies as WaitForAgent, the top-of-issue
-// note reads "waiting for depends-on issue" instead of the generic
-// "waiting for agent" chip.
+// note reads "waiting for depends-on issue #N" instead of the generic
+// "waiting for agent" chip. The blocking issue numbers are lifted from the
+// waiting block so the reader can click through to them (#862).
 func TestSyncTimelineSectionWaitForDependsOn(t *testing.T) {
 	f := newFake()
 	f.add(19, "guettli", "open", "loop/plan")
-	f.issues[19].Body = "Feature.\n\n<!-- agentloop:waiting -->\n## agentloop\n\n⏳ blocked\n<!-- /agentloop:waiting -->\n"
+	f.issues[19].Body = "Feature.\n\n<!-- agentloop:waiting -->\n## agentloop\n\n⏳ blocked\n\n- #42 (open)\n- #7 (open)\n<!-- /agentloop:waiting -->\n"
 
 	r := newRunner(t, f, stub(t, "true"))
 	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
@@ -108,8 +109,10 @@ func TestSyncTimelineSectionWaitForDependsOn(t *testing.T) {
 		t.Fatalf("syncTimelineSection: %v", err)
 	}
 	body := f.issues[19].Body
-	if !strings.Contains(body, "💤 waiting for depends-on issue") {
-		t.Errorf("expected the depends-on specialisation alongside the agentloop:waiting block, got:\n%s", body)
+	// The waiting block lists #7 and #42; the top note repeats them in
+	// ascending order so GitHub can auto-link each reference.
+	if !strings.Contains(body, "💤 waiting for depends-on issues #7, #42") {
+		t.Errorf("expected the depends-on specialisation to name the blocking issues, got:\n%s", body)
 	}
 }
 
