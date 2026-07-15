@@ -1,7 +1,14 @@
 // Package spa embeds the built Web UI single-page app (issue #448) and exposes
 // it as an fs.FS. The bundle is produced by `task build:spa` (Vite) into the
-// dist/ subdirectory and committed, so a plain `go build` ships a working UI
-// without a Node toolchain on the build host.
+// dist/ subdirectory.
+//
+// The bundle is a build artifact and is NOT committed — its content-hashed
+// filenames churned every PR diff. It is built in CI (.dagger withSPA), in the
+// Docker image (docker/Dockerfile spa stage) and on demand locally. Only a
+// .gitkeep placeholder is tracked, which keeps `//go:embed all:dist`
+// compilable when no bundle has been built; such a binary compiles and runs
+// but serves no UI (HasIndex reports false and the daemon logs a warning).
+// Run `task build:spa` before `go build` / `go run` to get a working UI.
 //
 // The daemon mounts this from internal/webui.Server.routes whenever a bundle
 // is embedded; the original AGENTLOOP_SPA=on soak gate was removed in #477.

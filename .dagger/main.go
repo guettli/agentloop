@@ -116,6 +116,23 @@ func (m *Agentloop) golangciLint() *dagger.File {
 		File("/tmp/" + name + "/golangci-lint")
 }
 
+// withSPA returns base with the Web UI bundle built into
+// internal/webui/spa/dist. The bundle is a build artifact, not committed (see
+// internal/webui/spa/embed.go), so every check that compiles or runs the
+// agentloop binary must build it first — otherwise `//go:embed all:dist`
+// embeds only the .gitkeep placeholder and the binary ships no UI.
+//
+// The command is identical across the Build/Test/Doctor call sites, so Dagger's
+// content-addressed cache runs it once and reuses the layer for the others.
+func (m *Agentloop) withSPA(source *dagger.Directory) *dagger.Container {
+	const script = `
+set -eu
+pnpm install --frozen-lockfile
+pnpm run build:spa
+`
+	return m.base(source).WithExec([]string{"sh", "-c", script})
+}
+
 // Fmt fails if any Go source is not gofmt-clean.
 func (m *Agentloop) Fmt(ctx context.Context, source *dagger.Directory) (string, error) {
 	return m.base(source).
@@ -226,39 +243,19 @@ exit $fail
 		Stdout(ctx)
 }
 
-// SPADrift rebuilds the Web UI SPA bundle and fails if the committed
-// internal/webui/spa/dist differs. This keeps the embedded bundle (shipped in
-// the Go binary) in lockstep with frontend/src — the same contract CodegenDrift
-// enforces for the API clients. Vite output is content-hashed and
-// deterministic, so a same-input rebuild reproduces identical filenames.
-func (m *Agentloop) SPADrift(ctx context.Context, source *dagger.Directory) (string, error) {
-	const script = `
-set -eu
-rm -rf /tmp/spa-before
-cp -r internal/webui/spa/dist /tmp/spa-before
-pnpm install --frozen-lockfile
-pnpm run build:spa
-if ! diff -r /tmp/spa-before internal/webui/spa/dist; then
-  echo "::error::SPA bundle is out of date; run 'task build:spa' and commit internal/webui/spa/dist" >&2
-  exit 1
-fi
-`
-	return m.base(source).
-		WithExec([]string{"sh", "-c", script}).
-		Stdout(ctx)
-}
-
-// Build runs `go build ./...`.
+// Build runs `go build ./...`. The SPA is built first so the embedded Web UI
+// bundle is real — a build proves the whole binary, UI included, compiles.
 func (m *Agentloop) Build(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.base(source).
+	return m.withSPA(source).
 		WithExec([]string{"go", "build", "./..."}).
 		Stdout(ctx)
 }
 
 // Test runs `go test ./...`. Build and module caches are shared with the
-// other checks via the base container's CacheVolumes.
+// other checks via the base container's CacheVolumes. The SPA is built first so
+// internal/webui/spa's embed test sees a real bundle rather than skipping.
 func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string, error) {
-	return m.base(source).
+	return m.withSPA(source).
 		WithExec([]string{"go", "test", "./..."}).
 		Stdout(ctx)
 }
@@ -321,7 +318,9 @@ agentloop doctor \
   --home /root \
   --format text
 `
-	return m.base(source).
+	// withSPA so the doctor probes the same binary CI ships — one with the Web
+	// UI embedded. Its own pnpm install below is then a cache no-op.
+	return m.withSPA(source).
 		WithExec([]string{"bash", "-c", script}).
 		Stdout(ctx)
 }
@@ -344,7 +343,6 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"shellcheck", m.Shellcheck},
 		{"svelte-check", m.SvelteCheck},
 		{"codegen-drift", m.CodegenDrift},
-		{"spa-drift", m.SPADrift},
 		{"build", m.Build},
 		{"test", m.Test},
 		{"echo-dummy-secret", m.EchoDummySecret},
