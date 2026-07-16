@@ -732,6 +732,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/known-usernames": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List usernames already registered on repos that share a forge base.
+         * @description Returns the union of `identity.usernames` and `identity.botUsernames`
+         *     across every configured repo whose `identity.repoURL` resolves to the
+         *     same forge base (host + optional port) as the caller-supplied
+         *     `repoURL`. Powers the "Add repo" username checklist: showing existing
+         *     forge users as tickboxes removes the "typo → attacker registers that
+         *     login → attacker can create issues in the new repo" hole (issue #885).
+         *
+         *     The forge base is derived from the URL's host. Repos whose configured
+         *     URL does not parse or whose host cannot be resolved are skipped.
+         *     Returns an empty list — never an error — for a forge base with no
+         *     matching repos. Returns HTTP 503 when the daemon has no
+         *     `--config-db` wired (same shape as the other `/api/v1/repos` reads).
+         */
+        get: operations["listKnownUsernames"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{name}": {
         parameters: {
             query?: never;
@@ -1064,6 +1095,36 @@ export interface components {
              *     write it via `PATCH /api/v1/repos/{name}/webhook`.
              */
             webhookSecretSet: boolean;
+        };
+        /**
+         * @description Union of `identity.usernames` and `identity.botUsernames` across every
+         *     repo sharing a forge base, returned by
+         *     `GET /api/v1/known-usernames`. Powers the "Add repo" username
+         *     checklist — the SPA renders each entry as a preselectable checkbox so
+         *     typing "alcie" instead of "alice" no longer accidentally creates a
+         *     brand-new (attacker-controllable) allowlist entry (issue #885).
+         */
+        KnownUsernamesView: {
+            /**
+             * @description The forge base derived from the query `repoURL`, e.g. `github.com`
+             *     or `gitea.example.com:8443`. Echoed back so the client can label
+             *     the checklist without re-parsing the URL.
+             */
+            forgeBase: string;
+            /**
+             * @description Sorted, de-duplicated union of `identity.usernames` from every
+             *     configured repo whose forge base matches. Empty when no matching
+             *     repo has been configured yet — the SPA then shows only the
+             *     free-form "add a username" field.
+             */
+            usernames: string[];
+            /**
+             * @description Sorted, de-duplicated union of `identity.botUsernames` from every
+             *     configured repo whose forge base matches. Kept separate from
+             *     `usernames` so the human vs bot trust boundary stays visible in
+             *     the picker.
+             */
+            botUsernames: string[];
         };
         /**
          * @description Body of `POST /api/v1/repos`. Carries the repo name, every editable
@@ -3578,6 +3639,44 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    listKnownUsernames: {
+        parameters: {
+            query: {
+                /**
+                 * @description The forge URL the operator is about to configure. Its host is
+                 *     compared against every existing repo's host to build the
+                 *     allowlist candidate set.
+                 */
+                repoURL: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Known usernames for the derived forge base. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnownUsernamesView"];
+                };
+            };
+            /** @description The supplied `repoURL` did not parse or has no host. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
             503: components["responses"]["RepoStoreUnavailable"];
         };
     };
