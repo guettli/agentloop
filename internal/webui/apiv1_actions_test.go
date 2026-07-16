@@ -204,6 +204,91 @@ func TestActionForgeClientErrorMapsTo502(t *testing.T) {
 	}
 }
 
+// TestActionsWriteThroughMirror pins the fix for issue #897: a Web UI action
+// that mutates the issue's label set must call MirrorApplyLabels with the
+// freshly-written labels so the SPA's post-action reload observes the new
+// state instead of the pre-change snapshot cached in the forgemirror. The
+// acting client's per-user PAT tracker.Client bypasses CachedClient's own
+// write-through, so this callback is the only path that updates the mirror
+// synchronously.
+func TestActionsWriteThroughMirror(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ml := mirrorFor(s)
+
+	// Transition: applies the new loop/ label alongside any kept labels.
+	ff.issue = issueWithLabels(7, "loop/plan-done", "keep-me")
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/transition", `{"to":"code"}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("transition status %d — body=%s", w.Code, w.Body.String())
+	}
+	hit, ok := ml.last()
+	if !ok {
+		t.Fatalf("transition did not write labels through to mirror")
+	}
+	if hit.loop != "demo" || hit.number != 7 {
+		t.Errorf("transition mirror hit = (%q,%d), want (demo,7)", hit.loop, hit.number)
+	}
+	if !sameSet(hit.labels, []string{"keep-me", "loop/code"}) {
+		t.Errorf("transition mirror labels = %v, want [keep-me loop/code]", hit.labels)
+	}
+
+	// Mark urgent: the mirror sees the label set including Urgent.
+	ff.issue = issueWithLabels(7, "loop/code")
+	w2 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/urgent", "")
+	if w2.Code != http.StatusNoContent {
+		t.Fatalf("urgent status %d — body=%s", w2.Code, w2.Body.String())
+	}
+	hit, ok = ml.last()
+	if !ok || !sameSet(hit.labels, []string{"loop/code", "Urgent"}) {
+		t.Errorf("urgent mirror labels = %v, want [loop/code Urgent]", hit.labels)
+	}
+
+	// Clear urgent: mirror sees the reduced label set.
+	ff.issue = issueWithLabels(7, "loop/code", "Urgent")
+	w3 := authedAPI(t, s, http.MethodDelete, "/api/v1/loops/demo/issues/7/urgent", "")
+	if w3.Code != http.StatusNoContent {
+		t.Fatalf("clear urgent status %d — body=%s", w3.Code, w3.Body.String())
+	}
+	hit, ok = ml.last()
+	if !ok || !sameSet(hit.labels, []string{"loop/code"}) {
+		t.Errorf("clear urgent mirror labels = %v, want [loop/code]", hit.labels)
+	}
+
+	// Abandon: mirror sees the label set with every loop/* stripped.
+	ff.issue = issueWithLabels(7, "loop/code", "bug")
+	w4 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/abandon", "")
+	if w4.Code != http.StatusNoContent {
+		t.Fatalf("abandon status %d — body=%s", w4.Code, w4.Body.String())
+	}
+	hit, ok = ml.last()
+	if !ok || !sameSet(hit.labels, []string{"bug"}) {
+		t.Errorf("abandon mirror labels = %v, want [bug] (loop/* stripped)", hit.labels)
+	}
+
+	if got := ml.len(); got != 4 {
+		t.Errorf("mirror apply hits = %d, want 4 (one per label-mutating action)", got)
+	}
+}
+
+// TestFailedActionDoesNotWriteMirror ensures a forge-side SetLabels failure
+// keeps the mirror untouched — otherwise a bogus write-through would leave the
+// mirror ahead of the forge on the retry path.
+func TestFailedActionDoesNotWriteMirror(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/plan-done")
+	ff.setErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/transition", `{"to":"code"}`)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502", w.Code)
+	}
+	if got := mirrorFor(s).len(); got != 0 {
+		t.Errorf("mirror apply hits = %d, want 0 when SetLabels failed", got)
+	}
+}
+
 // sameSet reports whether a and b contain the same elements regardless of order.
 func sameSet(a, b []string) bool {
 	if len(a) != len(b) {

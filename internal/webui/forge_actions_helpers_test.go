@@ -91,12 +91,54 @@ func (a *activityLog) len() int {
 var (
 	activityMu       sync.Mutex
 	activityByServer = map[*Server]*activityLog{}
+	mirrorByServer   = map[*Server]*mirrorApplyLog{}
 )
 
 func activityFor(s *Server) *activityLog {
 	activityMu.Lock()
 	defer activityMu.Unlock()
 	return activityByServer[s]
+}
+
+// mirrorApplyLog captures MirrorApplyLabels callbacks so a test can assert
+// that a Web UI action wrote the fresh label set through to the forge mirror
+// (issue #897). Ordered by call time.
+type mirrorApplyLog struct {
+	mu   sync.Mutex
+	hits []mirrorApplyHit
+}
+
+type mirrorApplyHit struct {
+	loop   string
+	number int
+	labels []string
+}
+
+func (a *mirrorApplyLog) record(loop string, number int, labels []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.hits = append(a.hits, mirrorApplyHit{loop: loop, number: number, labels: append([]string(nil), labels...)})
+}
+
+func (a *mirrorApplyLog) len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.hits)
+}
+
+func (a *mirrorApplyLog) last() (mirrorApplyHit, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.hits) == 0 {
+		return mirrorApplyHit{}, false
+	}
+	return a.hits[len(a.hits)-1], true
+}
+
+func mirrorFor(s *Server) *mirrorApplyLog {
+	activityMu.Lock()
+	defer activityMu.Unlock()
+	return mirrorByServer[s]
 }
 
 // newActionTestServer builds a Server wired for the action endpoints: a 32-byte
@@ -131,6 +173,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 	ff := &fakeForge{}
 	fv := &fakeVerifier{id: &forgeauth.Identity{Login: "alice", Scopes: []string{"repo"}}}
 	al := &activityLog{}
+	ml := &mirrorApplyLog{}
 
 	s, err := New(Config{
 		RPID:          "localhost",
@@ -144,7 +187,8 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 			ff.gotToken = token
 			return ff, nil
 		},
-		OnIssueActivity: al.record,
+		OnIssueActivity:   al.record,
+		MirrorApplyLabels: ml.record,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -153,6 +197,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 	s.SetClock(func() time.Time { return now })
 	activityMu.Lock()
 	activityByServer[s] = al
+	mirrorByServer[s] = ml
 	activityMu.Unlock()
 	return s, ff, fv
 }
