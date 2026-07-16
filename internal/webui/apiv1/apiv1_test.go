@@ -88,6 +88,8 @@ func (stubServer) GetIssueChat(http.ResponseWriter, *http.Request, string, int32
 }
 func (stubServer) PostIssueChatMessage(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) ListKnownUsernames(http.ResponseWriter, *http.Request, apiv1.ListKnownUsernamesParams) {
+}
 func (stubServer) ListRepos(http.ResponseWriter, *http.Request)       {}
 func (stubServer) CreateRepo(http.ResponseWriter, *http.Request)      {}
 func (stubServer) GetRepo(http.ResponseWriter, *http.Request, string) {}
