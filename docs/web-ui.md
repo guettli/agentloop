@@ -26,10 +26,8 @@ base64-encoded 32-byte value, e.g. from `openssl rand -base64 32`. The
 key seals each user's PAT in the store and is used to unseal it when
 the daemon acts on their behalf.
 
-Leaving `AGENTLOOP_TOKEN_ENC_KEY` unset disables per-user forge
-actions: the "Connect forge" flow returns a 400 with the message
-*"forge identities are not enabled on this server"*, and the interactive
-per-user buttons stay disabled. The read-only dashboard still works.
+`AGENTLOOP_TOKEN_ENC_KEY` is required: the daemon refuses to start when
+it is unset or not a base64-encoded 32-byte value.
 
 Rotating the key invalidates every stored PAT — users need to
 reconnect.
