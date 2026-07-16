@@ -376,6 +376,29 @@ func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []stri
 	return row.Labels, row.Body, row.Title, row.State, true
 }
 
+// applyIssueLabels write-throughs a just-issued label change into the loop's
+// forgemirror, mirroring what tracker.CachedClient.SetLabels does for the
+// loop's own writes. It is wired as webui.Config.MirrorApplyLabels so a Web UI
+// action (which uses a per-user PAT tracker.Client, not the CachedClient)
+// still updates the mirror synchronously — the SPA's post-action reload then
+// observes the new labels instead of the pre-change snapshot (issue #897).
+// The row is also marked dirty so the Reconciler re-fetches shortly, matching
+// CachedClient and catching any drift with the forge. No-op when the loop has
+// no open mirror yet or the issue is not mirrored; the hourly resync remains
+// the backstop.
+func (r *mirrorRegistry) applyIssueLabels(loop string, number int, labels []string) {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return
+	}
+	if err := m.SetIssueLabels(number, labels); err != nil {
+		slog.ErrorContext(r.ctx, "mirror apply labels failed", "component", "daemon", "loop", loop, "issue", number, "err", err)
+	}
+	if err := m.MarkDirty(forgemirror.IssueKey(number)); err != nil {
+		slog.ErrorContext(r.ctx, "mirror mark dirty after apply labels failed", "component", "daemon", "loop", loop, "issue", number, "err", err)
+	}
+}
+
 // prForIssue returns the mirrored PR row for a given PR number, for the Web
 // UI's PR-diff read path (webui.Data.PRLookup, issue #679). ok is false when
 // the loop has no open mirror yet or the PR is not mirrored. It never issues
