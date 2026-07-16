@@ -14,6 +14,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
+	storepkg "github.com/guettli/agentloop/internal/webui/store"
 )
 
 // newTestServerWithConfigDB seeds a *configdb.Store with the "demo" repo the
@@ -590,7 +591,7 @@ func TestAPIv1CreateRepoRunsOnboarder(t *testing.T) {
 	s, store := newTestServerWithConfigDB(t)
 	var calls atomic.Int32
 	var sawName string
-	s.cfg.RepoOnboarder = func(_ context.Context, repo *config.Repo) error {
+	s.cfg.RepoOnboarder = func(_ context.Context, repo *config.Repo, _ string) error {
 		calls.Add(1)
 		sawName = repo.Name
 		return nil
@@ -610,12 +611,80 @@ func TestAPIv1CreateRepoRunsOnboarder(t *testing.T) {
 	}
 }
 
+// TestAPIv1CreateRepoOnboarderReceivesUserForgeToken pins the issue #883
+// wiring: when the caller has a forge identity connected, the onboarder
+// receives the decrypted PAT so it can invite the bot as a collaborator on
+// the just-created repo. A caller with no identity connected must see the
+// onboarder called with an empty token — the invite step is a hint, never a
+// requirement.
+func TestAPIv1CreateRepoOnboarderReceivesUserForgeToken(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	key := make([]byte, storepkg.EncryptionKeyBytes)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	s.cfg.TokenEncKey = key
+	const plaintext = "ghp_from_the_user_ui"
+	enc, err := storepkg.EncryptToken(key, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptToken: %v", err)
+	}
+	if err := s.cfg.Store.PutForgeIdentity(&storepkg.ForgeIdentity{
+		Username: "alice",
+		Provider: storepkg.ForgeProviderGitHub,
+		Domain:   "github.com",
+		Login:    "guettli",
+		TokenEnc: enc,
+	}); err != nil {
+		t.Fatalf("PutForgeIdentity: %v", err)
+	}
+
+	gotTokens := make(chan string, 2)
+	s.cfg.RepoOnboarder = func(_ context.Context, _ *config.Repo, userToken string) error {
+		gotTokens <- userToken
+		return nil
+	}
+
+	// Alice is connected → the onboarder must receive her decrypted PAT.
+	w := authedAPIAs(t, s, "alice", http.MethodPost, "/api/v1/repos", createRepoBody("with-token"))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d — body=%s", w.Code, w.Body.String())
+	}
+	select {
+	case got := <-gotTokens:
+		if got != plaintext {
+			t.Errorf("onboarder saw userToken = %q, want %q", got, plaintext)
+		}
+	default:
+		t.Fatal("onboarder was not called")
+	}
+
+	// bob is signed in but has no forge identity → the onboarder must be
+	// called with an empty token.
+	id, _ := storepkg.NewUserHandle()
+	if err := s.cfg.Store.SaveUser(&storepkg.User{ID: id, Name: "bob", DisplayName: "Bob", CreatedAt: s.now()}); err != nil {
+		t.Fatal(err)
+	}
+	w = authedAPIAs(t, s, "bob", http.MethodPost, "/api/v1/repos", createRepoBody("with-anon"))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d — body=%s", w.Code, w.Body.String())
+	}
+	select {
+	case got := <-gotTokens:
+		if got != "" {
+			t.Errorf("onboarder saw userToken = %q, want empty for a user with no forge identity", got)
+		}
+	default:
+		t.Fatal("onboarder was not called for the anon case")
+	}
+}
+
 // TestAPIv1CreateRepoOnboarderRollsBack pins the "no silent partial setup"
 // clause: an onboarding failure MUST roll the just-persisted row back so a
 // retry starts clean instead of tripping over a duplicate name.
 func TestAPIv1CreateRepoOnboarderRollsBack(t *testing.T) {
 	s, store := newTestServerWithConfigDB(t)
-	s.cfg.RepoOnboarder = func(_ context.Context, _ *config.Repo) error {
+	s.cfg.RepoOnboarder = func(_ context.Context, _ *config.Repo, _ string) error {
 		return errors.New("simulated: forge token has no admin:repo_hook scope")
 	}
 	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", createRepoBody("rollback"))

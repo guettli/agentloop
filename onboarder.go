@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -29,6 +30,15 @@ import (
 // internal/loop.Runner.RunOnce). Success is idempotent so the daemon's next
 // tick may safely re-run every step.
 //
+// When the bot lacks write access AND the caller carries a forge PAT of their
+// own, the onboarder attempts to invite the bot as a collaborator using the
+// user's token and accept the invitation with the bot's token before failing
+// (issue #883). A user who is a repo owner / admin can then onboard a brand
+// new repo without a manual "add collaborator" click first; a user who is
+// not admin sees the invite step fail and falls through to the same
+// actionable "add me as a collaborator with write" error the check produced
+// before this behaviour existed.
+//
 // webhookBaseURL / webhookSecret carry the daemon-wide auto-install
 // configuration; when either is empty the webhook install step is skipped with
 // a logged reason — the row is still created and the deliveries just stay
@@ -36,7 +46,7 @@ import (
 // installWebhookOnce (mirrors.go) behaviour at boot. reg is the shared metrics
 // registry the built tracker reports into.
 func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registry) webui.RepoOnboarder {
-	return func(ctx context.Context, repo *config.Repo) error {
+	return func(ctx context.Context, repo *config.Repo, userToken string) error {
 		opts := []tracker.Option{tracker.WithLoopName(repo.Name)}
 		// tracker.WithObserver stores the argument as a forgeapi.Observer
 		// interface; passing a typed-nil *metrics.Registry would give the
@@ -50,7 +60,23 @@ func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registr
 			return fmt.Errorf("bind tracker to %s: %w", redact.URLCredentials(repo.Config.RepoURL), err)
 		}
 		if err := tr.CheckRepoWriteAccess(ctx); err != nil {
-			return err
+			if userToken == "" || !errors.Is(err, tracker.ErrNoWriteAccess) {
+				return err
+			}
+			if invErr := tr.InviteBotAsCollaborator(ctx, userToken); invErr != nil {
+				// Surface both errors: the operator sees why the invite failed
+				// (usually: their own token isn't admin on the repo) alongside
+				// the original bot-lacks-write message, so the fix path is
+				// unambiguous. errors.Join preserves errors.Is on both legs.
+				return errors.Join(err,
+					fmt.Errorf("auto-invite via the connected user token also failed: %w", invErr))
+			}
+			slog.InfoContext(ctx, "invited bot as collaborator via connected user token",
+				"component", "daemon", "repo", repo.Name,
+				"repo_url", redact.URLCredentials(repo.Config.RepoURL))
+			if err := tr.CheckRepoWriteAccess(ctx); err != nil {
+				return err
+			}
 		}
 		if err := loop.EnsureLabels(ctx, tr, repo); err != nil {
 			return fmt.Errorf("ensure labels: %w", err)

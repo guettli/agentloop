@@ -11,6 +11,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
+	"github.com/guettli/agentloop/internal/webui/store"
 )
 
 // errCodeConfigDBNotConfigured is the machine-readable code returned with an
@@ -75,7 +76,14 @@ func (h *apiHandler) CreateRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.s.cfg.RepoOnboarder != nil {
-		if err := h.s.cfg.RepoOnboarder(ctx, repo); err != nil {
+		// Hand the acting user's PAT to the onboarder so it can promote the
+		// bot to a collaborator on a repo the operator just created (issue
+		// #883). A missing forge identity, an unreadable one, or an unset
+		// AGENTLOOP_TOKEN_ENC_KEY yields the empty string — the onboarder
+		// then skips the invite step and surfaces the same "bot lacks write
+		// access" error it did before.
+		userToken := h.userForgeToken(r)
+		if err := h.s.cfg.RepoOnboarder(ctx, repo, userToken); err != nil {
 			// Roll back so a retry from the UI starts clean. DeleteRepo is
 			// idempotent; ignoring its error is fine — a stuck row would
 			// surface as a 409 on the next attempt, which the operator can
@@ -298,6 +306,30 @@ func (h *apiHandler) patchRepo(w http.ResponseWriter, r *http.Request, name stri
 		return
 	}
 	writeJSON(w, http.StatusOK, toAPIRepoConfigView(updated))
+}
+
+// userForgeToken returns the acting caller's decrypted forge PAT, or "" when
+// no identity is connected / the token cannot be decrypted / no encryption key
+// is configured. Errors are intentionally silent: this is a best-effort hint
+// for CreateRepo to use during onboarding, not a required input — the failure
+// mode is "onboarder skips the invite step" rather than "request fails".
+func (h *apiHandler) userForgeToken(r *http.Request) string {
+	if len(h.s.cfg.TokenEncKey) == 0 {
+		return ""
+	}
+	username, ok := h.authenticatedUser(r)
+	if !ok {
+		return ""
+	}
+	fi, ok, err := h.s.cfg.Store.GetForgeIdentity(username)
+	if err != nil || !ok {
+		return ""
+	}
+	token, err := store.DecryptToken(h.s.cfg.TokenEncKey, fi.TokenEnc)
+	if err != nil {
+		return ""
+	}
+	return token
 }
 
 func writeConfigDBUnavailable(w http.ResponseWriter) {
