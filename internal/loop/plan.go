@@ -114,8 +114,13 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	if err != nil {
 		return fmt.Errorf("get issue for body update: %w", err)
 	}
+	// Wrap the "## Questions" section (if any) in a collapsed <details> block
+	// pointing at the AgentLoop UI so the forge-rendered issue body does not
+	// leak a long numbered list above the plan and the reviewer sees a jump
+	// straight to the inline answer form (issue #887).
+	wrapped := wrapPlanQuestions(text, r.Repo.Name, issue.Number)
 	prev := extractManagedSection(fresh.Body, planSectionMarker(p.Name))
-	body := prependManagedSection(fresh.Body, planSectionMarker(p.Name), ensureTrailingNewline(text))
+	body := prependManagedSection(fresh.Body, planSectionMarker(p.Name), ensureTrailingNewline(wrapped))
 	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, body); err != nil {
 		return err
 	}
@@ -124,7 +129,7 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	// (no previous revision) and re-emitted plans that did not actually
 	// change (nothing to diff). Best-effort: a meta write failure must not
 	// fail the plan update itself — the body is already written.
-	if prev != "" && strings.TrimSpace(prev) != strings.TrimSpace(text) {
+	if prev != "" && strings.TrimSpace(prev) != strings.TrimSpace(wrapped) {
 		if err := r.store(issue.Number).Set(planPrevBodyKey, prev); err != nil {
 			slog.ErrorContext(ctx, "persist previous plan body failed",
 				"component", "plan", "issue", issue.Number, "key", planPrevBodyKey, "err", err)
@@ -132,7 +137,7 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	}
 	// Best-effort: a failure to post the feedback-addressed comment must not
 	// fail the plan update itself — the plan body is already written.
-	r.maybePostPlanFeedbackComment(ctx, issue.Number, text)
+	r.maybePostPlanFeedbackComment(ctx, issue.Number, wrapped)
 	return nil
 }
 
@@ -247,6 +252,101 @@ func writeQuotedFeedback(sb *strings.Builder, c pendingFeedbackComment) {
 		}
 		fmt.Fprintf(sb, "> …(truncated, see %s)\n", ref)
 	}
+}
+
+// wrapPlanQuestions rewrites a plan text so its "## Questions" section (the
+// numbered list of open questions the planning agent may emit — see
+// internal/config/defaults/plan.md) is collapsed inside an HTML <details>
+// block whose <summary> deep-links to the AgentLoop UI's inline answer form.
+// Answering via forge comments is inconvenient; the UI has a per-question
+// input right at the top of the page.
+//
+// Returns text unchanged when no "## Questions" heading is present, and is a
+// no-op if the section has already been wrapped (the agent's next revision
+// will still produce a plain heading, so this stays idempotent across
+// re-emits).
+//
+// The block boundaries mirror the extractor in frontend/src/lib/questions.ts:
+// the heading is exactly "## Questions", and the next H1 or H2 (or end of
+// text) terminates the block.
+func wrapPlanQuestions(text, loopName string, number int) string {
+	const heading = "## Questions"
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimRight(line, " \t") == heading {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return text
+	}
+	// A previous run may already have wrapped the block; leave it alone so
+	// the UI-link stays put and the block does not accumulate wrappers.
+	// Walk backwards past the <summary>...</summary> line(s) and any blanks
+	// looking for the <details> opener that would signal an existing wrap.
+	for i := start - 1; i >= 0; i-- {
+		l := strings.ToLower(strings.TrimSpace(lines[i]))
+		if l == "" || strings.HasPrefix(l, "<summary") || strings.HasPrefix(l, "</summary") {
+			continue
+		}
+		if strings.HasPrefix(l, "<details") {
+			return text
+		}
+		break
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		l := lines[i]
+		if len(l) >= 2 && l[0] == '#' && (l[1] == ' ' || (l[1] == '#' && len(l) >= 3 && l[2] == ' ')) {
+			end = i
+			break
+		}
+	}
+	link := fmt.Sprintf("%s/issues/%s/%d#questions", uiLinkBaseURL, loopName, number)
+	summary := fmt.Sprintf(
+		"🤔 The planning agent has open questions — <a href=%q>answer them in the AgentLoop UI</a> (or expand to read them here)",
+		link,
+	)
+	var b strings.Builder
+	for i := range start {
+		b.WriteString(lines[i])
+		b.WriteByte('\n')
+	}
+	b.WriteString("<details>\n")
+	b.WriteString("<summary>")
+	b.WriteString(summary)
+	b.WriteString("</summary>\n\n")
+	// Trim trailing blank lines inside the block so the closing </details>
+	// sits flush with the last question — GitHub still renders the numbered
+	// list correctly with the blank line above and below it.
+	blockEnd := end
+	for blockEnd > start+1 && strings.TrimSpace(lines[blockEnd-1]) == "" {
+		blockEnd--
+	}
+	for i := start; i < blockEnd; i++ {
+		b.WriteString(lines[i])
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n</details>\n")
+	if end < len(lines) {
+		// Preserve the blank line that separated the section from the next
+		// heading (if any) by emitting a blank line then the remainder.
+		b.WriteByte('\n')
+		for i := end; i < len(lines); i++ {
+			b.WriteString(lines[i])
+			if i < len(lines)-1 {
+				b.WriteByte('\n')
+			}
+		}
+	} else {
+		// Drop the trailing newline we just added — the caller may append
+		// one via ensureTrailingNewline and we do not want to double it.
+		out := b.String()
+		return strings.TrimRight(out, "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ensureTrailingNewline guarantees the managed-block content ends with one

@@ -211,7 +211,15 @@ type Config struct {
 // RepoOnboarder abstracts the daemon-side "new repo" onboarding sequence: install
 // the forge webhook, ensure the loop/* labels exist, and verify the bot has
 // write access. See Config.RepoOnboarder.
-type RepoOnboarder func(ctx context.Context, repo *config.Repo) error
+//
+// userToken is the acting caller's forge PAT (already decrypted from
+// store.ForgeIdentity) or "" when the caller has no forge identity connected.
+// When set, the onboarder may use it to invite the bot as a collaborator on a
+// repo the operator just added — the common footgun where the bot has never
+// been granted push access to a freshly-created repo (issue #883). An empty
+// token disables the invite step: the onboarder still runs, and a lacking
+// bot-write-access surfaces the same actionable error it did before.
+type RepoOnboarder func(ctx context.Context, repo *config.Repo, userToken string) error
 
 // RepoOffboarder abstracts the daemon-side "remove repo" cleanup: uninstall the
 // forge webhook. See Config.RepoOffboarder.

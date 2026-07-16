@@ -38,6 +38,11 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
 
+  // Track the last value we auto-derived from the URL so we can keep updating
+  // the name field as the operator finishes typing the URL, but leave it alone
+  // once they have customised it.
+  let lastAutoName = "";
+
   // knownFetchToken guards against a slow request landing after the URL has
   // changed again — we only apply results tagged with the latest token.
   let knownFetchToken = 0;
@@ -54,6 +59,37 @@
       return u.host.toLowerCase();
     } catch {
       return "";
+    }
+  }
+
+  // nameFromURL derives a repo name from a forge URL by taking the final path
+  // segment (e.g. "https://github.com/guettli/check-conditions" →
+  // "check-conditions"). Falls back to string parsing when the input is not a
+  // valid absolute URL yet, so partial input like "github.com/foo/bar" still
+  // works while the operator is typing.
+  function nameFromURL(raw: string): string {
+    const s = raw.trim();
+    if (s === "") return "";
+    let path = s;
+    try {
+      path = new URL(s).pathname;
+    } catch {
+      // Not a full URL — treat the input as a path-ish string.
+    }
+    const segments = path.split("/").filter((p) => p !== "");
+    if (segments.length === 0) return "";
+    let last = segments[segments.length - 1];
+    if (last.endsWith(".git")) last = last.slice(0, -".git".length);
+    return last;
+  }
+
+  function onRepoURLInput() {
+    const derived = nameFromURL(repoURL);
+    // Auto-fill only when the operator has not customised the name — either
+    // it is still empty or it still matches the value we last derived.
+    if (name === "" || name === lastAutoName) {
+      name = derived;
+      lastAutoName = derived;
     }
   }
 
@@ -215,12 +251,12 @@
     </p>
 
     <label class="field">
-      <span>Name <span class="muted">(primary key; unique)</span></span>
-      <input bind:value={name} placeholder="my-repo" autocomplete="off" required />
+      <span>Repo URL</span>
+      <input bind:value={repoURL} oninput={onRepoURLInput} placeholder="https://github.com/owner/repo" />
     </label>
     <label class="field">
-      <span>Repo URL</span>
-      <input bind:value={repoURL} placeholder="https://github.com/owner/repo" />
+      <span>Name <span class="muted">(primary key; unique — auto-filled from the URL, edit to override)</span></span>
+      <input bind:value={name} placeholder="my-repo" autocomplete="off" required />
     </label>
 
     <fieldset class="field" style="border:1px solid var(--border, #ddd); padding:0.5rem 0.75rem; border-radius:4px">
