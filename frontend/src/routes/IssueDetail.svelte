@@ -83,6 +83,25 @@
     };
   });
 
+  // A visitor landing here from the forge-side "answer them in the AgentLoop
+  // UI" link (see wrapPlanQuestions in internal/loop/plan.go) arrives with
+  // `#questions` in the URL, but the Answer-questions card only mounts after
+  // the async issue fetch resolves — by then the browser has long since
+  // stopped trying to jump to the anchor. Nudge it once the card appears so
+  // the fragment actually lands on the form. Guarded so a later re-plan does
+  // not re-scroll after the visitor has already moved past the card.
+  let scrolledToQuestions = false;
+  $effect(() => {
+    if (!showQuestions || scrolledToQuestions) return;
+    if (location.hash !== "#questions") return;
+    scrolledToQuestions = true;
+    requestAnimationFrame(() => {
+      document
+        .getElementById("questions")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
   function flash(msg: string) {
     toast = msg;
     clearTimeout(toastTimer);
@@ -247,7 +266,7 @@
   </div>
 
   {#if showQuestions}
-    <div class="card" style="margin-top:1rem">
+    <div id="questions" class="card" style="margin-top:1rem">
       <h3>Answer questions</h3>
       <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
     </div>
