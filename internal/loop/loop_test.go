@@ -92,6 +92,17 @@ type fakeTracker struct {
 	// FindPRByBranchPrefix call should return; nil means "no PR yet".
 	prsByPrefix map[string]*tracker.PR
 
+	// mergedPRsByPrefix maps a branch prefix to the merged PR the next
+	// FindMergedPRByBranchPrefix call should return; nil means "no merged
+	// PR yet". Used by the safety-net tests (issue #893) to model a code PR
+	// that merged out-of-band and whose head branch is gone.
+	mergedPRsByPrefix map[string]*tracker.PR
+
+	// findMergedPRCalls counts FindMergedPRByBranchPrefix invocations so
+	// tests can assert the safety-net lookup only fires when the open-PR
+	// sweep already returned nil.
+	findMergedPRCalls int
+
 	// ciStatus maps a head SHA to the CI conclusion GetCIStatus should
 	// return. A missing entry is treated as pending.
 	ciStatus map[string]string
@@ -284,6 +295,7 @@ func newFake() *fakeTracker {
 		failComment:            map[int]bool{},
 		updateBodyErr:          map[int]error{},
 		prsByPrefix:            map[string]*tracker.PR{},
+		mergedPRsByPrefix:      map[string]*tracker.PR{},
 		ciStatus:               map[string]string{},
 		prComments:             map[int][]forges.Comment{},
 		prDetails:              map[int]*tracker.PRDetail{},
@@ -418,6 +430,11 @@ func (f *fakeTracker) FindPRByBranchPrefix(_ context.Context, prefix string) (*t
 		return nil, err
 	}
 	return f.prsByPrefix[prefix], nil
+}
+
+func (f *fakeTracker) FindMergedPRByBranchPrefix(_ context.Context, prefix string) (*tracker.PR, error) {
+	f.findMergedPRCalls++
+	return f.mergedPRsByPrefix[prefix], nil
 }
 
 func (f *fakeTracker) ListPRComments(_ context.Context, prNumber int) ([]forges.Comment, error) {

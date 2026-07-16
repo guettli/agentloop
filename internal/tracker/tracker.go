@@ -184,6 +184,16 @@ type Tracker interface {
 	// where only the issue-N- part is known to the caller.
 	FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
 
+	// FindMergedPRByBranchPrefix returns the most recent merged PR whose
+	// head branch started with prefix. HeadSHA is left empty — the head
+	// branch is often gone after merge (delete-branch-on-merge is common)
+	// and callers of this method (pollAutoMerge safety net, issue #893) do
+	// not need it. Returns (nil, nil) when no merged PR matches. Used as a
+	// safety net when an issue is still open but its code PR merged
+	// out-of-band and the forge's "Closes #N" auto-close did not fire
+	// (cross-repo linkage, Forgejo/Gitea, edited PR body, ...).
+	FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error)
+
 	// GetCIStatus returns the combined CI conclusion for the head commit sha
 	// on branch: CIStatusSuccess, CIStatusFailure or CIStatusPending. It folds
 	// together GitHub Actions (and equivalent) workflow runs — which the legacy
@@ -707,6 +717,35 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HeadSHA: sha,
+			HTMLURL: pr.HTMLURL,
+		}, nil
+	}
+	return nil, nil
+}
+
+// FindMergedPRByBranchPrefix walks merged PRs (most-recently-updated first)
+// and returns the first one whose head branch starts with prefix. The head
+// branch is often gone after merge, so HeadSHA is left empty and no branch
+// lookup is issued — the safety-net caller (pollAutoMerge, issue #893) only
+// needs the PR number and HTML URL to close the stranded issue and leave a
+// linking comment.
+func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+	prs, err := c.forge.PullRequests().List(ctx, c.owner, c.repo, forges.ListPROpts{
+		State: "merged",
+		Sort:  "updated",
+		Order: "desc",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list merged PRs: %w", err)
+	}
+	for _, pr := range prs {
+		if !strings.HasPrefix(pr.Head, prefix) {
+			continue
+		}
+		return &PR{
+			Number:  pr.Number,
+			Head:    pr.Head,
+			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
 		}, nil
 	}
