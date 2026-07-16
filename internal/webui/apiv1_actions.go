@@ -144,10 +144,12 @@ func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loo
 	if !ok {
 		return
 	}
-	if err := fc.client.SetLabels(r.Context(), int(number), withLoopLabel(issue, target)); err != nil {
+	newLabels := withLoopLabel(issue, target)
+	if err := fc.client.SetLabels(r.Context(), int(number), newLabels); err != nil {
 		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
 		return
 	}
+	h.applyMirrorLabels(loopName, int(number), newLabels)
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
@@ -182,6 +184,7 @@ func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopNa
 		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
 		return
 	}
+	h.applyMirrorLabels(loopName, int(number), labels)
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
@@ -223,10 +226,12 @@ func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopNa
 	if !ok {
 		return
 	}
-	if err := fc.client.SetLabels(r.Context(), int(number), withLoopLabel(issue, "")); err != nil {
+	newLabels := withLoopLabel(issue, "")
+	if err := fc.client.SetLabels(r.Context(), int(number), newLabels); err != nil {
 		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
 		return
 	}
+	h.applyMirrorLabels(loopName, int(number), newLabels)
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
@@ -259,6 +264,18 @@ func (h *apiHandler) markIdentityUsed(fi *store.ForgeIdentity) {
 func (h *apiHandler) notifyActivity(loop string, number int) {
 	if h.s.cfg.OnIssueActivity != nil {
 		h.s.cfg.OnIssueActivity(loop, number)
+	}
+}
+
+// applyMirrorLabels write-throughs a just-issued label change to the forge
+// mirror so the acting client's immediate reload observes the new state,
+// rather than reading pre-change labels until the periodic resync catches up
+// (issue #897). The per-user PAT forge client bypasses tracker.CachedClient's
+// own write-through, so this is where the mirror learns about the change.
+// No-op when no callback is wired (e.g. `agentloop serve`).
+func (h *apiHandler) applyMirrorLabels(loop string, number int, labels []string) {
+	if h.s.cfg.MirrorApplyLabels != nil {
+		h.s.cfg.MirrorApplyLabels(loop, number, labels)
 	}
 }
 

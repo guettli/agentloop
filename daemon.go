@@ -251,6 +251,7 @@ func newDaemonCmd() *cobra.Command {
 				OnIssueOpened:        ackOpened,
 				OnWebhookDirty:       markDirty,
 				OnWebhookHint:        webhookHint,
+				MirrorApplyLabels:    mirrors.applyIssueLabels,
 				DefaultWebhookSecret: webhookSecret,
 				Metrics:              reg,
 				RateLimits:           rateLimits,

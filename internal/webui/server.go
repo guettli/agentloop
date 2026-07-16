@@ -72,6 +72,17 @@ type Config struct {
 	// actions still take effect on the next periodic tick. Must not block.
 	OnIssueActivity func(loopName string, issue int)
 
+	// MirrorApplyLabels, if set, is invoked with the freshly-written label set
+	// after a Web UI action calls SetLabels on the forge (transition, urgent
+	// toggle, abandon). The daemon writes it through to the loop's forgemirror
+	// so the next read observes the change immediately, rather than waiting for
+	// the hourly resync or a webhook delivery to update the mirror. Without
+	// this, the SPA's post-action reload still reads the pre-change labels
+	// (issue #897): the acting user's per-PAT forge client bypasses
+	// tracker.CachedClient's own write-through. nil skips the write-through,
+	// leaving the mirror to catch up on its usual cadence. Must not block.
+	MirrorApplyLabels func(loopName string, number int, labels []string)
+
 	// OnIssueOpened, if set, is invoked when a verified webhook reports a
 	// freshly-created issue (issues/opened on GitHub/Gitea, issue/open on
 	// GitLab). The daemon records the issue number so the next tick's
