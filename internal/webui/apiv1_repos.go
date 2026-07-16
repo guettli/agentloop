@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/guettli/agentloop/internal/config"
@@ -37,6 +40,94 @@ func (h *apiHandler) ListRepos(w http.ResponseWriter, r *http.Request) {
 		out = append(out, toAPIRepoConfigView(repo))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ListKnownUsernames returns the union of `identity.usernames` +
+// `identity.botUsernames` across every configured repo that shares the same
+// forge base (host) as the caller-supplied `repoURL`. Powers the Add-repo
+// username checklist: a preselectable set of forge users the operator has
+// already vetted, so a typo in the free-form field does not silently mint an
+// attacker-controllable allowlist entry (issue #885).
+func (h *apiHandler) ListKnownUsernames(w http.ResponseWriter, r *http.Request, params apiv1.ListKnownUsernamesParams) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	base, err := forgeBaseFromURL(params.RepoURL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	repos, err := h.s.cfg.ConfigDB.LoadAll(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	humans, bots := collectKnownUsernames(repos, base)
+	writeJSON(w, http.StatusOK, apiv1.KnownUsernamesView{
+		ForgeBase:    base,
+		Usernames:    humans,
+		BotUsernames: bots,
+	})
+}
+
+// forgeBaseFromURL extracts the host (+ optional port) from a forge URL and
+// lower-cases it so hosts differing only in case group together. Refuses
+// inputs without a host — a bare path like "owner/repo" cannot be matched
+// against another repo's forge base without guessing the scheme.
+func forgeBaseFromURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("repoURL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("repoURL %q: %w", raw, err)
+	}
+	host := u.Host
+	if host == "" {
+		return "", fmt.Errorf("repoURL %q has no host", raw)
+	}
+	return strings.ToLower(host), nil
+}
+
+// collectKnownUsernames walks every repo and, for those whose repoURL resolves
+// to the same forge base, folds `Usernames` and `BotUsernames` into two sorted
+// de-duplicated slices. Repos whose repoURL fails to parse or does not name a
+// host are quietly skipped — a bad row must not break the picker for the
+// good ones.
+func collectKnownUsernames(repos []*config.Repo, base string) (humans, bots []string) {
+	humanSet := map[string]struct{}{}
+	botSet := map[string]struct{}{}
+	for _, r := range repos {
+		if r == nil || r.Config == nil {
+			continue
+		}
+		rb, err := forgeBaseFromURL(r.Config.RepoURL)
+		if err != nil || rb != base {
+			continue
+		}
+		for _, name := range r.Config.Usernames {
+			if name = strings.TrimSpace(name); name != "" {
+				humanSet[name] = struct{}{}
+			}
+		}
+		for _, name := range r.Config.BotUsernames {
+			if name = strings.TrimSpace(name); name != "" {
+				botSet[name] = struct{}{}
+			}
+		}
+	}
+	return sortedKeys(humanSet), sortedKeys(botSet)
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // CreateRepo persists a new repo row from the body and, if the server has a

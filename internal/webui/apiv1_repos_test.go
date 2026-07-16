@@ -695,6 +695,162 @@ func TestAPIv1DeleteRepoRunsOffboarder(t *testing.T) {
 	}
 }
 
+// TestAPIv1ListKnownUsernames seeds two repos on the same forge base (plus a
+// third on a different one) and asserts the endpoint returns the sorted,
+// de-duplicated union of their `usernames` and `botUsernames`. The Add-repo
+// picker is the caller — a preselectable checklist that removes the "typo →
+// attacker owns that login" hole called out by issue #885.
+func TestAPIv1ListKnownUsernames(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	// Second repo on the same forge base as the seeded "demo" row so the
+	// union has something to aggregate. Deliberately overlaps "alice" so the
+	// endpoint's de-duplication is exercised.
+	repo := &config.Repo{
+		Name: "sibling",
+		Dir:  "/tmp/sibling",
+		Config: &config.Config{
+			RepoURL:          "https://example.com/z/w",
+			Usernames:        []string{"alice", "charlie"},
+			BotUsernames:     []string{"gitea-actions", "renovate[bot]"},
+			BotUsername:      "agentloop-bot",
+			HeadBranch:       config.DefaultHeadBranch,
+			RateLimitWindow:  config.DefaultRateLimitWindow,
+			RateLimitMax:     config.DefaultRateLimitMax,
+			DefaultPrompts:   true,
+			IdleAlertWindow:  config.DefaultIdleAlertWindow,
+			StuckAlertWindow: config.DefaultStuckAlertWindow,
+			WebhookSecret:    "0123456789abcdef0",
+		},
+		Prompts: []*config.Prompt{demoPlanPrompt()},
+		Builtin: map[string]bool{},
+	}
+	if err := store.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("seed sibling: %v", err)
+	}
+	// Third repo on a different host — must be excluded from the union.
+	other := &config.Repo{
+		Name: "elsewhere",
+		Dir:  "/tmp/elsewhere",
+		Config: &config.Config{
+			RepoURL:          "https://gitea.example.org/team/proj",
+			Usernames:        []string{"dave"},
+			BotUsernames:     []string{"dave-bot"},
+			BotUsername:      "agentloop-bot",
+			HeadBranch:       config.DefaultHeadBranch,
+			RateLimitWindow:  config.DefaultRateLimitWindow,
+			RateLimitMax:     config.DefaultRateLimitMax,
+			DefaultPrompts:   true,
+			IdleAlertWindow:  config.DefaultIdleAlertWindow,
+			StuckAlertWindow: config.DefaultStuckAlertWindow,
+			WebhookSecret:    "0123456789abcdef0",
+		},
+		Prompts: []*config.Prompt{demoPlanPrompt()},
+		Builtin: map[string]bool{},
+	}
+	if err := store.UpsertRepo(context.Background(), other); err != nil {
+		t.Fatalf("seed elsewhere: %v", err)
+	}
+
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/known-usernames?repoURL=https%3A%2F%2Fexample.com%2Fnew%2Frepo", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.KnownUsernamesView
+	decode(t, w, &got)
+	if got.ForgeBase != "example.com" {
+		t.Errorf("ForgeBase = %q, want %q", got.ForgeBase, "example.com")
+	}
+	// alice comes from both demo and sibling → de-duplicated; charlie only
+	// from sibling; dave excluded because it is on a different host.
+	wantHumans := []string{"alice", "charlie"}
+	if !equalStrings(got.Usernames, wantHumans) {
+		t.Errorf("Usernames = %v, want %v", got.Usernames, wantHumans)
+	}
+	wantBots := []string{"gitea-actions", "renovate[bot]"}
+	if !equalStrings(got.BotUsernames, wantBots) {
+		t.Errorf("BotUsernames = %v, want %v", got.BotUsernames, wantBots)
+	}
+}
+
+// TestAPIv1ListKnownUsernamesEmptyForNewForge pins the empty-result branch:
+// hitting a forge base with no configured repos returns an empty list rather
+// than a 404, so the picker can render "no known users yet" without special-
+// casing the status code.
+func TestAPIv1ListKnownUsernamesEmptyForNewForge(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/known-usernames?repoURL=https%3A%2F%2Fbrand-new.example%2Fx%2Fy", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.KnownUsernamesView
+	decode(t, w, &got)
+	if got.ForgeBase != "brand-new.example" {
+		t.Errorf("ForgeBase = %q", got.ForgeBase)
+	}
+	if len(got.Usernames) != 0 || len(got.BotUsernames) != 0 {
+		t.Errorf("expected empty lists, got Usernames=%v BotUsernames=%v",
+			got.Usernames, got.BotUsernames)
+	}
+}
+
+// TestAPIv1ListKnownUsernamesBadURL pins the 400 for a repoURL without a host —
+// the SPA already refuses to fetch in that case, but the server must reject
+// hand-crafted requests loudly.
+func TestAPIv1ListKnownUsernamesBadURL(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/known-usernames?repoURL=not-a-url", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIv1ListKnownUsernamesConfigDBUnavailable pins the daemon-not-configured
+// branch: same 503 + code as every other /repos endpoint so the SPA hides
+// the picker instead of surfacing a broken button.
+func TestAPIv1ListKnownUsernamesConfigDBUnavailable(t *testing.T) {
+	s, _ := newTestServer(t)
+	w := authedAPI(t, s, http.MethodGet,
+		"/api/v1/known-usernames?repoURL=https%3A%2F%2Fexample.com%2Fx%2Fy", "")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != errCodeConfigDBNotConfigured {
+		t.Errorf("Error.Code = %v, want %q", e.Code, errCodeConfigDBNotConfigured)
+	}
+}
+
+// TestAPIv1ListKnownUsernamesUnauthenticated is the missing-cookie/token
+// sibling of the other /repos unauthenticated tests.
+func TestAPIv1ListKnownUsernamesUnauthenticated(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/v1/known-usernames?repoURL=https%3A%2F%2Fexample.com%2Fx%2Fy", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// equalStrings compares two string slices element-wise. Kept local to the
+// repos test file so the helper stays adjacent to its only consumers.
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // TestAPIv1DeleteRepoOffboarderErrorNonFatal pins the log-and-continue clause:
 // a webhook-cleanup failure MUST NOT fail the delete, or the operator ends
 // up unable to decommission a repo whose forge token has already been

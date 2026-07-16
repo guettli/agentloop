@@ -58,6 +58,7 @@ export type RepoAlertsUpdate = Schemas["RepoAlertsUpdate"];
 export type RepoInfraUpdate = Schemas["RepoInfraUpdate"];
 export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
 export type RepoCreate = Schemas["RepoCreate"];
+export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
 export type PromptUpdate = Schemas["PromptUpdate"];
 
@@ -246,6 +247,14 @@ export const api = {
     ),
 
   listRepos: () => request<RepoConfigView[]>("GET", "/api/v1/repos"),
+  // listKnownUsernames returns the union of usernames + botUsernames
+  // configured on every repo sharing repoURL's forge base — the checklist
+  // seed for AddRepo (issue #885).
+  listKnownUsernames: (repoURL: string) =>
+    request<KnownUsernamesView>(
+      "GET",
+      `/api/v1/known-usernames?repoURL=${encodeURIComponent(repoURL)}`,
+    ),
   createRepo: (body: RepoCreate) =>
     request<RepoConfigView>("POST", "/api/v1/repos", body),
   getRepo: (name: string) =>
