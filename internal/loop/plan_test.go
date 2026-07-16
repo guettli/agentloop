@@ -43,6 +43,86 @@ func TestRecordCodePR(t *testing.T) {
 	}
 }
 
+// TestWrapPlanQuestions covers the "## Questions" -> <details> transform
+// applied by publishPlanPR so the numbered question list is collapsed by
+// default in the forge-rendered issue body and the summary deep-links to
+// the AgentLoop UI's inline answer form (issue #887).
+func TestWrapPlanQuestions(t *testing.T) {
+	t.Run("no questions returns text unchanged", func(t *testing.T) {
+		in := "## Plan\n\n- do a thing\n"
+		if got := wrapPlanQuestions(in, "r", 7); got != in {
+			t.Errorf("plan without questions must be returned as-is; got:\n%s", got)
+		}
+	})
+
+	t.Run("wraps questions and links to UI", func(t *testing.T) {
+		in := "## Questions\n\n1. First?\n2. Second?\n\n## Plan\n\n- step\n"
+		got := wrapPlanQuestions(in, "r", 42)
+		for _, want := range []string{
+			"<details>",
+			`<summary>🤔 The planning agent has open questions — <a href="` + uiLinkBaseURL + `/issues/r/42#questions">answer them in the AgentLoop UI</a> (or expand to read them here)</summary>`,
+			"## Questions",
+			"1. First?",
+			"2. Second?",
+			"</details>",
+			"## Plan",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("wrapped plan missing %q; got:\n%s", want, got)
+			}
+		}
+		// The <details> block must sit before the plan heading so the
+		// collapsed questions do not push the plan below the fold.
+		if idx := strings.Index(got, "</details>"); idx < 0 || strings.Index(got, "## Plan") < idx {
+			t.Errorf("</details> must precede ## Plan; got:\n%s", got)
+		}
+		// The heading must live inside the <details> block, not before it.
+		if strings.Index(got, "## Questions") < strings.Index(got, "<details>") {
+			t.Errorf("## Questions must sit inside the <details> wrapper; got:\n%s", got)
+		}
+	})
+
+	t.Run("wraps questions when they are the last section", func(t *testing.T) {
+		in := "## Plan\n\n- step\n\n## Questions\n\n1. Only question?\n"
+		got := wrapPlanQuestions(in, "r", 3)
+		if !strings.Contains(got, "<details>") || !strings.Contains(got, "1. Only question?") || !strings.Contains(got, "</details>") {
+			t.Errorf("trailing-questions block should still be wrapped; got:\n%s", got)
+		}
+		// Nothing may sit after </details> when the section runs to the end.
+		trimmed := strings.TrimRight(got, "\n")
+		if !strings.HasSuffix(trimmed, "</details>") {
+			t.Errorf("trailing-questions wrap should end with </details>; got trailing:\n%q", trimmed[max(0, len(trimmed)-40):])
+		}
+	})
+
+	t.Run("already-wrapped questions are left alone (idempotent)", func(t *testing.T) {
+		in := "<details>\n<summary>keep me</summary>\n\n## Questions\n\n1. Q?\n\n</details>\n\n## Plan\n"
+		if got := wrapPlanQuestions(in, "r", 1); got != in {
+			t.Errorf("pre-wrapped questions must not be double-wrapped; got:\n%s", got)
+		}
+	})
+
+	t.Run("empty text returns empty", func(t *testing.T) {
+		if got := wrapPlanQuestions("", "r", 1); got != "" {
+			t.Errorf("empty text must round-trip empty; got %q", got)
+		}
+	})
+
+	t.Run("preserves blank lines around the numbered list", func(t *testing.T) {
+		// GitHub only renders markdown inside <details> when a blank line
+		// separates the block from the surrounding HTML tags — verify the
+		// wrapper keeps that blank line above and below the list.
+		in := "## Questions\n\n1. First?\n\n## Plan\n"
+		got := wrapPlanQuestions(in, "r", 1)
+		if !strings.Contains(got, "</summary>\n\n## Questions") {
+			t.Errorf("blank line missing between </summary> and heading; got:\n%s", got)
+		}
+		if !strings.Contains(got, "1. First?\n\n</details>") {
+			t.Errorf("blank line missing between last item and </details>; got:\n%s", got)
+		}
+	})
+}
+
 // TestExtractManagedSection covers the marker round-trip used to snapshot
 // the current plan-block before a feedback resume: prependManagedSection
 // writes a section, extractManagedSection reads it back out — with leading
@@ -246,6 +326,38 @@ func TestPublishPlanPRLeavesBodyWhenTextEmpty(t *testing.T) {
 	// will still announce that feedback once it produces a real plan.
 	if _, ok, _ := st.Get(pendingPlanFeedbackKey); !ok {
 		t.Errorf("pendingPlanFeedbackKey should be retained when text was empty")
+	}
+}
+
+// TestPublishPlanPRWrapsQuestions: a plan with a "## Questions" section is
+// written into the managed block wrapped in a <details> block that
+// deep-links to the AgentLoop UI, so the forge-rendered issue body
+// collapses the questions and offers the inline answer form (issue #887).
+func TestPublishPlanPRWrapsQuestions(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	p := planPrompt()
+	p.UpdateIssueBody = true
+	planText := "## Questions\n\n1. What now?\n\n## Plan\n\n- do X\n"
+	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], planText); err != nil {
+		t.Fatalf("publishPlanPR: %v", err)
+	}
+	body := f.issues[1].Body
+	for _, want := range []string{
+		"<!-- agentloop:plan -->",
+		"<details>",
+		"<summary>🤔",
+		uiLinkBaseURL + "/issues/r/1#questions",
+		"## Questions",
+		"1. What now?",
+		"</details>",
+		"## Plan",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("issue body missing %q; got:\n%s", want, body)
+		}
 	}
 }
 

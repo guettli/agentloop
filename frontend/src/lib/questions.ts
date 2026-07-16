@@ -22,6 +22,12 @@ const headingRe = /^##\s+Questions\s*$/;
 // Any level-1 or level-2 heading terminates the block.
 const nextHeadingRe = /^#{1,2}\s/;
 const numberedRe = /^\s*(\d+)\.\s+(.*)$/;
+// Recognise the <details>/<summary> wrapper the loop applies to the
+// "## Questions" section in the forge-rendered body (see wrapPlanQuestions
+// in internal/loop/plan.go) so we can strip the whole block — otherwise the
+// orphaned tags would show up as escaped text in the issue-body card.
+const detailsOpenRe = /^\s*<details(\s|>|$)/i;
+const summaryLineRe = /^\s*<\/?summary(\s|>|$)/i;
 
 export function extractQuestions(body: string): ExtractedQuestions {
   if (!body) return { questions: [], bodyWithoutQuestions: body };
@@ -61,9 +67,24 @@ export function extractQuestions(body: string): ExtractedQuestions {
 
   if (questions.length === 0) return { questions: [], bodyWithoutQuestions: body };
 
-  // Strip the whole block (heading + list) and collapse any resulting run of
-  // blank lines so the body reads cleanly.
-  const before = lines.slice(0, start);
+  // If the heading is wrapped in a <details>/<summary> block (the loop does
+  // this on the forge side — see wrapPlanQuestions in
+  // internal/loop/plan.go), extend the strip range backwards so the opener
+  // and its summary line do not survive as orphan tags. The closing
+  // </details> already sits inside [start, end) — the next H1/H2 heading
+  // that terminates the block sits below it — so no forward extension is
+  // needed.
+  let stripStart = start;
+  for (let i = start - 1; i >= 0; i--) {
+    const t = lines[i].trim();
+    if (t === "" || summaryLineRe.test(lines[i])) continue;
+    if (detailsOpenRe.test(lines[i])) stripStart = i;
+    break;
+  }
+
+  // Strip the whole block (wrapper + heading + list) and collapse any
+  // resulting run of blank lines so the body reads cleanly.
+  const before = lines.slice(0, stripStart);
   const after = lines.slice(end);
   const stripped = [...before, ...after].join("\n").replace(/\n{3,}/g, "\n\n");
   return { questions, bodyWithoutQuestions: stripped.trim() };
