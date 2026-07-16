@@ -86,7 +86,7 @@ func TestNewRepoOnboarderSurfacesTrackerBuildFailure(t *testing.T) {
 		Name:   "demo",
 		Config: &config.Config{RepoURL: "not-a-url"},
 	}
-	err := onboarder(context.Background(), repo)
+	err := onboarder(context.Background(), repo, "")
 	if err == nil {
 		t.Fatal("expected an error from a repo whose URL cannot be parsed")
 	}
