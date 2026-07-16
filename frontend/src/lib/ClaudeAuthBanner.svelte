@@ -4,10 +4,25 @@
   // which every agent run fails with authentication_failed. Links to the
   // self-service reconnect page so the operator can re-auth without shelling
   // into the pod. Hides itself once a reconnect refreshes the token.
-  import { links } from "./router";
+  import { links, route } from "./router";
   import { claudeAuthState, needsReconnect } from "./claudeAuth.svelte";
 
   const show = $derived(needsReconnect(claudeAuthState.status));
+  // Snapshot the page the user is currently on so the reconnect page can send
+  // them back after a successful re-auth (issue #891). Reading `$route`
+  // establishes reactivity — the banner spans the whole SPA and the link
+  // needs to track wherever the user has navigated to. `/reconnect` and `/`
+  // are skipped so the return trip is never redundant.
+  const currentPath = $derived(
+    $route && location.pathname + location.search + location.hash,
+  );
+  const reconnectHref = $derived(
+    !currentPath ||
+      currentPath === "/" ||
+      currentPath.startsWith("/reconnect")
+      ? links.reconnect()
+      : links.reconnect(currentPath),
+  );
   const expired = $derived(claudeAuthState.status?.expired ?? false);
   const connected = $derived(claudeAuthState.status?.connected ?? false);
   // A token that is present and unexpired but still rejected by the API with a
@@ -48,7 +63,7 @@
     {:else}
       — agent runs cannot reach the Claude API until you reconnect.
     {/if}
-    <a class="reconnect-link" href={links.reconnect()}>Reconnect Claude →</a>
+    <a class="reconnect-link" href={reconnectHref}>Reconnect Claude →</a>
   </div>
 {/if}
 

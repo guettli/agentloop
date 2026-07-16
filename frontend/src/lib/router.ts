@@ -95,7 +95,12 @@ export function navigate(to: string) {
 export const links = {
   dashboard: () => "/",
   forgeAPI: () => "/forge-api",
-  reconnect: () => "/reconnect",
+  // returnTo is a same-origin path (e.g. `/loops/foo`) the reconnect page
+  // navigates to on success. Passed as a query parameter so a bookmark to
+  // `/reconnect` still works without one — see Reconnect.svelte for the
+  // validation that rejects off-origin redirects.
+  reconnect: (returnTo?: string) =>
+    returnTo ? `/reconnect?return=${encodeURIComponent(returnTo)}` : "/reconnect",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   loopHealth: (loop: string) => `/loops/${encodeURIComponent(loop)}/health`,

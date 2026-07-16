@@ -17,7 +17,8 @@
 
   // redirectDelayMs keeps the "Reconnected." confirmation on screen just long
   // enough for the user to register that the flow succeeded before the SPA
-  // pushes them back to the dashboard (where the banner is already gone).
+  // pushes them back to where they came from (where the banner is already
+  // gone).
   const redirectDelayMs = 1500;
 
   let phase = $state<Phase>("idle");
@@ -29,6 +30,23 @@
 
   const status = $derived(claudeAuthState.status);
 
+  // `?return=/loops/foo` sends the user back to the page they clicked the
+  // banner from (issue #891) instead of dumping them on the dashboard. Only
+  // same-origin absolute paths are honoured — anything else (missing, an
+  // off-site URL, a protocol-relative `//evil.example`) falls back to the
+  // dashboard so a doctored link cannot bounce the user off the app.
+  const returnTo = safeReturnPath(
+    new URLSearchParams(location.search).get("return"),
+  );
+  const returnLabel = returnTo ? "previous page" : "dashboard";
+
+  function safeReturnPath(raw: string | null): string | null {
+    if (!raw) return null;
+    if (!raw.startsWith("/")) return null;
+    if (raw.startsWith("//") || raw.startsWith("/\\")) return null;
+    return raw;
+  }
+
   onMount(() => {
     refreshClaudeAuth();
   });
@@ -37,12 +55,12 @@
     if (redirectTimer !== undefined) clearTimeout(redirectTimer);
   });
 
-  function goToDashboard() {
+  function goBack() {
     if (redirectTimer !== undefined) {
       clearTimeout(redirectTimer);
       redirectTimer = undefined;
     }
-    navigate(links.dashboard());
+    navigate(returnTo ?? links.dashboard());
   }
 
   function fmtExpiry(s: ClaudeAuthStatus | null): string {
@@ -74,10 +92,12 @@
       code = "";
       await refreshClaudeAuth();
       phase = "done";
-      // Auto-redirect to the dashboard once the token is refreshed — the user
-      // came here from the "Reconnect Claude" banner, and the banner is gone
-      // now, so there is nothing further to do on this page.
-      redirectTimer = setTimeout(goToDashboard, redirectDelayMs);
+      // Auto-redirect once the token is refreshed — the user came here from
+      // the "Reconnect Claude" banner, and the banner is gone now, so there
+      // is nothing further to do on this page. When a `return` query param
+      // was passed the SPA sends them back to the page they were on; without
+      // one it falls back to the dashboard.
+      redirectTimer = setTimeout(goBack, redirectDelayMs);
     } catch (e) {
       error = e instanceof ApiError ? e.message : String(e);
       phase = "code";
@@ -167,9 +187,11 @@
       <strong>Reconnected.</strong>
       {#if result?.account}Signed in as {result.account}.{/if}
       Token valid until {fmtExpiry(result)}. New agent runs will authenticate.
-      Returning to the dashboard…
+      Returning to the {returnLabel}…
     </div>
-    <button class="primary" onclick={goToDashboard}>Go to dashboard</button>
+    <button class="primary" onclick={goBack}>
+      {returnTo ? "Go back" : "Go to dashboard"}
+    </button>
   {/if}
 </div>
 
