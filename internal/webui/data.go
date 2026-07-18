@@ -1352,13 +1352,10 @@ func (d *Data) ciGatesFor(loopName string) map[string]string {
 }
 
 // applyFilter returns a new slice containing the issues that pass every
-// predicate in filter, preserving the loop-view ordering. A zero IssueFilter
-// returns the input slice unchanged so the common no-filter path stays
-// allocation-free.
+// predicate in filter, preserving the loop-view ordering. Even the zero
+// filter still drops closed issues (issue #895) — the loop-view is the
+// "who's waiting" list — so there is no allocation-free fast path.
 func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string, now time.Time) []IssueView {
-	if filter.isZero() {
-		return all
-	}
 	out := make([]IssueView, 0, len(all))
 	for _, iv := range all {
 		if filter.matches(iv, ciGates[iv.Prompt], now) {
@@ -1366,13 +1363,6 @@ func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string,
 		}
 	}
 	return out
-}
-
-// isZero reports whether no predicate is set — used as a fast path in
-// applyFilter so the common "no filter" call does not allocate a new slice.
-func (f IssueFilter) isZero() bool {
-	return f.Query == "" && len(f.Waits) == 0 && len(f.Labels) == 0 &&
-		f.HasPR == nil && f.AgeMin == 0 && f.AgeMax == 0
 }
 
 // issues is the shared read path. It materialises every IssueView for the

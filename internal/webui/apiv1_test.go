@@ -505,6 +505,58 @@ func TestAPIv1ListLoopIssuesFilterRejectsBadWait(t *testing.T) {
 	}
 }
 
+// TestAPIv1ListLoopIssuesExcludesClosed pins issue #895: the default list
+// omits closed issues, and passing ?wait=closed brings them back. Without
+// this, a closed issue with a recent run (like #254 in sharedinbox) would
+// sit at the top of the loop view and mislabel itself as "waiting for human".
+func TestAPIv1ListLoopIssuesExcludesClosed(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// Issue 1 is open, issue 2 is closed. Issue 2 has the newer run so it
+	// would otherwise sort to the top of the default list.
+	writeAPITestIssue(t, dataDir, "demo", 1, "plan", base)
+	writeAPITestIssue(t, dataDir, "demo", 2, "plan", base.Add(time.Hour))
+	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+		state := "open"
+		if n == 2 {
+			state = "closed"
+		}
+		return nil, "", "", state, true
+	}
+
+	// Default: closed issue is excluded even though it is the newest.
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var page apiv1.IssuesPage
+	decode(t, w, &page)
+	if page.TotalIssues != 1 || len(page.Issues) != 1 || page.Issues[0].Number != 1 {
+		t.Errorf("default page=%+v, want just issue 1", page.Issues)
+	}
+
+	// Opt-in via wait=closed: returns only the closed issue.
+	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues?wait=closed", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	decode(t, w, &page)
+	if page.TotalIssues != 1 || len(page.Issues) != 1 || page.Issues[0].Number != 2 {
+		t.Errorf("wait=closed page=%+v, want just issue 2", page.Issues)
+	}
+
+	// Union: wait=human&wait=closed returns both.
+	w = authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues?wait=human&wait=closed", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	decode(t, w, &page)
+	if page.TotalIssues != 2 {
+		t.Errorf("wait=human&wait=closed TotalIssues=%d, want 2", page.TotalIssues)
+	}
+}
+
 // TestAPIv1ListLoopIssuesFilterPaginatesAfterFilter pins the ordering of
 // filter-then-paginate: when both are set the page indices apply to the
 // filtered result, not the unbounded loop, so totalIssues reports the

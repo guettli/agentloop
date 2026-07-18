@@ -37,7 +37,16 @@
   // refresh restores the same view. Mutations are pushed back into the URL via
   // `history.replaceState` so the back button does not get spammed with one
   // entry per keystroke. See issue #541.
-  type WaitState = "running" | "stale" | "ci" | "human" | "agent" | "failed";
+  type WaitState =
+    | "running"
+    | "stale"
+    | "ci"
+    | "human"
+    | "agent"
+    | "failed"
+    | "closed";
+  // Closed issues are hidden by default (issue #895); toggling the "closed"
+  // chip opts them back into the list.
   const WAIT_STATES: { value: WaitState; label: string }[] = [
     { value: "running", label: "running" },
     { value: "ci", label: "waiting for CI" },
@@ -45,6 +54,7 @@
     { value: "agent", label: "waiting for agent" },
     { value: "failed", label: "failed" },
     { value: "stale", label: "stale lock" },
+    { value: "closed", label: "closed" },
   ];
   const AGE_OPTIONS = [
     { value: "", label: "any age" },
