@@ -192,6 +192,14 @@ type IssueView struct {
 	CodePRNumber int
 	CodePRURL    string
 
+	// CodePRCIStatus is the most recent CI verdict recorded for the code PR
+	// by the CI-gate / auto-merge polls: "success", "failure", "pending" —
+	// or empty when no verdict has been observed yet (no code PR, or the
+	// polls have not run since the PR was opened). Surfaced next to the
+	// code-PR link in the SPA so a reviewer can see at a glance whether CI
+	// is running, green or failed (issue #920).
+	CodePRCIStatus string
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -703,6 +711,25 @@ func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
 	m := make(map[string]string, len(prompts))
 	for _, p := range prompts {
 		m[p.Name] = p.CIGateLabel
+	}
+	return m
+}
+
+// agentLabelsFor returns the union of every prompt's InputLabel and
+// InProcessLabel — the labels whose presence on an issue means the loop
+// owes the next move. Consumed by ClassifyWait to keep a stale successful
+// Result on disk from mis-classifying a re-triggered stage as "waiting for
+// human" (issue #910). Empty label strings are skipped so an unconfigured
+// prompt does not spuriously match every label.
+func agentLabelsFor(prompts []*config.Prompt) map[string]bool {
+	m := make(map[string]bool, 2*len(prompts))
+	for _, p := range prompts {
+		if p.InputLabel != "" {
+			m[p.InputLabel] = true
+		}
+		if p.InProcessLabel != "" {
+			m[p.InProcessLabel] = true
+		}
 	}
 	return m
 }
@@ -1380,7 +1407,7 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, f
 	if limit > MaxIssuePageSize {
 		limit = MaxIssuePageSize
 	}
-	matched := applyFilter(all, filter, d.ciGatesFor(loopName), now)
+	matched := applyFilter(all, filter, d.ciGatesFor(loopName), d.agentLabelsForLoop(loopName), now)
 	total := len(matched)
 	if offset >= total {
 		return nil, total, nil
@@ -1404,14 +1431,26 @@ func (d *Data) ciGatesFor(loopName string) map[string]string {
 	return ciGateByPrompt(l.Prompts)
 }
 
+// agentLabelsForLoop returns the InputLabel ∪ InProcessLabel set for one
+// loop. Returns nil when the loop fails to load — safe fallback because the
+// classifier treats an unknown label as "not agent-owned", which preserves
+// the pre-#910 behaviour.
+func (d *Data) agentLabelsForLoop(loopName string) map[string]bool {
+	l, err := d.FindRepo(loopName)
+	if err != nil {
+		return nil
+	}
+	return agentLabelsFor(l.Prompts)
+}
+
 // applyFilter returns a new slice containing the issues that pass every
 // predicate in filter, preserving the loop-view ordering. Even the zero
 // filter still drops closed issues (issue #895) — the loop-view is the
 // "who's waiting" list — so there is no allocation-free fast path.
-func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string, now time.Time) []IssueView {
+func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string, agentLabels map[string]bool, now time.Time) []IssueView {
 	out := make([]IssueView, 0, len(all))
 	for _, iv := range all {
-		if filter.matches(iv, ciGates[iv.Prompt], now) {
+		if filter.matches(iv, ciGates[iv.Prompt], agentLabels, now) {
 			out = append(out, iv)
 		}
 	}
@@ -1523,6 +1562,7 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 			continue
 		}
 		ciGates := d.ciGatesFor(lv.Name)
+		agentLabels := d.agentLabelsForLoop(lv.Name)
 		for _, iv := range issues {
 			if !iv.HasLatestRun {
 				continue
@@ -1534,7 +1574,7 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 				Prompt:         iv.Prompt,
 				IssueURL:       iv.IssueURL,
 				LatestRunStart: iv.LatestRunStart,
-				WaitState:      ClassifyWait(iv, ciGates[iv.Prompt]),
+				WaitState:      ClassifyWait(iv, ciGates[iv.Prompt], agentLabels),
 				Stub:           iv.Stub,
 				BlockedReason:  iv.BlockedReason,
 				BlockedDetail:  iv.BlockedDetail,
@@ -1964,6 +2004,9 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// package; see internal/loop/locks.go for the authoritative names.
 	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
+	if s, ok, err := store.Get("code-pr-ci-status"); err == nil && ok {
+		v.CodePRCIStatus = strings.TrimSpace(s)
+	}
 	// Read the per-issue "why is nothing happening" record written by the
 	// loop. Surfaced in the UI as a status badge so a rate-limited issue is
 	// distinguishable from idle. A read error is treated as "no block"; the

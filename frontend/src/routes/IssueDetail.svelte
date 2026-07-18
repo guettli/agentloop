@@ -247,10 +247,21 @@
     </div>
   </div>
 
-  <div class="row" style="gap:1rem;flex-wrap:wrap;margin:0.5rem 0 1rem">
+  <div class="row" style="gap:1rem;flex-wrap:wrap;margin:0.5rem 0 1rem;align-items:center">
     <a href={iv.issueURL} target="_blank" rel="noreferrer">Issue ↗</a>
     {#if iv.planPRURL}<a href={iv.planPRURL} target="_blank" rel="noreferrer">Plan PR #{iv.planPRNumber} ↗</a>{/if}
-    {#if iv.codePRURL}<a href={iv.codePRURL} target="_blank" rel="noreferrer">Code PR #{iv.codePRNumber} ↗</a>{/if}
+    {#if iv.codePRURL}
+      <span class="row" style="gap:0.4rem;align-items:center">
+        <a href={iv.codePRURL} target="_blank" rel="noreferrer">Code PR #{iv.codePRNumber} ↗</a>
+        {#if iv.codePRCIStatus === "success"}
+          <span class="badge green" title="Last CI run on the code PR passed">CI green</span>
+        {:else if iv.codePRCIStatus === "failure"}
+          <span class="badge red" title="Last CI run on the code PR failed">CI failed</span>
+        {:else if iv.codePRCIStatus === "pending"}
+          <span class="badge amber" title="CI is running on the code PR">CI running</span>
+        {/if}
+      </span>
+    {/if}
     <a href={links.planDiff(loop, number)}>Plan diff</a>
     {#if iv.codePRNumber || iv.planPRNumber}
       <a href={links.prDiff(loop, number)}>PR diff</a>

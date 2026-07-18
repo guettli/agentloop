@@ -12,10 +12,18 @@ import (
 // frontend renders off this same vocabulary so the chip on a row and the
 // filter chip that selects it must always agree.
 func TestClassifyWait(t *testing.T) {
+	// planAgentLabels stands in for the union of InputLabel + InProcessLabel
+	// across the loop's prompts — the map ClassifyWait consults to decide
+	// whether the loop still owes the next move.
+	planAgentLabels := map[string]bool{
+		"loop/plan":            true,
+		"loop/plan-in-process": true,
+	}
 	cases := []struct {
 		name        string
 		iv          IssueView
 		ciGateLabel string
+		agentLabels map[string]bool
 		want        WaitState
 	}{
 		{
@@ -75,10 +83,60 @@ func TestClassifyWait(t *testing.T) {
 			iv:   IssueView{Closed: true, Result: &agent.Result{ErrorMessage: "boom"}},
 			want: WaitStateClosed,
 		},
+		{
+			// Regression pin for issue #910: the loop set the InProcessLabel
+			// again after a prior successful run (manual restart, feedback
+			// resume, or the InProcessLabel/lock-file race), so the stale
+			// success on disk must not read as "waiting for human".
+			name:        "in-process label with successful prior run classifies as agent",
+			iv:          IssueView{Labels: []string{"loop/plan-in-process"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateAgent,
+		},
+		{
+			// The user (or scheduler) put InputLabel back on to re-trigger the
+			// stage after a successful earlier run.
+			name:        "input label after successful prior run classifies as agent",
+			iv:          IssueView{Labels: []string{"loop/plan"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateAgent,
+		},
+		{
+			// Only Input/InProcess trip the override — OutputLabel means the
+			// run really is done and the human owes the review.
+			name:        "output label with successful prior run stays human",
+			iv:          IssueView{Labels: []string{"loop/plan-done"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateHuman,
+		},
+		{
+			// Pins the plan-done vs plan-questions split introduced in
+			// commit 16e6b35: QuestionsLabel is still human-owed.
+			name:        "questions label stays human",
+			iv:          IssueView{Labels: []string{"loop/plan-questions"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateHuman,
+		},
+		{
+			// The live lock check runs before the label loop, so an agent
+			// mid-run is still WaitStateRunning even though the label matches.
+			name:        "live lock still dominates the in-process label",
+			iv:          IssueView{HasLock: true, LockLive: true, Labels: []string{"loop/plan-in-process"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateRunning,
+		},
+		{
+			// Closed is terminal and dominates every other signal — a stray
+			// in-process label on a merged ticket must not resurrect it.
+			name:        "closed still dominates the in-process label",
+			iv:          IssueView{Closed: true, Labels: []string{"loop/plan-in-process"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateClosed,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := ClassifyWait(c.iv, c.ciGateLabel); got != c.want {
+			if got := ClassifyWait(c.iv, c.ciGateLabel, c.agentLabels); got != c.want {
 				t.Errorf("ClassifyWait = %q, want %q", got, c.want)
 			}
 		})
@@ -147,7 +205,7 @@ func TestIssueFilterMatches(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := c.filter.matches(iv, "", now); got != c.want {
+			if got := c.filter.matches(iv, "", nil, now); got != c.want {
 				t.Errorf("matches = %v, want %v", got, c.want)
 			}
 		})
@@ -160,10 +218,10 @@ func TestIssueFilterMatches(t *testing.T) {
 func TestIssueFilterMatchesAgeRequiresRun(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	iv := IssueView{Number: 99}
-	if (IssueFilter{AgeMin: time.Hour}).matches(iv, "", now) {
+	if (IssueFilter{AgeMin: time.Hour}).matches(iv, "", nil, now) {
 		t.Errorf("AgeMin matched an issue with no recorded run")
 	}
-	if (IssueFilter{AgeMax: time.Hour}).matches(iv, "", now) {
+	if (IssueFilter{AgeMax: time.Hour}).matches(iv, "", nil, now) {
 		t.Errorf("AgeMax matched an issue with no recorded run")
 	}
 }
@@ -180,11 +238,37 @@ func TestIssueFilterWaitUsesCIGateLabel(t *testing.T) {
 		Result:     &agent.Result{Success: true},
 	}
 	f := IssueFilter{Waits: []WaitState{WaitStateCI}}
-	if !f.matches(iv, "loop/code-ci-pending", now) {
+	if !f.matches(iv, "loop/code-ci-pending", nil, now) {
 		t.Errorf("ci-bucket filter did not match a parked-on-CI issue")
 	}
-	if f.matches(iv, "", now) {
+	if f.matches(iv, "", nil, now) {
 		t.Errorf("ci-bucket filter matched without a gate label — should bucket as human")
+	}
+}
+
+// TestIssueFilterWaitUsesAgentLabels pins issue #910: an issue carrying an
+// InputLabel or InProcessLabel alongside a stale successful Result must be
+// classified as WaitStateAgent (the loop still owes the next move), not as
+// WaitStateHuman. Without the label-aware branch the ?wait=agent chip would
+// silently drop these rows and ?wait=human would over-report.
+func TestIssueFilterWaitUsesAgentLabels(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	iv := IssueView{
+		Prompt:         "plan",
+		Labels:         []string{"loop/plan-in-process"},
+		HasLatestRun:   true,
+		LatestRunStart: now.Add(-2 * time.Hour),
+		Result:         &agent.Result{Success: true},
+	}
+	agentLabels := map[string]bool{
+		"loop/plan":            true,
+		"loop/plan-in-process": true,
+	}
+	if !(IssueFilter{Waits: []WaitState{WaitStateAgent}}).matches(iv, "", agentLabels, now) {
+		t.Errorf("wait=agent dropped an in-process-labelled issue — loop still owes the next move")
+	}
+	if (IssueFilter{Waits: []WaitState{WaitStateHuman}}).matches(iv, "", agentLabels, now) {
+		t.Errorf("wait=human matched an in-process-labelled issue — the stale successful Result must not read as human-owed")
 	}
 }
 
@@ -210,27 +294,27 @@ func TestIssueFilterHidesClosedByDefault(t *testing.T) {
 		LatestRunStart: now.Add(-2 * time.Hour),
 		Result:         &agent.Result{Success: true},
 	}
-	if (IssueFilter{}).matches(closedIV, "", now) {
+	if (IssueFilter{}).matches(closedIV, "", nil, now) {
 		t.Errorf("zero filter matched a closed issue — closed must be opt-in (issue #895)")
 	}
-	if !(IssueFilter{}).matches(openIV, "", now) {
+	if !(IssueFilter{}).matches(openIV, "", nil, now) {
 		t.Errorf("zero filter dropped an open issue — only closed should be excluded")
 	}
 	// Non-closed filter (any other wait bucket) also drops closed issues.
-	if (IssueFilter{Waits: []WaitState{WaitStateHuman}}).matches(closedIV, "", now) {
+	if (IssueFilter{Waits: []WaitState{WaitStateHuman}}).matches(closedIV, "", nil, now) {
 		t.Errorf("wait=human matched a closed issue — the exclusion applies before the wait check")
 	}
 	// Explicit opt-in: passing WaitStateClosed lets closed issues through.
-	if !(IssueFilter{Waits: []WaitState{WaitStateClosed}}).matches(closedIV, "", now) {
+	if !(IssueFilter{Waits: []WaitState{WaitStateClosed}}).matches(closedIV, "", nil, now) {
 		t.Errorf("wait=closed dropped a closed issue — opt-in must work")
 	}
 	// Mixed opt-in: wait=[human,closed] returns both the open (human) issue
 	// and closed issues (the union), not neither.
 	f := IssueFilter{Waits: []WaitState{WaitStateHuman, WaitStateClosed}}
-	if !f.matches(closedIV, "", now) {
+	if !f.matches(closedIV, "", nil, now) {
 		t.Errorf("wait=[human,closed] dropped the closed issue")
 	}
-	if !f.matches(openIV, "", now) {
+	if !f.matches(openIV, "", nil, now) {
 		t.Errorf("wait=[human,closed] dropped the open (human) issue")
 	}
 }

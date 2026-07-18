@@ -62,7 +62,13 @@ func ParseWaitState(s string) (WaitState, bool) {
 // ClassifyWait buckets one IssueView into a single WaitState. ciGateLabel is
 // the prompt's CIGateLabel (empty if the prompt does not gate on CI) — needed
 // to tell a "done" run apart from a "parked waiting on PR CI" one, same rule
-// the dashboard summary classifier already uses.
+// the dashboard summary classifier already uses. agentLabels is the union of
+// every prompt's InputLabel and InProcessLabel; when the issue currently
+// carries any of them the loop owes the next move and the row must not read
+// as "waiting for human" even if the last run succeeded (issue #910 — a
+// re-triggered stage, feedback-driven resume, or the race window between
+// setting InProcessLabel and writing the lock file leaves a stale successful
+// Result on disk beside a live agent-owned label).
 //
 // A closed issue always classifies as WaitStateClosed regardless of the live
 // signals (lock, session, run outcome) — the live wait vocabulary reads as
@@ -71,11 +77,11 @@ func ParseWaitState(s string) (WaitState, bool) {
 // pins the same terminal chip on the issue body.
 //
 // The rest of the precedence mirrors classify() in data.go: a live lock
-// dominates everything, then a stale lock, then run outcomes. The frontend's
-// badge helper (frontend/src/lib/issueStatus.ts) renders off the same buckets
-// so the chip on a row and the filter chip selecting that row are always
-// consistent.
-func ClassifyWait(iv IssueView, ciGateLabel string) WaitState {
+// dominates everything, then a stale lock, then agent-owned labels, then run
+// outcomes. The frontend's badge helper (frontend/src/lib/issueStatus.ts)
+// renders off the same buckets so the chip on a row and the filter chip
+// selecting that row are always consistent.
+func ClassifyWait(iv IssueView, ciGateLabel string, agentLabels map[string]bool) WaitState {
 	if iv.Closed {
 		return WaitStateClosed
 	}
@@ -84,6 +90,16 @@ func ClassifyWait(iv IssueView, ciGateLabel string) WaitState {
 	}
 	if iv.HasLock && !iv.LockLive {
 		return WaitStateStale
+	}
+	// Agent-owned label (InputLabel or InProcessLabel) on the issue means the
+	// loop owes the next move — override any stale successful Result that
+	// would otherwise pull the row into WaitStateHuman. When the forge mirror
+	// is not wired iv.Labels is nil and this loop is a no-op, preserving the
+	// pre-#910 behaviour.
+	for _, l := range iv.Labels {
+		if agentLabels[l] {
+			return WaitStateAgent
+		}
 	}
 	if iv.Result == nil {
 		return WaitStateAgent
@@ -131,15 +147,16 @@ type IssueFilter struct {
 }
 
 // matches reports whether iv passes every set predicate. ciGateLabel is the
-// prompt's CIGateLabel for iv, needed to wait-classify in the same way the
+// prompt's CIGateLabel for iv and agentLabels is the loop's InputLabel ∪
+// InProcessLabel set — both needed to wait-classify in the same way the
 // loop-view chip does.
 //
 // Closed issues are excluded unless the caller opts them in by including
 // WaitStateClosed in Waits (issue #895) — the loop view is the "who is
 // waiting" list and a closed issue by definition has no waiter, so leaving
 // them in silently pollutes the top of the list.
-func (f IssueFilter) matches(iv IssueView, ciGateLabel string, now time.Time) bool {
-	want := ClassifyWait(iv, ciGateLabel)
+func (f IssueFilter) matches(iv IssueView, ciGateLabel string, agentLabels map[string]bool, now time.Time) bool {
+	want := ClassifyWait(iv, ciGateLabel, agentLabels)
 	if want == WaitStateClosed && !containsWait(f.Waits, WaitStateClosed) {
 		return false
 	}

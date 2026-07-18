@@ -199,6 +199,15 @@ const codePRNumberKey = "code-pr-number"
 // saved alongside codePRNumberKey for the same reason.
 const codePRURLKey = "code-pr-url"
 
+// codePRCIStatusKey is the per-issue meta key holding the last CI verdict
+// observed for the recorded code PR ("success", "failure" or "pending" — the
+// same tri-state tracker.GetCIStatus returns). Written by the CI-gate and
+// auto-merge polls each time they resolve the head SHA's status so the Web
+// UI can render a "CI running / green / failed" chip next to the code PR
+// link without a live forge round-trip (issue #920). Intentionally NOT reset
+// by cleanup so the last-known verdict survives the OutputLabel transition.
+const codePRCIStatusKey = "code-pr-ci-status"
+
 // stackParentKey is the per-issue meta key recording the parent issue this
 // issue's code PR is stacked on (issue #293). Set by startOne when the
 // dependency resolver finds exactly one direct dep with an open PR, used by
