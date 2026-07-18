@@ -14,6 +14,7 @@ import (
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeusage"
+	"github.com/guettli/agentloop/internal/installhist"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/ratelimits"
@@ -63,6 +64,7 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			recordInstallHistory(resolvedData)
 
 			originList := splitOrigins(origins)
 			if len(originList) == 0 {
@@ -373,6 +375,27 @@ func newDaemonCmd() *cobra.Command {
 // operator inspecting the daemon log can tell which build is deployed.
 func logStartupBuildInfo() {
 	slog.Info("starting", "component", "daemon", "build", buildinfo.Get().String())
+}
+
+// recordInstallHistory appends a row to <dataDir>/install-history.json when
+// the running commit is new. keel restarts the container on every image
+// digest change (see KUBERNETES.md), and the Web UI's /changelog page reads
+// this file to answer "which commit was live at which date". Called at
+// startup for daemon and scheduler modes.
+//
+// Errors are logged but never fatal — a broken install-history file must not
+// keep the daemon from serving traffic. The empty-commit path (VCS info
+// stripped at build) is treated as a no-op.
+func recordInstallHistory(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	host, _ := os.Hostname()
+	info := buildinfo.Get()
+	path := filepath.Join(dataDir, installhist.Filename)
+	if _, err := installhist.Record(path, info.Commit, info.Version, host, time.Now()); err != nil {
+		slog.Warn("install history record failed", "component", "daemon", "path", path, "err", err)
+	}
 }
 
 // openOTelStore returns the ClickHouse-backed store, wrapped so it serves both

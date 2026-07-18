@@ -185,6 +185,7 @@ func (m *Agentloop) Shellcheck(ctx context.Context, source *dagger.Directory) (s
 			"shellcheck",
 			"./run",
 			"scripts/deadcode.sh",
+			"scripts/dump-changelog.sh",
 			"scripts/setup_dagger_remote.sh",
 			"contrib/devcontainer-feature/src/agentloop/install.sh",
 		}).
