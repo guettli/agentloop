@@ -52,7 +52,7 @@ bare process did not:
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
 | `repo-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
 | `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
-| The config DB (`/data/config.db`) | The v2 SQLite store on the same PVC that holds every repo's `config.yaml`, prompts and `acpx-config`. Populate it once with `agentloop config import <dir>`; subsequent edits go through the Web UI. See "Delivering the repo config" below. |
+| The config DB (`/data/config.db`) | The SQLite store on the same PVC that holds every repo's config, prompts and `acpx-config`. Populate it through the Web UI's **Add repo** flow; the file-based `repo/*/config.yaml` layout was removed in issue #839. See "Delivering the repo config" below. |
 | `Deployment` | `agentloop daemon` (1 replica) or `agentloop scheduler` (2+ replicas with leader election). |
 
 ## Building the image
@@ -162,28 +162,19 @@ PVC to `ReadWriteOnce` (see "The deployment model").
 
 ### Delivering the repo config
 
-Since issue #687 the daemon reads its repo set from a SQLite config DB at
-`--config-db=/data/config.db` (on the same `repo-data` PVC). The v1 file
-loader and the `git-sync` sidecar are gone — every code path reads through
-the DB.
+The daemon reads its repo set from a SQLite config DB at
+`--config-db=/data/config.db` (on the same `repo-data` PVC). It is the
+sole source of truth: the file-based `repo/*/config.yaml` layout, its
+`agentloop init` / `agentloop config import` / `agentloop config export`
+CLI companions and the earlier `git-sync` sidecar were all removed in
+issue #839.
 
-Populate the DB once, then edit through the Web UI:
-
-```bash
-# 1. Copy the repo/ tree onto the PVC (via any Pod that mounts it).
-kubectl -n agentloop cp ./repo <leader-pod>:/tmp/repo
-
-# 2. Import it into the DB. Idempotent: re-running against the same tree
-#    replaces each repo's rows in place.
-kubectl -n agentloop exec <leader-pod> -- \
-  agentloop config import /tmp/repo --config-db /data/config.db
-```
-
-Ongoing edits happen through the Web UI's `/repos` page or the
-`/api/v1/repos` endpoints. To back the DB up to a git-tracked tree, run
-`agentloop config export <dir>` — it reconstitutes the old `repo/*/`
-layout (config.yaml, acpx-config, prompts/*.md) so you can commit the
-snapshot alongside your deployment repo.
+Provision every repo through the Web UI's `/repos` page (or the
+`/api/v1/repos` endpoints); a fresh DB starts empty, and each **Add
+repo** submission writes rows in place. To back the DB up, snapshot
+the SQLite file directly (for example with `sqlite3
+/data/config.db .dump > backup.sql` inside the leader Pod), or attach
+a scheduled backup Job to the same PVC.
 
 ### `HOME` and persistence
 
@@ -463,8 +454,8 @@ clone/fetch/push flips to SSH.
    ```
 
 4. Rewrite `https://<host>/` to `git@<host>:` globally so every clone agentloop
-   makes routes through SSH regardless of the `repoURL` field in
-   `config.yaml`. Do it once per Pod (e.g. an initContainer that appends to
+   makes routes through SSH regardless of the repo's stored `repoURL`. Do it
+   once per Pod (e.g. an initContainer that appends to
    `$HOME/.gitconfig`, or bake the rewrite into a custom worker image):
 
    ```sh
@@ -482,10 +473,11 @@ uncomment it and drop the credential-helper section to switch a fleet over.
 
 The default worker image (`ghcr.io/guettli/agentloop:latest`) is public, so a
 plain `kubectl apply` works without registry credentials. A per-repo worker
-image — set via `workerImage:` in `repo/<name>/config.yaml` or by replacing
-`containers[0].image` in the `agentloop-job-template` ConfigMap — is often
-private, in which case the kubelet returns `ImagePullBackOff` until a matching
-pull secret is reachable from the worker Pod.
+image — set via the repo's `workerImage` field in the Web UI's **Add repo**
+form, or by replacing `containers[0].image` in the `agentloop-job-template`
+ConfigMap — is often private, in which case the kubelet returns
+`ImagePullBackOff` until a matching pull secret is reachable from the worker
+Pod.
 
 Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
 or the registry's equivalent read-only role:
@@ -715,10 +707,10 @@ to confuse:
 
 1. **`AGENTLOOP_WEBHOOK_SECRET`** (daemon env, from the `agentloop-secrets`
    Secret) — the **daemon-wide** secret. This is the one that normally matters.
-2. **`webhook_secret`** on a single repo (config DB `repo` column, or
-   `webhookSecret` / `webhookSecretEnv` in a `repo/*/config.yaml` before import)
-   — an **optional per-repo override**. It is empty for almost every repo, and
-   empty means "use the daemon-wide secret", **not** "webhooks off".
+2. **`webhook_secret`** on a single repo (`webhookSecret` field on the
+   repo's row in the config DB, editable via the Web UI's **Add repo**
+   form) — an **optional per-repo override**. It is empty for almost every
+   repo, and empty means "use the daemon-wide secret", **not** "webhooks off".
 
 On startup the daemon resolves, per repo:
 

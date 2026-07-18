@@ -22,9 +22,7 @@
   block and a markdown body. The front-matter declares the three labels
   (`InputLabel`, `InProcessLabel`, `OutputLabel`), concurrency, timeout,
   restart / CI-fix budgets and any routes. Prompts are edited via the
-  Web UI or authored as `repo/REPO/prompts/*.md` files and loaded with
-  `agentloop config import`; built-in `plan` / `code` prompts ship with
-  the service.
+  Web UI; built-in `plan` / `code` prompts ship with the service.
 - **Repo** — one repository's config + runtime state: one row-set in the
   config DB (`config.db`) plus its matching `repo-data/REPO/` runtime
   state. Each repo is ticked concurrently.
@@ -33,28 +31,24 @@
 
 The daemon and scheduler read all repo configuration from a single
 SQLite database at `--config-db` (default
-`$XDG_CONFIG_HOME/agentloop/config.db`). This is the sole runtime
-source of truth — the v1 file loader was removed (issue #687).
+`$XDG_CONFIG_HOME/agentloop/config.db`). This is the sole source of
+truth — the file-based `repo/*/config.yaml` layout was removed in
+issue #839.
 
-There are two ways to populate it:
+Provision every repo through the embedded Web UI's **Add repo** flow
+(issue #700), which writes directly into the DB. The earlier
+`agentloop init` / `agentloop config import` / `agentloop config
+export` commands are hard-fail stubs that print a pointer to the Web
+UI when run.
 
-- **Web UI** — the embedded dashboard's "add repo" flow (issue #700)
-  writes directly into the DB.
-- **Import from a `repo/` tree** — `agentloop init` scaffolds an
-  on-disk layout, and `agentloop config import repo/` loads every
-  `repo/*/` directory into the DB. `agentloop config export repo/`
-  reverses it for backup or `git`-tracked config.
+If the daemon finds a leftover `repo/` tree next to `--config-db` it
+refuses to start with an explanatory error — delete or move the
+directory aside so the stale files cannot drift from what the DB
+thinks is live.
 
 ## Directory layout
 
-Runtime state and the (optional) import-format layout are kept apart:
-
 ```
-repo/                                  # import/export format — commit to your deployment repo
-  REPO-NAME/
-    config.yaml                        # repoURL, usernames, headBranch, …
-    prompts/                           # optional — override built-in plan/code
-      some-name.md
 config.db                              # config DB — the daemon's source of truth
                                        # (default: $XDG_CONFIG_HOME/agentloop/config.db)
 repo-data/                             # runtime state — not tracked
@@ -67,21 +61,6 @@ repo-data/                             # runtime state — not tracked
         run-XXXX/                      # one directory per agent run
 ```
 
-The `repo/` tree above is only touched by `agentloop init`,
-`agentloop config import` and `agentloop config export`; the daemon
-never reads it. `repo-data/` defaults to
+`repo-data/` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`; override with
 `--repo-data`.
-
-## Config schema
-
-The `repo/REPO/config.yaml` import format has a JSON Schema at
-[`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json).
-Editors with [yaml-language-server][yls] get inline completion and
-validation via this header (added automatically by `agentloop init`):
-
-```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/guettli/agentloop/main/api/config.schema.json
-```
-
-[yls]: https://github.com/redhat-developer/yaml-language-server

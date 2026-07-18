@@ -1,27 +1,22 @@
 # Running
 
-## Scaffold a new repo
+## Add a repo
 
-```
-agentloop init https://github.com/OWNER/REPO
-```
+The daemon reads its repo configuration from a single SQLite database
+(`--config-db`, default `$XDG_CONFIG_HOME/agentloop/config.db`), and
+that database is the sole source of truth. Provision every repo
+through the embedded Web UI's **Add repo** flow (issue #700). The
+built-in `plan`/`code` prompts run out of the box — the UI seeds them
+alongside the new repo's rows, and lets you override or add prompts
+from the same screen.
 
-This writes `repo/REPO/config.yaml`, an agent-selection file and an
-empty `prompts/` directory — the built-in `plan`/`code` prompts run
-out of the box. A complete example is in
-[`example/repo/`](https://github.com/guettli/agentloop/tree/main/example/repo).
-
-The daemon reads its repo configuration from a SQLite database, not
-from the on-disk tree (issue #687). Load the scaffolded directory into
-that database with:
-
-```
-agentloop config import loop/
-```
-
-Alternatively, add the repo through the Web UI's "add repo" flow —
-which writes into the same database — and skip the on-disk scaffold
-entirely.
+The earlier `agentloop init` / `agentloop config import` / `agentloop
+config export` commands and the `repo/*/config.yaml` file layout were
+removed in issue #839. If you run those commands they exit with a
+migration message pointing at the Web UI; if the daemon finds a
+leftover `repo/` tree next to `--config-db` it refuses to start so
+the stale files cannot silently drift from what the DB thinks is
+live.
 
 ## Authentication
 

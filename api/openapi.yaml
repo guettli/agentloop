@@ -1705,7 +1705,7 @@ components:
       name: loop
       in: path
       required: true
-      description: Loop directory name (matches `loops/<loop>/config.yaml`).
+      description: Loop name (matches the `repo.name` column in the config DB).
       schema:
         type: string
         minLength: 1
@@ -1846,8 +1846,8 @@ components:
           description: |
             Forge HTML root for the loop's repository (e.g.
             `https://github.com/<owner>/<repo>`). The string `(invalid config)`
-            is reported in place of the URL when the loop's `config.yaml`
-            failed to parse.
+            is reported in place of the URL when the loop's row in the config
+            DB fails to hydrate.
         prompts:
           type: array
           items:

@@ -2,10 +2,8 @@
 
 Configuration for each of these lives on the prompt front-matter or on
 the repo config — both stored in the config DB and editable via the
-Web UI, or authored as `repo/<name>/config.yaml` + `prompts/*.md` and
-loaded with `agentloop config import`. See
-[`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
-for the full field list of the import format:
+Web UI's **Add repo** flow. The field names below are the ones the UI
+form and the underlying DB rows use:
 
 - **CI gate** (`ciGateLabel`) — hold a successful code run until CI on
   its PR is green; resume the same agent session to fix CI failures
