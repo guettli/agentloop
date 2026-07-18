@@ -8,9 +8,11 @@
   } from "./lib/rateLimits.svelte";
   import { api } from "./lib/api/client";
   import { refreshClaudeAuth } from "./lib/claudeAuth.svelte";
+  import { refreshAgentQuota } from "./lib/agentQuota.svelte";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import ClaudeAuthBanner from "./lib/ClaudeAuthBanner.svelte";
+  import AgentQuotaBanner from "./lib/AgentQuotaBanner.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
   import Reconnect from "./routes/Reconnect.svelte";
@@ -41,6 +43,11 @@
     // refreshed by the Reconnect page); an expiry surfaces on the next load
     // or when a run fails, which is soon enough for a self-service reconnect.
     refreshClaudeAuth();
+    // Seed the Anthropic-quota banner (issue #909). Unlike auth, this state
+    // clears on its own when the quota resets, so AgentQuotaBanner also
+    // polls periodically to appear when a new hit lands and disappear when
+    // every cooldown has cleared.
+    refreshAgentQuota();
     return startRateLimitsSubscription();
   });
 
@@ -80,6 +87,7 @@
 
 <RateLimitBanner />
 <ClaudeAuthBanner />
+<AgentQuotaBanner />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>
