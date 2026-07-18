@@ -965,8 +965,8 @@ export interface components {
             /**
              * @description Forge HTML root for the loop's repository (e.g.
              *     `https://github.com/<owner>/<repo>`). The string `(invalid config)`
-             *     is reported in place of the URL when the loop's `config.yaml`
-             *     failed to parse.
+             *     is reported in place of the URL when the loop's row in the config
+             *     DB fails to hydrate.
              */
             repoURL: string;
             /** @description Names of the prompts declared under the loop. */
@@ -2571,7 +2571,7 @@ export interface components {
         };
     };
     parameters: {
-        /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+        /** @description Loop name (matches the `repo.name` column in the config DB). */
         LoopName: string;
         /** @description Forge-side issue number. */
         IssueNumber: number;
@@ -2684,7 +2684,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
             };
             cookie?: never;
@@ -2718,7 +2718,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2745,7 +2745,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2772,7 +2772,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2813,7 +2813,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2840,7 +2840,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2869,7 +2869,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -2908,7 +2908,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
             };
             cookie?: never;
@@ -3346,7 +3346,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3386,7 +3386,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3413,7 +3413,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3440,7 +3440,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3486,7 +3486,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3515,7 +3515,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
@@ -3557,7 +3557,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Loop directory name (matches `loops/<loop>/config.yaml`). */
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
                 loop: components["parameters"]["LoopName"];
                 /** @description Forge-side issue number. */
                 number: components["parameters"]["IssueNumber"];
