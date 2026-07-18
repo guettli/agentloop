@@ -749,6 +749,14 @@ type Data struct {
 // issue itself is missing. The API handler surfaces it as a 501.
 var ErrNoPRLookup = errors.New("webui: PR mirror lookup not wired")
 
+// ErrPRRefsGone is returned by [Data.PRDiff] when neither the head branch
+// (via origin/<branch>) nor the last-known head SHA can be resolved in the
+// clone-cache — typically after the PR is merged and the forge auto-deletes
+// the head branch. The API handler surfaces it as a 410 Gone so the UI can
+// render a friendly "open the PR on the forge" empty state instead of a
+// raw git error. Issue #876.
+var ErrPRRefsGone = errors.New("webui: PR head ref no longer resolvable")
+
 // NewData constructs a Data with the conventional global-lock path.
 func NewData(store *configdb.Store, dataDir string) *Data {
 	return &Data{
@@ -1695,7 +1703,17 @@ func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
 	}
 	headSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
 	if err != nil {
-		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve head %s: %w", info.HeadBranch, err)
+		// The head branch is gone (typical after merge + auto-delete on
+		// GitHub). Fall back to the mirror's last-known HeadSHA: the commit
+		// object is usually still present in the local pack even after the
+		// ref is pruned, so the diff can still render against that SHA.
+		if info.HeadSHA == "" {
+			return PRDiffView{}, ErrPRRefsGone
+		}
+		headSHA, err = clone.ResolveRef(ctx, cacheDir, info.HeadSHA)
+		if err != nil {
+			return PRDiffView{}, ErrPRRefsGone
+		}
 	}
 	mb, err := clone.MergeBase(ctx, cacheDir, baseSHA, headSHA)
 	if err != nil {

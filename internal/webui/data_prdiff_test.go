@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/meta"
@@ -98,6 +99,146 @@ func TestPRDiffThreeDot(t *testing.T) {
 	}
 }
 
+// TestPRDiffHeadBranchDeleted_FallsBackToHeadSHA simulates the common
+// after-merge state (GitHub auto-deletes the branch) — origin no longer
+// exposes refs/heads/<head>, so origin/<head> does not resolve — and asserts
+// PRDiff still succeeds by resolving the mirror's last-known HeadSHA out of
+// the local pack. Issue #876.
+func TestPRDiffHeadBranchDeleted_FallsBackToHeadSHA(t *testing.T) {
+	loopName := "demo"
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, loopName, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\ndefaultPrompts: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "prompts", "code.md"),
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\ncode body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origin := filepath.Join(t.TempDir(), "origin")
+	mustGit(t, "", "init", "-b", "main", origin)
+	writeFileTest(t, origin, "README.md", "hello\n")
+	mustGit(t, origin, "add", ".")
+	mustGit(t, origin, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "init")
+	mustGit(t, origin, "checkout", "-b", "feature")
+	writeFileTest(t, origin, "README.md", "hello\nworld\n")
+	writeFileTest(t, origin, "new.txt", "brand new\n")
+	mustGit(t, origin, "add", ".")
+	mustGit(t, origin, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "feat")
+
+	// Capture the head SHA before deleting the branch — this is what the
+	// mirror row would carry.
+	headSHA := gitOutput(t, origin, "rev-parse", "feature")
+
+	// Clone (fetches both branches into origin/*), then delete the feature
+	// branch on origin *and* prune it out of the cache so origin/feature is
+	// genuinely unresolvable.
+	cache := filepath.Join(dataDir, loopName, "clone-cache")
+	mustGit(t, "", "clone", "--", origin, cache)
+	mustGit(t, origin, "checkout", "main")
+	mustGit(t, origin, "branch", "-D", "feature")
+	mustGit(t, cache, "fetch", "--prune", "origin")
+
+	metaDir := filepath.Join(dataDir, loopName, "issues", "42"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("code-pr-number", strconv.Itoa(7)); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.PRLookup = func(loop string, n int) (PRInfo, bool) {
+		if loop != loopName || n != 7 {
+			return PRInfo{}, false
+		}
+		return PRInfo{
+			Number:     7,
+			BaseBranch: "main",
+			HeadBranch: "feature",
+			HeadSHA:    headSHA,
+			HTMLURL:    "https://example.com/pr/7",
+		}, true
+	}
+
+	view, err := d.PRDiff(loopName, 42)
+	if err != nil {
+		t.Fatalf("PRDiff: %v", err)
+	}
+	if view.HeadSHA != headSHA {
+		t.Errorf("HeadSHA = %q, want %q", view.HeadSHA, headSHA)
+	}
+	if len(view.Files) != 2 {
+		t.Fatalf("want 2 files, got %d: %+v", len(view.Files), view.Files)
+	}
+}
+
+// TestPRDiffHeadRefsGone_ReturnsSentinel exercises the fallback when the
+// head branch is gone AND the mirror has no HeadSHA to try — PRDiff must
+// return the [ErrPRRefsGone] sentinel so the API layer surfaces a friendly
+// 410 instead of a raw git error. Issue #876.
+func TestPRDiffHeadRefsGone_ReturnsSentinel(t *testing.T) {
+	loopName := "demo"
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, loopName, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\ndefaultPrompts: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "prompts", "code.md"),
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\ncode body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origin := filepath.Join(t.TempDir(), "origin")
+	mustGit(t, "", "init", "-b", "main", origin)
+	writeFileTest(t, origin, "README.md", "hello\n")
+	mustGit(t, origin, "add", ".")
+	mustGit(t, origin, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "init")
+
+	// Deliberately clone only main — the "feature" branch never existed
+	// (equivalent to "branch was deleted before we ever fetched it").
+	cache := filepath.Join(dataDir, loopName, "clone-cache")
+	mustGit(t, "", "clone", "--branch", "main", "--", origin, cache)
+
+	metaDir := filepath.Join(dataDir, loopName, "issues", "42"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("code-pr-number", strconv.Itoa(7)); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.PRLookup = func(loop string, n int) (PRInfo, bool) {
+		if loop != loopName || n != 7 {
+			return PRInfo{}, false
+		}
+		return PRInfo{
+			Number:     7,
+			BaseBranch: "main",
+			HeadBranch: "feature",
+			HTMLURL:    "https://example.com/pr/7",
+			// HeadSHA deliberately empty — mirror has no fallback SHA.
+		}, true
+	}
+
+	_, err := d.PRDiff(loopName, 42)
+	if !errors.Is(err, ErrPRRefsGone) {
+		t.Fatalf("got %v, want ErrPRRefsGone", err)
+	}
+}
+
 // TestPRDiffMissingPR asserts a plain fs.ErrNotExist when the issue has no
 // recorded PR (nothing in per-issue meta).
 func TestPRDiffMissingPR(t *testing.T) {
@@ -184,4 +325,20 @@ func mustGit(t *testing.T, dir string, args ...string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
+}
+
+// gitOutput runs git args in dir and returns the trimmed stdout; failing the
+// test on any error. Used by tests that need a specific SHA (e.g. to seed the
+// mirror's HeadSHA before deleting the branch).
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
 }
