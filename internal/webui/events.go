@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -162,12 +163,34 @@ type Poller struct {
 	// interval of the daemon noting a 403 (issue #511).
 	RateLimits RateLimitsSnapshotter
 
+	// dashboardMu guards lastDashboard against concurrent access from the
+	// HTTP handler's LatestDashboard() reader. tickDashboard is the only
+	// writer, but LatestDashboard is called from arbitrary request
+	// goroutines, so both sides must hold the lock.
+	dashboardMu    sync.Mutex
 	lastDashboard  []byte
 	lastLock       []byte
 	lastIssues     map[string][]byte
 	lastRuns       map[string][]byte
 	lastRateLimits []byte
 	lastChats      map[string][]byte
+}
+
+// LatestDashboard returns the JSON bytes of the most recent DashboardView the
+// Poller published, or nil if no tick has run yet. The returned slice is a
+// copy so the caller may hold it while the next tick swaps in a new snapshot.
+// Used by GetDashboard to short-circuit the initial page load into a byte
+// copy — up to one poll interval stale, which is the same freshness clients
+// on the SSE stream already accept (issue #908).
+func (p *Poller) LatestDashboard() []byte {
+	p.dashboardMu.Lock()
+	defer p.dashboardMu.Unlock()
+	if p.lastDashboard == nil {
+		return nil
+	}
+	cp := make([]byte, len(p.lastDashboard))
+	copy(cp, p.lastDashboard)
+	return cp
 }
 
 // RateLimitsSnapshotter is the read-only subset of *ratelimits.Tracker the
@@ -289,6 +312,15 @@ func (p *Poller) tickRateLimits(now time.Time) {
 // list — a new run starting, an issue's wait state flipping — makes the
 // diffed JSON differ, so the strip refreshes without a dedicated event.
 func (p *Poller) tickDashboard(now time.Time) {
+	// See Data.Summaries for the instrumentation rationale (issue #908):
+	// the per-tick cost is what steady-state dashboard latency is measured
+	// against, so it needs its own knob independent of the request path.
+	start := time.Now()
+	defer func() {
+		slog.Debug("webui: tickDashboard",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds())
+	}()
 	perLoop, total, err := p.Data.Summaries(now)
 	if err != nil {
 		return
@@ -312,10 +344,15 @@ func (p *Poller) tickDashboard(now time.Time) {
 	if err != nil {
 		return
 	}
-	if bytes.Equal(b, p.lastDashboard) {
+	p.dashboardMu.Lock()
+	same := bytes.Equal(b, p.lastDashboard)
+	if !same {
+		p.lastDashboard = b
+	}
+	p.dashboardMu.Unlock()
+	if same {
 		return
 	}
-	p.lastDashboard = b
 	p.Broker.publishRaw(EventDashboard, b)
 }
 
