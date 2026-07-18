@@ -34,6 +34,16 @@
   let canEnableAutomerge = $derived(
     loopLabel === "loop/code-done" && !labels.includes("automerge"),
   );
+  // Manual "Merge PR" button (issue #921): shown alongside the auto-merge
+  // opt-in when the loop is parked at code-done waiting for a human. Gated
+  // on waitState === "human" so the button only appears once the loop has
+  // observed CI green and the PR mergeable — the same signal that toggles
+  // the loop from working the issue to waiting for review.
+  let canMergePR = $derived(
+    canEnableAutomerge &&
+      !!detail?.issue.codePRNumber &&
+      detail?.issue.waitState === "human",
+  );
   // The planning prompt puts open questions in a `## Questions` list at the
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
@@ -171,6 +181,15 @@
     flash("Auto-merge enabled — agentloop will merge when CI is green");
     await load();
   });
+  // Manual merge (issue #921): with auto-merge off, the reviewer can press
+  // Merge directly from the UI once CI has settled. The forge enforces its
+  // own branch-protection and required-check rules, so a merge attempt on
+  // a not-yet-green PR is rejected server-side.
+  const doMergePR = guarded(async () => {
+    await api.mergePR(loop, number);
+    flash("Merging PR — agentloop will close the issue once it lands");
+    await load();
+  });
   const doComment = guarded(async () => {
     const text = comment.trim();
     if (!text) return;
@@ -257,8 +276,18 @@
         The coding agent finished{iv.codePRNumber ? ` and opened PR #${iv.codePRNumber}` : ""}. Auto-merge is off, so agentloop is waiting for you.
       </p>
       <div class="actions">
+        {#if canMergePR}
+          <button
+            class="primary"
+            onclick={doMergePR}
+            disabled={busy || running}
+            title="Merges PR #{iv.codePRNumber} on the forge using the prompt's configured merge method."
+          >
+            Merge PR #{iv.codePRNumber}
+          </button>
+        {/if}
         <button
-          class="primary"
+          class={canMergePR ? "" : "primary"}
           onclick={doEnableAutomerge}
           disabled={busy || running}
           title="Adds the `automerge` label to this issue; agentloop merges the PR as soon as CI is green and it's mergeable."

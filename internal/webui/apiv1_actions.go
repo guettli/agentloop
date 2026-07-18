@@ -30,6 +30,7 @@ type ForgeActor interface {
 	GetIssue(ctx context.Context, number int) (forges.Issue, error)
 	SetLabels(ctx context.Context, number int, labels []string) error
 	CreateComment(ctx context.Context, number int, body string) error
+	MergePR(ctx context.Context, number int, method string) error
 }
 
 // ForgeClientFactory builds a ForgeActor bound to repoURL, authenticating with
@@ -262,6 +263,43 @@ func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loop
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// MergeIssuePR presses Merge on the issue's code PR via the forge, so a
+// reviewer can complete the merge from the Web UI when the issue is not
+// opted in to auto-merge (issue #921). The code PR number is read from the
+// per-issue meta (populated by the loop when it discovers the PR). The
+// merge method is taken from the prompt that runs this loop's coding step —
+// resolved by matching the issue's `loop/*` label to a prompt's InputLabel
+// / InProcessLabel / OutputLabel — so branch-protection rules and required
+// checks are honoured the same way as automerge.
+func (h *apiHandler) MergeIssuePR(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	view, err := h.s.cfg.Data.Issue(loopName, int(number), h.s.now())
+	if errors.Is(err, fs.ErrNotExist) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("issue %d not found in loop %q", number, loopName))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if view.CodePRNumber <= 0 {
+		writeJSONError(w, http.StatusBadRequest,
+			fmt.Sprintf("issue %d has no known code PR to merge", number))
+		return
+	}
+	method := mergeMethodFor(fc.repo, view.Labels)
+	if err := fc.client.MergePR(r.Context(), view.CodePRNumber, method); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "merge PR on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // AbandonIssue strips any loop/* label so the loop stops working the issue.
 func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
@@ -323,6 +361,28 @@ func (h *apiHandler) applyMirrorLabels(loop string, number int, labels []string)
 	if h.s.cfg.MirrorApplyLabels != nil {
 		h.s.cfg.MirrorApplyLabels(loop, number, labels)
 	}
+}
+
+// mergeMethodFor picks the forge merge method a manual merge should use for
+// the given issue. Prompts carry the merge method they use for automerge; we
+// reuse the prompt that owns the issue's current `loop/*` state so a manual
+// merge from the UI honours the same branch-protection / squash-commit
+// convention as automerge. Falls back to config.DefaultMergeMethod when the
+// issue carries no loop label the repo recognises.
+func mergeMethodFor(r *config.Repo, labels []string) string {
+	labelSet := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		labelSet[l] = true
+	}
+	for _, p := range r.Prompts {
+		if labelSet[p.InputLabel] || labelSet[p.InProcessLabel] || labelSet[p.OutputLabel] {
+			if p.MergeMethod != "" {
+				return p.MergeMethod
+			}
+			return config.DefaultMergeMethod
+		}
+	}
+	return config.DefaultMergeMethod
 }
 
 // inputLabelForPrompt returns the InputLabel of the prompt named name on the
