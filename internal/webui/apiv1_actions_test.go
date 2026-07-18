@@ -104,6 +104,96 @@ func TestMarkAndClearUrgent(t *testing.T) {
 	}
 }
 
+func TestMarkAndClearAutomerge(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/code-done", "keep-me")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("mark automerge status %d — body=%s", w.Code, w.Body.String())
+	}
+	if !sameSet(ff.setLabels[0], []string{"loop/code-done", "keep-me", "automerge"}) {
+		t.Errorf("mark labels = %v", ff.setLabels[0])
+	}
+
+	// Clearing removes the label without touching the loop/* state.
+	ff.issue = issueWithLabels(7, "loop/code-done", "keep-me", "automerge")
+	w2 := authedAPI(t, s, http.MethodDelete, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w2.Code != http.StatusNoContent {
+		t.Fatalf("clear automerge status %d — body=%s", w2.Code, w2.Body.String())
+	}
+	if !sameSet(ff.setLabels[1], []string{"loop/code-done", "keep-me"}) {
+		t.Errorf("clear labels = %v", ff.setLabels[1])
+	}
+}
+
+// TestAutomergeIdempotent — marking an issue that already carries the label is
+// a no-op success (the SetLabels call still fires with the same set; asserting
+// the resulting label set matters, not the count).
+func TestAutomergeIdempotent(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/code-done", "automerge")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if !sameSet(ff.setLabels[0], []string{"loop/code-done", "automerge"}) {
+		t.Errorf("labels = %v", ff.setLabels[0])
+	}
+}
+
+// TestAutomergeRejectedForPromptWithoutLabel — the plan prompt has no
+// autoMergeLabel, so opting the issue in makes no sense; the endpoint should
+// reject with 400 rather than silently doing nothing (or worse, adding the
+// default label to an issue owned by a prompt that opts out).
+func TestAutomergeRejectedForPromptWithoutLabel(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/plan-done")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.setLabels) != 0 {
+		t.Errorf("SetLabels should not run when no prompt configures autoMergeLabel")
+	}
+}
+
+// TestAutomergeNoForgeConnected — same trust boundary as every other action.
+func TestAutomergeNoForgeConnected(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	// No connectForge — alice has no identity.
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "forge-not-connected" {
+		t.Errorf("code = %v, want forge-not-connected", e.Code)
+	}
+}
+
+// TestAutomergeForbiddenWhenLoginNotAllowed — the same allowlist check the
+// other action handlers enforce.
+func TestAutomergeForbiddenWhenLoginNotAllowed(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "mallory")
+	ff.issue = issueWithLabels(7, "loop/code-done")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want 403 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.setLabels) != 0 {
+		t.Errorf("SetLabels must not run for an unauthorized login")
+	}
+}
+
 func TestCommentPostsAndBroadcasts(t *testing.T) {
 	s, ff, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
@@ -255,19 +345,41 @@ func TestActionsWriteThroughMirror(t *testing.T) {
 		t.Errorf("clear urgent mirror labels = %v, want [loop/code]", hit.labels)
 	}
 
+	// Mark automerge: the mirror sees the label set including automerge.
+	ff.issue = issueWithLabels(7, "loop/code-done")
+	w4 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w4.Code != http.StatusNoContent {
+		t.Fatalf("automerge status %d — body=%s", w4.Code, w4.Body.String())
+	}
+	hit, ok = ml.last()
+	if !ok || !sameSet(hit.labels, []string{"loop/code-done", "automerge"}) {
+		t.Errorf("automerge mirror labels = %v, want [loop/code-done automerge]", hit.labels)
+	}
+
+	// Clear automerge: mirror sees the reduced label set.
+	ff.issue = issueWithLabels(7, "loop/code-done", "automerge")
+	w5 := authedAPI(t, s, http.MethodDelete, "/api/v1/loops/demo/issues/7/automerge", "")
+	if w5.Code != http.StatusNoContent {
+		t.Fatalf("clear automerge status %d — body=%s", w5.Code, w5.Body.String())
+	}
+	hit, ok = ml.last()
+	if !ok || !sameSet(hit.labels, []string{"loop/code-done"}) {
+		t.Errorf("clear automerge mirror labels = %v, want [loop/code-done]", hit.labels)
+	}
+
 	// Abandon: mirror sees the label set with every loop/* stripped.
 	ff.issue = issueWithLabels(7, "loop/code", "bug")
-	w4 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/abandon", "")
-	if w4.Code != http.StatusNoContent {
-		t.Fatalf("abandon status %d — body=%s", w4.Code, w4.Body.String())
+	w6 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/abandon", "")
+	if w6.Code != http.StatusNoContent {
+		t.Fatalf("abandon status %d — body=%s", w6.Code, w6.Body.String())
 	}
 	hit, ok = ml.last()
 	if !ok || !sameSet(hit.labels, []string{"bug"}) {
 		t.Errorf("abandon mirror labels = %v, want [bug] (loop/* stripped)", hit.labels)
 	}
 
-	if got := ml.len(); got != 4 {
-		t.Errorf("mirror apply hits = %d, want 4 (one per label-mutating action)", got)
+	if got := ml.len(); got != 6 {
+		t.Errorf("mirror apply hits = %d, want 6 (one per label-mutating action)", got)
 	}
 }
 

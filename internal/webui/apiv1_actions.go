@@ -190,6 +190,52 @@ func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopNa
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// MarkIssueAutomerge opts the issue in to auto-merge by adding the owning
+// prompt's AutoMergeLabel — the marker the auto-merge scan looks for once CI
+// is green and the PR is mergeable. Guides an operator through the standard
+// "code is done, please merge" hand-off without hunting for the label name.
+func (h *apiHandler) MarkIssueAutomerge(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	h.toggleAutomerge(w, r, loopName, number, true)
+}
+
+// ClearIssueAutomerge undoes the opt-in by removing the same label. Symmetric
+// with the mark endpoint so an operator who changed their mind can back out
+// without opening the forge UI.
+func (h *apiHandler) ClearIssueAutomerge(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	h.toggleAutomerge(w, r, loopName, number, false)
+}
+
+func (h *apiHandler) toggleAutomerge(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber, on bool) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
+	if !ok {
+		return
+	}
+	label := autoMergeLabelForIssue(fc.repo, issue)
+	if label == "" {
+		writeJSONError(w, http.StatusBadRequest,
+			fmt.Sprintf("no autoMergeLabel configured for the prompt owning issue %d in loop %q", number, loopName))
+		return
+	}
+	labels := labelNames(issue)
+	if on {
+		labels = addLabel(labels, label)
+	} else {
+		labels = removeLabel(labels, label)
+	}
+	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		return
+	}
+	h.applyMirrorLabels(loopName, int(number), labels)
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // CommentOnIssue posts a comment as the caller's forge user and broadcasts a
 // feedback-received SSE event so open tabs show the agent was nudged.
 func (h *apiHandler) CommentOnIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
@@ -290,6 +336,47 @@ func inputLabelForPrompt(r *config.Repo, name string) string {
 		}
 	}
 	return ""
+}
+
+// autoMergeLabelForIssue resolves the auto-merge marker for the prompt that
+// currently owns the issue: it walks the repo's prompts looking for one whose
+// state labels match the issue's loop/* label. Returns "" when no owning
+// prompt has an autoMergeLabel configured — the caller surfaces that as a 400
+// rather than silently no-oping.
+func autoMergeLabelForIssue(r *config.Repo, issue forges.Issue) string {
+	current := currentLoopLabel(issue)
+	for _, p := range r.Prompts {
+		if !promptOwnsLabel(p, current) {
+			continue
+		}
+		return p.AutoMergeLabel
+	}
+	return ""
+}
+
+// currentLoopLabel returns the single loop/* label the issue carries, or ""
+// when none is set. Mirrors the frontend's derivation so the two agree on
+// which prompt "owns" the issue right now.
+func currentLoopLabel(issue forges.Issue) string {
+	for _, l := range issue.Labels {
+		if isLoopLabel(l.Name) {
+			return l.Name
+		}
+	}
+	return ""
+}
+
+// promptOwnsLabel reports whether label is one of the state labels the prompt
+// manages. Anything empty on the prompt side is treated as "not this prompt".
+func promptOwnsLabel(p *config.Prompt, label string) bool {
+	if label == "" {
+		return false
+	}
+	switch label {
+	case p.InputLabel, p.InProcessLabel, p.OutputLabel, p.QuestionsLabel, p.CIGateLabel:
+		return true
+	}
+	return false
 }
 
 // --- label-set helpers (operate on forge label names) -----------------------
