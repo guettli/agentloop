@@ -248,6 +248,8 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
   abandon: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
+  mergePR: (loop: string, n: number) =>
+    request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/merge-pr`),
 
   getChat: (loop: string, n: number, opts?: { since?: number }) => {
     const params = new URLSearchParams();

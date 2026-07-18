@@ -3,6 +3,8 @@ package webui
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/webui/apiv1"
@@ -243,6 +245,92 @@ func TestAbandonStripsLoopLabels(t *testing.T) {
 	}
 	if !sameSet(ff.setLabels[0], []string{"bug", "Urgent"}) {
 		t.Errorf("labels = %v, want [bug Urgent] (loop/* stripped)", ff.setLabels[0])
+	}
+}
+
+// TestMergeIssuePRHappyPath pins the button flow from the SPA: with a code PR
+// discovered on disk, a POST to .../merge-pr forwards to Tracker.MergePR with
+// the prompt's configured merge method — matching automerge (issue #921).
+func TestMergeIssuePRHappyPath(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	ff.issue = issueWithLabels(7, "loop/code-done")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.merges) != 1 {
+		t.Fatalf("MergePR called %d times, want 1", len(ff.merges))
+	}
+	if ff.merges[0].number != 42 {
+		t.Errorf("MergePR number = %d, want 42", ff.merges[0].number)
+	}
+	// The fixture's code prompt does not override mergeMethod, so the
+	// prompt's default (squash) is what the manual merge picks up.
+	if ff.merges[0].method != "squash" {
+		t.Errorf("MergePR method = %q, want squash", ff.merges[0].method)
+	}
+}
+
+// TestMergeIssuePRNoCodePR — the meta dir exists but no code PR was
+// discovered by the loop, so the endpoint has nothing to merge.
+func TestMergeIssuePRNoCodePR(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "7"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.merges) != 0 {
+		t.Errorf("MergePR should not be called when no code PR is known")
+	}
+}
+
+// TestMergeIssuePRUnknownIssue — no on-disk meta at all: 404, not 400.
+func TestMergeIssuePRUnknownIssue(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.merges) != 0 {
+		t.Errorf("MergePR should not be called for an unknown issue")
+	}
+}
+
+// TestMergeIssuePRForgeError — the forge rejects the merge (e.g. CI not yet
+// green, branch protection), which surfaces as 502 like every other action.
+func TestMergeIssuePRForgeError(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	ff.issue = issueWithLabels(7, "loop/code-done")
+	ff.mergeErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestMergeIssuePRNoForgeConnected — same trust boundary as every other
+// action: 409 if the caller has not connected a forge identity.
+func TestMergeIssuePRNoForgeConnected(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	seedCodePR(t, s, "demo", 7, 42)
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
 	}
 }
 
