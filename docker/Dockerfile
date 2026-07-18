@@ -32,6 +32,15 @@ COPY . .
 # UI. This lands after `COPY . .` so it wins over the tracked README.md
 # placeholder that keeps the embed compilable when no bundle is present.
 COPY --from=spa /src/internal/webui/spa/dist ./internal/webui/spa/dist
+# Bake the git log into the binary via //go:embed. Runs before `go build` so
+# the embedded file reflects the checkout that produced this image; the
+# script writes an empty file if `.git` is missing or jq is not installed,
+# which keeps a plain `go build` outside Docker working. golang:1.26 base
+# already ships git; jq is needed only for this one step so drop the apt
+# lists afterwards to keep the layer thin.
+RUN apt-get update && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+RUN scripts/dump-changelog.sh internal/buildinfo/changelog.jsonl
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/agentloop .
 

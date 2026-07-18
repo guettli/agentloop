@@ -13,6 +13,7 @@ export type Route =
   | { name: "loop-tokens"; loop: string }
   | { name: "loop-health"; loop: string }
   | { name: "stats-runs" }
+  | { name: "changelog" }
   | { name: "repos" }
   | { name: "repo"; repo: string }
   | { name: "issue"; loop: string; number: number }
@@ -32,6 +33,9 @@ function parse(pathname: string): Route {
   }
   if (parts[0] === "stats" && parts[1] === "runs") {
     return { name: "stats-runs" };
+  }
+  if (parts[0] === "changelog") {
+    return { name: "changelog" };
   }
   if (parts[0] === "repos" && !parts[1]) {
     return { name: "repos" };
@@ -105,6 +109,7 @@ export const links = {
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   loopHealth: (loop: string) => `/loops/${encodeURIComponent(loop)}/health`,
   statsRuns: () => "/stats/runs",
+  changelog: () => "/changelog",
   repos: () => "/repos",
   repo: (repo: string) => `/repos/${encodeURIComponent(repo)}`,
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,

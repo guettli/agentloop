@@ -252,6 +252,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/changelog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Embedded git log plus the daemon's install-history.
+         * @description Returns two lists that together answer "what code is running here,
+         *     and how did it get here":
+         *
+         *     - `commits` is the last 100 commits recorded at image build time
+         *       (`scripts/dump-changelog.sh` runs inside the Dockerfile before
+         *       `go build`). Newest first. Each commit carries subject, body,
+         *       author, ISO date and the trailing `(#N)` PR number if any.
+         *     - `installs` is the append-only log of every distinct commit hash
+         *       this daemon has ever booted under, persisted at
+         *       `<repo-data>/install-history.json` so keel rollovers survive
+         *       the pod being replaced. Newest first, capped at 500 entries.
+         *     - `current` is the buildinfo of the running binary and `repoURL`
+         *       is the hardcoded upstream GitHub URL used to build per-commit
+         *       and per-PR links in the SPA.
+         *
+         *     Behind session/bearer auth like the rest of the API (issue #864).
+         */
+        get: operations["getChangelog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/lock": {
         parameters: {
             query?: never;
@@ -2276,6 +2311,92 @@ export interface components {
             /** Format: int64 */
             totalDurationSeconds: number;
         };
+        /**
+         * @description Response shape for `GET /api/v1/changelog`. Groups the embedded git
+         *     log, the persisted install history and the running build's identity
+         *     into one payload so the SPA can render "which commit is live and
+         *     what changed to get here" in a single fetch (issue #864).
+         */
+        ChangelogView: {
+            /**
+             * @description Up to 100 commits, newest first, extracted at image build time
+             *     from the checkout that produced this binary. Empty on a local
+             *     build without `.git` or on a shallow clone that failed to yield
+             *     any commits.
+             */
+            commits: components["schemas"]["ChangelogCommit"][];
+            /**
+             * @description Append-only log of every distinct commit hash this daemon has
+             *     ever booted under, newest first. Persisted at
+             *     `<repo-data>/install-history.json` and capped at 500 entries.
+             */
+            installs: components["schemas"]["InstallEntry"][];
+            current: components["schemas"]["BuildInfoView"];
+            /**
+             * @description The upstream GitHub URL used to build per-commit
+             *     (`{repoURL}/commit/{sha}`) and per-PR (`{repoURL}/pull/{n}`)
+             *     links in the SPA. Hardcoded server-side.
+             */
+            repoURL: string;
+        };
+        /** @description One commit from the embedded git log. */
+        ChangelogCommit: {
+            /** @description Full commit hash. */
+            sha: string;
+            /**
+             * @description Commit subject line as recorded by `git log %s`. Squash-merged
+             *     PRs end with `(#N)` — the SPA renders that suffix as a PR link.
+             */
+            subject: string;
+            /**
+             * @description Commit body (message minus the subject line). Rendered
+             *     collapsed by default in the SPA; can be empty.
+             */
+            body: string;
+            /** @description Author display name from git. */
+            author: string;
+            /** @description Author date in RFC3339 / ISO-8601 form. */
+            date: string;
+            /**
+             * Format: int32
+             * @description PR number extracted from the trailing `(#N)` in `subject`, or
+             *     omitted when the subject does not match that pattern.
+             */
+            pr?: number;
+        };
+        /** @description One row of the daemon's install history. */
+        InstallEntry: {
+            /** @description The vcs.revision the daemon reported at that boot. */
+            commit: string;
+            /**
+             * @description Release tag (e.g. `v0.6.4`), or empty if the binary was not
+             *     stamped with `-ldflags`.
+             */
+            version?: string;
+            /** @description Hostname of the pod that first booted this commit. */
+            host?: string;
+            /**
+             * Format: date-time
+             * @description Wall-clock time the daemon first observed this commit. On the
+             *     same-commit no-op path this is preserved from the earlier boot.
+             */
+            firstSeenAt: string;
+        };
+        /**
+         * @description Snapshot of the running binary's build metadata — same fields as
+         *     `buildinfo.Info` in Go, minus the process start time (which is
+         *     exposed elsewhere).
+         */
+        BuildInfoView: {
+            /** @description Release tag or `dev` when not stamped. */
+            version: string;
+            /** @description Full vcs.revision. Empty on a build with no VCS info. */
+            commit: string;
+            /** @description First 12 chars of `commit`, suffixed `-dirty` if modified. */
+            commitShort?: string;
+            /** @description RFC3339 build date, empty if unknown. */
+            date?: string;
+        };
         /** @description A passkey registration awaiting operator approval. */
         PendingPasskey: {
             username: string;
@@ -2950,6 +3071,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunCostStatsView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getChangelog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Embedded changelog + install history. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangelogView"];
                 };
             };
             401: components["responses"]["Unauthorized"];

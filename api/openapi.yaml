@@ -62,6 +62,11 @@ tags:
       `internal/configdb.Store`. Writes go through the same `Store` the tick
       engine reads, so an edit is reflected on the next tick with no reload
       dance (issue #684).
+  - name: changelog
+    description: |
+      Read-only view of the git log embedded at image build time plus the
+      install-history append log persisted on the `repo-data` PVC. Powers the
+      `/changelog` SPA page (issue #864).
 
 paths:
   /api/v1/dashboard:
@@ -505,6 +510,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunCostStatsView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/changelog:
+    get:
+      operationId: getChangelog
+      tags: [changelog]
+      summary: Embedded git log plus the daemon's install-history.
+      description: |
+        Returns two lists that together answer "what code is running here,
+        and how did it get here":
+
+        - `commits` is the last 100 commits recorded at image build time
+          (`scripts/dump-changelog.sh` runs inside the Dockerfile before
+          `go build`). Newest first. Each commit carries subject, body,
+          author, ISO date and the trailing `(#N)` PR number if any.
+        - `installs` is the append-only log of every distinct commit hash
+          this daemon has ever booted under, persisted at
+          `<repo-data>/install-history.json` so keel rollovers survive
+          the pod being replaced. Newest first, capped at 500 entries.
+        - `current` is the buildinfo of the running binary and `repoURL`
+          is the hardcoded upstream GitHub URL used to build per-commit
+          and per-PR links in the SPA.
+
+        Behind session/bearer auth like the rest of the API (issue #864).
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Embedded changelog + install history.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangelogView"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3829,6 +3869,120 @@ components:
         totalDurationSeconds:
           type: integer
           format: int64
+
+    ChangelogView:
+      type: object
+      description: |
+        Response shape for `GET /api/v1/changelog`. Groups the embedded git
+        log, the persisted install history and the running build's identity
+        into one payload so the SPA can render "which commit is live and
+        what changed to get here" in a single fetch (issue #864).
+      additionalProperties: false
+      required: [commits, installs, current, repoURL]
+      properties:
+        commits:
+          type: array
+          description: |
+            Up to 100 commits, newest first, extracted at image build time
+            from the checkout that produced this binary. Empty on a local
+            build without `.git` or on a shallow clone that failed to yield
+            any commits.
+          items:
+            $ref: "#/components/schemas/ChangelogCommit"
+        installs:
+          type: array
+          description: |
+            Append-only log of every distinct commit hash this daemon has
+            ever booted under, newest first. Persisted at
+            `<repo-data>/install-history.json` and capped at 500 entries.
+          items:
+            $ref: "#/components/schemas/InstallEntry"
+        current:
+          $ref: "#/components/schemas/BuildInfoView"
+        repoURL:
+          type: string
+          description: |
+            The upstream GitHub URL used to build per-commit
+            (`{repoURL}/commit/{sha}`) and per-PR (`{repoURL}/pull/{n}`)
+            links in the SPA. Hardcoded server-side.
+
+    ChangelogCommit:
+      type: object
+      description: One commit from the embedded git log.
+      additionalProperties: false
+      required: [sha, subject, body, author, date]
+      properties:
+        sha:
+          type: string
+          description: Full commit hash.
+        subject:
+          type: string
+          description: |
+            Commit subject line as recorded by `git log %s`. Squash-merged
+            PRs end with `(#N)` — the SPA renders that suffix as a PR link.
+        body:
+          type: string
+          description: |
+            Commit body (message minus the subject line). Rendered
+            collapsed by default in the SPA; can be empty.
+        author:
+          type: string
+          description: Author display name from git.
+        date:
+          type: string
+          description: Author date in RFC3339 / ISO-8601 form.
+        pr:
+          type: integer
+          format: int32
+          description: |
+            PR number extracted from the trailing `(#N)` in `subject`, or
+            omitted when the subject does not match that pattern.
+
+    InstallEntry:
+      type: object
+      description: One row of the daemon's install history.
+      additionalProperties: false
+      required: [commit, firstSeenAt]
+      properties:
+        commit:
+          type: string
+          description: The vcs.revision the daemon reported at that boot.
+        version:
+          type: string
+          description: |
+            Release tag (e.g. `v0.6.4`), or empty if the binary was not
+            stamped with `-ldflags`.
+        host:
+          type: string
+          description: Hostname of the pod that first booted this commit.
+        firstSeenAt:
+          type: string
+          format: date-time
+          description: |
+            Wall-clock time the daemon first observed this commit. On the
+            same-commit no-op path this is preserved from the earlier boot.
+
+    BuildInfoView:
+      type: object
+      description: |
+        Snapshot of the running binary's build metadata — same fields as
+        `buildinfo.Info` in Go, minus the process start time (which is
+        exposed elsewhere).
+      additionalProperties: false
+      required: [version, commit]
+      properties:
+        version:
+          type: string
+          description: Release tag or `dev` when not stamped.
+        commit:
+          type: string
+          description: Full vcs.revision. Empty on a build with no VCS info.
+        commitShort:
+          type: string
+          description: First 12 chars of `commit`, suffixed `-dirty` if modified.
+        date:
+          type: string
+          description: RFC3339 build date, empty if unknown.
 
     PendingPasskey:
       type: object

@@ -87,6 +87,7 @@ func newSchedulerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			recordInstallHistory(resolvedData)
 			store, err := configdb.Open(dbPath)
 			if err != nil {
 				return fmt.Errorf("scheduler: open --config-db %q: %w", dbPath, err)
