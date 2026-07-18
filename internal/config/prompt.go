@@ -3,8 +3,6 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -354,19 +352,10 @@ type frontMatter struct {
 	Default                     string            `yaml:"default"`
 }
 
-// LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
-// unknown fields are an error.
-func LoadPrompt(path string) (*Prompt, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return parsePrompt(strings.TrimSuffix(filepath.Base(path), ".md"), path, content)
-}
-
-// parsePrompt is the shared front-matter + body parser used by LoadPrompt (on
-// disk) and LoadDefaultPrompt (embedded). name becomes Prompt.Name; pathLabel
-// is the source label used in error messages and stored as Prompt.Path.
+// parsePrompt is the shared front-matter + body parser used by LoadPrompt (a
+// test-only file loader under loader_test.go) and LoadDefaultPrompt (embedded
+// defaults, part of runtime code). name becomes Prompt.Name; pathLabel is the
+// source label used in error messages and stored as Prompt.Path.
 func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	front, body, err := splitFrontMatter(content)
 	if err != nil {

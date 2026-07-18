@@ -2,9 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
 )
 
 // AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML the
@@ -39,72 +36,6 @@ type Repo struct {
 	// the file was absent at load time — a v2 daemon (issue #687) treats that
 	// as an operator error since the config DB is the sole source of truth.
 	AcpxConfigYAML string
-}
-
-// LoadRepo is a test-only helper: it loads and validates one
-// loops/REPO-NAME directory (config.yaml plus every prompts/*.md) so
-// fixtures can be authored as YAML text on disk. Runtime code paths read the
-// same shape out of the config DB — the file-based layout was removed for
-// operators in issue #839.
-func LoadRepo(dir string) (*Repo, error) {
-	cfg, err := Load(filepath.Join(dir, "config.yaml"))
-	if err != nil {
-		return nil, err
-	}
-
-	promptPaths, err := filepath.Glob(filepath.Join(dir, "prompts", "*.md"))
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(promptPaths)
-
-	var prompts []*Prompt
-	builtin := map[string]bool{}
-	userNames := map[string]bool{}
-	for _, p := range promptPaths {
-		prompt, err := LoadPrompt(p)
-		if err != nil {
-			return nil, err
-		}
-		userNames[prompt.Name] = true
-		prompts = append(prompts, prompt)
-	}
-
-	if cfg.DefaultPrompts {
-		for _, name := range DefaultNames {
-			if userNames[name] {
-				continue
-			}
-			d, err := LoadDefaultPrompt(name)
-			if err != nil {
-				return nil, err
-			}
-			builtin[name] = true
-			prompts = append(prompts, d)
-		}
-		sort.Slice(prompts, func(i, j int) bool { return prompts[i].Name < prompts[j].Name })
-	}
-
-	repo := &Repo{
-		Name:    filepath.Base(dir),
-		Dir:     dir,
-		Config:  cfg,
-		Prompts: prompts,
-		Builtin: builtin,
-	}
-	// acpx-config lives next to config.yaml when fixtures are on disk. It
-	// is optional in this test helper, but the daemon requires it in the DB
-	// before dispatching a run. Returned as raw bytes so the configdb
-	// round-trip persists and rehydrates it verbatim.
-	acpxBytes, err := os.ReadFile(filepath.Join(dir, AcpxConfigFilename))
-	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, AcpxConfigFilename), err)
-	}
-	repo.AcpxConfigYAML = string(acpxBytes)
-	if err := repo.validate(); err != nil {
-		return nil, fmt.Errorf("invalid repo %s: %w", dir, err)
-	}
-	return repo, nil
 }
 
 // Validate reports whether r is a well-formed Repo. Exposed so alternate

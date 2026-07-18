@@ -1,15 +1,12 @@
 // Package config holds the runtime data model the daemon reads from the
 // SQLite configuration database. The v1 file loader (config.yaml + prompts/
-// on disk) was removed in issue #839; only tests still exercise the
-// disk-loading helpers below so fixtures can be authored as YAML text.
+// on disk) was removed in issue #839; the disk-loading helpers survive only
+// as test-only fixtures under loader_test.go.
 package config
 
 import (
 	"fmt"
-	"os"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/notify"
@@ -177,138 +174,6 @@ type ChatConfig struct {
 	// the periodic sweeper removes them. Defaults to DefaultChatRetention.
 	// Zero disables the sweep.
 	Retention time.Duration
-}
-
-// configYAML is the strict on-disk shape of config.yaml. It is kept separate
-// from Config so the duration field can be parsed from a Go duration string
-// (e.g. "30m", "2h") rather than yaml's untyped integer/string ambiguity.
-type configYAML struct {
-	RepoURL              string    `yaml:"repoURL"`
-	Usernames            []string  `yaml:"usernames"`
-	BotUsernames         []string  `yaml:"botUsernames"`
-	BotUsername          string    `yaml:"botUsername"`
-	ExclusionLabels      []string  `yaml:"exclusionLabels"`
-	HeadBranch           string    `yaml:"headBranch"`
-	RateLimitWindow      *string   `yaml:"rateLimitWindow"`
-	RateLimitMax         *int      `yaml:"rateLimitMax"`
-	DefaultPrompts       *bool     `yaml:"defaultPrompts"`
-	SupervisorNotifyURLs []string  `yaml:"supervisorNotifyURLs"`
-	IdleAlertWindow      *string   `yaml:"idleAlertWindow"`
-	StuckAlertWindow     *string   `yaml:"stuckAlertWindow"`
-	WebhookSecret        string    `yaml:"webhookSecret"`
-	WebhookSecretEnv     string    `yaml:"webhookSecretEnv"`
-	WorkerImage          string    `yaml:"workerImage"`
-	Devcontainer         *bool     `yaml:"devcontainer"`
-	Chat                 *chatYAML `yaml:"chat"`
-}
-
-// chatYAML is the strict on-disk shape of the chat: block; fields mirror
-// ChatConfig but the duration is parsed from a Go duration string.
-type chatYAML struct {
-	Enabled       *bool   `yaml:"enabled"`
-	QuestionRoute string  `yaml:"questionRoute"`
-	Retention     *string `yaml:"retention"`
-}
-
-// Load is a test-only helper that reads and validates a config.yaml at
-// path. Parsing is strict: unknown fields are an error. Runtime code paths
-// read the same shape out of the config DB — the file-based layout was
-// removed for operators in issue #839.
-func Load(path string) (*Config, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	dec := yaml.NewDecoder(f)
-	dec.KnownFields(true)
-
-	var y configYAML
-	if err := dec.Decode(&y); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-
-	c := &Config{
-		RepoURL:              y.RepoURL,
-		Usernames:            y.Usernames,
-		BotUsernames:         y.BotUsernames,
-		BotUsername:          y.BotUsername,
-		ExclusionLabels:      y.ExclusionLabels,
-		HeadBranch:           y.HeadBranch,
-		RateLimitWindow:      DefaultRateLimitWindow,
-		RateLimitMax:         DefaultRateLimitMax,
-		DefaultPrompts:       true,
-		SupervisorNotifyURLs: y.SupervisorNotifyURLs,
-		IdleAlertWindow:      DefaultIdleAlertWindow,
-		StuckAlertWindow:     DefaultStuckAlertWindow,
-		WorkerImage:          y.WorkerImage,
-	}
-	if y.Devcontainer != nil {
-		c.Devcontainer = *y.Devcontainer
-	}
-	if y.DefaultPrompts != nil {
-		c.DefaultPrompts = *y.DefaultPrompts
-	}
-	if y.RateLimitWindow != nil {
-		d, err := time.ParseDuration(*y.RateLimitWindow)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s rateLimitWindow: %w", path, err)
-		}
-		c.RateLimitWindow = d
-	}
-	// Pointer-presence (not zero) tells "operator explicitly set this" from
-	// "field omitted", so writing rateLimitMax: 0 is surfaced as a validation
-	// error rather than silently overridden by the default.
-	if y.RateLimitMax != nil {
-		c.RateLimitMax = *y.RateLimitMax
-	}
-	if y.IdleAlertWindow != nil {
-		d, err := time.ParseDuration(*y.IdleAlertWindow)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s idleAlertWindow: %w", path, err)
-		}
-		c.IdleAlertWindow = d
-	}
-	if y.StuckAlertWindow != nil {
-		d, err := time.ParseDuration(*y.StuckAlertWindow)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s stuckAlertWindow: %w", path, err)
-		}
-		c.StuckAlertWindow = d
-	}
-	if y.Chat != nil {
-		if y.Chat.Enabled != nil {
-			c.Chat.Enabled = *y.Chat.Enabled
-		}
-		if y.Chat.QuestionRoute != "" {
-			c.Chat.QuestionRoute = y.Chat.QuestionRoute
-		}
-		if y.Chat.Retention != nil {
-			d, err := time.ParseDuration(*y.Chat.Retention)
-			if err != nil {
-				return nil, fmt.Errorf("parse %s chat.retention: %w", path, err)
-			}
-			c.Chat.Retention = d
-		}
-	}
-	if y.WebhookSecret != "" && y.WebhookSecretEnv != "" {
-		return nil, fmt.Errorf("invalid %s: webhookSecret and webhookSecretEnv are mutually exclusive", path)
-	}
-	switch {
-	case y.WebhookSecret != "":
-		c.WebhookSecret = y.WebhookSecret
-	case y.WebhookSecretEnv != "":
-		c.WebhookSecret = os.Getenv(y.WebhookSecretEnv)
-		if c.WebhookSecret == "" {
-			return nil, fmt.Errorf("invalid %s: webhookSecretEnv %q is unset or empty", path, y.WebhookSecretEnv)
-		}
-	}
-	c.applyDefaults()
-	if err := c.validate(); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", path, err)
-	}
-	return c, nil
 }
 
 func (c *Config) applyDefaults() {
