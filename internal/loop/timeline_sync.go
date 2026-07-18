@@ -69,13 +69,20 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	open := issue.State != "closed"
 	hasLoopLabel := len(loopLabels(*issue)) > 0
 	authorAllowed := r.authorAllowed(*issue)
+	// Loop-wide cooldown (#916): when the loop is parked in a rate-limit or
+	// auth cooldown, the top-of-body chip names the pause reason directly so
+	// the reader does not have to hunt through comments for the "resumes at
+	// …" note. Read errors are best-effort — a corrupt file must not blank
+	// the block, so we fall back to no-cooldown and let the timeline-derived
+	// chip render as normal.
+	cd := r.effectiveCooldown(ctx)
 	// Force-top ui-link first so applyWaitStateNote's own force-top lands the
 	// wait-state block above it — the settled order is wait-state → ui-link →
 	// body → timeline (#900). Doing both blocks in one pass keeps the write
 	// idempotent: on a steady-state tick newBody == issue.Body and no
 	// UpdateIssueBody call is made.
 	newBody := forceTopManagedSection(issue.Body, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
-	newBody = applyWaitStateNote(newBody, segs, waitingDeps, open, hasLoopLabel, authorAllowed)
+	newBody = applyWaitStateNote(newBody, segs, waitingDeps, open, hasLoopLabel, authorAllowed, cd)
 	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil

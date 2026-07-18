@@ -1471,20 +1471,12 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return err
 			}
 			r.cleanup(issue.Number)
-			errMsg := rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, "")
-			uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
-			note := fmt.Sprintf(
-				"agentloop: agent hit the Anthropic quota; pausing this loop until %s and will retry then. (%s) See [AgentLoop UI](%s) for account details.",
-				until.Format(time.RFC3339), errMsg, uiLink)
-			if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
-				return err
-			}
-			// Mark the originating issue as already notified about this
-			// cooldown so the per-issue start() notification does not post
-			// a duplicate comment on subsequent ticks (issue #469).
-			if err := r.store(issue.Number).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
-				return err
-			}
+			// The pause is surfaced by the agentloop:waitstate chip at the
+			// top of the issue body (rendered in syncTimelineSection). The
+			// old finishOne comment repeated itself every tick because the
+			// 30-minute cap in rateLimitWait keeps advancing "until", so its
+			// per-until idempotency key kept missing (#916). refreshAndSummarize
+			// below rewrites the chip against the fresh cooldown record.
 			r.stats.rateLimited++
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
@@ -3942,17 +3934,13 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 					errs = append(errs, fmt.Errorf("issue %d: annotate author skip: %w", issue.Number, err))
 				}
 			}
-			// Post a one-time comment on input issues blocked by the
-			// loop-wide cooldown so their owner sees why the loop has paused
-			// and when to expect it to resume (issue #469). Idempotent per
-			// cooldown event.
-			if until, err := r.getCooldown(); err != nil {
-				errs = append(errs, fmt.Errorf("issue %d: get cooldown: %w", issue.Number, err))
-			} else if !until.IsZero() && r.now().Before(until) {
-				if err := r.noteCooldownPause(ctx, issue.Number, until); err != nil {
-					errs = append(errs, fmt.Errorf("issue %d: cooldown notification: %w", issue.Number, err))
-				}
-			}
+			// The cooldown pause is surfaced by the agentloop:waitstate chip
+			// at the top of every affected issue's body (#916); the old
+			// per-issue comment repeated itself every tick because the
+			// idempotency key (the cooldown's until-timestamp) advanced as
+			// rateLimitWait's 30-minute cap kept sliding forward. The chip
+			// is updated by refreshAndSummarize on the same issue's next
+			// timeline sync, so no additional write is needed here.
 			continue
 		}
 		state, err := r.dependencyState(ctx, issue)
@@ -4596,49 +4584,31 @@ func (r *Runner) clearCooldown() error {
 	return err
 }
 
-// noteCooldownPause posts a comment on the issue explaining that the loop is
-// paused. It renders a rate-limit or auth-hold message depending on the
-// cooldown's persisted reason (see cooldownFile), and is idempotent per issue
-// per cooldown event. Callers are expected to have already verified that the
-// loop is in cooldown.
+// effectiveCooldown returns the currently active loop-wide cooldown as a
+// waitStateCooldown snapshot for the wait-state chip renderer (#916). A zero
+// value means "no active cooldown" and covers three cases:
 //
-// What counts as "one event" differs by reason. A rate-limit cooldown has a
-// meaningful deadline: it is set once, it expires, and the loop carries on, so
-// the until-timestamp identifies it and a later cooldown (different until)
-// legitimately earns a fresh comment. An auth hold has no such deadline — its
-// backstop re-arms for as long as the credentials stay broken — so it is
-// identified by the credentials fingerprint instead (issue #799). That key is
-// shared with handleAuthHold's park comment, so an issue that already reported
-// the auth failure does not also report being blocked by it.
-func (r *Runner) noteCooldownPause(ctx context.Context, n int, until time.Time) error {
+//   - no cooldown file on disk;
+//   - a cooldown whose until-timestamp is in the past;
+//   - an auth-reason cooldown that authHoldReleased already reports as
+//     resolved (an operator reconnect that has not yet triggered
+//     getCooldown's on-disk clear).
+//
+// Read errors are logged and collapse to the zero value so a corrupt cooldown
+// file can never blank the wait-state block on every open issue in the loop.
+func (r *Runner) effectiveCooldown(ctx context.Context) waitStateCooldown {
 	cd, err := r.readCooldown()
 	if err != nil {
-		return err
+		slog.WarnContext(ctx, "read cooldown for wait-state chip", "component", "loop", "loop", r.Repo.Name, "err", err)
+		return waitStateCooldown{}
 	}
-	var note, key, want string
-	switch cd.Reason {
-	case cooldownReasonAuth:
-		key, want = authNotifiedCredsKey, authEpisodeOf(cd)
-		note = "agentloop: this loop is paused because the Claude subscription needs re-authentication; " +
-			"an operator must reconnect via the AgentLoop UI. Will resume automatically once credentials are refreshed."
-	default:
-		key, want = cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)
-		note = fmt.Sprintf(
-			"agentloop: this loop is paused because it hit the Anthropic API rate limit; will resume after %s.",
-			until.Format(time.RFC3339))
+	if cd.Until.IsZero() || !r.now().Before(cd.Until) {
+		return waitStateCooldown{}
 	}
-	st := r.store(n)
-	have, _, err := st.Get(key)
-	if err != nil {
-		return err
+	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
+		return waitStateCooldown{}
 	}
-	if strings.TrimSpace(have) == want {
-		return nil
-	}
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
-		return err
-	}
-	return st.Set(key, want)
+	return waitStateCooldown{Until: cd.Until, Reason: cd.Reason}
 }
 
 func (r *Runner) now() time.Time {
