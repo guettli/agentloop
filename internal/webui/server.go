@@ -408,6 +408,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
 
+	// Anthropic-quota banner (issue #909). Hand-written for the same reason
+	// as /api/v1/claude-auth: it reports a daemon-wide state (loops parked
+	// in a rate-limit cooldown) that has no CRUD shape to codegen from.
+	// Authenticated per-handler (operator only). Registered before
+	// mountAPIv1 so this exact path is owned here.
+	s.mux.HandleFunc("GET /api/v1/agent-quota", s.handleAgentQuotaStatus)
+
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
 

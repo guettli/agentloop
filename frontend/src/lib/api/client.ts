@@ -79,6 +79,16 @@ export type ClaudeAuthStatus = {
   authHoldLoops?: string[];
 };
 
+// AgentQuotaStatus mirrors the hand-written /api/v1/agent-quota response
+// (see internal/webui/agentquota.go). It reports the loops currently parked
+// in an Anthropic-quota rate-limit cooldown so the SPA can render a global
+// banner similar to the reconnect one (issue #909).
+export type AgentQuotaStatus = {
+  active: boolean;
+  soonestLimitedUntil?: string;
+  loops?: { name: string; limitedUntil: string }[];
+};
+
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
 export class ApiError extends Error {
@@ -301,6 +311,10 @@ export const api = {
   startClaudeAuth: () => request<{ url: string }>("POST", "/api/v1/claude-auth/start"),
   submitClaudeAuthCode: (code: string) =>
     request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/code", { code }),
+
+  // Anthropic-quota banner (internal/webui/agentquota.go). Powers the global
+  // "agent hit the limit" banner in App.svelte (issue #909).
+  getAgentQuota: () => request<AgentQuotaStatus>("GET", "/api/v1/agent-quota"),
 
   logout: () => request<void>("POST", "/logout"),
 
