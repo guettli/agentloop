@@ -1102,17 +1102,24 @@ func parseClosesIssueNumber(body string) int {
 }
 
 // outputLabelSet is the set of every prompt's OutputLabel, used to recognise
-// terminal markers when resolving multi-loop-labelled issues.
+// terminal markers when resolving multi-loop-labelled issues. QuestionsLabel
+// (when set) is included too: both labels are terminal states for the plan
+// prompt — one means "ready to code", the other "waiting for reviewer
+// answers" — so multi-loop-label cleanup should treat either as the
+// prompt's terminal marker (issue #899).
 func (r *Runner) outputLabelSet() map[string]bool {
 	set := map[string]bool{}
 	for _, p := range r.Repo.Prompts {
 		set[p.OutputLabel] = true
+		if p.QuestionsLabel != "" {
+			set[p.QuestionsLabel] = true
+		}
 	}
 	return set
 }
 
 // managedLabels is the sorted, deduped union of every prompt's input,
-// in-process, output and CI-gate labels.
+// in-process, output, CI-gate and questions labels.
 func (r *Runner) managedLabels() []string {
 	set := map[string]bool{}
 	for _, p := range r.Repo.Prompts {
@@ -1121,6 +1128,9 @@ func (r *Runner) managedLabels() []string {
 		}
 		if p.CIGateLabel != "" {
 			set[p.CIGateLabel] = true
+		}
+		if p.QuestionsLabel != "" {
+			set[p.QuestionsLabel] = true
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -1538,8 +1548,19 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
-		if err := r.postResult(ctx, p, issue, res.Text); err != nil {
+		override, err := r.postResult(ctx, p, issue, res.Text)
+		if err != nil {
 			return err
+		}
+		// A plan run whose freshly-published body still carries open
+		// questions overrides today's OutputLabel choice with the
+		// prompt's QuestionsLabel — makes "waiting for the reviewer to
+		// answer" externally distinguishable from "ready to code"
+		// (issue #899). Only applied on a successful default transition
+		// so an explicit route (chat-park, escalation, handoff) still
+		// wins.
+		if override != "" && target == p.OutputLabel {
+			target = override
 		}
 	}
 	next := withLoopLabel(issue, target)
@@ -1567,8 +1588,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// pollPRFeedback's very next tick does not re-feed pre-existing comments
 	// (e.g. the original issue description follow-ups, or comments the
 	// agent's just-completed run already incorporated via maybeRedoForUpdate)
-	// as if they were new maintainer feedback.
-	if target == p.OutputLabel {
+	// as if they were new maintainer feedback. Also fires for QuestionsLabel
+	// so a plan that lands in the waiting-for-answers state does not re-feed
+	// stale comments on the next tick (issue #899).
+	if target == p.OutputLabel || (p.QuestionsLabel != "" && target == p.QuestionsLabel) {
 		r.baselineIssueFeedback(ctx, p, issue.Number)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
@@ -1672,7 +1695,7 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.Issue, res agent.Result) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if res.Text != "" {
-		if err := r.postResult(ctx, p, issue, res.Text); err != nil {
+		if _, err := r.postResult(ctx, p, issue, res.Text); err != nil {
 			return err
 		}
 	}
@@ -3054,20 +3077,37 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	return r.watchStartup(ctx, p, issue, info)
 }
 
-// pollPRFeedback checks every issue in the prompt's OutputLabel for new PR
-// review comments posted by an allowlisted user since the last forwarded
-// comment. When new comments are found it resumes the acpx session so the
-// agent can address the feedback and push a fix.
+// pollPRFeedback checks every issue in the prompt's OutputLabel — and, when
+// set, its QuestionsLabel — for new PR review comments posted by an
+// allowlisted user since the last forwarded comment. When new comments are
+// found it resumes the acpx session so the agent can address the feedback
+// and push a fix (or, for a plan-with-questions issue, revise the plan;
+// see issue #899).
 func (r *Runner) pollPRFeedback(ctx context.Context, p *config.Prompt) error {
-	issues, err := r.Tracker.ListIssuesByLabel(ctx, p.OutputLabel, false)
-	if err != nil {
-		return err
+	labels := []string{p.OutputLabel}
+	if p.QuestionsLabel != "" {
+		labels = append(labels, p.QuestionsLabel)
 	}
-	issues = r.filterByPRHints(issues)
+	seen := map[int]bool{}
 	var errs []error
-	for _, issue := range issues {
-		if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
-			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+	for _, lbl := range labels {
+		issues, err := r.Tracker.ListIssuesByLabel(ctx, lbl, false)
+		if err != nil {
+			return err
+		}
+		issues = r.filterByPRHints(issues)
+		for _, issue := range issues {
+			// An issue only ever carries one loop/* label at a time so the
+			// dedupe is defensive — a hand-labelled corner case would
+			// otherwise re-poll the same issue twice per tick and forward
+			// the same feedback twice.
+			if seen[issue.Number] {
+				continue
+			}
+			seen[issue.Number] = true
+			if err := r.pollPRFeedbackOne(ctx, p, issue); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -3432,10 +3472,19 @@ func (r *Runner) baselineIssueFeedback(ctx context.Context, p *config.Prompt, n 
 // prompt overwrites the same block, so the issue body always shows the
 // most recent plan and feedback is collected from issue comments.
 //
+// Returns the label the caller should transition the issue to. For a
+// comment-style postResult this is always "" (caller falls back to the
+// route target it already computed). For a plan-style postResult this is
+// either p.OutputLabel or p.QuestionsLabel depending on whether the
+// just-published body still carries an open "## Questions" list — the
+// seam that lets "ready to code" and "waiting for answers" be
+// externally distinguishable (issue #899). Returns "" from the plan
+// path only when the plan text was empty and no body update happened.
+//
 // A short footer identifying the acpx agent type (and operator-supplied
 // account label when set) is appended to comment results so users running
 // multiple agent logins can tell at a glance which one produced the output.
-func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) (string, error) {
 	body := text
 	acpxCfg := r.Acpx
 	if runDir, ok, err := r.store(issue.Number).LatestRunDir(); err == nil && ok {
@@ -3447,7 +3496,7 @@ func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.
 		body = text + "\n\n" + footer
 	}
 	if !p.UpdateIssueBody {
-		return r.Tracker.CreateComment(ctx, issue.Number, body)
+		return "", r.Tracker.CreateComment(ctx, issue.Number, body)
 	}
 	return r.publishPlanPR(ctx, p, issue, text)
 }

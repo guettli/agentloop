@@ -157,6 +157,20 @@ type Prompt struct {
 	// OutputLabel is set on success. Defaults to InputLabel + DoneSuffix.
 	OutputLabel string
 
+	// QuestionsLabel is the alternate output label agentloop moves an
+	// issue to when a successful run left open questions in its managed
+	// body section. Empty (the default) keeps today's behaviour: a
+	// successful run always transitions to OutputLabel. When set, the
+	// loop inspects the just-published body — if it still contains a
+	// `## Questions` list with at least one numbered item, the issue
+	// moves to QuestionsLabel instead of OutputLabel, so dashboards can
+	// tell "ready to code" (OutputLabel) apart from "waiting for the
+	// reviewer's answers" (QuestionsLabel). Comments arriving while the
+	// issue sits in QuestionsLabel re-trigger the agent through the same
+	// PR-feedback path used for OutputLabel. Only meaningful for prompts
+	// with UpdateIssueBody set (the built-in plan prompt).
+	QuestionsLabel string
+
 	// OpenOnly selects only open issues. Defaults to true.
 	OpenOnly bool
 
@@ -316,6 +330,7 @@ type frontMatter struct {
 	InputLabel                  string            `yaml:"inputLabel"`
 	InProcessLabel              string            `yaml:"inProcessLabel"`
 	OutputLabel                 string            `yaml:"outputLabel"`
+	QuestionsLabel              string            `yaml:"questionsLabel"`
 	OpenOnly                    *bool             `yaml:"openOnly"`
 	Concurrency                 *int              `yaml:"concurrency"`
 	Timeout                     *string           `yaml:"timeout"`
@@ -371,6 +386,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		InputLabel:                  fm.InputLabel,
 		InProcessLabel:              fm.InProcessLabel,
 		OutputLabel:                 fm.OutputLabel,
+		QuestionsLabel:              fm.QuestionsLabel,
 		OpenOnly:                    true,
 		Concurrency:                 DefaultConcurrency,
 		Timeout:                     DefaultTimeout,
@@ -540,6 +556,21 @@ func (p *Prompt) validate() error {
 			return fmt.Errorf("ciPassLabel %q must be in the %q namespace", p.CIPassLabel, LabelNamespace)
 		}
 	}
+	if p.QuestionsLabel != "" {
+		if !strings.HasPrefix(p.QuestionsLabel, LabelNamespace) {
+			return fmt.Errorf("questionsLabel %q must be in the %q namespace", p.QuestionsLabel, LabelNamespace)
+		}
+		for _, l := range []struct{ kind, val string }{
+			{"inputLabel", p.InputLabel},
+			{"inProcessLabel", p.InProcessLabel},
+			{"outputLabel", p.OutputLabel},
+			{"ciGateLabel", p.CIGateLabel},
+		} {
+			if l.val != "" && p.QuestionsLabel == l.val {
+				return fmt.Errorf("questionsLabel %q must differ from %s", p.QuestionsLabel, l.kind)
+			}
+		}
+	}
 	if p.AutoMergeLabel != "" && strings.HasPrefix(p.AutoMergeLabel, LabelNamespace) {
 		return fmt.Errorf("autoMergeLabel %q must NOT be in the %q namespace (it lives on the PR and must survive loop/* transitions)", p.AutoMergeLabel, LabelNamespace)
 	}
@@ -592,6 +623,7 @@ type marshalFrontMatter struct {
 	InputLabel                  string            `yaml:"inputLabel,omitempty"`
 	InProcessLabel              string            `yaml:"inProcessLabel,omitempty"`
 	OutputLabel                 string            `yaml:"outputLabel,omitempty"`
+	QuestionsLabel              string            `yaml:"questionsLabel,omitempty"`
 	OpenOnly                    *bool             `yaml:"openOnly,omitempty"`
 	Concurrency                 int               `yaml:"concurrency,omitempty"`
 	Timeout                     string            `yaml:"timeout,omitempty"`
@@ -623,6 +655,7 @@ func (p *Prompt) Marshal() ([]byte, error) {
 		InputLabel:            p.InputLabel,
 		InProcessLabel:        p.InProcessLabel,
 		OutputLabel:           p.OutputLabel,
+		QuestionsLabel:        p.QuestionsLabel,
 		CIGateLabel:           p.CIGateLabel,
 		CIPassLabel:           p.CIPassLabel,
 		AutoMergeLabel:        p.AutoMergeLabel,
