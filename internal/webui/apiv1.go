@@ -340,7 +340,9 @@ func (h *apiHandler) GetPlanDiff(w http.ResponseWriter, _ *http.Request, loop ap
 // GetPRDiff returns the three-dot diff of the PR associated with an issue,
 // computed from the shared clone-cache without contacting the forge for the
 // diff itself (issue #679). 404 when the issue has no recorded PR; 501 when
-// the daemon has no PR mirror wired (e.g. read-only `serve` mode).
+// the daemon has no PR mirror wired (e.g. read-only `serve` mode); 410 when
+// the PR's head branch has been deleted on the forge and no local SHA is
+// still resolvable (issue #876).
 func (h *apiHandler) GetPRDiff(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber) {
 	diff, err := h.s.cfg.Data.PRDiff(loop, int(number))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -349,6 +351,10 @@ func (h *apiHandler) GetPRDiff(w http.ResponseWriter, _ *http.Request, loop apiv
 	}
 	if errors.Is(err, ErrNoPRLookup) {
 		writeJSONError(w, http.StatusNotImplemented, "PR mirror not wired; cannot compute diff (read-only mode)")
+		return
+	}
+	if errors.Is(err, ErrPRRefsGone) {
+		writeJSONError(w, http.StatusGone, "PR head branch no longer exists on the forge; open the PR link to view the diff")
 		return
 	}
 	if err != nil {

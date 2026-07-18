@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type PRDiff as PRDiffPayload, type PRDiffFile } from "../lib/api/client";
+  import { api, ApiError, type PRDiff as PRDiffPayload, type PRDiffFile } from "../lib/api/client";
   import { links } from "../lib/router";
   import { diffLines, type DiffLine } from "../lib/diff";
 
@@ -8,6 +8,10 @@
 
   let payload = $state<PRDiffPayload | null>(null);
   let error = $state<string | null>(null);
+  // branchGone is set for the 410 case (PR head branch deleted on the forge,
+  // no local SHA still resolvable — issue #876). Renders a friendly empty
+  // state with an "Open PR" link instead of a raw git error.
+  let branchGone = $state(false);
   let loading = $state(true);
 
   // Files whose diff would be more than this many lines are collapsed by
@@ -24,8 +28,16 @@
     try {
       payload = await api.getPRDiff(loop, number);
       error = null;
+      branchGone = false;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (e instanceof ApiError && e.status === 410) {
+        branchGone = true;
+        error = null;
+      } else {
+        branchGone = false;
+        error = e instanceof Error ? e.message : String(e);
+      }
+      payload = null;
     } finally {
       loading = false;
     }
@@ -78,6 +90,15 @@
 
 {#if error}<p class="error">{error}</p>{/if}
 {#if loading && !payload}<p class="muted">Loading…</p>{/if}
+
+{#if branchGone}
+  <div class="card">
+    <p>The PR's head branch is no longer available on the forge — it was likely deleted after the PR was merged, and the local clone-cache no longer has the commit either.</p>
+    <p class="muted">
+      <a href={links.issue(loop, number)}>Return to issue #{number}</a> for the PR link.
+    </p>
+  </div>
+{/if}
 
 {#if payload}
   <div class="card summary">
@@ -145,6 +166,13 @@
 {/if}
 
 <style>
+  /* Raw server errors (e.g. an unexpected 500 carrying git stderr) can be one
+     long unbroken line; without wrapping they overflow the mobile viewport in
+     a giant red wall — issue #876. */
+  .error {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
   .summary {
     display: flex;
     gap: 0.5rem;
