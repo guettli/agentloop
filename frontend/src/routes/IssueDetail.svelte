@@ -204,9 +204,12 @@
 
 {#if detail}
   {@const iv = detail.issue}
-  <div class="row" style="justify-content:space-between;align-items:flex-start">
-    <h2 style="margin:0">#{iv.number} <span class="muted">({iv.prompt || "no prompt"})</span></h2>
-    <div class="row" style="gap:0.5rem">
+  <div class="row" style="justify-content:space-between;align-items:flex-start;gap:1rem">
+    <h2 style="margin:0">
+      #{iv.number} {iv.title || iv.prompt || "no title"}
+      {#if iv.title && iv.prompt}<span class="muted" style="font-weight:normal">({iv.prompt})</span>{/if}
+    </h2>
+    <div class="row" style="gap:0.5rem;flex-shrink:0">
       {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
       {#if isUrgent}<span class="badge amber">Urgent</span>{/if}
       {#if running}<span class="badge accent">agent running</span>{/if}
