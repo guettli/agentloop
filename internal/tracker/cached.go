@@ -336,6 +336,14 @@ func (c *CachedClient) FindPRByBranchPrefix(ctx context.Context, prefix string) 
 	return pr, nil
 }
 
+// FindMergedPRByBranchPrefix forwards straight to the live client. The mirror
+// does not index closed/merged PRs, and the caller (pollAutoMerge's safety
+// net, issue #893) only exercises this path when the open-PR sweep already
+// returned nothing — so this stays out of the hot path.
+func (c *CachedClient) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) (*PR, error) {
+	return c.under.FindMergedPRByBranchPrefix(ctx, prefix)
+}
+
 // ListPRsByLabel serves purely from the mirror, falling back on a mirror error.
 func (c *CachedClient) ListPRsByLabel(ctx context.Context, label string) ([]PR, error) {
 	rows, err := c.mirror.ListPRsByLabel(label)

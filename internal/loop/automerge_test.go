@@ -190,7 +190,10 @@ func TestAutoMergeMergesWhenLabelPresent(t *testing.T) {
 
 // TestAutoMergeClosesAlreadyMergedIssue: a PR merged out-of-band (e.g. by a
 // human) whose issue is still open gets closed by agentloop on the next tick,
-// with a PR-linking comment — no "Closes #N" linkage required.
+// with a PR-linking comment — no "Closes #N" linkage required. This exercises
+// the rare window where the forge still lists the merged PR in the open sweep
+// (real forges close a PR the moment it merges, so this is defensive coverage
+// alongside TestAutoMergeSafetyNetClosesIssueWhenPRMergedAndBranchGone).
 func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-done")
@@ -223,6 +226,114 @@ func TestAutoMergeClosesAlreadyMergedIssue(t *testing.T) {
 	}
 	if len(f.comments[1]) != commentsAfterFirst {
 		t.Errorf("closed issue should not be re-commented, got %v", f.comments[1])
+	}
+}
+
+// TestAutoMergeSafetyNetClosesIssueWhenPRMergedAndBranchGone (issue #893): a
+// code PR merged out-of-band drops out of the open-PR sweep the moment it
+// merges (and its head branch is often deleted), so FindPRByBranchPrefix
+// returns nil. With the safety net wired in, pollAutoMergeOne consults
+// FindMergedPRByBranchPrefix and closes the stranded still-open issue.
+func TestAutoMergeSafetyNetClosesIssueWhenPRMergedAndBranchGone(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	// No entry in prsByPrefix: the merged PR is no longer among open PRs.
+	f.mergedPRsByPrefix["issue-1-"] = &tracker.PR{
+		Number:  7,
+		Head:    "issue-1-foo",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+	f.prDetails[7] = &tracker.PRDetail{
+		Number:  7,
+		State:   "merged",
+		Merged:  true,
+		Head:    "issue-1-foo",
+		Base:    "main",
+		HTMLURL: "https://fake.example/pr/7",
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Errorf("already-merged PR must not be merged again, got %+v", f.merged)
+	}
+	if len(f.closed) != 1 || f.closed[0] != 1 {
+		t.Fatalf("expected issue #1 to be closed, got %+v", f.closed)
+	}
+	if got := f.comments[1]; len(got) == 0 || !strings.Contains(got[len(got)-1], "https://fake.example/pr/7") {
+		t.Errorf("closing comment should link the PR, got %v", got)
+	}
+	// Second tick: issue is now closed, the OutputLabel rescan still visits it
+	// (openOnly=false) but pollAutoMergeOne short-circuits before the merged
+	// lookup because issue.State != "open".
+	callsBefore := f.findMergedPRCalls
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if len(f.closed) != 1 {
+		t.Errorf("issue should not be closed twice, got %+v", f.closed)
+	}
+	if f.findMergedPRCalls != callsBefore {
+		t.Errorf("merged-PR lookup should not fire once the issue is closed, got %d new calls", f.findMergedPRCalls-callsBefore)
+	}
+}
+
+// TestAutoMergeSafetyNetIgnoresPRClosedWithoutMerge (issue #893): a PR closed
+// without merging is out of scope — the human closed it deliberately. The
+// merged-PR lookup returns nil, the issue stays open, and no comment is
+// posted.
+func TestAutoMergeSafetyNetIgnoresPRClosedWithoutMerge(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	// No open PR, and no merged PR either: mergedPRsByPrefix is empty.
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.closed) != 0 {
+		t.Errorf("issue must stay open when no merged PR exists, got closed=%+v", f.closed)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Errorf("no comment expected, got %v", f.comments[1])
+	}
+	// The safety net was consulted (issue is open, no open PR): one call.
+	if f.findMergedPRCalls != 1 {
+		t.Errorf("expected exactly one FindMergedPRByBranchPrefix call, got %d", f.findMergedPRCalls)
+	}
+}
+
+// TestAutoMergeSafetyNetSkipsWhenOpenPRExists (issue #893): the safety net is
+// only consulted when the open-PR sweep returns nil. As long as an open PR
+// still matches the issue's branch prefix, the merged-PR lookup is skipped
+// entirely — the existing per-PR path handles the merge decision.
+func TestAutoMergeSafetyNetSkipsWhenOpenPRExists(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done")
+	seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+	// A stale merged PR under the same prefix would be a landmine if the
+	// safety-net lookup were consulted unconditionally.
+	f.mergedPRsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 99, Head: "issue-1-earlier", HTMLURL: "https://fake.example/pr/99",
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if f.findMergedPRCalls != 0 {
+		t.Errorf("merged-PR lookup should not fire while an open PR still matches, got %d calls", f.findMergedPRCalls)
+	}
+	if len(f.closed) != 0 {
+		t.Errorf("no automerge marker: PR stays waiting-for-review, issue must not be closed; got closed=%+v", f.closed)
 	}
 }
 
