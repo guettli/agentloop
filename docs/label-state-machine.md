@@ -60,6 +60,13 @@ delete-branch-on-merge): the auto-merge scan looks for a merged PR under
 the issue's branch prefix and closes the stranded issue with a
 PR-linking comment.
 
+When an issue reaches `loop/code-done` without the `automerge` label, the
+Web UI surfaces a guidance card at the top of the issue with three
+options: **Enable auto-merge** (adds the label so agentloop merges as
+soon as CI is green), **Review PR** (opens the PR in the forge) and
+**Request changes** (focuses the comment box; a comment resumes the
+coding agent).
+
 Drop a file in `prompts/` to override or extend the built-ins; see
 [`internal/config/defaults/`](https://github.com/guettli/agentloop/tree/main/internal/config/defaults)
 for the built-in sources.

@@ -162,7 +162,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "code.md"),
-		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\nBody.\n"), 0o644); err != nil {
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\nautoMergeLabel: automerge\n---\nBody.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

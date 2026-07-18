@@ -235,6 +235,10 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/urgent`),
   clearUrgent: (loop: string, n: number) =>
     request<void>("DELETE", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/urgent`),
+  markAutomerge: (loop: string, n: number) =>
+    request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/automerge`),
+  clearAutomerge: (loop: string, n: number) =>
+    request<void>("DELETE", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/automerge`),
   comment: (loop: string, n: number, text: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
   abandon: (loop: string, n: number) =>

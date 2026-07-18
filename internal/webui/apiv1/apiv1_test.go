@@ -80,6 +80,10 @@ func (stubServer) MarkIssueUrgent(http.ResponseWriter, *http.Request, string, in
 }
 func (stubServer) ClearIssueUrgent(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) MarkIssueAutomerge(http.ResponseWriter, *http.Request, string, int32) {
+}
+func (stubServer) ClearIssueAutomerge(http.ResponseWriter, *http.Request, string, int32) {
+}
 func (stubServer) CommentOnIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
 func (stubServer) AbandonIssue(http.ResponseWriter, *http.Request, string, int32) {
