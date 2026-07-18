@@ -220,16 +220,6 @@ const retargetAttemptsKey = "retarget-attempts"
 // (e.g. branch protection forbidding the new base) escalates promptly.
 const maxRetargetAttempts = 3
 
-// cooldownNotifiedUntilKey is the per-issue meta key recording the RFC3339
-// timestamp of the loop-wide cooldown the issue was most recently notified
-// about. Used as the idempotency key by noteCooldownPause so that an issue
-// blocked by the cooldown receives at most one explanatory comment per
-// cooldown event (a fresh cooldown with a different until-time triggers a
-// new comment). Intentionally NOT reset by cleanup: a harmless stale value
-// after the cooldown expires costs nothing and a fresh cooldown will
-// overwrite it.
-const cooldownNotifiedUntilKey = "cooldown-notified-until"
-
 // authNotifiedCredsKey is the per-issue meta key recording the auth episode
 // (the credentials fingerprint, see authEpisode) the issue was most recently
 // notified about. It is the idempotency key for the auth-hold park comment.
@@ -241,7 +231,8 @@ const cooldownNotifiedUntilKey = "cooldown-notified-until"
 // minutes for as long as nobody reconnects. The fingerprint does not roll: it
 // changes only when the credentials are actually replaced, which is exactly
 // the boundary between one auth event and the next. Intentionally NOT reset
-// by cleanup, for the same reason as cooldownNotifiedUntilKey.
+// by cleanup: a harmless stale value costs nothing and the next auth event
+// will overwrite it.
 const authNotifiedCredsKey = "auth-notified-creds"
 
 // manualRestartPendingKey is the per-issue meta marker recording that this

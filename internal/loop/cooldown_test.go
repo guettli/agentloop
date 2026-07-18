@@ -116,13 +116,16 @@ func TestRunnerCooldown(t *testing.T) {
 	}
 }
 
-// TestStartCommentsOnCooldownSkip is the issue #469 regression test: an input
-// issue blocked by the loop-wide cooldown receives a one-time comment naming
-// the rate-limit pause and when the loop will resume, so its owner is not
-// left wondering why nothing is happening. The comment is idempotent per
-// cooldown event — repeated ticks during the same cooldown do not spam the
-// issue.
-func TestStartCommentsOnCooldownSkip(t *testing.T) {
+// TestStartCooldownSkipSurfacesInBody is the #916 regression test: an input
+// issue blocked by the loop-wide cooldown must NOT collect a comment on every
+// tick. The pause is surfaced by the agentloop:waitstate chip at the top of
+// the body instead, and the chip is rewritten in place on every tick so a
+// shifting "until" timestamp updates without appending anything.
+//
+// Was TestStartCommentsOnCooldownSkip before #916 — that test's contract was
+// backwards (repeat comments were considered a feature). The new contract is
+// zero comments, and the chip carries the "resumes at …" note.
+func TestStartCooldownSkipSurfacesInBody(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 	r := newRunner(t, f, "")
@@ -135,27 +138,25 @@ func TestStartCommentsOnCooldownSkip(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("expected one cooldown comment, got %v", f.comments[1])
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("cooldown pause must not create comments, got %v", f.comments[1])
 	}
-	c := f.comments[1][0]
-	if !strings.Contains(c, "rate limit") {
-		t.Errorf("comment does not name the rate limit: %q", c)
-	}
-	if !strings.Contains(c, until.Format(time.RFC3339)) {
-		t.Errorf("comment does not name the resume time %s: %q", until.Format(time.RFC3339), c)
+	body := f.issues[1].Body
+	if !strings.Contains(body, "🚦 paused — Anthropic quota resumes at "+until.UTC().Format(time.RFC3339)) {
+		t.Errorf("wait-state chip missing rate-limit note for until=%s, body=\n%s", until.UTC().Format(time.RFC3339), body)
 	}
 
-	// A second tick in the same cooldown must not add another comment.
+	// A second tick in the same cooldown still creates no comments — the
+	// chip is idempotent.
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run #2: %v", err)
 	}
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("expected exactly one cooldown comment after two ticks, got %v", f.comments[1])
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("second tick must not create a comment either, got %v", f.comments[1])
 	}
 
-	// A fresh cooldown event with a different until-time must trigger a new
-	// comment — the resume time has changed and the owner needs to know.
+	// A fresh cooldown event with a different until-time must update the
+	// chip in place — the old rate-limit line goes, the new one takes over.
 	fresh := until.Add(time.Hour)
 	if err := r.setCooldown(fresh); err != nil {
 		t.Fatal(err)
@@ -163,21 +164,25 @@ func TestStartCommentsOnCooldownSkip(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run #3: %v", err)
 	}
-	if len(f.comments[1]) != 2 {
-		t.Fatalf("expected a second comment for the fresh cooldown event, got %v", f.comments[1])
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("a bumped cooldown must not create a comment either, got %v", f.comments[1])
 	}
-	if !strings.Contains(f.comments[1][1], fresh.Format(time.RFC3339)) {
-		t.Errorf("fresh-cooldown comment does not name the new resume time: %q", f.comments[1][1])
+	body = f.issues[1].Body
+	if strings.Contains(body, until.UTC().Format(time.RFC3339)) {
+		t.Errorf("stale until timestamp still in body after cooldown was refreshed, body=\n%s", body)
+	}
+	if !strings.Contains(body, "🚦 paused — Anthropic quota resumes at "+fresh.UTC().Format(time.RFC3339)) {
+		t.Errorf("wait-state chip missing refreshed rate-limit note for until=%s, body=\n%s", fresh.UTC().Format(time.RFC3339), body)
 	}
 }
 
-// TestRateLimitCommentOmitsAccountEmail is the issue #574 regression test:
-// when ParseResult tags a rate_limit ErrorMessage with the operator's Claude
-// account email (" (account: <email>)"), finishOne must strip that suffix
-// before posting the cooldown comment and link to the AgentLoop UI for the
-// operator-visible details instead — the account email is internal and must
-// not leak into the public issue comment.
-func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
+// TestRateLimitFinishNoComment is the #916 regression test for the finishOne
+// rate-limit path. When a run hits the Anthropic quota, finishOne must park
+// the loop in a cooldown without creating a per-issue comment — the pause is
+// surfaced by the wait-state chip at the top of the issue body instead. This
+// replaces the old #574 assertion (the account-email stripping in the now-
+// deleted comment); the account email cannot leak into an unposted comment.
+func TestRateLimitFinishNoComment(t *testing.T) {
 	origHome := os.Getenv("HOME")
 	defer func() { _ = os.Setenv("HOME", origHome) }()
 
@@ -205,7 +210,8 @@ func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// errorKind=rate_limit triggers ParseResult's account-suffix injection.
+	// errorKind=rate_limit triggers ParseResult's account-suffix injection —
+	// which is fine because nothing gets posted publicly any more.
 	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You're out of extra usage · resets 1pm (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
 	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
 		t.Fatal(err)
@@ -214,22 +220,27 @@ func TestRateLimitCommentOmitsAccountEmail(t *testing.T) {
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("expected one cooldown comment, got %v", f.comments[1])
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("rate-limit finish must not post a comment (#916); got %v", f.comments[1])
 	}
-	c := f.comments[1][0]
-	if strings.Contains(c, email) {
-		t.Errorf("cooldown comment must not contain the account email: %q", c)
+	// The cooldown must have been armed regardless — the chip depends on it.
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
 	}
-	if strings.Contains(c, "account:") {
-		t.Errorf("cooldown comment must not contain the \"account:\" suffix: %q", c)
+	if cd.Until.IsZero() {
+		t.Fatal("cooldown must be set after a rate-limit finish")
 	}
-	wantLink := "https://agentloop.thomas-guettler.de/issues/r/1"
-	if !strings.Contains(c, wantLink) {
-		t.Errorf("cooldown comment must link to the AgentLoop UI (%s): %q", wantLink, c)
+	// And the wait-state chip must have taken over the top of the body.
+	body := f.issues[1].Body
+	if !strings.Contains(body, "🚦 paused — Anthropic quota resumes at "+cd.Until.UTC().Format(time.RFC3339)) {
+		t.Errorf("wait-state chip missing rate-limit note for until=%s, body=\n%s", cd.Until.UTC().Format(time.RFC3339), body)
 	}
-	if !strings.Contains(c, "AgentLoop UI") {
-		t.Errorf("cooldown comment must name the AgentLoop UI: %q", c)
+	// The account-email must not leak into the body (the old comment path
+	// stripped it before posting; the chip only carries the reset timestamp,
+	// so this is a pin against a regression that inlines res.ErrorMessage).
+	if strings.Contains(body, email) {
+		t.Errorf("wait-state chip must not contain the account email: %s", body)
 	}
 }
 
@@ -721,31 +732,26 @@ func TestAuthCooldownReleasedOnValidCredentials(t *testing.T) {
 	}
 }
 
-// TestStartCooldownSkipNoCommentForOriginator is the other half of the issue
-// #469 invariant: the issue whose own run hit the Anthropic quota already
-// received the explanatory comment in finishOne, so start() must not post a
-// duplicate cooldown comment on subsequent ticks while the cooldown is still
-// in effect. finishOne records the issue as already-notified by writing the
-// idempotency key; this test exercises that contract directly.
-func TestStartCooldownSkipNoCommentForOriginator(t *testing.T) {
+// TestStartCooldownSkipStableAcrossTicks is the #916 companion to
+// TestStartCooldownSkipSurfacesInBody: five successive ticks while the loop is
+// parked in the same rate-limit cooldown must add zero comments. Was
+// TestStartCooldownSkipNoCommentForOriginator before #916 — the old test
+// relied on the cooldownNotifiedUntilKey dedup, which the fix removed entirely.
+func TestStartCooldownSkipStableAcrossTicks(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
 	r := newRunner(t, f, "")
 
-	until := now().Add(2 * time.Hour)
-	if err := r.setCooldown(until); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate finishOne having already commented on this issue and recorded
-	// the notification key — no further comment expected from start().
-	if err := r.store(1).Set(cooldownNotifiedUntilKey, until.UTC().Format(time.RFC3339)); err != nil {
+	if err := r.setCooldown(now().Add(2 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := r.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if len(f.comments[1]) != 0 {
-		t.Fatalf("expected no cooldown comment when the issue was pre-notified, got %v", f.comments[1])
+	for i := range 5 {
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run #%d: %v", i, err)
+		}
+		if len(f.comments[1]) != 0 {
+			t.Fatalf("cooldown pause must not create comments across ticks; tick %d has %v", i, f.comments[1])
+		}
 	}
 }

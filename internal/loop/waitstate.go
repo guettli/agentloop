@@ -3,6 +3,7 @@ package loop
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // waitStateMarker delimits the agentloop-managed section that pins a
@@ -27,6 +28,18 @@ const waitStateMarker = "agentloop:waitstate"
 // from a body written before the rollout.
 const seenMarker = "agentloop:seen"
 
+// waitStateCooldown is the effective loop-wide cooldown snapshot the
+// wait-state chip specialises on (#916). A zero Until means "no active
+// cooldown"; the chip then falls through to the timeline-derived reason.
+// Reason mirrors cooldownFile.Reason: empty string is a rate-limit cooldown,
+// cooldownReasonAuth is a Claude re-authentication hold. Callers filter to
+// active cooldowns before calling the renderer — the renderer trusts Until
+// as-is and treats any non-zero value as "still in effect".
+type waitStateCooldown struct {
+	Until  time.Time
+	Reason string
+}
+
 // renderWaitStateNote returns the markdown body for the
 // "<!-- agentloop:waitstate -->" block. It ALWAYS returns a non-empty chip so
 // every issue carries a single, accurate "Current state:" line (#591):
@@ -39,6 +52,13 @@ const seenMarker = "agentloop:seen"
 //     author as the reason (#872): agentloop skips the issue outright, so a
 //     comment about a missing loop/* label would be misleading — a label
 //     added later would not change the author verdict.
+//   - An open issue parked in an active loop-wide cooldown renders a
+//     "paused" chip that names the cooldown reason (#916). The chip pins the
+//     rate-limit reset time so a reader sees when the loop resumes without
+//     agentloop having to append a comment every tick, and it wins over the
+//     timeline-derived reason because "waiting for agent" while the loop is
+//     provably parked would misdirect a reader into thinking an agent might
+//     start at any moment.
 //   - An open issue with no classified segment yet and no loop/* label
 //     renders a "won't process" note (#625): agentloop only processes issues
 //     that carry a loop/* label, so the reporter needs to see that a human
@@ -58,12 +78,20 @@ const seenMarker = "agentloop:seen"
 // referenced issue, which is why we emit "#N" tokens rather than explicit
 // markdown links: it keeps the wording readable in the raw source and works
 // without knowing the repository URL.
-func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool) string {
+func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool, cd waitStateCooldown) string {
 	if !open {
 		return "**Current state:** ✅ closed"
 	}
 	if !authorAllowed {
 		return "**Current state:** ⚠️ AgentLoop won't process this issue because its author is not in the `usernames` allowlist."
+	}
+	// Cooldown wins over both fallback and timeline-derived chips: the loop
+	// is provably parked, so any "waiting for agent" text below would be
+	// misleading. It still sits BELOW closed / author-disallowed because
+	// those are terminal / structural verdicts an active cooldown does not
+	// change (#916).
+	if !cd.Until.IsZero() {
+		return "**Current state:** " + renderCooldownChip(cd)
 	}
 	if len(segs) == 0 {
 		if !hasLoopLabel {
@@ -77,6 +105,18 @@ func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, 
 		chip = "💤 waiting for depends-on " + formatDependsOnRefs(waitingDeps)
 	}
 	return "**Current state:** " + chip
+}
+
+// renderCooldownChip returns the "paused" chip text for an active loop-wide
+// cooldown (#916). The rate-limit variant pins the RFC3339 reset time so a
+// reader sees when the loop will resume without needing a separate comment;
+// the auth variant carries no timestamp because the backstop is not the
+// primary release signal (an operator reconnect is).
+func renderCooldownChip(cd waitStateCooldown) string {
+	if cd.Reason == cooldownReasonAuth {
+		return "🔐 paused — Claude subscription needs re-authentication"
+	}
+	return fmt.Sprintf("🚦 paused — Anthropic quota resumes at %s", cd.Until.UTC().Format(time.RFC3339))
 }
 
 // formatDependsOnRefs renders the trailing "issue #N" / "issues #A, #B"
@@ -106,7 +146,7 @@ func formatDependsOnRefs(deps []int) string {
 //
 // Any leftover agentloop:seen block from before the #591 rollout is stripped
 // in the same write so a reader never sees two "Current state:" lines.
-func applyWaitStateNote(body string, segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool) string {
+func applyWaitStateNote(body string, segs []Segment, waitingDeps []int, open, hasLoopLabel, authorAllowed bool, cd waitStateCooldown) string {
 	body = stripManagedSection(body, seenMarker)
-	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingDeps, open, hasLoopLabel, authorAllowed))
+	return forceTopManagedSection(body, waitStateMarker, renderWaitStateNote(segs, waitingDeps, open, hasLoopLabel, authorAllowed, cd))
 }
