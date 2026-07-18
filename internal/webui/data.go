@@ -892,6 +892,47 @@ func (d *Data) AuthHeldLoops(now time.Time) []string {
 	return held
 }
 
+// QuotaHeldLoop names a loop parked in an Anthropic-quota rate-limit
+// cooldown and the moment the loop is scheduled to resume.
+type QuotaHeldLoop struct {
+	Name  string    `json:"name"`
+	Until time.Time `json:"until"`
+}
+
+// QuotaHeldLoops returns the loops currently parked in a rate-limit (non-auth)
+// cooldown that has not yet lapsed — the loops whose agent runs are paused
+// because the Anthropic API returned a "hit the limit" quota error (see the
+// setCooldown / rateLimitWait path in internal/loop). Symmetric with
+// AuthHeldLoops: a loop whose cooldown file is missing or malformed is simply
+// not held, and a broken file must not hide the banner for the others.
+//
+// Sorted by (Until asc, Name asc) so callers can render the soonest resume
+// first and get a stable order across polls.
+func (d *Data) QuotaHeldLoops(now time.Time) []QuotaHeldLoop {
+	loops, err := d.Loops()
+	if err != nil {
+		return nil
+	}
+	var held []QuotaHeldLoop
+	for _, l := range loops {
+		cd, err := d.Cooldown(l.Name)
+		if err != nil {
+			continue
+		}
+		if !cd.Held || cd.Reason == CooldownReasonAuth || !now.Before(cd.Until) {
+			continue
+		}
+		held = append(held, QuotaHeldLoop{Name: l.Name, Until: cd.Until})
+	}
+	sort.SliceStable(held, func(i, j int) bool {
+		if !held[i].Until.Equal(held[j].Until) {
+			return held[i].Until.Before(held[j].Until)
+		}
+		return held[i].Name < held[j].Name
+	})
+	return held
+}
+
 // GlobalLock reads the global lock file.
 func (d *Data) GlobalLock() (GlobalLockView, error) {
 	info, ok, err := lock.Read(d.GlobalLockFile)
