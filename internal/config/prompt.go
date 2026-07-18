@@ -3,8 +3,6 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -354,19 +352,10 @@ type frontMatter struct {
 	Default                     string            `yaml:"default"`
 }
 
-// LoadPrompt reads and validates a prompt file. Front-matter parsing is strict:
-// unknown fields are an error.
-func LoadPrompt(path string) (*Prompt, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return parsePrompt(strings.TrimSuffix(filepath.Base(path), ".md"), path, content)
-}
-
-// parsePrompt is the shared front-matter + body parser used by LoadPrompt (on
-// disk) and LoadDefaultPrompt (embedded). name becomes Prompt.Name; pathLabel
-// is the source label used in error messages and stored as Prompt.Path.
+// parsePrompt is the shared front-matter + body parser used by LoadPrompt (a
+// test-only file loader under loader_test.go) and LoadDefaultPrompt (embedded
+// defaults, part of runtime code). name becomes Prompt.Name; pathLabel is the
+// source label used in error messages and stored as Prompt.Path.
 func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	front, body, err := splitFrontMatter(content)
 	if err != nil {
@@ -613,128 +602,6 @@ func (p *Prompt) validate() error {
 		}
 	}
 	return nil
-}
-
-// marshalFrontMatter is the "for output" mirror of frontMatter: every field
-// uses omitempty so a prompt that only sets its three required labels renders
-// a two-line front-matter block. Kept separate from frontMatter so the load
-// path's strict pointer-based decode stays untouched.
-type marshalFrontMatter struct {
-	InputLabel                  string            `yaml:"inputLabel,omitempty"`
-	InProcessLabel              string            `yaml:"inProcessLabel,omitempty"`
-	OutputLabel                 string            `yaml:"outputLabel,omitempty"`
-	QuestionsLabel              string            `yaml:"questionsLabel,omitempty"`
-	OpenOnly                    *bool             `yaml:"openOnly,omitempty"`
-	Concurrency                 int               `yaml:"concurrency,omitempty"`
-	Timeout                     string            `yaml:"timeout,omitempty"`
-	MaxRestarts                 *int              `yaml:"maxRestarts,omitempty"`
-	MaxInfraRetries             *int              `yaml:"maxInfraRetries,omitempty"`
-	MaxTimeouts                 *int              `yaml:"maxTimeouts,omitempty"`
-	CIGateLabel                 string            `yaml:"ciGateLabel,omitempty"`
-	MaxCIFixes                  *int              `yaml:"maxCIFixes,omitempty"`
-	CIPendingTimeout            string            `yaml:"ciPendingTimeout,omitempty"`
-	MaxIssueUpdates             *int              `yaml:"maxIssueUpdates,omitempty"`
-	MaxPRFeedback               *int              `yaml:"maxPRFeedback,omitempty"`
-	CIPassLabel                 string            `yaml:"ciPassLabel,omitempty"`
-	AutoMergeLabel              string            `yaml:"autoMergeLabel,omitempty"`
-	WaitingForReviewLabel       string            `yaml:"waitingForReviewLabel,omitempty"`
-	MergeMethod                 string            `yaml:"mergeMethod,omitempty"`
-	MaxConflictFixes            *int              `yaml:"maxConflictFixes,omitempty"`
-	MergeFixConcurrency         *int              `yaml:"mergeFixConcurrency,omitempty"`
-	MaxUnknownMergeabilityPolls *int              `yaml:"maxUnknownMergeabilityPolls,omitempty"`
-	Routes                      map[string]string `yaml:"routes,omitempty"`
-	UpdateIssueBody             *bool             `yaml:"updateIssueBody,omitempty"`
-}
-
-// Marshal renders p as a prompt file (YAML front-matter + markdown body)
-// ready to write to disk. Fields set to their package-level default are
-// omitted so the exported prompt stays close in shape to what an operator
-// wrote by hand. Used by `agentloop config export` (issue #687).
-func (p *Prompt) Marshal() ([]byte, error) {
-	fm := marshalFrontMatter{
-		InputLabel:            p.InputLabel,
-		InProcessLabel:        p.InProcessLabel,
-		OutputLabel:           p.OutputLabel,
-		QuestionsLabel:        p.QuestionsLabel,
-		CIGateLabel:           p.CIGateLabel,
-		CIPassLabel:           p.CIPassLabel,
-		AutoMergeLabel:        p.AutoMergeLabel,
-		WaitingForReviewLabel: p.WaitingForReviewLabel,
-		Routes:                p.Routes,
-	}
-	if !p.OpenOnly {
-		b := false
-		fm.OpenOnly = &b
-	}
-	if p.Concurrency != 0 && p.Concurrency != DefaultConcurrency {
-		fm.Concurrency = p.Concurrency
-	}
-	if p.Timeout != 0 && p.Timeout != DefaultTimeout {
-		fm.Timeout = p.Timeout.String()
-	}
-	if p.MaxRestarts != DefaultMaxRestarts {
-		v := p.MaxRestarts
-		fm.MaxRestarts = &v
-	}
-	if p.MaxInfraRetries != DefaultMaxInfraRetries {
-		v := p.MaxInfraRetries
-		fm.MaxInfraRetries = &v
-	}
-	if p.MaxTimeouts != DefaultMaxTimeouts {
-		v := p.MaxTimeouts
-		fm.MaxTimeouts = &v
-	}
-	if p.MaxCIFixes != DefaultMaxCIFixes {
-		v := p.MaxCIFixes
-		fm.MaxCIFixes = &v
-	}
-	if p.CIPendingTimeout != 0 && p.CIPendingTimeout != DefaultCIPendingTimeout {
-		fm.CIPendingTimeout = p.CIPendingTimeout.String()
-	}
-	if p.MaxIssueUpdates != DefaultMaxIssueUpdates {
-		v := p.MaxIssueUpdates
-		fm.MaxIssueUpdates = &v
-	}
-	if p.MaxPRFeedback != DefaultMaxPRFeedback {
-		v := p.MaxPRFeedback
-		fm.MaxPRFeedback = &v
-	}
-	if p.MergeMethod != "" && p.MergeMethod != DefaultMergeMethod {
-		fm.MergeMethod = p.MergeMethod
-	}
-	if p.MaxConflictFixes != DefaultMaxConflictFixes {
-		v := p.MaxConflictFixes
-		fm.MaxConflictFixes = &v
-	}
-	if p.MergeFixConcurrency != DefaultMergeFixConcurrency {
-		v := p.MergeFixConcurrency
-		fm.MergeFixConcurrency = &v
-	}
-	if p.MaxUnknownMergeabilityPolls != DefaultMaxUnknownMergeabilityPolls {
-		v := p.MaxUnknownMergeabilityPolls
-		fm.MaxUnknownMergeabilityPolls = &v
-	}
-	if p.UpdateIssueBody {
-		b := true
-		fm.UpdateIssueBody = &b
-	}
-	// waitingForReviewLabel defaults to DefaultWaitingForReviewLabel when
-	// autoMergeLabel is set — suppress it in that case so the exported
-	// document does not re-declare the loader default.
-	if p.WaitingForReviewLabel == DefaultWaitingForReviewLabel && p.AutoMergeLabel != "" {
-		fm.WaitingForReviewLabel = ""
-	}
-	front, err := yaml.Marshal(fm)
-	if err != nil {
-		return nil, fmt.Errorf("marshal prompt front-matter: %w", err)
-	}
-	body := strings.TrimSpace(p.Body)
-	out := []byte("---\n")
-	out = append(out, front...)
-	out = append(out, []byte("---\n\n")...)
-	out = append(out, []byte(body)...)
-	out = append(out, '\n')
-	return out, nil
 }
 
 // splitFrontMatter separates a leading "---" delimited YAML block from the body.

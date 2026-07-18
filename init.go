@@ -1,120 +1,40 @@
 package main
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
+	"errors"
 
-	forges "github.com/git-pkgs/forge"
 	"github.com/spf13/cobra"
-
-	"github.com/guettli/agentloop/internal/config"
-	"github.com/guettli/agentloop/internal/loop"
 )
 
-// newInitCmd implements: agentloop init [--out dir] [--repo-data dir] <repo-url>
-//
-// Scaffolds a repo/<repo>/ directory on disk (config.yaml, acpx-config,
-// prompts/) that an operator loads into the config DB via
-// `agentloop config import <dir>`. The daemon itself never reads --out at
-// runtime any more (issue #687: the config DB is the sole source of truth).
+// errInitRemoved is the operator-facing message printed when someone runs
+// `agentloop init` after the file layout was removed in issue #839. Kept as a
+// package-level sentinel so tests can assert on it without duplicating the
+// wording.
+var errInitRemoved = errors.New(
+	"`agentloop init` was removed (issue #839): the repo/ layout and config.yaml " +
+		"are no longer used — provision repos through the Web UI " +
+		"(`agentloop webui`, \"Add repo\" flow, issue #700)")
+
+// newInitCmd registers the deprecated init subcommand as a hard-fail stub so
+// operators running old scripts see the migration message instead of a bare
+// "unknown command" error. The flags are accepted silently for the same
+// reason: an argv left over from a pre-#839 script would otherwise fail with
+// a flag-parse error before the user sees the migration hint.
 func newInitCmd() *cobra.Command {
 	var outDir, dataDir string
 	cmd := &cobra.Command{
-		Use:           "init <repo-url>",
-		Short:         "Scaffold a repo directory ready for `agentloop config import`",
-		Args:          cobra.ExactArgs(1),
+		Use:           "init [repo-url]",
+		Short:         "Removed in issue #839 — provision repos through the Web UI",
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedData, err := resolveDataDir(dataDir)
-			if err != nil {
-				return err
-			}
-			return initRepo(outDir, resolvedData, args[0])
+			return errInitRemoved
 		},
 	}
-	cmd.Flags().StringVar(&outDir, "out", "repo", "directory to scaffold the repo into")
-	cmd.Flags().StringVar(&dataDir, "repo-data", "", "runtime data directory to create; default: "+dataDirFlagHelp)
+	cmd.Flags().StringVar(&outDir, "out", "repo", "removed; kept for legacy scripts")
+	cmd.Flags().StringVar(&dataDir, "repo-data", "", "removed; kept for legacy scripts")
+	_ = cmd.Flags().MarkHidden("out")
+	_ = cmd.Flags().MarkHidden("repo-data")
 	return cmd
-}
-
-// initRepo scaffolds repoDir/<repo> (config.yaml, acpx-config, prompts/) and
-// creates dataDir. It refuses to overwrite an existing repo directory.
-func initRepo(repoDir, dataDir, repoURL string) error {
-	_, owner, repo, err := forges.ParseRepoURL(repoURL)
-	if err != nil {
-		return fmt.Errorf("parse repo URL: %w", err)
-	}
-
-	dest := filepath.Join(repoDir, repo)
-	if _, err := os.Stat(dest); err == nil {
-		return fmt.Errorf("%s already exists", dest)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-
-	promptsDir := filepath.Join(dest, "prompts")
-	if err := os.MkdirAll(promptsDir, 0o755); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return err
-	}
-
-	files := map[string]string{
-		filepath.Join(dest, "config.yaml"): configYAML(repoURL, owner),
-		filepath.Join(dest, "acpx-config"): acpxConfig(),
-	}
-	for path, content := range files {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			return err
-		}
-	}
-
-	fmt.Printf("Created %s (commit it in git) and %s (runtime, git-ignored).\n", dest, dataDir)
-	fmt.Printf("Edit %s to set the allowed usernames, then run agentloop.\n", filepath.Join(dest, "config.yaml"))
-	fmt.Printf("The default plan/code workflow is built in; drop files into %s to customize it.\n",
-		promptsDir)
-	return nil
-}
-
-func configYAML(repoURL, owner string) string {
-	return fmt.Sprintf(`%s
-repoURL: %s
-usernames:
-  - %s
-exclusionLabels:
-  - %s
-headBranch: main
-`, config.SchemaHeader, repoURL, owner, loop.SupervisorLabel)
-}
-
-func acpxConfig() string {
-	return `agent: claude
-# The agent runs non-interactively (no TTY), so permission prompts have no one
-# to answer them and default to "deny" — the agent then cannot run any tool.
-# --approve-all auto-approves tool requests so the agent can actually work.
-globalArgs: [--approve-all]
-# Other optional acpx flags:
-# globalArgs: [--approve-all, --json-strict]   # acpx-global flags, before the agent
-# promptArgs: [--model, sonnet]                 # agent-scoped flags, after the agent name
-#
-# Routing through OpenRouter instead of Anthropic/OpenAI directly:
-# OpenRouter is wire-compatible with both APIs, so the same agent CLIs work
-# unchanged — set the matching env vars on the worker and pick a slug from
-# https://openrouter.ai/models. agentloop never reads the API key; the agent
-# CLI does. See KUBERNETES.md § "Routing through OpenRouter" for the full recipe.
-#   agent: claude  + env ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1,
-#                    ANTHROPIC_AUTH_TOKEN=<openrouter-key>
-#                  + promptArgs: [--model, anthropic/claude-3.7-sonnet]
-#   agent: codex   + env OPENAI_BASE_URL=https://openrouter.ai/api/v1,
-#                    OPENAI_API_KEY=<openrouter-key>
-#                  + promptArgs: [--model, openai/gpt-4o]
-#
-# A free-text label distinguishing this agent login (e.g. "personal", "work",
-# "openrouter") from your other accounts. agentloop appends it to every issue
-# summary so two accounts on the same host are easy to tell apart.
-# account: personal
-`
 }

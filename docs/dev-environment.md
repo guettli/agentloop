@@ -46,25 +46,17 @@ carries the toolchain (override with a custom `workerImage` on the repo).
 
 ## Configuration
 
-Each repo's config (in the config DB, or authored as
-`repo/<name>/config.yaml` and imported with `agentloop config import`)
-selects the mechanism:
-
-```yaml
-devcontainer: true    # ships today — see Mechanism 1 below
-```
-
-Future mechanisms are planned to piggyback on the same field or a new
-`devEnvironment:` selector; the exact key name will be finalised when that
-work lands. This page tracks the target UX; the JSON schema at
-[`api/config.schema.json`](https://github.com/guettli/agentloop/blob/main/api/config.schema.json)
-is the source of truth for what actually validates today.
+Each repo's config (a row in the SQLite config DB, edited through the
+Web UI's **Add repo** flow) selects the mechanism. `devcontainer: true`
+selects Mechanism 1 below; future mechanisms are planned to piggyback
+on the same field or a new `devEnvironment:` selector, and the exact
+key name will be finalised when that work lands. This page tracks the
+target UX.
 
 ## Mechanism 1 — devcontainer (ships)
 
-Set `devcontainer: true` on the repo (via the Web UI, or in
-`repo/<name>/config.yaml` before `agentloop config import`). The
-dispatcher then swaps the worker for
+Set `devcontainer: true` on the repo via the Web UI's **Add repo**
+form. The dispatcher then swaps the worker for
 [`coder/envbuilder`](https://github.com/coder/envbuilder), which reads
 `.devcontainer/devcontainer.json` from the fresh clone and builds an OCI
 image **inside the worker** — daemonless, no external registry writes.
@@ -135,12 +127,9 @@ the exact same tools.
 
 ### Target UX
 
-```yaml
-# repo/<name>/config.yaml (import format)
-devEnvironment: flake   # selector name TBD; see current schema
-```
-
-The worker would run:
+The Web UI's **Add repo** form would grow a new selector — the exact
+key name is still open (`devEnvironment: flake` is the working
+shorthand) — and the worker would run:
 
 ```
 nix develop --command agentloop run-issue <flags>
@@ -195,12 +184,8 @@ Repo layout:
   setup.sh                # executable, POSIX sh or bash
 ```
 
-Repo config (import format):
-
-```yaml
-# repo/<name>/config.yaml
-devEnvironment: script   # selector name TBD
-```
+The repo's Web UI form would grow a matching `devEnvironment: script`
+selector (name TBD, same as the flake mechanism above).
 
 The worker then executes `.agentloop/setup.sh` once per per-issue clone,
 before invoking the agent. Contract:

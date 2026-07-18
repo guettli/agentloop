@@ -218,7 +218,6 @@ set -eu
 mkdir -p /tmp/before
 cp internal/webui/apiv1/zz_generated.go /tmp/before/zz_generated.go
 cp frontend/src/lib/api/openapi.d.ts /tmp/before/openapi.d.ts
-cp api/config.schema.json /tmp/before/config.schema.json
 
 go generate ./...
 pnpm install --frozen-lockfile
@@ -227,8 +226,7 @@ pnpm run generate:api-ts
 fail=0
 for pair in \
   internal/webui/apiv1/zz_generated.go:/tmp/before/zz_generated.go \
-  frontend/src/lib/api/openapi.d.ts:/tmp/before/openapi.d.ts \
-  api/config.schema.json:/tmp/before/config.schema.json; do
+  frontend/src/lib/api/openapi.d.ts:/tmp/before/openapi.d.ts; do
   now="${pair%%:*}"
   before="${pair##*:}"
   if ! diff -u "$before" "$now"; then

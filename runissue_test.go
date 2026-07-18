@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -237,19 +236,9 @@ func (e *preflightErr) Error() string { return e.msg }
 // LoadConfig reads the standard on-disk shape. The loop/ tree is no longer
 // mounted anywhere the worker can see.
 func TestInferAcpxConfigPathStagesFromDB(t *testing.T) {
-	configDir := writeMinimalRepoConfig(t, "https://github.com/example/repo")
-	loopName := filepath.Base(configDir)
-	loopDir := filepath.Dir(configDir)
-	// The repo needs an acpx-config on disk so the import stores its
-	// content in the DB — otherwise the DB-held YAML is empty and the
-	// worker cannot infer anything.
-	if err := os.WriteFile(filepath.Join(configDir, "acpx-config"), []byte("agent: claude\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	loopName := "example-loop"
 	dbPath := filepath.Join(t.TempDir(), "config.db")
-	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
-		t.Fatalf("configImport: %v", err)
-	}
+	upsertMinimalRepos(t, dbPath, loopName)
 
 	dataDir := t.TempDir()
 	cloneDir := filepath.Join(dataDir, loopName, "issues", "42")

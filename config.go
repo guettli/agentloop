@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -26,16 +25,33 @@ const defaultConfigDBInCluster = "/data/config.db"
 // help. Kept short so flag usage lines stay readable.
 const configDBFlagHelp = "/data/config.db in a Pod; $XDG_CONFIG_HOME/agentloop/config.db otherwise"
 
-// newConfigCmd implements: agentloop config <import|list|show>
+// errConfigImportRemoved is the operator-facing message printed when someone
+// runs `agentloop config import` after the file layout was removed in issue
+// #839. The corresponding `export` companion has its own sentinel below.
+var errConfigImportRemoved = errors.New(
+	"`agentloop config import` was removed (issue #839): the repo/ layout and " +
+		"config.yaml are no longer used — provision repos through the Web UI " +
+		"(`agentloop webui`, \"Add repo\" flow, issue #700)")
+
+// errConfigExportRemoved mirrors errConfigImportRemoved for the export
+// companion. Export used to reconstitute the file layout from the DB; with no
+// file layout to write back to, the command has no target.
+var errConfigExportRemoved = errors.New(
+	"`agentloop config export` was removed (issue #839): the repo/ layout and " +
+		"config.yaml are no longer used — back the config DB up directly (e.g. " +
+		"`sqlite3 config.db .dump`) or use the Web UI to inspect repos")
+
+// newConfigCmd implements: agentloop config <list|show> plus removed stubs
+// for `import` and `export`.
 //
-// The v2 "config in DB" surface (issue #661): the store built in #681 is
-// exposed here as a small CLI so operators can walk an existing repo/ tree
-// into the DB, list what is inside, and inspect one repo. Later steps will
-// wire the daemon and the Web UI to read from the same store.
+// The v2 "config in DB" surface (issue #661) is now the sole way to populate
+// the store; the file-loader companions were removed in issue #839 and only
+// survive as hard-fail stubs so an operator running an old script sees the
+// migration message.
 func newConfigCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "config",
-		Short:         "Inspect and populate the config database (v2)",
+		Short:         "Inspect the config database",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -49,29 +65,23 @@ func newConfigCmd() *cobra.Command {
 	return cmd
 }
 
-// newConfigImportCmd implements: agentloop config import <dir> [--config-db path]
-//
-// It walks <dir> for */config.yaml, LoadRepo's each subdirectory, and
-// UpsertRepo's the result. Idempotent: rerunning against the same tree
-// replaces each repo's rows in place so an operator can re-import after
-// editing a file.
+// newConfigImportCmd registers the removed `import` subcommand as a hard-fail
+// stub. Arguments and flags are accepted silently so a pre-#839 script sees
+// the migration message instead of a flag-parse error.
 func newConfigImportCmd() *cobra.Command {
 	var configDB string
 	cmd := &cobra.Command{
-		Use:           "import <dir>",
-		Short:         "Import every loop/*/ subdirectory into the config database",
-		Args:          cobra.ExactArgs(1),
+		Use:           "import [dir]",
+		Short:         "Removed in issue #839 — provision repos through the Web UI",
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			path, err := resolveConfigDBPath(configDB)
-			if err != nil {
-				return err
-			}
-			return configImport(cmd.Context(), cmd.OutOrStdout(), args[0], path)
+			return errConfigImportRemoved
 		},
 	}
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the config SQLite database; default: "+configDBFlagHelp)
+	cmd.Flags().StringVar(&configDB, "config-db", "", "removed; kept for legacy scripts")
+	_ = cmd.Flags().MarkHidden("config-db")
 	return cmd
 }
 
@@ -96,29 +106,22 @@ func newConfigListCmd() *cobra.Command {
 	return cmd
 }
 
-// newConfigExportCmd implements: agentloop config export <dir> [--config-db path]
-//
-// The v2 escape hatch (issue #687 §8.4): after the file loader and the
-// git-sync sidecar go away, `export` reconstitutes the old loops/*/ layout
-// (config.yaml, acpx-config, prompts/*.md for user-authored prompts) so an
-// operator can back the DB up, diff it against git, or seed a fresh Pod.
+// newConfigExportCmd registers the removed `export` subcommand as a hard-fail
+// stub. See errConfigExportRemoved for the migration message.
 func newConfigExportCmd() *cobra.Command {
 	var configDB string
 	cmd := &cobra.Command{
-		Use:           "export <dir>",
-		Short:         "Export every repo from the config database as a loop/*/ tree",
-		Args:          cobra.ExactArgs(1),
+		Use:           "export [dir]",
+		Short:         "Removed in issue #839 — no file layout to write back to",
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			path, err := resolveConfigDBPath(configDB)
-			if err != nil {
-				return err
-			}
-			return configExport(cmd.Context(), cmd.OutOrStdout(), args[0], path)
+			return errConfigExportRemoved
 		},
 	}
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the config SQLite database; default: "+configDBFlagHelp)
+	cmd.Flags().StringVar(&configDB, "config-db", "", "removed; kept for legacy scripts")
+	_ = cmd.Flags().MarkHidden("config-db")
 	return cmd
 }
 
@@ -173,44 +176,6 @@ func xdgConfigDBPath() (string, error) {
 	return filepath.Join(dir, "agentloop", "config.db"), nil
 }
 
-// configImport walks dir for */config.yaml entries, LoadRepo's each and
-// UpsertRepo's it into the store at dbPath. The store is opened in
-// read-write mode (Open creates the file if missing); the parent directory of
-// dbPath is created up-front so the caller only needs a writable ancestor.
-func configImport(ctx context.Context, out io.Writer, dir, dbPath string) error {
-	configs, err := filepath.Glob(filepath.Join(dir, "*", "config.yaml"))
-	if err != nil {
-		return fmt.Errorf("scan %s: %w", dir, err)
-	}
-	if len(configs) == 0 {
-		return fmt.Errorf("no loops found in %s", dir)
-	}
-	sort.Strings(configs)
-
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return fmt.Errorf("create parent of %s: %w", dbPath, err)
-	}
-	store, err := configdb.Open(dbPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = store.Close() }()
-
-	for _, cfgPath := range configs {
-		configDir := filepath.Dir(cfgPath)
-		repo, err := config.LoadRepo(configDir)
-		if err != nil {
-			return fmt.Errorf("load %s: %w", configDir, err)
-		}
-		if err := store.UpsertRepo(ctx, repo); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(out, "imported %s (%d prompt(s))\n", repo.Name, len(repo.Prompts))
-	}
-	_, _ = fmt.Fprintf(out, "wrote %d repo(s) to %s\n", len(configs), dbPath)
-	return nil
-}
-
 // configList prints the names of every repo in the store, one per line, in
 // stable alphabetical order.
 func configList(ctx context.Context, out io.Writer, dbPath string) error {
@@ -231,72 +196,6 @@ func configList(ctx context.Context, out io.Writer, dbPath string) error {
 	for _, r := range repos {
 		_, _ = fmt.Fprintf(out, "%s\t%s\n", r.Name, r.Config.RepoURL)
 	}
-	return nil
-}
-
-// configExport writes every repo in the store at dbPath into dir, re-creating
-// the loops/*/ layout the file loader used to accept: config.yaml, acpx-config
-// and prompts/*.md (user-authored prompts only — the built-ins are re-seeded
-// by DefaultPrompts on a subsequent re-import, so writing them out would just
-// duplicate the embedded copy). Refuses to write into an existing repo
-// subdirectory so a rerun does not silently clobber an operator edit; the
-// operator is expected to point export at a fresh directory.
-func configExport(ctx context.Context, out io.Writer, dir, dbPath string) error {
-	store, err := configdb.Open(dbPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = store.Close() }()
-
-	repos, err := store.LoadAll(ctx)
-	if err != nil {
-		return err
-	}
-	if len(repos) == 0 {
-		return fmt.Errorf("no repos in %s", dbPath)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create export dir %s: %w", dir, err)
-	}
-	for _, repo := range repos {
-		repoDir := filepath.Join(dir, repo.Name)
-		if _, err := os.Stat(repoDir); err == nil {
-			return fmt.Errorf("refusing to overwrite %s (delete it or pick a fresh --dir)", repoDir)
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("stat %s: %w", repoDir, err)
-		}
-		if err := os.MkdirAll(filepath.Join(repoDir, "prompts"), 0o755); err != nil {
-			return fmt.Errorf("create %s: %w", repoDir, err)
-		}
-		cfgBytes, err := repo.Config.Marshal()
-		if err != nil {
-			return fmt.Errorf("marshal %s config: %w", repo.Name, err)
-		}
-		if err := os.WriteFile(filepath.Join(repoDir, "config.yaml"), cfgBytes, 0o644); err != nil {
-			return fmt.Errorf("write %s config.yaml: %w", repo.Name, err)
-		}
-		if repo.AcpxConfigYAML != "" {
-			if err := os.WriteFile(filepath.Join(repoDir, config.AcpxConfigFilename), []byte(repo.AcpxConfigYAML), 0o644); err != nil {
-				return fmt.Errorf("write %s acpx-config: %w", repo.Name, err)
-			}
-		}
-		userPrompts := 0
-		for _, p := range repo.Prompts {
-			if repo.Builtin[p.Name] {
-				continue
-			}
-			data, err := p.Marshal()
-			if err != nil {
-				return fmt.Errorf("marshal %s prompt %q: %w", repo.Name, p.Name, err)
-			}
-			if err := os.WriteFile(filepath.Join(repoDir, "prompts", p.Name+".md"), data, 0o644); err != nil {
-				return fmt.Errorf("write %s prompt %q: %w", repo.Name, p.Name, err)
-			}
-			userPrompts++
-		}
-		_, _ = fmt.Fprintf(out, "exported %s (%d user prompt(s))\n", repo.Name, userPrompts)
-	}
-	_, _ = fmt.Fprintf(out, "wrote %d repo(s) to %s\n", len(repos), dir)
 	return nil
 }
 

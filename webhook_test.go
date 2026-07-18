@@ -3,32 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/configdb"
 )
 
 // TestWebhookInfoPrintsURLAndSecret verifies the operator-facing help text.
 func TestWebhookInfoPrintsURLAndSecret(t *testing.T) {
-	loopDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
-		[]byte("repoURL: https://github.com/guettli/agentloop\nusernames: [alice]\nwebhookSecret: this-is-a-long-secret\n"),
-		0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
-		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nbody\n"),
-		0o644); err != nil {
-		t.Fatal(err)
-	}
 	dbPath := filepath.Join(t.TempDir(), "config.db")
-	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
-		t.Fatalf("configImport: %v", err)
+	store, err := configdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
 	}
+	repo := minimalRepo("demo")
+	repo.Config.WebhookSecret = "this-is-a-long-secret"
+	if err := store.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	_ = store.Close()
 
 	cmd := newWebhookCmd()
 	out := &bytes.Buffer{}
@@ -53,24 +47,8 @@ func TestWebhookInfoPrintsURLAndSecret(t *testing.T) {
 }
 
 func TestWebhookInfoWithoutSecretShowsHint(t *testing.T) {
-	loopDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
-		[]byte("repoURL: https://github.com/guettli/agentloop\nusernames: [alice]\n"),
-		0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
-		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nbody\n"),
-		0o644); err != nil {
-		t.Fatal(err)
-	}
 	dbPath := filepath.Join(t.TempDir(), "config.db")
-	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
-		t.Fatalf("configImport: %v", err)
-	}
+	upsertMinimalRepos(t, dbPath, "demo")
 
 	cmd := newWebhookCmd()
 	out := &bytes.Buffer{}

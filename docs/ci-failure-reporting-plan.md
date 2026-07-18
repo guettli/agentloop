@@ -75,7 +75,7 @@ per-loop `Config` struct lives at `internal/config/config.go:39` (sibling fields
 like `RepoURL`, `ExclusionLabels`, `SupervisorNotifyURLs`).
 
 ```yaml
-# loops/<name>/config.yaml
+# per-repo config row (Web UI "Add repo" form; historical shape shown as YAML)
 ciWorkflowWatch:
   # Optional defaults applied to every failing workflow (current behaviour if omitted).
   defaults:

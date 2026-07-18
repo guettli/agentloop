@@ -45,28 +45,14 @@ func TestRunSchedulerOutsideClusterFailsFast(t *testing.T) {
 	}
 }
 
-// writeMinimalRepoConfig creates a repo config directory that LoadRepo accepts:
-// a config.yaml with the required fields plus one prompt file.
-func writeMinimalRepoConfig(t *testing.T, repoURL string) string {
-	t.Helper()
-	dir := t.TempDir()
-	cfg := "repoURL: " + repoURL + "\nusernames: [tester]\ndefaultPrompts: false\n"
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	promptsDir := filepath.Join(dir, "prompts")
-	if err := os.MkdirAll(promptsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	prompt := "---\n" +
-		"inputLabel: loop/plan\n" +
-		"inProcessLabel: loop/plan" + config.InProcessSuffix + "\n" +
-		"outputLabel: loop/plan" + config.DoneSuffix + "\n" +
-		"---\nplan\n"
-	if err := os.WriteFile(filepath.Join(promptsDir, "plan.md"), []byte(prompt), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
+// minimalRepoWithURL returns a valid *config.Repo whose repoURL is the passed
+// value. Used by tests that need a Repo whose forge URL matches a specific
+// fixture but do not care about the rest of the shape — the rest is filled in
+// via minimalRepo.
+func minimalRepoWithURL(name, repoURL string) *config.Repo {
+	r := minimalRepo(name)
+	r.Config.RepoURL = repoURL
+	return r
 }
 
 // TestSchedulerDispatcherFactoryRejectsRelativeWorkerBinary covers issue #603:
@@ -159,13 +145,8 @@ func TestListRepoSourcesEmptyDBIsQuiet(t *testing.T) {
 // returns nil.
 func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 	repoURL := "https://github.com/example/repo"
-	configDir := writeMinimalRepoConfig(t, repoURL)
-	loopName := filepath.Base(configDir)
-
-	repo, err := config.LoadRepo(configDir)
-	if err != nil {
-		t.Fatalf("LoadRepo: %v", err)
-	}
+	loopName := "example-loop"
+	repo := minimalRepoWithURL(loopName, repoURL)
 
 	rl := ratelimits.New()
 	until := time.Now().Add(15 * time.Minute)
@@ -239,15 +220,14 @@ func TestRunLoopFromSourceRejectsEmptyAcpxConfig(t *testing.T) {
 	}
 }
 
-// populateConfigDB imports a two-repo fixture into a fresh DB and returns the
-// opened store. Reuses writeTwoLoopFixture from config_test.go.
+// populateConfigDB builds a fresh DB, upserts one minimal repo per name via
+// configdb.UpsertRepo, and returns an opened store. Reuses minimalRepo from
+// config_test.go so both files agree on what "a plausible minimal Repo"
+// looks like.
 func populateConfigDB(t *testing.T, wantNames ...string) *configdb.Store {
 	t.Helper()
-	loopDir := writeTwoLoopFixture(t)
 	dbPath := filepath.Join(t.TempDir(), "config.db")
-	if err := configImport(context.Background(), &bytes.Buffer{}, loopDir, dbPath); err != nil {
-		t.Fatalf("configImport: %v", err)
-	}
+	upsertMinimalRepos(t, dbPath, wantNames...)
 	store, err := configdb.Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -272,6 +252,45 @@ func sourceNames(sources []repoSource) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// TestRefuseLegacyRepoTree pins the issue #839 startup guard: a repo/ tree
+// with at least one config.yaml file next to the config DB is a hard error,
+// naming the offending path so the operator can act.
+func TestRefuseLegacyRepoTree(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "repo", "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "config.yaml"), []byte("stray\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(root, "config.db")
+	err := refuseLegacyRepoTree(dbPath)
+	if err == nil {
+		t.Fatal("expected refuseLegacyRepoTree to error when a repo/ tree exists")
+	}
+	msg := err.Error()
+	for _, want := range []string{"issue #839", filepath.Join(root, "repo"), "Web UI"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error missing %q; got: %v", want, err)
+		}
+	}
+}
+
+// TestRefuseLegacyRepoTreeIgnoresEmptyTree covers the "operator left an empty
+// repo/ directory behind but no config.yaml inside" case: nothing to warn
+// about, so we let startup proceed rather than block on directory cleanup.
+func TestRefuseLegacyRepoTreeIgnoresEmptyTree(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "repo", "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseLegacyRepoTree(filepath.Join(root, "config.db")); err != nil {
+		t.Errorf("empty repo/ tree should not error, got: %v", err)
+	}
 }
 
 // TestPodIdentityFallsBackToHostname covers the helper used when the downward

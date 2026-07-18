@@ -35,9 +35,9 @@ tasks:
     cmds:
       - task: generate
       - |
-        if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts api/config.schema.json; then
+        if ! git diff --quiet -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts; then
           echo "::error::generated API code is out of date; run 'task generate' and commit the result" >&2
-          git --no-pager diff --stat -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts api/config.schema.json >&2
+          git --no-pager diff --stat -- internal/webui/apiv1/zz_generated.go frontend/src/lib/api/openapi.d.ts >&2
           exit 1
         fi
 

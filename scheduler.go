@@ -80,6 +80,9 @@ func newSchedulerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := refuseLegacyRepoTree(dbPath); err != nil {
+				return err
+			}
 			resolvedData, err := resolveDataDir(dataDir)
 			if err != nil {
 				return err
@@ -146,6 +149,47 @@ type schedulerOpts struct {
 	// it (a mirror-backed CachedClient) instead of building a bare tracker every
 	// tick. nil (e.g. `agentloop scheduler` mode) keeps the direct-tracker path.
 	Mirrors *mirrorRegistry
+}
+
+// refuseLegacyRepoTree checks for a stray repo/ tree containing config.yaml
+// files next to the config DB (or in the current working directory) and, if
+// found, returns an operator-facing error explaining that the file layout
+// was removed in issue #839. Silent ignore would let a misconfigured
+// deployment linger — an operator who kept their legacy repo/ under source
+// control needs to see it in the daemon's own logs, not assume the tick pass
+// silently absorbed it.
+func refuseLegacyRepoTree(dbPath string) error {
+	seen := map[string]bool{}
+	candidates := []string{}
+	if dbPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(dbPath), "repo"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(cwd, "repo"))
+	}
+	for _, root := range candidates {
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		matches, err := filepath.Glob(filepath.Join(abs, "*", "config.yaml"))
+		if err != nil {
+			continue
+		}
+		if len(matches) > 0 {
+			return fmt.Errorf(
+				"scheduler: found legacy repo/ tree at %s containing %d config.yaml file(s); "+
+					"that format was removed in issue #839 — delete or move the directory aside "+
+					"so the daemon can read all configuration from --config-db (%s), and "+
+					"provision repos through the Web UI (\"Add repo\" flow, issue #700)",
+				abs, len(matches), dbPath)
+		}
+	}
+	return nil
 }
 
 // runScheduler is the scheduler's body, split out so tests can drive it

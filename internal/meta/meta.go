@@ -26,8 +26,8 @@ const (
 
 	// DefaultRateLimitWindow and DefaultRateLimitMax implement README's "do not
 	// start an agent more often than 10 times per hour" for a single issue.
-	// They are the defaults used by config.yaml when the operator does not
-	// override rateLimitWindow / rateLimitMax.
+	// They are the defaults applied when the repo row in the config DB does
+	// not set rateLimitWindow / rateLimitMax.
 	DefaultRateLimitWindow = time.Hour
 	DefaultRateLimitMax    = 10
 
