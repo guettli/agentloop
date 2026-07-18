@@ -1407,9 +1407,14 @@ func TestRunRateLimitDoesNotEscalate(t *testing.T) {
 	if !until.After(now()) {
 		t.Fatalf("cooldown %v must be in the future relative to %v", until, now())
 	}
-	// A single explanatory comment is posted — no second "failure" comment.
-	if len(f.comments[1]) != 1 || !strings.Contains(f.comments[1][0], "Anthropic quota") {
-		t.Fatalf("expected one quota-pause comment, got %v", f.comments[1])
+	// The pause is surfaced by the wait-state chip in the body, not by a
+	// comment (#916). The critical invariant here is still that a genuine
+	// failure comment is not posted — the pause is not a "failure".
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("rate-limit park must not post any comment (#916), got %v", f.comments[1])
+	}
+	if !strings.Contains(f.issues[1].Body, "🚦 paused — Anthropic quota resumes at "+until.UTC().Format(time.RFC3339)) {
+		t.Errorf("wait-state chip missing rate-limit note for until=%s, body=\n%s", until.UTC().Format(time.RFC3339), f.issues[1].Body)
 	}
 }
 
