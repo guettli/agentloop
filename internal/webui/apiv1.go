@@ -265,9 +265,10 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 		return
 	}
 	ciGates := h.s.cfg.Data.ciGatesFor(loop)
+	agentLabels := h.s.cfg.Data.agentLabelsForLoop(loop)
 	out := make([]apiv1.IssueView, 0, len(issues))
 	for _, iv := range issues {
-		out = append(out, toAPIIssueView(iv, ciGates[iv.Prompt]))
+		out = append(out, toAPIIssueView(iv, ciGates[iv.Prompt], agentLabels))
 	}
 	writeJSON(w, http.StatusOK, apiv1.IssuesPage{
 		Issues:      out,
@@ -333,8 +334,9 @@ func (h *apiHandler) GetIssue(w http.ResponseWriter, _ *http.Request, loop apiv1
 		timeline = append(timeline, toAPITimelineSegment(ts))
 	}
 	ciGates := h.s.cfg.Data.ciGatesFor(loop)
+	agentLabels := h.s.cfg.Data.agentLabelsForLoop(loop)
 	writeJSON(w, http.StatusOK, apiv1.IssueDetail{
-		Issue:     toAPIIssueView(d.IssueView, ciGates[d.Prompt]),
+		Issue:     toAPIIssueView(d.IssueView, ciGates[d.Prompt], agentLabels),
 		Runs:      runs,
 		TotalRuns: int32(d.TotalRuns),
 		Timeline:  timeline,
@@ -738,7 +740,7 @@ func toAPILoopView(v LoopView) apiv1.LoopView {
 	}
 }
 
-func toAPIIssueView(v IssueView, ciGateLabel string) apiv1.IssueView {
+func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool) apiv1.IssueView {
 	labels := v.Labels
 	if labels == nil {
 		labels = []string{}
@@ -775,7 +777,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string) apiv1.IssueView {
 		BlockedReason:          v.BlockedReason,
 		BlockedDetail:          v.BlockedDetail,
 		BlockedUntil:           blockedUntil,
-		WaitState:              apiv1.IssueViewWaitState(ClassifyWait(v, ciGateLabel)),
+		WaitState:              apiv1.IssueViewWaitState(ClassifyWait(v, ciGateLabel, agentLabels)),
 	}
 }
 
