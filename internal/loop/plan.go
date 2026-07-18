@@ -587,6 +587,22 @@ func recordCodePR(st codePRWriter, number int, url string) error {
 	return nil
 }
 
+// recordCodePRCIStatus persists the most recent CI verdict observed for the
+// recorded code PR when it differs from what is already on disk. status is
+// one of tracker.CIStatus{Success,Failure,Pending}; empty values are ignored
+// so a "no signal yet" tick does not clobber an earlier verdict. Best-effort:
+// the key exists so the Web UI can show a "CI running / green / failed" chip
+// (issue #920), so a write error is returned but should not block the caller.
+func recordCodePRCIStatus(st codePRWriter, status string) error {
+	if status == "" {
+		return nil
+	}
+	if cur, ok, _ := st.Get(codePRCIStatusKey); ok && cur == status {
+		return nil
+	}
+	return st.Set(codePRCIStatusKey, status)
+}
+
 // storeGetter is the read-only slice of meta.Store some helpers need.
 // Defined as an interface so tests can exercise them without a full meta
 // directory on disk.

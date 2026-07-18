@@ -770,6 +770,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string) apiv1.IssueView {
 		PlanPRURL:              v.PlanPRURL,
 		CodePRNumber:           int32(v.CodePRNumber),
 		CodePRURL:              v.CodePRURL,
+		CodePRCIStatus:         apiv1.IssueViewCodePRCIStatus(v.CodePRCIStatus),
 		HasSession:             v.HasSession,
 		Stub:                   v.Stub,
 		BlockedReason:          v.BlockedReason,
