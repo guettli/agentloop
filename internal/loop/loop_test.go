@@ -4388,6 +4388,95 @@ func planPromptWithPRFeedback() *config.Prompt {
 	return p
 }
 
+// planPromptWithQuestions is the plan-prompt fixture the QuestionsLabel
+// tests build on: UpdateIssueBody + QuestionsLabel + PR-feedback enabled so
+// a comment answering the questions can drive the re-plan path (issue #899).
+func planPromptWithQuestions() *config.Prompt {
+	p := planPromptWithPRFeedback()
+	p.QuestionsLabel = "loop/plan-questions"
+	return p
+}
+
+// TestRunFinishesWithQuestionsLandsOnQuestionsLabel is the end-to-end
+// counterpart of TestRunFinishesSuccessfully for the "plan still has open
+// questions" branch (issue #899): a successful plan run whose final
+// message contains a `## Questions` numbered list must land the issue on
+// QuestionsLabel instead of OutputLabel, so dashboards can tell "ready to
+// code" apart from "waiting for the reviewer's answers".
+func TestRunFinishesWithQuestionsLandsOnQuestionsLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions()}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The agent's final text contains an open `## Questions` list, which is
+	// the signal the loop reads to pick QuestionsLabel over OutputLabel.
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"## Questions\n\n1. Which format?\n\n## Plan\n\n- do X\n"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-questions") {
+		t.Fatalf("plan with open questions should land on QuestionsLabel; labels = %v", got)
+	}
+	if contains(got, "loop/plan-done") {
+		t.Fatalf("plan with open questions must NOT land on OutputLabel; labels = %v", got)
+	}
+	if contains(got, "loop/plan-in-process") {
+		t.Fatalf("stale in-process label was not stripped; labels = %v", got)
+	}
+}
+
+// TestRunFinishesWithoutQuestionsLandsOnOutputLabel: the mirror image of
+// TestRunFinishesWithQuestionsLandsOnQuestionsLabel — a plan whose final
+// text has no open questions must still land on OutputLabel even when a
+// QuestionsLabel is configured. Guards against a naive implementation
+// that treats "QuestionsLabel set" as "always divert" (issue #899).
+func TestRunFinishesWithoutQuestionsLandsOnOutputLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions()}
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"## Plan\n\n- do X\n"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-done") {
+		t.Fatalf("plan without open questions should land on OutputLabel; labels = %v", got)
+	}
+	if contains(got, "loop/plan-questions") {
+		t.Fatalf("plan without open questions must NOT land on QuestionsLabel; labels = %v", got)
+	}
+}
+
 // TestPRFeedbackPlanPromptIgnoredWithoutComments: a plan-prompt feedback
 // poll on an OutputLabel issue with no new comments is a no-op (no PR
 // lookup at all, no relaunch).

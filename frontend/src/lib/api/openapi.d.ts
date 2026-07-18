@@ -1196,6 +1196,19 @@ export interface components {
             inputLabel: string;
             inProcessLabel: string;
             outputLabel: string;
+            /**
+             * @description Alternate output label agentloop moves the issue to when a
+             *     successful run left open questions in its managed body
+             *     section. Empty (the default for non-plan prompts) keeps
+             *     today's behaviour: every success transitions to `outputLabel`.
+             *     When set, the loop inspects the just-published body — if a
+             *     `## Questions` list with at least one numbered item is
+             *     present the issue moves here instead, so dashboards can tell
+             *     "ready to code" apart from "waiting for the reviewer's
+             *     answers". Only meaningful when `updateIssueBody` is true
+             *     (the built-in plan prompt).
+             */
+            questionsLabel: string;
             openOnly: boolean;
             /** Format: int32 */
             concurrency: number;
@@ -1256,6 +1269,7 @@ export interface components {
             inputLabel: string;
             inProcessLabel: string;
             outputLabel: string;
+            questionsLabel: string;
             openOnly: boolean;
             /** Format: int32 */
             concurrency: number;

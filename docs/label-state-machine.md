@@ -8,9 +8,14 @@ current label and adds the next one:
 loop/plan              (InputLabel — selected, waiting for an agent)
    │  agent starts → move
 loop/plan-in-process   (InProcessLabel — an agent is working)
-   │  success → move                     │  failure → escalate
-loop/plan-done         (OutputLabel)     │  add NeedSupervisor
-                                         │  (loop/* preserved as a breadcrumb)
+   │  success → move                          │  failure → escalate
+   ├─→ loop/plan-done       (OutputLabel)     │  add NeedSupervisor
+   │   ready to code                          │  (loop/* preserved as a breadcrumb)
+   └─→ loop/plan-questions  (QuestionsLabel)
+       agent still has open questions;
+       new comments re-trigger the agent
+       and it flips to loop/plan-done as
+       soon as the ## Questions list is empty
 ```
 
 `NeedSupervisor` is the escalation label. Any issue carrying it is
@@ -25,18 +30,28 @@ run.
 
 The default workflow is embedded in the binary:
 
-| Prompt | InputLabel  | OutputLabel      | CI gate                | Concurrency |
-|--------|-------------|------------------|------------------------|-------------|
-| plan   | `loop/plan` | `loop/plan-done` | —                      | >1          |
-| code   | `loop/code` | `loop/code-done` | `loop/code-ci-pending` | 1           |
+| Prompt | InputLabel  | OutputLabel      | QuestionsLabel        | CI gate                | Concurrency |
+|--------|-------------|------------------|-----------------------|------------------------|-------------|
+| plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
+| code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
 implementation plan into a managed block at the top of the issue body,
-then moves it to `loop/plan-done`. The human reviews (leaving comments
-is enough — they are forwarded on the next tick), then adds `loop/code`.
-The code agent opens a PR; the CI gate holds the issue in
-`loop/code-ci-pending` until CI on that PR is green, resuming the agent
-to fix failures along the way.
+then agentloop moves it to `loop/plan-done` (ready to code) or
+`loop/plan-questions` (still needs the reviewer to answer a `##
+Questions` list at the top of the plan). The reviewer answers by
+commenting on the issue — every comment forwards on the next tick, and
+the plan agent revises its plan and flips the label back to
+`loop/plan-done` as soon as no numbered items remain. The human then
+adds `loop/code`; the code agent opens a PR; the CI gate holds the issue
+in `loop/code-ci-pending` until CI on that PR is green, resuming the
+agent to fix failures along the way.
+
+`questionsLabel` is optional on any prompt — leave it empty for prompts
+that never expect open questions, and every success transitions to
+`outputLabel` as before. Only prompts with `updateIssueBody: true`
+(today, just the built-in `plan` prompt) have a managed body block for
+agentloop to inspect for open questions.
 
 Once the PR is merged the issue is closed. Agentloop reconciles this on
 its own on the next tick even when the forge's `Closes #N` auto-close did
