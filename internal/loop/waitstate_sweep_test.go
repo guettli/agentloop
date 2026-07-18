@@ -92,6 +92,65 @@ func TestSyncWaitStateSweepHonorsOpenedHintFirst(t *testing.T) {
 	}
 }
 
+// TestSyncWaitStateSweepUpsertsUILink: the sweep also lands the
+// agentloop:ui-link block on every open issue, immediately below the
+// wait-state block, so an issue that never sees a state transition still
+// carries the "Open in AgentLoop UI" jump link (#900).
+func TestSyncWaitStateSweepUpsertsUILink(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open")
+	f.issues[1].Body = "Feature foo.\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
+	if err := r.syncWaitStateForOpenIssues(context.Background()); err != nil {
+		t.Fatalf("syncWaitStateForOpenIssues: %v", err)
+	}
+	body := f.issues[1].Body
+	waitIdx := strings.Index(body, "<!-- agentloop:waitstate -->")
+	linkIdx := strings.Index(body, "<!-- agentloop:ui-link -->")
+	if waitIdx != 0 {
+		t.Errorf("wait-state block should sit at the very top, got body:\n%s", body)
+	}
+	if linkIdx < 0 {
+		t.Fatalf("ui-link block should have been added, got body:\n%s", body)
+	}
+	if linkIdx < waitIdx {
+		t.Errorf("ui-link block should come after wait-state block, got body:\n%s", body)
+	}
+	if !strings.Contains(body, "[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/r/1)") {
+		t.Errorf("ui-link block should link to the AgentLoop UI, got body:\n%s", body)
+	}
+}
+
+// TestSyncWaitStateSweepUILinkIsByteIdempotent: once both blocks are settled
+// (wait-state on top, ui-link immediately below) a second sweep makes no
+// further UpdateIssueBody calls — the ui-link write must not ping-pong with
+// the wait-state write on steady-state ticks (#900).
+func TestSyncWaitStateSweepUILinkIsByteIdempotent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open")
+	f.issues[1].Body = "Feature foo.\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
+	if err := r.syncWaitStateForOpenIssues(context.Background()); err != nil {
+		t.Fatalf("first sweep: %v", err)
+	}
+	writesAfterFirst := f.bodyUpdates[1]
+	if writesAfterFirst != 1 {
+		t.Fatalf("first sweep should write the body exactly once, got %d writes", writesAfterFirst)
+	}
+	if err := r.syncWaitStateForOpenIssues(context.Background()); err != nil {
+		t.Fatalf("second sweep: %v", err)
+	}
+	if got := f.bodyUpdates[1]; got != writesAfterFirst {
+		t.Errorf("second sweep must be a no-op, writes went from %d to %d", writesAfterFirst, got)
+	}
+}
+
 // TestSyncWaitStateSweepStopsOnRateLimit: a rate-limit verdict from the forge
 // stops the sweep early without failing the whole tick — the remaining issues
 // are left for the next tick, mirroring the other per-tick passes.

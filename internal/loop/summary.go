@@ -175,6 +175,14 @@ func writeStartFailure(runDir string, sf agent.StartFailure, kind string, now ti
 // block (#538), but the per-tick wait-state sweep (syncWaitStateForOpenIssues,
 // #591) force-tops the agentloop:waitstate block above everything — including
 // this one — so the final committed order is wait-state first, UI link second.
+//
+// Since #900 the per-tick sweep is the authoritative writer of the UI-link
+// block: syncTimelineSection applies the ui-link block alongside the
+// wait-state and timeline blocks for every open issue on every tick, so an
+// issue that never drives a state transition still gets the block. This
+// per-transition helper is kept for the callers that already had it wired in
+// so the block lands within the same tick as the transition rather than
+// waiting for the next sweep.
 func (r *Runner) syncIssueUILink(ctx context.Context, issue forges.Issue) error {
 	newBody := issue.Body
 	if idx := strings.Index(newBody, summaryDelimiter); idx >= 0 {
