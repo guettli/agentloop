@@ -154,6 +154,9 @@ paths:
             Restrict the page to issues currently in one of the named wait
             buckets (see `IssueView.waitState`). Repeat the parameter to
             allow several buckets. Unknown values are rejected with 400.
+
+            Closed issues are excluded by default (issue #895) — pass
+            `wait=closed` (optionally alongside other buckets) to see them.
           required: false
           explode: true
           style: form
@@ -161,7 +164,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [running, stale, ci, human, agent, failed]
+              enum: [running, stale, ci, human, agent, failed, closed]
         - name: label
           in: query
           description: |

@@ -2641,8 +2641,11 @@ export interface operations {
                  * @description Restrict the page to issues currently in one of the named wait
                  *     buckets (see `IssueView.waitState`). Repeat the parameter to
                  *     allow several buckets. Unknown values are rejected with 400.
+                 *
+                 *     Closed issues are excluded by default (issue #895) — pass
+                 *     `wait=closed` (optionally alongside other buckets) to see them.
                  */
-                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed")[];
+                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed")[];
                 /**
                  * @description Require every named label to be present on the issue (AND-match).
                  *     Repeat the parameter to require several labels. Labels rely on
