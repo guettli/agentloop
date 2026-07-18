@@ -991,6 +991,50 @@ func TestReadIssueSurfacesBlocked(t *testing.T) {
 	}
 }
 
+// TestReadIssueSurfacesCodePRCIStatus verifies the code-pr-ci-status meta
+// key written by the CI-gate / auto-merge polls is exposed on IssueView so
+// the SPA can render a "CI running / green / failed" chip next to the code
+// PR link (issue #920). An issue with no verdict recorded returns an empty
+// string so the SPA renders no chip.
+func TestReadIssueSurfacesCodePRCIStatus(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
+
+	// Issue 8 has a recorded verdict.
+	metaDir8 := filepath.Join(dataDir, "demo", "issues", "8"+MetaSuffix)
+	if err := os.MkdirAll(metaDir8, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir8).Set("code-pr-ci-status", "pending"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Issue 9 has no verdict on disk.
+	metaDir9 := filepath.Join(dataDir, "demo", "issues", "9"+MetaSuffix)
+	if err := os.MkdirAll(metaDir9, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum := map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if got := byNum[8].CodePRCIStatus; got != "pending" {
+		t.Errorf("issue 8 CodePRCIStatus = %q, want %q", got, "pending")
+	}
+	if got := byNum[9].CodePRCIStatus; got != "" {
+		t.Errorf("issue 9 CodePRCIStatus = %q, want empty (no verdict recorded)", got)
+	}
+}
+
 // TestRunSurfacesStartFailure asserts that a run directory carrying a
 // start-failure.json sidecar plus a captured stderr feeds a Failure-reason
 // view + stderr tail through Data.Run — the Web UI's diagnostic surface for

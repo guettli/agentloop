@@ -43,6 +43,56 @@ func TestRecordCodePR(t *testing.T) {
 	}
 }
 
+// TestRecordCodePRCIStatus verifies the code-pr-ci-status meta key
+// (issue #920) is persisted so the Web UI can render a CI chip next to the
+// code-PR link. An empty verdict is ignored (leaves an earlier value alone);
+// a value that matches what is already on disk is a no-op; a new verdict
+// overwrites the previous one.
+func TestRecordCodePRCIStatus(t *testing.T) {
+	st := meta.New(t.TempDir())
+
+	// Empty status leaves the key unset — no signal to record.
+	if err := recordCodePRCIStatus(st, ""); err != nil {
+		t.Fatalf("recordCodePRCIStatus empty: %v", err)
+	}
+	if _, ok, _ := st.Get(codePRCIStatusKey); ok {
+		t.Errorf("codePRCIStatusKey must stay unset for empty status")
+	}
+
+	// First real verdict lands on disk.
+	if err := recordCodePRCIStatus(st, "pending"); err != nil {
+		t.Fatalf("recordCodePRCIStatus pending: %v", err)
+	}
+	if got, ok, _ := st.Get(codePRCIStatusKey); !ok || got != "pending" {
+		t.Errorf("codePRCIStatusKey = %q ok=%v, want %q true", got, ok, "pending")
+	}
+
+	// Same value again is a no-op (still the same on disk).
+	if err := recordCodePRCIStatus(st, "pending"); err != nil {
+		t.Fatalf("recordCodePRCIStatus pending re-run: %v", err)
+	}
+	if got, _, _ := st.Get(codePRCIStatusKey); got != "pending" {
+		t.Errorf("codePRCIStatusKey after re-run = %q, want %q", got, "pending")
+	}
+
+	// Empty status after a real value must not clobber it — the poll had
+	// no signal this tick and should leave the previous verdict visible.
+	if err := recordCodePRCIStatus(st, ""); err != nil {
+		t.Fatalf("recordCodePRCIStatus empty after pending: %v", err)
+	}
+	if got, _, _ := st.Get(codePRCIStatusKey); got != "pending" {
+		t.Errorf("empty status must not overwrite; got %q, want %q", got, "pending")
+	}
+
+	// A new verdict advances the stored value.
+	if err := recordCodePRCIStatus(st, "success"); err != nil {
+		t.Fatalf("recordCodePRCIStatus success: %v", err)
+	}
+	if got, _, _ := st.Get(codePRCIStatusKey); got != "success" {
+		t.Errorf("codePRCIStatusKey after update = %q, want %q", got, "success")
+	}
+}
+
 // TestWrapPlanQuestions covers the "## Questions" -> <details> transform
 // applied by publishPlanPR so the numbered question list is collapsed by
 // default in the forge-rendered issue body and the summary deep-links to
