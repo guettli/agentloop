@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/forgeauth"
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/store"
 	"github.com/guettli/otelhouseview/otelstore"
 )
@@ -40,10 +42,17 @@ type fakeForge struct {
 	getErr     error
 	setErr     error
 	commentErr error
+	mergeErr   error
 
 	setLabels [][]string
 	comments  []string
+	merges    []mergePRCall
 	gotToken  string
+}
+
+type mergePRCall struct {
+	number int
+	method string
 }
 
 func (f *fakeForge) GetIssue(context.Context, int) (forges.Issue, error) {
@@ -63,6 +72,14 @@ func (f *fakeForge) CreateComment(_ context.Context, _ int, body string) error {
 		return f.commentErr
 	}
 	f.comments = append(f.comments, body)
+	return nil
+}
+
+func (f *fakeForge) MergePR(_ context.Context, number int, method string) error {
+	if f.mergeErr != nil {
+		return f.mergeErr
+	}
+	f.merges = append(f.merges, mergePRCall{number: number, method: method})
 	return nil
 }
 
@@ -231,4 +248,19 @@ func issueWithLabels(number int, names ...string) forges.Issue {
 		labels = append(labels, forges.Label{Name: n})
 	}
 	return forges.Issue{Number: number, Labels: labels}
+}
+
+// seedCodePR writes the on-disk per-issue meta the loop populates when it
+// discovers a code PR, so a handler that reads code-pr-number sees the PR
+// without a live loop tick.
+func seedCodePR(t *testing.T, s *Server, loopName string, issueNum, prNumber int) {
+	t.Helper()
+	metaDir := filepath.Join(s.cfg.Data.DataDir, loopName, "issues",
+		strconv.Itoa(issueNum)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("code-pr-number", strconv.Itoa(prNumber)); err != nil {
+		t.Fatal(err)
+	}
 }

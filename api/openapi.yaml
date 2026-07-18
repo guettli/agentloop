@@ -1284,6 +1284,42 @@ paths:
         "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
+  /api/v1/loops/{loop}/issues/{number}/merge-pr:
+    post:
+      operationId: mergeIssuePR
+      tags: [actions]
+      summary: Merge the code PR for an issue via the forge.
+      description: |
+        Presses Merge on the code PR the loop discovered for this issue. Used
+        when the issue is not opted in to auto-merge — the loop parks a
+        CI-green PR at the human-review state, and this endpoint lets the
+        reviewer complete the merge from the Web UI (issue #921). The merge
+        is forwarded to the forge with the prompt's configured `mergeMethod`,
+        so branch-protection rules and required checks are honoured.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: PR merged on the forge.
+        "400":
+          description: The issue has no known code PR to merge.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
   /api/v1/repos:
     get:
       operationId: listRepos
