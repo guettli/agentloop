@@ -334,6 +334,41 @@ func TestRenderWaitStateNoteZeroCooldownFallsThrough(t *testing.T) {
 	}
 }
 
+// TestRenderWaitStateNoteCooldownScopedToWaitingForAgent pins the #924 fix:
+// the paused chip is only shown when the trailing segment says the issue is
+// waiting for an agent. On any other reason — human review of a green PR
+// (WaitForDecision), a run in flight (AgentRunning), or a CI gate
+// (WaitForCI) — the loop-wide cooldown does not affect what happens next,
+// so the pause note would be misleading noise.
+func TestRenderWaitStateNoteCooldownScopedToWaitingForAgent(t *testing.T) {
+	cd := waitStateCooldown{Until: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	cases := []struct {
+		reason WaitReason
+		want   string
+	}{
+		{WaitForDecision, "💤 waiting for human"},
+		{WaitForCI, "🟡 CI"},
+		{AgentRunning, "▶️ agent working"},
+		{AgentRanOk, "✅ agent ran"},
+		{AgentRanFailed, "❌ agent failed"},
+	}
+	for _, tc := range cases {
+		got := renderWaitStateNote(waitStateSegments(tc.reason), nil, true, true, true, cd)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("reason=%q: expected timeline chip %q, got %q", tc.reason, tc.want, got)
+		}
+		if strings.Contains(got, "paused") {
+			t.Errorf("reason=%q: cooldown chip must not appear on non-agent-wait reasons, got %q", tc.reason, got)
+		}
+	}
+	// The WaitForAgent baseline still surfaces the paused chip so a reader
+	// knows the imminent dispatch is on hold.
+	got := renderWaitStateNote(waitStateSegments(WaitForAgent), nil, true, true, true, cd)
+	if !strings.Contains(got, "🚦 paused") {
+		t.Errorf("WaitForAgent + cooldown should still render the paused chip, got %q", got)
+	}
+}
+
 // TestApplyWaitStateAndTimelineCoexist asserts the two managed blocks
 // share the body without conflict: the wait-state note sits at the top,
 // the timeline table at the bottom, and the user's original description

@@ -52,13 +52,20 @@ type waitStateCooldown struct {
 //     author as the reason (#872): agentloop skips the issue outright, so a
 //     comment about a missing loop/* label would be misleading — a label
 //     added later would not change the author verdict.
-//   - An open issue parked in an active loop-wide cooldown renders a
-//     "paused" chip that names the cooldown reason (#916). The chip pins the
-//     rate-limit reset time so a reader sees when the loop resumes without
-//     agentloop having to append a comment every tick, and it wins over the
-//     timeline-derived reason because "waiting for agent" while the loop is
-//     provably parked would misdirect a reader into thinking an agent might
-//     start at any moment.
+//   - An open issue that is waiting for an agent dispatch (either its
+//     trailing segment is WaitForAgent, or the transient empty-segs /
+//     hasLoopLabel state before the first timeline rebuild) and the loop is
+//     parked in an active loop-wide cooldown renders a "paused" chip that
+//     names the cooldown reason (#916). The chip pins the rate-limit reset
+//     time so a reader sees when the loop resumes without agentloop having
+//     to append a comment every tick, and it wins over the timeline-derived
+//     "waiting for agent" text because the loop is provably parked and any
+//     "waiting for agent" text would misdirect a reader into thinking an
+//     agent might start at any moment. The cooldown chip is scoped to the
+//     agent-waiting shapes because the pause only blocks an imminent agent
+//     dispatch: on an issue parked for human review, waiting on CI, or with
+//     an agent already running, the cooldown does not affect what happens
+//     next, so the pause note would be misleading noise (#924).
 //   - An open issue with no classified segment yet and no loop/* label
 //     renders a "won't process" note (#625): agentloop only processes issues
 //     that carry a loop/* label, so the reporter needs to see that a human
@@ -85,12 +92,19 @@ func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, 
 	if !authorAllowed {
 		return "**Current state:** ⚠️ AgentLoop won't process this issue because its author is not in the `usernames` allowlist."
 	}
-	// Cooldown wins over both fallback and timeline-derived chips: the loop
-	// is provably parked, so any "waiting for agent" text below would be
-	// misleading. It still sits BELOW closed / author-disallowed because
-	// those are terminal / structural verdicts an active cooldown does not
-	// change (#916).
-	if !cd.Until.IsZero() {
+	// Cooldown wins over the timeline-derived "waiting for agent" text: the
+	// loop is provably parked, so "waiting for agent" would misdirect a reader
+	// into thinking a run might start at any moment. It is scoped to issues
+	// that are (semantically) waiting for an agent, because the pause only
+	// blocks an imminent agent dispatch — on an issue parked for human review,
+	// waiting on CI, or with a run already in flight, the cooldown does not
+	// affect what happens next, so the pause note would be misleading noise
+	// (#924). An empty-segs body with a loop/* label already set is the
+	// transient race between the label add and the first timeline rebuild;
+	// that state is also waiting for the agent to pick the issue up, so the
+	// cooldown chip wins there as well — the "received, queued" fallback is
+	// only used when there is no active cooldown.
+	if !cd.Until.IsZero() && waitingForAgentNext(segs, hasLoopLabel) {
 		return "**Current state:** " + renderCooldownChip(cd)
 	}
 	if len(segs) == 0 {
@@ -105,6 +119,19 @@ func renderWaitStateNote(segs []Segment, waitingDeps []int, open, hasLoopLabel, 
 		chip = "💤 waiting for depends-on " + formatDependsOnRefs(waitingDeps)
 	}
 	return "**Current state:** " + chip
+}
+
+// waitingForAgentNext reports whether the issue is (semantically) waiting for
+// an agent dispatch — the only shape for which a loop-wide cooldown affects
+// what happens next (#924). The classified WaitForAgent trailing segment is
+// the obvious case; the transient empty-segs / hasLoopLabel race between a
+// fresh loop/* label add and the first timeline rebuild is treated the same
+// way because the agent is the next mover there too.
+func waitingForAgentNext(segs []Segment, hasLoopLabel bool) bool {
+	if len(segs) == 0 {
+		return hasLoopLabel
+	}
+	return segs[len(segs)-1].Reason == WaitForAgent
 }
 
 // renderCooldownChip returns the "paused" chip text for an active loop-wide
