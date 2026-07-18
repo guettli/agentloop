@@ -25,6 +25,9 @@ import (
 // On each tick for every issue carrying p.OutputLabel:
 //   - If the PR is already merged, the issue is treated as terminal (and any
 //     stale WaitingForReviewLabel is cleared from the PR).
+//   - If the open-PR sweep finds nothing but the issue is still open, a
+//     merged-PR safety net (reconcileStrandedMergedPR) closes the issue when
+//     the forge's "Closes #N" auto-close did not fire (issue #893).
 //   - CI failing on the open PR resumes the same acpx session to fix it
 //     (shared with the CI-gate relaunch path, bounded by MaxCIFixes).
 //   - Mergeability == MergeableNo (a definite conflict with base) resumes
@@ -91,7 +94,19 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	if found == nil {
-		return nil // PR not opened yet, or already merged-and-closed: nothing to do
+		// No open PR for this issue's branch prefix. Two cases:
+		//   - Issue already closed: the forge's "Closes #N" auto-close (or an
+		//     earlier tick's closeMergedIssue) already reconciled it; nothing
+		//     to do.
+		//   - Issue still open: either the code PR has not been opened yet, or
+		//     it merged out-of-band and the forge's "Closes #N" linkage did
+		//     not fire (Forgejo/Gitea, edited PR body, cross-repo linkage,
+		//     ...). Fall through to the merged-PR safety net so an issue does
+		//     not stay stranded at OutputLabel forever (issue #893).
+		if issue.State != "open" {
+			return nil
+		}
+		return r.reconcileStrandedMergedPR(ctx, issue, prefix)
 	}
 	detail, err := r.getPRDetailPrefetched(ctx, found.Number)
 	if err != nil {
@@ -357,6 +372,37 @@ func (r *Runner) retargetStaleStackedPR(ctx context.Context, p *config.Prompt, i
 	}
 	r.stats.stackRetargeted++
 	return true, nil
+}
+
+// reconcileStrandedMergedPR is the safety net for a still-open OutputLabel
+// issue whose code PR is not in the open-PR listing: it looks for a merged PR
+// under the same branch prefix and, if one exists, closes the issue via
+// closeMergedIssue. The open-PR sweep (FindPRByBranchPrefix) never sees a
+// merged PR — the forge lists only open PRs, and the branch is usually gone
+// after merge — so without this fallback an issue whose forge auto-close did
+// not fire (Forgejo/Gitea, edited PR body, cross-repo linkage) would sit at
+// OutputLabel forever (issue #893).
+//
+// A PR closed *without* merging is deliberately ignored: the human closed it
+// on purpose, and reopening the loop is a separate concern. A merged PR
+// returned from GetPR whose Merged flag is false is defensively skipped to
+// tolerate a forge that reports a State=merged filter loosely.
+func (r *Runner) reconcileStrandedMergedPR(ctx context.Context, issue forges.Issue, prefix string) error {
+	merged, err := r.Tracker.FindMergedPRByBranchPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	if merged == nil {
+		return nil
+	}
+	detail, err := r.Tracker.GetPR(ctx, merged.Number)
+	if err != nil {
+		return err
+	}
+	if !detail.Merged && detail.State != "merged" {
+		return nil
+	}
+	return r.closeMergedIssue(ctx, issue, detail)
 }
 
 // closeMergedIssue closes the issue whose PR has merged and leaves a comment

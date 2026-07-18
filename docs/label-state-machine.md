@@ -38,6 +38,13 @@ The code agent opens a PR; the CI gate holds the issue in
 `loop/code-ci-pending` until CI on that PR is green, resuming the agent
 to fix failures along the way.
 
+Once the PR is merged the issue is closed. Agentloop reconciles this on
+its own on the next tick even when the forge's `Closes #N` auto-close did
+not fire (Forgejo/Gitea, cross-repo linkage, edited PR body,
+delete-branch-on-merge): the auto-merge scan looks for a merged PR under
+the issue's branch prefix and closes the stranded issue with a
+PR-linking comment.
+
 Drop a file in `prompts/` to override or extend the built-ins; see
 [`internal/config/defaults/`](https://github.com/guettli/agentloop/tree/main/internal/config/defaults)
 for the built-in sources.

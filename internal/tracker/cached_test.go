@@ -124,6 +124,9 @@ func (c *countingTracker) ListIssueComments(context.Context, int) ([]forges.Comm
 func (c *countingTracker) FindPRByBranchPrefix(context.Context, string) (*PR, error) {
 	return c.findPR, nil
 }
+func (c *countingTracker) FindMergedPRByBranchPrefix(context.Context, string) (*PR, error) {
+	return nil, nil
+}
 func (c *countingTracker) GetCIStatus(context.Context, string, string) (string, error) {
 	atomic.AddInt32(&c.ciCalls, 1)
 	if c.ciStatus != "" {
