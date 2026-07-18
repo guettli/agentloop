@@ -27,6 +27,13 @@
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
   let canApprovePlan = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
+  // Code is done and no auto-merge marker: guide the reviewer through the
+  // three ways this can end (opt in to auto-merge, request changes via a
+  // comment, or just open the PR to review it). The card disappears as soon
+  // as the automerge label lands, mirroring the loop's own opt-in check.
+  let canEnableAutomerge = $derived(
+    loopLabel === "loop/code-done" && !labels.includes("automerge"),
+  );
   // The planning prompt puts open questions in a `## Questions` list at the
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
@@ -159,6 +166,11 @@
     flash("Loop state removed");
     await load();
   });
+  const doEnableAutomerge = guarded(async () => {
+    await api.markAutomerge(loop, number);
+    flash("Auto-merge enabled — agentloop will merge when CI is green");
+    await load();
+  });
   const doComment = guarded(async () => {
     const text = comment.trim();
     if (!text) return;
@@ -232,6 +244,40 @@
       <button class="primary" onclick={() => window.dispatchEvent(new Event("open-forge-connect"))}>
         Connect forge
       </button>
+    </div>
+  {/if}
+
+  {#if canEnableAutomerge}
+    <!-- Guidance card: the code agent finished, no auto-merge marker is set,
+         so this issue is parked waiting for a human decision. Nudge the
+         reviewer with the three ways forward. -->
+    <div class="card" style="margin-bottom:1rem">
+      <h3 style="margin-top:0">Code is done — how do you want to proceed?</h3>
+      <p class="muted" style="margin:0 0 0.6rem">
+        The coding agent finished{iv.codePRNumber ? ` and opened PR #${iv.codePRNumber}` : ""}. Auto-merge is off, so agentloop is waiting for you.
+      </p>
+      <div class="actions">
+        <button
+          class="primary"
+          onclick={doEnableAutomerge}
+          disabled={busy || running}
+          title="Adds the `automerge` label to this issue; agentloop merges the PR as soon as CI is green and it's mergeable."
+        >
+          Enable auto-merge
+        </button>
+        {#if iv.codePRURL}
+          <a href={iv.codePRURL} target="_blank" rel="noreferrer">
+            Review PR #{iv.codePRNumber} ↗
+          </a>
+        {/if}
+        <button
+          onclick={focusComment}
+          disabled={busy}
+          title="Post a comment describing what to change; the coding agent will resume."
+        >
+          Request changes
+        </button>
+      </div>
     </div>
   {/if}
 

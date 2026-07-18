@@ -1070,6 +1070,68 @@ paths:
         "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
+  /api/v1/loops/{loop}/issues/{number}/automerge:
+    post:
+      operationId: markIssueAutomerge
+      tags: [actions]
+      summary: Add the auto-merge opt-in label to an issue.
+      description: |
+        Adds the prompt's `autoMergeLabel` (default `automerge`) to the issue
+        so agentloop merges the code PR once CI is green and the PR is
+        mergeable. Idempotent — a no-op when the label is already present.
+        Returns 400 when the issue's current loop/* state does not name a
+        prompt with `autoMergeLabel` configured.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Auto-merge label added (no-op if already present).
+        "400":
+          description: The issue's prompt has no auto-merge label configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+    delete:
+      operationId: clearIssueAutomerge
+      tags: [actions]
+      summary: Remove the auto-merge opt-in label from an issue.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Auto-merge label removed (no-op if absent).
+        "400":
+          description: The issue's prompt has no auto-merge label configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
   /api/v1/loops/{loop}/issues/{number}/comments:
     post:
       operationId: commentOnIssue
