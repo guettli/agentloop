@@ -4311,6 +4311,10 @@ func issueToAgent(issue forges.Issue) agent.Issue {
 // sweep, which force-tops the agentloop:waitstate block above the UI-link
 // block this call writes. The transient mid-tick ordering here does not
 // matter — the sweep runs once near the end of every tick and settles it.
+//
+// Since #900 the sweep is also the authoritative writer of the UI-link
+// block; this per-transition refresh is an accelerator that lands the block
+// on the same tick as the state change instead of waiting for the next sweep.
 func (r *Runner) refreshAndSummarize(ctx context.Context, n int) {
 	refreshed, err := r.Tracker.GetIssue(ctx, n)
 	if err != nil {

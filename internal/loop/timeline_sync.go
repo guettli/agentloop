@@ -9,9 +9,13 @@ import (
 )
 
 // syncTimelineSection upserts (or removes) the agentloop:timeline block on
-// issue so its body reflects the current label-and-run history (#502). It is
-// the single point that calls UpdateIssueBody for the timeline flow and
-// never writes when nothing changed:
+// issue so its body reflects the current label-and-run history (#502), and
+// since #900 also upserts the agentloop:ui-link block above the body so a
+// reader of the forge issue can always jump to the agent's per-issue view.
+// Applying both blocks here means the per-tick wait-state sweep gives every
+// open issue a UI-link block, not just those that see a state transition.
+// It is the single point that calls UpdateIssueBody for the timeline flow
+// and never writes when nothing changed:
 //
 //   - The common no-events case (no events AND no existing block on the
 //     already-loaded issue.Body) short-circuits without re-fetching.
@@ -65,7 +69,13 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	open := issue.State != "closed"
 	hasLoopLabel := len(loopLabels(*issue)) > 0
 	authorAllowed := r.authorAllowed(*issue)
-	newBody := applyWaitStateNote(issue.Body, segs, waitingDeps, open, hasLoopLabel, authorAllowed)
+	// Force-top ui-link first so applyWaitStateNote's own force-top lands the
+	// wait-state block above it — the settled order is wait-state → ui-link →
+	// body → timeline (#900). Doing both blocks in one pass keeps the write
+	// idempotent: on a steady-state tick newBody == issue.Body and no
+	// UpdateIssueBody call is made.
+	newBody := forceTopManagedSection(issue.Body, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
+	newBody = applyWaitStateNote(newBody, segs, waitingDeps, open, hasLoopLabel, authorAllowed)
 	newBody = applyTimelineSection(newBody, segs, open)
 	if newBody == issue.Body {
 		return nil

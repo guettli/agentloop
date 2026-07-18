@@ -11,6 +11,10 @@ import (
 
 // syncWaitStateForOpenIssues walks every open issue and re-derives its
 // top-of-body "Current state:" line from the timeline once per tick (#591).
+// Since #900 the same call also upserts the agentloop:ui-link block on the
+// same body — syncTimelineSection handles both in one pass so a reader of
+// the forge issue always sees the "Open in AgentLoop UI" jump link even for
+// an issue that never transitions.
 //
 // This is what replaces the old acknowledgeOpenedIssues / agentloop:seen
 // split. That fast-path only ran for issues the webhook layer reported as
@@ -20,6 +24,10 @@ import (
 // mirror) kept a stale or missing "Current state:" line. Sweeping every open
 // issue per tick makes the line self-healing: it always exists, always sits
 // at the top, and is always re-derived from the current labels + timeline.
+// The UI-link block is now self-healing for the same reason: an issue that
+// opens and never transitions (or opens between a tick and its first
+// transition) used to be served without the "Open in AgentLoop UI" link
+// because only refreshAndSummarize wrote it (#900).
 //
 // It mirrors reconcileReverseDeps: syncTimelineSection re-fetches the issue,
 // rebuilds the timeline and writes the body only when it actually changes, so
