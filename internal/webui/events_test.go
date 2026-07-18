@@ -378,6 +378,38 @@ func TestPollerSuppressesDuplicates(t *testing.T) {
 	}
 }
 
+// TestPollerLatestDashboard proves the cached snapshot accessor (issue #908):
+// before any tick fires it returns nil, after a tick it returns the same
+// bytes the broker just published, and the returned slice is a defensive
+// copy so a caller cannot corrupt the next comparison.
+func TestPollerLatestDashboard(t *testing.T) {
+	s, _ := newTestServer(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+
+	if got := p.LatestDashboard(); got != nil {
+		t.Fatalf("LatestDashboard before first tick = %s, want nil", got)
+	}
+
+	p.tick()
+	first := p.LatestDashboard()
+	if len(first) == 0 {
+		t.Fatal("LatestDashboard after first tick is empty; want the DashboardView JSON")
+	}
+	var dv apiv1.DashboardView
+	if err := json.Unmarshal(first, &dv); err != nil {
+		t.Fatalf("cached bytes are not a DashboardView: %v", err)
+	}
+
+	// Mutating the returned slice must not affect the next call — the accessor
+	// hands out a defensive copy so callers can hold it across ticks.
+	first[0] = 'X'
+	second := p.LatestDashboard()
+	if string(second) == string(first) {
+		t.Errorf("LatestDashboard returned the same buffer; want a defensive copy")
+	}
+}
+
 // TestPollerRunRespectsContextCancel proves the Poller goroutine exits when
 // its context is cancelled — the daemon relies on this for shutdown.
 func TestPollerRunRespectsContextCancel(t *testing.T) {

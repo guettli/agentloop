@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -591,6 +592,17 @@ func (s SummaryView) Badge(now time.Time) LoopBadge {
 // load is skipped silently so one bad config never blanks the dashboard — the
 // loops list, rendered alongside, already flags the broken loop.
 func (d *Data) Summaries(now time.Time) (map[string]SummaryView, SummaryView, error) {
+	// Wall-clock instrumentation for issue #908 — the dashboard walks every
+	// loop's issues directory on every request and every SSE tick, so this
+	// number is what the operator watches when deciding whether the strip
+	// needs a real cache. Logged at Debug so the routine ticker cadence does
+	// not flood the daemon's stdout.
+	start := time.Now()
+	defer func() {
+		slog.Debug("webui: Summaries built",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds())
+	}()
 	loops, err := d.Loops()
 	if err != nil {
 		return nil, SummaryView{}, err
@@ -1483,6 +1495,15 @@ type RecentIssueRow struct {
 // silently so one broken loop does not blank the whole strip — the operator
 // still sees the other loops' activity.
 func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) {
+	// See Summaries for why this is instrumented (issue #908). RecentIssues
+	// re-walks the same issues directories, so its wall-clock cost is a
+	// second, independent knob to watch.
+	start := time.Now()
+	defer func() {
+		slog.Debug("webui: RecentIssues built",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds())
+	}()
 	if limit <= 0 {
 		limit = DefaultRecentIssues
 	}
