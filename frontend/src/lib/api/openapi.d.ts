@@ -1412,6 +1412,16 @@ export interface components {
             /** Format: int32 */
             codePRNumber: number;
             codePRURL: string;
+            /**
+             * @description Most recent CI verdict recorded for the code PR by the CI-gate /
+             *     auto-merge polls. Empty when no verdict has been observed yet
+             *     (no code PR, or the polls have not run since the PR was opened).
+             *     The SPA renders a "CI running / green / failed" chip next to the
+             *     code-PR link so a reviewer can see at a glance where the PR
+             *     stands without visiting the forge (issue #920).
+             * @enum {string}
+             */
+            codePRCIStatus: "" | "success" | "failure" | "pending";
             hasSession: boolean;
             /**
              * @description The issue's current label set, mirrored from the forge. Empty when

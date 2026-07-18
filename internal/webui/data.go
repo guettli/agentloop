@@ -192,6 +192,14 @@ type IssueView struct {
 	CodePRNumber int
 	CodePRURL    string
 
+	// CodePRCIStatus is the most recent CI verdict recorded for the code PR
+	// by the CI-gate / auto-merge polls: "success", "failure", "pending" —
+	// or empty when no verdict has been observed yet (no code PR, or the
+	// polls have not run since the PR was opened). Surfaced next to the
+	// code-PR link in the SPA so a reviewer can see at a glance whether CI
+	// is running, green or failed (issue #920).
+	CodePRCIStatus string
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -1964,6 +1972,9 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	// package; see internal/loop/locks.go for the authoritative names.
 	v.PlanPRNumber, v.PlanPRURL = readPRMeta(store, "plan-pr-number", "plan-pr-url")
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
+	if s, ok, err := store.Get("code-pr-ci-status"); err == nil && ok {
+		v.CodePRCIStatus = strings.TrimSpace(s)
+	}
 	// Read the per-issue "why is nothing happening" record written by the
 	// loop. Surfaced in the UI as a status badge so a rate-limited issue is
 	// distinguishable from idle. A read error is treated as "no block"; the

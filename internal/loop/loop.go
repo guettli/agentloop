@@ -2691,6 +2691,9 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err != nil {
 		return err
 	}
+	if err := recordCodePRCIStatus(st, status); err != nil {
+		return err
+	}
 	switch status {
 	case tracker.CIStatusPending:
 		return r.handleCIPendingTick(ctx, p, issue, pr)

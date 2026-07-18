@@ -151,6 +151,9 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	if err != nil {
 		return err
 	}
+	if err := recordCodePRCIStatus(r.store(issue.Number), status); err != nil {
+		return err
+	}
 	switch status {
 	case tracker.CIStatusFailure:
 		r.stats.ciFailed++
