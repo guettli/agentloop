@@ -216,6 +216,7 @@ func applyPromptUpdate(p *config.Prompt, name string, body apiv1.PromptUpdate) {
 	p.InputLabel = body.InputLabel
 	p.InProcessLabel = body.InProcessLabel
 	p.OutputLabel = body.OutputLabel
+	p.QuestionsLabel = body.QuestionsLabel
 	p.OpenOnly = body.OpenOnly
 	p.Concurrency = int(body.Concurrency)
 	p.Timeout = time.Duration(body.TimeoutSeconds) * time.Second
@@ -246,6 +247,7 @@ func toAPIPromptView(p *config.Prompt, builtin bool) apiv1.PromptView {
 		InputLabel:                  p.InputLabel,
 		InProcessLabel:              p.InProcessLabel,
 		OutputLabel:                 p.OutputLabel,
+		QuestionsLabel:              p.QuestionsLabel,
 		OpenOnly:                    p.OpenOnly,
 		Concurrency:                 int32(p.Concurrency),
 		TimeoutSeconds:              int64(p.Timeout / time.Second),

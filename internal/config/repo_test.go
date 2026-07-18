@@ -197,6 +197,20 @@ func TestLoadRepoLabelCollisionFails(t *testing.T) {
 	}
 }
 
+// A questionsLabel that collides with another prompt's label is rejected by
+// the repo-level uniqueness check — the mutually-exclusive loop/* invariant
+// would otherwise be broken (issue #899).
+func TestLoadRepoQuestionsLabelCollisionFails(t *testing.T) {
+	dir := writeRepo(t, validCfg, map[string]string{
+		"plan.md":   "---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-ip\noutputLabel: loop/plan-done\nquestionsLabel: loop/shared\n---\nplan",
+		"review.md": "---\ninputLabel: loop/shared\ninProcessLabel: loop/review-ip\noutputLabel: loop/review-done\n---\nreview",
+	})
+	_, err := LoadRepo(dir)
+	if err == nil || !strings.Contains(err.Error(), "loop/shared") {
+		t.Fatalf("expected collision error, got: %v", err)
+	}
+}
+
 // A ciGateLabel that collides with another prompt's input/output label is
 // rejected by the repo-level uniqueness check.
 func TestLoadRepoCIGateLabelCollisionFails(t *testing.T) {

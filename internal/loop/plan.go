@@ -93,6 +93,13 @@ func extractManagedSection(body, marker string) string {
 // produces an unchanged body. No PR is opened — feedback is collected from
 // issue comments by pollPRFeedbackOne.
 //
+// Returns the label the caller should transition the issue to on success:
+// QuestionsLabel when the just-published body still contains an open
+// "## Questions" numbered list (and the prompt declared one), OutputLabel
+// otherwise. Returns "" when the plan text was empty and no body update
+// happened — the caller then leaves the issue's label alone so a retry can
+// still produce a plan (issue #576).
+//
 // When the run was a feedback-resume (pollPRFeedbackOne wrote
 // pendingPlanFeedbackKey + pendingPlanPrevKey), the loop also posts a
 // follow-up issue comment quoting the addressed feedback and linking to a
@@ -100,7 +107,7 @@ func extractManagedSection(body, marker string) string {
 // feedback was processed, knows *which* comments were processed (more may
 // have arrived in the meantime) and can jump straight to the diff
 // (issue #516).
-func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) error {
+func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) (string, error) {
 	// Empty text means the agent produced no usable plan (e.g. the parser
 	// dropped every chunk as tool-call narration). Never overwrite an
 	// existing plan block with an empty one — leave the previous plan in
@@ -108,11 +115,11 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	if strings.TrimSpace(text) == "" {
 		slog.WarnContext(ctx, "plan text is empty, leaving issue body unchanged",
 			"component", "plan", "issue", issue.Number)
-		return nil
+		return "", nil
 	}
 	fresh, err := r.Tracker.GetIssue(ctx, issue.Number)
 	if err != nil {
-		return fmt.Errorf("get issue for body update: %w", err)
+		return "", fmt.Errorf("get issue for body update: %w", err)
 	}
 	// Wrap the "## Questions" section (if any) in a collapsed <details> block
 	// pointing at the AgentLoop UI so the forge-rendered issue body does not
@@ -122,7 +129,7 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	prev := extractManagedSection(fresh.Body, planSectionMarker(p.Name))
 	body := prependManagedSection(fresh.Body, planSectionMarker(p.Name), ensureTrailingNewline(wrapped))
 	if err := r.Tracker.UpdateIssueBody(ctx, issue.Number, body); err != nil {
-		return err
+		return "", err
 	}
 	// Persist the immediately-prior plan so the Web UI plan-diff page can
 	// render a before/after view (issue #593). Skip the first-ever plan
@@ -138,7 +145,14 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	// Best-effort: a failure to post the feedback-addressed comment must not
 	// fail the plan update itself — the plan body is already written.
 	r.maybePostPlanFeedbackComment(ctx, issue.Number, wrapped)
-	return nil
+	// Pick the terminal label. QuestionsLabel wins when the freshly-published
+	// body still has an open questions list; otherwise the ready-to-code
+	// OutputLabel. This is the seam that makes "plan is ready" and "plan
+	// still needs your answers" externally distinguishable (issue #899).
+	if p.QuestionsLabel != "" && hasOpenQuestions(wrapped) {
+		return p.QuestionsLabel, nil
+	}
+	return p.OutputLabel, nil
 }
 
 // maybePostPlanFeedbackComment posts a follow-up comment quoting the
@@ -254,6 +268,74 @@ func writeQuotedFeedback(sb *strings.Builder, c pendingFeedbackComment) {
 	}
 }
 
+// questionsHeading is the exact heading the planning agent writes above its
+// numbered list of open questions (see internal/config/defaults/plan.md).
+const questionsHeading = "## Questions"
+
+// hasOpenQuestions reports whether text contains an open questions block:
+// a "## Questions" heading (either bare or already wrapped in the
+// <details>/<summary> block wrapPlanQuestions produces) followed by at
+// least one numbered list item before the next H1/H2 heading.
+//
+// A bare heading with no items counts as "resolved" — mirrors
+// extractQuestions in frontend/src/lib/questions.ts, which returns an empty
+// list in that case and lets the UI treat the plan as done. This is what
+// lets the planning agent flip an issue back to the ready-to-code label
+// just by stripping the numbered items (or the whole block) on its next
+// revision, without needing to know which label it will land on.
+func hasOpenQuestions(text string) bool {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimRight(line, " \t") == questionsHeading {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return false
+	}
+	for i := start + 1; i < len(lines); i++ {
+		l := lines[i]
+		// Terminate the block at the next H1 or H2 (same rule as
+		// wrapPlanQuestions and frontend/src/lib/questions.ts).
+		if len(l) >= 2 && l[0] == '#' && (l[1] == ' ' || (l[1] == '#' && len(l) >= 3 && l[2] == ' ')) {
+			return false
+		}
+		if isNumberedItem(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNumberedItem reports whether line begins a markdown numbered-list item
+// like "1. …" or "  10. …" (any leading whitespace, digits, a dot, then a
+// space). Mirrors the numberedRe used by extractQuestions in
+// frontend/src/lib/questions.ts.
+func isNumberedItem(line string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	digits := 0
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return false
+	}
+	if i >= len(line) || line[i] != '.' {
+		return false
+	}
+	i++
+	if i >= len(line) || line[i] != ' ' {
+		return false
+	}
+	return true
+}
+
 // wrapPlanQuestions rewrites a plan text so its "## Questions" section (the
 // numbered list of open questions the planning agent may emit — see
 // internal/config/defaults/plan.md) is collapsed inside an HTML <details>
@@ -270,11 +352,10 @@ func writeQuotedFeedback(sb *strings.Builder, c pendingFeedbackComment) {
 // the heading is exactly "## Questions", and the next H1 or H2 (or end of
 // text) terminates the block.
 func wrapPlanQuestions(text, loopName string, number int) string {
-	const heading = "## Questions"
 	lines := strings.Split(text, "\n")
 	start := -1
 	for i, line := range lines {
-		if strings.TrimRight(line, " \t") == heading {
+		if strings.TrimRight(line, " \t") == questionsHeading {
 			start = i
 			break
 		}

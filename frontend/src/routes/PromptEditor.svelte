@@ -30,6 +30,7 @@
   let inputLabel = $state(untrack(() => prompt.inputLabel));
   let inProcessLabel = $state(untrack(() => prompt.inProcessLabel));
   let outputLabel = $state(untrack(() => prompt.outputLabel));
+  let questionsLabel = $state(untrack(() => prompt.questionsLabel));
   let openOnly = $state(untrack(() => prompt.openOnly));
   let concurrency = $state(untrack(() => prompt.concurrency));
   let timeoutSeconds = $state(untrack(() => prompt.timeoutSeconds));
@@ -91,6 +92,7 @@
       inputLabel,
       inProcessLabel,
       outputLabel,
+      questionsLabel,
       openOnly,
       concurrency: Number(concurrency) || 0,
       timeoutSeconds: Number(timeoutSeconds) || 0,
@@ -151,6 +153,10 @@
       <label class="field">
         <span>Output label</span>
         <input bind:value={outputLabel} placeholder="loop/plan-done" />
+      </label>
+      <label class="field">
+        <span>Questions label <span class="muted">(alternate output when the plan still has open questions; empty disables)</span></span>
+        <input bind:value={questionsLabel} placeholder="loop/plan-questions" />
       </label>
       <label class="field row" style="align-items:center;gap:0.5rem">
         <input type="checkbox" style="width:auto" bind:checked={openOnly} />

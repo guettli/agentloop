@@ -2,6 +2,7 @@
 inputLabel: loop/plan
 inProcessLabel: loop/plan-in-process
 outputLabel: loop/plan-done
+questionsLabel: loop/plan-questions
 concurrency: 3
 updateIssueBody: true
 ---
@@ -20,11 +21,18 @@ where the issue is already clear. Still draft the best plan you can under
 stated assumptions; questions block nothing, they just flag what the human
 should confirm.
 
+Agentloop reads the numbered list you emit and picks the issue's label for
+you: an open `## Questions` list moves the issue to `loop/plan-questions`
+(waiting for the reviewer's answers), an empty or absent list moves it to
+`loop/plan-done` (ready to code). Do not name a label yourself — just be
+honest about what is still open.
+
 Users answer in issue comments; on the next tick the new comments are
 forwarded back to you. When you revise, remove questions that the user has
 answered and fold the answers into the plan — only still-open questions
 remain in the `## Questions` section. Once nothing is open, drop the section
-entirely. Do not push commits yourself.
+entirely and the issue flips to `loop/plan-done` on its own. Do not push
+commits yourself.
 
 Your final message is published by agentloop into a managed block inside the
 issue description itself (between `<!-- agentloop:<name> -->` markers). Emit
