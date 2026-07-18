@@ -909,6 +909,89 @@ body
 	}
 }
 
+func TestLoadPromptQuestionsLabelDefaultsEmpty(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.QuestionsLabel != "" {
+		t.Errorf("QuestionsLabel should default to empty, got %q", p.QuestionsLabel)
+	}
+}
+
+func TestLoadPromptQuestionsLabel(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+questionsLabel: loop/plan-questions
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.QuestionsLabel != "loop/plan-questions" {
+		t.Errorf("QuestionsLabel = %q, want loop/plan-questions", p.QuestionsLabel)
+	}
+}
+
+func TestLoadPromptQuestionsLabelNamespace(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+questionsLabel: plan-questions
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "questionsLabel") || !strings.Contains(err.Error(), "namespace") {
+		t.Fatalf("expected questionsLabel namespace error, got: %v", err)
+	}
+}
+
+func TestLoadPromptQuestionsLabelCollidesWithOutput(t *testing.T) {
+	// questionsLabel must differ from outputLabel: the whole point of the
+	// alternate label is to distinguish "ready to code" from "waiting for
+	// answers", so collapsing them defeats the purpose.
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+questionsLabel: loop/plan-done
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "questionsLabel") {
+		t.Fatalf("expected questionsLabel collision error, got: %v", err)
+	}
+}
+
+func TestLoadPromptQuestionsLabelCollidesWithInput(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+questionsLabel: loop/plan
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "questionsLabel") {
+		t.Fatalf("expected questionsLabel collision error, got: %v", err)
+	}
+}
+
 func TestLoadPromptBadMaxUnknownMergeabilityPolls(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x

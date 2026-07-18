@@ -258,7 +258,7 @@ func TestPublishPlanPRPostsFeedbackComment(t *testing.T) {
 
 	p := planPrompt()
 	p.UpdateIssueBody = true
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "new plan body"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "new plan body"); err != nil {
 		t.Fatalf("publishPlanPR: %v", err)
 	}
 
@@ -309,7 +309,7 @@ func TestPublishPlanPRLeavesBodyWhenTextEmpty(t *testing.T) {
 
 	p := planPrompt()
 	p.UpdateIssueBody = true
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "   \n\t  "); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "   \n\t  "); err != nil {
 		t.Fatalf("publishPlanPR: %v", err)
 	}
 	if f.issues[1].Body != original {
@@ -341,7 +341,7 @@ func TestPublishPlanPRWrapsQuestions(t *testing.T) {
 	p := planPrompt()
 	p.UpdateIssueBody = true
 	planText := "## Questions\n\n1. What now?\n\n## Plan\n\n- do X\n"
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], planText); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], planText); err != nil {
 		t.Fatalf("publishPlanPR: %v", err)
 	}
 	body := f.issues[1].Body
@@ -372,7 +372,7 @@ func TestPublishPlanPRSkipsCommentWithoutPendingMeta(t *testing.T) {
 
 	p := planPrompt()
 	p.UpdateIssueBody = true
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "first plan"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "first plan"); err != nil {
 		t.Fatalf("publishPlanPR: %v", err)
 	}
 	if got := len(f.comments[1]); got != 0 {
@@ -404,7 +404,7 @@ func TestPublishPlanPRSkipsCommentWhenPlanUnchanged(t *testing.T) {
 
 	p := planPrompt()
 	p.UpdateIssueBody = true
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], same); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], same); err != nil {
 		t.Fatalf("publishPlanPR: %v", err)
 	}
 
@@ -437,7 +437,7 @@ func TestPublishPlanPRSnapshotsPrevPlan(t *testing.T) {
 	p.UpdateIssueBody = true
 
 	// First-ever plan: no prior revision exists, so no snapshot is written.
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v1"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v1"); err != nil {
 		t.Fatalf("publishPlanPR v1: %v", err)
 	}
 	if _, ok, _ := st.Get(planPrevBodyKey); ok {
@@ -445,7 +445,7 @@ func TestPublishPlanPRSnapshotsPrevPlan(t *testing.T) {
 	}
 
 	// Second, distinct plan: the previous "plan v1" is snapshotted.
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
 		t.Fatalf("publishPlanPR v2: %v", err)
 	}
 	if got, ok, _ := st.Get(planPrevBodyKey); !ok || got != "plan v1" {
@@ -453,7 +453,7 @@ func TestPublishPlanPRSnapshotsPrevPlan(t *testing.T) {
 	}
 
 	// Unchanged re-run: nothing new to diff, snapshot is untouched.
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v2"); err != nil {
 		t.Fatalf("publishPlanPR v2 re-run: %v", err)
 	}
 	if got, _, _ := st.Get(planPrevBodyKey); got != "plan v1" {
@@ -462,10 +462,151 @@ func TestPublishPlanPRSnapshotsPrevPlan(t *testing.T) {
 
 	// Third distinct revision: the snapshot advances to the just-replaced
 	// plan (only the immediately-prior version is kept).
-	if err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v3"); err != nil {
+	if _, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "plan v3"); err != nil {
 		t.Fatalf("publishPlanPR v3: %v", err)
 	}
 	if got, _, _ := st.Get(planPrevBodyKey); got != "plan v2" {
 		t.Errorf("planPrevBodyKey after v3 = %q, want %q", got, "plan v2")
 	}
+}
+
+// TestHasOpenQuestions is the label-decision truth table: a plan body with
+// a "## Questions" heading followed by ≥1 numbered item is treated as
+// "waiting for the reviewer's answers", a bare heading with no items counts
+// as "resolved" (mirroring extractQuestions in
+// frontend/src/lib/questions.ts), and the already-wrapped <details> form
+// stays detected so the flag stays consistent across re-emits.
+func TestHasOpenQuestions(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"no heading", "## Plan\n\n- do X\n", false},
+		{"heading only", "## Questions\n\nno list here\n\n## Plan\n", false},
+		{"heading and one item", "## Questions\n\n1. What now?\n\n## Plan\n", true},
+		{"heading and multiple items", "## Questions\n\n1. Q1?\n2. Q2?\n", true},
+		{"heading terminated by H1 before any item", "## Questions\n\nno list yet\n\n# End\n\n1. late\n", false},
+		{
+			"already wrapped in <details>",
+			"<details>\n<summary>keep me</summary>\n\n## Questions\n\n1. Q?\n\n</details>\n\n## Plan\n",
+			true,
+		},
+		{
+			"exact wrapPlanQuestions output round-trips",
+			wrapPlanQuestions("## Questions\n\n1. Q?\n\n## Plan\n", "r", 1),
+			true,
+		},
+		{"empty text", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := hasOpenQuestions(c.text); got != c.want {
+				t.Errorf("hasOpenQuestions(%q) = %v, want %v", c.text, got, c.want)
+			}
+		})
+	}
+}
+
+// TestPublishPlanPRChoosesQuestionsLabel is the label-decision seam
+// (issue #899): a body with an open "## Questions" list lands the caller
+// on p.QuestionsLabel, a body without one lands it on p.OutputLabel, and
+// an empty text returns "" so the caller can leave the label alone.
+func TestPublishPlanPRChoosesQuestionsLabel(t *testing.T) {
+	t.Run("body with open questions returns QuestionsLabel", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/plan-in-process")
+		r := newRunner(t, f, "")
+
+		p := planPrompt()
+		p.UpdateIssueBody = true
+		p.QuestionsLabel = "loop/plan-questions"
+
+		got, err := r.publishPlanPR(context.Background(), p, *f.issues[1],
+			"## Questions\n\n1. What now?\n\n## Plan\n\n- do X\n")
+		if err != nil {
+			t.Fatalf("publishPlanPR: %v", err)
+		}
+		if got != p.QuestionsLabel {
+			t.Errorf("got %q, want %q", got, p.QuestionsLabel)
+		}
+	})
+
+	t.Run("body without questions returns OutputLabel", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/plan-in-process")
+		r := newRunner(t, f, "")
+
+		p := planPrompt()
+		p.UpdateIssueBody = true
+		p.QuestionsLabel = "loop/plan-questions"
+
+		got, err := r.publishPlanPR(context.Background(), p, *f.issues[1],
+			"## Plan\n\n- do X\n")
+		if err != nil {
+			t.Fatalf("publishPlanPR: %v", err)
+		}
+		if got != p.OutputLabel {
+			t.Errorf("got %q, want %q", got, p.OutputLabel)
+		}
+	})
+
+	t.Run("questions with resolved list returns OutputLabel", func(t *testing.T) {
+		// A bare heading with no numbered items means the agent has folded
+		// every answer into the plan — this is exactly how the plan agent
+		// flips the issue back to "ready to code".
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/plan-in-process")
+		r := newRunner(t, f, "")
+
+		p := planPrompt()
+		p.UpdateIssueBody = true
+		p.QuestionsLabel = "loop/plan-questions"
+
+		got, err := r.publishPlanPR(context.Background(), p, *f.issues[1],
+			"## Questions\n\nnone anymore\n\n## Plan\n\n- do X\n")
+		if err != nil {
+			t.Fatalf("publishPlanPR: %v", err)
+		}
+		if got != p.OutputLabel {
+			t.Errorf("got %q, want %q", got, p.OutputLabel)
+		}
+	})
+
+	t.Run("empty text returns empty target", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/plan-in-process")
+		r := newRunner(t, f, "")
+
+		p := planPrompt()
+		p.UpdateIssueBody = true
+		p.QuestionsLabel = "loop/plan-questions"
+
+		got, err := r.publishPlanPR(context.Background(), p, *f.issues[1], "  \n\t  ")
+		if err != nil {
+			t.Fatalf("publishPlanPR: %v", err)
+		}
+		if got != "" {
+			t.Errorf("empty text should return empty target; got %q", got)
+		}
+	})
+
+	t.Run("empty QuestionsLabel keeps today's OutputLabel behaviour", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/plan-in-process")
+		r := newRunner(t, f, "")
+
+		p := planPrompt()
+		p.UpdateIssueBody = true
+		// QuestionsLabel left empty on purpose — pre-#899 behaviour.
+
+		got, err := r.publishPlanPR(context.Background(), p, *f.issues[1],
+			"## Questions\n\n1. Still open?\n\n## Plan\n")
+		if err != nil {
+			t.Fatalf("publishPlanPR: %v", err)
+		}
+		if got != p.OutputLabel {
+			t.Errorf("got %q, want %q (empty QuestionsLabel must not divert)", got, p.OutputLabel)
+		}
+	})
 }

@@ -132,6 +132,9 @@ func (r *Repo) validate() error {
 		if p.CIGateLabel != "" {
 			labels = append(labels, struct{ kind, val string }{"ciGateLabel", p.CIGateLabel})
 		}
+		if p.QuestionsLabel != "" {
+			labels = append(labels, struct{ kind, val string }{"questionsLabel", p.QuestionsLabel})
+		}
 		for _, lbl := range labels {
 			key := fmt.Sprintf("%s.%s", p.Name, lbl.kind)
 			if prev, ok := owner[lbl.val]; ok {
