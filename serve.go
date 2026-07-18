@@ -65,6 +65,9 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := refuseLegacyRepoTree(dbPath); err != nil {
+				return err
+			}
 			resolvedData, err := resolveDataDir(dataDir)
 			if err != nil {
 				return err

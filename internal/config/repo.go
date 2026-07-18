@@ -7,20 +7,22 @@ import (
 	"sort"
 )
 
-// AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML file.
-// Kept as a package constant so LoadRepo, the exporter and the daemon agree
-// without importing internal/agent (which would create a cycle).
+// AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML the
+// worker Pod reads from a shared volume. The daemon stages the DB-held YAML
+// under this name so the worker's LoadConfig call sees the standard shape.
 const AcpxConfigFilename = "acpx-config"
 
-// Repo is one loops/REPO-NAME directory: its config.yaml plus every prompt.
+// Repo is one repository's full configuration as it lives in the config DB
+// (or, for tests only, a temp directory the LoadRepo helper below reads).
 type Repo struct {
-	// Name is the directory name (REPO-NAME).
+	// Name is the repo identifier used in DB rows and URLs.
 	Name string
 
-	// Dir is the absolute path of the repo config directory.
+	// Dir is the on-disk source path when the Repo was rehydrated via the
+	// LoadRepo test helper. Empty for rows that come straight from the DB.
 	Dir string
 
-	// Config is the parsed config.yaml.
+	// Config is the repo-level configuration.
 	Config *Config
 
 	// Prompts are the parsed prompts (user files plus any built-ins merged in),
@@ -39,9 +41,11 @@ type Repo struct {
 	AcpxConfigYAML string
 }
 
-// LoadRepo loads and validates one loops/REPO-NAME directory: config.yaml and
-// every prompts/*.md file, merging in the built-in plan/code/merge prompts for
-// any name the user did not override (unless Config.DefaultPrompts is false).
+// LoadRepo is a test-only helper: it loads and validates one
+// loops/REPO-NAME directory (config.yaml plus every prompts/*.md) so
+// fixtures can be authored as YAML text on disk. Runtime code paths read the
+// same shape out of the config DB — the file-based layout was removed for
+// operators in issue #839.
 func LoadRepo(dir string) (*Repo, error) {
 	cfg, err := Load(filepath.Join(dir, "config.yaml"))
 	if err != nil {
@@ -88,11 +92,10 @@ func LoadRepo(dir string) (*Repo, error) {
 		Prompts: prompts,
 		Builtin: builtin,
 	}
-	// acpx-config lives next to config.yaml. It is optional on disk (an
-	// operator scaffolding a fresh loop directory writes it later) but the
-	// v2 daemon requires it in the DB before dispatching a run. The loader
-	// returns the raw bytes so the configdb round-trip persists and
-	// rehydrates it verbatim (issue #687).
+	// acpx-config lives next to config.yaml when fixtures are on disk. It
+	// is optional in this test helper, but the daemon requires it in the DB
+	// before dispatching a run. Returned as raw bytes so the configdb
+	// round-trip persists and rehydrates it verbatim.
 	acpxBytes, err := os.ReadFile(filepath.Join(dir, AcpxConfigFilename))
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read %s: %w", filepath.Join(dir, AcpxConfigFilename), err)

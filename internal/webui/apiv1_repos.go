@@ -19,9 +19,9 @@ import (
 
 // errCodeConfigDBNotConfigured is the machine-readable code returned with an
 // HTTP 503 whenever a /api/v1/repos endpoint is hit on a server whose Config
-// has no ConfigDB store (e.g. a daemon still running the v1 file loader, or a
-// `serve` command started without --config-db). The SPA branches on it to
-// hide the edit forms entirely rather than presenting them as broken.
+// has no ConfigDB store (e.g. a `serve` command started without
+// --config-db). The SPA branches on it to hide the edit forms entirely
+// rather than presenting them as broken.
 const errCodeConfigDBNotConfigured = "config-db-not-configured"
 
 // ListRepos returns every repo held by the config store, sorted by name.

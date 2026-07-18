@@ -1,7 +1,8 @@
-// Package config loads and validates loops/REPO-NAME/config.yaml.
+// Package config holds the runtime data model the daemon reads from the
+// SQLite configuration database. The v1 file loader (config.yaml + prompts/
+// on disk) was removed in issue #839; only tests still exercise the
+// disk-loading helpers below so fixtures can be authored as YAML text.
 package config
-
-//go:generate go run ./schemagen -o ../../api/config.schema.json
 
 import (
 	"fmt"
@@ -14,11 +15,11 @@ import (
 	"github.com/guettli/agentloop/internal/notify"
 )
 
-// DefaultHeadBranch is used when config.yaml does not set headBranch.
+// DefaultHeadBranch is used when the repo row does not set headBranch.
 const DefaultHeadBranch = "main"
 
 // DefaultRateLimitWindow and DefaultRateLimitMax are the per-issue rate-limit
-// defaults applied when config.yaml does not set rateLimitWindow /
+// defaults applied when the repo row does not set rateLimitWindow /
 // rateLimitMax. They re-export the values defined by the meta package so the
 // rate-limit machinery and the configuration agree on a single source of
 // truth.
@@ -27,11 +28,11 @@ const (
 	DefaultRateLimitMax    = meta.DefaultRateLimitMax
 )
 
-// DefaultIdleAlertWindow is used when config.yaml does not set
+// DefaultIdleAlertWindow is used when the repo row does not set
 // idleAlertWindow. See Config.IdleAlertWindow.
 const DefaultIdleAlertWindow = 6 * time.Hour
 
-// DefaultStuckAlertWindow is used when config.yaml does not set
+// DefaultStuckAlertWindow is used when the repo row does not set
 // stuckAlertWindow. See Config.StuckAlertWindow.
 const DefaultStuckAlertWindow = 30 * time.Minute
 
@@ -44,7 +45,9 @@ const DefaultChatQuestionRoute = "question"
 // closed issue is swept from disk (issue #851). Zero disables the sweep.
 const DefaultChatRetention = 720 * time.Hour
 
-// Config is the parsed loops/REPO-NAME/config.yaml.
+// Config is the per-repo configuration record — the shape the daemon reads
+// out of the config DB and, in tests, the shape LoadRepo parses from a
+// loops/REPO-NAME/config.yaml file.
 type Config struct {
 	// RepoURL is the repository URL, e.g. https://github.com/guettli/agentloop.
 	RepoURL string
@@ -207,8 +210,10 @@ type chatYAML struct {
 	Retention     *string `yaml:"retention"`
 }
 
-// Load reads and validates config.yaml at path. Parsing is strict: unknown
-// fields are an error.
+// Load is a test-only helper that reads and validates a config.yaml at
+// path. Parsing is strict: unknown fields are an error. Runtime code paths
+// read the same shape out of the config DB — the file-based layout was
+// removed for operators in issue #839.
 func Load(path string) (*Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -316,111 +321,6 @@ func (c *Config) applyDefaults() {
 	if c.Chat.Retention == 0 {
 		c.Chat.Retention = DefaultChatRetention
 	}
-}
-
-// marshalYAML is the "for output" mirror of configYAML: same field mapping,
-// but every field uses omitempty so a Config that only sets a handful of
-// values renders a concise document. Kept separate from configYAML so the
-// load path's strict-decode contract (no zero-vs-omitted ambiguity for the
-// pointer fields) stays untouched.
-type marshalYAML struct {
-	RepoURL              string           `yaml:"repoURL,omitempty"`
-	Usernames            []string         `yaml:"usernames,omitempty"`
-	BotUsernames         []string         `yaml:"botUsernames,omitempty"`
-	BotUsername          string           `yaml:"botUsername,omitempty"`
-	ExclusionLabels      []string         `yaml:"exclusionLabels,omitempty"`
-	HeadBranch           string           `yaml:"headBranch,omitempty"`
-	RateLimitWindow      string           `yaml:"rateLimitWindow,omitempty"`
-	RateLimitMax         int              `yaml:"rateLimitMax,omitempty"`
-	DefaultPrompts       *bool            `yaml:"defaultPrompts,omitempty"`
-	SupervisorNotifyURLs []string         `yaml:"supervisorNotifyURLs,omitempty"`
-	IdleAlertWindow      string           `yaml:"idleAlertWindow,omitempty"`
-	StuckAlertWindow     string           `yaml:"stuckAlertWindow,omitempty"`
-	WebhookSecret        string           `yaml:"webhookSecret,omitempty"`
-	WorkerImage          string           `yaml:"workerImage,omitempty"`
-	Devcontainer         bool             `yaml:"devcontainer,omitempty"`
-	Chat                 *chatMarshalYAML `yaml:"chat,omitempty"`
-}
-
-// chatMarshalYAML is the omitempty mirror of chatYAML so a Config with a
-// default-shaped Chat block renders no chat: key at all.
-type chatMarshalYAML struct {
-	Enabled       bool   `yaml:"enabled,omitempty"`
-	QuestionRoute string `yaml:"questionRoute,omitempty"`
-	Retention     string `yaml:"retention,omitempty"`
-}
-
-// Marshal renders c as a config.yaml document ready to write to disk. The
-// output starts with SchemaHeader so yaml-language-server picks up the schema
-// without editor-side configuration. Fields holding their package-level
-// default are omitted so an exported file stays close in shape to what an
-// operator wrote by hand. Used by `agentloop config export` (issue #687).
-func (c *Config) Marshal() ([]byte, error) {
-	y := marshalYAML{
-		RepoURL:              c.RepoURL,
-		Usernames:            c.Usernames,
-		BotUsernames:         c.BotUsernames,
-		BotUsername:          c.BotUsername,
-		ExclusionLabels:      c.ExclusionLabels,
-		HeadBranch:           c.HeadBranch,
-		SupervisorNotifyURLs: c.SupervisorNotifyURLs,
-		WebhookSecret:        c.WebhookSecret,
-		WorkerImage:          c.WorkerImage,
-		Devcontainer:         c.Devcontainer,
-	}
-	if c.HeadBranch == DefaultHeadBranch {
-		y.HeadBranch = ""
-	}
-	if c.RateLimitWindow != 0 && c.RateLimitWindow != DefaultRateLimitWindow {
-		y.RateLimitWindow = c.RateLimitWindow.String()
-	}
-	if c.RateLimitMax != 0 && c.RateLimitMax != DefaultRateLimitMax {
-		y.RateLimitMax = c.RateLimitMax
-	}
-	if !c.DefaultPrompts {
-		b := false
-		y.DefaultPrompts = &b
-	}
-	if c.IdleAlertWindow != DefaultIdleAlertWindow {
-		y.IdleAlertWindow = c.IdleAlertWindow.String()
-	}
-	if c.StuckAlertWindow != DefaultStuckAlertWindow {
-		y.StuckAlertWindow = c.StuckAlertWindow.String()
-	}
-	if cy := marshalChat(c.Chat); cy != nil {
-		y.Chat = cy
-	}
-	body, err := yaml.Marshal(y)
-	if err != nil {
-		return nil, fmt.Errorf("marshal config: %w", err)
-	}
-	out := []byte(SchemaHeader + "\n")
-	out = append(out, body...)
-	return out, nil
-}
-
-// marshalChat renders cc as its yaml counterpart, or returns nil when every
-// field holds the package-level default so the exported document omits the
-// chat: block entirely.
-func marshalChat(cc ChatConfig) *chatMarshalYAML {
-	out := &chatMarshalYAML{}
-	touched := false
-	if cc.Enabled {
-		out.Enabled = true
-		touched = true
-	}
-	if cc.QuestionRoute != "" && cc.QuestionRoute != DefaultChatQuestionRoute {
-		out.QuestionRoute = cc.QuestionRoute
-		touched = true
-	}
-	if cc.Retention != 0 && cc.Retention != DefaultChatRetention {
-		out.Retention = cc.Retention.String()
-		touched = true
-	}
-	if !touched {
-		return nil
-	}
-	return out
 }
 
 // ApplyDefaults fills in any unset fields on c with the package-level defaults.
