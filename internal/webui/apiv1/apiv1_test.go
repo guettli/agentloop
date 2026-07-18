@@ -42,6 +42,7 @@ func (stubServer) GetLoopTokenStats(http.ResponseWriter, *http.Request, string, 
 }
 func (stubServer) GetRunCostStats(http.ResponseWriter, *http.Request, apiv1.GetRunCostStatsParams) {
 }
+func (stubServer) GetChangelog(http.ResponseWriter, *http.Request) {}
 func (stubServer) GetIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
 func (stubServer) GetPRDiff(http.ResponseWriter, *http.Request, string, int32) {
