@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -172,7 +173,30 @@ func (h *apiHandler) GetRunCostStats(w http.ResponseWriter, _ *http.Request, par
 // the cross-loop "last issues" strip (issue #755). The recent-issues field is
 // bundled into the dashboard payload rather than served from a dedicated
 // endpoint so the existing `dashboard` SSE event refreshes it for free.
+//
+// First paint is served from the Poller's cached snapshot when one is
+// available so the request cost drops to a byte copy — the snapshot is at
+// most one poll interval stale, which is the same freshness the SSE stream
+// already delivers (issue #908). Cache-miss (server just started, no tick
+// yet) falls through to a live compute so a freshly started server still
+// responds correctly.
 func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
+	start := time.Now()
+	if cached := h.s.latestDashboardJSON(); cached != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached)
+		slog.Debug("webui: GetDashboard served from cache",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"bytes", len(cached))
+		return
+	}
+	defer func() {
+		slog.Debug("webui: GetDashboard computed",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds())
+	}()
 	now := h.s.now()
 	perLoop, total, err := h.s.cfg.Data.Summaries(now)
 	if err != nil {

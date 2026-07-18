@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -247,6 +248,12 @@ type Server struct {
 	now        func() time.Time
 	broker     *Broker
 	claudeAuth *claudeAuth
+
+	// pollerMu guards poller against concurrent read/write between the
+	// goroutine that owns RunEventPoller and request handlers that read the
+	// cached dashboard snapshot off it (issue #908).
+	pollerMu sync.Mutex
+	poller   *Poller
 }
 
 // New constructs a Server.
@@ -306,7 +313,30 @@ func (s *Server) RunEventPoller(ctx context.Context) {
 	if s.cfg.RateLimits != nil {
 		p.RateLimits = rateLimitsAdapter{tracker: s.cfg.RateLimits, mapper: s.rateLimitsView}
 	}
+	// Expose the Poller so GetDashboard can short-circuit to its cached
+	// JSON snapshot instead of re-walking every loop's issues on every
+	// page open (issue #908).
+	s.pollerMu.Lock()
+	s.poller = p
+	s.pollerMu.Unlock()
 	p.Run(ctx)
+	s.pollerMu.Lock()
+	s.poller = nil
+	s.pollerMu.Unlock()
+}
+
+// latestDashboardJSON returns the JSON bytes of the most recently published
+// DashboardView, or nil when no Poller is running or no tick has fired. The
+// HTTP handler for GET /api/v1/dashboard uses this to serve first paint from
+// cache rather than recomputing the full dashboard on every request.
+func (s *Server) latestDashboardJSON() []byte {
+	s.pollerMu.Lock()
+	p := s.poller
+	s.pollerMu.Unlock()
+	if p == nil {
+		return nil
+	}
+	return p.LatestDashboard()
 }
 
 // rateLimitsAdapter bridges *ratelimits.Tracker into the Poller's

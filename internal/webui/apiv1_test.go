@@ -926,6 +926,76 @@ func TestAPIv1GetDashboard(t *testing.T) {
 	}
 }
 
+// TestAPIv1GetDashboardServesPollerCache proves the fast-path from issue #908:
+// when the Poller has already published a DashboardView snapshot, the HTTP
+// handler streams those bytes back verbatim instead of recomputing. The test
+// installs a Poller, drives one tick to populate the snapshot, and asserts
+// the response body byte-matches what LatestDashboard returns.
+func TestAPIv1GetDashboardServesPollerCache(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 21, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+
+	now := s.now()
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+	p.tick()
+	s.pollerMu.Lock()
+	s.poller = p
+	s.pollerMu.Unlock()
+	t.Cleanup(func() {
+		s.pollerMu.Lock()
+		s.poller = nil
+		s.pollerMu.Unlock()
+	})
+
+	cached := p.LatestDashboard()
+	if len(cached) == 0 {
+		t.Fatal("Poller.LatestDashboard returned empty after tick — cache was not populated")
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/dashboard", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	if got := w.Body.Bytes(); string(got) != string(cached) {
+		t.Errorf("response body mismatch:\n got %s\nwant %s", got, cached)
+	}
+	// The cached payload must still decode as a real DashboardView so the
+	// SPA does not have to branch on shape between cached and live paths.
+	var dv apiv1.DashboardView
+	decode(t, w, &dv)
+	if _, ok := dv.PerLoop["demo"]; !ok {
+		t.Errorf("cached body missing PerLoop[demo]: %+v", dv)
+	}
+}
+
+// TestAPIv1GetDashboardCacheMissComputes proves the fallback path: with no
+// Poller wired (a freshly started server), GetDashboard still returns a
+// correct, fully-computed DashboardView rather than a stale or empty one.
+func TestAPIv1GetDashboardCacheMissComputes(t *testing.T) {
+	s, _ := newTestServer(t)
+	dataDir := s.cfg.Data.DataDir
+	writeAPITestIssue(t, dataDir, "demo", 33, "plan", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+
+	// No Poller installed → latestDashboardJSON returns nil → live compute.
+	if got := s.latestDashboardJSON(); got != nil {
+		t.Fatalf("latestDashboardJSON on fresh server = %s, want nil", got)
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/dashboard", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var dv apiv1.DashboardView
+	decode(t, w, &dv)
+	if _, ok := dv.PerLoop["demo"]; !ok {
+		t.Fatalf("PerLoop missing demo on cache-miss path: %+v", dv)
+	}
+	if dv.PerLoop["demo"].Total != 1 {
+		t.Errorf("PerLoop[demo].Total = %d, want 1", dv.PerLoop["demo"].Total)
+	}
+}
+
 func TestAPIv1ListPasskeys(t *testing.T) {
 	s, _ := newTestServer(t)
 	// alice — approved user (the signed-in operator), bob — pending registration.
