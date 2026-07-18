@@ -102,7 +102,8 @@ func ClassifyWait(iv IssueView, ciGateLabel string) WaitState {
 
 // IssueFilter is the optional filter applied by IssuesWindow before pagination
 // (issue #541). Empty / nil fields are not enforced, so the zero value matches
-// everything and the legacy "page through all issues" call is unchanged.
+// every open issue. Closed issues are always excluded unless Waits contains
+// WaitStateClosed (issue #895).
 type IssueFilter struct {
 	// Query is a case-insensitive substring match against the issue number,
 	// title and prompt. Empty disables.
@@ -132,22 +133,21 @@ type IssueFilter struct {
 // matches reports whether iv passes every set predicate. ciGateLabel is the
 // prompt's CIGateLabel for iv, needed to wait-classify in the same way the
 // loop-view chip does.
+//
+// Closed issues are excluded unless the caller opts them in by including
+// WaitStateClosed in Waits (issue #895) — the loop view is the "who is
+// waiting" list and a closed issue by definition has no waiter, so leaving
+// them in silently pollutes the top of the list.
 func (f IssueFilter) matches(iv IssueView, ciGateLabel string, now time.Time) bool {
+	want := ClassifyWait(iv, ciGateLabel)
+	if want == WaitStateClosed && !containsWait(f.Waits, WaitStateClosed) {
+		return false
+	}
 	if f.Query != "" && !matchesQuery(iv, f.Query) {
 		return false
 	}
-	if len(f.Waits) > 0 {
-		want := ClassifyWait(iv, ciGateLabel)
-		ok := false
-		for _, w := range f.Waits {
-			if w == want {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return false
-		}
+	if len(f.Waits) > 0 && !containsWait(f.Waits, want) {
+		return false
 	}
 	if len(f.Labels) > 0 {
 		// AND-match: every requested label must be on the issue. Linear scan
@@ -185,6 +185,17 @@ func (f IssueFilter) matches(iv IssueView, ciGateLabel string, now time.Time) bo
 		}
 	}
 	return true
+}
+
+// containsWait reports whether want is one of the WaitStates in ws. Kept as a
+// tiny helper so the matches predicate reads as a chain of one-liners.
+func containsWait(ws []WaitState, want WaitState) bool {
+	for _, w := range ws {
+		if w == want {
+			return true
+		}
+	}
+	return false
 }
 
 // matchesQuery reports whether the query substring (case-insensitive) appears

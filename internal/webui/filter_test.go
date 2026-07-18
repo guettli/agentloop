@@ -188,25 +188,50 @@ func TestIssueFilterWaitUsesCIGateLabel(t *testing.T) {
 	}
 }
 
-// TestIssueFilterIsZero pins the fast-path branch in applyFilter: the zero
-// filter never enters the per-issue predicate loop, so issues are returned
-// without a copy. Any new predicate field on IssueFilter must be added here.
-func TestIssueFilterIsZero(t *testing.T) {
-	if !(IssueFilter{}).isZero() {
-		t.Errorf("the zero IssueFilter must report isZero()=true")
+// TestIssueFilterHidesClosedByDefault pins issue #895: the loop view is a
+// "who's waiting" list, so a closed issue must not surface unless the caller
+// explicitly opts in via WaitStateClosed. Every branch below is a
+// representative closed IssueView shape so a regression in ClassifyWait's
+// closed short-circuit or the matches() opt-in gate surfaces here.
+func TestIssueFilterHidesClosedByDefault(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	closedIV := IssueView{
+		Number:         254,
+		Title:          "Investigate flaky upload",
+		HasLatestRun:   true,
+		LatestRunStart: now.Add(-2 * time.Hour),
+		Result:         &agent.Result{Success: true},
+		Closed:         true,
 	}
-	cases := map[string]IssueFilter{
-		"Query":  {Query: "x"},
-		"Waits":  {Waits: []WaitState{WaitStateHuman}},
-		"Labels": {Labels: []string{"bug"}},
-		"HasPR":  {HasPR: boolPtr(true)},
-		"AgeMin": {AgeMin: time.Hour},
-		"AgeMax": {AgeMax: time.Hour},
+	openIV := IssueView{
+		Number:         255,
+		Title:          "Investigate flaky upload",
+		HasLatestRun:   true,
+		LatestRunStart: now.Add(-2 * time.Hour),
+		Result:         &agent.Result{Success: true},
 	}
-	for name, f := range cases {
-		if f.isZero() {
-			t.Errorf("filter with %s set reported isZero()=true", name)
-		}
+	if (IssueFilter{}).matches(closedIV, "", now) {
+		t.Errorf("zero filter matched a closed issue — closed must be opt-in (issue #895)")
+	}
+	if !(IssueFilter{}).matches(openIV, "", now) {
+		t.Errorf("zero filter dropped an open issue — only closed should be excluded")
+	}
+	// Non-closed filter (any other wait bucket) also drops closed issues.
+	if (IssueFilter{Waits: []WaitState{WaitStateHuman}}).matches(closedIV, "", now) {
+		t.Errorf("wait=human matched a closed issue — the exclusion applies before the wait check")
+	}
+	// Explicit opt-in: passing WaitStateClosed lets closed issues through.
+	if !(IssueFilter{Waits: []WaitState{WaitStateClosed}}).matches(closedIV, "", now) {
+		t.Errorf("wait=closed dropped a closed issue — opt-in must work")
+	}
+	// Mixed opt-in: wait=[human,closed] returns both the open (human) issue
+	// and closed issues (the union), not neither.
+	f := IssueFilter{Waits: []WaitState{WaitStateHuman, WaitStateClosed}}
+	if !f.matches(closedIV, "", now) {
+		t.Errorf("wait=[human,closed] dropped the closed issue")
+	}
+	if !f.matches(openIV, "", now) {
+		t.Errorf("wait=[human,closed] dropped the open (human) issue")
 	}
 }
 
