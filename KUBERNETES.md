@@ -813,6 +813,14 @@ kubectl -n agentloop get pod -l app=agentloop \
 With `@every 1m` polling, keel typically rolls within a minute of the digest
 appearing in GHCR.
 
+The Web UI's `/changelog` page shows the last 100 commits baked into the
+running image plus the history of every image digest this daemon has ever
+booted under. The commit list is embedded at build time by
+`scripts/dump-changelog.sh` (invoked from `docker/Dockerfile`); the install
+history is an append-only JSON file at `<repo-data>/install-history.json`,
+so keel rollovers survive the Pod being replaced. Both are behind the same
+session/bearer auth as the rest of the UI (issue #864).
+
 ## Agent authentication
 
 agentloop and the agent CLI authenticate independently and store their

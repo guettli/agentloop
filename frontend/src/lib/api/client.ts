@@ -61,6 +61,10 @@ export type RepoCreate = Schemas["RepoCreate"];
 export type KnownUsernamesView = Schemas["KnownUsernamesView"];
 export type PromptView = Schemas["PromptView"];
 export type PromptUpdate = Schemas["PromptUpdate"];
+export type ChangelogView = Schemas["ChangelogView"];
+export type ChangelogCommit = Schemas["ChangelogCommit"];
+export type InstallEntry = Schemas["InstallEntry"];
+export type BuildInfoView = Schemas["BuildInfoView"];
 
 // ClaudeAuthStatus mirrors the hand-written /api/v1/claude-auth response (not
 // part of the codegen surface — see internal/webui/claudeauth.go).
@@ -201,6 +205,7 @@ export const api = {
       `/api/v1/loops/${encodeURIComponent(loop)}/stats/tokens${qs ? `?${qs}` : ""}`,
     );
   },
+  getChangelog: () => request<ChangelogView>("GET", "/api/v1/changelog"),
   getRunCostStats: (opts?: { days?: number }) => {
     const params = new URLSearchParams();
     if (opts?.days != null) params.set("days", String(opts.days));

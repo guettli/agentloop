@@ -16,6 +16,7 @@
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
   import Reconnect from "./routes/Reconnect.svelte";
+  import Changelog from "./routes/Changelog.svelte";
   import LoopIssues from "./routes/LoopIssues.svelte";
   import LoopTokens from "./routes/LoopTokens.svelte";
   import LoopHealth from "./routes/LoopHealth.svelte";
@@ -95,6 +96,9 @@
     <a href={links.repos()}>Repos</a>
   {/if}
   {#if meState.loaded && meState.me}
+    <a href={links.changelog()}>Changelog</a>
+  {/if}
+  {#if meState.loaded && meState.me}
     <!-- The query workbench is otelhouseview's own SPA, mounted by the Go
          binary at /explore. It is a separate app, not an SPA route, so this is
          a real navigation — same reasoning as the Docs link below. -->
@@ -140,6 +144,8 @@
     <LoopHealth loop={$route.loop} />
   {:else if $route.name === "stats-runs"}
     <StatsRuns />
+  {:else if $route.name === "changelog"}
+    <Changelog />
   {:else if $route.name === "repos"}
     <ReposList />
   {:else if $route.name === "repo"}
