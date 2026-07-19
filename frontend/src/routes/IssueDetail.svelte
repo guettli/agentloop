@@ -26,7 +26,7 @@
   let labels = $derived(detail?.issue.labels ?? []);
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
-  let canApprovePlan = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
+  let canStartCoding = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
   // Code is done and no auto-merge marker: guide the reviewer through the
   // three ways this can end (opt in to auto-merge, request changes via a
   // comment, or just open the PR to review it). The card disappears as soon
@@ -181,6 +181,16 @@
     flash("Auto-merge enabled — agentloop will merge when CI is green");
     await load();
   });
+  // "code + automerge" (issue #931): send the plan to the coding agent and
+  // opt the issue in to auto-merge in one click. Transition first so the
+  // automerge label resolves against the code prompt (its owning label is
+  // loop/code), which is where AutoMergeLabel is configured.
+  const doCodeWithAutomerge = guarded(async () => {
+    await api.transition(loop, number, "code");
+    await api.markAutomerge(loop, number);
+    flash("Moved to code with auto-merge enabled");
+    await load();
+  });
   // Manual merge (issue #921): with auto-merge off, the reviewer can press
   // Merge directly from the UI once CI has settled. The forge enforces its
   // own branch-protection and required-check rules, so a merge attempt on
@@ -323,11 +333,16 @@
 
   <div class="card">
     <h3>Actions</h3>
-    {#if canApprovePlan}
-      <!-- Contextual primary action when the plan is done. -->
+    {#if canStartCoding}
+      <!-- Contextual primary actions when the plan is done: pick between
+           starting the coding agent, or starting it with auto-merge already
+           opted in so agentloop merges the PR once CI is green (issue #931). -->
       <div class="actions">
         <button class="primary" onclick={doTransition("code")} disabled={busy || running}>
-          Approve → start coding
+          code
+        </button>
+        <button class="primary" onclick={doCodeWithAutomerge} disabled={busy || running}>
+          code + automerge
         </button>
         <button onclick={focusComment} disabled={busy}>Request changes</button>
       </div>
