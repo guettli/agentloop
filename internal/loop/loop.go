@@ -1485,10 +1485,12 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			r.cleanup(issue.Number)
 			// The pause is surfaced by the agentloop:waitstate chip at the
 			// top of the issue body (rendered in syncTimelineSection). The
-			// old finishOne comment repeated itself every tick because the
-			// 30-minute cap in rateLimitWait keeps advancing "until", so its
-			// per-until idempotency key kept missing (#916). refreshAndSummarize
-			// below rewrites the chip against the fresh cooldown record.
+			// old finishOne comment repeated itself every tick because
+			// rateLimitWait's 30-minute cap kept advancing "until" (parsed
+			// resets are trusted verbatim since #935, but the fallback path
+			// still slides), so its per-until idempotency key kept missing
+			// (#916). refreshAndSummarize below rewrites the chip against
+			// the fresh cooldown record.
 			r.stats.rateLimited++
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
@@ -4029,9 +4031,10 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// at the top of every affected issue's body (#916); the old
 			// per-issue comment repeated itself every tick because the
 			// idempotency key (the cooldown's until-timestamp) advanced as
-			// rateLimitWait's 30-minute cap kept sliding forward. The chip
-			// is updated by refreshAndSummarize on the same issue's next
-			// timeline sync, so no additional write is needed here.
+			// rateLimitWait's 30-minute cap kept sliding forward (the parsed
+			// path no longer caps since #935, but the fallback still does).
+			// The chip is updated by refreshAndSummarize on the same issue's
+			// next timeline sync, so no additional write is needed here.
 			continue
 		}
 		state, err := r.dependencyState(ctx, issue)
@@ -4508,6 +4511,15 @@ func conflictFixBody(pr *tracker.PR, base string) string {
 // AgentLoop UI for the operator-visible details instead. See issue #574.
 var rateLimitAccountRE = regexp.MustCompile(`\s*\(account: [^)]+\)`)
 
+// rateLimitMaxWait guards against a malformed or poisoned reset time in a
+// parsed Anthropic quota error: the parser rolls forward by 24h when the
+// named clock time is at or before now (see agent.RateLimitReset), so a
+// slightly-in-the-past reset would otherwise pause the loop for nearly a
+// day. Six hours is longer than any real reset window we have observed
+// (typical resets are minutes to a few hours out) and still short enough
+// that a malformed value cannot silently strand the fleet.
+const rateLimitMaxWait = 6 * time.Hour
+
 // rateLimitWait classifies a failed agent result as an Anthropic quota error
 // and returns when the quota is expected to reset. It accepts both signals
 // acpx may surface: an explicit error.data.errorKind == "rate_limit", or a
@@ -4516,9 +4528,17 @@ var rateLimitAccountRE = regexp.MustCompile(`\s*\(account: [^)]+\)`)
 // so detecting on text alone is required — otherwise the run would fall
 // through to fail() and the issue would be escalated to NeedSupervisor for
 // a transient quota event. See issue #126.
+//
+// When the message parses to a concrete reset time, trust it (guarded by
+// rateLimitMaxWait against a malformed value). Capping every parsed reset
+// at 30 minutes — the pre-#935 behaviour — burned an entire worker slot on
+// a retry storm against the same closed window until wall-clock finally
+// passed the true reset: 36 of 81 runs in the 2026-07-15..19 window were
+// wasted retries against Anthropic quotas whose real reset was hours away.
+// See issue #935.
 func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
 	if t, ok := agent.RateLimitReset(res.ErrorMessage, now); ok {
-		if maxUntil := now.Add(30 * time.Minute); t.After(maxUntil) {
+		if maxUntil := now.Add(rateLimitMaxWait); t.After(maxUntil) {
 			t = maxUntil
 		}
 		return t, true

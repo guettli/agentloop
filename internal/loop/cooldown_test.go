@@ -21,15 +21,15 @@ import (
 func TestRateLimitWait(t *testing.T) {
 	now := time.Date(2026, 6, 7, 5, 0, 0, 0, time.UTC)
 
-	t.Run("message text alone (errorKind empty) is capped at 30m", func(t *testing.T) {
+	t.Run("message text alone (errorKind empty) uses parsed reset", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 9am (UTC)"}
 		got, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true (message text alone must trigger detection)")
 		}
-		want := now.Add(30 * time.Minute)
+		want := time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC)
 		if !got.Equal(want) {
-			t.Errorf("until = %v, want %v", got, want)
+			t.Errorf("until = %v, want %v (parsed reset, no cap)", got, want)
 		}
 	})
 
@@ -52,7 +52,9 @@ func TestRateLimitWait(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit kind plus parseable text is capped at 30m", func(t *testing.T) {
+	t.Run("explicit kind plus parseable text uses parsed reset (capped at max)", func(t *testing.T) {
+		// The parsed reset is 9:30pm on the same day, 16.5h from now — well
+		// past the 6h guard-rail, so the returned time clamps to now+6h.
 		res := agent.Result{
 			ErrorKind:    "rate_limit",
 			ErrorMessage: "Internal error: You've hit your limit · resets 9:30pm (UTC)",
@@ -61,9 +63,9 @@ func TestRateLimitWait(t *testing.T) {
 		if !ok {
 			t.Fatal("ok = false")
 		}
-		want := now.Add(30 * time.Minute)
+		want := now.Add(rateLimitMaxWait)
 		if !got.Equal(want) {
-			t.Errorf("until = %v, want %v", got, want)
+			t.Errorf("until = %v, want %v (guard-rail cap)", got, want)
 		}
 	})
 
@@ -76,6 +78,29 @@ func TestRateLimitWait(t *testing.T) {
 		want := time.Date(2026, 6, 7, 5, 15, 0, 0, time.UTC)
 		if !got.Equal(want) {
 			t.Errorf("until = %v, want %v", got, want)
+		}
+	})
+
+	// Regression for #935: a parsed reset a few hours out must be honoured
+	// verbatim. Pre-#935 rateLimitWait capped every parsed reset at 30
+	// minutes, so the scheduler burned worker slots on retry storms against
+	// a still-closed window until wall-clock finally passed the true reset
+	// — 44% of runs in the 2026-07-15..19 retro window were wasted this way.
+	t.Run("parsed reset 4h out is preserved (not capped at 30m)", func(t *testing.T) {
+		res := agent.Result{
+			ErrorKind:    "rate_limit",
+			ErrorMessage: "Internal error: You're out of extra usage · resets 9am (UTC)",
+		}
+		got, ok := rateLimitWait(res, now)
+		if !ok {
+			t.Fatal("ok = false")
+		}
+		want := time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Errorf("until = %v, want %v (parsed 4h reset must not be capped at 30m)", got, want)
+		}
+		if delta := got.Sub(now); delta < 4*time.Hour {
+			t.Errorf("until - now = %v, want ≥ 4h (parsed reset must not shrink to the old 30m cap)", delta)
 		}
 	})
 }
