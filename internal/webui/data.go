@@ -186,11 +186,24 @@ type IssueView struct {
 	PlanPRNumber int
 	PlanPRURL    string
 
+	// PlanPRState is the plan PR's current lifecycle state as mirrored from
+	// the forge — "open", "closed" or "merged" — or empty when the mirror
+	// has not seen it yet (no PR opened, mirror not wired, or PR not yet
+	// synced). Sourced via Data.PRState. Surfaced next to the plan-PR link
+	// in the SPA so a reviewer can tell at a glance whether the PR is still
+	// open, has been merged or was closed unmerged (issue #926).
+	PlanPRState string
+
 	// CodePRNumber / CodePRURL are the code PR (if one has been discovered
 	// for this issue). Read from per-issue meta written by the loop when it
 	// resolves the PR via Tracker.FindPRByBranchPrefix.
 	CodePRNumber int
 	CodePRURL    string
+
+	// CodePRState is the code PR's current lifecycle state as mirrored from
+	// the forge — "open", "closed" or "merged" — or empty when the mirror
+	// has not seen it yet. See PlanPRState. Sourced via Data.PRState.
+	CodePRState string
 
 	// CodePRCIStatus is the most recent CI verdict recorded for the code PR
 	// by the CI-gate / auto-merge polls: "success", "failure", "pending" —
@@ -775,6 +788,16 @@ type Data struct {
 	// ErrNoPRLookup so a read-only `serve` command surfaces a clear error
 	// instead of silently 404ing. Issue #679.
 	PRLookup func(loop string, number int) (PRInfo, bool)
+
+	// PRState, when set, returns the mirrored PR's current lifecycle state
+	// ("open" / "closed" / "merged") for the given PR number so IssueView
+	// can carry Plan/CodePRState. The daemon backs this with the per-loop
+	// forge mirror; the read-only `serve` command leaves it nil, in which
+	// case the fields stay empty and the SPA renders the PR link without a
+	// state badge. ok is false when the loop has no mirror or the PR is not
+	// yet synced. An issue may have both a plan PR and a code PR, so this
+	// is keyed by PR number (not issue number, as PRLookup is). Issue #926.
+	PRState func(loop string, prNumber int) (state string, ok bool)
 
 	// HelperCmd is the credential.helper string used when the daemon needs
 	// to fetch PR branches from the forge (issue #679). Empty means public
@@ -1518,6 +1541,19 @@ type RecentIssueRow struct {
 	WaitState      WaitState
 	Stub           bool
 
+	// PlanPRNumber / PlanPRURL / PlanPRState and their code-PR counterparts
+	// mirror the same fields on IssueView so the "Last issues" strip on the
+	// dashboard can show a PR column (with the same open/merged/closed
+	// state badges) without a per-row detail fetch. Empty state means the
+	// forge mirror has not synced the PR yet (or the daemon has no mirror
+	// wired). See issue #926.
+	PlanPRNumber int
+	PlanPRURL    string
+	PlanPRState  string
+	CodePRNumber int
+	CodePRURL    string
+	CodePRState  string
+
 	BlockedReason string
 	BlockedDetail string
 	BlockedUntil  time.Time
@@ -1576,6 +1612,12 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 				LatestRunStart: iv.LatestRunStart,
 				WaitState:      ClassifyWait(iv, ciGates[iv.Prompt], agentLabels),
 				Stub:           iv.Stub,
+				PlanPRNumber:   iv.PlanPRNumber,
+				PlanPRURL:      iv.PlanPRURL,
+				PlanPRState:    iv.PlanPRState,
+				CodePRNumber:   iv.CodePRNumber,
+				CodePRURL:      iv.CodePRURL,
+				CodePRState:    iv.CodePRState,
 				BlockedReason:  iv.BlockedReason,
 				BlockedDetail:  iv.BlockedDetail,
 				BlockedUntil:   iv.BlockedUntil,
@@ -2006,6 +2048,18 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
 	if s, ok, err := store.Get("code-pr-ci-status"); err == nil && ok {
 		v.CodePRCIStatus = strings.TrimSpace(s)
+	}
+	if d.PRState != nil {
+		if v.PlanPRNumber > 0 {
+			if state, ok := d.PRState(loopName, v.PlanPRNumber); ok {
+				v.PlanPRState = state
+			}
+		}
+		if v.CodePRNumber > 0 {
+			if state, ok := d.PRState(loopName, v.CodePRNumber); ok {
+				v.CodePRState = state
+			}
+		}
 	}
 	// Read the per-issue "why is nothing happening" record written by the
 	// loop. Surfaced in the UI as a status badge so a rate-limited issue is

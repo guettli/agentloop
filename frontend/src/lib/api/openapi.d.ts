@@ -1434,9 +1434,26 @@ export interface components {
             /** Format: int32 */
             planPRNumber: number;
             planPRURL: string;
+            /**
+             * @description The plan PR's current lifecycle state as mirrored from the forge —
+             *     `open`, `closed` or `merged` — or empty when the mirror has not
+             *     seen it yet (no PR opened, mirror not wired, or PR not yet synced).
+             *     The SPA renders a state-coloured badge next to the plan-PR link so
+             *     a reviewer can tell at a glance whether the PR is still open, has
+             *     been merged or was closed unmerged (issue #926).
+             * @enum {string}
+             */
+            planPRState: "" | "open" | "closed" | "merged";
             /** Format: int32 */
             codePRNumber: number;
             codePRURL: string;
+            /**
+             * @description The code PR's current lifecycle state as mirrored from the forge —
+             *     `open`, `closed` or `merged` — or empty when the mirror has not
+             *     seen it yet. See `planPRState` (issue #926).
+             * @enum {string}
+             */
+            codePRState: "" | "open" | "closed" | "merged";
             /**
              * @description Most recent CI verdict recorded for the code PR by the CI-gate /
              *     auto-merge polls. Empty when no verdict has been observed yet
@@ -2168,6 +2185,33 @@ export interface components {
              *     `IssueView.stub`.
              */
             stub: boolean;
+            /**
+             * Format: int32
+             * @description Same as `IssueView.planPRNumber`. Copied onto the strip so the
+             *     dashboard PR column does not need a per-row fetch. Zero when no
+             *     plan PR has been opened for the issue yet (issue #926).
+             */
+            planPRNumber: number;
+            /** @description Same as `IssueView.planPRURL` (issue */
+            planPRURL: string;
+            /**
+             * @description Same as `IssueView.planPRState` (issue #926).
+             * @enum {string}
+             */
+            planPRState: "" | "open" | "closed" | "merged";
+            /**
+             * Format: int32
+             * @description Same as `IssueView.codePRNumber`. Zero when the loop has not yet
+             *     discovered a code PR for the issue (issue #926).
+             */
+            codePRNumber: number;
+            /** @description Same as `IssueView.codePRURL` (issue */
+            codePRURL: string;
+            /**
+             * @description Same as `IssueView.codePRState` (issue #926).
+             * @enum {string}
+             */
+            codePRState: "" | "open" | "closed" | "merged";
             blockedReason: string;
             blockedDetail: string;
             /**

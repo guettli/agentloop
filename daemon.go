@@ -243,6 +243,10 @@ func newDaemonCmd() *cobra.Command {
 			// endpoint so the SPA can render a diff without a forge round-trip
 			// (issue #679).
 			uiData.PRLookup = mirrors.prForIssue
+			// PR-state lookup feeds the issue-list PR column so a reviewer can
+			// tell at a glance whether the linked PR is open, merged or closed
+			// (issue #926).
+			uiData.PRState = mirrors.prState
 			uiData.HelperCmd = helperCmd()
 
 			s, err := webui.New(webui.Config{
