@@ -443,9 +443,13 @@ func TestAPIv1ListLoopIssuesFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mirror labels onto issue 2 only, so the label-filter case is unambiguous.
+	// The loop/plan-done label keeps issue 2 on the WaitStateHuman side of
+	// the no-label branch added in issue #949 — without it the fixture would
+	// silently reclassify as WaitStateNoLabel and the wait=human case would
+	// stop exercising the human bucket.
 	s.cfg.Data.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
 		if loop == "demo" && n == 2 {
-			return []string{"area/infra", "Urgent"}, "", "Fix flaky upload", "open", true
+			return []string{"area/infra", "Urgent", "loop/plan-done"}, "", "Fix flaky upload", "open", true
 		}
 		return nil, "", "", "", false
 	}

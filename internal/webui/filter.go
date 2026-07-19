@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/guettli/agentloop/internal/config"
 )
 
 // WaitState is the coarse "what is the issue waiting on right now" bucket the
@@ -37,6 +39,16 @@ const (
 	// misleading (issue #763). Mirrors the "closed" chip rendered on the
 	// issue body by internal/loop.renderWaitStateNote.
 	WaitStateClosed WaitState = "closed"
+	// WaitStateNoLabel: the forge mirror shows the issue carries no label in
+	// the loop/ namespace, so agentloop will not process it — the next move is
+	// a human classifying the issue with a loop/* label (issue #949). The
+	// pre-fix code bucketed these issues as WaitStateAgent because the
+	// "Result == nil" branch fired unconditionally, which misled readers into
+	// thinking an agent dispatch was imminent. Mirrors the "won't process"
+	// chip rendered on the issue body by internal/loop.renderWaitStateNote —
+	// same vocabulary rule the timeline note and the loop view have shared
+	// since issue #591.
+	WaitStateNoLabel WaitState = "nolabel"
 )
 
 // allWaitStates is the canonical set the API handler validates against. Kept
@@ -49,6 +61,7 @@ var allWaitStates = map[WaitState]bool{
 	WaitStateAgent:   true,
 	WaitStateFailed:  true,
 	WaitStateClosed:  true,
+	WaitStateNoLabel: true,
 }
 
 // ParseWaitState returns the WaitState for the given query-param value, or
@@ -76,6 +89,18 @@ func ParseWaitState(s string) (WaitState, bool) {
 // #763). This mirrors renderWaitStateNote in internal/loop/waitstate.go, which
 // pins the same terminal chip on the issue body.
 //
+// An open issue whose mirrored label set carries no loop/ namespace label
+// classifies as WaitStateNoLabel: agentloop only processes issues that carry
+// a loop/* label, so the next move is a human classifying the issue (issue
+// #949). Without this branch the "Result == nil" fallback below silently
+// bucketed these rows as WaitStateAgent, so the loop view read "waiting for
+// agent" on issues the loop was never going to touch. Same signal
+// internal/loop.renderWaitStateNote uses on the issue body — the two views
+// share the vocabulary rule since issue #591. The check is skipped when the
+// mirror is not wired (iv.Labels == nil) so a cold pod before its first sync
+// keeps the pre-#949 behaviour, matching the convention the agent-owned
+// label branch below documents.
+//
 // The rest of the precedence mirrors classify() in data.go: a live lock
 // dominates everything, then a stale lock, then agent-owned labels, then run
 // outcomes. The frontend's badge helper (frontend/src/lib/issueStatus.ts)
@@ -100,6 +125,14 @@ func ClassifyWait(iv IssueView, ciGateLabel string, agentLabels map[string]bool)
 		if agentLabels[l] {
 			return WaitStateAgent
 		}
+	}
+	// No loop/* label means the loop won't touch the issue until a human
+	// classifies it (issue #949). Runs before the Result-nil fallback so
+	// unlabelled issues don't silently read as "waiting for agent". Skipped
+	// when Labels is nil (mirror not wired) so a cold pod stays on the
+	// pre-fix behaviour rather than tarring every row as unlabelled.
+	if iv.Labels != nil && !hasLoopNamespaceLabel(iv.Labels) {
+		return WaitStateNoLabel
 	}
 	if iv.Result == nil {
 		return WaitStateAgent
@@ -202,6 +235,21 @@ func (f IssueFilter) matches(iv IssueView, ciGateLabel string, agentLabels map[s
 		}
 	}
 	return true
+}
+
+// hasLoopNamespaceLabel reports whether any of the mirrored label names is in
+// the loop/ namespace (issue #949). The loop's state-machine labels all live
+// under config.LabelNamespace, so the presence of any such label is what
+// tells ClassifyWait the loop will actually engage with the issue. Kept in
+// webui so the package does not need to import internal/loop for a two-line
+// prefix check.
+func hasLoopNamespaceLabel(labels []string) bool {
+	for _, l := range labels {
+		if strings.HasPrefix(l, config.LabelNamespace) {
+			return true
+		}
+	}
+	return false
 }
 
 // containsWait reports whether want is one of the WaitStates in ws. Kept as a

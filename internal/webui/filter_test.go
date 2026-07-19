@@ -42,6 +42,49 @@ func TestClassifyWait(t *testing.T) {
 			want: WaitStateAgent,
 		},
 		{
+			// Issue #949: an open issue whose mirrored label set carries no
+			// loop/* label is not waiting for an agent — agentloop won't
+			// process it until a human classifies it. Previously the
+			// "Result == nil" fallback below bucketed these rows as
+			// WaitStateAgent, which read as "waiting for agent" on the loop
+			// view.
+			name: "open issue with no loop/* label classifies as nolabel (issue #949)",
+			iv:   IssueView{Labels: []string{"area/infra"}},
+			want: WaitStateNoLabel,
+		},
+		{
+			// Issue #949: the check is gated on Labels != nil so a mirror
+			// that has not synced yet (e.g. `agentloop serve` or a cold
+			// pod) keeps the pre-fix WaitStateAgent behaviour rather than
+			// tarring every row as "no label".
+			name: "no runs yet with nil labels stays waiting-for-agent (mirror not wired)",
+			iv:   IssueView{Labels: nil},
+			want: WaitStateAgent,
+		},
+		{
+			// Issue #949: a loop/* label present with no result still
+			// classifies as WaitStateAgent — the loop is genuinely about
+			// to pick this issue up.
+			name: "loop/* label with no result still classifies as agent",
+			iv:   IssueView{Labels: []string{"loop/plan"}},
+			want: WaitStateAgent,
+		},
+		{
+			// Issue #949: closed wins over the no-label check — a closed
+			// issue is terminal regardless of its label set.
+			name: "closed dominates the no-label bucket (issue #949)",
+			iv:   IssueView{Closed: true, Labels: []string{"area/infra"}},
+			want: WaitStateClosed,
+		},
+		{
+			// Issue #949: a live lock wins over the no-label check — an
+			// agent is provably running against the issue, so the missing
+			// loop/* label is not the story.
+			name: "live lock dominates the no-label bucket (issue #949)",
+			iv:   IssueView{HasLock: true, LockLive: true, Labels: []string{"area/infra"}},
+			want: WaitStateRunning,
+		},
+		{
 			name:        "success with CI gate and live session is waiting on CI",
 			iv:          IssueView{HasSession: true, Result: &agent.Result{Success: true}},
 			ciGateLabel: "loop/code-ci-pending",
@@ -147,7 +190,7 @@ func TestClassifyWait(t *testing.T) {
 // and rejects anything else, since the API handler relies on it to reject
 // bad ?wait= values with 400 instead of silently dropping them.
 func TestParseWaitState(t *testing.T) {
-	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed", "closed"} {
+	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed", "closed", "nolabel"} {
 		if _, ok := ParseWaitState(s); !ok {
 			t.Errorf("ParseWaitState(%q) = false, want true", s)
 		}
@@ -166,10 +209,13 @@ func TestParseWaitState(t *testing.T) {
 func TestIssueFilterMatches(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	iv := IssueView{
-		Number:         42,
-		Prompt:         "plan",
-		Title:          "Investigate flaky upload",
-		Labels:         []string{"area/infra", "Urgent"},
+		Number: 42,
+		Prompt: "plan",
+		Title:  "Investigate flaky upload",
+		// A loop/* label keeps the fixture on the WaitStateHuman side of the
+		// no-label branch added in issue #949 so the wait-bucket predicate
+		// under test still exercises the human bucket.
+		Labels:         []string{"area/infra", "Urgent", "loop/plan-done"},
 		HasLatestRun:   true,
 		LatestRunStart: now.Add(-2 * time.Hour),
 		Result:         &agent.Result{Success: true},
@@ -316,6 +362,29 @@ func TestIssueFilterHidesClosedByDefault(t *testing.T) {
 	}
 	if !f.matches(openIV, "", nil, now) {
 		t.Errorf("wait=[human,closed] dropped the open (human) issue")
+	}
+}
+
+// TestIssueFilterShowsNoLabelByDefault pins issue #949: an open issue with no
+// loop/* label is still surfaced by the loop view by default (unlike closed
+// issues, which are opt-in). A human still has to act — classify the issue
+// with a loop/* label — so hiding these rows would leave newly reported
+// issues invisible on the "who's waiting" list.
+func TestIssueFilterShowsNoLabelByDefault(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	iv := IssueView{
+		Number: 949,
+		Title:  "Investigate flaky upload",
+		Labels: []string{"area/infra"},
+	}
+	if !(IssueFilter{}).matches(iv, "", nil, now) {
+		t.Errorf("zero filter dropped an unlabelled open issue — nolabel must be visible by default")
+	}
+	if !(IssueFilter{Waits: []WaitState{WaitStateNoLabel}}).matches(iv, "", nil, now) {
+		t.Errorf("wait=nolabel dropped an unlabelled open issue — opt-in filter must match")
+	}
+	if (IssueFilter{Waits: []WaitState{WaitStateAgent}}).matches(iv, "", nil, now) {
+		t.Errorf("wait=agent matched an unlabelled open issue — bucket must be exclusive of nolabel")
 	}
 }
 
