@@ -30,9 +30,14 @@
   // Code is done and no auto-merge marker: guide the reviewer through the
   // three ways this can end (opt in to auto-merge, request changes via a
   // comment, or just open the PR to review it). The card disappears as soon
-  // as the automerge label lands, mirroring the loop's own opt-in check.
+  // as the automerge label lands, mirroring the loop's own opt-in check —
+  // and also once the code PR has merged, so a merged-but-still-open issue
+  // (loop's issue-close hasn't run yet, or the forge did not auto-close)
+  // does not read as "waiting for a human decision" (issue #934).
   let canEnableAutomerge = $derived(
-    loopLabel === "loop/code-done" && !labels.includes("automerge"),
+    loopLabel === "loop/code-done" &&
+      !labels.includes("automerge") &&
+      detail?.issue.codePRState !== "merged",
   );
   // Manual "Merge PR" button (issue #921): shown alongside the auto-merge
   // opt-in when the loop is parked at code-done waiting for a human. Gated
