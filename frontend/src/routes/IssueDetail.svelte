@@ -5,7 +5,7 @@
   import { links } from "../lib/router";
   import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
-  import { extractQuestions } from "../lib/questions";
+  import { extractQuestions, normaliseQuestion } from "../lib/questions";
   import QuestionsForm from "../lib/QuestionsForm.svelte";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
   import Chat from "../lib/Chat.svelte";
@@ -48,15 +48,60 @@
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
   let extracted = $derived(extractQuestions(detail?.issue.body ?? ""));
-  // Hide the form once the user has posted answers so it does not linger with
-  // empty inputs while we wait for the planning agent to re-read the thread
-  // (issue #881). Keyed on the question list so a subsequent re-plan that
-  // asks a different set of questions brings the form back.
-  let answeredQuestionsKey = $state<string | null>(null);
-  let questionsKey = $derived(JSON.stringify(extracted.questions));
-  let showQuestions = $derived(
-    extracted.questions.length > 0 && answeredQuestionsKey !== questionsKey,
-  );
+  // Remember which individual questions the user has already answered so they
+  // are not offered again on the next re-plan (issue #922). Tracked by
+  // normalised question text — a re-plan that leaves an answered question in
+  // the list (or drops it and adds a new one) still hides the ones the user
+  // has replied to and only surfaces the fresh entries. Session-scoped so a
+  // reload during the same session keeps them hidden; a new browser session
+  // starts empty because the plan-side revision is authoritative.
+  let answeredSetVersion = $state(0);
+  let storageKey = $derived(`agentloop:answered-questions:${loop}:${number}`);
+  function loadAnswered(): Set<string> {
+    try {
+      const raw = sessionStorage.getItem(storageKey);
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? new Set(arr.filter((v) => typeof v === "string")) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+  function saveAnswered(set: Set<string>) {
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify([...set]));
+    } catch {
+      // sessionStorage can throw (private mode, quota); the in-memory set is
+      // still authoritative for the current view, so swallow the error.
+    }
+  }
+  let visibleQuestions = $derived.by(() => {
+    // Explicit reads so the derivation re-runs on relevant changes.
+    void answeredSetVersion;
+    void storageKey;
+    const set = loadAnswered();
+    return extracted.questions.filter((q) => !set.has(normaliseQuestion(q)));
+  });
+  let showQuestions = $derived(visibleQuestions.length > 0);
+  // Prune the stored set to just the questions still present in the current
+  // plan, so entries do not accumulate across unrelated re-plans.
+  $effect(() => {
+    void storageKey;
+    if (extracted.questions.length === 0) return;
+    const present = new Set(extracted.questions.map(normaliseQuestion));
+    const stored = loadAnswered();
+    let changed = false;
+    for (const q of stored) {
+      if (!present.has(q)) {
+        stored.delete(q);
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveAnswered(stored);
+      answeredSetVersion++;
+    }
+  });
   let commentPlaceholder = $derived(
     meState.me?.forge?.login
       ? `Comment as forge user ${meState.me.forge.login}…`
@@ -211,8 +256,10 @@
   // Posts the assembled per-question answers as a single forge comment. The
   // planning agent re-reads comments on the next tick, so no separate handoff
   // is needed. Returns a Promise so QuestionsForm can `await` it before
-  // clearing its inputs.
-  async function doAnswers(text: string): Promise<void> {
+  // clearing its inputs. `answered` is the subset of questions the user
+  // actually filled in — those get added to the persistent answered set so
+  // they stay hidden even if the next plan revision still lists them.
+  async function doAnswers(text: string, answered: string[]): Promise<void> {
     if (!forgeConnected()) {
       window.dispatchEvent(new Event("open-forge-connect"));
       throw new Error("forge not connected");
@@ -221,7 +268,10 @@
     error = null;
     try {
       await api.comment(loop, number, text);
-      answeredQuestionsKey = questionsKey;
+      const set = loadAnswered();
+      for (const q of answered) set.add(normaliseQuestion(q));
+      saveAnswered(set);
+      answeredSetVersion++;
       flash("Answers posted");
     } catch (e) {
       if (e instanceof ApiError && e.code === "forge-not-connected") {
@@ -372,7 +422,7 @@
   {#if showQuestions}
     <div id="questions" class="card" style="margin-top:1rem">
       <h3>Answer questions</h3>
-      <QuestionsForm questions={extracted.questions} disabled={busy} onSubmit={doAnswers} />
+      <QuestionsForm questions={visibleQuestions} disabled={busy} onSubmit={doAnswers} />
     </div>
   {/if}
 
