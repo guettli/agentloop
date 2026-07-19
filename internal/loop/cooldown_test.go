@@ -80,6 +80,30 @@ func TestRateLimitWait(t *testing.T) {
 	})
 }
 
+// TestIsPureRateLimit pins the gate that finishOne uses to decide whether
+// dropping the run directory on a rate-limit finish is safe (issue #940).
+// Any evidence of billable work — input tokens, output tokens, or a reported
+// cost — keeps the dir; only zero-on-all-three drops it.
+func TestIsPureRateLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		res  agent.Result
+		want bool
+	}{
+		{"zero everywhere", agent.Result{ErrorKind: "rate_limit"}, true},
+		{"input tokens spent", agent.Result{ErrorKind: "rate_limit", InputTokens: 1}, false},
+		{"output tokens spent", agent.Result{ErrorKind: "rate_limit", OutputTokens: 1}, false},
+		{"cost recorded", agent.Result{ErrorKind: "rate_limit", CostUSD: 0.01}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isPureRateLimit(c.res); got != c.want {
+				t.Errorf("isPureRateLimit(%+v) = %v, want %v", c.res, got, c.want)
+			}
+		})
+	}
+}
+
 func TestRunnerCooldown(t *testing.T) {
 	tmp, err := os.MkdirTemp("", "agentloop-cooldown-test")
 	if err != nil {
@@ -241,6 +265,64 @@ func TestRateLimitFinishNoComment(t *testing.T) {
 	// so this is a pin against a regression that inlines res.ErrorMessage).
 	if strings.Contains(body, email) {
 		t.Errorf("wait-state chip must not contain the account email: %s", body)
+	}
+
+	// #940: a pure rate-limit hit with zero cost did no billable work, so
+	// the per-run directory is dropped instead of persisted. The cooldown
+	// record and the wait-state chip carry all the info a retro needs, and
+	// dropping the dir keeps issues/N.meta/ clean during a long quota hold.
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+		t.Errorf("pure rate-limit finish must drop the run dir (#940); stat(%s) err = %v", runDir, err)
+	}
+}
+
+// TestRateLimitFinishWithTokensKeepsRunDir pins the #940 counterpart: a
+// rate-limit-classified failure that DID spend tokens before erroring keeps
+// its run directory (and its run-stats.json) so the cost stays auditable.
+// Only pure zero-work rate-limit hits are dropped.
+func TestRateLimitFinishWithTokensKeepsRunDir(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A session/update carrying a non-zero usage_update before the terminal
+	// rate-limit error — the run spent tokens before hitting the wall.
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":100,"size":200000,"_meta":{"usage":{"inputTokens":1000,"outputTokens":50}}}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You're out of extra usage · resets 1pm (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Cooldown was still armed — this is still a rate-limit park.
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Until.IsZero() {
+		t.Fatal("cooldown must be set after a rate-limit finish")
+	}
+
+	// But the run dir must stay so the tokens spent are auditable.
+	if _, err := os.Stat(runDir); err != nil {
+		t.Fatalf("token-spending rate-limit finish must keep the run dir (#940); stat: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "run-stats.json")); err != nil {
+		t.Errorf("run-stats.json must still be written when the run spent tokens (#940): %v", err)
 	}
 }
 
