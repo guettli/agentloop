@@ -73,6 +73,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		AuthHold:                  33,
 		CIWorkflowRerunsTriggered: 34,
 		CIWorkflowFlakesRecovered: 35,
+		NoCodePRTimedOut:          36,
 	}
 	want := map[string]int64{
 		"started":                      1,
@@ -109,6 +110,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		"auth_hold":                    33,
 		"ci_workflow_reruns_triggered": 34,
 		"ci_workflow_flakes_recovered": 35,
+		"no_code_pr_timed_out":         36,
 	}
 	if got := tickCounts(snap); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tickCounts mismatch\ngot:  %v\nwant: %v", got, want)

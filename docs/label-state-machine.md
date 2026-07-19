@@ -47,6 +47,15 @@ adds `loop/code`; the code agent opens a PR; the CI gate holds the issue
 in `loop/code-ci-pending` until CI on that PR is green, resuming the
 agent to fix failures along the way.
 
+`ciPendingTimeout` (default 30m) bounds two waits inside the CI gate:
+the ordinary "CI has been reporting pending on the PR for too long" case
+and — since #923 — the "the code agent finished but no PR was ever
+opened for this issue" case (typically a run that committed locally but
+failed to push the branch). Both watchdogs escalate to `NeedSupervisor`
+once the timer expires, and both are disabled by setting
+`ciPendingTimeout: 0` (preserving the pre-watchdog "wait forever"
+behaviour).
+
 `questionsLabel` is optional on any prompt — leave it empty for prompts
 that never expect open questions, and every success transitions to
 `outputLabel` as before. Only prompts with `updateIssueBody: true`

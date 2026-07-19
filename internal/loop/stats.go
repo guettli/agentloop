@@ -64,6 +64,12 @@ type tickStats struct {
 	// CI gate with nothing left to wait for (issue #458).
 	codePRClosed int
 
+	// noCodePRTimedOut counts issues escalated to NeedSupervisor this tick
+	// because the CI gate stayed set for longer than CIPendingTimeout without
+	// the agent ever opening a code PR — e.g. the code prompt finished but
+	// forgot to push the branch (issue #923).
+	noCodePRTimedOut int
+
 	// supervisorNotified counts NeedSupervisor issues for which a notification
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
@@ -231,6 +237,7 @@ func (s *tickStats) log(loopName string) {
 		"ci_relaunched", s.ciRelaunched,
 		"ci_pending_timed_out", s.ciPendingTimedOut,
 		"code_pr_closed", s.codePRClosed,
+		"no_code_pr_timed_out", s.noCodePRTimedOut,
 		"supervisor_notified", s.supervisorNotified,
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
@@ -278,6 +285,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CIRelaunched:              s.ciRelaunched,
 		CIPendingTimedOut:         s.ciPendingTimedOut,
 		CodePRClosed:              s.codePRClosed,
+		NoCodePRTimedOut:          s.noCodePRTimedOut,
 		SupervisorNotified:        s.supervisorNotified,
 		IssueUpdated:              s.issueUpdated,
 		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
