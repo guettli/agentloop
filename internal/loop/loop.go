@@ -4420,12 +4420,20 @@ func (r *Runner) finishOneAndCleanup(ctx context.Context, p *config.Prompt, issu
 // issueToAgent projects a forge issue into the agent.Issue shape that
 // RenderPrompt and dispatch expect (the loop dispatches against the same
 // four fields at every site).
+//
+// The agentloop:timeline block is stripped from the body: it is bot-rendered
+// metadata (a growing table of label/run events) that has no bearing on the
+// task the agent is asked to solve, and it grows a row on every tick — so
+// leaving it in prompt.md burns tokens on every retry for content the agent
+// never uses (issue #939). Other agentloop-managed blocks (plan, waitstate,
+// ui-link, ...) stay untouched: the plan block carries real content and the
+// others stay small.
 func issueToAgent(issue forges.Issue) agent.Issue {
 	return agent.Issue{
 		Number: issue.Number,
 		Title:  issue.Title,
 		URL:    issue.HTMLURL,
-		Body:   issue.Body,
+		Body:   stripManagedSection(issue.Body, timelineMarker),
 	}
 }
 
