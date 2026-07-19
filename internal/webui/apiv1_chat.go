@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -74,6 +77,22 @@ func (h *apiHandler) PostIssueChatMessage(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Reject sends the daemon has nothing to do with: no parked prompt
+	// waiting for a chat reply AND no live run to fold the message into
+	// on its next tick. Otherwise the message would sit in messages.jsonl
+	// and `resumeOneChat` would exit early on the missing promptKey,
+	// looking like the chat is broken (issue #901).
+	idle, err := chatIsIdle(metaDir, loopName, int(number), h.s.cfg.Data.IssueMirror)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if idle {
+		writeJSONErrorCode(w, http.StatusConflict,
+			"The agent has not asked a question here; use the Feedback box to post a public comment instead.",
+			"chat-idle")
+		return
+	}
 	msg, err := appendChatUserMessage(metaDir, fc.identity.Login, body.Text, h.s.now())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -101,4 +120,53 @@ func (h *apiHandler) PostIssueChatMessage(w http.ResponseWriter, r *http.Request
 // issueMetaDir returns the <dataDir>/<loop>/issues/<N>.meta path.
 func issueMetaDir(dataDir, loopName string, number int) string {
 	return filepath.Join(dataDir, loopName, "issues", strconv.Itoa(number)+MetaSuffix)
+}
+
+// chatIsIdle reports whether a chat send at (loopName, number) would fall on
+// the floor — neither a parked prompt (promptKey set AND the issue currently
+// carries a `loop/*-waiting` label) nor a live agent run to fold the message
+// into on the next tick. Mirrors the guards in `resumeOneChat` in
+// `internal/loop/chat_flow.go` so the UI never invites an action the daemon
+// would silently drop (issue #901).
+//
+// A missing issueMirror (the daemon was started without one wired) is
+// treated as "labels unknown"; the check then falls back to lock liveness.
+func chatIsIdle(metaDir, loopName string, number int,
+	issueMirror func(string, int) ([]string, string, string, string, bool),
+) (bool, error) {
+	if _, live, err := chatLockLive(metaDir); err != nil {
+		return false, err
+	} else if live {
+		return false, nil
+	}
+	prompt, ok, err := meta.New(metaDir).Get("prompt")
+	if err != nil {
+		return false, err
+	}
+	if !ok || strings.TrimSpace(prompt) == "" {
+		return true, nil
+	}
+	if issueMirror == nil {
+		return true, nil
+	}
+	labels, _, _, _, ok := issueMirror(loopName, number)
+	if !ok {
+		return true, nil
+	}
+	for _, l := range labels {
+		if strings.HasPrefix(l, config.LabelNamespace) && strings.HasSuffix(l, "-waiting") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// chatLockLive returns the current lockfile state for the issue whose meta
+// dir is metaDir. Present but not live locks are treated as absent.
+func chatLockLive(metaDir string) (lock.Info, bool, error) {
+	info, ok, err := lock.Read(filepath.Join(metaDir, "agent.lock"))
+	if err != nil || !ok {
+		return lock.Info{}, false, err
+	}
+	return info, lock.Live(info), nil
 }
