@@ -366,6 +366,17 @@ func Run(ctx context.Context, spec StartSpec) error {
 				}
 			}
 
+			// Surface the JSON-RPC error from output.json to stderr so an
+			// operator reading the raw stderr file (kubectl logs, or the
+			// per-run stderr page) learns the actual cause of the failure,
+			// not just the cosmetic "agent needs reconnect" session banner
+			// acpx prints on every run (issue #936).
+			if res.ErrorMessage != "" {
+				if err := appendResultErrorLine(spec.StderrPath, runSpec.Session, res); err != nil {
+					slog.WarnContext(ctx, "writing acpx result-error line to stderr failed", "component", "agent", "err", err)
+				}
+			}
+
 			lastErr = wrapRunErr(runErr, res, spec.StderrPath)
 
 			if i < len(agents)-1 && IsRateLimit(res) {
@@ -762,6 +773,58 @@ func writeStartupPreflightFailure(outputPath, stderrPath string, cause error) er
 			return err
 		}
 		_ = os.WriteFile(stderrPath, []byte(msg+"\n"), 0o644)
+	}
+	return nil
+}
+
+// resultErrorLineHeader marks the section appendResultErrorLine writes so a
+// retry of Run against the same stderr file inside one worker Pod does not
+// duplicate the summary line, mirroring startupDiagnosticHeader.
+const resultErrorLineHeader = "--- agentloop acpx result error ---"
+
+// appendResultErrorLine appends a one-line summary of the JSON-RPC error
+// parsed from output.json to stderrPath so an operator running
+// `tail -1 stderr` (kubectl logs, the per-run stderr page) sees the failure
+// class and message at a glance instead of just acpx's cosmetic
+// "agent needs reconnect" session banner. See issue #936 — every failed
+// run in the 2026-07-15 → 2026-07-19 window carried a single-line stderr
+// whose only content was the banner; the real error (rate_limit + reset
+// time, auth failure, ...) was buried in the multi-MB output.json.
+//
+// The line is formatted "[acpx] session <session> · <kind> · <message>"
+// (the errorKind segment is omitted when absent) so it composes with the
+// existing banner-shaped grep patterns operators already run against the
+// stderr file. A missing path or empty message is a no-op; a write failure
+// is returned so the caller can log it (the outer run error still
+// propagates).
+func appendResultErrorLine(stderrPath, session string, res Result) error {
+	if stderrPath == "" || res.ErrorMessage == "" {
+		return nil
+	}
+	if existing, err := os.ReadFile(stderrPath); err == nil {
+		if bytes.Contains(existing, []byte(resultErrorLineHeader)) {
+			return nil
+		}
+	}
+	var line strings.Builder
+	line.WriteString("[acpx]")
+	if session != "" {
+		line.WriteString(" session ")
+		line.WriteString(session)
+	}
+	if res.ErrorKind != "" {
+		line.WriteString(" · ")
+		line.WriteString(res.ErrorKind)
+	}
+	line.WriteString(" · ")
+	line.WriteString(res.ErrorMessage)
+	f, err := os.OpenFile(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := fmt.Fprintf(f, "\n%s\n%s\n", resultErrorLineHeader, line.String()); err != nil {
+		return err
 	}
 	return nil
 }

@@ -380,6 +380,15 @@ func writeRunStatsFile(t *testing.T, dataDir, loopName string, issueNum int, sta
 // writeRunStatsFile) exercises the "run predates the widening" path.
 func writeRunStatsFileWithCache(t *testing.T, dataDir, loopName string, issueNum int, start, end time.Time, inTokens, outTokens, cachedRead, cachedWrite int) {
 	t.Helper()
+	writeRunStatsFileFull(t, dataDir, loopName, issueNum, start, end, inTokens, outTokens, cachedRead, cachedWrite, 0, true)
+}
+
+// writeRunStatsFileFull is the fully-parameterised variant used by tests that
+// need to seed the actual per-run costUSD and the success bit (issue #942).
+// Older sidecars persist success:false alongside a non-zero cost; that path is
+// exercised by callers that pass success=false.
+func writeRunStatsFileFull(t *testing.T, dataDir, loopName string, issueNum int, start, end time.Time, inTokens, outTokens, cachedRead, cachedWrite int, costUSD float64, success bool) {
+	t.Helper()
 	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(issueNum)+MetaSuffix)
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -398,7 +407,10 @@ func writeRunStatsFileWithCache(t *testing.T, dataDir, loopName string, issueNum
 	if cachedWrite != 0 {
 		body += `,"cachedWriteTokens":` + strconv.Itoa(cachedWrite)
 	}
-	body += `}`
+	if costUSD != 0 {
+		body += `,"costUSD":` + strconv.FormatFloat(costUSD, 'f', -1, 64)
+	}
+	body += `,"success":` + strconv.FormatBool(success) + `}`
 	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -678,6 +690,9 @@ func TestRunCostStats(t *testing.T) {
 	// alpha: an expensive plan run and a cheap code run today.
 	setPromptForIssue(t, dataDir, "alpha", 1, "plan")
 	writeRunStatsFile(t, dataDir, "alpha", 1, now.Add(-2*time.Hour), now.Add(-2*time.Hour+10*time.Minute), 400_000, 20_000)
+	// alpha #1 second run: a failed run with an actual recorded cost — the
+	// on-disk costUSD dominates the estimate (issue #942).
+	writeRunStatsFileFull(t, dataDir, "alpha", 1, now.Add(-3*time.Hour), now.Add(-3*time.Hour+2*time.Minute), 10_000, 500, 0, 0, 6.89, false)
 	setPromptForIssue(t, dataDir, "alpha", 2, "code")
 	writeRunStatsFile(t, dataDir, "alpha", 2, now.Add(-1*time.Hour), now.Add(-1*time.Hour+2*time.Minute), 5_000, 500)
 	// beta: a moderately expensive code run yesterday.
@@ -706,33 +721,44 @@ func TestRunCostStats(t *testing.T) {
 	if got.DaysWindow != DefaultTokenStatsDays {
 		t.Errorf("DaysWindow = %d, want %d", got.DaysWindow, DefaultTokenStatsDays)
 	}
-	if got.TotalRuns != 3 {
-		t.Errorf("TotalRuns = %d, want 3 (out-of-window and zero-token excluded)", got.TotalRuns)
+	if got.TotalRuns != 4 {
+		t.Errorf("TotalRuns = %d, want 4 (out-of-window and zero-token excluded)", got.TotalRuns)
 	}
-	if got.TotalInput != 505_000 || got.TotalOutput != 25_500 {
-		t.Errorf("totals = (in=%d, out=%d), want (505000, 25500)", got.TotalInput, got.TotalOutput)
+	if got.TotalInput != 515_000 || got.TotalOutput != 26_000 {
+		t.Errorf("totals = (in=%d, out=%d), want (515000, 26000)", got.TotalInput, got.TotalOutput)
 	}
-	// Cost = 505000*3/1e6 + 25500*15/1e6 = 1.515 + 0.3825 = 1.8975
-	if got.TotalCostUSD < 1.89 || got.TotalCostUSD > 1.91 {
-		t.Errorf("TotalCostUSD = %.4f, want ~1.8975", got.TotalCostUSD)
+	// Cost = estimate(400_000/20_000) + $6.89 (recorded) +
+	//        estimate(5_000/500) + estimate(100_000/5_000)
+	//      = 1.5 + 6.89 + 0.0225 + 0.375 = 8.7875 (upper 8.79)
+	if got.TotalCostUSD < 8.78 || got.TotalCostUSD > 8.80 {
+		t.Errorf("TotalCostUSD = %.4f, want ~8.7875", got.TotalCostUSD)
 	}
-	// Duration = 10m + 2m + 5m = 1020s.
-	if got.TotalDurationSeconds != 1020 {
-		t.Errorf("TotalDurationSeconds = %d, want 1020", got.TotalDurationSeconds)
+	// Failed subtotal: only the alpha #1 second run failed, at the recorded
+	// $6.89 (not the estimate).
+	if got.FailedRuns != 1 {
+		t.Errorf("FailedRuns = %d, want 1", got.FailedRuns)
+	}
+	if got.FailedCostUSD < 6.88 || got.FailedCostUSD > 6.90 {
+		t.Errorf("FailedCostUSD = %.4f, want ~6.89", got.FailedCostUSD)
+	}
+	// Duration = 10m + 2m (failed) + 2m + 5m = 1140s.
+	if got.TotalDurationSeconds != 1140 {
+		t.Errorf("TotalDurationSeconds = %d, want 1140", got.TotalDurationSeconds)
 	}
 
 	// TopRuns: the 400k-input plan run on alpha#1 must be #1.
-	if len(got.TopRuns) != 3 {
-		t.Fatalf("TopRuns len = %d, want 3", len(got.TopRuns))
+	if len(got.TopRuns) != 4 {
+		t.Fatalf("TopRuns len = %d, want 4", len(got.TopRuns))
 	}
-	if got.TopRuns[0].LoopName != "alpha" || got.TopRuns[0].IssueNumber != 1 || got.TopRuns[0].Phase != "plan" {
-		t.Errorf("TopRuns[0] = %+v, want alpha #1 plan", got.TopRuns[0])
+	if got.TopRuns[0].LoopName != "alpha" || got.TopRuns[0].IssueNumber != 1 {
+		t.Errorf("TopRuns[0] = %+v, want the priciest run on alpha#1", got.TopRuns[0])
 	}
 	if got.TopRuns[0].IssueTitle != "Runaway planner" {
 		t.Errorf("TopRuns[0].IssueTitle = %q, want enrichment from IssueMirror", got.TopRuns[0].IssueTitle)
 	}
-	if got.TopRuns[0].DurationSeconds != 600 {
-		t.Errorf("TopRuns[0].DurationSeconds = %d, want 600", got.TopRuns[0].DurationSeconds)
+	// The recorded $6.89 wins over the 400k-input estimate ($1.50).
+	if got.TopRuns[0].CostUSD < 6.88 || got.TopRuns[0].CostUSD > 6.90 {
+		t.Errorf("TopRuns[0].CostUSD = %.4f, want ~6.89 (recorded cost, not estimate)", got.TopRuns[0].CostUSD)
 	}
 
 	// ByLoop: alpha dominates.
@@ -742,8 +768,8 @@ func TestRunCostStats(t *testing.T) {
 	if got.ByLoop[0].Key != "alpha" {
 		t.Errorf("ByLoop[0].Key = %q, want alpha", got.ByLoop[0].Key)
 	}
-	if got.ByLoop[0].Runs != 2 {
-		t.Errorf("ByLoop[0].Runs = %d, want 2", got.ByLoop[0].Runs)
+	if got.ByLoop[0].Runs != 3 {
+		t.Errorf("ByLoop[0].Runs = %d, want 3", got.ByLoop[0].Runs)
 	}
 
 	// ByPhase: plan dominates.
@@ -754,14 +780,29 @@ func TestRunCostStats(t *testing.T) {
 		t.Errorf("ByPhase[0].Key = %q, want plan", got.ByPhase[0].Key)
 	}
 
-	// Timeline: today's bucket carries the two alpha runs; yesterday's the beta
-	// run; the zero-day bucket in between is zero-filled.
+	// ByIssue: alpha#1 tops the list (two runs, ~$8.39); beta#3 next; alpha#2
+	// last.
+	if len(got.ByIssue) != 3 {
+		t.Fatalf("ByIssue len = %d, want 3", len(got.ByIssue))
+	}
+	if got.ByIssue[0].LoopName != "alpha" || got.ByIssue[0].IssueNumber != 1 {
+		t.Errorf("ByIssue[0] = %+v, want alpha#1 as the top spender", got.ByIssue[0])
+	}
+	if got.ByIssue[0].Runs != 2 {
+		t.Errorf("ByIssue[0].Runs = %d, want 2 (the plan run + the failed run)", got.ByIssue[0].Runs)
+	}
+	if got.ByIssue[0].IssueTitle != "Runaway planner" {
+		t.Errorf("ByIssue[0].IssueTitle = %q, want IssueMirror enrichment", got.ByIssue[0].IssueTitle)
+	}
+
+	// Timeline: today's bucket carries the three alpha runs; yesterday's the
+	// beta run; the zero-day bucket in between is zero-filled.
 	if len(got.Timeline) != DefaultTokenStatsDays {
 		t.Fatalf("Timeline len = %d, want %d", len(got.Timeline), DefaultTokenStatsDays)
 	}
 	today := got.Timeline[len(got.Timeline)-1]
-	if today.Runs != 2 {
-		t.Errorf("today bucket Runs = %d, want 2", today.Runs)
+	if today.Runs != 3 {
+		t.Errorf("today bucket Runs = %d, want 3", today.Runs)
 	}
 	yesterday := got.Timeline[len(got.Timeline)-2]
 	if yesterday.Runs != 1 {

@@ -21,15 +21,15 @@ import (
 func TestRateLimitWait(t *testing.T) {
 	now := time.Date(2026, 6, 7, 5, 0, 0, 0, time.UTC)
 
-	t.Run("message text alone (errorKind empty) is capped at 30m", func(t *testing.T) {
+	t.Run("message text alone (errorKind empty) uses parsed reset", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 9am (UTC)"}
 		got, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true (message text alone must trigger detection)")
 		}
-		want := now.Add(30 * time.Minute)
+		want := time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC)
 		if !got.Equal(want) {
-			t.Errorf("until = %v, want %v", got, want)
+			t.Errorf("until = %v, want %v (parsed reset, no cap)", got, want)
 		}
 	})
 
@@ -52,7 +52,9 @@ func TestRateLimitWait(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit kind plus parseable text is capped at 30m", func(t *testing.T) {
+	t.Run("explicit kind plus parseable text uses parsed reset (capped at max)", func(t *testing.T) {
+		// The parsed reset is 9:30pm on the same day, 16.5h from now — well
+		// past the 6h guard-rail, so the returned time clamps to now+6h.
 		res := agent.Result{
 			ErrorKind:    "rate_limit",
 			ErrorMessage: "Internal error: You've hit your limit · resets 9:30pm (UTC)",
@@ -61,9 +63,9 @@ func TestRateLimitWait(t *testing.T) {
 		if !ok {
 			t.Fatal("ok = false")
 		}
-		want := now.Add(30 * time.Minute)
+		want := now.Add(rateLimitMaxWait)
 		if !got.Equal(want) {
-			t.Errorf("until = %v, want %v", got, want)
+			t.Errorf("until = %v, want %v (guard-rail cap)", got, want)
 		}
 	})
 
@@ -78,6 +80,53 @@ func TestRateLimitWait(t *testing.T) {
 			t.Errorf("until = %v, want %v", got, want)
 		}
 	})
+
+	// Regression for #935: a parsed reset a few hours out must be honoured
+	// verbatim. Pre-#935 rateLimitWait capped every parsed reset at 30
+	// minutes, so the scheduler burned worker slots on retry storms against
+	// a still-closed window until wall-clock finally passed the true reset
+	// — 44% of runs in the 2026-07-15..19 retro window were wasted this way.
+	t.Run("parsed reset 4h out is preserved (not capped at 30m)", func(t *testing.T) {
+		res := agent.Result{
+			ErrorKind:    "rate_limit",
+			ErrorMessage: "Internal error: You're out of extra usage · resets 9am (UTC)",
+		}
+		got, ok := rateLimitWait(res, now)
+		if !ok {
+			t.Fatal("ok = false")
+		}
+		want := time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Errorf("until = %v, want %v (parsed 4h reset must not be capped at 30m)", got, want)
+		}
+		if delta := got.Sub(now); delta < 4*time.Hour {
+			t.Errorf("until - now = %v, want ≥ 4h (parsed reset must not shrink to the old 30m cap)", delta)
+		}
+	})
+}
+
+// TestIsPureRateLimit pins the gate that finishOne uses to decide whether
+// dropping the run directory on a rate-limit finish is safe (issue #940).
+// Any evidence of billable work — input tokens, output tokens, or a reported
+// cost — keeps the dir; only zero-on-all-three drops it.
+func TestIsPureRateLimit(t *testing.T) {
+	cases := []struct {
+		name string
+		res  agent.Result
+		want bool
+	}{
+		{"zero everywhere", agent.Result{ErrorKind: "rate_limit"}, true},
+		{"input tokens spent", agent.Result{ErrorKind: "rate_limit", InputTokens: 1}, false},
+		{"output tokens spent", agent.Result{ErrorKind: "rate_limit", OutputTokens: 1}, false},
+		{"cost recorded", agent.Result{ErrorKind: "rate_limit", CostUSD: 0.01}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isPureRateLimit(c.res); got != c.want {
+				t.Errorf("isPureRateLimit(%+v) = %v, want %v", c.res, got, c.want)
+			}
+		})
+	}
 }
 
 func TestRunnerCooldown(t *testing.T) {
@@ -241,6 +290,64 @@ func TestRateLimitFinishNoComment(t *testing.T) {
 	// so this is a pin against a regression that inlines res.ErrorMessage).
 	if strings.Contains(body, email) {
 		t.Errorf("wait-state chip must not contain the account email: %s", body)
+	}
+
+	// #940: a pure rate-limit hit with zero cost did no billable work, so
+	// the per-run directory is dropped instead of persisted. The cooldown
+	// record and the wait-state chip carry all the info a retro needs, and
+	// dropping the dir keeps issues/N.meta/ clean during a long quota hold.
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+		t.Errorf("pure rate-limit finish must drop the run dir (#940); stat(%s) err = %v", runDir, err)
+	}
+}
+
+// TestRateLimitFinishWithTokensKeepsRunDir pins the #940 counterpart: a
+// rate-limit-classified failure that DID spend tokens before erroring keeps
+// its run directory (and its run-stats.json) so the cost stays auditable.
+// Only pure zero-work rate-limit hits are dropped.
+func TestRateLimitFinishWithTokensKeepsRunDir(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A session/update carrying a non-zero usage_update before the terminal
+	// rate-limit error — the run spent tokens before hitting the wall.
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":100,"size":200000,"_meta":{"usage":{"inputTokens":1000,"outputTokens":50}}}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: You're out of extra usage · resets 1pm (UTC)","data":{"errorKind":"rate_limit"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Cooldown was still armed — this is still a rate-limit park.
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Until.IsZero() {
+		t.Fatal("cooldown must be set after a rate-limit finish")
+	}
+
+	// But the run dir must stay so the tokens spent are auditable.
+	if _, err := os.Stat(runDir); err != nil {
+		t.Fatalf("token-spending rate-limit finish must keep the run dir (#940); stat: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "run-stats.json")); err != nil {
+		t.Errorf("run-stats.json must still be written when the run spent tokens (#940): %v", err)
 	}
 }
 

@@ -78,6 +78,21 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	if got.RateLimited {
 		t.Errorf("RateLimited = true on a successful run, want false")
 	}
+	// A successful run must not carry an errorKind — the field only makes
+	// sense on failures and appearing on a green run would confuse retro
+	// tooling that groups by classification.
+	if got.ErrorKind != "" {
+		t.Errorf("ErrorKind = %q on a successful run, want empty", got.ErrorKind)
+	}
+	// Raw bytes: `success:true` must be present and no `errorKind` key at
+	// all, so old sidecar consumers see the same JSON shape they always did
+	// (issue #941).
+	if !strings.Contains(string(data), `"success":true`) {
+		t.Errorf("run-stats.json missing success:true, got %s", data)
+	}
+	if strings.Contains(string(data), `"errorKind"`) {
+		t.Errorf("run-stats.json for a successful run must omit errorKind, got %s", data)
+	}
 }
 
 // TestWriteRunStatsRateLimitedPersistsFlag guards the wire between finishOne's
@@ -104,6 +119,85 @@ func TestWriteRunStatsRateLimitedPersistsFlag(t *testing.T) {
 	}
 	if !got.RateLimited {
 		t.Errorf("RateLimited = false, want true")
+	}
+}
+
+// TestWriteRunStatsRecordsErrorKind covers the failure-classification field
+// added in issue #941: a rate-limit finish records the ACP-reported errorKind
+// verbatim, a crash with no ACP signal falls back to "other", and both variants
+// still decode alongside the existing token / EndTime fields.
+func TestWriteRunStatsRecordsErrorKind(t *testing.T) {
+	now := time.Date(2026, 6, 7, 9, 41, 0, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		res  agent.Result
+		want string
+	}{
+		{
+			name: "rate_limit preserves the ACP errorKind",
+			res:  agent.Result{ErrorKind: "rate_limit", ErrorMessage: "You've hit your limit"},
+			want: "rate_limit",
+		},
+		{
+			name: "authentication_failed preserves the ACP errorKind",
+			res:  agent.Result{ErrorKind: "authentication_failed"},
+			want: "authentication_failed",
+		},
+		{
+			name: "crash with no ACP classification falls back to other",
+			res:  agent.Result{},
+			want: "other",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRunStats(dir, tc.res, false, false, now)
+
+			data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
+			if err != nil {
+				t.Fatalf("read run-stats.json: %v", err)
+			}
+			var got runStats
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if got.Success {
+				t.Errorf("Success = true, want false")
+			}
+			if got.ErrorKind != tc.want {
+				t.Errorf("ErrorKind = %q, want %q", got.ErrorKind, tc.want)
+			}
+		})
+	}
+}
+
+// TestReadRunStatsBackCompatOldSidecar guards the promise that a run-stats.json
+// written before the ErrorKind field existed still decodes cleanly: the reader
+// used by the collapsed timeline (readRunStats) must not choke on the absence
+// of the new key, and the missing field must surface as an empty string.
+func TestReadRunStatsBackCompatOldSidecar(t *testing.T) {
+	dir := t.TempDir()
+	// Verbatim shape from the issue description — the "failed rate-limit run"
+	// snapshot from before the field existed.
+	legacy := `{"endTime":"2026-06-07T09:41:00Z","inputTokens":0,"outputTokens":0,"cachedReadTokens":0,"cachedWriteTokens":0,"totalTokens":0,"contextUsed":0,"contextSize":0,"costUSD":0,"success":false}`
+	if err := os.WriteFile(filepath.Join(dir, "run-stats.json"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := readRunStats(dir)
+	if err != nil {
+		t.Fatalf("readRunStats: %v", err)
+	}
+	if !ok {
+		t.Fatalf("readRunStats: ok = false, want true")
+	}
+	if got.Success {
+		t.Errorf("Success = true, want false")
+	}
+	if got.ErrorKind != "" {
+		t.Errorf("ErrorKind = %q, want empty on a legacy sidecar", got.ErrorKind)
 	}
 }
 

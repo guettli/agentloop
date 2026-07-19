@@ -45,6 +45,9 @@ const summaryDelimiter = "\n\n---\n---\n"
 //     (issue #809) — the cache-read counter in particular is the number
 //     that explains why a long session was cheap, so it earns per-loop
 //     aggregation.
+//   - retro tooling and future dashboards read ErrorKind so a failed run can be
+//     classified ("rate_limit" vs. "other") without re-parsing multi-MB
+//     output.json streams (issue #941).
 //
 // Keep the JSON layout backwards-compatible: every new field is `omitempty`
 // so an old sidecar decodes with the new fields as zero, and a freshly
@@ -67,12 +70,25 @@ type runStats struct {
 	// parks the loop in cooldown rather than being actionable (issue #938).
 	// Always false when Success is true.
 	RateLimited bool `json:"rateLimited,omitempty"`
+	// ErrorKind classifies a failure without needing to re-parse output.json.
+	// Populated only on failure and set to the ACP `error.data.errorKind`
+	// (e.g. "rate_limit", "authentication_failed") when the agent reported one,
+	// otherwise "other" — so retro tooling can filter quota parks from real
+	// crashes at a glance (issue #941). Absent on successful runs and on
+	// sidecars written before this field existed.
+	ErrorKind string `json:"errorKind,omitempty"`
 }
 
 // writeRunStats persists the per-run sidecar at runDir/run-stats.json. Errors
 // are intentionally swallowed: a stats write failure must not flip the run's
 // outcome. rateLimited is true when finishOne classified the failure as a
 // quota event (see rateLimitWait); it is always false for successful runs.
+//
+// The ErrorKind field is populated only when success is false: it carries the
+// ACP-reported classification from res.ErrorKind (e.g. "rate_limit") when set
+// and "other" otherwise, so callers passing a zero agent.Result (the agent
+// never wrote a result — infra failure, hung watchdog, orphan) still record a
+// non-empty errorKind that downstream tooling can bucket against.
 func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, now time.Time) {
 	stats := runStats{
 		EndTime:           now.UTC(),
@@ -86,6 +102,13 @@ func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, n
 		CostUSD:           res.CostUSD,
 		Success:           success,
 		RateLimited:       rateLimited,
+	}
+	if !success {
+		if res.ErrorKind != "" {
+			stats.ErrorKind = res.ErrorKind
+		} else {
+			stats.ErrorKind = "other"
+		}
 	}
 	path := filepath.Join(runDir, "run-stats.json")
 	if data, err := json.Marshal(stats); err == nil {
