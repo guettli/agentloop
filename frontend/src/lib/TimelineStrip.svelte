@@ -26,6 +26,8 @@
         return "badge green";
       case "agent-ran-failed":
         return "badge red";
+      case "agent-ran-rate-limited":
+        return "badge amber";
       case "agent-running":
         return "badge accent";
       default:
@@ -49,6 +51,8 @@
         return "✅ agent ran";
       case "agent-ran-failed":
         return "❌ agent failed";
+      case "agent-ran-rate-limited":
+        return "⏳ rate-limited";
       case "agent-running":
         return "▶️ agent working";
       default:
@@ -65,7 +69,8 @@
       case "run-start":
         return "agent run started";
       case "run-end":
-        return e.success ? "agent run succeeded" : "agent run failed";
+        if (e.success) return "agent run succeeded";
+        return e.rateLimited ? "agent run rate-limited" : "agent run failed";
       case "issue-closed":
         return "issue closed";
       default:

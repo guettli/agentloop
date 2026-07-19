@@ -128,6 +128,9 @@ func renderTimelineEvent(e Event) string {
 		if e.Success {
 			return "agent run succeeded"
 		}
+		if e.RateLimited {
+			return "agent run rate-limited"
+		}
 		return "agent run failed"
 	case EventIssueClosed:
 		return "issue closed"
@@ -154,6 +157,8 @@ func renderWaitReason(r WaitReason) string {
 		return "✅ agent ran"
 	case AgentRanFailed:
 		return "❌ agent failed"
+	case AgentRanRateLimited:
+		return "⏳ rate-limited"
 	case AgentRunning:
 		return "▶️ agent working"
 	}

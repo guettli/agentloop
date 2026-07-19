@@ -160,11 +160,45 @@ func TestRenderWaitReason(t *testing.T) {
 		{WaitForCI, "🟡 CI"},
 		{AgentRanOk, "✅ agent ran"},
 		{AgentRanFailed, "❌ agent failed"},
+		{AgentRanRateLimited, "⏳ rate-limited"},
 		{AgentRunning, "▶️ agent working"},
 	}
 	for _, c := range cases {
 		if got := renderWaitReason(c.reason); got != c.want {
 			t.Errorf("renderWaitReason(%q) = %q, want %q", c.reason, got, c.want)
+		}
+	}
+}
+
+// TestRenderTimelineEventRateLimited guards the human-readable event label for
+// a quota-blocked run-end (issue #938): the timeline row must say "agent run
+// rate-limited" instead of the generic "agent run failed" so retros can filter
+// transient quota misses out from real crashes without opening output.json.
+func TestRenderTimelineEventRateLimited(t *testing.T) {
+	cases := []struct {
+		name string
+		e    Event
+		want string
+	}{
+		{
+			name: "successful run-end",
+			e:    Event{Kind: EventRunEnd, Success: true},
+			want: "agent run succeeded",
+		},
+		{
+			name: "rate-limited run-end",
+			e:    Event{Kind: EventRunEnd, Success: false, RateLimited: true},
+			want: "agent run rate-limited",
+		},
+		{
+			name: "generic failed run-end",
+			e:    Event{Kind: EventRunEnd, Success: false},
+			want: "agent run failed",
+		},
+	}
+	for _, c := range cases {
+		if got := renderTimelineEvent(c.e); got != c.want {
+			t.Errorf("%s: renderTimelineEvent = %q, want %q", c.name, got, c.want)
 		}
 	}
 }

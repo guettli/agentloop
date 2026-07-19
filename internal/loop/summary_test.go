@@ -53,7 +53,7 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 6, 7, 9, 41, 0, 0, time.UTC)
 
-	writeRunStats(dir, agent.Result{InputTokens: 1234, OutputTokens: 567}, true, now)
+	writeRunStats(dir, agent.Result{InputTokens: 1234, OutputTokens: 567}, true, false, now)
 
 	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 	if err != nil {
@@ -75,6 +75,9 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	if !got.Success {
 		t.Errorf("Success = false, want true")
 	}
+	if got.RateLimited {
+		t.Errorf("RateLimited = true on a successful run, want false")
+	}
 	// A successful run must not carry an errorKind — the field only makes
 	// sense on failures and appearing on a green run would confuse retro
 	// tooling that groups by classification.
@@ -89,6 +92,33 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(string(data), `"errorKind"`) {
 		t.Errorf("run-stats.json for a successful run must omit errorKind, got %s", data)
+	}
+}
+
+// TestWriteRunStatsRateLimitedPersistsFlag guards the wire between finishOne's
+// rateLimitWait classification and the timeline classifier: a quota-blocked run
+// must land in run-stats.json with RateLimited=true so the per-issue timeline
+// can render "agent run rate-limited" instead of "agent run failed"
+// (issue #938).
+func TestWriteRunStatsRateLimitedPersistsFlag(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 19, 10, 0, 0, 0, time.UTC)
+
+	writeRunStats(dir, agent.Result{}, false, true, now)
+
+	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
+	if err != nil {
+		t.Fatalf("read run-stats.json: %v", err)
+	}
+	var got runStats
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Success {
+		t.Errorf("Success = true, want false for a rate-limited run")
+	}
+	if !got.RateLimited {
+		t.Errorf("RateLimited = false, want true")
 	}
 }
 
@@ -123,7 +153,7 @@ func TestWriteRunStatsRecordsErrorKind(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeRunStats(dir, tc.res, false, now)
+			writeRunStats(dir, tc.res, false, false, now)
 
 			data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 			if err != nil {

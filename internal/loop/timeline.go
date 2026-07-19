@@ -58,14 +58,20 @@ func (k EventKind) String() string {
 }
 
 // Event is one entry in the issue's chronological history. Label / RunName /
-// Success are only set when the EventKind makes them meaningful; consumers
-// MUST check Kind before reading them.
+// Success / RateLimited are only set when the EventKind makes them meaningful;
+// consumers MUST check Kind before reading them.
 type Event struct {
 	Kind    EventKind
 	At      time.Time
 	Label   string // EventLabelAdded / EventLabelRemoved
 	RunName string // EventRunStart / EventRunEnd (the run-XXXX dir basename)
 	Success bool   // EventRunEnd (true = the run reported Success)
+	// RateLimited is set on EventRunEnd for a failed run that finishOne
+	// classified as an Anthropic quota event (see rateLimitWait). The
+	// timeline distinguishes these from real agent failures so retros and
+	// operators can tell a transient quota miss from an actionable crash
+	// (issue #938). Always false when Success is true.
+	RateLimited bool
 }
 
 // WaitReason is the classification of the gap between two consecutive events.
@@ -95,6 +101,14 @@ const (
 	// truth via "agent run failed", but the chip on the run-start row should
 	// reflect the outcome so a reader is not misled by the running indicator.
 	AgentRanFailed WaitReason = "agent-ran-failed"
+	// AgentRanRateLimited: a completed run that ended in EventRunEnd with
+	// Success=false and RateLimited=true — the failure was an Anthropic
+	// quota event that parked the loop in cooldown instead of escalating.
+	// Distinct from AgentRanFailed so retros and dashboards can filter out
+	// quota noise vs. real crashes in one query, and so an operator scanning
+	// the timeline immediately sees whether an issue is "stuck against
+	// Anthropic" vs. "actually broken" (issue #938).
+	AgentRanRateLimited WaitReason = "agent-ran-rate-limited"
 	// AgentRunning: an agent run is in flight — the trailing segment after
 	// an EventRunStart that has no matching EventRunEnd recorded yet. The
 	// timeline shows this gap as live work up to "now". Completed runs use
@@ -310,6 +324,9 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 	if prev.Kind == EventRunStart && next.Kind == EventRunEnd {
 		if next.Success {
 			return AgentRanOk
+		}
+		if next.RateLimited {
+			return AgentRanRateLimited
 		}
 		return AgentRanFailed
 	}
