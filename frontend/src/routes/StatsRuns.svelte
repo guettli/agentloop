@@ -3,6 +3,18 @@
   import { api, type RunCostStatsView } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
 
+  // The look-back chips let an operator toggle between "burn rate right now"
+  // (24h), "last week", and the default month view without losing the page.
+  // Values are UTC-day counts because the backend zero-fills the timeline
+  // per UTC midnight — see RunCostStats in internal/webui/data.go. Issue #942.
+  type Window = { label: string; days: number };
+  const windows: Window[] = [
+    { label: "24h", days: 1 },
+    { label: "7d", days: 7 },
+    { label: "30d", days: 30 },
+  ];
+  let windowDays = $state(30);
+
   let stats = $state<RunCostStatsView | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(true);
@@ -11,13 +23,19 @@
   async function load() {
     loading = true;
     try {
-      stats = await api.getRunCostStats();
+      stats = await api.getRunCostStats({ days: windowDays });
       error = null;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
       loading = false;
     }
+  }
+
+  function setWindow(days: number) {
+    if (days === windowDays) return;
+    windowDays = days;
+    void load();
   }
 
   onMount(load);
@@ -95,9 +113,23 @@
 <h2>Per-run cost / tokens / duration</h2>
 <p class="muted">
   Cross-repo leaderboard sourced from every run's <code>run-stats.json</code>.
-  Dollar figures are estimates from a flat per-million rate — treat them as an
-  upper bound.
+  Dollar figures prefer the recorded per-run cost; older runs fall back to a
+  flat per-million estimate.
 </p>
+
+<div class="chips" role="tablist" aria-label="look-back window">
+  {#each windows as w (w.days)}
+    <button
+      class="chip"
+      class:active={windowDays === w.days}
+      onclick={() => setWindow(w.days)}
+      role="tab"
+      aria-selected={windowDays === w.days}
+    >
+      {w.label}
+    </button>
+  {/each}
+</div>
 
 {#if error}<p class="error">{error}</p>{/if}
 {#if loading && !stats}<p class="muted">Loading…</p>{/if}
@@ -105,12 +137,19 @@
 {#if stats}
   <div class="card totals">
     <div class="stat">
-      <div class="label">Estimated cost</div>
+      <div class="label">Cost</div>
       <div class="value">{fmtUSD(stats.totalCostUSD)}</div>
     </div>
     <div class="stat">
       <div class="label">Runs ({stats.daysWindow}d)</div>
       <div class="value">{fmtInt(stats.totalRuns)}</div>
+    </div>
+    <div class="stat" title="Cost of runs whose run-stats.json recorded success: false — money burned on retries and rate-limit failures.">
+      <div class="label">Burned on failures</div>
+      <div class="value burned">
+        {fmtUSD(stats.failedCostUSD)}
+        <span class="sub">/ {fmtInt(stats.failedRuns)} runs</span>
+      </div>
     </div>
     <div class="stat">
       <div class="label">Input tokens</div>
@@ -216,6 +255,36 @@
   </div>
 
   <div class="card">
+    <h3>Top spender issues</h3>
+    {#if stats.byIssue.length === 0}
+      <p class="muted">No runs recorded in the last {stats.daysWindow} days.</p>
+    {:else}
+      <table>
+        <thead>
+          <tr>
+            <th>Repo</th>
+            <th>Issue</th>
+            <th>Runs</th>
+            <th>Cost</th>
+            <th>Tokens</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each stats.byIssue as g (g.loopName + "#" + g.issueNumber)}
+            <tr class="clickable" onclick={() => navigate(links.issue(g.loopName, g.issueNumber))}>
+              <td>{g.loopName}</td>
+              <td>#{g.issueNumber} {g.issueTitle || ""}</td>
+              <td>{g.runs}</td>
+              <td><b>{fmtUSD(g.costUSD)}</b></td>
+              <td>{fmtInt(g.inputTokens + g.outputTokens)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+  </div>
+
+  <div class="card">
     <h3>Most expensive runs</h3>
     {#if stats.topRuns.length === 0}
       <p class="muted">No runs recorded in the last {stats.daysWindow} days.</p>
@@ -299,5 +368,33 @@
   }
   .hover {
     margin-left: auto;
+  }
+  .chips {
+    display: flex;
+    gap: 0.35rem;
+    margin: 0 0 0.75rem 0;
+  }
+  .chip {
+    border: 1px solid var(--border, #ccc);
+    background: transparent;
+    color: inherit;
+    padding: 0.15rem 0.7rem;
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 0.9em;
+  }
+  .chip.active {
+    background: var(--accent, #4a8fe7);
+    border-color: var(--accent, #4a8fe7);
+    color: #fff;
+  }
+  .value.burned {
+    color: var(--danger, #c0392b);
+  }
+  .value .sub {
+    font-size: 0.55em;
+    font-weight: 400;
+    color: var(--muted, #777);
+    margin-left: 0.3rem;
   }
 </style>

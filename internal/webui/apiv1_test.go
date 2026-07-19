@@ -1351,6 +1351,24 @@ func TestAPIv1GetRunCostStats(t *testing.T) {
 	if !phaseKeys["plan"] || !phaseKeys["code"] {
 		t.Errorf("ByPhase=%+v, want plan and code", got.ByPhase)
 	}
+	// Both seeded runs land in ByIssue: one row per (loop, issue).
+	if len(got.ByIssue) != 2 {
+		t.Fatalf("ByIssue=%+v, want two rows (one per issue)", got.ByIssue)
+	}
+	if got.ByIssue[0].IssueNumber != 21 {
+		t.Errorf("ByIssue[0].IssueNumber=%d, want 21 (top spender)", got.ByIssue[0].IssueNumber)
+	}
+	if got.ByIssue[0].LoopName != "demo" {
+		t.Errorf("ByIssue[0].LoopName=%q, want demo", got.ByIssue[0].LoopName)
+	}
+	// Both runs are seeded as success:true — none contribute to the burned-
+	// on-failures subtotal (issue #942).
+	if got.FailedRuns != 0 {
+		t.Errorf("FailedRuns=%d, want 0 (all seeded runs succeeded)", got.FailedRuns)
+	}
+	if got.FailedCostUSD != 0 {
+		t.Errorf("FailedCostUSD=%.4f, want 0", got.FailedCostUSD)
+	}
 	if len(got.Timeline) != 30 {
 		t.Fatalf("Timeline len=%d, want 30", len(got.Timeline))
 	}
@@ -1376,7 +1394,8 @@ func writeAPITestRunStats(t *testing.T, dataDir, loopName string, n int, start, 
 	}
 	body := `{"endTime":"` + end.UTC().Format(time.RFC3339Nano) +
 		`","inputTokens":` + strconv.Itoa(inTokens) +
-		`,"outputTokens":` + strconv.Itoa(outTokens) + `}`
+		`,"outputTokens":` + strconv.Itoa(outTokens) +
+		`,"success":true}`
 	if err := os.WriteFile(filepath.Join(runDir, "run-stats.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
