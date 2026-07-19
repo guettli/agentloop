@@ -14,7 +14,10 @@
   }: {
     questions: string[];
     disabled?: boolean;
-    onSubmit: (comment: string) => Promise<void>;
+    // Receives the assembled comment plus the subset of `questions` the user
+    // actually filled in, so the caller can remember them and hide those
+    // specific entries on the next re-plan (issue #922).
+    onSubmit: (comment: string, answered: string[]) => Promise<void>;
   } = $props();
 
   let answers = $state<string[]>([]);
@@ -34,11 +37,13 @@
     return inline(escapeHtml(q));
   }
 
-  function buildComment(): string {
+  function buildComment(): { text: string; answered: string[] } {
     const parts: string[] = [];
+    const answered: string[] = [];
     for (let i = 0; i < questions.length; i++) {
       const ans = answers[i]?.trim();
       if (!ans) continue;
+      answered.push(questions[i]);
       // Echo the question so the assembled comment is readable even if the
       // plan renumbers the list on the next tick.
       parts.push(`${i + 1}. ${questions[i]}`);
@@ -51,13 +56,13 @@
           .join("\n"),
       );
     }
-    return parts.join("\n\n");
+    return { text: parts.join("\n\n"), answered };
   }
 
   async function submit() {
-    const text = buildComment();
+    const { text, answered } = buildComment();
     if (!text) return;
-    await onSubmit(text);
+    await onSubmit(text, answered);
     answers = questions.map(() => "");
   }
 </script>
