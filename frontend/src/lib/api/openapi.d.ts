@@ -1646,15 +1646,15 @@ export interface components {
              */
             durationSeconds: number;
             /** @enum {string} */
-            reason: "waiting-for-decision" | "waiting-for-agent" | "waiting-for-ci" | "agent-ran-ok" | "agent-ran-failed" | "agent-running";
+            reason: "waiting-for-decision" | "waiting-for-agent" | "waiting-for-ci" | "agent-ran-ok" | "agent-ran-failed" | "agent-ran-rate-limited" | "agent-running";
             fromEvent: components["schemas"]["TimelineEvent"];
             toEvent: components["schemas"]["TimelineEvent"];
         };
         /**
          * @description One lifecycle event on the issue. Only the fields meaningful for the
          *     kind are populated; consumers must check `kind` first. `label` is set
-         *     for label add/remove events; `runName` (and `success` on run-end) for
-         *     the run kinds.
+         *     for label add/remove events; `runName` (and `success` + `rateLimited`
+         *     on run-end) for the run kinds.
          */
         TimelineEvent: {
             /** @enum {string} */
@@ -1664,6 +1664,13 @@ export interface components {
             label: string;
             runName: string;
             success: boolean;
+            /**
+             * @description True on a `run-end` event whose failure was classified as an
+             *     Anthropic quota event (see `rateLimitWait`) — a transient miss
+             *     that parked the loop in cooldown rather than a real crash.
+             *     Always `false` when `success` is true.
+             */
+            rateLimited: boolean;
         };
         /** @description Pagination envelope for `GET .../runs`. */
         RunsPage: {
