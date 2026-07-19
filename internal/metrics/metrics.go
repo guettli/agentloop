@@ -83,6 +83,7 @@ type Snapshot struct {
 	CIRelaunched              int
 	CIPendingTimedOut         int
 	CodePRClosed              int
+	NoCodePRTimedOut          int
 	SupervisorNotified        int
 	IssueUpdated              int
 	PRFeedbackRelaunched      int
@@ -132,6 +133,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"ci_relaunched":                int64(s.CIRelaunched),
 		"ci_pending_timed_out":         int64(s.CIPendingTimedOut),
 		"code_pr_closed":               int64(s.CodePRClosed),
+		"no_code_pr_timed_out":         int64(s.NoCodePRTimedOut),
 		"supervisor_notified":          int64(s.SupervisorNotified),
 		"issue_updated":                int64(s.IssueUpdated),
 		"pr_feedback":                  int64(s.PRFeedbackRelaunched),
