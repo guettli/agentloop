@@ -31,6 +31,7 @@ export type TokenDayBucket = Schemas["TokenDayBucket"];
 export type RunCostStatsView = Schemas["RunCostStatsView"];
 export type RunCostRow = Schemas["RunCostRow"];
 export type RunCostGroup = Schemas["RunCostGroup"];
+export type RunCostIssueGroup = Schemas["RunCostIssueGroup"];
 export type RunCostDayBucket = Schemas["RunCostDayBucket"];
 export type RateLimitsView = Schemas["RateLimitsView"];
 export type RateLimitEntry = Schemas["RateLimitEntry"];

@@ -1003,6 +1003,19 @@ func toAPIRunCostStatsView(s RunCostStatsView) apiv1.RunCostStatsView {
 	for _, g := range s.ByPhase {
 		byPhase = append(byPhase, toAPIRunCostGroup(g))
 	}
+	byIssue := make([]apiv1.RunCostIssueGroup, 0, len(s.ByIssue))
+	for _, g := range s.ByIssue {
+		byIssue = append(byIssue, apiv1.RunCostIssueGroup{
+			LoopName:             g.LoopName,
+			IssueNumber:          int32(g.IssueNumber),
+			IssueTitle:           g.IssueTitle,
+			Runs:                 int32(g.Runs),
+			InputTokens:          g.InputTokens,
+			OutputTokens:         g.OutputTokens,
+			CostUSD:              g.CostUSD,
+			TotalDurationSeconds: g.TotalDurationSeconds,
+		})
+	}
 	tl := make([]apiv1.RunCostDayBucket, 0, len(s.Timeline))
 	for _, b := range s.Timeline {
 		tl = append(tl, apiv1.RunCostDayBucket{
@@ -1021,9 +1034,12 @@ func toAPIRunCostStatsView(s RunCostStatsView) apiv1.RunCostStatsView {
 		TotalCostUSD:         s.TotalCostUSD,
 		TotalDurationSeconds: s.TotalDurationSeconds,
 		TotalRuns:            int32(s.TotalRuns),
+		FailedCostUSD:        s.FailedCostUSD,
+		FailedRuns:           int32(s.FailedRuns),
 		TopRuns:              rows,
 		ByLoop:               byLoop,
 		ByPhase:              byPhase,
+		ByIssue:              byIssue,
 		Timeline:             tl,
 	}
 }

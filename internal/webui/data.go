@@ -89,6 +89,11 @@ const MaxTopTokenIssues = 20
 // week of noisy activity without paging.
 const MaxTopCostRuns = 50
 
+// MaxTopCostIssues caps the "top spender issues" table on the cross-loop
+// per-run cost dashboard (issue #942). One row per (loop, issue); twenty rows
+// fits one screen and matches the by-loop / by-phase leaderboard density.
+const MaxTopCostIssues = 20
+
 // RunCostInputPerMillionUSD is the assumed input-token price used to derive the
 // estimated dollar cost surfaced on the per-run cost dashboard (issue #633).
 // The default matches Anthropic's public Claude Sonnet 4 pricing so the number
@@ -504,6 +509,16 @@ type RunCostStatsView struct {
 	// TotalRuns is the count of runs that contributed to the totals.
 	TotalRuns int
 
+	// FailedCostUSD is the subtotal of TotalCostUSD contributed by runs whose
+	// run-stats.json recorded Success=false — money spent on a run that never
+	// produced a usable answer. Anthropic's rate-limit failures after real
+	// work has already been paid for are the motivating case (issue #942); a
+	// large share of TotalCostUSD landing here is the signal to look at the
+	// retry-storm bug rather than the model bill. FailedRuns is the run count
+	// that produced FailedCostUSD.
+	FailedCostUSD float64
+	FailedRuns    int
+
 	// TopRuns is the outlier leaderboard: the most expensive individual runs,
 	// capped at [MaxTopCostRuns] and sorted by estimated cost desc. Answers
 	// "which runs are worth investigating for runaway context or retry loops."
@@ -517,6 +532,13 @@ type RunCostStatsView struct {
 	// ByPhase groups totals by prompt / phase (plan / code / merge / ...).
 	// Answers "which stage of the pipeline burns the most tokens".
 	ByPhase []RunCostGroup
+
+	// ByIssue is the "top spender issues" table (issue #942): totals grouped
+	// by (loop, issue number), capped at [MaxTopCostIssues] and sorted by
+	// CostUSD desc. Answers "which single issue is burning money" — the
+	// motivating example from the reporting window that opened #942 was one
+	// issue with three runs and $41 of spend.
+	ByIssue []RunCostIssueGroup
 
 	// Timeline holds one bucket per UTC day in [now-DaysWindow, now], sorted
 	// oldest-first so the chart can iterate directly.
@@ -546,6 +568,21 @@ type RunCostRow struct {
 // visible rather than silently dropped.
 type RunCostGroup struct {
 	Key                  string
+	Runs                 int
+	InputTokens          int64
+	OutputTokens         int64
+	CostUSD              float64
+	TotalDurationSeconds int64
+}
+
+// RunCostIssueGroup is one row of the "top spender issues" table (issue #942).
+// LoopName and IssueNumber form the addressable coordinates the SPA jumps to;
+// IssueTitle is optional (empty when no forge mirror is wired or the issue is
+// not yet mirrored). Runs / CostUSD / tokens / duration mirror RunCostGroup.
+type RunCostIssueGroup struct {
+	LoopName             string
+	IssueNumber          int
+	IssueTitle           string
 	Runs                 int
 	InputTokens          int64
 	OutputTokens         int64
@@ -1044,6 +1081,15 @@ func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
 // (issue #809). Older sidecars have them absent, which decodes as zero —
 // aggregations must therefore continue to work off InputTokens+OutputTokens
 // so a history that predates the widening still contributes.
+//
+// CostUSD is the actual per-run dollar figure recorded by the agent (acpx
+// exposes the terminal usage-update's `cost.amount`; see
+// internal/agent/result.go). A run predating that field decodes as zero, in
+// which case the cost aggregator falls back to [estimateRunCostUSD] so the
+// history remains readable. Success is the same "did the run terminate
+// cleanly" bit the timeline reads; it lets the cost aggregation surface how
+// much money was spent on runs that failed after real work was already done
+// (see issue #942).
 type runStatsOnDisk struct {
 	EndTime           time.Time `json:"endTime"`
 	InputTokens       int       `json:"inputTokens"`
@@ -1051,6 +1097,8 @@ type runStatsOnDisk struct {
 	CachedReadTokens  int       `json:"cachedReadTokens"`
 	CachedWriteTokens int       `json:"cachedWriteTokens"`
 	TotalTokens       int       `json:"totalTokens"`
+	CostUSD           float64   `json:"costUSD"`
+	Success           bool      `json:"success"`
 }
 
 // TokenStats aggregates per-issue and per-day token spend for one loop over
@@ -1241,6 +1289,10 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 
 	byLoop := make(map[string]*RunCostGroup, len(loops))
 	byPhase := make(map[string]*RunCostGroup)
+	// byIssue is keyed on "<loop>\t<number>" so two issues that share a
+	// number across loops still group separately. Tab is safe: loop names
+	// come from repo directory names (no tabs) and issue numbers are ints.
+	byIssue := make(map[string]*RunCostIssueGroup)
 	var rows []RunCostRow
 	var view RunCostStatsView
 	view.DaysWindow = days
@@ -1304,13 +1356,25 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 				}
 				input := int64(st.InputTokens)
 				output := int64(st.OutputTokens)
-				cost := estimateRunCostUSD(input, output)
+				// Prefer the actual per-run dollar figure recorded by the
+				// agent (see runStatsOnDisk.CostUSD). Older sidecars predate
+				// that field and decode as zero, in which case we fall back
+				// to the flat per-million estimate so historical runs still
+				// contribute a number.
+				cost := st.CostUSD
+				if cost <= 0 {
+					cost = estimateRunCostUSD(input, output)
+				}
 
 				view.TotalInput += input
 				view.TotalOutput += output
 				view.TotalCostUSD += cost
 				view.TotalDurationSeconds += durSec
 				view.TotalRuns++
+				if !st.Success {
+					view.FailedCostUSD += cost
+					view.FailedRuns++
+				}
 
 				dayIdx := int(endT.Truncate(24*time.Hour).Sub(startDay) / (24 * time.Hour))
 				if dayIdx >= 0 && dayIdx < days {
@@ -1352,6 +1416,21 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 						}
 					}
 				}
+				ikey := lv.Name + "\t" + strconv.Itoa(n)
+				ig, ok := byIssue[ikey]
+				if !ok {
+					ig = &RunCostIssueGroup{
+						LoopName:    lv.Name,
+						IssueNumber: n,
+						IssueTitle:  issueTitle,
+					}
+					byIssue[ikey] = ig
+				}
+				ig.Runs++
+				ig.InputTokens += input
+				ig.OutputTokens += output
+				ig.CostUSD += cost
+				ig.TotalDurationSeconds += durSec
 				rows = append(rows, RunCostRow{
 					LoopName:        lv.Name,
 					IssueNumber:     n,
@@ -1381,8 +1460,32 @@ func (d *Data) RunCostStats(days int, now time.Time) (RunCostStatsView, error) {
 
 	view.ByLoop = groupRunCosts(byLoop)
 	view.ByPhase = groupRunCosts(byPhase)
+	view.ByIssue = topIssueGroups(byIssue)
 	view.Timeline = buckets
 	return view, nil
+}
+
+// topIssueGroups flattens the per-issue accumulator into a slice sorted by
+// CostUSD desc (with (loop, number) as the deterministic tiebreaker) and
+// caps it at MaxTopCostIssues so the SPA table stays scannable.
+func topIssueGroups(m map[string]*RunCostIssueGroup) []RunCostIssueGroup {
+	out := make([]RunCostIssueGroup, 0, len(m))
+	for _, g := range m {
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CostUSD != out[j].CostUSD {
+			return out[i].CostUSD > out[j].CostUSD
+		}
+		if out[i].LoopName != out[j].LoopName {
+			return out[i].LoopName < out[j].LoopName
+		}
+		return out[i].IssueNumber > out[j].IssueNumber
+	})
+	if len(out) > MaxTopCostIssues {
+		out = out[:MaxTopCostIssues]
+	}
+	return out
 }
 
 // groupRunCosts flattens a group-by map into a slice sorted by CostUSD desc

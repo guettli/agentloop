@@ -2316,8 +2316,11 @@ export interface components {
         /**
          * @description Cross-loop per-run cost / token / duration dashboard (issue #633).
          *     `topRuns` is the leaderboard of the most expensive individual runs;
-         *     `byLoop` / `byPhase` group totals by loop name and by prompt name;
-         *     `timeline` answers "spend over time" with one bucket per UTC day.
+         *     `byLoop` / `byPhase` / `byIssue` group totals by loop name, prompt
+         *     name and (loop, issue) pair; `timeline` answers "spend over time"
+         *     with one bucket per UTC day. `failedCostUSD` / `failedRuns` isolate
+         *     the money spent on runs that ended in failure — the retry-storm
+         *     signal that motivated issue #942.
          */
         RunCostStatsView: {
             /** Format: int32 */
@@ -2328,8 +2331,10 @@ export interface components {
             totalOutput: number;
             /**
              * Format: double
-             * @description Estimated dollar spend over the window. Derived from a flat
-             *     per-million input/output rate; treat as an upper bound.
+             * @description Dollar spend over the window. Prefers the per-run `cost.amount`
+             *     recorded by the agent (see `internal/agent/result.go`) and falls
+             *     back to a flat per-million input/output estimate for runs whose
+             *     sidecar predates the actual-cost field.
              */
             totalCostUSD: number;
             /** Format: int64 */
@@ -2337,9 +2342,23 @@ export interface components {
             /** Format: int32 */
             totalRuns: number;
             /**
-             * @description Most expensive runs by estimated cost, capped server-side. Ranks
-             *     outlier runs so pathological loops (retries, runaway context)
-             *     are visible.
+             * Format: double
+             * @description Subtotal of `totalCostUSD` contributed by runs whose
+             *     `run-stats.json` recorded `success: false` — money spent on runs
+             *     that never produced a usable answer. Anthropic rate-limit
+             *     failures after real work has already been paid for are the
+             *     motivating case (issue #942).
+             */
+            failedCostUSD: number;
+            /**
+             * Format: int32
+             * @description Count of failed runs that contributed to `failedCostUSD`.
+             */
+            failedRuns: number;
+            /**
+             * @description Most expensive runs by cost, capped server-side. Ranks outlier
+             *     runs so pathological loops (retries, runaway context) are
+             *     visible.
              */
             topRuns: components["schemas"]["RunCostRow"][];
             /** @description Totals grouped by loop name (one row per loop). */
@@ -2350,6 +2369,14 @@ export interface components {
              *     key.
              */
             byPhase: components["schemas"]["RunCostGroup"][];
+            /**
+             * @description "Top spender issues" leaderboard: totals grouped by
+             *     `(loopName, issueNumber)`, capped server-side and sorted by
+             *     `costUSD` desc. Answers "which single issue is burning money"
+             *     — the reporting example from issue #942 was one issue with
+             *     three runs and >$40 of spend.
+             */
+            byIssue: components["schemas"]["RunCostIssueGroup"][];
             /**
              * @description Per-UTC-day bucket, oldest-first. Always exactly `daysWindow`
              *     entries so the chart axis renders even on quiet days.
@@ -2391,6 +2418,27 @@ export interface components {
          */
         RunCostGroup: {
             key: string;
+            /** Format: int32 */
+            runs: number;
+            /** Format: int64 */
+            inputTokens: number;
+            /** Format: int64 */
+            outputTokens: number;
+            /** Format: double */
+            costUSD: number;
+            /** Format: int64 */
+            totalDurationSeconds: number;
+        };
+        /**
+         * @description One row of the "top spender issues" table (issue #942). Addressable
+         *     by `(loopName, issueNumber)`; `issueTitle` is best-effort from the
+         *     forge mirror and empty when no mirror is wired.
+         */
+        RunCostIssueGroup: {
+            loopName: string;
+            /** Format: int32 */
+            issueNumber: number;
+            issueTitle: string;
             /** Format: int32 */
             runs: number;
             /** Format: int64 */
