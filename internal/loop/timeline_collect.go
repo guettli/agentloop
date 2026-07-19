@@ -99,10 +99,11 @@ func collectRunEvents(metaDir string) ([]Event, error) {
 			continue
 		}
 		out = append(out, Event{
-			Kind:    EventRunEnd,
-			At:      stats.EndTime,
-			RunName: runName,
-			Success: stats.Success,
+			Kind:        EventRunEnd,
+			At:          stats.EndTime,
+			RunName:     runName,
+			Success:     stats.Success,
+			RateLimited: stats.RateLimited,
 		})
 	}
 	return out, nil

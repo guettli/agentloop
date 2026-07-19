@@ -93,6 +93,33 @@ func TestBuildTimelineRunOutcomesAndRetry(t *testing.T) {
 	}
 }
 
+// TestBuildTimelineRateLimitedRunHasDistinctReason guards issue #938: a
+// quota-blocked run-end must classify the run's own segment as
+// AgentRanRateLimited so retros and dashboards can filter transient quota
+// misses out from real crashes without opening each run's output.json.
+func TestBuildTimelineRateLimitedRunHasDistinctReason(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(2), RunName: "run-1", Success: false, RateLimited: true},
+	}
+	segs := BuildTimeline(events, time.Time{})
+
+	var runSeg *Segment
+	for i := range segs {
+		if segs[i].FromEvent.Kind == EventRunStart && segs[i].ToEvent.Kind == EventRunEnd {
+			runSeg = &segs[i]
+			break
+		}
+	}
+	if runSeg == nil {
+		t.Fatalf("expected a run-start → run-end segment, got: %#v", segs)
+	}
+	if runSeg.Reason != AgentRanRateLimited {
+		t.Errorf("rate-limited run reason = %q, want %q", runSeg.Reason, AgentRanRateLimited)
+	}
+}
+
 func TestBuildTimelineRunStartWithoutEndIsAgentRunning(t *testing.T) {
 	// A run-start with no matching run-end is the only shape that should
 	// classify as the live "agent-running" chip — a closed historical run

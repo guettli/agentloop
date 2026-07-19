@@ -37,8 +37,8 @@ const summaryDelimiter = "\n\n---\n---\n"
 // runStats is the minimal per-run sidecar persisted to run-stats.json under
 // the per-run directory. Consumers:
 //
-//   - internal/loop/timeline_collect.go uses EndTime and Success to render the
-//     collapsed agentloop:timeline block.
+//   - internal/loop/timeline_collect.go uses EndTime, Success and RateLimited
+//     to render the collapsed agentloop:timeline block.
 //   - internal/webui/data.go uses EndTime, InputTokens and OutputTokens to
 //     drive the per-loop token-spent overview, plus the cache-read /
 //     cache-write / total breakdown that acpx 0.12 started reporting
@@ -64,6 +64,12 @@ type runStats struct {
 	ContextSize       int       `json:"contextSize,omitempty"`
 	CostUSD           float64   `json:"costUSD,omitempty"`
 	Success           bool      `json:"success"`
+	// RateLimited flags an unsuccessful run that finishOne classified as an
+	// Anthropic quota event (see rateLimitWait). Retros and the per-issue
+	// timeline distinguish these from real agent failures — a quota miss
+	// parks the loop in cooldown rather than being actionable (issue #938).
+	// Always false when Success is true.
+	RateLimited bool `json:"rateLimited,omitempty"`
 	// ErrorKind classifies a failure without needing to re-parse output.json.
 	// Populated only on failure and set to the ACP `error.data.errorKind`
 	// (e.g. "rate_limit", "authentication_failed") when the agent reported one,
@@ -75,14 +81,15 @@ type runStats struct {
 
 // writeRunStats persists the per-run sidecar at runDir/run-stats.json. Errors
 // are intentionally swallowed: a stats write failure must not flip the run's
-// outcome.
+// outcome. rateLimited is true when finishOne classified the failure as a
+// quota event (see rateLimitWait); it is always false for successful runs.
 //
 // The ErrorKind field is populated only when success is false: it carries the
 // ACP-reported classification from res.ErrorKind (e.g. "rate_limit") when set
 // and "other" otherwise, so callers passing a zero agent.Result (the agent
 // never wrote a result — infra failure, hung watchdog, orphan) still record a
 // non-empty errorKind that downstream tooling can bucket against.
-func writeRunStats(runDir string, res agent.Result, success bool, now time.Time) {
+func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, now time.Time) {
 	stats := runStats{
 		EndTime:           now.UTC(),
 		InputTokens:       res.InputTokens,
@@ -94,6 +101,7 @@ func writeRunStats(runDir string, res agent.Result, success bool, now time.Time)
 		ContextSize:       res.ContextSize,
 		CostUSD:           res.CostUSD,
 		Success:           success,
+		RateLimited:       rateLimited,
 	}
 	if !success {
 		if res.ErrorKind != "" {

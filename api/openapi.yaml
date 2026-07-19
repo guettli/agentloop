@@ -2888,6 +2888,7 @@ components:
             - waiting-for-ci
             - agent-ran-ok
             - agent-ran-failed
+            - agent-ran-rate-limited
             - agent-running
         fromEvent:
           $ref: "#/components/schemas/TimelineEvent"
@@ -2899,10 +2900,10 @@ components:
       description: |
         One lifecycle event on the issue. Only the fields meaningful for the
         kind are populated; consumers must check `kind` first. `label` is set
-        for label add/remove events; `runName` (and `success` on run-end) for
-        the run kinds.
+        for label add/remove events; `runName` (and `success` + `rateLimited`
+        on run-end) for the run kinds.
       additionalProperties: false
-      required: [kind, at, label, runName, success]
+      required: [kind, at, label, runName, success, rateLimited]
       properties:
         kind:
           type: string
@@ -2921,6 +2922,13 @@ components:
           type: string
         success:
           type: boolean
+        rateLimited:
+          type: boolean
+          description: |
+            True on a `run-end` event whose failure was classified as an
+            Anthropic quota event (see `rateLimitWait`) — a transient miss
+            that parked the loop in cooldown rather than a real crash.
+            Always `false` when `success` is true.
 
     RunsPage:
       type: object
