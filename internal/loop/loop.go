@@ -1457,12 +1457,24 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			}
 		}
 	}
-	writeRunStats(runDir, res, res.Success, r.now())
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
+			writeRunStats(runDir, res, res.Success, r.now())
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
+			// A pure rate-limit hit with zero cost did no billable work, so
+			// its per-run directory (acpx-config, prompt.md, output.json,
+			// run-stats.json) is pure clutter — it just gets pruned later and
+			// forces retro tooling to filter it out (#940). Drop the whole
+			// dir instead of writing run-stats.json; the cooldown file and
+			// the waitstate chip still record the pause. A run that consumed
+			// tokens before erroring keeps its dir so the cost is auditable.
+			if isPureRateLimit(res) {
+				_ = os.RemoveAll(runDir)
+			} else {
+				writeRunStats(runDir, res, res.Success, r.now())
+			}
 			if err := r.setCooldown(until); err != nil {
 				return err
 			}
@@ -1481,6 +1493,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
 		}
+		writeRunStats(runDir, res, res.Success, r.now())
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
 		// output produced — ErrorMessage is empty), a transient API error
@@ -1494,6 +1507,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir))
 	}
+	writeRunStats(runDir, res, res.Success, r.now())
 
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
@@ -4508,6 +4522,16 @@ func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
 		return now.Add(30 * time.Minute), true
 	}
 	return time.Time{}, false
+}
+
+// isPureRateLimit reports whether a rate-limit-classified result carries no
+// billable work — no input/output tokens consumed and no reported cost. Its
+// per-run directory is then pure clutter (an ACP handshake plus one error
+// message that is already recorded in cooldown.json), so finishOne drops the
+// dir instead of writing run-stats.json against it. A run that spent tokens
+// before erroring keeps its dir so the cost is auditable. See issue #940.
+func isPureRateLimit(res agent.Result) bool {
+	return res.InputTokens == 0 && res.OutputTokens == 0 && res.CostUSD == 0
 }
 
 // cooldownReasonAuth marks a cooldown created because the Claude subscription
