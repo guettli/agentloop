@@ -4810,6 +4810,56 @@ func TestStripManagedSection(t *testing.T) {
 	})
 }
 
+// TestIssueToAgentStripsTimeline: the agentloop:timeline block is bot-rendered
+// metadata that grows a row every tick. Leaving it inside issue.Body would
+// balloon prompt.md on every retry with content the agent never uses (issue
+// #939), so issueToAgent drops it before the body flows into RenderPrompt.
+// The user description, and any other managed block (e.g. plan), stay put.
+func TestIssueToAgentStripsTimeline(t *testing.T) {
+	const description = "Please fix the bug.\n"
+	const planBlock = "<!-- agentloop:plan -->\nplan body\n<!-- /agentloop:plan -->"
+	const timelineBlock = "<!-- agentloop:timeline -->\n" +
+		"<details>\n<summary>⏱ Timeline (2 steps)</summary>\n\n" +
+		"| When | Event | Duration | Waiting on |\n" +
+		"|------|-------|----------|------------|\n" +
+		"| 2026-07-19 03:05:31 | label `enhancement` set | 8h45m | 💤 waiting for agent |\n" +
+		"| 2026-07-19 11:51:22 | label `loop/code` set | ongoing | 💤 waiting for agent |\n\n" +
+		"</details>\n<!-- /agentloop:timeline -->"
+
+	in := forges.Issue{
+		Number:  42,
+		Title:   "T",
+		HTMLURL: "http://x/42",
+		Body:    description + "\n" + planBlock + "\n\n" + timelineBlock + "\n",
+	}
+	got := issueToAgent(in)
+
+	if strings.Contains(got.Body, "agentloop:timeline") {
+		t.Errorf("timeline block should be stripped from body:\n%s", got.Body)
+	}
+	if !strings.Contains(got.Body, description) {
+		t.Errorf("user description must be preserved; got:\n%s", got.Body)
+	}
+	if !strings.Contains(got.Body, planBlock) {
+		t.Errorf("plan block must be preserved; got:\n%s", got.Body)
+	}
+	// The other Issue fields are copied through unchanged.
+	if got.Number != 42 || got.Title != "T" || got.URL != "http://x/42" {
+		t.Errorf("non-body fields changed: %+v", got)
+	}
+}
+
+// TestIssueToAgentNoTimelinePassthrough: a body with no timeline block flows
+// through issueToAgent unchanged — the stripper only fires when the marker is
+// actually present.
+func TestIssueToAgentNoTimelinePassthrough(t *testing.T) {
+	const body = "Please fix the bug.\n\n<!-- agentloop:plan -->\nplan body\n<!-- /agentloop:plan -->\n"
+	got := issueToAgent(forges.Issue{Number: 1, Title: "T", HTMLURL: "u", Body: body})
+	if got.Body != body {
+		t.Errorf("body should pass through when no timeline block is present\ngot:\n%q\nwant:\n%q", got.Body, body)
+	}
+}
+
 // TestPRFeedbackRelaunches: an issue in OutputLabel with a new allowed-author
 // PR comment is moved to InProcessLabel and the agent is resumed.
 func TestPRFeedbackRelaunches(t *testing.T) {
