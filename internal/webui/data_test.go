@@ -1035,6 +1035,109 @@ func TestReadIssueSurfacesCodePRCIStatus(t *testing.T) {
 	}
 }
 
+// TestReadIssueSurfacesPRState verifies the plan- and code-PR lifecycle
+// state resolved via Data.PRState is exposed on IssueView so the SPA can
+// render an open/merged/closed badge in the issue list's PR column (issue
+// #926). Fields are populated only when the callback reports ok, so an
+// issue with a PR number but no mirror row (or a Data with no PRState
+// callback wired, as on the read-only `serve` command) leaves them empty.
+func TestReadIssueSurfacesPRState(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
+
+	// Issue 10 has both a plan PR and a code PR recorded.
+	metaDir10 := filepath.Join(dataDir, "demo", "issues", "10"+MetaSuffix)
+	if err := os.MkdirAll(metaDir10, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m10 := meta.New(metaDir10)
+	if err := m10.Set("plan-pr-number", "101"); err != nil {
+		t.Fatalf("Set plan-pr-number: %v", err)
+	}
+	if err := m10.Set("plan-pr-url", "https://forge.example/pr/101"); err != nil {
+		t.Fatalf("Set plan-pr-url: %v", err)
+	}
+	if err := m10.Set("code-pr-number", "202"); err != nil {
+		t.Fatalf("Set code-pr-number: %v", err)
+	}
+	if err := m10.Set("code-pr-url", "https://forge.example/pr/202"); err != nil {
+		t.Fatalf("Set code-pr-url: %v", err)
+	}
+
+	// Issue 11 has only a plan PR recorded, and the mirror does not know it
+	// yet (callback returns ok=false) — the state field must stay empty.
+	metaDir11 := filepath.Join(dataDir, "demo", "issues", "11"+MetaSuffix)
+	if err := os.MkdirAll(metaDir11, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m11 := meta.New(metaDir11)
+	if err := m11.Set("plan-pr-number", "303"); err != nil {
+		t.Fatalf("Set plan-pr-number: %v", err)
+	}
+	if err := m11.Set("plan-pr-url", "https://forge.example/pr/303"); err != nil {
+		t.Fatalf("Set plan-pr-url: %v", err)
+	}
+
+	// Wire a stub PRState callback that reports "open" for the plan PR on
+	// issue 10 and "merged" for its code PR — the other PR numbers return
+	// ok=false to exercise the "mirror not yet synced" branch.
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.PRState = func(loop string, prNumber int) (string, bool) {
+		if loop != "demo" {
+			return "", false
+		}
+		switch prNumber {
+		case 101:
+			return "open", true
+		case 202:
+			return "merged", true
+		}
+		return "", false
+	}
+
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum := map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if got, want := byNum[10].PlanPRState, "open"; got != want {
+		t.Errorf("issue 10 PlanPRState = %q, want %q", got, want)
+	}
+	if got, want := byNum[10].CodePRState, "merged"; got != want {
+		t.Errorf("issue 10 CodePRState = %q, want %q", got, want)
+	}
+	if got := byNum[11].PlanPRState; got != "" {
+		t.Errorf("issue 11 PlanPRState = %q, want empty (mirror has no row)", got)
+	}
+
+	// Re-read without a PRState callback (as on `agentloop serve`) — the
+	// PR-number/URL fields still populate, but the state fields stay empty.
+	d.PRState = nil
+	issues, _, err = d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum = map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if got := byNum[10].PlanPRNumber; got != 101 {
+		t.Errorf("issue 10 PlanPRNumber = %d, want 101 (still read from meta)", got)
+	}
+	if got := byNum[10].PlanPRState; got != "" {
+		t.Errorf("issue 10 PlanPRState = %q with no PRState callback, want empty", got)
+	}
+	if got := byNum[10].CodePRState; got != "" {
+		t.Errorf("issue 10 CodePRState = %q with no PRState callback, want empty", got)
+	}
+}
+
 // TestRunSurfacesStartFailure asserts that a run directory carrying a
 // start-failure.json sidecar plus a captured stderr feeds a Failure-reason
 // view + stderr tail through Data.Run — the Web UI's diagnostic surface for

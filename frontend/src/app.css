@@ -9,6 +9,7 @@
   --green: #3fb950;
   --amber: #d29922;
   --red: #f85149;
+  --purple: #a371f7;
   --radius: 8px;
   color-scheme: dark;
 }
@@ -90,6 +91,7 @@ main {
 .badge.red { background: rgba(248, 81, 73, 0.18); color: var(--red); }
 .badge.grey { background: rgba(154, 164, 178, 0.18); color: var(--muted); }
 .badge.accent { background: rgba(79, 140, 255, 0.18); color: var(--accent); }
+.badge.purple { background: rgba(163, 113, 247, 0.18); color: var(--purple); }
 
 table {
   width: 100%;

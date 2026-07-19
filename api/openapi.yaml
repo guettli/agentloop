@@ -2538,8 +2538,10 @@ components:
         - issueURL
         - planPRNumber
         - planPRURL
+        - planPRState
         - codePRNumber
         - codePRURL
+        - codePRState
         - codePRCIStatus
         - hasSession
         - labels
@@ -2601,11 +2603,28 @@ components:
           format: int32
         planPRURL:
           type: string
+        planPRState:
+          type: string
+          enum: ["", open, closed, merged]
+          description: |
+            The plan PR's current lifecycle state as mirrored from the forge —
+            `open`, `closed` or `merged` — or empty when the mirror has not
+            seen it yet (no PR opened, mirror not wired, or PR not yet synced).
+            The SPA renders a state-coloured badge next to the plan-PR link so
+            a reviewer can tell at a glance whether the PR is still open, has
+            been merged or was closed unmerged (issue #926).
         codePRNumber:
           type: integer
           format: int32
         codePRURL:
           type: string
+        codePRState:
+          type: string
+          enum: ["", open, closed, merged]
+          description: |
+            The code PR's current lifecycle state as mirrored from the forge —
+            `open`, `closed` or `merged` — or empty when the mirror has not
+            seen it yet. See `planPRState` (issue #926).
         codePRCIStatus:
           type: string
           enum: ["", success, failure, pending]
@@ -3623,6 +3642,12 @@ components:
         - latestRunStart
         - waitState
         - stub
+        - planPRNumber
+        - planPRURL
+        - planPRState
+        - codePRNumber
+        - codePRURL
+        - codePRState
         - blockedReason
         - blockedDetail
       properties:
@@ -3658,6 +3683,35 @@ components:
             True when the row was first written by the webhook layer
             before any tick adopted the issue. Same field as
             `IssueView.stub`.
+        planPRNumber:
+          type: integer
+          format: int32
+          description: |
+            Same as `IssueView.planPRNumber`. Copied onto the strip so the
+            dashboard PR column does not need a per-row fetch. Zero when no
+            plan PR has been opened for the issue yet (issue #926).
+        planPRURL:
+          type: string
+          description: Same as `IssueView.planPRURL` (issue #926).
+        planPRState:
+          type: string
+          enum: ["", open, closed, merged]
+          description: |
+            Same as `IssueView.planPRState` (issue #926).
+        codePRNumber:
+          type: integer
+          format: int32
+          description: |
+            Same as `IssueView.codePRNumber`. Zero when the loop has not yet
+            discovered a code PR for the issue (issue #926).
+        codePRURL:
+          type: string
+          description: Same as `IssueView.codePRURL` (issue #926).
+        codePRState:
+          type: string
+          enum: ["", open, closed, merged]
+          description: |
+            Same as `IssueView.codePRState` (issue #926).
         blockedReason:
           type: string
         blockedDetail:
