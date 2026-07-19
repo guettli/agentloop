@@ -421,6 +421,23 @@ func (r *mirrorRegistry) prForIssue(loop string, number int) (webui.PRInfo, bool
 	}, true
 }
 
+// prState returns the mirrored PR's current lifecycle state ("open" /
+// "closed" / "merged") for the given PR number, for the Web UI's issue-list
+// PR-column read path (webui.Data.PRState, issue #926). ok is false when the
+// loop has no open mirror yet or the PR is not mirrored. It never issues a
+// forge GET — the mirror is the read source of truth.
+func (r *mirrorRegistry) prState(loop string, prNumber int) (string, bool) {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return "", false
+	}
+	row, err := m.GetPR(prNumber)
+	if err != nil {
+		return "", false
+	}
+	return row.State, true
+}
+
 // resyncInterval is the hourly lost-hint backstop cadence: re-list every open
 // mirror's watched labels so a dropped webhook (most importantly, discovery of
 // newly-labelled work) self-corrects within an hour rather than waiting for the

@@ -45,6 +45,22 @@
     return health === "red" ? "red" : health === "amber" ? "amber" : "green";
   }
 
+  // prBadgeClass maps a PR's lifecycle state to a shared .badge.<colour>
+  // class so open/merged/closed PRs are visually distinct at a glance. See
+  // issue #926; matches the helper in LoopIssues.svelte.
+  function prBadgeClass(state: string): string {
+    switch (state) {
+      case "open":
+        return "green";
+      case "merged":
+        return "purple";
+      case "closed":
+        return "red";
+      default:
+        return "grey";
+    }
+  }
+
   // Clicking the health badge should take the user to the per-loop details
   // page instead of following the surrounding card link, which lands on the
   // full issues list. preventDefault stops the browser from navigating to the
@@ -78,6 +94,7 @@
           <th>Repo</th>
           <th>#</th>
           <th>Issue</th>
+          <th>PR</th>
           <th>Status</th>
           <th>Latest run</th>
         </tr>
@@ -103,6 +120,29 @@
                 href={links.issue(r.loop, r.number)}
                 onclick={(e) => e.stopPropagation()}
               >{r.title || r.prompt || `Issue #${r.number}`}</a>
+            </td>
+            <td class="pr-cell">
+              {#if r.planPRNumber}
+                <a
+                  href={r.planPRURL}
+                  class="badge {prBadgeClass(r.planPRState)} pr-badge"
+                  target="_blank"
+                  rel="noopener"
+                  onclick={(e) => e.stopPropagation()}
+                  title={r.planPRState ? `plan PR #${r.planPRNumber} — ${r.planPRState}` : `plan PR #${r.planPRNumber} — state not yet mirrored`}
+                >plan #{r.planPRNumber}{#if r.planPRState} · {r.planPRState}{/if}</a>
+              {/if}
+              {#if r.codePRNumber}
+                <a
+                  href={r.codePRURL}
+                  class="badge {prBadgeClass(r.codePRState)} pr-badge"
+                  target="_blank"
+                  rel="noopener"
+                  onclick={(e) => e.stopPropagation()}
+                  title={r.codePRState ? `code PR #${r.codePRNumber} — ${r.codePRState}` : `code PR #${r.codePRNumber} — state not yet mirrored`}
+                >code #{r.codePRNumber}{#if r.codePRState} · {r.codePRState}{/if}</a>
+              {/if}
+              {#if !r.planPRNumber && !r.codePRNumber}<span class="muted">—</span>{/if}
             </td>
             <td>
               <span class="badge {st.cls}" title={st.detail || ""}>{st.label}</span>
@@ -248,6 +288,19 @@
     padding: 0.25rem 0.5rem;
   }
   .expand:hover {
+    text-decoration: underline;
+  }
+  .pr-cell {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .pr-badge {
+    text-decoration: none;
+  }
+  .pr-badge:hover {
     text-decoration: underline;
   }
 </style>

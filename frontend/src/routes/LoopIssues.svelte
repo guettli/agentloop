@@ -289,6 +289,23 @@
     const stripped = line.replace(/^[#>\-*]+\s*/, "");
     return stripped.length > 140 ? stripped.slice(0, 137) + "…" : stripped;
   }
+
+  // prBadgeClass maps a PR's lifecycle state to a shared .badge.<colour>
+  // class so open/merged/closed PRs are visually distinct at a glance.
+  // Empty (mirror has not synced the PR yet) falls back to the grey used
+  // elsewhere for "unknown"-style badges. See issue #926.
+  function prBadgeClass(state: string): string {
+    switch (state) {
+      case "open":
+        return "green";
+      case "merged":
+        return "purple";
+      case "closed":
+        return "red";
+      default:
+        return "grey";
+    }
+  }
 </script>
 
 <div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / {loop}</div>
@@ -416,7 +433,7 @@
 {#if issues.length > 0}
   <table>
     <thead>
-      <tr><th>#</th><th>Issue</th><th>Status</th><th>Latest run</th></tr>
+      <tr><th>#</th><th>Issue</th><th>PR</th><th>Status</th><th>Latest run</th></tr>
     </thead>
     <tbody>
       {#each issues as iv (iv.number)}
@@ -431,10 +448,31 @@
               {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
               {#if iv.labels.includes("Urgent")}<span class="badge amber">Urgent</span>{/if}
               {#if iv.prompt && iv.title}<span class="muted">{iv.prompt}</span>{/if}
-              {#if iv.planPRNumber}<span class="badge grey">plan PR #{iv.planPRNumber}</span>{/if}
-              {#if iv.codePRNumber}<span class="badge grey">code PR #{iv.codePRNumber}</span>{/if}
             </div>
             {#if preview}<div class="preview muted">{preview}</div>{/if}
+          </td>
+          <td class="pr-cell">
+            {#if iv.planPRNumber}
+              <a
+                href={iv.planPRURL}
+                class="badge {prBadgeClass(iv.planPRState)} pr-badge"
+                target="_blank"
+                rel="noopener"
+                onclick={(e) => e.stopPropagation()}
+                title={iv.planPRState ? `plan PR #${iv.planPRNumber} — ${iv.planPRState}` : `plan PR #${iv.planPRNumber} — state not yet mirrored`}
+              >plan #{iv.planPRNumber}{#if iv.planPRState} · {iv.planPRState}{/if}</a>
+            {/if}
+            {#if iv.codePRNumber}
+              <a
+                href={iv.codePRURL}
+                class="badge {prBadgeClass(iv.codePRState)} pr-badge"
+                target="_blank"
+                rel="noopener"
+                onclick={(e) => e.stopPropagation()}
+                title={iv.codePRState ? `code PR #${iv.codePRNumber} — ${iv.codePRState}` : `code PR #${iv.codePRNumber} — state not yet mirrored`}
+              >code #{iv.codePRNumber}{#if iv.codePRState} · {iv.codePRState}{/if}</a>
+            {/if}
+            {#if !iv.planPRNumber && !iv.codePRNumber}<span class="muted">—</span>{/if}
           </td>
           <td>
             <span class="badge {st.cls}" title={st.detail || ""}>{st.label}</span>
@@ -610,5 +648,18 @@
     padding: 0;
     text-decoration: underline;
     font: inherit;
+  }
+  .pr-cell {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .pr-badge {
+    text-decoration: none;
+  }
+  .pr-badge:hover {
+    text-decoration: underline;
   }
 </style>
