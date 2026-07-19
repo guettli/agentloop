@@ -29,6 +29,14 @@ const numberedRe = /^\s*(\d+)\.\s+(.*)$/;
 const detailsOpenRe = /^\s*<details(\s|>|$)/i;
 const summaryLineRe = /^\s*<\/?summary(\s|>|$)/i;
 
+// Canonicalise a question string so trivial formatting differences (extra
+// whitespace, wrapping) between plan revisions don't defeat the "already
+// answered" lookup in the IssueDetail view. Trim + collapse internal runs of
+// whitespace; keep case and punctuation so the match stays predictable.
+export function normaliseQuestion(q: string): string {
+  return q.trim().replace(/\s+/g, " ");
+}
+
 export function extractQuestions(body: string): ExtractedQuestions {
   if (!body) return { questions: [], bodyWithoutQuestions: body };
   const lines = body.split("\n");
