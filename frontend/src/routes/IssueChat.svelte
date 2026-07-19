@@ -25,6 +25,11 @@
   });
 
   let running = $derived(!!issue && issue.issue.hasLock && issue.issue.lockLive);
+  // Same parked-label check as IssueDetail so the composer reflects the
+  // agent's actual state on the phone-friendly full-screen route too.
+  let parked = $derived(
+    !!issue && (issue.issue.labels ?? []).some((l) => l.startsWith("loop/") && l.endsWith("-waiting")),
+  );
 </script>
 
 <section class="chat-page">
@@ -39,7 +44,7 @@
   {#if error}
     <p class="error">{error}</p>
   {/if}
-  <Chat {loop} {number} {running} />
+  <Chat {loop} {number} {running} {parked} />
 </section>
 
 <style>
