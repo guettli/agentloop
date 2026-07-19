@@ -44,9 +44,12 @@
     | "human"
     | "agent"
     | "failed"
-    | "closed";
+    | "closed"
+    | "nolabel";
   // Closed issues are hidden by default (issue #895); toggling the "closed"
-  // chip opts them back into the list.
+  // chip opts them back into the list. "nolabel" issues are open but carry
+  // no loop/* label, so agentloop will not process them until a human
+  // classifies them (issue #949).
   const WAIT_STATES: { value: WaitState; label: string }[] = [
     { value: "running", label: "running" },
     { value: "ci", label: "waiting for CI" },
@@ -54,6 +57,7 @@
     { value: "agent", label: "waiting for agent" },
     { value: "failed", label: "failed" },
     { value: "stale", label: "stale lock" },
+    { value: "nolabel", label: "no loop/* label" },
     { value: "closed", label: "closed" },
   ];
   const AGE_OPTIONS = [
