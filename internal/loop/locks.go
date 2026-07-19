@@ -94,6 +94,17 @@ const ciFixAttemptsKey = "ci-fix-attempts"
 // watchdog (see pollCIGateOne and prompt.CIPendingTimeout).
 const ciPendingSinceKey = "ci-pending-since"
 
+// noCodePRSinceKey is the per-issue meta key recording when the CI gate was
+// first observed without an open code PR for the issue (RFC3339 timestamp).
+// Written by handleMissingCodePR on the first tick that sees "gate is set,
+// no PR for the branch prefix, none recorded either", cleared as soon as a
+// PR is discovered by pollCIGateOne (recordCodePR) or the recorded PR
+// resolves to merged / closed. Drives the "agent never opened a PR"
+// watchdog, which reuses prompt.CIPendingTimeout so a code prompt that
+// finishes without pushing a branch does not strand the issue in
+// CIGateLabel forever (issue #923).
+const noCodePRSinceKey = "no-code-pr-since"
+
 // conflictFixAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each

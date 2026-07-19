@@ -2466,6 +2466,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(timeoutsKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
+	_ = r.store(n).Delete(noCodePRSinceKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
@@ -2673,6 +2674,11 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	if err := recordCodePR(st, pr.Number, pr.HTMLURL); err != nil {
 		return err
 	}
+	// A PR now exists for this issue, so the "gate set, no PR yet" watchdog
+	// timer (if a previous tick set one — see handleNoCodePRTick) must be
+	// cleared: the PR-timeout deadline is no longer meaningful once the
+	// agent has opened one (issue #923).
+	_ = st.Delete(noCodePRSinceKey)
 	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 		return err
 	}
@@ -2724,7 +2730,7 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 // has nothing left to wait for — without this check the issue stays parked in
 // CIGateLabel forever (issue #458). Resolution by recorded-PR state:
 //
-//   - no PR recorded yet -> wait (the agent may still be opening one);
+//   - no PR recorded yet -> wait, bounded by the no-PR watchdog (issue #923);
 //   - GetPR errors / PR unresolvable -> wait (transient forge hiccup, retry);
 //   - PR merged -> route through the normal CI-pass cleanup;
 //   - PR closed (not merged) -> escalate to NeedSupervisor;
@@ -2736,7 +2742,11 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		return err
 	}
 	if !ok || strings.TrimSpace(v) == "" {
-		return nil // no code PR recorded yet; check next tick
+		// No PR ever recorded for this issue. The agent may still be
+		// opening one, but a code prompt that finished without pushing
+		// a branch (issue #923) would otherwise strand the issue in
+		// CIGateLabel forever. Bound the wait with the no-PR watchdog.
+		return r.handleNoCodePRTick(ctx, p, issue)
 	}
 	num, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil || num <= 0 {
@@ -2753,16 +2763,80 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		// directly). Advance through the normal CI-pass path rather than
 		// stranding the issue.
 		_ = st.Delete(ciPendingSinceKey)
+		_ = st.Delete(noCodePRSinceKey)
 		r.stats.ciPassed++
 		return r.handleCIPass(ctx, p, issue)
 	}
 	if detail.State == "closed" {
+		_ = st.Delete(noCodePRSinceKey)
 		r.stats.codePRClosed++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: PR #%d for this issue was closed without merging, so the CI gate has nothing left to wait for. Escalating.",
 			num))
 	}
+	// PR record exists and the PR is still open (e.g. a branch-prefix
+	// mismatch) — this is not the "agent never opened a PR" shape, so drop
+	// the no-PR watchdog timer if one was left behind by an earlier tick.
+	_ = st.Delete(noCodePRSinceKey)
 	return nil // still open (branch-prefix mismatch?) — retry next tick
+}
+
+// handleNoCodePRTick advances the no-PR watchdog for one issue parked in
+// CIGateLabel that has no PR yet and none previously recorded. It records
+// (on the first observation) when the "gate set, no PR" streak began, then
+// escalates to NeedSupervisor once that streak exceeds p.CIPendingTimeout.
+// A zero p.CIPendingTimeout disables the watchdog and preserves the old
+// "wait forever" behaviour — matching handleCIPendingTick's semantics for
+// the same knob (issue #923).
+//
+// The typical trigger is a code prompt that reported success but never
+// pushed the branch / opened the PR; without this watchdog the issue sits
+// in CIGateLabel indefinitely because pollCIGateOne only records the PR
+// number after FindPRByBranchPrefix resolves one — a chicken-and-egg loop
+// that never advances on its own.
+func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	if p.CIPendingTimeout <= 0 {
+		return nil
+	}
+	st := r.store(issue.Number)
+	since, ok, err := readNoCodePRSince(st)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return st.Set(noCodePRSinceKey, r.now().UTC().Format(time.RFC3339))
+	}
+	elapsed := r.now().Sub(since)
+	if elapsed < p.CIPendingTimeout {
+		return nil
+	}
+	r.stats.noCodePRTimedOut++
+	return r.fail(ctx, issue, fmt.Sprintf(
+		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
+			"(noCodePRTimeout %s, reusing ciPendingTimeout). The agent may have committed locally "+
+			"without pushing the branch, or PR creation silently failed. Escalating so a human can "+
+			"inspect the run log and either push the branch or restart the prompt.",
+		elapsed.Truncate(time.Second), p.CIPendingTimeout))
+}
+
+// readNoCodePRSince parses the persisted "gate set without a PR" streak
+// start timestamp. Returns (zero, false, nil) when the key is missing;
+// treats an unparseable value as "missing" so a corrupt write does not
+// lock the issue out of the watchdog (the next tick rewrites it). Mirrors
+// readCIPendingSince.
+func readNoCodePRSince(st *meta.Store) (time.Time, bool, error) {
+	v, ok, err := st.Get(noCodePRSinceKey)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !ok || v == "" {
+		return time.Time{}, false, nil
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if err != nil {
+		return time.Time{}, false, nil
+	}
+	return t, true, nil
 }
 
 // handleCIGateMergeability resolves the PR's mergeability against base and,

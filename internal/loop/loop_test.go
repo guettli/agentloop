@@ -3101,7 +3101,9 @@ func TestCIGateMergedPRAdvances(t *testing.T) {
 
 // TestCIGateClosedPRWithoutRecordWaits: when no open PR exists and no code PR
 // was ever recorded, the agent may still be opening one — the issue stays in
-// the gate (the benign no-PR-yet case must not be escalated).
+// the gate (the benign no-PR-yet case must not be escalated). The no-PR
+// watchdog records the start of the "gate set, no PR" streak so a later tick
+// can decide whether the timeout has been exceeded.
 func TestCIGateClosedPRWithoutRecordWaits(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
@@ -3117,6 +3119,166 @@ func TestCIGateClosedPRWithoutRecordWaits(t *testing.T) {
 	}
 	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
 		t.Fatalf("no recorded PR should leave issue in gate: %v", got)
+	}
+	v, ok, err := r.store(1).Get(noCodePRSinceKey)
+	if err != nil {
+		t.Fatalf("read noCodePRSinceKey: %v", err)
+	}
+	if !ok || v == "" {
+		t.Fatal("first no-PR observation must record noCodePRSinceKey")
+	}
+}
+
+// TestCIGateNoPRWatchdogWaitsUntilTimeout: once the no-PR watchdog timer is
+// set, ticks within the configured timeout window leave the issue in
+// CIGateLabel (no comment, no escalation, no double-write of the timer).
+func TestCIGateNoPRWatchdogWaitsUntilTimeout(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR registered, no code PR recorded.
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer 10 minutes ago — under the default 30m timeout.
+	start := now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(noCodePRSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("within timeout the issue must stay in gate: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("no comment expected within timeout, got %v", f.comments[1])
+	}
+	if v, _, _ := r.store(1).Get(noCodePRSinceKey); v != start {
+		t.Fatalf("noCodePRSinceKey should not be rewritten on follow-up no-PR ticks: got %q want %q", v, start)
+	}
+}
+
+// TestCIGateNoPRWatchdogEscalates: when the recorded "no PR yet" streak has
+// exceeded the prompt's CIPendingTimeout (the same knob the pending-CI
+// watchdog uses), pollCIGateOne escalates the issue to NeedSupervisor with a
+// comment that explains why. Guards issue #923: a code prompt that finished
+// without pushing a branch would otherwise strand its issue in CIGateLabel
+// forever.
+func TestCIGateNoPRWatchdogEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR registered, no code PR recorded.
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the timer well past the default 30m timeout.
+	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(noCodePRSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("timed-out no-PR gate must escalate to NeedSupervisor: %v", got)
+	}
+	// The CIGateLabel is preserved alongside SupervisorLabel so the supervisor
+	// sees the state the issue was escalated from (matches fail() semantics).
+	if !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("loop/code-ci-pending should be preserved alongside NeedSupervisor: %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatal("expected a watchdog escalation comment")
+	}
+	if !strings.Contains(f.comments[1][0], "no PR was opened") {
+		t.Fatalf("comment should explain the no-PR timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGateNoPRWatchdogDisabled: CIPendingTimeout=0 preserves the
+// pre-watchdog "wait forever" behaviour — no timer is written and no
+// escalation happens regardless of how long the gate has been set without
+// a PR (matches the pending-CI path's escape hatch).
+func TestCIGateNoPRWatchdogDisabled(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR registered, no code PR recorded.
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 0
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-ci-pending") || contains(got, SupervisorLabel) {
+		t.Fatalf("watchdog disabled: issue must stay in gate, got %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("watchdog disabled: noCodePRSinceKey must not be written")
+	}
+}
+
+// TestCIGateNoPRTimerClearedOnceRecorded: a no-PR tick sets the timer, then a
+// subsequent tick that finds an open PR (recordCodePR path) clears the timer —
+// so a future re-entry to the "no PR yet" state starts with a fresh deadline
+// instead of inheriting the stale one.
+func TestCIGateNoPRTimerClearedOnceRecorded(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// First tick: no PR yet, timer gets written.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); !ok {
+		t.Fatal("first no-PR tick must set noCodePRSinceKey")
+	}
+
+	// Second tick: the agent has now opened a PR. The stats accumulate across
+	// ticks in tests, so drain any prior state via a fresh scan and let the
+	// pending-CI (no ciStatus set) path drive the recordCodePR clear.
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123"}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("noCodePRSinceKey should be cleared once a PR is discovered")
+	}
+}
+
+// TestCIGateNoPRTimerClearedOnMergedPR: a no-PR tick sets the timer, then a
+// subsequent tick where the recorded PR resolves to merged clears the timer
+// on the way through handleCIPass.
+func TestCIGateNoPRTimerClearedOnMergedPR(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "merged", Merged: true}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(noCodePRSinceKey, now().Add(-5*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("noCodePRSinceKey should be cleared after merged-PR advance")
 	}
 }
 
