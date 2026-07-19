@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/meta"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -26,10 +28,30 @@ func seedIssueMeta(t *testing.T, s *Server, loopName string, number int) string 
 	return dir
 }
 
+// seedParkedChat marks the issue as "agent parked a question here" so a chat
+// POST is allowed to proceed. Sets the `prompt` meta key (which the chat
+// resume path reads to know which prompt lane to restart) and wires an
+// IssueMirror that reports a `loop/<prompt>-waiting` label on the issue —
+// exactly the pair of preconditions chatIsIdle checks (issue #901).
+func seedParkedChat(t *testing.T, s *Server, loopName, prompt string, number int) {
+	t.Helper()
+	metaDir := seedIssueMeta(t, s, loopName, number)
+	if err := meta.New(metaDir).Set("prompt", prompt); err != nil {
+		t.Fatalf("set prompt meta: %v", err)
+	}
+	waiting := "loop/" + prompt + "-waiting"
+	s.cfg.Data.IssueMirror = func(l string, n int) ([]string, string, string, string, bool) {
+		if l == loopName && n == number {
+			return []string{waiting}, "", "", "open", true
+		}
+		return nil, "", "", "", false
+	}
+}
+
 func TestChatEndpointsRoundTrip(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
-	seedIssueMeta(t, s, "demo", 42)
+	seedParkedChat(t, s, "demo", "plan", 42)
 
 	// Empty thread: GET returns 200 with an empty messages list.
 	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/issues/42/chat", "")
@@ -124,7 +146,7 @@ func TestChatMissingIssueReturnsNotFound(t *testing.T) {
 func TestChatPostNudgesActivityAndPublishesSSE(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
-	seedIssueMeta(t, s, "demo", 42)
+	seedParkedChat(t, s, "demo", "plan", 42)
 
 	sub := s.broker.Subscribe()
 	defer s.broker.Unsubscribe(sub)
@@ -152,6 +174,76 @@ func TestChatPostNudgesActivityAndPublishesSSE(t *testing.T) {
 		}
 	default:
 		t.Fatalf("no SSE event was published")
+	}
+}
+
+// TestChatPostRejectsIdleIssue proves POST fails with 409 chat-idle when no
+// prompt has been parked and no run is live. Otherwise the message would
+// silently sit in messages.jsonl with nothing to consume it — the user-facing
+// failure mode from issue #901.
+func TestChatPostRejectsIdleIssue(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedIssueMeta(t, s, "demo", 42) // no prompt key, no lock, no mirror
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/42/chat/messages", `{"text":"hi"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if e.Code == nil || *e.Code != "chat-idle" {
+		t.Fatalf("error code = %v, want chat-idle", e.Code)
+	}
+}
+
+// TestChatPostRejectsPromptKeyWithoutWaitingLabel proves the guard also
+// rejects the "promptKey survived a previous park but the issue has since
+// moved on" case — resumeOneChat would exit early on the missing waiting
+// label (internal/loop/chat_flow.go), so accepting the send would silently
+// drop it just like the fully-idle case.
+func TestChatPostRejectsPromptKeyWithoutWaitingLabel(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	metaDir := seedIssueMeta(t, s, "demo", 42)
+	if err := meta.New(metaDir).Set("prompt", "plan"); err != nil {
+		t.Fatal(err)
+	}
+	// The issue has moved off the parked label (e.g. an operator transitioned
+	// it manually) — mirror reports the done label, not the waiting label.
+	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return []string{"loop/plan-done"}, "", "", "open", true
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/42/chat/messages", `{"text":"hi"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	_ = json.Unmarshal(w.Body.Bytes(), &e)
+	if e.Code == nil || *e.Code != "chat-idle" {
+		t.Fatalf("error code = %v, want chat-idle", e.Code)
+	}
+}
+
+// TestChatPostAcceptsLiveRunEvenWithoutParkedLabel proves a chat POST is
+// accepted when an agent run is currently live, even if the parked label is
+// not (yet) set — the message will be folded into the next `buildChatSection`
+// on the daemon side, matching the mid-run branch in `resumeOneChat`.
+func TestChatPostAcceptsLiveRunEvenWithoutParkedLabel(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	metaDir := seedIssueMeta(t, s, "demo", 42)
+	info := liveLockInfo(t)
+	if err := lock.Write(filepath.Join(metaDir, "agent.lock"), *info); err != nil {
+		t.Fatalf("write agent.lock: %v", err)
+	}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/42/chat/messages", `{"text":"hi"}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status %d, want 202 — body=%s", w.Code, w.Body.String())
 	}
 }
 

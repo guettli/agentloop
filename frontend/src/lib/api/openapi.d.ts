@@ -1040,7 +1040,9 @@ export interface components {
              * @description Optional machine-readable error code so a client can branch
              *     without parsing the human `error` string. For example
              *     `forge-not-connected` (HTTP 409) tells the SPA to open the
-             *     connect-token panel.
+             *     connect-token panel, and `chat-idle` (HTTP 409, chat POST
+             *     only) tells the SPA the daemon has nowhere to route the
+             *     message and the composer should stay hidden.
              */
             code?: string;
         };
@@ -3867,7 +3869,22 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            /**
+             * @description Either the caller has not connected a forge identity
+             *     (`code: forge-not-connected`), or no agent has parked a
+             *     question on this issue and no run is live, so the send would
+             *     fall on the floor (`code: chat-idle`). The SPA hides the
+             *     composer in the `chat-idle` state so a user should not hit it
+             *     in normal flow (issue #901).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     abandonIssue: {

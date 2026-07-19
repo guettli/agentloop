@@ -133,6 +133,12 @@
   // Whether a live agent currently owns this issue — actions that move the
   // issue are disabled while it does, matching the loop's own locking.
   let running = $derived(!!detail && detail.issue.hasLock && detail.issue.lockLive);
+  // Whether an agent has parked a question here waiting for a chat reply.
+  // The parking flow tags the issue with a `loop/<prompt>-waiting` label
+  // (see `parkForChat` in internal/loop/chat_flow.go); the Chat composer is
+  // hidden unless this is true, a run is live, or the thread already carries
+  // messages — matching the backend's `chat-idle` 409 guard (issue #901).
+  let parked = $derived(labels.some((l) => l.startsWith("loop/") && l.endsWith("-waiting")));
 
   function guarded(fn: () => Promise<void>) {
     return async () => {
@@ -388,12 +394,14 @@
       Chat
       <a href={links.issueChat(loop, number)} title="Open in a phone-friendly full-screen view" style="font-size:0.85rem;font-weight:normal;margin-left:0.5rem">↗ open full screen</a>
     </h3>
-    <Chat {loop} {number} {running} />
+    <p class="muted" style="margin:0 0 0.5rem;font-size:0.9rem">Private thread — used to answer questions the agent parks on this issue.</p>
+    <Chat {loop} {number} {running} {parked} />
   </div>
 
   <div class="card" style="margin-top:1rem">
     <h3>Feedback</h3>
-    <textarea bind:this={commentBox} bind:value={comment} placeholder={commentPlaceholder} disabled={busy}></textarea>
+    <p class="muted" style="margin:0 0 0.5rem;font-size:0.9rem">Public comment posted on the forge issue.</p>
+    <textarea aria-label="Forge comment" bind:this={commentBox} bind:value={comment} placeholder={commentPlaceholder} disabled={busy}></textarea>
     <div class="actions">
       <button class="primary" onclick={doComment} disabled={busy || !comment.trim()}>
         Post comment
