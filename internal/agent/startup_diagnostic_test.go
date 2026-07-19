@@ -559,3 +559,209 @@ func TestRunPreflightFailsFastOnUnchmodableQueueDir(t *testing.T) {
 		t.Errorf("stderr missing preflight cause:\n%s", stderrBytes)
 	}
 }
+
+// TestAppendResultErrorLineIncludesKindAndMessage: the whole point of
+// #936 is that `tail -1 stderr` should name the failure class AND the
+// message, not just acpx's cosmetic "agent needs reconnect" banner. So the
+// appended line must carry both fields whenever the JSON-RPC error had a
+// data.errorKind, formatted with acpx's own "·" separator so a grep for the
+// banner pattern finds it too.
+func TestAppendResultErrorLineIncludesKindAndMessage(t *testing.T) {
+	dir := t.TempDir()
+	stderrPath := filepath.Join(dir, "stderr")
+	banner := "[acpx] session agentloop-r-issue-1 (u) · /cwd · agent needs reconnect\n"
+	if err := os.WriteFile(stderrPath, []byte(banner), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := Result{
+		ErrorKind:    "rate_limit",
+		ErrorMessage: "Internal error: You've hit your session limit · resets 9:50pm (UTC)",
+	}
+	if err := appendResultErrorLine(stderrPath, "agentloop-r-issue-1", res); err != nil {
+		t.Fatalf("appendResultErrorLine: %v", err)
+	}
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "rate_limit") {
+		t.Errorf("stderr missing errorKind:\n%s", got)
+	}
+	if !strings.Contains(got, "You've hit your session limit") {
+		t.Errorf("stderr missing error message:\n%s", got)
+	}
+	if !strings.Contains(got, "resets 9:50pm (UTC)") {
+		t.Errorf("stderr missing reset-time tail:\n%s", got)
+	}
+	if !strings.Contains(got, "agentloop-r-issue-1") {
+		t.Errorf("stderr missing session id:\n%s", got)
+	}
+	// Preserve the original stderr content — acpx's own writes must not be
+	// clobbered.
+	if !strings.Contains(got, "agent needs reconnect") {
+		t.Errorf("acpx's own stderr got clobbered:\n%s", got)
+	}
+	// The result-error line must end up as the last non-empty line so
+	// `tail -1 stderr` shows it (this is what the issue asks for).
+	trimmed := strings.TrimRight(got, "\n")
+	lastLine := trimmed
+	if i := strings.LastIndex(trimmed, "\n"); i >= 0 {
+		lastLine = trimmed[i+1:]
+	}
+	if !strings.Contains(lastLine, "rate_limit") || !strings.Contains(lastLine, "You've hit your session limit") {
+		t.Errorf("last line does not carry the error summary; got %q, full stderr:\n%s", lastLine, got)
+	}
+}
+
+// TestAppendResultErrorLineOmitsKindWhenAbsent: older acpx builds emit a
+// JSON-RPC error whose data.errorKind is empty. Rendering a bare "·" for
+// the missing segment would look broken; drop the segment cleanly instead.
+func TestAppendResultErrorLineOmitsKindWhenAbsent(t *testing.T) {
+	dir := t.TempDir()
+	stderrPath := filepath.Join(dir, "stderr")
+	res := Result{ErrorMessage: "something broke"}
+	if err := appendResultErrorLine(stderrPath, "agentloop-r-issue-1", res); err != nil {
+		t.Fatalf("appendResultErrorLine: %v", err)
+	}
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "something broke") {
+		t.Errorf("stderr missing message:\n%s", got)
+	}
+	if strings.Contains(got, " ·  · ") {
+		t.Errorf("stderr has empty errorKind segment:\n%s", got)
+	}
+}
+
+// TestAppendResultErrorLineIdempotent: Run may be retried against the same
+// stderr file inside a worker Pod (see TestAppendStartupDiagnosticIdempotent
+// for the analogue on the queue-dir path). A second append must be a no-op
+// so an operator reading the file does not see the same error line twice.
+func TestAppendResultErrorLineIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	stderrPath := filepath.Join(dir, "stderr")
+	if err := os.WriteFile(stderrPath, []byte("original acpx stderr\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := Result{ErrorKind: "rate_limit", ErrorMessage: "hit the limit"}
+	if err := appendResultErrorLine(stderrPath, "sess", res); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+	if err := appendResultErrorLine(stderrPath, "sess", res); err != nil {
+		t.Fatalf("second append: %v", err)
+	}
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := strings.Count(string(data), resultErrorLineHeader)
+	if count != 1 {
+		t.Errorf("result-error line appeared %d times, want 1:\n%s", count, data)
+	}
+	if !strings.Contains(string(data), "original acpx stderr") {
+		t.Errorf("acpx's own stderr got clobbered: %q", data)
+	}
+}
+
+// TestAppendResultErrorLineNoopOnEmptyMessage: without a JSON-RPC error
+// in output.json there is nothing to surface, so the helper must leave the
+// stderr file untouched — appending a bare "[acpx] session ...·" would
+// misdirect an operator by looking like a real error line.
+func TestAppendResultErrorLineNoopOnEmptyMessage(t *testing.T) {
+	dir := t.TempDir()
+	stderrPath := filepath.Join(dir, "stderr")
+	if err := os.WriteFile(stderrPath, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendResultErrorLine(stderrPath, "sess", Result{}); err != nil {
+		t.Fatalf("appendResultErrorLine: %v", err)
+	}
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "original\n" {
+		t.Errorf("stderr modified on empty message: %q", data)
+	}
+}
+
+// TestRunSurfacesResultErrorToStderr is the acceptance criterion for #936.
+// A stub acpx that mimics a rate-limit failure (writes a JSON-RPC error with
+// data.errorKind="rate_limit" and a message carrying a reset time, then
+// exits non-zero) must produce a stderr file whose last line carries the
+// errorKind and the message so `tail -1 stderr` surfaces the class and the
+// resume time at a glance.
+func TestRunSurfacesResultErrorToStderr(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(dir, "fakeacpx")
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then exit 0; fi
+done
+printf '[acpx] session agentloop-r-issue-1 (u) · /cwd · agent needs reconnect\n' >&2
+printf '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Internal error: You'"'"'ve hit your session limit · resets 9:50pm (UTC)","data":{"errorKind":"rate_limit"}}}\n'
+exit 1
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrPath := filepath.Join(runDir, StderrFile)
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-r-issue-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: stderrPath,
+	}
+	if runErr := Run(context.Background(), spec); runErr == nil {
+		t.Fatal("Run returned nil, want an error from the stub's exit 1")
+	}
+
+	stderrBytes, readErr := os.ReadFile(stderrPath)
+	if readErr != nil {
+		t.Fatalf("read stderr: %v", readErr)
+	}
+	stderr := string(stderrBytes)
+	if !strings.Contains(stderr, "rate_limit") {
+		t.Errorf("stderr missing errorKind:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "You've hit your session limit") {
+		t.Errorf("stderr missing error message:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "resets 9:50pm (UTC)") {
+		t.Errorf("stderr missing reset-time tail:\n%s", stderr)
+	}
+	// `tail -1 stderr` should land on the surfaced error line, not on
+	// acpx's cosmetic "agent needs reconnect" banner (#936).
+	trimmed := strings.TrimRight(stderr, "\n")
+	lastLine := trimmed
+	if i := strings.LastIndex(trimmed, "\n"); i >= 0 {
+		lastLine = trimmed[i+1:]
+	}
+	if !strings.Contains(lastLine, "rate_limit") || !strings.Contains(lastLine, "resets 9:50pm (UTC)") {
+		t.Errorf("last line does not carry the error summary; got %q, full stderr:\n%s", lastLine, stderr)
+	}
+	if strings.HasSuffix(lastLine, "agent needs reconnect") {
+		t.Errorf("last line is still just the acpx banner: %q", lastLine)
+	}
+}
