@@ -43,6 +43,12 @@ export function statusOf(iv: IssueStatusInput): IssueStatus {
       return { label: "waiting for human", cls: "green" };
     case "agent":
       return { label: "waiting for agent", cls: "grey" };
+    // "nolabel" is an open issue that carries no loop/* label (issue #949).
+    // The loop won't touch it until a human classifies it, so the pre-fix
+    // "waiting for agent" chip was misleading. Grey matches the neutral
+    // "won't process" tone the issue-body Current-state note uses.
+    case "nolabel":
+      return { label: "no loop/* label", cls: "grey" };
   }
   return { label: "idle", cls: "grey" };
 }

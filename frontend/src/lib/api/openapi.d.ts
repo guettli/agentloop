@@ -1509,10 +1509,12 @@ export interface components {
              *     Computed server-side (see `internal/webui.ClassifyWait`) so the
              *     chip on a loop-view row and the filter chip that selects it stay
              *     consistent. Added by issue #541. `closed` is a terminal bucket
-             *     for issues the forge reports as closed (issue #763).
+             *     for issues the forge reports as closed (issue #763). `nolabel`
+             *     is an open issue that carries no `loop/*` label, so agentloop
+             *     will not process it until a human classifies it (issue #949).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed";
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel";
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the
@@ -2177,10 +2179,12 @@ export interface components {
              * @description Same `IssueView.waitState` bucket as the loop-view row, so the
              *     badge on the strip and the badge on the loop view stay in
              *     lockstep. `closed` is a terminal bucket for issues the forge
-             *     reports as closed (issue #763).
+             *     reports as closed (issue #763). `nolabel` is an open issue with
+             *     no `loop/*` label, so agentloop will not process it until a
+             *     human classifies it (issue #949).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed";
+            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel";
             /**
              * @description True when the row was first written by the webhook layer
              *     before any tick adopted the issue. Same field as
@@ -2934,7 +2938,7 @@ export interface operations {
                  *     Closed issues are excluded by default (issue #895) — pass
                  *     `wait=closed` (optionally alongside other buckets) to see them.
                  */
-                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed")[];
+                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel")[];
                 /**
                  * @description Require every named label to be present on the issue (AND-match).
                  *     Repeat the parameter to require several labels. Labels rely on
