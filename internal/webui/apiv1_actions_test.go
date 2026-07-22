@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/webui/apiv1"
@@ -488,6 +489,147 @@ func TestFailedActionDoesNotWriteMirror(t *testing.T) {
 		t.Errorf("mirror apply hits = %d, want 0 when SetLabels failed", got)
 	}
 }
+
+// TestReopenIssueHappyPath pins the button flow from the SPA: with the mirror
+// reporting the issue as closed, a POST to .../reopen forwards to
+// Tracker.ReopenIssue and writes the "open" state through to the mirror so
+// the SPA's post-action reload observes it (issue #960).
+func TestReopenIssueHappyPath(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	installClosedMirror(s, 7)
+	installIssueStateMirror(s)
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/reopen", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.reopens) != 1 || ff.reopens[0] != 7 {
+		t.Fatalf("ReopenIssue calls = %v, want [7]", ff.reopens)
+	}
+	if got, want := issueStateFor(s), "open"; got != want {
+		t.Errorf("mirror issue state = %q, want %q", got, want)
+	}
+}
+
+// TestReopenIssueNoForgeConnected — same trust boundary as every other action.
+func TestReopenIssueNoForgeConnected(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/reopen", "")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "forge-not-connected" {
+		t.Errorf("code = %v, want forge-not-connected", e.Code)
+	}
+}
+
+// TestReopenIssueForgeError — the forge rejects the reopen, which surfaces as
+// 502 like every other action, with no write-through to the mirror.
+func TestReopenIssueForgeError(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	installClosedMirror(s, 7)
+	installIssueStateMirror(s)
+	ff.reopenErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/reopen", "")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502 — body=%s", w.Code, w.Body.String())
+	}
+	if got := issueStateFor(s); got != "" {
+		t.Errorf("mirror issue state = %q, want unset on failure", got)
+	}
+}
+
+// TestClosedIssueRejectsMutatingActions pins the guard for issue #960: when
+// the mirror reports the issue as closed, every mutating action (transition,
+// urgent toggle, automerge toggle, abandon, merge-pr) returns 409 with code
+// `issue-closed` and does not reach the forge — the SPA hides them and offers
+// Reopen instead.
+func TestClosedIssueRejectsMutatingActions(t *testing.T) {
+	seedCodePR := func(t *testing.T, s *Server) {
+		t.Helper()
+		metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "7"+MetaSuffix)
+		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name, method, path, body string
+	}{
+		{"transition", http.MethodPost, "/api/v1/loops/demo/issues/7/transition", `{"to":"code"}`},
+		{"markUrgent", http.MethodPost, "/api/v1/loops/demo/issues/7/urgent", ""},
+		{"clearUrgent", http.MethodDelete, "/api/v1/loops/demo/issues/7/urgent", ""},
+		{"markAutomerge", http.MethodPost, "/api/v1/loops/demo/issues/7/automerge", ""},
+		{"clearAutomerge", http.MethodDelete, "/api/v1/loops/demo/issues/7/automerge", ""},
+		{"abandon", http.MethodPost, "/api/v1/loops/demo/issues/7/abandon", ""},
+		{"mergePR", http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, ff, _ := newActionTestServer(t)
+			connectForge(t, s, "alice", "alice")
+			installClosedMirror(s, 7)
+			ff.issue = issueWithLabels(7, "loop/plan-done")
+			// merge-pr also needs an on-disk meta dir so its own 404
+			// path does not fire before the guard.
+			seedCodePR(t, s)
+
+			w := authedAPI(t, s, c.method, c.path, c.body)
+			if w.Code != http.StatusConflict {
+				t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+			}
+			var e apiv1.Error
+			decode(t, w, &e)
+			if e.Code == nil || *e.Code != "issue-closed" {
+				t.Errorf("code = %v, want issue-closed", e.Code)
+			}
+			if len(ff.setLabels) != 0 {
+				t.Errorf("SetLabels called %d times on a closed issue, want 0", len(ff.setLabels))
+			}
+			if len(ff.merges) != 0 {
+				t.Errorf("MergePR called %d times on a closed issue, want 0", len(ff.merges))
+			}
+		})
+	}
+}
+
+// installClosedMirror wires an IssueMirror that reports every issue as
+// closed. Used by the closed-issue guard tests to flip the guard on without
+// needing to spin up a real forgemirror.
+func installClosedMirror(s *Server, _ int) {
+	s.cfg.Data.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return nil, "", "", "closed", true
+	}
+}
+
+// installIssueStateMirror wires MirrorApplyIssueState to a shared per-server
+// slot so a test can assert that a Reopen wrote the "open" state through to
+// the mirror. Symmetric with mirrorApplyLog for MirrorApplyLabels.
+func installIssueStateMirror(s *Server) {
+	issueStateMu.Lock()
+	defer issueStateMu.Unlock()
+	issueStateByServer[s] = ""
+	s.cfg.MirrorApplyIssueState = func(_ string, _ int, state string) {
+		issueStateMu.Lock()
+		defer issueStateMu.Unlock()
+		issueStateByServer[s] = state
+	}
+}
+
+func issueStateFor(s *Server) string {
+	issueStateMu.Lock()
+	defer issueStateMu.Unlock()
+	return issueStateByServer[s]
+}
+
+var (
+	issueStateMu       sync.Mutex
+	issueStateByServer = map[*Server]string{}
+)
 
 // sameSet reports whether a and b contain the same elements regardless of order.
 func sameSet(a, b []string) bool {

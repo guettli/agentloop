@@ -84,6 +84,14 @@ type Config struct {
 	// leaving the mirror to catch up on its usual cadence. Must not block.
 	MirrorApplyLabels func(loopName string, number int, labels []string)
 
+	// MirrorApplyIssueState, if set, is invoked after a Web UI action changes
+	// the issue's forge state (open/closed) — currently only ReopenIssue
+	// (issue #960). Same purpose as MirrorApplyLabels: keep the mirror in
+	// step with the write so the SPA's post-action reload observes the
+	// change without waiting for the periodic resync. nil skips the
+	// write-through. Must not block.
+	MirrorApplyIssueState func(loopName string, number int, state string)
+
 	// OnIssueOpened, if set, is invoked when a verified webhook reports a
 	// freshly-created issue (issues/opened on GitHub/Gitea, issue/open on
 	// GitLab). The daemon records the issue number so the next tick's

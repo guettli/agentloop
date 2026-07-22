@@ -399,6 +399,24 @@ func (r *mirrorRegistry) applyIssueLabels(loop string, number int, labels []stri
 	}
 }
 
+// applyIssueState is applyIssueLabels' sibling for issue-state changes
+// (open/closed). Wired as webui.Config.MirrorApplyIssueState so a Web UI
+// Reopen (issue #960) updates the mirror synchronously — the SPA's
+// post-action reload then observes the new state and drops the Reopen-only
+// Actions panel back to the full set.
+func (r *mirrorRegistry) applyIssueState(loop string, number int, state string) {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return
+	}
+	if err := m.SetIssueState(number, state); err != nil {
+		slog.ErrorContext(r.ctx, "mirror apply issue state failed", "component", "daemon", "loop", loop, "issue", number, "err", err)
+	}
+	if err := m.MarkDirty(forgemirror.IssueKey(number)); err != nil {
+		slog.ErrorContext(r.ctx, "mirror mark dirty after apply issue state failed", "component", "daemon", "loop", loop, "issue", number, "err", err)
+	}
+}
+
 // prForIssue returns the mirrored PR row for a given PR number, for the Web
 // UI's PR-diff read path (webui.Data.PRLookup, issue #679). ok is false when
 // the loop has no open mirror yet or the PR is not mirrored. It never issues
