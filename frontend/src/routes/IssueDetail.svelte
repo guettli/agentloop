@@ -264,13 +264,20 @@
     flash("Comment posted");
   });
 
-  // Posts the assembled per-question answers as a single forge comment. The
-  // planning agent re-reads comments on the next tick, so no separate handoff
-  // is needed. Returns a Promise so QuestionsForm can `await` it before
-  // clearing its inputs. `answered` is the subset of questions the user
-  // actually filled in — those get added to the persistent answered set so
-  // they stay hidden even if the next plan revision still lists them.
-  async function doAnswers(text: string, answered: string[]): Promise<void> {
+  // Posts the assembled per-question answers as a single forge comment and
+  // then transitions the loop to the follow-up state the user picked from the
+  // QuestionsForm buttons (issue #959) — one click covers both "here are the
+  // answers" and "and now do X with them", saving a wait for the plan agent's
+  // next tick. `answered` is the subset of questions the user actually filled
+  // in and gets added to the persistent answered set so they stay hidden even
+  // if the next plan revision still lists them (issue #922). `text` is empty
+  // when the user pressed "Code" / "Code + automerge" without typing any
+  // answers — the comment step is skipped in that case.
+  async function doAnswers(
+    text: string,
+    answered: string[],
+    action: "plan" | "code" | "code+automerge",
+  ): Promise<void> {
     if (!forgeConnected()) {
       window.dispatchEvent(new Event("open-forge-connect"));
       throw new Error("forge not connected");
@@ -278,12 +285,27 @@
     busy = true;
     error = null;
     try {
-      await api.comment(loop, number, text);
-      const set = loadAnswered();
-      for (const q of answered) set.add(normaliseQuestion(q));
-      saveAnswered(set);
-      answeredSetVersion++;
-      flash("Answers posted");
+      if (text) {
+        await api.comment(loop, number, text);
+        const set = loadAnswered();
+        for (const q of answered) set.add(normaliseQuestion(q));
+        saveAnswered(set);
+        answeredSetVersion++;
+      }
+      if (action === "plan") {
+        await api.transition(loop, number, "plan");
+        flash("Re-planning");
+      } else if (action === "code") {
+        await api.transition(loop, number, "code");
+        flash("Moved to code");
+      } else {
+        // "code+automerge" — transition first so the automerge label resolves
+        // against the code prompt (mirrors doCodeWithAutomerge above).
+        await api.transition(loop, number, "code");
+        await api.markAutomerge(loop, number);
+        flash("Moved to code with auto-merge enabled");
+      }
+      await load();
     } catch (e) {
       if (e instanceof ApiError && e.code === "forge-not-connected") {
         window.dispatchEvent(new Event("open-forge-connect"));
