@@ -266,6 +266,12 @@ type Tracker interface {
 	// omit, and which Forgejo/Gitea do not reliably honour).
 	CloseIssue(ctx context.Context, number int) error
 
+	// ReopenIssue reopens a closed issue. The Web UI action panel offers it
+	// as the single meaningful action on a closed issue (issue #960); the
+	// loop skips closed issues so this is the only path to bring one back
+	// into a prompt's input set from the UI.
+	ReopenIssue(ctx context.Context, number int) error
+
 	// ClosePR closes the pull request without merging. The plan flow
 	// uses it to retire a stale do-not-merge plan PR once its issue has
 	// closed or moved past planning.
@@ -1118,6 +1124,10 @@ func (c *Client) MergePR(ctx context.Context, number int, method string) error {
 
 func (c *Client) CloseIssue(ctx context.Context, number int) error {
 	return c.forge.Issues().Close(ctx, c.owner, c.repo, number)
+}
+
+func (c *Client) ReopenIssue(ctx context.Context, number int) error {
+	return c.forge.Issues().Reopen(ctx, c.owner, c.repo, number)
 }
 
 func (c *Client) ClosePR(ctx context.Context, number int) error {

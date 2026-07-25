@@ -26,7 +26,12 @@
   let labels = $derived(detail?.issue.labels ?? []);
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
-  let canStartCoding = $derived(loopLabel === "loop/plan-done" && prompts.includes("code"));
+  // Whether the forge reports this issue as closed (issue #960). The loop
+  // skips closed issues, so the Move-to-state / Mark urgent / Abandon
+  // buttons are no-ops until it reopens — the Actions card collapses to a
+  // single Reopen button, and the "Code is done" hand-off card is hidden.
+  let closed = $derived(!!detail?.issue.closed);
+  let canStartCoding = $derived(!closed && loopLabel === "loop/plan-done" && prompts.includes("code"));
   // Code is done and no auto-merge marker: guide the reviewer through the
   // three ways this can end (opt in to auto-merge, request changes via a
   // comment, or just open the PR to review it). The card disappears as soon
@@ -35,7 +40,8 @@
   // (loop's issue-close hasn't run yet, or the forge did not auto-close)
   // does not read as "waiting for a human decision" (issue #934).
   let canEnableAutomerge = $derived(
-    loopLabel === "loop/code-done" &&
+    !closed &&
+      loopLabel === "loop/code-done" &&
       !labels.includes("automerge") &&
       detail?.issue.codePRState !== "merged",
   );
@@ -232,6 +238,14 @@
     flash("Loop state removed");
     await load();
   });
+  // Reopen a closed issue on the forge (issue #960). The Actions card
+  // collapses to this single button while `closed` is true; a successful
+  // reopen reloads the issue and the card re-expands to the full set.
+  const doReopen = guarded(async () => {
+    await api.reopen(loop, number);
+    flash("Issue reopened");
+    await load();
+  });
   const doEnableAutomerge = guarded(async () => {
     await api.markAutomerge(loop, number);
     flash("Auto-merge enabled — agentloop will merge when CI is green");
@@ -394,40 +408,54 @@
 
   <div class="card">
     <h3>Actions</h3>
-    {#if canStartCoding}
-      <!-- Contextual primary actions when the plan is done: pick between
-           starting the coding agent, or starting it with auto-merge already
-           opted in so agentloop merges the PR once CI is green (issue #931). -->
+    {#if closed}
+      <!-- Closed on the forge (issue #960): the loop skips closed issues, so
+           Move-to-state / Mark urgent / Abandon are no-ops. The only
+           meaningful action is Reopen. -->
+      <p class="muted" style="margin:0 0 0.6rem">
+        This issue is closed on the forge. Reopen it to let the loop act on it again.
+      </p>
       <div class="actions">
-        <button class="primary" onclick={doTransition("code")} disabled={busy || running}>
-          code
+        <button class="primary" onclick={doReopen} disabled={busy}>
+          Reopen issue
         </button>
-        <button class="primary" onclick={doCodeWithAutomerge} disabled={busy || running}>
-          code + automerge
+      </div>
+    {:else}
+      {#if canStartCoding}
+        <!-- Contextual primary actions when the plan is done: pick between
+             starting the coding agent, or starting it with auto-merge already
+             opted in so agentloop merges the PR once CI is green (issue #931). -->
+        <div class="actions">
+          <button class="primary" onclick={doTransition("code")} disabled={busy || running}>
+            code
+          </button>
+          <button class="primary" onclick={doCodeWithAutomerge} disabled={busy || running}>
+            code + automerge
+          </button>
+          <button onclick={focusComment} disabled={busy}>Request changes</button>
+        </div>
+      {/if}
+      <div class="muted" style="margin:0.4rem 0">Move to state:</div>
+      <div class="actions">
+        {#each prompts as p (p)}
+          {@const active = loopLabel === `loop/${p}`}
+          <button onclick={doTransition(p)} disabled={busy || running || active} title={active ? "current state" : ""}>
+            {p}{active ? " ✓" : ""}
+          </button>
+        {/each}
+        {#if prompts.length === 0}<span class="muted">no prompts configured</span>{/if}
+      </div>
+      <div class="actions">
+        {#if isUrgent}
+          <button onclick={doClearUrgent} disabled={busy}>Clear urgent</button>
+        {:else}
+          <button onclick={doUrgent} disabled={busy}>Mark urgent</button>
+        {/if}
+        <button onclick={doAbandon} disabled={busy || running || !loopLabel} title={loopLabel ? "" : "no loop state to strip"}>
+          Abandon (strip loop state)
         </button>
-        <button onclick={focusComment} disabled={busy}>Request changes</button>
       </div>
     {/if}
-    <div class="muted" style="margin:0.4rem 0">Move to state:</div>
-    <div class="actions">
-      {#each prompts as p (p)}
-        {@const active = loopLabel === `loop/${p}`}
-        <button onclick={doTransition(p)} disabled={busy || running || active} title={active ? "current state" : ""}>
-          {p}{active ? " ✓" : ""}
-        </button>
-      {/each}
-      {#if prompts.length === 0}<span class="muted">no prompts configured</span>{/if}
-    </div>
-    <div class="actions">
-      {#if isUrgent}
-        <button onclick={doClearUrgent} disabled={busy}>Clear urgent</button>
-      {:else}
-        <button onclick={doUrgent} disabled={busy}>Mark urgent</button>
-      {/if}
-      <button onclick={doAbandon} disabled={busy || running || !loopLabel} title={loopLabel ? "" : "no loop state to strip"}>
-        Abandon (strip loop state)
-      </button>
-    </div>
   </div>
 
   {#if showQuestions}

@@ -249,6 +249,8 @@ export const api = {
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
   abandon: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
+  reopen: (loop: string, n: number) =>
+    request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/reopen`),
   mergePR: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/merge-pr`),
 

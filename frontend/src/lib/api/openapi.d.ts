@@ -748,6 +748,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reopen a closed issue on the forge.
+         * @description Reopens the issue on the forge so the loop can act on it again.
+         *     When the issue is already open the endpoint no-ops with 204. Used by
+         *     the SPA to offer the single meaningful action on a closed issue —
+         *     the loop skips closed issues, so Move-to-state / Mark urgent /
+         *     Abandon are hidden and replaced by Reopen (issue #960).
+         */
+        post: operations["reopenIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/merge-pr": {
         parameters: {
             query?: never;
@@ -1403,6 +1427,15 @@ export interface components {
             /** Format: int32 */
             number: number;
             prompt: string;
+            /**
+             * @description True when the forge mirror reports the issue as closed. False when
+             *     no mirror is wired or the issue is not mirrored yet, so a missing
+             *     signal defaults to "open" (issue #960). The SPA reads it to hide
+             *     the mutating action buttons (Move-to-state, Mark urgent, Abandon,
+             *     Merge PR, Enable auto-merge) and offer Reopen instead — the loop
+             *     skips closed issues so those actions would be no-ops.
+             */
+            closed: boolean;
             /**
              * @description The issue's title as mirrored from the forge. Empty when no
              *     forge mirror is available (e.g. `agentloop serve`, or a fresh
@@ -2843,6 +2876,22 @@ export interface components {
             };
         };
         /**
+         * @description Either the caller has not connected a forge identity
+         *     (`code: forge-not-connected`), or the issue is closed on the forge
+         *     so the mutation would be a no-op (`code: issue-closed`, issue #960).
+         *     The SPA opens the connect-token panel on `forge-not-connected`; on
+         *     `issue-closed` it reloads and swaps the Actions card for the Reopen
+         *     button, since a closed issue only exposes Reopen.
+         */
+        MutationConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
          * @description The daemon was not started with a `--config-db`, so the repo-config
          *     surface has no backing store to read or write. The body carries
          *     `code: config-db-not-configured`; the SPA hides the edit forms.
@@ -3685,7 +3734,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     markIssueUrgent: {
@@ -3712,7 +3761,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     clearIssueUrgent: {
@@ -3739,7 +3788,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     markIssueAutomerge: {
@@ -3775,7 +3824,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     clearIssueAutomerge: {
@@ -3811,7 +3860,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     commentOnIssue: {
@@ -3970,6 +4019,33 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["MutationConflict"];
+        };
+    };
+    reopenIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Issue reopened (no-op if already open). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             409: components["responses"]["ForgeNotConnected"];
         };
     };
@@ -4006,7 +4082,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["ForgeNotConnected"];
+            409: components["responses"]["MutationConflict"];
         };
     };
     listRepos: {
