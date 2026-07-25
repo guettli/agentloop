@@ -44,3 +44,29 @@ env var; an optional per-repo `webhook_secret` in the config DB
 overrides it for a single repo. On providers without auto-install, run
 `agentloop webhook info <repo> --base-url https://your.host` to print
 the URL, secret and events to register in the forge UI.
+
+## Reverse proxies and live updates
+
+The Web UI pushes live state through a Server-Sent Events stream
+(`GET /api/v1/events`). Reverse proxies that buffer, compress or split
+`text/event-stream` responses leave the SPA silently stale — a state
+change on the backend never reaches the browser until the tab is
+reloaded (issue #907). Configure the fronting proxy to pass the stream
+through unmodified:
+
+- **nginx**: the daemon already emits `X-Accel-Buffering: no`, which
+  disables nginx proxy buffering on a per-response basis. Confirm no
+  `gzip on` on the SSE route (nginx will not compress this content type
+  by default, so leaving the global `gzip` off is enough).
+- **Cloudflare**: the daemon sets `Cache-Control: no-transform` so
+  Cloudflare skips its response rewriting; leave "Auto Minify" and
+  "Rocket Loader" off for the origin hosting the UI.
+- **Traefik / Caddy / Envoy**: do **not** attach a `compress` /
+  `encode gzip` / gzip filter middleware to the `/api/v1/events`
+  route. Streaming compression buffers the response body until the
+  client disconnects, which is precisely what breaks SSE.
+
+The SPA also falls back to a 15-second REST refresh whenever the SSE
+stream is not live, and shows an amber "Live updates reconnecting…"
+banner so a misbehaving proxy is diagnosable at a glance rather than
+manifesting as a mysteriously frozen page.
