@@ -14,10 +14,16 @@
   }: {
     questions: string[];
     disabled?: boolean;
-    // Receives the assembled comment plus the subset of `questions` the user
-    // actually filled in, so the caller can remember them and hide those
-    // specific entries on the next re-plan (issue #922).
-    onSubmit: (comment: string, answered: string[]) => Promise<void>;
+    // Receives the assembled comment, the subset of `questions` the user
+    // actually filled in (so the caller can remember them and hide those
+    // entries on the next re-plan — issue #922), and the follow-up `action`
+    // the user picked so the caller can transition the loop label in the
+    // same click (issue #959).
+    onSubmit: (
+      comment: string,
+      answered: string[],
+      action: "plan" | "code" | "code+automerge",
+    ) => Promise<void>;
   } = $props();
 
   let answers = $state<string[]>([]);
@@ -59,10 +65,9 @@
     return { text: parts.join("\n\n"), answered };
   }
 
-  async function submit() {
+  async function submit(action: "plan" | "code" | "code+automerge") {
     const { text, answered } = buildComment();
-    if (!text) return;
-    await onSubmit(text, answered);
+    await onSubmit(text, answered, action);
     answers = questions.map(() => "");
   }
 </script>
@@ -80,8 +85,29 @@
     </div>
   {/each}
   <div class="actions">
-    <button class="primary" onclick={submit} disabled={disabled || !anyAnswered}>
-      Post answers
+    <button
+      class="primary"
+      onclick={() => submit("plan")}
+      disabled={disabled || !anyAnswered}
+      title="Post answers and re-run the planning agent."
+    >
+      Plan again
+    </button>
+    <button
+      class="primary"
+      onclick={() => submit("code")}
+      {disabled}
+      title="Post answers (if any) and hand off to the coding agent."
+    >
+      Code
+    </button>
+    <button
+      class="primary"
+      onclick={() => submit("code+automerge")}
+      {disabled}
+      title="Post answers (if any), hand off to the coding agent, and merge the PR automatically once CI is green."
+    >
+      Code + automerge
     </button>
   </div>
 </div>
