@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type IssueView, type LoopView } from "../lib/api/client";
-  import { on } from "../lib/sse";
+  import { on, onSSEStatus, type SSEStatus } from "../lib/sse";
   import { links, navigate } from "../lib/router";
   import {
     rateLimitState,
@@ -198,8 +198,39 @@
 
   onMount(() => {
     const off = on("issue", () => refreshHead());
+    // Fallback poll (issue #907): if the SSE stream drops out (e.g. a
+    // reverse proxy buffering text/event-stream), refresh the list on a
+    // 15s interval so the page never sits stale. The interval is torn
+    // down the moment SSE recovers.
+    const FALLBACK_GRACE_MS = 10_000;
+    const FALLBACK_INTERVAL_MS = 15_000;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+    };
+    const offStatus = onSSEStatus((s: SSEStatus) => {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      if (s === "live") {
+        stopPolling();
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        if (pollTimer) return;
+        pollTimer = setInterval(() => refreshHead(), FALLBACK_INTERVAL_MS);
+      }, FALLBACK_GRACE_MS);
+    });
     return () => {
       off();
+      offStatus();
+      if (graceTimer) clearTimeout(graceTimer);
+      stopPolling();
       if (reloadTimer) window.clearTimeout(reloadTimer);
     };
   });
