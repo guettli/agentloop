@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -350,6 +352,63 @@ func TestPollerDashboardCarriesRecentIssues(t *testing.T) {
 			return
 		case <-deadline:
 			t.Fatal("did not receive a dashboard event with recentIssues after seeding a fresh run")
+		}
+	}
+}
+
+// TestPollerEmitsIssueEventOnTimelineChange proves the fingerprint added
+// for issue #907 flips when only the on-disk timeline cache changes — the
+// SPA's Issue detail page must refresh when a new timeline segment lands
+// even though the IssueView bytes carry nothing timeline-related.
+func TestPollerEmitsIssueEventOnTimelineChange(t *testing.T) {
+	s, _ := newTestServer(t)
+	sub := s.broker.Subscribe()
+	defer s.broker.Unsubscribe(sub)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	p := &Poller{Data: s.cfg.Data, Broker: s.broker, Now: func() time.Time { return now }}
+
+	// Seed one issue and settle the fingerprint so a subsequent tick only
+	// fires on genuinely-new state.
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 42, "plan", now)
+	p.tick()
+	drainSubscriber(sub)
+	// Second tick without any change on disk must not emit — the fingerprint
+	// stays stable across a no-op tick even with the broadened inputs.
+	p.tick()
+	select {
+	case ev := <-sub.C:
+		t.Fatalf("unexpected event on no-op tick: %s %s", ev.Name, ev.Data)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Write a timeline.json for the issue — the IssueView bytes stay
+	// identical but the detail view now has content the SPA needs to
+	// re-fetch (issue #907).
+	metaDir := filepath.Join(s.cfg.Data.DataDir, "demo", "issues", "42.meta")
+	timeline := []byte(`{"version":1,"segments":[{"from":"2026-06-01T12:00:00Z","to":"2026-06-01T12:05:00Z","durationSeconds":300,"reason":"waiting-for-agent","fromEvent":{"kind":"label","at":"2026-06-01T12:00:00Z","label":"loop/plan","runName":"","success":false},"toEvent":{"kind":"run-start","at":"2026-06-01T12:05:00Z","label":"","runName":"run-0","success":false}}]}`)
+	if err := os.WriteFile(filepath.Join(metaDir, "timeline.json"), timeline, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.tick()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Name != EventIssue {
+				continue
+			}
+			var iv apiv1.IssueView
+			if err := json.Unmarshal(ev.Data, &iv); err != nil {
+				t.Fatalf("decode issue event: %v", err)
+			}
+			if iv.Number != 42 {
+				t.Fatalf("issue event mismatch: %+v", iv)
+			}
+			return
+		case <-deadline:
+			t.Fatal("did not receive an issue event after writing timeline.json")
 		}
 	}
 }

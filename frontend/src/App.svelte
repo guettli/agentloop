@@ -13,6 +13,7 @@
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import ClaudeAuthBanner from "./lib/ClaudeAuthBanner.svelte";
   import AgentQuotaBanner from "./lib/AgentQuotaBanner.svelte";
+  import SSEStatus from "./lib/SSEStatus.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
   import Reconnect from "./routes/Reconnect.svelte";
@@ -86,6 +87,7 @@
 
 <svelte:window onclick={onWindowClick} />
 
+<SSEStatus />
 <RateLimitBanner />
 <ClaudeAuthBanner />
 <AgentQuotaBanner />

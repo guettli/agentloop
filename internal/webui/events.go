@@ -3,11 +3,17 @@ package webui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -380,6 +386,62 @@ func (p *Poller) tickLock() {
 	p.Broker.publishRaw(EventLock, b)
 }
 
+// issueFingerprint returns a stable digest that flips whenever any input
+// the IssueDetail page renders would produce a different view.
+//
+// The IssueView bytes (`view`) already cover labels, lock, PR state and the
+// LATEST run's start / result — but the detail page also shows the timeline
+// strip and the runs table, and both can change without the IssueView bytes
+// moving: a new timeline segment is written after every prompt tick, and an
+// older run's Result lands after the run completes. Without this, the SPA
+// stays stale until a label edit nudges the IssueView JSON (issue #907).
+//
+// Folded in:
+//   - `view`: the marshalled IssueView (the wire payload).
+//   - `timeline.json` contents when present.
+//   - the run directory listing so a new run row (or an older run's Result
+//     landing under its existing dir) flips the fingerprint.
+func issueFingerprint(view []byte, metaDir string) []byte {
+	h := sha256.New()
+	h.Write(view)
+	if data, err := os.ReadFile(filepath.Join(metaDir, "timeline.json")); err == nil {
+		h.Write([]byte{0})
+		h.Write(data)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		// Read error other than "no cache written yet" is folded in as a
+		// distinct sentinel so a transient IO failure does not silently
+		// collapse into the "no timeline" branch.
+		h.Write([]byte("timeline-err\x00"))
+	}
+	entries, err := os.ReadDir(metaDir)
+	if err == nil {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "run-") {
+				continue
+			}
+			names = append(names, e.Name())
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			h.Write([]byte{0})
+			h.Write([]byte(name))
+			// Fold in each run's output.json mtime so a Result landing
+			// against an older run (rare but possible) still flips the
+			// fingerprint. Mtime, not content, keeps this cheap while
+			// the agent's streaming writes bump it once per output line
+			// — which is exactly the cadence we want to react to.
+			info, err := os.Stat(filepath.Join(metaDir, name, "output.json"))
+			if err != nil {
+				continue
+			}
+			h.Write([]byte{0})
+			h.Write([]byte(strconv.FormatInt(info.ModTime().UnixNano(), 10)))
+		}
+	}
+	return h.Sum(nil)
+}
+
 // tickIssuesAndRuns walks every loop's issues and emits "issue" / "run"
 // events for any whose JSON shape changed. The run event tracks only the
 // latest run of each issue (which is what the SPA's accordion shows on first
@@ -402,8 +464,11 @@ func (p *Poller) tickIssuesAndRuns(now time.Time) {
 			if err != nil {
 				continue
 			}
-			if !bytes.Equal(b, p.lastIssues[key]) {
-				p.lastIssues[key] = b
+			metaDir := filepath.Join(p.Data.DataDir, lv.Name, "issues",
+				strconv.Itoa(iv.Number)+MetaSuffix)
+			fp := issueFingerprint(b, metaDir)
+			if !bytes.Equal(fp, p.lastIssues[key]) {
+				p.lastIssues[key] = fp
 				p.Broker.publishRaw(EventIssue, b)
 			}
 			if !iv.HasLatestRun || iv.LatestRun == "" {

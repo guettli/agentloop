@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, ApiError, type IssueDetail, type LoopView } from "../lib/api/client";
-  import { on, type FeedbackReceived } from "../lib/sse";
+  import { on, onSSEStatus, type FeedbackReceived, type SSEStatus } from "../lib/sse";
   import { links } from "../lib/router";
   import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
@@ -144,9 +144,40 @@
       const f = data as FeedbackReceived;
       if (f && f.loop === loop && f.number === number) flash("Picked up — agent is on it");
     });
+    // Fallback poll (issue #907): if the SSE stream is not live for more
+    // than the grace period, refetch on a 15s interval so a hostile
+    // reverse proxy that buffers text/event-stream cannot leave the page
+    // silently stale. The interval is torn down the moment SSE recovers.
+    const FALLBACK_GRACE_MS = 10_000;
+    const FALLBACK_INTERVAL_MS = 15_000;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+    };
+    const offStatus = onSSEStatus((s: SSEStatus) => {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
+      if (s === "live") {
+        stopPolling();
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        if (pollTimer) return;
+        pollTimer = setInterval(() => load(), FALLBACK_INTERVAL_MS);
+      }, FALLBACK_GRACE_MS);
+    });
     return () => {
       offIssue();
       offFeedback();
+      offStatus();
+      if (graceTimer) clearTimeout(graceTimer);
+      stopPolling();
     };
   });
 
