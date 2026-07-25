@@ -632,6 +632,13 @@ func (f *fakeTracker) CloseIssue(_ context.Context, number int) error {
 	return nil
 }
 
+func (f *fakeTracker) ReopenIssue(_ context.Context, number int) error {
+	if is, ok := f.issues[number]; ok {
+		is.State = "open"
+	}
+	return nil
+}
+
 func (f *fakeTracker) ClosePR(_ context.Context, number int) error {
 	f.closedPRs = append(f.closedPRs, number)
 	if pr, ok := f.prsByNumber[number]; ok {

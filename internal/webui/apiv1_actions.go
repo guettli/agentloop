@@ -23,6 +23,12 @@ import (
 // connect-token panel rather than parsing the human message.
 const codeForgeNotConnected = "forge-not-connected"
 
+// codeIssueClosed is the machine-readable Error.code returned when a mutating
+// action is rejected because the mirror reports the issue as closed on the
+// forge. The SPA reloads the issue and swaps the Actions card for the Reopen
+// button — a closed issue only exposes Reopen (issue #960).
+const codeIssueClosed = "issue-closed"
+
 // ForgeActor is the slice of tracker.Tracker the action endpoints need to drive
 // a forge as a specific user. tracker.Client satisfies it; tests pass a fake so
 // no network is touched.
@@ -31,6 +37,7 @@ type ForgeActor interface {
 	SetLabels(ctx context.Context, number int, labels []string) error
 	CreateComment(ctx context.Context, number int, body string) error
 	MergePR(ctx context.Context, number int, method string) error
+	ReopenIssue(ctx context.Context, number int) error
 }
 
 // ForgeClientFactory builds a ForgeActor bound to repoURL, authenticating with
@@ -135,6 +142,9 @@ func (h *apiHandler) TransitionIssue(w http.ResponseWriter, r *http.Request, loo
 	if !ok {
 		return
 	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
+		return
+	}
 	target := inputLabelForPrompt(fc.repo, to)
 	if target == "" {
 		writeJSONError(w, http.StatusBadRequest,
@@ -169,6 +179,9 @@ func (h *apiHandler) ClearIssueUrgent(w http.ResponseWriter, r *http.Request, lo
 func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber, urgent bool) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
+		return
+	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
 		return
 	}
 	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
@@ -209,6 +222,9 @@ func (h *apiHandler) ClearIssueAutomerge(w http.ResponseWriter, r *http.Request,
 func (h *apiHandler) toggleAutomerge(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber, on bool) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
+		return
+	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
 		return
 	}
 	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
@@ -276,6 +292,9 @@ func (h *apiHandler) MergeIssuePR(w http.ResponseWriter, r *http.Request, loopNa
 	if !ok {
 		return
 	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
+		return
+	}
 	view, err := h.s.cfg.Data.Issue(loopName, int(number), h.s.now())
 	if errors.Is(err, fs.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("issue %d not found in loop %q", number, loopName))
@@ -306,6 +325,9 @@ func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopNa
 	if !ok {
 		return
 	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
+		return
+	}
 	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
 	if !ok {
 		return
@@ -319,6 +341,61 @@ func (h *apiHandler) AbandonIssue(w http.ResponseWriter, r *http.Request, loopNa
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ReopenIssue reopens a closed issue on the forge so the loop can act on it
+// again. The Web UI hides Move-to-state / Mark urgent / Abandon on a closed
+// issue and offers Reopen instead — the loop skips closed issues, so those
+// actions are no-ops until the issue reopens (issue #960).
+func (h *apiHandler) ReopenIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	if err := fc.client.ReopenIssue(r.Context(), int(number)); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "reopen issue on forge: "+err.Error())
+		return
+	}
+	h.applyMirrorIssueState(loopName, int(number), "open")
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkIssueOpen rejects a mutating action when the forge mirror reports the
+// issue as closed, so a stale tab does not fire an action against a closed
+// issue that the loop would then ignore. Writes a 409 issue-closed and returns
+// false; the caller must return without acting. Reads Data.IssueMirror rather
+// than the forge to keep the extra round-trip off the happy path — the mirror
+// is up-to-date within one poll window, and the SPA already re-hides the
+// buttons on reload. When no mirror is wired (fresh pod, `agentloop serve`)
+// the check is skipped so the pre-#960 behaviour is preserved.
+func (h *apiHandler) checkIssueOpen(w http.ResponseWriter, loopName string, number int) bool {
+	mirror := h.s.cfg.Data.IssueMirror
+	if mirror == nil {
+		return true
+	}
+	_, _, _, state, ok := mirror(loopName, number)
+	if !ok {
+		return true
+	}
+	if state == "closed" {
+		writeJSONErrorCode(w, http.StatusConflict,
+			fmt.Sprintf("issue %d in loop %q is closed on the forge; reopen it first", number, loopName),
+			codeIssueClosed)
+		return false
+	}
+	return true
+}
+
+// applyMirrorIssueState write-throughs an issue-state change (open/closed)
+// to the forge mirror so the acting client's next reload observes it without
+// waiting for the periodic resync. Symmetric with applyMirrorLabels for the
+// state field. No-op when no callback is wired.
+func (h *apiHandler) applyMirrorIssueState(loop string, number int, state string) {
+	if h.s.cfg.MirrorApplyIssueState != nil {
+		h.s.cfg.MirrorApplyIssueState(loop, number, state)
+	}
 }
 
 // getIssueOrError fetches the issue from the forge, mapping a not-found to 404.

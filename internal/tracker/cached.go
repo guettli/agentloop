@@ -806,6 +806,15 @@ func (c *CachedClient) CloseIssue(ctx context.Context, number int) error {
 	return nil
 }
 
+func (c *CachedClient) ReopenIssue(ctx context.Context, number int) error {
+	if err := c.under.ReopenIssue(ctx, number); err != nil {
+		return err
+	}
+	_ = c.mirror.SetIssueState(number, "open")
+	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
+	return nil
+}
+
 func (c *CachedClient) ClosePR(ctx context.Context, number int) error {
 	if err := c.under.ClosePR(ctx, number); err != nil {
 		return err

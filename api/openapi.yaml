@@ -1024,7 +1024,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
 
   /api/v1/loops/{loop}/issues/{number}/urgent:
     post:
@@ -1047,7 +1047,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
     delete:
       operationId: clearIssueUrgent
       tags: [actions]
@@ -1068,7 +1068,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
 
   /api/v1/loops/{loop}/issues/{number}/automerge:
     post:
@@ -1103,7 +1103,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
     delete:
       operationId: clearIssueAutomerge
       tags: [actions]
@@ -1130,7 +1130,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
 
   /api/v1/loops/{loop}/issues/{number}/comments:
     post:
@@ -1292,6 +1292,35 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
+          $ref: "#/components/responses/MutationConflict"
+
+  /api/v1/loops/{loop}/issues/{number}/reopen:
+    post:
+      operationId: reopenIssue
+      tags: [actions]
+      summary: Reopen a closed issue on the forge.
+      description: |
+        Reopens the issue on the forge so the loop can act on it again.
+        When the issue is already open the endpoint no-ops with 204. Used by
+        the SPA to offer the single meaningful action on a closed issue —
+        the loop skips closed issues, so Move-to-state / Mark urgent /
+        Abandon are hidden and replaced by Reopen (issue #960).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Issue reopened (no-op if already open).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
   /api/v1/loops/{loop}/issues/{number}/merge-pr:
@@ -1328,7 +1357,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/ForgeNotConnected"
+          $ref: "#/components/responses/MutationConflict"
 
   /api/v1/repos:
     get:
@@ -1930,6 +1959,18 @@ components:
         The caller has not connected a forge identity yet, so the mutation
         cannot be attributed to a forge user. The body carries
         `code: forge-not-connected`; the SPA opens the connect-token panel.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    MutationConflict:
+      description: |
+        Either the caller has not connected a forge identity
+        (`code: forge-not-connected`), or the issue is closed on the forge
+        so the mutation would be a no-op (`code: issue-closed`, issue #960).
+        The SPA opens the connect-token panel on `forge-not-connected`; on
+        `issue-closed` it reloads and swaps the Actions card for the Reopen
+        button, since a closed issue only exposes Reopen.
       content:
         application/json:
           schema:
@@ -2563,12 +2604,22 @@ components:
         - blockedReason
         - blockedDetail
         - waitState
+        - closed
       properties:
         number:
           type: integer
           format: int32
         prompt:
           type: string
+        closed:
+          type: boolean
+          description: |
+            True when the forge mirror reports the issue as closed. False when
+            no mirror is wired or the issue is not mirrored yet, so a missing
+            signal defaults to "open" (issue #960). The SPA reads it to hide
+            the mutating action buttons (Move-to-state, Mark urgent, Abandon,
+            Merge PR, Enable auto-merge) and offer Reopen instead — the loop
+            skips closed issues so those actions would be no-ops.
         title:
           type: string
           description: |

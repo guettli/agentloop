@@ -160,6 +160,7 @@ func (c *countingTracker) CreateIssue(context.Context, string, string, []string)
 }
 func (c *countingTracker) MergePR(context.Context, int, string) error           { return nil }
 func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
+func (c *countingTracker) ReopenIssue(context.Context, int) error               { return nil }
 func (c *countingTracker) ClosePR(context.Context, int) error                   { return nil }
 func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error) { return nil, nil }
 func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error) {
