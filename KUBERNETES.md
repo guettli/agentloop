@@ -727,7 +727,10 @@ that secret (`mirrors.go` `installWebhookOnce` → `tracker.EnsureWebhook`,
 idempotent). If `AGENTLOOP_WEBHOOK_SECRET` is unset the daemon logs
 `webhook auto-install disabled (deliveries will 401)` and every repo falls back
 to the tick alone. Auto-install needs the elevated `*_ADMIN_TOKEN` (issue #313);
-a bot without `admin:repo_hook` fails install and the repo stays tick-only.
+a bot without `admin:repo_hook` fails install and the repo stays tick-only —
+*unless* the hook is already installed (by an earlier run or by hand), in which
+case deliveries keep arriving and the repo is reported as wired on the strength
+of those deliveries, not of the failed install (issue #964).
 
 Full path in the reference deployment:
 
@@ -762,9 +765,17 @@ Do **not** read the config DB `webhook_secret` column to answer this — it is
 empty for healthy repos. Use, in order of reliability:
 
 - `mirrorRegistry.webhookStatusFor(repo)` → `(ok, reason)` — the authoritative
-  in-process wired state; `reason` explains a failure (`auto-install failed: …`,
+  wired state; `reason` explains a failure (`auto-install failed: …`,
   `AGENTLOOP_WEBHOOK_SECRET unset on the daemon`, `no webhook-base-url …`). It is
-  what the UI should surface (issue #713).
+  what the UI should surface (issue #713). A signature-verified delivery seen in
+  the last 7 days reports `(true, "")` regardless of the install outcome: an
+  arriving webhook proves the hook exists and points here, whereas the install
+  attempt is only a proxy for that (issue #964). The last delivery is persisted
+  per repo in `repo-data/<repo>/webhook-delivery.json`, so the proof survives a
+  Pod roll — that matters because a hook installed by an earlier run keeps
+  working while a since-expired `*_ADMIN_TOKEN` fails every re-install.
+- `cat /data/agentloop/<repo>/webhook-delivery.json` — when the last verified
+  delivery arrived, straight from the PV.
 - Daemon logs: one `webhook installed for repo <name>: …` line per repo at
   startup, or the `auto-install disabled` warning.
 - Metric `agentloop_webhook_received_total{loop,event}` on `/metrics` — proves
