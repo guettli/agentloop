@@ -82,6 +82,11 @@ export type ClaudeAuthStatus = {
   // looks unexpired on disk (issue #794).
   authHold: boolean;
   authHoldLoops?: string[];
+  // expiringSoon is true when the token is still valid but within a few days
+  // of its stored expiry. It drives a low-severity heads-up banner so the
+  // operator can reconnect at a convenient time (issue #966).
+  expiringSoon: boolean;
+  daysUntilExpiry?: number;
 };
 
 // AgentQuotaStatus mirrors the hand-written /api/v1/agent-quota response
