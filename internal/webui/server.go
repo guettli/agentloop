@@ -65,6 +65,14 @@ type Config struct {
 	// be a non-blocking "wake the tick loop" channel send).
 	OnWebhook func(loopName string)
 
+	// OnWebhookVerified, if set, is invoked for every delivery whose signature
+	// verifies — before the ping / not-relevant branches, because those prove
+	// the hook is wired just as well as an actionable event does. The daemon
+	// records it as the authoritative "webhook is wired" signal, which beats
+	// the auto-install outcome the status would otherwise be derived from
+	// (issue #964). nil drops the signal. Must not block.
+	OnWebhookVerified func(loopName string)
+
 	// OnIssueActivity, if set, is invoked after a Web UI action mutates an
 	// issue (transition, urgent toggle, comment, abandon) with the loop name and
 	// issue number. The daemon records it as a per-issue wake hint and queues a

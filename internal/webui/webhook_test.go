@@ -512,3 +512,68 @@ func TestWebhookHintNotCalledOnPing(t *testing.T) {
 		t.Errorf("OnWebhookHint calls = %d, want 0 (ping)", got)
 	}
 }
+
+// A verified delivery is the daemon's authoritative "the hook is wired"
+// signal, so OnWebhookVerified must fire for every delivery that passes HMAC
+// verification — including a ping and an event the loop does not act on, which
+// prove wiring just as well as an actionable one. Issue #964.
+func TestWebhookVerifiedCallbackFiresBeforeRelevanceBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		body        string
+		wantStatus  int
+	}{
+		{"ping", "ping", `{"zen":"non sibi sed patriae"}`, http.StatusOK},
+		{"irrelevant", "push", `{"repository":{"full_name":"guettli/agentloop"}}`, http.StatusNoContent},
+		{"relevant", "issues", `{"repository":{"full_name":"guettli/agentloop"}}`, http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := newTestServerForWebhook(t, true)
+			verified := new(atomic.Int32)
+			var gotLoop atomic.Value
+			gotLoop.Store("")
+			s.cfg.OnWebhookVerified = func(name string) {
+				verified.Add(1)
+				gotLoop.Store(name)
+			}
+
+			body := []byte(tc.body)
+			r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+			r.Header.Set("X-GitHub-Event", tc.event)
+			r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if got := verified.Load(); got != 1 {
+				t.Errorf("OnWebhookVerified calls = %d, want 1", got)
+			}
+			if got := gotLoop.Load().(string); got != "demo" {
+				t.Errorf("OnWebhookVerified loop = %q, want \"demo\"", got)
+			}
+		})
+	}
+}
+
+// An unverifiable delivery proves nothing: anyone can POST. Issue #964.
+func TestWebhookVerifiedCallbackSkippedOnBadSignature(t *testing.T) {
+	s, _, _ := newTestServerForWebhook(t, true)
+	verified := new(atomic.Int32)
+	s.cfg.OnWebhookVerified = func(string) { verified.Add(1) }
+
+	body := []byte(`{"repository":{"full_name":"guettli/agentloop"}}`)
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", "issues")
+	r.Header.Set("X-Hub-Signature-256", ghSig("wrong-secret-but-long", body))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+	if got := verified.Load(); got != 0 {
+		t.Errorf("OnWebhookVerified calls = %d, want 0", got)
+	}
+}

@@ -237,7 +237,10 @@ func newDaemonCmd() *cobra.Command {
 			uiData.IssueMirror = mirrors.issueLabelsBody
 			// Webhook wiring status — surfaced by the SPA as a "no webhook
 			// wired" warning when auto-install failed or the daemon has no
-			// webhook base-URL / secret configured (issue #713).
+			// webhook base-URL / secret configured (issue #713). An arriving
+			// verified delivery (OnWebhookVerified below) overrides it: the
+			// hook is demonstrably wired then, whatever the install said
+			// (issue #964).
 			uiData.WebhookStatus = mirrors.webhookStatusFor
 			// PR mirror lookup + credential helper feed the Web UI's PR-diff
 			// endpoint so the SPA can render a diff without a forge round-trip
@@ -256,6 +259,7 @@ func newDaemonCmd() *cobra.Command {
 				Data:                  uiData,
 				Store:                 store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:             wake,
+				OnWebhookVerified:     mirrors.noteWebhookDelivery,
 				OnIssueActivity:       wakeIssue,
 				OnIssueOpened:         ackOpened,
 				OnWebhookDirty:        markDirty,

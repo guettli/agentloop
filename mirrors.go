@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"hash/fnv"
 	"log/slog"
@@ -50,8 +51,34 @@ type mirrorRegistry struct {
 	webhookBaseURL string            // public base; hooks installed at <base>/webhooks/<loop>
 	webhookSecret  string            // daemon-wide secret; "" disables auto-install
 
+	// now is the clock webhook-delivery freshness is measured against. Set to
+	// time.Now by newMirrorRegistry; tests override it.
+	now func() time.Time
+
 	mu    sync.Mutex
 	loops map[string]*loopMirror
+	// delivered caches the last verified webhook delivery per loop, mirroring
+	// the on-disk record written by noteWebhookDelivery. A zero value means
+	// "not loaded yet"; loadDeliveryLocked fills it from disk on first use.
+	delivered map[string]time.Time
+}
+
+// webhookDeliveryFile is the per-loop record of the last verified webhook
+// delivery, written next to the loop's other state under repo-data/<loop>/.
+// It survives a daemon restart so a repo whose hook was installed by an
+// earlier run is not reported as unwired just because this process could not
+// re-run the install (issue #964).
+const webhookDeliveryFile = "webhook-delivery.json"
+
+// webhookDeliveryTTL is how long an observed delivery counts as proof that the
+// forge hook is wired. Long enough that a quiet repo does not flip back to
+// "no webhook" over a weekend, short enough that a hook deleted in the forge
+// UI resurfaces the warning within a week.
+const webhookDeliveryTTL = 7 * 24 * time.Hour
+
+// webhookDeliveryRecord is the on-disk shape of webhookDeliveryFile.
+type webhookDeliveryRecord struct {
+	LastDelivery time.Time `json:"lastDelivery"`
 }
 
 type loopMirror struct {
@@ -83,7 +110,9 @@ func newMirrorRegistry(ctx context.Context, dataDir string, reg *metrics.Registr
 		reg:            reg,
 		webhookBaseURL: strings.TrimRight(webhookBaseURL, "/"),
 		webhookSecret:  webhookSecret,
+		now:            time.Now,
 		loops:          map[string]*loopMirror{},
+		delivered:      map[string]time.Time{},
 	}
 }
 
@@ -181,18 +210,100 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 	})
 }
 
+// noteWebhookDelivery records that a signature-verified webhook for the loop
+// arrived. It is wired to webui's OnWebhookVerified, so it fires for every
+// delivery that passes HMAC verification — including a `ping` and events the
+// loop does not act on, both of which prove the hook is wired just as well.
+//
+// The timestamp is persisted under repo-data/<loop>/ so the proof survives a
+// restart: the auto-install may keep failing (expired admin token, missing
+// admin:repo_hook) on a repo whose hook an earlier run installed and which is
+// delivering fine. A write failure is logged and dropped — the in-memory copy
+// still carries this process.
+func (r *mirrorRegistry) noteWebhookDelivery(name string) {
+	now := r.now()
+	r.mu.Lock()
+	prev := r.delivered[name]
+	r.delivered[name] = now
+	r.mu.Unlock()
+	// One write per delivery would be pure churn on a busy repo: the record is
+	// only read at a 7-day granularity, so refresh it at most hourly.
+	if now.Sub(prev) < time.Hour {
+		return
+	}
+	if err := r.writeDelivery(name, now); err != nil {
+		slog.WarnContext(r.ctx, "recording webhook delivery failed", "component", "daemon", "loop", name, "err", err)
+	}
+}
+
 // webhookStatusFor reports whether the loop's forge webhook is wired and, when
 // it is not, a short human-readable reason. Returns ok=false reason="" for an
 // unknown loop name (no mirror built yet) so the runner can still annotate
 // from the very first tick.
+//
+// A recently observed delivery wins over the install outcome: an arriving,
+// correctly-signed webhook is direct evidence that the hook exists and points
+// here, whereas the install attempt is only a proxy for it (issue #964).
 func (r *mirrorRegistry) webhookStatusFor(name string) (ok bool, reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.deliveredRecentlyLocked(name) {
+		return true, ""
+	}
 	lm, found := r.loops[name]
 	if !found {
 		return false, ""
 	}
 	return lm.webhookOK, lm.webhookReason
+}
+
+// deliveredRecentlyLocked reports whether a verified delivery for the loop
+// arrived within webhookDeliveryTTL, loading the persisted record on first
+// use. Must be called with r.mu held.
+func (r *mirrorRegistry) deliveredRecentlyLocked(name string) bool {
+	last, loaded := r.delivered[name]
+	if !loaded {
+		last = r.readDelivery(name)
+		r.delivered[name] = last
+	}
+	if last.IsZero() {
+		return false
+	}
+	return r.now().Sub(last) < webhookDeliveryTTL
+}
+
+// readDelivery returns the persisted last-delivery timestamp for the loop, or
+// the zero time when there is no readable record. A missing file is the normal
+// case (no delivery seen yet); a malformed one is logged and treated the same.
+func (r *mirrorRegistry) readDelivery(name string) time.Time {
+	path := filepath.Join(r.dataDir, name, webhookDeliveryFile)
+	buf, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}
+	}
+	if err != nil {
+		slog.WarnContext(r.ctx, "reading webhook delivery record failed", "component", "daemon", "loop", name, "path", path, "err", err)
+		return time.Time{}
+	}
+	var rec webhookDeliveryRecord
+	if err := json.Unmarshal(buf, &rec); err != nil {
+		slog.WarnContext(r.ctx, "webhook delivery record is malformed", "component", "daemon", "loop", name, "path", path, "err", err)
+		return time.Time{}
+	}
+	return rec.LastDelivery
+}
+
+// writeDelivery persists the last-delivery timestamp for the loop.
+func (r *mirrorRegistry) writeDelivery(name string, at time.Time) error {
+	dir := filepath.Join(r.dataDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	buf, err := json.Marshal(webhookDeliveryRecord{LastDelivery: at.UTC()})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, webhookDeliveryFile), buf, 0o644)
 }
 
 // build opens the mirror for a loop and starts its Reconciler. It must be

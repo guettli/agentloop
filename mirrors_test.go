@@ -225,3 +225,102 @@ func TestInstallWebhookOnceRecordsDisabled(t *testing.T) {
 		})
 	}
 }
+
+// A verified delivery beats the auto-install outcome: it proves the hook
+// exists, points here and is signed with a secret we accept, whereas the
+// install attempt is only a proxy for that. Without this, an expired admin
+// token (auto-install 401) makes the SPA warn "no webhook — tick-only" on a
+// repo whose webhooks are demonstrably arriving. Issue #964.
+func TestWebhookStatusDeliveryOverridesFailedInstall(t *testing.T) {
+	r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
+	r.loops["demo"] = &loopMirror{
+		webhookOK:     false,
+		webhookReason: "auto-install failed: HTTP 401: Bad credentials",
+	}
+
+	if ok, _ := r.webhookStatusFor("demo"); ok {
+		t.Fatalf("ok=true before any delivery, want the install verdict (false)")
+	}
+
+	r.noteWebhookDelivery("demo")
+
+	ok, reason := r.webhookStatusFor("demo")
+	if !ok {
+		t.Errorf("ok=false after a verified delivery, want true")
+	}
+	if reason != "" {
+		t.Errorf("reason=%q after a verified delivery, want empty", reason)
+	}
+}
+
+// A delivery for a loop with no mirror built yet still counts: the first tick
+// may not have run, but the webhook already reached us. Issue #964.
+func TestWebhookStatusDeliveryForLoopWithoutMirror(t *testing.T) {
+	r := newMirrorRegistry(context.Background(), t.TempDir(), nil, "", "")
+	r.noteWebhookDelivery("demo")
+	if ok, _ := r.webhookStatusFor("demo"); !ok {
+		t.Fatalf("ok=false, want true for a loop that delivered before its mirror was built")
+	}
+}
+
+// The proof must survive a restart, or the false warning returns on every
+// Pod roll until the next delivery happens to arrive. Issue #964.
+func TestWebhookDeliveryRecordSurvivesRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	first := newMirrorRegistry(context.Background(), dataDir, nil, "", "")
+	first.noteWebhookDelivery("demo")
+
+	// Fresh process, same PV: the install failed again (the admin token is
+	// still expired) but the persisted delivery record wins.
+	second := newMirrorRegistry(context.Background(), dataDir, nil, "", "")
+	second.loops["demo"] = &loopMirror{webhookOK: false, webhookReason: "auto-install failed: HTTP 401: Bad credentials"}
+	ok, reason := second.webhookStatusFor("demo")
+	if !ok || reason != "" {
+		t.Fatalf("ok=%v reason=%q after restart, want true and empty", ok, reason)
+	}
+}
+
+// Past the freshness window the record stops counting, so a hook that was
+// deleted in the forge UI does resurface the warning. Issue #964.
+func TestWebhookDeliveryRecordExpires(t *testing.T) {
+	dataDir := t.TempDir()
+	first := newMirrorRegistry(context.Background(), dataDir, nil, "", "")
+	first.noteWebhookDelivery("demo")
+
+	second := newMirrorRegistry(context.Background(), dataDir, nil, "", "")
+	second.now = func() time.Time { return time.Now().Add(webhookDeliveryTTL + time.Hour) }
+	second.loops["demo"] = &loopMirror{webhookOK: false, webhookReason: "auto-install failed: HTTP 401: Bad credentials"}
+	ok, reason := second.webhookStatusFor("demo")
+	if ok {
+		t.Fatalf("ok=true for a delivery older than %v, want false", webhookDeliveryTTL)
+	}
+	if !strings.Contains(reason, "auto-install failed") {
+		t.Fatalf("reason=%q, want the install verdict back", reason)
+	}
+}
+
+// The on-disk record is refreshed at most hourly: a busy repo delivers dozens
+// of webhooks an hour and the file is only read at a 7-day granularity.
+// Issue #964.
+func TestWebhookDeliveryRecordWriteIsRateLimited(t *testing.T) {
+	dataDir := t.TempDir()
+	r := newMirrorRegistry(context.Background(), dataDir, nil, "", "")
+	base := time.Date(2026, 7, 27, 8, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return base }
+	r.noteWebhookDelivery("demo")
+
+	// A second delivery a minute later updates memory but not the file.
+	r.now = func() time.Time { return base.Add(time.Minute) }
+	r.noteWebhookDelivery("demo")
+	if got := r.readDelivery("demo"); !got.Equal(base) {
+		t.Errorf("persisted=%v, want the unchanged %v (write should be skipped)", got, base)
+	}
+
+	// Past the hour it is refreshed.
+	later := base.Add(2 * time.Hour)
+	r.now = func() time.Time { return later }
+	r.noteWebhookDelivery("demo")
+	if got := r.readDelivery("demo"); !got.Equal(later) {
+		t.Errorf("persisted=%v, want the refreshed %v", got, later)
+	}
+}
