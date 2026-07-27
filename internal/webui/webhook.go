@@ -98,6 +98,14 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// silent delivery outage).
 	s.cfg.Metrics.IncWebhookReceived(name, ev.Name)
 
+	// A correctly-signed delivery is proof that the hook exists, points here
+	// and carries a secret we accept — stronger evidence than the auto-install
+	// attempt the wired status is otherwise derived from (issue #964). Recorded
+	// before the ping/relevance branches for the same reason the metric is.
+	if s.cfg.OnWebhookVerified != nil {
+		s.cfg.OnWebhookVerified(name)
+	}
+
 	if ev.Name == webhook.EventPing {
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintln(w, "pong")
