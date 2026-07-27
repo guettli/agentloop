@@ -32,6 +32,33 @@ it is unset or not a base64-encoded 32-byte value.
 Rotating the key invalidates every stored PAT — users need to
 reconnect.
 
+## Reconnecting Claude
+
+The Claude Max subscription login is an OAuth session Claude Code
+maintains at `$HOME/.claude/.credentials.json`. Its short-lived access
+token refreshes **silently** on every use via the file's embedded
+`refreshToken`, so operators do not need to intervene when it hits
+`expiresAt` — the CLI rewrites the file in place and the next agent run
+picks up the rotated token. That is the common case.
+
+A **fresh interactive sign-in** is only needed when the refresh token
+itself is rotated or revoked server-side (typically every few weeks) or
+when the credentials file is corrupted or wiped. Browser-based OAuth
+requires a human to consent, so this step cannot be automated — the Web
+UI's Reconnect page just makes the flow self-service rather than
+requiring a shell into the pod. Related: [KUBERNETES.md
+§Re-authenticating when it breaks](https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#re-authenticating-when-it-breaks).
+
+Two banner states surface at the top of the SPA:
+
+- **Red — action required.** The token is missing, expired, or being
+  rejected by the API (a 401 despite a healthy-looking file — see issue
+  #794). Agent runs are already failing; reconnect immediately via the
+  banner's *Reconnect Claude* link.
+- **Yellow — heads up.** The token is still valid but within a week of
+  its stored expiry. Reconnect at a convenient time to avoid a stalled
+  queue (issue #966). No runs are failing yet.
+
 ## API documentation
 
 The Web UI's HTTP API is described by an OpenAPI spec served from the

@@ -4,10 +4,18 @@
   // which every agent run fails with authentication_failed. Links to the
   // self-service reconnect page so the operator can re-auth without shelling
   // into the pod. Hides itself once a reconnect refreshes the token.
+  //
+  // A softer yellow variant renders when the token is still valid but only a
+  // few days from expiry (issue #966) so operators can re-auth at a
+  // convenient time instead of waking up to a stalled queue.
   import { links, route } from "./router";
   import { claudeAuthState, needsReconnect } from "./claudeAuth.svelte";
 
-  const show = $derived(needsReconnect(claudeAuthState.status));
+  const needsAction = $derived(needsReconnect(claudeAuthState.status));
+  const expiringSoon = $derived(
+    !needsAction && (claudeAuthState.status?.expiringSoon ?? false),
+  );
+  const show = $derived(needsAction || expiringSoon);
   // Snapshot the page the user is currently on so the reconnect page can send
   // them back after a successful re-auth (issue #891). Reading `$route`
   // establishes reactivity — the banner spans the whole SPA and the link
@@ -40,20 +48,33 @@
     (claudeAuthState.status?.authHold ?? false) && connected && !expired,
   );
   const heldLoops = $derived(claudeAuthState.status?.authHoldLoops ?? []);
+  const daysLeft = $derived(claudeAuthState.status?.daysUntilExpiry ?? 0);
 
   const headline = $derived(
-    rejected
-      ? "Claude authentication is being rejected"
-      : expired
-        ? "Claude authentication expired"
-        : "Claude authentication not connected",
+    expiringSoon
+      ? "Claude authentication expires soon"
+      : rejected
+        ? "Claude authentication is being rejected"
+        : expired
+          ? "Claude authentication expired"
+          : "Claude authentication not connected",
   );
+  const linkLabel = $derived(expiringSoon ? "Reconnect now →" : "Reconnect Claude →");
 </script>
 
 {#if show}
-  <div class="claudeauth-banner" role="status" aria-live="polite">
+  <div
+    class="claudeauth-banner"
+    class:warning={expiringSoon}
+    role="status"
+    aria-live="polite"
+  >
     <strong>{headline}</strong>
-    {#if rejected}
+    {#if expiringSoon}
+      — the stored token expires
+      {daysLeft === 0 ? "in less than a day" : daysLeft === 1 ? "tomorrow" : `in ${daysLeft} days`}.
+      Reconnect at a convenient time to avoid a stalled queue.
+    {:else if rejected}
       — the Claude API is rejecting the stored token with a 401, even though it
       has not expired. It was most likely revoked; reconnecting will issue a new
       one.
@@ -63,7 +84,7 @@
     {:else}
       — agent runs cannot reach the Claude API until you reconnect.
     {/if}
-    <a class="reconnect-link" href={reconnectHref}>Reconnect Claude →</a>
+    <a class="reconnect-link" href={reconnectHref}>{linkLabel}</a>
   </div>
 {/if}
 
@@ -75,10 +96,15 @@
     padding: 0.5rem 1rem;
     font-size: 0.9rem;
   }
+  .claudeauth-banner.warning {
+    background: #fff8e1;
+    color: #6b4a00;
+    border-bottom-color: #e6c86b;
+  }
   .reconnect-link {
     margin-left: 0.5rem;
     font-weight: 600;
-    color: #611a15;
+    color: inherit;
     white-space: nowrap;
   }
 </style>

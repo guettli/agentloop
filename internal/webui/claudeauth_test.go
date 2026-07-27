@@ -149,6 +149,66 @@ func TestClaudeAuthStatusExpired(t *testing.T) {
 	if !st.Connected || !st.Expired {
 		t.Fatalf("expected connected & expired, got %+v", st)
 	}
+	// An already-expired token must NOT also be flagged as "expiring soon" —
+	// the SPA renders the hard-error banner in that case and a redundant
+	// warning banner would just be noise (issue #966).
+	if st.ExpiringSoon {
+		t.Errorf("expired token should not also be expiringSoon; got %+v", st)
+	}
+}
+
+// TestClaudeAuthStatusExpiringSoon is the issue #966 heads-up test.
+//
+// A token that is still valid but close to expiry should raise the
+// ExpiringSoon flag so the SPA can render a soft-warning banner. A token
+// with plenty of headroom must not raise it, or the banner would sit there
+// forever and be ignored by the time re-auth actually matters.
+func TestClaudeAuthStatusExpiringSoon(t *testing.T) {
+	writeCreds := func(t *testing.T, home string, expiresAt time.Time) {
+		t.Helper()
+		body := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":%d,"subscriptionType":"max"}}`, expiresAt.UnixMilli())
+		if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// newTestClaudeAuth freezes now() at 2026-07-07 12:00 UTC.
+	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
+
+	t.Run("inside the window flags expiringSoon with a day count", func(t *testing.T) {
+		c, home := newTestClaudeAuth(t, 0, "x")
+		writeCreds(t, home, now.Add(3*24*time.Hour+2*time.Hour)) // ~3 days out
+		st := c.Status()
+		if !st.Connected || st.Expired {
+			t.Fatalf("expected connected & unexpired, got %+v", st)
+		}
+		if !st.ExpiringSoon {
+			t.Errorf("token within window must set expiringSoon; got %+v", st)
+		}
+		if st.DaysUntilExpiry != 3 {
+			t.Errorf("daysUntilExpiry = %d, want 3", st.DaysUntilExpiry)
+		}
+	})
+
+	t.Run("outside the window stays quiet", func(t *testing.T) {
+		c, home := newTestClaudeAuth(t, 0, "x")
+		writeCreds(t, home, now.Add(30*24*time.Hour)) // 30 days out — well outside
+		st := c.Status()
+		if st.ExpiringSoon || st.DaysUntilExpiry != 0 {
+			t.Errorf("healthy token must not raise expiringSoon; got %+v", st)
+		}
+	})
+
+	t.Run("last-day rounds down to zero", func(t *testing.T) {
+		c, home := newTestClaudeAuth(t, 0, "x")
+		writeCreds(t, home, now.Add(6*time.Hour)) // <1 day, still valid
+		st := c.Status()
+		if !st.ExpiringSoon {
+			t.Errorf("expected expiringSoon, got %+v", st)
+		}
+		if st.DaysUntilExpiry != 0 {
+			t.Errorf("daysUntilExpiry = %d, want 0", st.DaysUntilExpiry)
+		}
+	})
 }
 
 func TestResolveBinOverrideMissing(t *testing.T) {

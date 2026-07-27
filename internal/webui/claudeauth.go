@@ -63,6 +63,14 @@ const claudeAuthCodeTimeout = 90 * time.Second
 // the "paste code" step never leaks a lingering child process.
 const claudeAuthSessionTTL = 15 * time.Minute
 
+// claudeAuthExpiringSoonWindow is how far ahead of `expiresAt` the status
+// endpoint starts flagging the token as "expiring soon" so the SPA renders a
+// soft-warning banner. Because the OAuth session refreshes silently on every
+// use, only the *rare* case where the refresh token itself is close to being
+// rotated out benefits from this — a few days is enough for the operator to
+// re-auth at a convenient time rather than being paged mid-run (issue #966).
+const claudeAuthExpiringSoonWindow = 7 * 24 * time.Hour
+
 // authorizeURLRE matches the OAuth authorize URL the login flow prints.
 // The host/path drift between Claude Code versions (claude.ai/oauth →
 // claude.com/cai/oauth), so we key on the stable `oauth/authorize` segment and
@@ -428,6 +436,15 @@ type claudeAuthStatus struct {
 	AuthHold bool `json:"authHold"`
 	// AuthHoldLoops names the parked loops, for the banner's detail line.
 	AuthHoldLoops []string `json:"authHoldLoops,omitempty"`
+	// ExpiringSoon is true when the token has not yet expired but its expiry
+	// falls inside claudeAuthExpiringSoonWindow. The SPA uses it to render a
+	// low-severity heads-up banner (issue #966) so the operator can reconnect
+	// at a convenient time rather than waking up to a stalled queue.
+	ExpiringSoon bool `json:"expiringSoon"`
+	// DaysUntilExpiry is the whole number of days remaining until the token
+	// expires, rounded down. Only set when ExpiringSoon is true, so a healthy
+	// token (weeks away) does not clutter the banner with a running countdown.
+	DaysUntilExpiry int `json:"daysUntilExpiry,omitempty"`
 }
 
 // Status reads the credentials file and reports the current auth state. It
@@ -450,8 +467,15 @@ func (c *claudeAuth) Status() claudeAuthStatus {
 	st.SubscriptionType = creds.SubscriptionType
 	if creds.ExpiresAt > 0 {
 		exp := time.UnixMilli(creds.ExpiresAt)
+		now := c.now()
 		st.ExpiresAt = exp.UTC().Format(time.RFC3339)
-		st.Expired = !c.now().Before(exp)
+		st.Expired = !now.Before(exp)
+		if !st.Expired {
+			if remaining := exp.Sub(now); remaining < claudeAuthExpiringSoonWindow {
+				st.ExpiringSoon = true
+				st.DaysUntilExpiry = int(remaining / (24 * time.Hour))
+			}
+		}
 	}
 	st.Account = readClaudeAccount(c.home)
 	return st
