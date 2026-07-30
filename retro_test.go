@@ -134,3 +134,43 @@ func TestRunRetroUnknownFormat(t *testing.T) {
 		t.Fatal("expected error on unknown --format")
 	}
 }
+
+// A missing repo-data directory must be an error, not a report claiming the
+// cluster did nothing: the empty summary is indistinguishable from a healthy
+// idle window, which is how a wrong --repo-data went unnoticed. Issue #971.
+func TestRunRetroMissingDataDirIsAnError(t *testing.T) {
+	dbPath := seedConfigDB(t, "demo")
+	missing := filepath.Join(t.TempDir(), "not-there")
+
+	var buf bytes.Buffer
+	err := runRetro(context.Background(), &buf, dbPath, missing, retro.Options{
+		Since: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+		Until: time.Date(2026, 7, 30, 0, 0, 0, 0, time.UTC),
+	}, "text")
+	if err == nil {
+		t.Fatalf("missing repo-data must error; got output=%q", buf.String())
+	}
+	if !strings.Contains(err.Error(), "does not exist") || !strings.Contains(err.Error(), "--repo-data") {
+		t.Errorf("error should name the problem and the flag; got %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("no report should be written on error; got %q", buf.String())
+	}
+}
+
+// A repo-data path that is a file rather than a directory is the same class of
+// operator mistake and must fail the same way. Issue #971.
+func TestRunRetroDataDirMustBeADirectory(t *testing.T) {
+	dbPath := seedConfigDB(t, "demo")
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := runRetro(context.Background(), new(bytes.Buffer), dbPath, notADir, retro.Options{
+		Since: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+		Until: time.Date(2026, 7, 30, 0, 0, 0, 0, time.UTC),
+	}, "text")
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("err = %v, want a 'not a directory' error", err)
+	}
+}

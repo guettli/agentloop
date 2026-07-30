@@ -67,3 +67,44 @@ func TestHelperCmdReturnsAbsoluteShellCallback(t *testing.T) {
 		t.Errorf("helperCmd() = %q, want it to end with %q", got, " git-credential")
 	}
 }
+
+// resolveDataDir must mirror resolveConfigDBPath's Pod-awareness. Without the
+// in-cluster branch, `kubectl exec … agentloop retro` resolves the XDG cache
+// path, which does not exist in the Pod, and the command reports an empty
+// cluster instead of the PVC's runs. Issue #971.
+func TestResolveDataDirInCluster(t *testing.T) {
+	t.Run("in a Pod: the PVC mount", func(t *testing.T) {
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.43.0.1")
+		got, err := resolveDataDir("")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if got != defaultDataDirInCluster {
+			t.Errorf("got %q, want %q", got, defaultDataDirInCluster)
+		}
+	})
+
+	t.Run("in a Pod: an explicit flag still wins", func(t *testing.T) {
+		t.Setenv("KUBERNETES_SERVICE_HOST", "10.43.0.1")
+		got, err := resolveDataDir("/mnt/elsewhere")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if got != "/mnt/elsewhere" {
+			t.Errorf("got %q, want %q", got, "/mnt/elsewhere")
+		}
+	})
+
+	t.Run("outside a Pod: the XDG cache default", func(t *testing.T) {
+		t.Setenv("KUBERNETES_SERVICE_HOST", "")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CACHE_HOME", "/var/cache")
+		got, err := resolveDataDir("")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if want := filepath.Join("/var/cache", "agentloop", "default"); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+}
