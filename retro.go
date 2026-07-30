@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -78,11 +80,35 @@ func runRetro(ctx context.Context, w io.Writer, dbPath, dataDir string, opts ret
 		return err
 	}
 	defer func() { _ = store.Close() }()
+	// A data dir that is not there produces a perfectly formatted report
+	// claiming zero runs, which reads as "the cluster did nothing" rather than
+	// "you are looking in the wrong place" (issue #971). Fail instead.
+	if err := checkDataDir(dataDir); err != nil {
+		return err
+	}
 	rep, err := retro.Build(ctx, store, dataDir, opts)
 	if err != nil {
 		return err
 	}
 	return writeRetroReport(w, rep, format)
+}
+
+// checkDataDir returns an actionable error when the resolved --repo-data
+// directory does not exist or is not a directory. Read-only reporting commands
+// call this before building a report so a mis-resolved path is an error rather
+// than an empty result.
+func checkDataDir(dataDir string) error {
+	info, err := os.Stat(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("repo-data directory %q does not exist; pass --repo-data (default: %s)", dataDir, dataDirFlagHelp)
+	}
+	if err != nil {
+		return fmt.Errorf("repo-data directory %q: %w", dataDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("repo-data path %q is not a directory", dataDir)
+	}
+	return nil
 }
 
 // writeRetroReport dispatches to the requested format. The text format is the

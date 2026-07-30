@@ -19,13 +19,22 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/logging"
 	"github.com/guettli/agentloop/internal/tracing"
 )
 
+// defaultDataDirInCluster is the path used for --repo-data when the process
+// runs inside a Kubernetes Pod: the repo-data PVC mount the daemon is started
+// with. Without it the read-only companion commands (`retro`, `status`) that
+// an operator runs via `kubectl exec` resolve the XDG cache path instead —
+// which does not exist in the Pod — and silently report an empty cluster
+// (issue #971).
+const defaultDataDirInCluster = "/data/agentloop"
+
 // dataDirFlagHelp is the trailing default-clause shown in --repo-data flag help.
 // Kept short so flag usage lines stay readable.
-const dataDirFlagHelp = "$XDG_CACHE_HOME/agentloop/default"
+const dataDirFlagHelp = "/data/agentloop in a Pod; $XDG_CACHE_HOME/agentloop/default otherwise"
 
 // globalLockFile is the basename of the historical single-tick lockfile
 // under repo-data/. The K8s deployment uses a Lease for cross-replica
@@ -169,10 +178,15 @@ func helperCmd() string {
 }
 
 // resolveDataDir returns the runtime data dir to use. An explicit dataDir is
-// returned as-is; an empty dataDir falls back to the XDG cache default.
+// returned as-is; an empty dataDir resolves to the PVC mount in a Pod and to
+// the XDG cache default outside one — mirroring resolveConfigDBPath so both
+// halves of the runtime state are found by the same rule.
 func resolveDataDir(dataDir string) (string, error) {
 	if dataDir != "" {
 		return dataDir, nil
+	}
+	if k8s.InCluster() {
+		return defaultDataDirInCluster, nil
 	}
 	return defaultDataDir()
 }

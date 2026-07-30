@@ -753,6 +753,20 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
+### Reading run history from inside the Pod
+
+`retro` and `status` are read-only and safe to run against the live PVC:
+
+```bash
+kubectl -n agentloop exec deploy/agentloop -- agentloop retro --since 7d
+```
+
+Both resolve `--repo-data` to `/data/agentloop` when they detect a Pod
+(`KUBERNETES_SERVICE_HOST`), the same way `--config-db` resolves to
+`/data/config.db`. Pass `--repo-data` explicitly only for a non-standard mount.
+A resolved directory that does not exist is an error rather than an empty
+report, so a wrong path cannot read as "the cluster did nothing" (issue #971).
+
 Configuration and credentials are deliberately separate stores: repo config
 migrated into the config DB (issue #329 lineage), but secrets stay in the
 Kubernetes Secret. An empty `webhook_secret` in the DB tells you nothing about
