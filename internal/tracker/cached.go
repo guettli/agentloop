@@ -788,6 +788,17 @@ func (c *CachedClient) UpdatePRBase(ctx context.Context, number int, base string
 	return nil
 }
 
+// UpdatePRBranch forwards to the live client and marks the PR dirty: the
+// branch update changes the head SHA, mergeability and merge state, so the
+// mirror row must be re-fetched before the next merge decision (issue #970).
+func (c *CachedClient) UpdatePRBranch(ctx context.Context, number int) error {
+	if err := c.under.UpdatePRBranch(ctx, number); err != nil {
+		return err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.PRKey(number))
+	return nil
+}
+
 func (c *CachedClient) MergePR(ctx context.Context, number int, method string) error {
 	if err := c.under.MergePR(ctx, number, method); err != nil {
 		return err

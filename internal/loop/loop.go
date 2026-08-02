@@ -2489,6 +2489,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
+	_ = r.store(n).Delete(mergeBlockedSHAKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = deleteSnapshot(r.metaDir(n))
@@ -2559,15 +2560,16 @@ func (r *Runner) batchPrefetchPRStatus(ctx context.Context, p *config.Prompt, is
 func (r *Runner) getPRDetailPrefetched(ctx context.Context, prNumber int) (*tracker.PRDetail, error) {
 	if st, ok := r.prefetchedPRStatus[prNumber]; ok && st != nil {
 		return &tracker.PRDetail{
-			Number:       st.Number,
-			State:        st.State,
-			Mergeability: st.Mergeability,
-			Merged:       st.Merged,
-			Head:         st.Head,
-			Base:         st.Base,
-			HTMLURL:      st.HTMLURL,
-			Labels:       append([]string(nil), st.Labels...),
-			UpdatedAt:    st.UpdatedAt,
+			Number:           st.Number,
+			State:            st.State,
+			Mergeability:     st.Mergeability,
+			MergeStateStatus: st.MergeStateStatus,
+			Merged:           st.Merged,
+			Head:             st.Head,
+			Base:             st.Base,
+			HTMLURL:          st.HTMLURL,
+			Labels:           append([]string(nil), st.Labels...),
+			UpdatedAt:        st.UpdatedAt,
 		}, nil
 	}
 	return r.Tracker.GetPR(ctx, prNumber)

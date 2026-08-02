@@ -67,6 +67,16 @@ const (
 	MergeableNo Mergeability = "no"
 )
 
+// MergeStateBehind is the mergeStateStatus GitHub reports when a PR's head
+// branch is out of date with its base (mergeable, but behind). Under a strict
+// required-status-checks ruleset the forge refuses to merge a BEHIND PR until
+// its branch is updated — the required check must pass on the *merged* state —
+// even with CI green on the current head. The auto-merge flow updates the
+// branch instead of retrying the doomed merge (issue #970). It is the
+// normalised (upper-case) form of both the GraphQL mergeStateStatus enum and
+// the REST mergeable_state field.
+const MergeStateBehind = "BEHIND"
+
 // PR is the small slice of a pull request agentloop's CI gate cares about: the
 // PR's number, head and base branches, head commit SHA (already resolved). The
 // SHA is what callers feed into GetCIStatus. Base lets the auto-merge flow
@@ -101,11 +111,18 @@ type PRDetail struct {
 	Number       int
 	State        string // "open", "closed", or "merged"
 	Mergeability Mergeability
-	Merged       bool
-	Head         string
-	Base         string
-	HTMLURL      string
-	Labels       []string
+	// MergeStateStatus is the forge's merge-state classification alongside
+	// Mergeability, normalised to upper case (e.g. "BEHIND", "CLEAN",
+	// "BLOCKED", "DIRTY"). It is populated on GitHub and left empty on other
+	// forges. The auto-merge flow reads MergeStateBehind so it can update the
+	// PR branch instead of retrying a merge a strict ruleset will reject
+	// (issue #970). Empty means "the forge did not report one".
+	MergeStateStatus string
+	Merged           bool
+	Head             string
+	Base             string
+	HTMLURL          string
+	Labels           []string
 	// UpdatedAt is the forge's last-updated timestamp. The forge mirror needs
 	// it as the monotonic key for UpsertPR: without a real timestamp every PR
 	// reconcile is rejected by the updated_at guard and mergeability never
@@ -118,17 +135,18 @@ type PRDetail struct {
 // GetCIStatus calls. CIStatus is the combined verdict (CIStatusSuccess /
 // CIStatusFailure / CIStatusPending); the remaining fields mirror PRDetail.
 type PRStatus struct {
-	Number       int
-	State        string
-	Mergeability Mergeability
-	Merged       bool
-	Head         string
-	Base         string
-	HeadSHA      string
-	HTMLURL      string
-	Labels       []string
-	UpdatedAt    time.Time
-	CIStatus     string
+	Number           int
+	State            string
+	Mergeability     Mergeability
+	MergeStateStatus string
+	Merged           bool
+	Head             string
+	Base             string
+	HeadSHA          string
+	HTMLURL          string
+	Labels           []string
+	UpdatedAt        time.Time
+	CIStatus         string
 }
 
 // Tracker is the issue-tracker surface used by agentloop. It is an interface so
@@ -259,6 +277,15 @@ type Tracker interface {
 	// merge so branch-protection rules, required checks and squash-commit
 	// conventions are honoured.
 	MergePR(ctx context.Context, number int, method string) error
+
+	// UpdatePRBranch updates the PR's head branch with the latest base
+	// branch (the forge-side "Update branch" button). The auto-merge flow
+	// calls it when a PR is BEHIND its base so a strict required-status-checks
+	// ruleset re-runs the check on the merged state instead of rejecting the
+	// merge forever (issue #970). Returns ErrUpdateBranchUnsupported on
+	// backends without an equivalent endpoint so the caller falls back to
+	// resuming the agent to merge the base in.
+	UpdatePRBranch(ctx context.Context, number int) error
 
 	// CloseIssue closes the issue. The auto-merge flow calls it to terminate
 	// an issue once its PR has merged, so closing is owned by agentloop rather
@@ -1042,52 +1069,57 @@ func (c *Client) GetPR(ctx context.Context, number int) (*PRDetail, error) {
 	for _, l := range pr.Labels {
 		labels = append(labels, l.Name)
 	}
-	mergeability := c.resolveMergeability(ctx, pr, number)
+	mergeability, mergeState := c.resolveMergeInfo(ctx, pr, number)
 	return &PRDetail{
-		Number:       pr.Number,
-		State:        pr.State,
-		Mergeability: mergeability,
-		Merged:       pr.Merged,
-		Head:         pr.Head,
-		Base:         pr.Base,
-		HTMLURL:      pr.HTMLURL,
-		Labels:       labels,
-		UpdatedAt:    pr.UpdatedAt,
+		Number:           pr.Number,
+		State:            pr.State,
+		Mergeability:     mergeability,
+		MergeStateStatus: mergeState,
+		Merged:           pr.Merged,
+		Head:             pr.Head,
+		Base:             pr.Base,
+		HTMLURL:          pr.HTMLURL,
+		Labels:           labels,
+		UpdatedAt:        pr.UpdatedAt,
 	}, nil
 }
 
-// resolveMergeability returns the tri-state mergeability for pr. For GitHub
-// forges the forge library's PullRequest.Mergeable bool collapses GitHub's
-// nullable mergeable field to false, which makes "not yet computed" look
-// identical to "definitely in conflict". GitHub's REST API for a single PR
-// reports it as `*bool` (null until the background mergeability calculation
-// finishes), so we issue a small direct API call to read it without
-// collapsing. For other forges we map the forge bool: GitLab/Gitea/Forgejo
-// do not report mergeability as null in the same async way, so the bool is
-// authoritative there.
-func (c *Client) resolveMergeability(ctx context.Context, pr *forges.PullRequest, number int) Mergeability {
+// resolveMergeInfo returns the tri-state mergeability plus the normalised
+// merge-state classification for pr. For GitHub forges the forge library's
+// PullRequest.Mergeable bool collapses GitHub's nullable mergeable field to
+// false, which makes "not yet computed" look identical to "definitely in
+// conflict"; it also drops mergeable_state, so BEHIND (mergeable but out of
+// date) is indistinguishable from a clean MERGEABLE (issue #970). GitHub's
+// REST API for a single PR reports both fields, so we issue a small direct API
+// call to read them without collapsing. For other forges we map the forge
+// bool — GitLab/Gitea/Forgejo do not report mergeability as null in the same
+// async way, so the bool is authoritative there — and leave the merge state
+// empty (they do not surface an equivalent classification).
+func (c *Client) resolveMergeInfo(ctx context.Context, pr *forges.PullRequest, number int) (Mergeability, string) {
 	if c.forgeType == forges.GitHub {
-		if m, ok := c.githubMergeability(ctx, number); ok {
-			return m
+		if m, state, ok := c.githubMergeInfo(ctx, number); ok {
+			return m, state
 		}
 	}
 	if pr.Mergeable {
-		return MergeableYes
+		return MergeableYes, ""
 	}
-	return MergeableNo
+	return MergeableNo, ""
 }
 
-// githubMergeability fetches the nullable mergeable field for one PR via the
-// GitHub REST API. It returns (Mergeability, true) on success; (_, false) on
-// any failure (network error, non-2xx, decode error) so callers can fall
-// back to the forge bool. The endpoint is /repos/{owner}/{repo}/pulls/{n}
-// on api.github.com for github.com or /api/v3 on GitHub Enterprise.
-func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeability, bool) {
+// githubMergeInfo fetches the nullable mergeable field and the mergeable_state
+// classification for one PR via the GitHub REST API. It returns the
+// tri-state mergeability, the upper-cased merge state (e.g. "BEHIND",
+// "CLEAN") and ok=true on success; (_, _, false) on any failure (network
+// error, non-2xx, decode error) so callers can fall back to the forge bool.
+// The endpoint is /repos/{owner}/{repo}/pulls/{n} on api.github.com for
+// github.com or /api/v3 on GitHub Enterprise.
+func (c *Client) githubMergeInfo(ctx context.Context, number int) (Mergeability, string, bool) {
 	u := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
 		c.githubAPIBase(), url.PathEscape(c.owner), url.PathEscape(c.repo), number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if c.token != "" {
@@ -1095,25 +1127,27 @@ func (c *Client) githubMergeability(ctx context.Context, number int) (Mergeabili
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return "", "", false
 	}
 	var v struct {
-		Mergeable *bool `json:"mergeable"`
+		Mergeable      *bool  `json:"mergeable"`
+		MergeableState string `json:"mergeable_state"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-		return "", false
+		return "", "", false
 	}
+	state := strings.ToUpper(strings.TrimSpace(v.MergeableState))
 	if v.Mergeable == nil {
-		return MergeableUnknown, true
+		return MergeableUnknown, state, true
 	}
 	if *v.Mergeable {
-		return MergeableYes, true
+		return MergeableYes, state, true
 	}
-	return MergeableNo, true
+	return MergeableNo, state, true
 }
 
 func (c *Client) MergePR(ctx context.Context, number int, method string) error {

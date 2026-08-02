@@ -129,6 +129,20 @@ type fakeTracker struct {
 	// tests can exercise the retarget-budget escalation path.
 	failBaseUpdate map[int]bool
 
+	// branchUpdates records every UpdatePRBranch invocation, in call order,
+	// so the behind-base tests (issue #970) can assert the loop updated the
+	// PR branch instead of merging.
+	branchUpdates []int
+
+	// branchUpdateErr[n] makes UpdatePRBranch for PR n return the given error
+	// so tests can exercise the fallback path (tracker.ErrUpdateBranchUnsupported)
+	// or a transient/rate-limit failure.
+	branchUpdateErr map[int]error
+
+	// mergeErr[n] makes MergePR for PR n return the given error so tests can
+	// exercise the 405-rule-violation terminal-for-now path (issue #970).
+	mergeErr map[int]error
+
 	// closed records every issue number passed to CloseIssue, in call order,
 	// so tests can assert the auto-merge flow closes the issue once its PR has
 	// merged. CloseIssue also flips the issue's stored State to "closed".
@@ -307,6 +321,8 @@ func newFake() *fakeTracker {
 		bodyUpdates:            map[int]int{},
 		prBodyUpdates:          map[int]int{},
 		failBaseUpdate:         map[int]bool{},
+		branchUpdateErr:        map[int]error{},
+		mergeErr:               map[int]error{},
 		prefixErr:              map[string]error{},
 		listIssuesByLabelErr:   map[string]error{},
 		listIssuesByLabelCalls: map[string]int{},
@@ -599,28 +615,40 @@ func (f *fakeTracker) BatchPRStatus(_ context.Context, nums []int) (map[int]*tra
 			}
 		}
 		out[n] = &tracker.PRStatus{
-			Number:       d.Number,
-			State:        d.State,
-			Mergeability: d.Mergeability,
-			Merged:       d.Merged,
-			Head:         d.Head,
-			Base:         d.Base,
-			HeadSHA:      sha,
-			HTMLURL:      d.HTMLURL,
-			Labels:       append([]string(nil), d.Labels...),
-			UpdatedAt:    d.UpdatedAt,
-			CIStatus:     status,
+			Number:           d.Number,
+			State:            d.State,
+			Mergeability:     d.Mergeability,
+			MergeStateStatus: d.MergeStateStatus,
+			Merged:           d.Merged,
+			Head:             d.Head,
+			Base:             d.Base,
+			HeadSHA:          sha,
+			HTMLURL:          d.HTMLURL,
+			Labels:           append([]string(nil), d.Labels...),
+			UpdatedAt:        d.UpdatedAt,
+			CIStatus:         status,
 		}
 	}
 	return out, nil
 }
 
 func (f *fakeTracker) MergePR(_ context.Context, number int, method string) error {
+	if err, ok := f.mergeErr[number]; ok && err != nil {
+		return err
+	}
 	f.merged = append(f.merged, mergeCall{Number: number, Method: method})
 	if d, ok := f.prDetails[number]; ok {
 		d.Merged = true
 		d.State = "merged"
 	}
+	return nil
+}
+
+func (f *fakeTracker) UpdatePRBranch(_ context.Context, number int) error {
+	if err, ok := f.branchUpdateErr[number]; ok && err != nil {
+		return err
+	}
+	f.branchUpdates = append(f.branchUpdates, number)
 	return nil
 }
 
