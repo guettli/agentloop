@@ -139,7 +139,7 @@ func TestBatchPRStatusGraphQLHappyPath(t *testing.T) {
 				"repository": {
 					"pr11": {
 						"number": 11, "state": "OPEN", "merged": false,
-						"mergeable": "MERGEABLE",
+						"mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND",
 						"baseRefName": "main", "headRefName": "issue-11-x",
 						"headRefOid": "sha-11", "url": "http://e/11",
 						"updatedAt": "2026-06-29T10:00:00Z",
@@ -184,6 +184,9 @@ func TestBatchPRStatusGraphQLHappyPath(t *testing.T) {
 	}
 	if pr11.Mergeability != MergeableYes {
 		t.Errorf("PR 11 Mergeability = %q, want %q", pr11.Mergeability, MergeableYes)
+	}
+	if pr11.MergeStateStatus != MergeStateBehind {
+		t.Errorf("PR 11 MergeStateStatus = %q, want %q", pr11.MergeStateStatus, MergeStateBehind)
 	}
 	if pr11.CIStatus != CIStatusSuccess {
 		t.Errorf("PR 11 CIStatus = %q, want %q", pr11.CIStatus, CIStatusSuccess)

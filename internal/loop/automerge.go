@@ -38,8 +38,17 @@ import (
 //     the background) is a no-op: the next tick re-polls and we act on the
 //     resolved value then. Treating UNKNOWN as "not mergeable" would burn a
 //     conflict-fix attempt on a phantom conflict.
+//   - CI green AND Mergeability == MergeableYes AND MergeStateStatus == BEHIND
+//     AND the AutoMergeLabel marker is on the PR: the branch is out of date
+//     with base, so a strict required-status-checks ruleset would 405 the
+//     merge until it is updated (issue #970). The loop updates the PR branch
+//     (forge-side update-branch, or by resuming the agent to merge base in)
+//     and lets the next tick re-poll CI and merge.
 //   - CI green AND Mergeability == MergeableYes AND the AutoMergeLabel
-//     marker is on the PR: the loop presses Merge via the forge API.
+//     marker is on the PR: the loop presses Merge via the forge API. A 405
+//     branch-protection rule violation the loop cannot satisfy on its own
+//     is treated as terminal-for-now — logged once, the PR flagged for a
+//     human — rather than a retryable error re-fired every tick (issue #970).
 //   - CI green AND Mergeability == MergeableYes AND no AutoMergeLabel
 //     marker: the loop sets WaitingForReviewLabel on the PR (idempotent)
 //     and leaves the issue at OutputLabel for the human to review.
@@ -269,17 +278,127 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 	// an issue "auto-merge" once, up front, and have it carry through the loop/*
 	// state machine to the eventual code PR.
 	optedIn := slices.Contains(detail.Labels, p.AutoMergeLabel) || hasLabel(issue, p.AutoMergeLabel)
-	if p.AutoMergeLabel != "" && optedIn {
-		if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
-			return fmt.Errorf("merge PR #%d: %w", detail.Number, err)
-		}
-		r.stats.merged++
-		if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
-			return err
-		}
-		return r.closeMergedIssue(ctx, issue, detail)
+	if p.AutoMergeLabel == "" || !optedIn {
+		return r.setWaitingForReview(ctx, p, detail)
 	}
-	return r.setWaitingForReview(ctx, p, detail)
+
+	// A PR that is mergeable but BEHIND its base cannot be merged under a
+	// strict required-status-checks ruleset: GitHub demands the required check
+	// pass on the *merged* state and reports it "expected" until the branch is
+	// updated, so a merge here would 405 every tick with no progress (issue
+	// #970). Update the branch (forge-side, or by resuming the agent to merge
+	// base in) and let the next tick re-poll CI and merge.
+	if detail.MergeStateStatus == tracker.MergeStateBehind {
+		return r.updateBranchBehind(ctx, p, issue, found, detail)
+	}
+
+	// A prior merge attempt hit a branch-protection ruleset the loop cannot
+	// satisfy on its own (issue #970). That state does not change until the PR
+	// head does, so skip the doomed re-merge — the block is keyed on the head
+	// SHA — and keep the PR flagged for a human until a new commit or branch
+	// update lands.
+	blocked, _, err := st.Get(mergeBlockedSHAKey)
+	if err != nil {
+		return err
+	}
+	if blocked != "" && found.HeadSHA != "" && blocked == found.HeadSHA {
+		return r.setWaitingForReview(ctx, p, detail)
+	}
+
+	if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
+		if tracker.IsMergeRuleViolation(err) {
+			return r.handleMergeRuleViolation(ctx, p, issue, found, detail)
+		}
+		return fmt.Errorf("merge PR #%d: %w", detail.Number, err)
+	}
+	_ = st.Delete(mergeBlockedSHAKey)
+	r.stats.merged++
+	if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+		return err
+	}
+	return r.closeMergedIssue(ctx, issue, detail)
+}
+
+// updateBranchBehind heals a PR that is mergeable but behind its base (issue
+// #970). It first tries the cheap forge-side update-branch; if the forge has no
+// such endpoint (or it fails for a non-rate-limit reason) it falls back to
+// resuming the agent to merge the base branch in and push, exactly as the
+// conflict-fix path does. Either way the next tick re-polls CI against the
+// refreshed head and merges once it is green and up to date — instead of
+// re-firing a doomed merge every tick.
+func (r *Runner) updateBranchBehind(ctx context.Context, p *config.Prompt, issue forges.Issue, found *tracker.PR, detail *tracker.PRDetail) error {
+	// Clear any stale waiting-for-review marker while we heal the branch.
+	if err := r.clearWaitingForReview(ctx, p, detail); err != nil {
+		return err
+	}
+	err := r.Tracker.UpdatePRBranch(ctx, detail.Number)
+	if err == nil {
+		slog.InfoContext(ctx, "updated PR branch behind base",
+			"component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "pr", detail.Number)
+		note := fmt.Sprintf(
+			"agentloop: PR #%d was behind `%s`; updated its branch with the base so the required checks re-run on the merged state. agentloop will merge once CI is green again.",
+			detail.Number, detail.Base)
+		return r.Tracker.CreateComment(ctx, issue.Number, note)
+	}
+	// A rate-limit hit degrades to "wait next tick" via the poll loop's
+	// per-issue rate-limit catch — return it unwrapped so IsRateLimitDetail
+	// still recognises it.
+	if limited, _, _ := tracker.IsRateLimitDetail(err); limited {
+		return err
+	}
+	// No forge-side update-branch (or it failed): resume the agent to merge the
+	// base in and push, sharing the conflict-fix budget and merge-fix lane.
+	until, cerr := r.getCooldown()
+	if cerr != nil {
+		return cerr
+	}
+	if r.now().Before(until) {
+		return nil
+	}
+	slog.InfoContext(ctx, "forge update-branch unavailable; resuming agent to merge base in",
+		"component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "pr", detail.Number, "err", err)
+	return r.relaunchSession(ctx, p, issue, found, sessionRelaunchSpec{
+		counterKey:  conflictFixAttemptsKey,
+		budget:      p.MaxConflictFixes,
+		budgetLabel: "conflict-fix",
+		body:        conflictFixBody(found, detail.Base),
+		noteTemplate: fmt.Sprintf("agentloop: PR #%d is behind %s and the forge cannot update its branch automatically; resuming acpx session to merge base in",
+			found.Number, detail.Base),
+		statBumpRelaunched: func() { r.stats.mergeConflictFixes++ },
+	})
+}
+
+// handleMergeRuleViolation records a terminal-for-now block after MergePR hit a
+// branch-protection ruleset the loop cannot satisfy on its own — a 405 rule
+// violation such as a strict required-status-checks policy or a required review
+// that has not landed (issue #970). Retrying is pointless (the state does not
+// change on its own) and each attempt logs an ERROR and spends REST quota, so
+// the block is recorded (keyed on the current head SHA), logged once at WARN,
+// and the PR is flagged for human review. A new commit or branch update changes
+// the head SHA and lets a later tick retry the merge.
+func (r *Runner) handleMergeRuleViolation(ctx context.Context, p *config.Prompt, issue forges.Issue, found *tracker.PR, detail *tracker.PRDetail) error {
+	st := r.store(issue.Number)
+	already, hadMarker, err := st.Get(mergeBlockedSHAKey)
+	if err != nil {
+		return err
+	}
+	if err := st.Set(mergeBlockedSHAKey, found.HeadSHA); err != nil {
+		return err
+	}
+	if err := r.setWaitingForReview(ctx, p, detail); err != nil {
+		return err
+	}
+	// Log and comment only on the first observation for this head SHA so a
+	// permanently-blocked PR does not spam the log or the issue every tick.
+	if hadMarker && already == found.HeadSHA {
+		return nil
+	}
+	slog.WarnContext(ctx, "auto-merge blocked by a branch-protection ruleset; waiting for a human",
+		"component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "pr", detail.Number, "head", found.HeadSHA)
+	note := fmt.Sprintf(
+		"agentloop: cannot auto-merge PR #%d — the forge rejected the merge with a branch-protection rule violation (405) that agentloop cannot satisfy on its own (e.g. a required review, or a check that must pass on the merged state). Leaving it for a human to merge; agentloop will retry automatically after the next commit or branch update.",
+		detail.Number)
+	return r.Tracker.CreateComment(ctx, issue.Number, note)
 }
 
 // stackedPRParentIsOpen reports whether detail belongs to a stacked PR whose

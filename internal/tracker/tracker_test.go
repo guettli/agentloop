@@ -100,18 +100,21 @@ func TestCombineCIVerdicts(t *testing.T) {
 // the raw API response ourselves to preserve the distinction.
 func TestGithubMergeabilityTriState(t *testing.T) {
 	cases := []struct {
-		name string
-		body string
-		code int
-		want Mergeability
-		ok   bool
+		name      string
+		body      string
+		code      int
+		want      Mergeability
+		wantState string
+		ok        bool
 	}{
-		{"null is unknown", `{"mergeable": null}`, http.StatusOK, MergeableUnknown, true},
-		{"missing is unknown", `{}`, http.StatusOK, MergeableUnknown, true},
-		{"true is yes", `{"mergeable": true}`, http.StatusOK, MergeableYes, true},
-		{"false is no", `{"mergeable": false}`, http.StatusOK, MergeableNo, true},
-		{"non-200 falls back", `{}`, http.StatusInternalServerError, "", false},
-		{"bad json falls back", `not json`, http.StatusOK, "", false},
+		{"null is unknown", `{"mergeable": null}`, http.StatusOK, MergeableUnknown, "", true},
+		{"missing is unknown", `{}`, http.StatusOK, MergeableUnknown, "", true},
+		{"true is yes", `{"mergeable": true}`, http.StatusOK, MergeableYes, "", true},
+		{"false is no", `{"mergeable": false}`, http.StatusOK, MergeableNo, "", true},
+		{"behind is yes + BEHIND", `{"mergeable": true, "mergeable_state": "behind"}`, http.StatusOK, MergeableYes, MergeStateBehind, true},
+		{"clean is yes + CLEAN", `{"mergeable": true, "mergeable_state": "clean"}`, http.StatusOK, MergeableYes, "CLEAN", true},
+		{"non-200 falls back", `{}`, http.StatusInternalServerError, "", "", false},
+		{"bad json falls back", `not json`, http.StatusOK, "", "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -133,12 +136,15 @@ func TestGithubMergeabilityTriState(t *testing.T) {
 				forgeType: forges.GitHub,
 				apiBase:   srv.URL,
 			}
-			got, ok := cli.githubMergeability(context.Background(), 7)
+			got, state, ok := cli.githubMergeInfo(context.Background(), 7)
 			if ok != c.ok {
 				t.Fatalf("ok = %v, want %v", ok, c.ok)
 			}
 			if got != c.want {
 				t.Errorf("Mergeability = %q, want %q", got, c.want)
+			}
+			if state != c.wantState {
+				t.Errorf("MergeStateStatus = %q, want %q", state, c.wantState)
 			}
 		})
 	}
