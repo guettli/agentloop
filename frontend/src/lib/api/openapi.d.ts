@@ -1271,6 +1271,15 @@ export interface components {
              * @default true
              */
             seedDefaultPrompts: boolean;
+            /**
+             * @description The repo's acpx-config YAML — which agent to run and its flags.
+             *     The tick engine rejects a repo whose acpx-config is empty, so
+             *     this must parse via `agent.ParseConfig`; an unparseable value is
+             *     a `400`. Omit or leave empty to seed the built-in default
+             *     (`agent: claude` with `--approve-all`), which the operator can
+             *     edit later on the detail page.
+             */
+            acpxConfig?: string;
         };
         /** @description Body of `PATCH /api/v1/repos/{name}/identity`. */
         RepoIdentityUpdate: components["schemas"]["RepoIdentity"];

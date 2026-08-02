@@ -34,6 +34,33 @@ var (
 	globalHelperDone = map[string]bool{}
 )
 
+// configErrMu guards configErrLogged, which dedups the per-repo "cannot tick
+// for a config reason" ERROR: an unconfigured repo (e.g. one added through the
+// Web UI before issue #969, whose acpx-config never reached the DB) would
+// otherwise log an identical ERROR — and fail the aggregate daemon tick — on
+// every --interval forever. The value is the last message logged for the repo
+// so a changed config re-logs. Cleared implicitly by process restart; a repo
+// that starts ticking simply never logs again.
+var (
+	configErrMu     sync.Mutex
+	configErrLogged = map[string]string{}
+)
+
+// logConfigErrorOnce logs msg for repo at most once until msg changes, mirroring
+// the "log a one-line diagnostic and skip the tick" handling ErrRepoHostMismatch
+// gets below. A config error is not transient: retrying it every tick just
+// re-spams the log, so the caller skips the repo (returns nil) after logging.
+func logConfigErrorOnce(ctx context.Context, repo, msg string) {
+	configErrMu.Lock()
+	defer configErrMu.Unlock()
+	if configErrLogged[repo] == msg {
+		return
+	}
+	configErrLogged[repo] = msg
+	slog.ErrorContext(ctx, "loop cannot tick until its config is fixed; skipping",
+		"component", "loop", "loop", repo, "err", msg)
+}
+
 // defaultSchedulerInterval is the time between two scheduled ticks the
 // long-running scheduler runs. With forge webhooks waking the daemon in
 // between, this is the safety-net cadence (cooldown expiry, idle-alert
@@ -468,11 +495,17 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 		}
 	}
 	if repo.AcpxConfigYAML == "" {
-		return fmt.Errorf("loop %s: acpx-config is missing from the config DB; run `agentloop config import` or edit the repo to populate it", repo.Name)
+		// A missing acpx-config is a config error, not a transient one: it will
+		// fail identically on every tick until an operator edits the repo, so
+		// log it once and skip rather than re-spamming the log (and failing the
+		// aggregate daemon tick) every --interval (issue #969).
+		logConfigErrorOnce(ctx, repo.Name, "acpx-config is missing from the config DB; edit the repo in the Web UI to populate it")
+		return nil
 	}
 	acpxConfig, err := agent.ParseConfig([]byte(repo.AcpxConfigYAML))
 	if err != nil {
-		return fmt.Errorf("loop %s: parse acpx-config from DB: %w", repo.Name, err)
+		logConfigErrorOnce(ctx, repo.Name, fmt.Sprintf("acpx-config in the config DB does not parse: %v", err))
+		return nil
 	}
 	// With a mirror registry (daemon mode) the loop reads through the per-loop
 	// mirror-backed CachedClient; otherwise it talks to the forge directly.

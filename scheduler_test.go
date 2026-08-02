@@ -187,11 +187,13 @@ func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 	}
 }
 
-// TestRunLoopFromSourceRejectsEmptyAcpxConfig pins the v2 invariant (issue
-// #687): with the loop/ tree gone, the acpx-config must live in the DB. A
-// repo whose row has an empty acpx_config column is a config error, not a
-// silent no-op.
-func TestRunLoopFromSourceRejectsEmptyAcpxConfig(t *testing.T) {
+// TestRunLoopFromSourceSkipsEmptyAcpxConfig pins the v2 invariant (issue #687):
+// with the loop/ tree gone, the acpx-config must live in the DB. A repo whose
+// row has an empty acpx_config column is a config error — but a persistent one,
+// so runLoopForRepo logs it once and skips (returns nil) rather than re-spamming
+// an identical ERROR (and failing the aggregate daemon tick) every tick forever
+// (issue #969). A second tick for the same unchanged repo must not re-log.
+func TestRunLoopFromSourceSkipsEmptyAcpxConfig(t *testing.T) {
 	repo := &config.Repo{
 		Name: "no-acpx",
 		Config: &config.Config{
@@ -207,16 +209,42 @@ func TestRunLoopFromSourceRejectsEmptyAcpxConfig(t *testing.T) {
 		Prompts: []*config.Prompt{},
 	}
 
+	// Reset the process-global dedup state so this test observes the first-log
+	// path deterministically regardless of test ordering.
+	configErrMu.Lock()
+	delete(configErrLogged, repo.Name)
+	configErrMu.Unlock()
+
+	factoryCalls := 0
 	factory := func(*config.Repo) (agent.Dispatcher, error) {
+		factoryCalls++
 		return nil, nil
 	}
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
 	src := repoSource{name: repo.Name, repo: repo}
-	err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil)
-	if err == nil {
-		t.Fatal("expected an error when acpx-config is missing from the DB, got nil")
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("runLoopFromSource returned err = %v, want nil on missing acpx-config", err)
 	}
-	if !strings.Contains(err.Error(), "acpx-config") {
-		t.Errorf("error should mention acpx-config, got: %v", err)
+	if factoryCalls != 0 {
+		t.Errorf("dispatcher factory called %d times, want 0 (tick should be skipped)", factoryCalls)
+	}
+	if !strings.Contains(buf.String(), "acpx-config") {
+		t.Errorf("log should mention acpx-config, got: %q", buf.String())
+	}
+
+	// A second tick for the same unchanged repo must not re-log the identical
+	// error — that is the whole point of the per-process dedup.
+	buf.Reset()
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("second runLoopFromSource returned err = %v, want nil", err)
+	}
+	if strings.Contains(buf.String(), "acpx-config") {
+		t.Errorf("second tick should not re-log the config error, got: %q", buf.String())
 	}
 }
 
