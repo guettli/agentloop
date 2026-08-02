@@ -488,6 +488,60 @@ func TestAPIv1CreateRepo(t *testing.T) {
 			t.Errorf("Builtin[%q] = false, want true for a default-seeded prompt", name)
 		}
 	}
+	// A create body that omits acpxConfig must still land a tickable repo: the
+	// built-in default is seeded so the tick engine never rejects the row for a
+	// missing acpx-config (issue #969).
+	if repo.AcpxConfigYAML != config.DefaultAcpxConfigYAML {
+		t.Errorf("AcpxConfigYAML = %q, want the seeded default %q", repo.AcpxConfigYAML, config.DefaultAcpxConfigYAML)
+	}
+}
+
+// TestAPIv1CreateRepoStoresAcpxConfig pins that an acpx-config supplied in the
+// create body is persisted verbatim so the operator's own agent config reaches
+// the tick engine, not the default (issue #969).
+func TestAPIv1CreateRepoStoresAcpxConfig(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	const custom = "agent: codex\nglobalArgs:\n  - --approve-all\n"
+	body := `{
+		"name": "with-acpx",
+		"identity": {"repoURL": "https://example.com/x/y", "usernames": ["alice"], "botUsernames": [], "botUsername": "", "exclusionLabels": []},
+		"alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+		"infra": {"workerImage": "", "devcontainer": false},
+		"acpxConfig": "agent: codex\nglobalArgs:\n  - --approve-all\n"
+	}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201 — body=%s", w.Code, w.Body.String())
+	}
+	repo, err := store.LoadOne(context.Background(), "with-acpx")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if repo.AcpxConfigYAML != custom {
+		t.Errorf("AcpxConfigYAML = %q, want the supplied %q", repo.AcpxConfigYAML, custom)
+	}
+}
+
+// TestAPIv1CreateRepoRejectsUnparseableAcpxConfig pins the 400 branch for an
+// acpx-config that agent.ParseConfig cannot decode: the failure lands on the
+// create request the operator can act on, not silently in the tick loop every
+// --interval (issue #969).
+func TestAPIv1CreateRepoRejectsUnparseableAcpxConfig(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	body := `{
+		"name": "bad-acpx",
+		"identity": {"repoURL": "https://example.com/x/y", "usernames": ["alice"], "botUsernames": [], "botUsername": "", "exclusionLabels": []},
+		"alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+		"infra": {"workerImage": "", "devcontainer": false},
+		"acpxConfig": "agent: claude\n  bad: [unclosed"
+	}`
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/repos", body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	if _, err := store.LoadOne(context.Background(), "bad-acpx"); !errors.Is(err, configdb.ErrNotFound) {
+		t.Errorf("rejected create leaked a row: LoadOne err=%v", err)
+	}
 }
 
 // TestAPIv1CreateRepoDuplicate pins the 409 path: creating a repo with a name

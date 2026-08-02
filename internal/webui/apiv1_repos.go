@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/webui/apiv1"
@@ -224,10 +225,23 @@ func buildNewRepo(body apiv1.RepoCreate) (*config.Repo, error) {
 		Devcontainer:         body.Infra.Devcontainer,
 	}
 	cfg.ApplyDefaults()
+	// A repo whose acpx-config is empty is rejected on every tick (see
+	// scheduler.runLoopForRepo), so the UI onboarding flow must carry one.
+	// Fall back to the built-in default when the caller omits it, then parse
+	// it through the same agent.ParseConfig the tick uses so a malformed value
+	// fails here as a 400 instead of silently in the loop (issue #969).
+	acpxYAML := config.DefaultAcpxConfigYAML
+	if body.AcpxConfig != nil && strings.TrimSpace(*body.AcpxConfig) != "" {
+		acpxYAML = *body.AcpxConfig
+	}
+	if _, err := agent.ParseConfig([]byte(acpxYAML)); err != nil {
+		return nil, fmt.Errorf("acpxConfig: %w", err)
+	}
 	repo := &config.Repo{
-		Name:    body.Name,
-		Config:  cfg,
-		Builtin: map[string]bool{},
+		Name:           body.Name,
+		Config:         cfg,
+		Builtin:        map[string]bool{},
+		AcpxConfigYAML: acpxYAML,
 	}
 	if seed {
 		for _, name := range config.DefaultNames {
