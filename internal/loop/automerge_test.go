@@ -2,11 +2,14 @@ package loop
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	gogithub "github.com/google/go-github/v82/github"
 
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
@@ -534,6 +537,132 @@ func TestAutoMergeReviewModeHealsConflict(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected a conflict-fix comment, got %v", f.comments[1])
+	}
+}
+
+// TestAutoMergeUpdatesBranchWhenBehind (issue #970): a CI-green, mergeable PR
+// that is BEHIND its base cannot be merged under a strict required-status-checks
+// ruleset — the merge would 405 every tick with no progress. Instead the loop
+// updates the PR branch (forge-side) and leaves the issue at loop/code-done so
+// the next tick re-polls CI on the refreshed head and merges then.
+func TestAutoMergeUpdatesBranchWhenBehind(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+	d.MergeStateStatus = tracker.MergeStateBehind
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("a BEHIND PR must not be merged, got %+v", f.merged)
+	}
+	if len(f.branchUpdates) != 1 || f.branchUpdates[0] != 7 {
+		t.Fatalf("expected UpdatePRBranch on #7, got %v", f.branchUpdates)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-done") {
+		t.Fatalf("issue should stay at loop/code-done while the branch updates, got %v", got)
+	}
+	found := false
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "behind") && strings.Contains(c, "updated its branch") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected a branch-updated comment, got %v", f.comments[1])
+	}
+}
+
+// TestAutoMergeBehindFallsBackToAgentWhenUpdateUnsupported (issue #970): when
+// the forge has no update-branch endpoint (ErrUpdateBranchUnsupported), the
+// behind-base heal falls back to the agent merge-base-in path — the same
+// resume the definite-conflict case uses — moving the issue to in-process and
+// spending a conflict-fix attempt, instead of retrying a doomed merge.
+func TestAutoMergeBehindFallsBackToAgentWhenUpdateUnsupported(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+	d.MergeStateStatus = tracker.MergeStateBehind
+	f.branchUpdateErr[7] = tracker.ErrUpdateBranchUnsupported
+
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("a BEHIND PR must not be merged, got %+v", f.merged)
+	}
+	if len(f.branchUpdates) != 0 {
+		t.Fatalf("update-branch was unsupported; no successful update expected, got %v", f.branchUpdates)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/code-in-process") {
+		t.Fatalf("update-branch unsupported should resume the agent (in-process), got %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(conflictFixAttemptsKey); !ok || v != "1" {
+		t.Fatalf("conflictFixAttempts = (%q, %v), want (\"1\", true)", v, ok)
+	}
+}
+
+// TestAutoMergeRuleViolationWaitsForHuman (issue #970): a merge the forge
+// rejects with a 405 branch-protection rule violation is terminal-for-now, not
+// a retryable error. The loop records the block (keyed on head SHA), flags the
+// PR for human review, and — crucially — does NOT surface a tick error or
+// re-comment on every subsequent tick while the head is unchanged.
+func TestAutoMergeRuleViolationWaitsForHuman(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-done", "automerge")
+	d := seedReadyPR(f, "7", "abc", tracker.CIStatusSuccess, tracker.MergeableYes)
+	f.mergeErr[7] = &gogithub.ErrorResponse{
+		Response: &http.Response{StatusCode: http.StatusMethodNotAllowed},
+		Message:  "Repository rule violations found",
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	// Tick 1: attempt the merge, hit the 405, record the block and flag for
+	// review — with no tick error (88 identical ERRORs in 3h was the bug).
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (tick 1) must not surface an error: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("rule-blocked PR must not record a merge, got %+v", f.merged)
+	}
+	if !contains(d.Labels, config.DefaultWaitingForReviewLabel) {
+		t.Fatalf("expected waiting-for-review after a rule violation, got %v", d.Labels)
+	}
+	if v, ok, _ := r.store(1).Get(mergeBlockedSHAKey); !ok || v != "abc" {
+		t.Fatalf("mergeBlockedSHA = (%q, %v), want (\"abc\", true)", v, ok)
+	}
+	blockComments := 0
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "rule violation") {
+			blockComments++
+		}
+	}
+	if blockComments != 1 {
+		t.Fatalf("expected exactly one rule-violation comment on tick 1, got %d: %v", blockComments, f.comments[1])
+	}
+
+	// Tick 2, same head SHA: skip the doomed re-merge entirely, no new comment.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (tick 2): %v", err)
+	}
+	blockComments = 0
+	for _, c := range f.comments[1] {
+		if strings.Contains(c, "rule violation") {
+			blockComments++
+		}
+	}
+	if blockComments != 1 {
+		t.Fatalf("a still-blocked PR must not re-comment every tick, got %d: %v", blockComments, f.comments[1])
 	}
 }
 

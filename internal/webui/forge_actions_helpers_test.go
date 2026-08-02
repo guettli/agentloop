@@ -85,6 +85,10 @@ func (f *fakeForge) MergePR(_ context.Context, number int, method string) error 
 	return nil
 }
 
+func (f *fakeForge) UpdatePRBranch(_ context.Context, _ int) error {
+	return nil
+}
+
 func (f *fakeForge) ReopenIssue(_ context.Context, number int) error {
 	if f.reopenErr != nil {
 		return f.reopenErr

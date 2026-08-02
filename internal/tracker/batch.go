@@ -137,7 +137,7 @@ func buildBatchPRStatusQuery(owner, repo string, nums []int) ([]byte, error) {
 	}
 	sb.WriteString("}}")
 	sb.WriteString(" fragment F on PullRequest {")
-	sb.WriteString(" number state merged mergeable baseRefName headRefName headRefOid url updatedAt")
+	sb.WriteString(" number state merged mergeable mergeStateStatus baseRefName headRefName headRefOid url updatedAt")
 	sb.WriteString(" labels(first:50){nodes{name}}")
 	sb.WriteString(" commits(last:1){nodes{commit{statusCheckRollup{state}}}}")
 	sb.WriteString(" }")
@@ -169,16 +169,17 @@ type graphQLBatchResponse struct {
 // "missing" decodable independent of zero values: mergeable is UNKNOWN when
 // null (the GitHub-async case the per-PR REST path also handles).
 type graphQLPullRequest struct {
-	Number      int    `json:"number"`
-	State       string `json:"state"`
-	Merged      bool   `json:"merged"`
-	Mergeable   string `json:"mergeable"`
-	BaseRefName string `json:"baseRefName"`
-	HeadRefName string `json:"headRefName"`
-	HeadRefOid  string `json:"headRefOid"`
-	URL         string `json:"url"`
-	UpdatedAt   string `json:"updatedAt"`
-	Labels      struct {
+	Number           int    `json:"number"`
+	State            string `json:"state"`
+	Merged           bool   `json:"merged"`
+	Mergeable        string `json:"mergeable"`
+	MergeStateStatus string `json:"mergeStateStatus"`
+	BaseRefName      string `json:"baseRefName"`
+	HeadRefName      string `json:"headRefName"`
+	HeadRefOid       string `json:"headRefOid"`
+	URL              string `json:"url"`
+	UpdatedAt        string `json:"updatedAt"`
+	Labels           struct {
 		Nodes []struct {
 			Name string `json:"name"`
 		} `json:"nodes"`
@@ -227,17 +228,18 @@ func (p *graphQLPullRequest) toStatus(number int) *PRStatus {
 	mergeability := graphQLMergeable(p.Mergeable)
 	ci := graphQLStatusCheckRollupVerdict(p)
 	return &PRStatus{
-		Number:       number,
-		State:        state,
-		Mergeability: mergeability,
-		Merged:       merged,
-		Head:         p.HeadRefName,
-		Base:         p.BaseRefName,
-		HeadSHA:      p.HeadRefOid,
-		HTMLURL:      p.URL,
-		Labels:       labels,
-		UpdatedAt:    parseGraphQLTime(p.UpdatedAt),
-		CIStatus:     ci,
+		Number:           number,
+		State:            state,
+		Mergeability:     mergeability,
+		MergeStateStatus: strings.ToUpper(strings.TrimSpace(p.MergeStateStatus)),
+		Merged:           merged,
+		Head:             p.HeadRefName,
+		Base:             p.BaseRefName,
+		HeadSHA:          p.HeadRefOid,
+		HTMLURL:          p.URL,
+		Labels:           labels,
+		UpdatedAt:        parseGraphQLTime(p.UpdatedAt),
+		CIStatus:         ci,
 	}
 }
 

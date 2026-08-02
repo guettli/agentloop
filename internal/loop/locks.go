@@ -228,6 +228,15 @@ const codePRCIStatusKey = "code-pr-ci-status"
 // path can still find the parent on subsequent ticks.
 const stackParentKey = "stack-parent"
 
+// mergeBlockedSHAKey is the per-issue meta key recording the PR head SHA at
+// which an auto-merge attempt hit a branch-protection ruleset the loop cannot
+// satisfy on its own (a 405 rule violation — issue #970). While the stored SHA
+// still matches the PR head, pollAutoMerge skips the doomed re-merge and keeps
+// the PR flagged for a human; a new commit (or a branch update) changes the
+// head SHA, clears the block and lets the loop retry the merge once. Cleared on
+// a successful merge and by cleanup on terminal transitions.
+const mergeBlockedSHAKey = "merge-blocked-sha"
+
 // retargetAttemptsKey is the per-issue meta key counting how many times the
 // loop has tried (and failed) to UpdatePRBase a stacked PR back to the
 // configured base branch after its parent merged. Bounded so a forge that
