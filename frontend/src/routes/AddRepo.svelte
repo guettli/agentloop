@@ -34,6 +34,12 @@
   let extraUsername = $state("");
   let extras = $state<string[]>([]);
   let seedDefaultPrompts = $state(true);
+  // acpx-config is the per-repo agent config the tick engine parses on every
+  // run; a repo without one is rejected on every tick (issue #969). Prefill the
+  // built-in default (mirrors config.DefaultAcpxConfigYAML) so the common case
+  // is one click; the operator can edit or replace it before creating.
+  const DEFAULT_ACPX_CONFIG = "agent: claude\nglobalArgs:\n  - --approve-all\n";
+  let acpxConfig = $state(DEFAULT_ACPX_CONFIG);
 
   let error = $state<string | null>(null);
   let busy = $state(false);
@@ -212,6 +218,7 @@
       },
       infra: { workerImage: "", devcontainer: false },
       seedDefaultPrompts,
+      acpxConfig,
     };
     busy = true;
     try {
@@ -336,6 +343,21 @@
       <span style="display:inline;margin:0">
         Seed default prompts <span class="muted">(embedded <code>plan</code> and <code>code</code>)</span>
       </span>
+    </label>
+
+    <label class="field">
+      <span>
+        acpx-config
+        <span class="muted">(which agent to run and its flags — the tick engine
+          parses this on every run)</span>
+      </span>
+      <textarea
+        bind:value={acpxConfig}
+        rows="4"
+        spellcheck="false"
+        autocomplete="off"
+        style="font-family:var(--mono, monospace)"
+      ></textarea>
     </label>
 
     {#if error}<p class="error">{error}</p>{/if}

@@ -9,6 +9,14 @@ import (
 // under this name so the worker's LoadConfig call sees the standard shape.
 const AcpxConfigFilename = "acpx-config"
 
+// DefaultAcpxConfigYAML is the acpx-config seeded for a repo created through
+// the Web UI when the operator supplies no config of their own. Most repos
+// share this minimal "run Claude, approve every tool call" shape; it can be
+// edited afterward on the repo's detail page. A repo must have a non-empty,
+// parseable acpx-config or the tick engine rejects it (see scheduler.go), so
+// the create path falls back to this rather than storing an empty string.
+const DefaultAcpxConfigYAML = "agent: claude\nglobalArgs:\n  - --approve-all\n"
+
 // Repo is one repository's full configuration as it lives in the config DB
 // (or, for tests only, a temp directory the LoadRepo helper below reads).
 type Repo struct {
