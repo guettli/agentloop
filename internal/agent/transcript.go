@@ -57,6 +57,12 @@ type Transcript struct {
 	ContextSize int
 	CostUSD     float64
 
+	// Model is the effective model id the session bound to, read from the ACP
+	// session/new response's model-state (or a `_meta` model hint). Mirrors
+	// Result.Model — see there for why this is distinct from the requested
+	// --model (issue #975). Empty when the stream carried no model id.
+	Model string
+
 	StopReason   string
 	ErrorMessage string
 	ErrorKind    string
@@ -76,6 +82,8 @@ type transcriptMsg struct {
 	Result *struct {
 		StopReason string          `json:"stopReason"`
 		Usage      *usageBreakdown `json:"usage"`
+		Models     *modelState     `json:"models"`
+		Meta       *modelMeta      `json:"_meta"`
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
@@ -83,6 +91,7 @@ type transcriptMsg struct {
 			ErrorKind string `json:"errorKind"`
 		} `json:"data"`
 	} `json:"error"`
+	Meta *modelMeta `json:"_meta"`
 }
 
 // updateMsg is the inner session/update payload. content has two distinct
@@ -100,10 +109,14 @@ type updateMsg struct {
 	Meta          struct {
 		ClaudeCode struct {
 			ToolName string `json:"toolName"`
+			Model    string `json:"model"`
+			ModelID  string `json:"modelId"`
 		} `json:"claudeCode"`
 		// Usage is populated on usage_update notifications whose sender
 		// used the documented envelope; nil otherwise.
-		Usage *usageBreakdown `json:"usage"`
+		Usage   *usageBreakdown `json:"usage"`
+		Model   string          `json:"model"`
+		ModelID string          `json:"modelId"`
 	} `json:"_meta"`
 	// Fields carried by usage_update notifications. See Result for the
 	// semantics of each field.
@@ -168,10 +181,28 @@ func ParseTranscript(data []byte) Transcript {
 		if err := json.Unmarshal(line, &m); err != nil {
 			continue
 		}
+		// Effective model — see Result.Model. The session/new response's
+		// model-state is authoritative; a `_meta` hint on the result or the
+		// top-level message is a fallback. Last non-empty id wins.
+		if m.Result != nil {
+			if m.Result.Models != nil && m.Result.Models.CurrentModelID != "" {
+				t.Model = m.Result.Models.CurrentModelID
+			} else if id := m.Result.Meta.model(); id != "" {
+				t.Model = id
+			}
+		}
+		if id := m.Meta.model(); id != "" {
+			t.Model = id
+		}
 		if m.Method == "session/update" && len(m.Params.Update) > 0 {
 			var u updateMsg
 			if err := json.Unmarshal(m.Params.Update, &u); err != nil {
 				continue
+			}
+			for _, v := range []string{u.Meta.Model, u.Meta.ModelID, u.Meta.ClaudeCode.Model, u.Meta.ClaudeCode.ModelID} {
+				if v != "" {
+					t.Model = v
+				}
 			}
 			switch u.SessionUpdate {
 			case "agent_message_chunk":

@@ -314,3 +314,40 @@ func TestSyncIssueUILinkStripsLegacySummaryBlock(t *testing.T) {
 		t.Errorf("user-authored body must be preserved, got:\n%s", updated.Body)
 	}
 }
+
+// TestWriteRunStatsModel verifies the effective model from the ACP stream is
+// persisted to the sidecar so retro can group by model without re-parsing
+// output.json, and that a run with no model omits the key entirely (issue #975).
+func TestWriteRunStatsModel(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 27, 19, 14, 0, 0, time.UTC)
+
+	writeRunStats(dir, agent.Result{Model: "claude-sonnet-4-5", ContextSize: 200000}, true, false, now)
+
+	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
+	if err != nil {
+		t.Fatalf("read run-stats.json: %v", err)
+	}
+	var got runStats
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Model != "claude-sonnet-4-5" {
+		t.Errorf("Model = %q, want claude-sonnet-4-5", got.Model)
+	}
+	if got.ContextSize != 200000 {
+		t.Errorf("ContextSize = %d, want 200000", got.ContextSize)
+	}
+
+	// A modelless run must omit the key so old sidecar consumers see the same
+	// shape they always did.
+	dir2 := t.TempDir()
+	writeRunStats(dir2, agent.Result{}, true, false, now)
+	data2, err := os.ReadFile(filepath.Join(dir2, "run-stats.json"))
+	if err != nil {
+		t.Fatalf("read run-stats.json: %v", err)
+	}
+	if strings.Contains(string(data2), `"model"`) {
+		t.Errorf("run-stats.json for a modelless run must omit model, got %s", data2)
+	}
+}
