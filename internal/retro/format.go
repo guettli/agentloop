@@ -35,6 +35,18 @@ func FormatText(w io.Writer, rep *Report) error {
 		}
 	}
 
+	if len(rep.ByModel) > 0 {
+		fw.printf("\nBy model:\n")
+		fw.printf("  %-28s %6s %6s %6s %10s %11s\n",
+			"model", "runs", "ok", "fail", "peak-ctx", "cost(USD)")
+		for _, ms := range rep.ByModel {
+			fw.printf("  %-28s %6d %6d %6d %10d %11.4f\n",
+				truncate(ms.Model, 28),
+				ms.Runs, ms.Successes, ms.Failures,
+				ms.PeakContextUsed, ms.EstimatedCostUSD)
+		}
+	}
+
 	if len(rep.TopRetried) > 0 {
 		fw.printf("\nTop retried issues:\n")
 		fw.printf("  %-24s %6s %6s %6s\n", "loop/issue", "runs", "ok", "fail")
@@ -47,12 +59,13 @@ func FormatText(w io.Writer, rep *Report) error {
 
 	if len(rep.TopExpensive) > 0 {
 		fw.printf("\nMost expensive successful runs:\n")
-		fw.printf("  %-24s %-24s %10s %12s\n",
-			"loop/issue", "run", "cost(USD)", "tokens(in+out)")
+		fw.printf("  %-24s %-24s %-20s %10s %12s\n",
+			"loop/issue", "run", "model", "cost(USD)", "tokens(in+out)")
 		for _, r := range rep.TopExpensive {
-			fw.printf("  %-24s %-24s %10.4f %12d\n",
+			fw.printf("  %-24s %-24s %-20s %10.4f %12d\n",
 				fmt.Sprintf("%s#%d", r.Loop, r.IssueNumber),
 				shortenRun(r.RunName),
+				modelLabel(r.Model),
 				estimateCost(r),
 				int64(r.InputTokens)+int64(r.OutputTokens))
 		}
@@ -61,9 +74,9 @@ func FormatText(w io.Writer, rep *Report) error {
 	if len(rep.FailedRuns) > 0 {
 		fw.printf("\nFailed runs (newest first):\n")
 		for _, r := range rep.FailedRuns {
-			fw.printf("  %s %s#%d [%s]\n",
+			fw.printf("  %s %s#%d [%s] %s\n",
 				r.EndTime.UTC().Format(time.RFC3339),
-				r.Loop, r.IssueNumber, r.FailureClass)
+				r.Loop, r.IssueNumber, r.FailureClass, modelLabel(r.Model))
 			if r.ErrorMessage != "" {
 				fw.printf("    %s\n", truncate(r.ErrorMessage, maxErrorMessageWidth))
 			}
@@ -96,6 +109,16 @@ func shortenRun(name string) string {
 		trimmed = trimmed[:i]
 	}
 	return runPrefix + strings.TrimSuffix(trimmed, "Z")
+}
+
+// modelLabel renders a run's model id for an inline table cell, substituting
+// ModelUnknown when the sidecar recorded none so a blank column never reads as
+// "no model ran" (issue #975).
+func modelLabel(model string) string {
+	if model == "" {
+		return ModelUnknown
+	}
+	return truncate(model, 20)
 }
 
 // truncate returns s clipped to max runes with a trailing "…" when it had to
