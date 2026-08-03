@@ -60,6 +60,7 @@ type runFixture struct {
 	outputTok   int
 	contextUsed int
 	costUSD     float64
+	model       string
 	output      string
 	startFail   *startFailureOnDisk
 }
@@ -119,6 +120,7 @@ func writeRun(t *testing.T, dataDir string, r runFixture) {
 		OutputTokens: r.outputTok,
 		ContextUsed:  r.contextUsed,
 		CostUSD:      r.costUSD,
+		Model:        r.model,
 		Success:      r.success,
 	}
 	body, err := json.Marshal(stats)
@@ -452,5 +454,76 @@ func TestClassifyFailureFallsBackToStartFailure(t *testing.T) {
 	}
 	if !strings.Contains(rep.FailedRuns[0].ErrorMessage, "evicted") {
 		t.Errorf("error message = %q, want to mention Pod eviction", rep.FailedRuns[0].ErrorMessage)
+	}
+}
+
+// TestBuildByModel is issue #975: runs group by the effective model recorded in
+// run-stats.json, and runs with no model bucket under ModelUnknown so the pre-
+// change sidecars still tally. The 200k vs 1M head-room question is answerable
+// once the model rides alongside contextUsed in each bucket.
+func TestBuildByModel(t *testing.T) {
+	store := seedStore(t, "sharedinbox")
+	dataDir := t.TempDir()
+	now := time.Date(2026, 7, 27, 20, 0, 0, 0, time.UTC)
+
+	// Two Sonnet (200k) runs, one killed; one Opus (1M) success; one legacy run
+	// with no model recorded.
+	writeRun(t, dataDir, runFixture{
+		loopName: "sharedinbox", issue: 418,
+		start: now.Add(-90 * time.Minute), end: now.Add(-60 * time.Minute),
+		success: false, model: "claude-sonnet-4-5", contextUsed: 169808,
+	})
+	writeRun(t, dataDir, runFixture{
+		loopName: "sharedinbox", issue: 375,
+		start: now.Add(-80 * time.Minute), end: now.Add(-55 * time.Minute),
+		success: true, model: "claude-sonnet-4-5", contextUsed: 100000,
+		inputTok: 1000, outputTok: 500,
+	})
+	writeRun(t, dataDir, runFixture{
+		loopName: "sharedinbox", issue: 406,
+		start: now.Add(-70 * time.Minute), end: now.Add(-50 * time.Minute),
+		success: true, model: "claude-opus-4-8", contextUsed: 285113,
+		inputTok: 2000, outputTok: 800,
+	})
+	writeRun(t, dataDir, runFixture{
+		loopName: "sharedinbox", issue: 999,
+		start: now.Add(-40 * time.Minute), end: now.Add(-30 * time.Minute),
+		success: true, contextUsed: 50000,
+	})
+
+	opts := Options{Since: now.Add(-3 * 24 * time.Hour), Until: now}
+	rep, err := Build(context.Background(), store, dataDir, opts)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	byModel := make(map[string]ModelSummary)
+	for _, ms := range rep.ByModel {
+		byModel[ms.Model] = ms
+	}
+	if len(byModel) != 3 {
+		t.Fatalf("ByModel has %d buckets, want 3: %+v", len(byModel), rep.ByModel)
+	}
+	// Sonnet: 2 runs (1 ok, 1 fail), peak context 169808.
+	sonnet := byModel["claude-sonnet-4-5"]
+	if sonnet.Runs != 2 || sonnet.Successes != 1 || sonnet.Failures != 1 {
+		t.Errorf("sonnet = %+v, want runs=2 ok=1 fail=1", sonnet)
+	}
+	if sonnet.PeakContextUsed != 169808 {
+		t.Errorf("sonnet PeakContextUsed = %d, want 169808", sonnet.PeakContextUsed)
+	}
+	// Opus: 1 success.
+	opus := byModel["claude-opus-4-8"]
+	if opus.Runs != 1 || opus.Successes != 1 {
+		t.Errorf("opus = %+v, want runs=1 ok=1", opus)
+	}
+	// The legacy modelless run buckets under ModelUnknown.
+	unknown := byModel[ModelUnknown]
+	if unknown.Runs != 1 {
+		t.Errorf("%s = %+v, want runs=1", ModelUnknown, unknown)
+	}
+	// Sorted by Runs desc: Sonnet (2 runs) leads.
+	if rep.ByModel[0].Model != "claude-sonnet-4-5" {
+		t.Errorf("ByModel[0] = %q, want claude-sonnet-4-5 (most runs)", rep.ByModel[0].Model)
 	}
 }

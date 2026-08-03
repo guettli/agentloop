@@ -93,6 +93,19 @@ type Result struct {
 	// even on a genuine run. A non-USD currency is dropped rather than
 	// silently converted.
 	CostUSD float64
+
+	// Model is the effective model id the session bound to, read from the
+	// ACP session/new response's model-state (models.currentModelId) — or,
+	// for adapters that repeat it, from a `_meta` model hint on any message.
+	// This is the model that *produced* the run, distinct from the --model
+	// the loop requested via acpx-config: acpx may fall back to a different
+	// model, and a resumed session keeps whichever model it first bound to,
+	// so the requested config is not a reliable record of what actually ran
+	// (issue #975). The model-state is emitted at the very start of the
+	// stream (right after initialize), so it is captured even for a run that
+	// is later killed at the agent timeout. Empty when the stream carried no
+	// model id — recording nothing is preferred over recording a wrong one.
+	Model string
 }
 
 // routeMarker matches "<!-- loop-route: TOKEN -->" with surrounding whitespace.
@@ -138,6 +151,11 @@ type rpcMsg struct {
 	Result *struct {
 		StopReason string          `json:"stopReason"`
 		Usage      *usageBreakdown `json:"usage"`
+		// Models is the ACP SessionModelState carried on the session/new
+		// response: the id of the model the session actually bound to. The
+		// authoritative source for Result.Model (issue #975).
+		Models *modelState `json:"models"`
+		Meta   *modelMeta  `json:"_meta"`
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
@@ -145,6 +163,39 @@ type rpcMsg struct {
 			ErrorKind string `json:"errorKind"`
 		} `json:"data"`
 	} `json:"error"`
+	Meta *modelMeta `json:"_meta"`
+}
+
+// modelState mirrors the ACP SessionModelState object. Only the id of the
+// currently bound model is needed here; the availableModels list is ignored.
+type modelState struct {
+	CurrentModelID string `json:"currentModelId"`
+}
+
+// modelMeta picks the effective model id out of a `_meta` envelope for adapters
+// that surface it there instead of (or as well as) the SessionModelState — the
+// claude-agent-acp adapter nests its extras under `_meta.claudeCode`, so both
+// the top-level and the claudeCode-nested keys are probed. Empty when absent.
+type modelMeta struct {
+	Model      string `json:"model"`
+	ModelID    string `json:"modelId"`
+	ClaudeCode struct {
+		Model   string `json:"model"`
+		ModelID string `json:"modelId"`
+	} `json:"claudeCode"`
+}
+
+// model returns the first non-empty model id carried by the envelope, or "".
+func (m *modelMeta) model() string {
+	if m == nil {
+		return ""
+	}
+	for _, v := range []string{m.Model, m.ModelID, m.ClaudeCode.Model, m.ClaudeCode.ModelID} {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // updateEnvelope is the params.update payload of a session/update. It carries
@@ -163,7 +214,13 @@ type updateEnvelope struct {
 	Size int             `json:"size"`
 	Cost *usageCostField `json:"cost"`
 	Meta *struct {
-		Usage *usageBreakdown `json:"usage"`
+		Usage      *usageBreakdown `json:"usage"`
+		Model      string          `json:"model"`
+		ModelID    string          `json:"modelId"`
+		ClaudeCode struct {
+			Model   string `json:"model"`
+			ModelID string `json:"modelId"`
+		} `json:"claudeCode"`
 	} `json:"_meta"`
 	// Top-level breakdown fields for adapters that skip the _meta envelope.
 	// A pointer so an absent field decodes as nil and we can tell "no
@@ -324,6 +381,13 @@ func ParseResult(data []byte) Result {
 			continue
 		}
 		sawJSON = true
+		// The effective model is reported on the session/new response's
+		// model-state and, for some adapters, echoed in a `_meta` hint. Take
+		// the last non-empty id seen so a mid-run model change (a resumed
+		// session rebinding) is reflected; never clear a known id with "".
+		if id := messageModel(m); id != "" {
+			res.Model = id
+		}
 		if m.Method == "session/update" {
 			switch m.Params.Update.SessionUpdate {
 			case "agent_message_chunk":
@@ -434,6 +498,33 @@ func ParseResult(data []byte) Result {
 	// resume — the loop runner must escalate instead of relaunching.
 	res.Crashed = sawJSON && !sawResult && res.ErrorMessage == ""
 	return res
+}
+
+// messageModel returns the effective model id an ACP message carries, or "".
+// The authoritative source is the session/new response's SessionModelState
+// (result.models.currentModelId); a `_meta` model hint on the result, the
+// top-level message or a session/update notification is accepted as a fallback
+// for adapters that report the model there instead (issue #975).
+func messageModel(m rpcMsg) string {
+	if m.Result != nil {
+		if m.Result.Models != nil && m.Result.Models.CurrentModelID != "" {
+			return m.Result.Models.CurrentModelID
+		}
+		if id := m.Result.Meta.model(); id != "" {
+			return id
+		}
+	}
+	if id := m.Meta.model(); id != "" {
+		return id
+	}
+	if meta := m.Params.Update.Meta; meta != nil {
+		for _, v := range []string{meta.Model, meta.ModelID, meta.ClaudeCode.Model, meta.ClaudeCode.ModelID} {
+			if v != "" {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // mergeUsageBreakdown copies each non-zero field from a running usage_update

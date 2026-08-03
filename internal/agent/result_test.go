@@ -830,3 +830,59 @@ func TestIsAuthError(t *testing.T) {
 		t.Error("IsAuthError must not fire on an empty result")
 	}
 }
+
+// TestParseResultModelFromSessionNew is issue #975: the effective model is
+// read from the ACP session/new response's model-state (models.currentModelId).
+// The response lands at the very start of the stream, so the model is captured
+// even when the run is later killed mid-turn.
+func TestParseResultModelFromSessionNew(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"claude-opus-4-8","availableModels":[{"modelId":"claude-opus-4-8"},{"modelId":"claude-sonnet-4-5"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn"}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Model != "claude-opus-4-8" {
+		t.Errorf("Model = %q, want claude-opus-4-8", r.Model)
+	}
+}
+
+// TestParseResultModelCapturedBeforeCrash mirrors the issue's killed-at-timeout
+// case: the model-state arrives, the run streams a usage_update, then the
+// process dies with no terminal result. The model must still be recorded.
+func TestParseResultModelCapturedBeforeCrash(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"claude-sonnet-4-5"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":169808,"size":200000}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Model != "claude-sonnet-4-5" {
+		t.Errorf("Model = %q, want claude-sonnet-4-5", r.Model)
+	}
+	if r.Crashed != true {
+		t.Errorf("Crashed = %v, want true (no terminal result)", r.Crashed)
+	}
+	if r.ContextSize != 200000 {
+		t.Errorf("ContextSize = %d, want 200000", r.ContextSize)
+	}
+}
+
+// TestParseResultModelFromMeta covers an adapter that reports the model in a
+// `_meta.claudeCode` hint on the terminal result instead of the SessionModelState.
+func TestParseResultModelFromMeta(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","_meta":{"claudeCode":{"model":"claude-haiku-4-5"}}}}
+`
+	r := ParseResult([]byte(stream))
+	if r.Model != "claude-haiku-4-5" {
+		t.Errorf("Model = %q, want claude-haiku-4-5", r.Model)
+	}
+}
+
+// TestParseResultNoModel asserts a stream that carries no model id leaves Model
+// empty — recording nothing is preferred over recording a wrong value (#975).
+func TestParseResultNoModel(t *testing.T) {
+	r := ParseResult([]byte(successStream))
+	if r.Model != "" {
+		t.Errorf("Model = %q, want empty (no model id in stream)", r.Model)
+	}
+}

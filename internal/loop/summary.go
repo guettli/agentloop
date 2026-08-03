@@ -63,7 +63,15 @@ type runStats struct {
 	ContextUsed       int       `json:"contextUsed,omitempty"`
 	ContextSize       int       `json:"contextSize,omitempty"`
 	CostUSD           float64   `json:"costUSD,omitempty"`
-	Success           bool      `json:"success"`
+	// Model is the effective model id the run bound to, read from the ACP
+	// stream (see agent.Result.Model). It pairs with ContextSize so retro can
+	// group cost and failures by model without re-parsing the multi-MB
+	// output.json — a 200k-window run and a 1M-window run are otherwise
+	// indistinguishable in the sidecar (issue #975). Empty when the stream
+	// carried no model id (older acpx builds, or a run that never got past
+	// session setup) and on sidecars written before this field existed.
+	Model   string `json:"model,omitempty"`
+	Success bool   `json:"success"`
 	// RateLimited flags an unsuccessful run that finishOne classified as an
 	// Anthropic quota event (see rateLimitWait). Retros and the per-issue
 	// timeline distinguish these from real agent failures — a quota miss
@@ -100,6 +108,7 @@ func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, n
 		ContextUsed:       res.ContextUsed,
 		ContextSize:       res.ContextSize,
 		CostUSD:           res.CostUSD,
+		Model:             res.Model,
 		Success:           success,
 		RateLimited:       rateLimited,
 	}

@@ -135,6 +135,13 @@ type Report struct {
 	// auth, timeout, crash, infra, transient, other, no_output), sorted by
 	// Count desc.
 	FailureClasses []FailureClassCount `json:"failureClasses"`
+
+	// ByModel groups runs by the effective model that produced them (issue
+	// #975), sorted by Runs desc. Answers "which model burnt the budget /
+	// hit the failures / came closest to filling its context?" — the 200k vs
+	// 1M head-room question that ContextSize alone could not settle. Runs
+	// whose sidecar carried no model id bucket under ModelUnknown.
+	ByModel []ModelSummary `json:"byModel"`
 }
 
 // IssueSummary is one issue's contribution to the report.
@@ -163,6 +170,11 @@ type RunSummary struct {
 	InputTokens  int       `json:"inputTokens"`
 	OutputTokens int       `json:"outputTokens"`
 	ContextUsed  int       `json:"contextUsed"`
+	// Model is the effective model id recorded in run-stats.json, or empty
+	// when the sidecar carried none (older acpx builds, or a run written
+	// before the field existed). Groups cost and failures by model (issue
+	// #975).
+	Model string `json:"model,omitempty"`
 	// ErrorKind is the classified errorKind (e.g. "rate_limit") from
 	// output.json, or empty when the failure did not carry one.
 	ErrorKind string `json:"errorKind,omitempty"`
@@ -179,6 +191,25 @@ type RunSummary struct {
 type FailureClassCount struct {
 	Class string `json:"class"`
 	Count int    `json:"count"`
+}
+
+// ModelUnknown is the bucket label for runs whose run-stats.json carried no
+// model id — older acpx builds, runs written before the field existed, or a
+// run that never got past session setup. Kept as a constant so the formatter
+// can reference it without a magic string.
+const ModelUnknown = "(unknown)"
+
+// ModelSummary is one model's contribution to the report — the per-model
+// breakdown that lets retro tell a 200k-window run from a 1M-window one
+// without re-parsing output.json (issue #975).
+type ModelSummary struct {
+	Model            string  `json:"model"`
+	Runs             int     `json:"runs"`
+	Successes        int     `json:"successes"`
+	Failures         int     `json:"failures"`
+	TotalCostUSD     float64 `json:"totalCostUSD"`
+	EstimatedCostUSD float64 `json:"estimatedCostUSD"`
+	PeakContextUsed  int     `json:"peakContextUsed"`
 }
 
 // Failure-class labels. Kept as constants so a caller (or a formatter) can
@@ -205,6 +236,7 @@ type runStatsOnDisk struct {
 	TotalTokens  int       `json:"totalTokens,omitempty"`
 	ContextUsed  int       `json:"contextUsed,omitempty"`
 	CostUSD      float64   `json:"costUSD,omitempty"`
+	Model        string    `json:"model,omitempty"`
 	Success      bool      `json:"success"`
 }
 
@@ -292,6 +324,7 @@ func Build(ctx context.Context, store *configdb.Store, dataDir string, opts Opti
 	rep.TopExpensive = topExpensive(allRuns, limit)
 	rep.FailedRuns = collectFailedRuns(allRuns, 5*limit)
 	rep.FailureClasses = collectFailureClasses(allRuns)
+	rep.ByModel = collectByModel(allRuns)
 	return rep, nil
 }
 
@@ -328,6 +361,7 @@ func readRunSummary(loopName string, issueNumber int, runName, runDir string, op
 		InputTokens:  st.InputTokens,
 		OutputTokens: st.OutputTokens,
 		ContextUsed:  st.ContextUsed,
+		Model:        st.Model,
 	}
 	if t, ok := runStartFromName(runName); ok {
 		rs.StartTime = t
@@ -601,6 +635,47 @@ func collectFailureClasses(runs []RunSummary) []FailureClassCount {
 			return out[i].Count > out[j].Count
 		}
 		return out[i].Class < out[j].Class
+	})
+	return out
+}
+
+// collectByModel groups every run by its effective model and returns the
+// per-model totals sorted by Runs desc (Model asc as tiebreaker). Runs with no
+// recorded model bucket under ModelUnknown so pre-change sidecars still tally.
+// The estimated cost uses the same lower-bound fallback as the report totals.
+func collectByModel(runs []RunSummary) []ModelSummary {
+	byModel := make(map[string]*ModelSummary)
+	for _, r := range runs {
+		model := r.Model
+		if model == "" {
+			model = ModelUnknown
+		}
+		agg, ok := byModel[model]
+		if !ok {
+			agg = &ModelSummary{Model: model}
+			byModel[model] = agg
+		}
+		agg.Runs++
+		if r.Success {
+			agg.Successes++
+		} else {
+			agg.Failures++
+		}
+		agg.TotalCostUSD += r.CostUSD
+		agg.EstimatedCostUSD += estimateCost(r)
+		if r.ContextUsed > agg.PeakContextUsed {
+			agg.PeakContextUsed = r.ContextUsed
+		}
+	}
+	out := make([]ModelSummary, 0, len(byModel))
+	for _, s := range byModel {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Runs != out[j].Runs {
+			return out[i].Runs > out[j].Runs
+		}
+		return out[i].Model < out[j].Model
 	})
 	return out
 }

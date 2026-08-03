@@ -328,3 +328,28 @@ func itoa(i int) string {
 	}
 	return string(buf[pos:])
 }
+
+// TestParseTranscriptModel mirrors ParseResult: the effective model is read
+// from the session/new response's model-state so the per-run Web UI can show
+// which model produced the transcript (issue #975).
+func TestParseTranscriptModel(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"claude-opus-4-8"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	tr := ParseTranscript([]byte(stream))
+	if tr.Model != "claude-opus-4-8" {
+		t.Errorf("Model = %q, want claude-opus-4-8", tr.Model)
+	}
+}
+
+// TestParseTranscriptNoModel asserts a modelless stream leaves Model empty.
+func TestParseTranscriptNoModel(t *testing.T) {
+	stream := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+`
+	tr := ParseTranscript([]byte(stream))
+	if tr.Model != "" {
+		t.Errorf("Model = %q, want empty", tr.Model)
+	}
+}
