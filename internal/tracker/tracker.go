@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	forges "github.com/git-pkgs/forge"
@@ -428,6 +429,14 @@ type Client struct {
 	// forgeapi.Transport so every call lands in the metrics registry
 	// (issue #512). nil falls back to http.DefaultClient via http().
 	httpClient *http.Client
+
+	// tokenExpMu guards the last-seen forge-token expiry, refreshed as a side
+	// effect of every authenticated REST call from noteTokenExpiryHeader and
+	// read back by ForgeTokenExpiry so the loop can surface an "expires in N
+	// days" heads-up without an extra endpoint (issue #973).
+	tokenExpMu sync.Mutex
+	tokenExp   time.Time
+	tokenExpOK bool
 }
 
 // Option configures a Client built by New / NewWithToken. Options are

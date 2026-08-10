@@ -99,6 +99,25 @@ export type AgentQuotaStatus = {
   loops?: { name: string; limitedUntil: string }[];
 };
 
+// ForgeAuthStatus mirrors the hand-written /api/v1/forge-auth response (see
+// internal/webui/forgetoken.go). It reports the shared forge token's health so
+// the SPA can render a global banner (issue #973): action-required once loops
+// come back 401, low-severity while the token is still valid but within a week
+// of expiry.
+export type ForgeAuthStatus = {
+  // unauthorized is true when at least one loop's forge calls are currently
+  // 401ing — the token is invalid, revoked or expired.
+  unauthorized: boolean;
+  unauthorizedLoops?: string[];
+  // expiresAt is the soonest token expiry across loops, when the forge
+  // reported one.
+  expiresAt?: string;
+  // expiringSoon is true when the token is still valid but within a week of
+  // expiry; it drives the low-severity heads-up banner.
+  expiringSoon: boolean;
+  daysUntilExpiry?: number;
+};
+
 // ApiError carries the HTTP status and the optional machine-readable `code`
 // (e.g. "forge-not-connected") so callers branch without parsing prose.
 export class ApiError extends Error {
@@ -334,6 +353,10 @@ export const api = {
   // Anthropic-quota banner (internal/webui/agentquota.go). Powers the global
   // "agent hit the limit" banner in App.svelte (issue #909).
   getAgentQuota: () => request<AgentQuotaStatus>("GET", "/api/v1/agent-quota"),
+
+  // Forge-token health banner (internal/webui/forgetoken.go). Powers the global
+  // "forge token unauthorized / expiring soon" banner in App.svelte (issue #973).
+  getForgeAuth: () => request<ForgeAuthStatus>("GET", "/api/v1/forge-auth"),
 
   logout: () => request<void>("POST", "/logout"),
 

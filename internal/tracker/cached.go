@@ -712,6 +712,19 @@ func (c *CachedClient) CheckRepoWriteAccess(ctx context.Context) error {
 	return verdict
 }
 
+// ForgeTokenExpiry delegates to the underlying client's last-seen forge-token
+// expiry (issue #973). The write-access probe above funnels through the same
+// Client, so its response header has already refreshed the value; this just
+// exposes it through the CachedClient wrapper the daemon actually holds.
+func (c *CachedClient) ForgeTokenExpiry() (time.Time, bool) {
+	if fe, ok := c.under.(interface {
+		ForgeTokenExpiry() (time.Time, bool)
+	}); ok {
+		return fe.ForgeTokenExpiry()
+	}
+	return time.Time{}, false
+}
+
 // cacheWriteAccessVerdict stamps the in-memory write-access cache with the
 // underlying verdict, returning the same error so callers can chain on it.
 // Transient probe failures (anything that is not nil or ErrNoWriteAccess) are

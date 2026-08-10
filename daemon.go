@@ -13,6 +13,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/buildinfo"
 	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/forgetoken"
 	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/installhist"
 	"github.com/guettli/agentloop/internal/k8s"
@@ -139,6 +140,12 @@ func newDaemonCmd() *cobra.Command {
 			// every loop reports into it and the Web UI banner + per-loop
 			// detail observe a single coherent snapshot (issue #511).
 			rateLimits := ratelimits.New()
+
+			// One forge-token health tracker per process, shared the same way
+			// so a 401/expiry outage on the shared token surfaces once in the
+			// Web UI banner + operator alert instead of a silent 401 per loop
+			// per tick (issue #973).
+			forgeAuth := forgetoken.New()
 
 			ctx := cmd.Context()
 
@@ -269,6 +276,7 @@ func newDaemonCmd() *cobra.Command {
 				DefaultWebhookSecret:  webhookSecret,
 				Metrics:               reg,
 				RateLimits:            rateLimits,
+				ForgeAuth:             forgeAuth,
 				OTelStore:             otelStore,
 				ForgeUsage:            otelStore,
 				TokenEncKey:           tokenEncKey,
@@ -338,6 +346,7 @@ func newDaemonCmd() *cobra.Command {
 				WorkerBinary: workerBinary,
 				Metrics:      reg,
 				RateLimits:   rateLimits,
+				ForgeAuth:    forgeAuth,
 				Mirrors:      mirrors,
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)

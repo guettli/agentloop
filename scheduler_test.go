@@ -169,7 +169,7 @@ func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	src := repoSource{name: repo.Name, repo: repo}
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, rl, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, rl, nil, nil, nil, nil); err != nil {
 		t.Fatalf("runLoopFromSource returned err = %v, want nil on rate-limit skip", err)
 	}
 	if factoryCalls != 0 {
@@ -227,7 +227,7 @@ func TestRunLoopFromSourceSkipsEmptyAcpxConfig(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	src := repoSource{name: repo.Name, repo: repo}
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("runLoopFromSource returned err = %v, want nil on missing acpx-config", err)
 	}
 	if factoryCalls != 0 {
@@ -240,7 +240,7 @@ func TestRunLoopFromSourceSkipsEmptyAcpxConfig(t *testing.T) {
 	// A second tick for the same unchanged repo must not re-log the identical
 	// error — that is the whole point of the per-process dedup.
 	buf.Reset()
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), factory, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("second runLoopFromSource returned err = %v, want nil", err)
 	}
 	if strings.Contains(buf.String(), "acpx-config") {
