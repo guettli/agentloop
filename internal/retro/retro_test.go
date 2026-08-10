@@ -61,6 +61,7 @@ type runFixture struct {
 	contextUsed int
 	costUSD     float64
 	model       string
+	errorKind   string
 	output      string
 	startFail   *startFailureOnDisk
 }
@@ -121,6 +122,7 @@ func writeRun(t *testing.T, dataDir string, r runFixture) {
 		ContextUsed:  r.contextUsed,
 		CostUSD:      r.costUSD,
 		Model:        r.model,
+		ErrorKind:    r.errorKind,
 		Success:      r.success,
 	}
 	body, err := json.Marshal(stats)
@@ -454,6 +456,65 @@ func TestClassifyFailureFallsBackToStartFailure(t *testing.T) {
 	}
 	if !strings.Contains(rep.FailedRuns[0].ErrorMessage, "evicted") {
 		t.Errorf("error message = %q, want to mention Pod eviction", rep.FailedRuns[0].ErrorMessage)
+	}
+}
+
+// TestClassifyTimeoutFromSidecar covers issue #974: a worker killed at the Job
+// deadline leaves a crashed, result-less output.json that classifyFailure would
+// otherwise bucket as a generic crash. The run watchdog's errorKind:"timeout"
+// verdict in run-stats.json is authoritative, so the run must land in the
+// timeout class — with its accumulated tokens intact — and pull the human
+// message from the start-failure.json handleTimeout wrote alongside.
+func TestClassifyTimeoutFromSidecar(t *testing.T) {
+	dataDir := t.TempDir()
+	store := seedStore(t, "sharedinbox")
+	now := time.Date(2026, 7, 27, 20, 0, 0, 0, time.UTC)
+
+	writeRun(t, dataDir, runFixture{
+		loopName: "sharedinbox", issue: 418,
+		start:     now.Add(-40 * time.Minute),
+		end:       now.Add(-10 * time.Minute),
+		success:   false,
+		errorKind: "timeout",
+		inputTok:  4200, outputTok: 190, contextUsed: 169808, costUSD: 9.48,
+		// A stream cut short mid-flight: JSON produced, no terminal result and
+		// no error — classifyFailure alone would call this a crash.
+		output: `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":169808,"size":200000}}}` + "\n",
+		startFail: &startFailureOnDisk{
+			EndTime: now.Add(-10 * time.Minute),
+			Reason:  "DeadlineExceeded",
+			Message: "worker exceeded the Job runtime budget and was terminated mid-run",
+			Kind:    "timeout",
+			Timeout: true,
+		},
+	})
+
+	rep, err := Build(context.Background(), store, dataDir, Options{Since: now.Add(-24 * time.Hour), Until: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.FailedRuns) != 1 {
+		t.Fatalf("FailedRuns = %+v", rep.FailedRuns)
+	}
+	fr := rep.FailedRuns[0]
+	if fr.FailureClass != FailureClassTimeout {
+		t.Errorf("class = %q, want timeout (not crash)", fr.FailureClass)
+	}
+	if fr.InputTokens != 4200 || fr.OutputTokens != 190 {
+		t.Errorf("tokens = %d/%d, want 4200/190 preserved", fr.InputTokens, fr.OutputTokens)
+	}
+	if !strings.Contains(fr.ErrorMessage, "runtime budget") {
+		t.Errorf("error message = %q, want the timeout reason", fr.ErrorMessage)
+	}
+	var gotClasses = map[string]int{}
+	for _, fc := range rep.FailureClasses {
+		gotClasses[fc.Class] = fc.Count
+	}
+	if gotClasses[FailureClassTimeout] != 1 {
+		t.Errorf("timeout count = %d, want 1; classes = %+v", gotClasses[FailureClassTimeout], rep.FailureClasses)
+	}
+	if gotClasses[FailureClassCrash] != 0 {
+		t.Errorf("crash count = %d, want 0 (the timeout must not bucket as crash)", gotClasses[FailureClassCrash])
 	}
 }
 
