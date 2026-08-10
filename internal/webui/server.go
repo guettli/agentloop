@@ -17,6 +17,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeauth"
+	"github.com/guettli/agentloop/internal/forgetoken"
 	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/ratelimits"
@@ -143,6 +144,13 @@ type Config struct {
 	// snapshot changes. nil leaves the endpoint returning an empty list and
 	// no SSE updates — equivalent to a healthy/never-throttled daemon.
 	RateLimits *ratelimits.Tracker
+
+	// ForgeAuth is the daemon-wide in-memory tracker of each loop's
+	// forge-token health (issue #973). The Web UI serves it via
+	// GET /api/v1/forge-auth so the SPA can render a "token unauthorized /
+	// expiring soon" banner. nil leaves the endpoint reporting a healthy,
+	// reachable token — the standalone `agentloop serve` posture.
+	ForgeAuth *forgetoken.Tracker
 
 	// OTelStore is the read-only backing store for the /ci/... HTML viewer.
 	// Required (issue #646): agentloop depends on the otelhouse ClickHouse
@@ -460,6 +468,14 @@ func (s *Server) routes() {
 	// Authenticated per-handler (operator only). Registered before
 	// mountAPIv1 so this exact path is owned here.
 	s.mux.HandleFunc("GET /api/v1/agent-quota", s.handleAgentQuotaStatus)
+
+	// Forge-token health banner (issue #973). Hand-written for the same reason
+	// as /api/v1/claude-auth and /api/v1/agent-quota: it reports a daemon-wide
+	// state (loops 401ing on the shared forge token, or that token nearing
+	// expiry) that has no CRUD shape to codegen from. Authenticated
+	// per-handler (operator only). Registered before mountAPIv1 so this exact
+	// path is owned here.
+	s.mux.HandleFunc("GET /api/v1/forge-auth", s.handleForgeAuthStatus)
 
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()

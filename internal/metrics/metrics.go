@@ -197,6 +197,12 @@ type Registry struct {
 	forgeAPILimit     metric.Int64Gauge
 	forgeAPIUsed      metric.Int64Gauge
 
+	// forgeAuthFailures counts forge-token auth failures (401s) by loop and
+	// status, fed from the loop preflight (issue #973). A flat (zero) series
+	// proves the token is healthy; a rising one makes the outage window
+	// visible after the fact.
+	forgeAuthFailures metric.Int64Counter
+
 	mu sync.Mutex
 
 	// forgeBudgets is the rolling per-minute buckets of forge API calls the
@@ -279,6 +285,8 @@ func NewRegistry() *Registry {
 		forgeAPIRemaining: int64Gauge(m, "agentloop.forge_api.ratelimit_remaining", "Most recent X-RateLimit-Remaining per loop/repo/resource.", ""),
 		forgeAPILimit:     int64Gauge(m, "agentloop.forge_api.ratelimit_limit", "Most recent X-RateLimit-Limit per loop/repo/resource.", ""),
 		forgeAPIUsed:      int64Gauge(m, "agentloop.forge_api.ratelimit_used", "Most recent X-RateLimit-Used per loop/repo/resource.", ""),
+
+		forgeAuthFailures: int64Counter(m, "agentloop.forge_auth.failures", "Forge-token auth failures (401) by loop and status. A flat series proves the token is healthy (issue #973)."),
 	}
 	for name := range tickCounts(Snapshot{}) {
 		r.tick[name] = int64Counter(m, "agentloop.tick."+name, "")
@@ -510,6 +518,17 @@ func (r *Registry) RecordRateLimit(e forgeapi.RateLimitEvent) {
 		remaining: e.Remaining, limit: e.Limit, used: e.Used,
 	}
 	r.mu.Unlock()
+}
+
+// IncForgeAuthFailure counts one forge-token auth failure for loop, labelled
+// by HTTP status (e.g. "401"). Rendered as
+// agentloop_forge_auth_failures_total{loop,status} (issue #973).
+func (r *Registry) IncForgeAuthFailure(loop, status string) {
+	if r == nil {
+		return
+	}
+	r.forgeAuthFailures.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("loop", loop), attribute.String("status", status)))
 }
 
 // RecordCache implements forgeapi.Observer.

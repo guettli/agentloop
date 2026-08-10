@@ -219,6 +219,23 @@ type Runner struct {
 	// daemon shares one tracker across every loop so the banner sees a
 	// single coherent snapshot; tests usually leave it unset.
 	RateLimits RateLimitReporter
+
+	// ForgeAuth, when non-nil, receives this loop's forge-token health on
+	// every write-access preflight so the Web UI can render a "token
+	// unauthorized / expires soon" banner without going through the forge
+	// (issue #973). The daemon shares one tracker across every loop; tests
+	// usually leave it unset.
+	ForgeAuth ForgeAuthReporter
+}
+
+// ForgeAuthReporter is the subset of *forgetoken.Tracker the loop runner uses
+// to publish its forge-token health. It is an interface so the loop package
+// does not import forgetoken when the daemon does not wire it (tests, plain
+// `agentloop serve`). Both methods report whether the call crossed a
+// reachable⇄unauthorized boundary so the runner logs/notifies once per outage.
+type ForgeAuthReporter interface {
+	NoteFailure(loop, repo string, expiry, now time.Time) bool
+	NoteOK(loop, repo string, expiry, now time.Time) bool
 }
 
 // RateLimitReporter is the subset of *ratelimits.Tracker the loop runner
@@ -378,12 +395,25 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			r.noteForgeRateLimit("preflight", 0, "check repo write access", reset, kind)
 			return nil
 		}
+		// A 401 means the shared forge token is invalid, revoked or expired —
+		// a class of its own, not a generic tick error. Surface it to the Web
+		// UI banner + the operator and skip the tick, instead of re-failing the
+		// whole tick with a cryptic "get repo: HTTP 401" every --interval and
+		// pinning the log (issue #973).
+		if authFailed, expiry := tracker.IsAuthFailure(err); authFailed {
+			r.noteForgeAuthFailure(ctx, "check repo write access", expiry)
+			return nil
+		}
 		if errors.Is(err, tracker.ErrNoWriteAccess) {
 			slog.ErrorContext(ctx, "no write access to repo", "component", "loop", "loop", r.Repo.Name, "err", err)
 			return nil
 		}
 		return fmt.Errorf("check repo write access: %w", err)
 	}
+	// The preflight succeeded: the forge token is reachable. Record its health
+	// (and expiry, when the forge surfaced one) so a prior "unauthorized"
+	// banner clears and an approaching expiry can warn ahead of time.
+	r.noteForgeAuthOK(ctx)
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
@@ -4793,6 +4823,58 @@ func (r *Runner) noteForgeRateLimit(promptName string, issue int, op string, res
 	} else {
 		slog.Warn("forge rate-limited; waiting until next tick",
 			"component", "loop", "prompt", promptName, "op", op, "reset", when)
+	}
+}
+
+// noteForgeAuthFailure records a forge-token 401 for this loop: it bumps the
+// metric (every tick, so the outage window is provable after the fact) and
+// publishes the unauthorized state to the Web UI banner. The log line and the
+// supervisor notification fire only on the reachable→unauthorized transition
+// so an ongoing outage yields one clear line per episode, not one per tick
+// (issue #973).
+func (r *Runner) noteForgeAuthFailure(ctx context.Context, op string, expiry time.Time) {
+	if r.Metrics != nil {
+		r.Metrics.IncForgeAuthFailure(r.Repo.Name, "401")
+	}
+	first := false
+	if r.ForgeAuth != nil {
+		first = r.ForgeAuth.NoteFailure(r.Repo.Name, r.Repo.Config.RepoURL, expiry, r.now())
+	}
+	if !first {
+		return
+	}
+	slog.ErrorContext(ctx, "forge token unauthorized; skipping tick until it is rotated",
+		"component", "loop", "loop", r.Repo.Name, "op", op)
+	if r.Notifier != nil {
+		title := fmt.Sprintf("[%s] forge token unauthorized", r.Repo.Name)
+		body := fmt.Sprintf(
+			"agentloop: the forge token for repo %s is being rejected with HTTP 401 — it is invalid, revoked or expired. "+
+				"Every loop using this token is stalled until it is rotated. See the AgentLoop UI for details.",
+			r.Repo.Name)
+		if err := r.Notifier.Notify(ctx, title, body); err != nil {
+			slog.ErrorContext(ctx, "forge-auth notify failed", "component", "loop", "loop", r.Repo.Name, "err", err)
+		}
+	}
+}
+
+// noteForgeAuthOK records that the forge token is reachable, clearing any prior
+// unauthorized banner and refreshing the token expiry (when the forge reported
+// one) so the SPA can warn ahead of an approaching expiry (issue #973). The
+// recovery is logged once, on the unauthorized→reachable transition.
+func (r *Runner) noteForgeAuthOK(ctx context.Context) {
+	if r.ForgeAuth == nil {
+		return
+	}
+	var expiry time.Time
+	if fe, ok := r.Tracker.(interface {
+		ForgeTokenExpiry() (time.Time, bool)
+	}); ok {
+		if exp, has := fe.ForgeTokenExpiry(); has {
+			expiry = exp
+		}
+	}
+	if recovered := r.ForgeAuth.NoteOK(r.Repo.Name, r.Repo.Config.RepoURL, expiry, r.now()); recovered {
+		slog.InfoContext(ctx, "forge token access restored", "component", "loop", "loop", r.Repo.Name)
 	}
 }
 
