@@ -53,7 +53,7 @@ func TestWriteRunStatsRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 6, 7, 9, 41, 0, 0, time.UTC)
 
-	writeRunStats(dir, agent.Result{InputTokens: 1234, OutputTokens: 567}, true, false, now)
+	writeRunStats(dir, agent.Result{InputTokens: 1234, OutputTokens: 567}, true, false, false, now)
 
 	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 	if err != nil {
@@ -104,7 +104,7 @@ func TestWriteRunStatsRateLimitedPersistsFlag(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 7, 19, 10, 0, 0, 0, time.UTC)
 
-	writeRunStats(dir, agent.Result{}, false, true, now)
+	writeRunStats(dir, agent.Result{}, false, true, false, now)
 
 	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 	if err != nil {
@@ -153,7 +153,7 @@ func TestWriteRunStatsRecordsErrorKind(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeRunStats(dir, tc.res, false, false, now)
+			writeRunStats(dir, tc.res, false, false, false, now)
 
 			data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 			if err != nil {
@@ -170,6 +170,39 @@ func TestWriteRunStatsRecordsErrorKind(t *testing.T) {
 				t.Errorf("ErrorKind = %q, want %q", got.ErrorKind, tc.want)
 			}
 		})
+	}
+}
+
+// TestWriteRunStatsRecordsTimeout covers issue #974: a run the watchdog killed
+// at the Job deadline (handleTimeout passes timeout=true) records
+// errorKind:"timeout" — distinct from the generic "other" a crash falls back
+// to — and preserves whatever tokens the killed run accumulated before SIGTERM
+// instead of zeroing them.
+func TestWriteRunStatsRecordsTimeout(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 7, 27, 19, 44, 29, 0, time.UTC)
+
+	writeRunStats(dir, agent.Result{InputTokens: 4200, OutputTokens: 190, ContextUsed: 169808, CostUSD: 9.48}, false, false, true, now)
+
+	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
+	if err != nil {
+		t.Fatalf("read run-stats.json: %v", err)
+	}
+	var got runStats
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Success {
+		t.Errorf("Success = true, want false")
+	}
+	if got.ErrorKind != "timeout" {
+		t.Errorf("ErrorKind = %q, want timeout", got.ErrorKind)
+	}
+	if got.InputTokens != 4200 || got.OutputTokens != 190 {
+		t.Errorf("tokens = %d/%d, want 4200/190 (a timeout must not zero them)", got.InputTokens, got.OutputTokens)
+	}
+	if got.CostUSD != 9.48 {
+		t.Errorf("CostUSD = %v, want 9.48", got.CostUSD)
 	}
 }
 
@@ -322,7 +355,7 @@ func TestWriteRunStatsModel(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 7, 27, 19, 14, 0, 0, time.UTC)
 
-	writeRunStats(dir, agent.Result{Model: "claude-sonnet-4-5", ContextSize: 200000}, true, false, now)
+	writeRunStats(dir, agent.Result{Model: "claude-sonnet-4-5", ContextSize: 200000}, true, false, false, now)
 
 	data, err := os.ReadFile(filepath.Join(dir, "run-stats.json"))
 	if err != nil {
@@ -342,7 +375,7 @@ func TestWriteRunStatsModel(t *testing.T) {
 	// A modelless run must omit the key so old sidecar consumers see the same
 	// shape they always did.
 	dir2 := t.TempDir()
-	writeRunStats(dir2, agent.Result{}, true, false, now)
+	writeRunStats(dir2, agent.Result{}, true, false, false, now)
 	data2, err := os.ReadFile(filepath.Join(dir2, "run-stats.json"))
 	if err != nil {
 		t.Fatalf("read run-stats.json: %v", err)

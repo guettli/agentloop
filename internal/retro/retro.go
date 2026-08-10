@@ -238,6 +238,13 @@ type runStatsOnDisk struct {
 	CostUSD      float64   `json:"costUSD,omitempty"`
 	Model        string    `json:"model,omitempty"`
 	Success      bool      `json:"success"`
+	// ErrorKind is the loop's own failure classification (see
+	// internal/loop.writeRunStats). Only "timeout" is consumed here — it is the
+	// run watchdog's authoritative verdict for a worker killed at the Job
+	// deadline, whose crashed, result-less output.json classifyFailure would
+	// otherwise bucket as a generic crash (issue #974). Empty on successful
+	// runs and on sidecars written before the field existed.
+	ErrorKind string `json:"errorKind,omitempty"`
 }
 
 // startFailureOnDisk mirrors internal/loop.startFailure the same way.
@@ -367,7 +374,7 @@ func readRunSummary(loopName string, issueNumber int, runName, runDir string, op
 		rs.StartTime = t
 	}
 	if !rs.Success {
-		enrichFailure(&rs, runDir)
+		enrichFailure(&rs, runDir, st.ErrorKind)
 	}
 	return rs, true
 }
@@ -381,7 +388,24 @@ func readRunSummary(loopName string, issueNumber int, runName, runDir string, op
 // run-stats.json marked it failed (e.g. a run cancelled after acpx returned
 // end_turn) still lands here — the classify path treats it as no_output so
 // the caller sees the mismatch instead of a silent zero.
-func enrichFailure(rs *RunSummary, runDir string) {
+func enrichFailure(rs *RunSummary, runDir, sidecarErrorKind string) {
+	// The run watchdog's timeout verdict, recorded in run-stats.json, is
+	// authoritative and takes precedence over the crashed, result-less
+	// output.json a Job deadline leaves behind — without this the run would
+	// classifyFailure into the generic crash bucket even though it was a
+	// 30-minute wall-clock kill (issue #974). Pull the human-facing message
+	// from start-failure.json, which handleTimeout wrote alongside.
+	if sidecarErrorKind == FailureClassTimeout {
+		rs.ErrorKind = FailureClassTimeout
+		rs.FailureClass = FailureClassTimeout
+		if sf, ok := readStartFailure(runDir); ok {
+			rs.ErrorMessage = firstLine(sf.Message)
+			if rs.ErrorMessage == "" {
+				rs.ErrorMessage = sf.Reason
+			}
+		}
+		return
+	}
 	if res, err := agent.ReadResult(runDir); err == nil {
 		rs.ErrorKind = res.ErrorKind
 		rs.ErrorMessage = firstLine(res.ErrorMessage)

@@ -79,11 +79,13 @@ type runStats struct {
 	// Always false when Success is true.
 	RateLimited bool `json:"rateLimited,omitempty"`
 	// ErrorKind classifies a failure without needing to re-parse output.json.
-	// Populated only on failure and set to the ACP `error.data.errorKind`
+	// Populated only on failure: "timeout" when the run watchdog killed the
+	// worker at the Job deadline (issue #974), the ACP `error.data.errorKind`
 	// (e.g. "rate_limit", "authentication_failed") when the agent reported one,
-	// otherwise "other" — so retro tooling can filter quota parks from real
-	// crashes at a glance (issue #941). Absent on successful runs and on
-	// sidecars written before this field existed.
+	// otherwise "other" — so retro tooling can tell a 30-minute wall-clock kill
+	// from a quota park from a real crash at a glance (issues #941, #974).
+	// Absent on successful runs and on sidecars written before this field
+	// existed.
 	ErrorKind string `json:"errorKind,omitempty"`
 }
 
@@ -91,13 +93,18 @@ type runStats struct {
 // are intentionally swallowed: a stats write failure must not flip the run's
 // outcome. rateLimited is true when finishOne classified the failure as a
 // quota event (see rateLimitWait); it is always false for successful runs.
+// timeout is true only on the handleTimeout paths — a worker the run watchdog
+// killed at the Job deadline — so the sidecar records errorKind:"timeout"
+// instead of the generic "other" that would otherwise bucket a 30-minute
+// wall-clock kill together with a crash on the first tool call (issue #974).
 //
-// The ErrorKind field is populated only when success is false: it carries the
-// ACP-reported classification from res.ErrorKind (e.g. "rate_limit") when set
-// and "other" otherwise, so callers passing a zero agent.Result (the agent
-// never wrote a result — infra failure, hung watchdog, orphan) still record a
-// non-empty errorKind that downstream tooling can bucket against.
-func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, now time.Time) {
+// The ErrorKind field is populated only when success is false: it carries
+// "timeout" for a watchdog kill, the ACP-reported classification from
+// res.ErrorKind (e.g. "rate_limit") when the agent reported one, and "other"
+// otherwise — so callers passing a zero agent.Result (the agent never wrote a
+// result — infra failure, hung watchdog, orphan) still record a non-empty
+// errorKind that downstream tooling can bucket against.
+func writeRunStats(runDir string, res agent.Result, success, rateLimited, timeout bool, now time.Time) {
 	stats := runStats{
 		EndTime:           now.UTC(),
 		InputTokens:       res.InputTokens,
@@ -113,9 +120,12 @@ func writeRunStats(runDir string, res agent.Result, success, rateLimited bool, n
 		RateLimited:       rateLimited,
 	}
 	if !success {
-		if res.ErrorKind != "" {
+		switch {
+		case timeout:
+			stats.ErrorKind = "timeout"
+		case res.ErrorKind != "":
 			stats.ErrorKind = res.ErrorKind
-		} else {
+		default:
 			stats.ErrorKind = "other"
 		}
 	}

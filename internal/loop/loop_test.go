@@ -5971,6 +5971,20 @@ func TestRunRepeatedTimeoutsEscalate(t *testing.T) {
 	if r.stats.timedOut != 1 {
 		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
 	}
+	// The killed run's sidecar records errorKind:"timeout", not the generic
+	// "other" that a crash falls back to, so retro can bucket it distinctly
+	// (issue #974).
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v / ok=%v", err, ok)
+	}
+	rs, ok, err := readRunStats(runDir)
+	if err != nil || !ok {
+		t.Fatalf("readRunStats: %v / ok=%v", err, ok)
+	}
+	if rs.ErrorKind != "timeout" {
+		t.Errorf("run-stats errorKind = %q, want timeout", rs.ErrorKind)
+	}
 }
 
 // TestRunMidFlightTimeoutZeroBudgetEscalates: MaxTimeouts=0 disables resume
