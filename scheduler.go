@@ -16,6 +16,7 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/forgetoken"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/loop"
@@ -171,6 +172,13 @@ type schedulerOpts struct {
 	// publishing — the standalone `agentloop scheduler` mode leaves it
 	// unset because there is no Web UI in that process.
 	RateLimits *ratelimits.Tracker
+
+	// ForgeAuth is the shared in-memory tracker each Runner publishes its
+	// forge-token health into, so the Web UI banner and the operator alert
+	// reflect a 401/expiry outage across every loop (issue #973). nil
+	// disables publishing — the standalone `agentloop scheduler` mode leaves
+	// it unset because there is no Web UI in that process.
+	ForgeAuth *forgetoken.Tracker
 
 	// Mirrors owns the per-loop forgemirror.Mirror + Reconciler for the daemon's
 	// lifetime. When set, runLoopWithDispatcher fetches the loop's Tracker from
@@ -395,7 +403,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		wg.Add(1)
 		go func(src repoSource, loopHint, loopOpened *loopHints) {
 			defer wg.Done()
-			if err := runLoopFromSource(ctx, src, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.Mirrors, loopHint, loopOpened); err != nil {
+			if err := runLoopFromSource(ctx, src, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened); err != nil {
 				slog.ErrorContext(ctx, "loop tick failed", "component", "loop", "loop", src.name, "err", err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
@@ -461,8 +469,8 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 // runLoopFromSource delegates to runLoopForRepo now that every source comes
 // from the v2 config DB (src.repo is always populated). Kept as a thin shim
 // so tickOnce reads the same before/after the file loader was removed.
-func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	return runLoopForRepo(ctx, src.repo, dataDir, factory, reg, rateLimits, mirrors, hints, opened)
+func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+	return runLoopForRepo(ctx, src.repo, dataDir, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened)
 }
 
 // runLoopForRepo is the tick body once a *config.Repo is already in hand.
@@ -470,7 +478,7 @@ func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, fact
 // config.yaml (issue #687), so the tick parses it in-memory instead of
 // re-reading from disk. See k8s/dispatcher.Start for the "acpx-config on
 // the shared volume" pattern the worker Pod reads back.
-func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
@@ -562,6 +570,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 		Dispatcher:    dispatcher,
 		Metrics:       reg,
 		RateLimits:    rateLimits,
+		ForgeAuth:     forgeAuth,
 		WebhookOK:     webhookOK,
 		WebhookReason: webhookReason,
 	}

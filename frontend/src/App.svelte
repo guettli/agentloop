@@ -9,10 +9,12 @@
   import { api } from "./lib/api/client";
   import { refreshClaudeAuth } from "./lib/claudeAuth.svelte";
   import { refreshAgentQuota } from "./lib/agentQuota.svelte";
+  import { refreshForgeAuth } from "./lib/forgeAuth.svelte";
   import ForgeConnect from "./lib/ForgeConnect.svelte";
   import RateLimitBanner from "./lib/RateLimitBanner.svelte";
   import ClaudeAuthBanner from "./lib/ClaudeAuthBanner.svelte";
   import AgentQuotaBanner from "./lib/AgentQuotaBanner.svelte";
+  import ForgeAuthBanner from "./lib/ForgeAuthBanner.svelte";
   import SSEStatus from "./lib/SSEStatus.svelte";
   import Dashboard from "./routes/Dashboard.svelte";
   import ForgeAPIBudget from "./routes/ForgeAPIBudget.svelte";
@@ -50,6 +52,10 @@
     // polls periodically to appear when a new hit lands and disappear when
     // every cooldown has cleared.
     refreshAgentQuota();
+    // Seed the forge-token banner (issue #973). Like the quota banner it polls
+    // periodically (ForgeAuthBanner) so a 401/expiry outage appears and clears
+    // without a reload.
+    refreshForgeAuth();
     return startRateLimitsSubscription();
   });
 
@@ -91,6 +97,7 @@
 <RateLimitBanner />
 <ClaudeAuthBanner />
 <AgentQuotaBanner />
+<ForgeAuthBanner />
 
 <header class="topbar">
   <a class="brand" href={links.dashboard()}>AgentLoop</a>

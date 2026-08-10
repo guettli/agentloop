@@ -276,11 +276,15 @@ func (c *Client) CheckRepoWriteAccessConditional(ctx context.Context, prevEtag s
 		return false, "", fmt.Errorf("get repo: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.noteTokenExpiryHeader(resp.Header)
 	if resp.StatusCode == http.StatusNotModified {
 		return true, resp.Header.Get("ETag"), nil
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return false, "", newHTTPRateLimitError(resp, c.owner+"/"+c.repo)
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, "", newHTTPAuthError(resp, c.owner+"/"+c.repo)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return false, "", fmt.Errorf("get repo: HTTP %d", resp.StatusCode)
