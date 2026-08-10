@@ -50,6 +50,36 @@
   const heldLoops = $derived(claudeAuthState.status?.authHoldLoops ?? []);
   const daysLeft = $derived(claudeAuthState.status?.daysUntilExpiry ?? 0);
 
+  // How long until the stored token expires, phrased for the heads-up banner.
+  // Within a day the coarse "in less than a day" was uninformative (issue
+  // #991), so fall through to hours and minutes computed from `expiresAt` —
+  // deliberately no seconds, which would only churn. Beyond a day the whole-day
+  // wording reads better than "in 47h 12m".
+  const expiryText = $derived.by(() => {
+    const iso = claudeAuthState.status?.expiresAt;
+    const msLeft = iso ? new Date(iso).getTime() - Date.now() : 0;
+    if (iso && msLeft > 0 && msLeft < 24 * 60 * 60 * 1000) {
+      return `in ${formatHoursMinutes(msLeft)}`;
+    }
+    return daysLeft === 0
+      ? "in less than a day"
+      : daysLeft === 1
+        ? "tomorrow"
+        : `in ${daysLeft} days`;
+  });
+
+  // formatHoursMinutes renders a sub-day duration as "5h 23m" (dropping a zero
+  // hours or minutes component), or "less than a minute" when under 60s.
+  function formatHoursMinutes(ms: number): string {
+    const totalMinutes = Math.floor(ms / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    const parts = [];
+    if (hours > 0) parts.push(`${hours}h`);
+    if (minutes > 0) parts.push(`${minutes}m`);
+    return parts.length > 0 ? parts.join(" ") : "less than a minute";
+  }
+
   const headline = $derived(
     expiringSoon
       ? "Claude authentication expires soon"
@@ -71,8 +101,7 @@
   >
     <strong>{headline}</strong>
     {#if expiringSoon}
-      — the stored token expires
-      {daysLeft === 0 ? "in less than a day" : daysLeft === 1 ? "tomorrow" : `in ${daysLeft} days`}.
+      — the stored token expires {expiryText}.
       Reconnect at a convenient time to avoid a stalled queue.
     {:else if rejected}
       — the Claude API is rejecting the stored token with a 401, even though it
