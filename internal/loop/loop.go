@@ -1183,7 +1183,7 @@ func (r *Runner) reconcileOne(ctx context.Context, lk liveLock, byName map[strin
 	if issue.State == "closed" || hasLabel(issue, SupervisorLabel) {
 		r.killOrphan(lk.info)
 		if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
-			writeRunStats(runDir, agent.Result{}, false, false, r.now())
+			writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 		}
 		_ = lock.Release(r.lockPath(lk.number))
 		r.cleanup(lk.number)
@@ -1317,7 +1317,7 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
-		writeRunStats(runDir, agent.Result{}, false, false, r.now())
+		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1392,7 +1392,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// died, or classifier had no signal — fall through to the existing
 		// transient-retry path.
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
-			writeRunStats(runDir, agent.Result{}, false, false, r.now())
+			writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 			writeStartFailure(runDir, agent.StartFailure{
 				Reason:  "classifier-error",
 				Message: fmt.Sprintf("could not read the agent output (%v) and classifying the Pod failed: %v", err, classifyErr),
@@ -1405,7 +1405,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			case "timeout":
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
 			default:
-				writeRunStats(runDir, agent.Result{}, false, false, r.now())
+				writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 				// The worker produced no usable output but the dispatcher
 				// has no Pod-level signal to name — record a sentinel so
 				// the per-run Web UI still shows a human-readable reason
@@ -1425,8 +1425,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// Running/Terminated. Route through handleTimeout so the same acpx
 	// session can be resumed against its own MaxTimeouts budget (issue #298)
 	// instead of consuming the agent restart budget. Done before
-	// writeRunStats so the per-run stats reflect the timeout outcome.
-	if !res.Success && res.Crashed && res.InputTokens == 0 && res.OutputTokens == 0 {
+	// writeRunStats so the per-run stats reflect the timeout outcome — and so
+	// handleTimeout carries any tokens the killed run accumulated (a usage_update
+	// that reported an input/output breakdown before SIGTERM) into the sidecar
+	// instead of the generic path recording them under errorKind:"other"
+	// (issue #974). A crashed run the dispatcher does not call a timeout falls
+	// through unchanged.
+	if !res.Success && res.Crashed {
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else if kind == "timeout" {
@@ -1459,7 +1464,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
-			writeRunStats(runDir, res, res.Success, false, r.now())
+			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
@@ -1476,7 +1481,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			if isPureRateLimit(res) {
 				_ = os.RemoveAll(runDir)
 			} else {
-				writeRunStats(runDir, res, res.Success, true, r.now())
+				writeRunStats(runDir, res, res.Success, true, false, r.now())
 			}
 			if err := r.setCooldown(until); err != nil {
 				return err
@@ -1498,7 +1503,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
 		}
-		writeRunStats(runDir, res, res.Success, false, r.now())
+		writeRunStats(runDir, res, res.Success, false, false, r.now())
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
 		// output produced — ErrorMessage is empty), a transient API error
@@ -1512,7 +1517,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir))
 	}
-	writeRunStats(runDir, res, res.Success, false, r.now())
+	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
 	target, err := routeTarget(p, res.Route)
 	if err != nil {
@@ -2148,7 +2153,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	_ = lock.Release(r.lockPath(n))
 
 	if p.MaxInfraRetries <= 0 || count >= p.MaxInfraRetries {
-		writeRunStats(runDir, agent.Result{}, false, false, r.now())
+		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 		writeStartFailure(runDir, sf, "infra", r.now())
 		r.stats.infraEscalated++
 		note := fmt.Sprintf(
@@ -2161,7 +2166,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 	}
 
 	next := count + 1
-	writeRunStats(runDir, agent.Result{}, false, false, r.now())
+	writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 	writeStartFailure(runDir, sf, "infra", r.now())
 	delay := infraBackoff(next)
 	resumeAt := r.now().Add(delay)
@@ -2223,7 +2228,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
 	if p.MaxTimeouts <= 0 || count >= p.MaxTimeouts {
-		writeRunStats(runDir, res, false, false, r.now())
+		writeRunStats(runDir, res, false, false, true, r.now())
 		r.stats.timedOut++
 		note := fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s). "+
@@ -2245,7 +2250,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	if !hasSession {
 		// Legacy run (or the session bookkeeping was cleared by a prior
 		// path): there is no acpx session to resume, so escalate.
-		writeRunStats(runDir, res, false, false, r.now())
+		writeRunStats(runDir, res, false, false, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -2257,7 +2262,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		return err
 	}
 	if !ok {
-		writeRunStats(runDir, res, false, false, r.now())
+		writeRunStats(runDir, res, false, false, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: worker exceeded the Job's runtime budget (%s) and was terminated mid-run (%s); "+
@@ -2274,14 +2279,14 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// (typically a merge conflict on the agent's branch) needs a human, so
 	// escalate instead of resuming on a stale or conflicted tree.
 	if err := r.syncBranch(ctx, r.cloneDir(n)); err != nil {
-		writeRunStats(runDir, res, false, false, r.now())
+		writeRunStats(runDir, res, false, false, true, r.now())
 		r.stats.timedOut++
 		return r.fail(ctx, issue, fmt.Sprintf(
 			"agentloop: cannot resume acpx session after a mid-flight timeout — syncing the local branch failed: %v", err))
 	}
 
 	next := count + 1
-	writeRunStats(runDir, res, false, false, r.now())
+	writeRunStats(runDir, res, false, false, true, r.now())
 
 	newRunDir, err := st.CreateRun(r.now())
 	if err != nil {
