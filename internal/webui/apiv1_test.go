@@ -843,14 +843,18 @@ func TestAPIv1GetRunFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// prompt.md is rendered to a styled HTML page (#993), so it is served as
+	// text/html with the markdown turned into elements rather than dumped raw;
+	// the other files keep their raw MIME type and inline Content-Disposition.
 	cases := []struct {
-		file    string
-		wantCT  string
-		wantBod string
+		file       string
+		wantCT     string
+		wantBod    string
+		wantInline bool
 	}{
-		{"output.json", "application/json; charset=utf-8", `"stopReason"`},
-		{"prompt.md", "text/markdown; charset=utf-8", "# hi"},
-		{"stderr", "text/plain; charset=utf-8", "boom"},
+		{"output.json", "application/json; charset=utf-8", `"stopReason"`, true},
+		{"prompt.md", "text/html; charset=utf-8", "<h1", false},
+		{"stderr", "text/plain; charset=utf-8", "boom", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {
@@ -862,7 +866,8 @@ func TestAPIv1GetRunFile(t *testing.T) {
 			if ct := w.Header().Get("Content-Type"); ct != tc.wantCT {
 				t.Errorf("Content-Type=%q, want %q", ct, tc.wantCT)
 			}
-			if cd := w.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "inline;") {
+			cd := w.Header().Get("Content-Disposition")
+			if tc.wantInline && !strings.HasPrefix(cd, "inline;") {
 				t.Errorf("Content-Disposition=%q, want inline", cd)
 			}
 			if xcto := w.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
