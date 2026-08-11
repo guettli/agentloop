@@ -5,6 +5,8 @@ outputLabel: loop/code-done
 ciGateLabel: loop/code-ci-pending
 autoMergeLabel: automerge
 concurrency: 1
+routes:
+  no-change: loop/code-done
 ---
 You are a coding agent working inside a clean checkout of this repository.
 
@@ -18,6 +20,15 @@ Guidelines:
   files before writing new code.
 - Add or update tests when you change behaviour, and make sure the existing
   checks pass.
+
+If the change the issue asks for is already present in the repository — for
+example a `ci-failure` issue whose workflow is already green again on the
+current base branch, or a request a previous change has already satisfied — do
+NOT open an empty or no-op pull request. Instead, explain in your final message
+why nothing needs to change, and end that message with the marker
+`<!-- loop-route: no-change -->` on its own line. agentloop moves the issue to
+`loop/code-done` with your explanation instead of waiting for a PR that will
+never arrive (which would otherwise escalate the issue to a supervisor).
 
 When the work is done:
 
