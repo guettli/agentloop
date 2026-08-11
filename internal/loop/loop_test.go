@@ -4129,6 +4129,60 @@ func TestCIGateSkippedOnExplicitRoute(t *testing.T) {
 	}
 }
 
+// TestCodeNoChangeRouteSkipsGate: the built-in "code" prompt declares a
+// "no-change" route so an agent that finds the requested change is already
+// present (e.g. a ci-failure tracker whose workflow is green again) can resolve
+// the issue straight to loop/code-done without opening a PR. The explicit route
+// must bypass the CI gate — otherwise the issue parks in loop/code-ci-pending
+// with no PR and the no-PR watchdog escalates it to a supervisor (issue #995).
+func TestCodeNoChangeRouteSkipsGate(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-in-process")
+	r := newRunner(t, f, "")
+	p, err := config.LoadDefaultPrompt("code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Repo.Prompts = []*config.Prompt{p}
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "code"); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Already fixed on main; nothing to change.\n\n<!-- loop-route: no-change -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-done") {
+		t.Fatalf("no-change route should advance to loop/code-done: %v", got)
+	}
+	if contains(got, "loop/code-ci-pending") {
+		t.Fatalf("no-change route must bypass the CI gate: %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("no-change route must not escalate to a supervisor: %v", got)
+	}
+}
+
 // --- issue #83: diff-check the issue before transitioning to OutputLabel ---
 
 // successOutput is the JSON-RPC stream of a successful agent run, with text

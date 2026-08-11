@@ -56,6 +56,15 @@ once the timer expires, and both are disabled by setting
 `ciPendingTimeout: 0` (preserving the pre-watchdog "wait forever"
 behaviour).
 
+The built-in `code` prompt declares a `no-change` route
+(`loop/code → loop/code-done`) for the case where the requested change is
+already present — for example a `ci-failure` tracker whose workflow has
+gone green again. The agent emits `<!-- loop-route: no-change -->` in its
+final message; because an explicit route bypasses the CI gate, the issue
+advances straight to `loop/code-done` with the agent's explanation instead
+of parking in `loop/code-ci-pending` with no PR, where the no-PR watchdog
+would otherwise escalate it to `NeedSupervisor` for no real reason (#995).
+
 `questionsLabel` is optional on any prompt — leave it empty for prompts
 that never expect open questions, and every success transitions to
 `outputLabel` as before. Only prompts with `updateIssueBody: true`
