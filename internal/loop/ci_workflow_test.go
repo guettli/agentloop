@@ -456,6 +456,156 @@ func TestParseClosesIssueNumber(t *testing.T) {
 	}
 }
 
+// TestCheckCIWorkflowsClosesRecoveredIssue verifies the mirror of the create
+// path (issue #988): once the workflow's most-recent run is green again, the
+// open ci-failure tracking issue is closed with a comment naming the run that
+// recovered. Without this the stale issue outlives its cause, burns an agent
+// run finding nothing to fix, and misleads the no-PR watchdog. The run is at
+// RunAttempt=2 (a failure that recovered on a re-run) — the exact shape that
+// filed the issue in the first place.
+func TestCheckCIWorkflowsClosesRecoveredIssue(t *testing.T) {
+	f := newFake()
+	f.add(7, "guettli", "open", config.CIFailureLabel)
+	f.issues[7].Title = "CI workflow failed: build"
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 9, RunAttempt: 2, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 1 || f.closed[0] != 7 {
+		t.Fatalf("closed = %v, want [7]", f.closed)
+	}
+	if f.issues[7].State != "closed" {
+		t.Fatalf("issue 7 state = %q, want closed", f.issues[7].State)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 1 {
+		t.Fatalf("ciWorkflowIssuesClosed = %d, want 1", r.stats.ciWorkflowIssuesClosed)
+	}
+	if got := f.comments[7]; len(got) != 1 || !strings.Contains(got[0], "https://example.test/runs/9") {
+		t.Fatalf("closing comment = %v, want one comment linking the recovered run", got)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 0 {
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 0 (a green run must not file)", r.stats.ciWorkflowIssuesCreated)
+	}
+}
+
+// TestCheckCIWorkflowsClosesOnRecoveryAtAttemptOne verifies that a plain
+// first-attempt green run (the fix was pushed and CI passed straight away,
+// not via a re-run) also closes the tracking issue — the close path must not
+// be gated on the RunAttempt>=2 flake-recovery branch.
+func TestCheckCIWorkflowsClosesOnRecoveryAtAttemptOne(t *testing.T) {
+	f := newFake()
+	f.add(7, "guettli", "open", config.CIFailureLabel)
+	f.issues[7].Title = "CI workflow failed: build"
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 1 || f.closed[0] != 7 {
+		t.Fatalf("closed = %v, want [7]", f.closed)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 1 {
+		t.Fatalf("ciWorkflowIssuesClosed = %d, want 1", r.stats.ciWorkflowIssuesClosed)
+	}
+}
+
+// TestCheckCIWorkflowsDoesNotCloseInProcessIssue verifies that a tracking
+// issue held mid-run by the code prompt (carrying its InProcessLabel) is left
+// open even when the workflow recovers: closing it would yank the branch out
+// from under a running agent, and the run will settle the issue's fate on its
+// own (issue #988).
+func TestCheckCIWorkflowsDoesNotCloseInProcessIssue(t *testing.T) {
+	f := newFake()
+	f.add(7, "guettli", "open", "loop/code-in-process", config.CIFailureLabel)
+	f.issues[7].Title = "CI workflow failed: build"
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 9, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/9"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("checkCIWorkflows: %v", err)
+	}
+	if len(f.closed) != 0 {
+		t.Fatalf("closed = %v, want [] (mid-run issue must stay open)", f.closed)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 0 {
+		t.Fatalf("ciWorkflowIssuesClosed = %d, want 0", r.stats.ciWorkflowIssuesClosed)
+	}
+	if len(f.comments[7]) != 0 {
+		t.Fatalf("mid-run issue must not receive a closing comment, got %v", f.comments[7])
+	}
+}
+
+// TestCheckCIWorkflowsFailureRecoveryRefailReopens exercises the full cycle:
+// a reproduced failure files an issue, a green run closes it, and a later
+// failure files a fresh issue rather than being suppressed by the closed one.
+// This is the dedup acceptance criterion — the close must not leave a
+// tombstone that silences a genuine re-break.
+func TestCheckCIWorkflowsFailureRecoveryRefailReopens(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+	r.stats = newTickStats()
+
+	// Tick 1: reproduced failure files the tracking issue.
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+	}
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 1 {
+		t.Fatalf("tick 1: ciWorkflowIssuesCreated = %d, want 1", r.stats.ciWorkflowIssuesCreated)
+	}
+	first := 1000 // first CreateIssue number from the fake
+	if f.issues[first] == nil || f.issues[first].State != "open" {
+		t.Fatalf("tick 1: expected open issue #%d, got %v", first, issueNumbers(f))
+	}
+
+	// Tick 2: the workflow recovers; the tracking issue is closed.
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 2, RunAttempt: 1, Conclusion: "success", HTMLURL: "https://example.test/runs/2"},
+	}
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesClosed != 1 {
+		t.Fatalf("tick 2: ciWorkflowIssuesClosed = %d, want 1", r.stats.ciWorkflowIssuesClosed)
+	}
+	if f.issues[first].State != "closed" {
+		t.Fatalf("tick 2: issue #%d state = %q, want closed", first, f.issues[first].State)
+	}
+
+	// Tick 3: the workflow breaks again; a fresh issue is filed, not
+	// suppressed by the closed one.
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 3, RunAttempt: 2, Conclusion: "failure", HTMLURL: "https://example.test/runs/3"},
+	}
+	if err := r.checkCIWorkflows(context.Background()); err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 2 {
+		t.Fatalf("tick 3: ciWorkflowIssuesCreated = %d, want 2 (closed issue must not dedup)", r.stats.ciWorkflowIssuesCreated)
+	}
+	if f.issues[first+1] == nil || f.issues[first+1].State != "open" {
+		t.Fatalf("tick 3: expected a fresh open issue #%d, got %v", first+1, issueNumbers(f))
+	}
+}
+
 // issueNumbers extracts the numbers of every issue currently in the fake,
 // for human-readable test diagnostics.
 func issueNumbers(f *fakeTracker) []int {

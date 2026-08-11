@@ -711,6 +711,23 @@ func (r *Runner) ciInputLabel() string {
 	return ciInputLabelFor(r.Repo)
 }
 
+// codePrompt returns the code prompt — the one whose InputLabel ciInputLabel
+// resolves to — or nil when no such prompt is configured. Used by
+// closeRecoveredCIIssue to consult the code prompt's InProcessLabel before
+// closing a tracking issue that may be held mid-run (issue #988).
+func (r *Runner) codePrompt() *config.Prompt {
+	label := r.ciInputLabel()
+	if label == "" {
+		return nil
+	}
+	for _, p := range r.Repo.Prompts {
+		if p.InputLabel == label {
+			return p
+		}
+	}
+	return nil
+}
+
 // ciInputLabelFor is the Runner-free variant of ciInputLabel used by the
 // package-level EnsureLabels helper.
 func ciInputLabelFor(repo *config.Repo) string {
@@ -980,12 +997,23 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list %q: %w", config.CIFailureLabel, err)
 	}
-	openTitles := map[string]bool{}
+	openByTitle := map[string]forges.Issue{}
 	for _, iss := range existing {
-		openTitles[iss.Title] = true
+		openByTitle[iss.Title] = iss
 	}
 	var errs []error
 	for _, run := range runs {
+		// The workflow's most-recent run is green again. Close any open
+		// tracking issue we filed for its earlier failure: the failure it
+		// describes no longer exists, so leaving it open burns an agent run
+		// on nothing and misleads the no-PR watchdog (issue #988). This is
+		// the mirror of the create path below and runs for both first-attempt
+		// and re-run successes.
+		if run.Conclusion == "success" {
+			if err := r.closeRecoveredCIIssue(ctx, run, openByTitle); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		// A successful re-run (attempt >= 2) means the previous failure
 		// on this run was a flake the operator would otherwise never
 		// have seen: log and count so a workflow that keeps needing a
@@ -1029,7 +1057,7 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 			}
 		}
 		title := ciFailureIssueTitle(run.WorkflowName)
-		if openTitles[title] {
+		if _, ok := openByTitle[title]; ok {
 			continue
 		}
 		// RunAttempt >= 2 with a failure conclusion means the re-run
@@ -1062,10 +1090,56 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 		// Mark the title as taken so a second failing workflow with the
 		// same name in this same tick (unlikely, but possible if two runs
 		// share a name) does not get a second issue.
-		openTitles[title] = true
+		openByTitle[title] = forges.Issue{Title: title}
 		r.stats.ciWorkflowIssuesCreated++
 	}
 	return errors.Join(errs...)
+}
+
+// closeRecoveredCIIssue closes the open ci-failure tracking issue for run's
+// workflow once that workflow's most-recent run is green again, with a comment
+// naming the run that recovered. It is the mirror of the create path in
+// checkCIWorkflows and reuses the same deterministic title key, so a stale
+// issue does not outlive the failure it tracks (issue #988).
+//
+// A no-op when no open issue matches. An issue currently held mid-run by the
+// code prompt (carrying its InProcessLabel) is left alone: closing it would
+// yank the branch out from under a running agent, and the run will settle the
+// issue's fate on its own. The closed title is removed from openByTitle so the
+// same tick cannot act on it twice.
+func (r *Runner) closeRecoveredCIIssue(ctx context.Context, run tracker.WorkflowRun, openByTitle map[string]forges.Issue) error {
+	title := ciFailureIssueTitle(run.WorkflowName)
+	iss, ok := openByTitle[title]
+	if !ok {
+		return nil
+	}
+	if p := r.codePrompt(); p != nil && hasLabel(iss, p.InProcessLabel) {
+		slog.Info("ci workflow recovered but tracking issue is mid-run; leaving open",
+			"component", "loop",
+			"workflow", run.WorkflowName,
+			"issue", iss.Number,
+			"run_id", run.RunID)
+		return nil
+	}
+	comment := fmt.Sprintf(
+		"agentloop: closing — CI workflow **%s** is green again as of %s. "+
+			"The failure this issue tracked no longer reproduces.",
+		run.WorkflowName, run.HTMLURL)
+	if err := r.Tracker.CreateComment(ctx, iss.Number, comment); err != nil {
+		return fmt.Errorf("comment on recovered ci issue #%d: %w", iss.Number, err)
+	}
+	if err := r.Tracker.CloseIssue(ctx, iss.Number); err != nil {
+		return fmt.Errorf("close recovered ci issue #%d: %w", iss.Number, err)
+	}
+	delete(openByTitle, title)
+	r.stats.ciWorkflowIssuesClosed++
+	slog.Info("ci workflow recovered: closed tracking issue",
+		"component", "loop",
+		"workflow", run.WorkflowName,
+		"issue", iss.Number,
+		"run_id", run.RunID,
+		"run_url", run.HTMLURL)
+	return nil
 }
 
 // ciFailureIssueTitle is the deterministic title used for an issue tracking
@@ -2869,9 +2943,9 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 	r.stats.noCodePRTimedOut++
 	return r.fail(ctx, issue, fmt.Sprintf(
 		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
-			"(noCodePRTimeout %s, reusing ciPendingTimeout). The agent may have committed locally "+
-			"without pushing the branch, or PR creation silently failed. Escalating so a human can "+
-			"inspect the run log and either push the branch or restart the prompt.",
+			"(noCodePRTimeout %s, reusing ciPendingTimeout). Possible causes: there was nothing to "+
+			"fix (e.g. a ci-failure whose CI is green again), the branch was committed locally but "+
+			"never pushed, or PR creation failed. Escalating so a human can inspect the run log.",
 		elapsed.Truncate(time.Second), p.CIPendingTimeout))
 }
 
