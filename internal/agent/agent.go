@@ -580,10 +580,13 @@ func readStderrForErr(stderrPath string) string {
 
 // trimAcpxSessionBannerLines removes every acpx cosmetic session-banner line
 // from s. The banner is the "[acpx] session <name> (<uuid>) · <cwd> ·
-// (agent needs reconnect|agent starting|connected)" line that acpx prints
-// before every prompt, successful or not (see internal/loop's
-// acpxSessionBannerRE for the same pattern). Filtering it out here keeps the
-// wrapped-run-error snippet honest without pulling in the loop package.
+// (agent starting|connected)" line that acpx prints before every prompt,
+// successful or not (see internal/loop's acpxSessionBannerRE for the same
+// pattern). acpx renamed the cold-start status from "agent needs reconnect" to
+// "agent starting" in v0.13.0 (openclaw/acpx#444); we pin 0.13.0, so the legacy
+// wording is no longer emitted and is deliberately no longer matched here
+// (issue #984). Filtering it out keeps the wrapped-run-error snippet honest
+// without pulling in the loop package.
 func trimAcpxSessionBannerLines(s string) string {
 	if s == "" || !strings.Contains(s, "[acpx]") {
 		return s
@@ -596,8 +599,7 @@ func trimAcpxSessionBannerLines(s string) string {
 			out = append(out, line)
 			continue
 		}
-		if strings.HasSuffix(trimmed, "· agent needs reconnect") ||
-			strings.HasSuffix(trimmed, "· agent starting") ||
+		if strings.HasSuffix(trimmed, "· agent starting") ||
 			strings.HasSuffix(trimmed, "· connected") {
 			continue
 		}

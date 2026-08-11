@@ -3998,14 +3998,16 @@ func stderrTailText(runDir string) (string, bool) {
 
 // acpxSessionBannerRE matches the cosmetic session banner acpx prints to
 // stderr before every prompt, whose trailing "·"-separated field is the
-// SessionConnectionStatus — one of "connected", "agent needs reconnect", or
-// (in the pending upstream rename, see agent.authErrorRE) "agent starting".
-// It is a *status* line, printed on 100% of runs including the ones that
-// succeed, and it has now caused two production misdiagnoses (issues #801
-// and #815). It is never diagnostic and must never appear as a failure
-// reason in an escalation comment.
+// SessionConnectionStatus — "connected" or, for a cold-start session with no
+// live queue owner, "agent starting". acpx renamed that cold-start status from
+// the misleading "agent needs reconnect" in v0.13.0 (openclaw/acpx#444); we pin
+// 0.13.0, so the legacy wording is no longer emitted and is deliberately no
+// longer matched here (issue #984). It is a *status* line, printed on 100% of
+// runs including the ones that succeed, and it has caused two production
+// misdiagnoses (issues #801 and #815). It is never diagnostic and must never
+// appear as a failure reason in an escalation comment.
 var acpxSessionBannerRE = regexp.MustCompile(
-	`(?m)^\s*\[acpx\][^\n]*·\s*(agent needs reconnect|agent starting|connected)\s*$\n?`)
+	`(?m)^\s*\[acpx\][^\n]*·\s*(agent starting|connected)\s*$\n?`)
 
 // stripAcpxSessionBanner removes every acpx session-banner line from s so the
 // stderr tail we quote to a supervisor cannot present a healthy-run banner as
