@@ -89,6 +89,11 @@ type tickStats struct {
 	// open issues carrying CIFailureLabel).
 	ciWorkflowIssuesCreated int
 
+	// ciWorkflowIssuesClosed counts CI-failure tracking issues closed by
+	// checkCIWorkflows this tick because the workflow's most-recent run went
+	// green again — the mirror of ciWorkflowIssuesCreated (issue #988).
+	ciWorkflowIssuesClosed int
+
 	// ciWorkflowRerunsTriggered counts first-attempt CI failures for which
 	// checkCIWorkflows re-ran the failed jobs this tick instead of filing
 	// an issue (issue #830). The rerun lets a transient failure pass
@@ -242,6 +247,7 @@ func (s *tickStats) log(loopName string) {
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
+		"ci_workflow_issues_closed", s.ciWorkflowIssuesClosed,
 		"ci_workflow_reruns_triggered", s.ciWorkflowRerunsTriggered,
 		"ci_workflow_flakes_recovered", s.ciWorkflowFlakesRecovered,
 		"rate_limited", s.rateLimited,
@@ -290,6 +296,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		IssueUpdated:              s.issueUpdated,
 		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
 		CIWorkflowIssuesCreated:   s.ciWorkflowIssuesCreated,
+		CIWorkflowIssuesClosed:    s.ciWorkflowIssuesClosed,
 		CIWorkflowRerunsTriggered: s.ciWorkflowRerunsTriggered,
 		CIWorkflowFlakesRecovered: s.ciWorkflowFlakesRecovered,
 		RateLimited:               s.rateLimited,

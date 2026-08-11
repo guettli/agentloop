@@ -88,6 +88,7 @@ type Snapshot struct {
 	IssueUpdated              int
 	PRFeedbackRelaunched      int
 	CIWorkflowIssuesCreated   int
+	CIWorkflowIssuesClosed    int
 	CIWorkflowRerunsTriggered int
 	CIWorkflowFlakesRecovered int
 	RateLimited               int
@@ -138,6 +139,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"issue_updated":                int64(s.IssueUpdated),
 		"pr_feedback":                  int64(s.PRFeedbackRelaunched),
 		"ci_workflow_issues_created":   int64(s.CIWorkflowIssuesCreated),
+		"ci_workflow_issues_closed":    int64(s.CIWorkflowIssuesClosed),
 		"ci_workflow_reruns_triggered": int64(s.CIWorkflowRerunsTriggered),
 		"ci_workflow_flakes_recovered": int64(s.CIWorkflowFlakesRecovered),
 		"rate_limited":                 int64(s.RateLimited),
