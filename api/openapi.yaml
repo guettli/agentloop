@@ -3041,6 +3041,7 @@ components:
         - contextUsed
         - contextSize
         - costUSD
+        - model
       properties:
         success:
           type: boolean
@@ -3104,6 +3105,14 @@ components:
             currency was `USD`. Zero for streams that never carried a cost
             payload (which is most of them; acpx only emits it on some
             final ticks). Non-USD costs are dropped rather than converted.
+        model:
+          type: string
+          description: |
+            Effective model id the session bound to, read from the ACP
+            stream (`models.currentModelId`, or a `_meta` model hint) — the
+            model that actually produced the run, which can differ from the
+            requested one (issue #975). Empty on older/modelless runs and on
+            runs killed before session setup completed.
 
     RunView:
       type: object
@@ -3161,6 +3170,10 @@ components:
         - podLogTruncated
         - podEventsTail
         - podEventsTruncated
+        - agent
+        - vendor
+        - requestedModel
+        - account
       properties:
         loopName:
           type: string
@@ -3172,6 +3185,32 @@ components:
         start:
           type: string
           format: date-time
+        agent:
+          type: string
+          description: |
+            The acpx agent (tool) the run used, from the run's `acpx-config`
+            (`agent.Config.Agent`), e.g. "claude", "codex", "gemini". Empty
+            for runs predating the dispatcher staging the config. The
+            effective model the agent bound to is `result.model`.
+        vendor:
+          type: string
+          description: |
+            Display name of the company behind `agent` (e.g. "Anthropic" for
+            "claude"), derived from `agent`. Empty when `agent` is empty.
+        requestedModel:
+          type: string
+          description: |
+            Model the loop asked acpx for via the config's `--model` prompt
+            arg. May differ from `result.model`, the model acpx actually
+            bound to (issue #975). Empty when no `--model` was configured.
+        account:
+          type: string
+          description: |
+            Operator-supplied account label from the run's `acpx-config`
+            (`agent.Config.Account`). Empty when left blank or the run
+            predates the dispatcher staging the file. Surfaced so a user
+            with several agent logins can see which one a run used
+            (issue #543).
         result:
           $ref: "#/components/schemas/RunResult"
         transcript:

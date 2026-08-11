@@ -849,6 +849,7 @@ func toAPIRunResult(r *agent.Result) *apiv1.RunResult {
 		ContextUsed:       int32(r.ContextUsed),
 		ContextSize:       int32(r.ContextSize),
 		CostUSD:           r.CostUSD,
+		Model:             r.Model,
 	}
 }
 
@@ -892,6 +893,10 @@ func toAPIRunDetail(d *RunDetail) apiv1.RunDetail {
 		IssueNum:        int32(d.IssueNum),
 		Name:            d.Name,
 		Start:           d.Start,
+		Agent:           d.Agent,
+		Vendor:          d.Vendor,
+		RequestedModel:  d.RequestedModel,
+		Account:         d.Account,
 		Result:          toAPIRunResult(d.Result),
 		Transcript:      toAPITranscript(d.Transcript),
 		HasOutput:       d.HasOutput,
