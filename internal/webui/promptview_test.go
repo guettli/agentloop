@@ -18,7 +18,7 @@ func TestRenderPromptHTML(t *testing.T) {
 		"[danger](javascript:alert(2))",
 	}, "\n"))
 
-	out, err := renderPromptHTML("prompt.md · demo #993 · run-x", src)
+	out, err := renderPromptHTML("demo", 993, "run-x", src)
 	if err != nil {
 		t.Fatalf("renderPromptHTML: %v", err)
 	}
@@ -28,6 +28,19 @@ func TestRenderPromptHTML(t *testing.T) {
 	for _, want := range []string{"<!doctype html>", "<title>prompt.md · demo #993 · run-x</title>", "<h1"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("rendered page missing %q\n%s", want, html)
+		}
+	}
+
+	// Breadcrumbs link back into the SPA for the run, issue and repo (#996);
+	// prompt.md itself is the current page and stays plain text.
+	for _, want := range []string{
+		`<a href="/loops/demo">demo</a>`,
+		`<a href="/issues/demo/993">#993</a>`,
+		`<a href="/issues/demo/993/runs/run-x">run-x</a>`,
+		`<span class="current">prompt.md</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("breadcrumb missing %q\n%s", want, html)
 		}
 	}
 
