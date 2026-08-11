@@ -95,13 +95,13 @@ func TestWrapRunErrIncludesResultMessage(t *testing.T) {
 // TestWrapRunErrStripsBannerFromStderrSnippet: the wrap folds a short tail
 // of acpx's own stderr into the returned error so the worker log carries
 // whatever acpx wrote about the failure. That tail must never leak the
-// cosmetic acpx session banner ("[acpx] … · agent needs reconnect"), which
-// prints on every successful run and would misdirect the same operator all
-// over again (issue #815; the earlier iteration in #801).
+// cosmetic acpx session banner ("[acpx] … · agent starting"), which prints on
+// every successful run and would misdirect the same operator all over again
+// (issue #815; the earlier iteration in #801).
 func TestWrapRunErrStripsBannerFromStderrSnippet(t *testing.T) {
 	dir := t.TempDir()
 	stderrPath := filepath.Join(dir, "stderr")
-	body := "[acpx] session agentloop-r-issue-1 (u) · /cwd · agent needs reconnect\n" +
+	body := "[acpx] session agentloop-r-issue-1 (u) · /cwd · agent starting\n" +
 		"acpx: internal: EPERM chmod\n"
 	if err := os.WriteFile(stderrPath, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -112,7 +112,7 @@ func TestWrapRunErrStripsBannerFromStderrSnippet(t *testing.T) {
 	if wrapped == nil {
 		t.Fatal("wrapRunErr = nil, want a wrapped error")
 	}
-	if strings.Contains(wrapped.Error(), "needs reconnect") {
+	if strings.Contains(wrapped.Error(), "agent starting") {
 		t.Errorf("wrapRunErr leaked the acpx session banner: %q", wrapped.Error())
 	}
 	if !strings.Contains(wrapped.Error(), "EPERM chmod") {

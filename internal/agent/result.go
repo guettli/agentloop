@@ -698,8 +698,8 @@ func TransientError(msg string) bool {
 // fingerprint), the loop redispatched, hit the same runtime failure, and
 // re-parked — so the one remedy the UI offered kept the loop churning.
 //
-// Upstream fix (pending): https://github.com/openclaw/acpx/pull/444 renames the
-// status to "agent starting".
+// Upstream fix (shipped in acpx v0.13.0): https://github.com/openclaw/acpx/pull/444
+// renamed the status to "agent starting".
 //
 // That PR does NOT make this exclusion removable, and it never will. Two
 // reasons: older acpx builds still print the old wording, and matching it was

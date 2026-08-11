@@ -22,7 +22,7 @@ also works unchanged in VS Code / Codespaces.
   "features": {
     "ghcr.io/devcontainers/features/node:1": {},
     "ghcr.io/guettli/agentloop/agentloop:0": {
-      "acpxVersion": "0.12.0",
+      "acpxVersion": "0.13.0",
       "installPreCommit": true
     }
   }
@@ -36,7 +36,7 @@ this Feature is ordered after). Debian/Ubuntu and Alpine bases are supported.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `acpxVersion` | string | `0.12.0` | acpx npm version to install globally. Keep in sync with your agentloop release. |
+| `acpxVersion` | string | `0.13.0` | acpx npm version to install globally. Keep in sync with your agentloop release. |
 | `installPreCommit` | boolean | `true` | Also install `pre-commit` (via pip) so agents can run the project's git hooks. |
 
 ## Notes
