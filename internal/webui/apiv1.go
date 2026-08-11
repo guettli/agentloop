@@ -476,8 +476,7 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 		return
 	}
 	if string(file) == agent.PromptFile {
-		title := fmt.Sprintf("prompt.md · %s #%d · %s", loop, int(number), run)
-		html, err := renderPromptHTML(title, b)
+		html, err := renderPromptHTML(loop, int(number), run, b)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
