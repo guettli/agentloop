@@ -59,6 +59,10 @@
   // top of the body. Split them out so we can render each with its own input
   // (issue #774) and keep the raw list from appearing twice on the page.
   let extracted = $derived(extractQuestions(detail?.issue.body ?? ""));
+  // The forge repo HTML root, recovered from the issue URL (built server-side
+  // as <repoURL>/issues/<number>). Passed to renderMarkdown so bare `#NNN`
+  // references in the body become hyperlinks to the forge (issue #986).
+  let repoBase = $derived((detail?.issue.issueURL ?? "").replace(/\/issues\/\d+$/, ""));
   // Remember which individual questions the user has already answered so they
   // are not offered again on the next re-plan (issue #922). Tracked by
   // normalised question text — a re-plan that leaves an answered question in
@@ -521,7 +525,7 @@
   {#if extracted.bodyWithoutQuestions}
     <div class="card" style="margin-top:1rem">
       <h3>Issue body</h3>
-      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions)}</div>
+      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions, repoBase)}</div>
     </div>
   {/if}
 

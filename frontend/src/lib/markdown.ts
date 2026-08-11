@@ -16,8 +16,11 @@ export function escapeHtml(s: string): string {
 
 // Exported so callers rendering a single line of markdown (e.g. a plan
 // question in QuestionsForm) can reuse the same inline transforms without
-// invoking the block-level pipeline.
-export function inline(s: string): string {
+// invoking the block-level pipeline. When repoBase (a forge repo HTML root
+// such as https://github.com/owner/repo) is supplied, bare `#NNN` issue/PR
+// references are linkified to repoBase/issues/NNN — GitHub redirects
+// /issues/NNN to /pull/NNN for PRs, so one target covers both.
+export function inline(s: string, repoBase?: string): string {
   // Inline code first so its contents are not further transformed.
   s = s.replace(/`([^`]+)`/g, (_m, code) => `<code>${code}</code>`);
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -26,6 +29,17 @@ export function inline(s: string): string {
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, text, href) => {
     return `<a href="${href}" target="_blank" rel="noreferrer">${text}</a>`;
   });
+  // Bare `#NNN` references. The leading (^|[\s(]) boundary keeps it from firing
+  // inside <code>#123</code> (preceded by ">"), inside a heading's "##123", or
+  // inside a URL fragment emitted above (preceded by a non-space char). Runs
+  // last so it never touches the anchors produced by the link rule.
+  if (repoBase) {
+    s = s.replace(
+      /(^|[\s(])#(\d+)\b/g,
+      (_m, pre, n) =>
+        `${pre}<a href="${repoBase}/issues/${n}" target="_blank" rel="noreferrer">#${n}</a>`,
+    );
+  }
   return s;
 }
 
@@ -42,16 +56,17 @@ function splitTableRow(line: string): string[] {
   return s.split("|").map((c) => c.trim());
 }
 
-function renderTable(header: string[], rows: string[][]): string {
-  const thead = `<thead><tr>${header.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead>`;
+function renderTable(header: string[], rows: string[][], repoBase?: string): string {
+  const thead = `<thead><tr>${header.map((c) => `<th>${inline(c, repoBase)}</th>`).join("")}</tr></thead>`;
   const tbody = `<tbody>${rows
-    .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`)
+    .map((r) => `<tr>${r.map((c) => `<td>${inline(c, repoBase)}</td>`).join("")}</tr>`)
     .join("")}</tbody>`;
   return `<table>${thead}${tbody}</table>`;
 }
 
 // renderMarkdown returns a sanitized HTML string for the {@html} directive.
-export function renderMarkdown(src: string): string {
+// When repoBase is supplied, bare `#NNN` references are linkified (see inline).
+export function renderMarkdown(src: string, repoBase?: string): string {
   if (!src) return "";
   const escaped = escapeHtml(src);
   const lines = escaped.split("\n");
@@ -63,13 +78,13 @@ export function renderMarkdown(src: string): string {
 
   const flushPara = () => {
     if (paraBuf.length) {
-      out.push(`<p>${inline(paraBuf.join(" "))}</p>`);
+      out.push(`<p>${inline(paraBuf.join(" "), repoBase)}</p>`);
       paraBuf = [];
     }
   };
   const flushList = () => {
     if (listBuf.length) {
-      out.push(`<ul>${listBuf.map((li) => `<li>${inline(li)}</li>`).join("")}</ul>`);
+      out.push(`<ul>${listBuf.map((li) => `<li>${inline(li, repoBase)}</li>`).join("")}</ul>`);
       listBuf = [];
     }
   };
@@ -97,7 +112,7 @@ export function renderMarkdown(src: string): string {
       flushPara();
       flushList();
       const level = heading[1].length;
-      out.push(`<h${level}>${inline(heading[2])}</h${level}>`);
+      out.push(`<h${level}>${inline(heading[2], repoBase)}</h${level}>`);
       continue;
     }
     const li = /^\s*[-*]\s+(.*)$/.exec(line);
@@ -124,7 +139,7 @@ export function renderMarkdown(src: string): string {
         i++;
       }
       i--; // counteract the for-loop increment
-      out.push(renderTable(header, rows));
+      out.push(renderTable(header, rows, repoBase));
       continue;
     }
     if (line.trim() === "") {
