@@ -36,16 +36,21 @@ func TestLoadDefaultPromptUnknownName(t *testing.T) {
 	}
 }
 
-// The built-in "code" prompt is terminal: it opens the PR and then leaves
-// review/merge to a human (or to forge-side auto-merge), so it declares no
-// routes off OutputLabel.
-func TestDefaultCodePromptHasNoRoutes(t *testing.T) {
+// The built-in "code" prompt declares exactly one route: "no-change", which
+// lets the agent resolve an issue that needs no code change (e.g. a ci-failure
+// tracker whose workflow is already green again) straight to OutputLabel
+// instead of holding it in the CI gate until the no-PR watchdog escalates it
+// to a supervisor (issue #995).
+func TestDefaultCodePromptNoChangeRoute(t *testing.T) {
 	code, err := LoadDefaultPrompt("code")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(code.Routes) != 0 {
-		t.Errorf("code routes = %#v, want empty", code.Routes)
+	if got, want := code.Routes["no-change"], code.OutputLabel; got != want {
+		t.Errorf("code routes[no-change] = %q, want %q", got, want)
+	}
+	if len(code.Routes) != 1 {
+		t.Errorf("code routes = %#v, want only no-change", code.Routes)
 	}
 }
 
