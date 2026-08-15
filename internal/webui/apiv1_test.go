@@ -812,6 +812,30 @@ func TestAPIv1GetRun(t *testing.T) {
 	}
 }
 
+// TestToAPIRunDetailModelFields asserts the effective model, tool, vendor,
+// requested model and account cross the API boundary into the DTO (issue #987).
+func TestToAPIRunDetailModelFields(t *testing.T) {
+	d := &RunDetail{
+		LoopName:       "demo",
+		IssueNum:       7,
+		Name:           "run-x",
+		Agent:          "claude",
+		Vendor:         "Anthropic",
+		RequestedModel: "claude-sonnet-4-5",
+		Account:        "work@acme",
+		Result:         &agent.Result{Model: "claude-opus-4-8"},
+	}
+	got := toAPIRunDetail(d)
+	if got.Agent != "claude" || got.Vendor != "Anthropic" ||
+		got.RequestedModel != "claude-sonnet-4-5" || got.Account != "work@acme" {
+		t.Errorf("config-derived fields = %q/%q/%q/%q, want claude/Anthropic/claude-sonnet-4-5/work@acme",
+			got.Agent, got.Vendor, got.RequestedModel, got.Account)
+	}
+	if got.Result == nil || got.Result.Model != "claude-opus-4-8" {
+		t.Errorf("Result.Model = %+v, want claude-opus-4-8", got.Result)
+	}
+}
+
 func TestAPIv1GetRunNotFound(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir

@@ -113,6 +113,22 @@
     <h3>Run</h3>
     <div class="muted">Started: {new Date(r.start).toLocaleString()}</div>
     <div class="muted">Repo: {r.loopName} · Issue: #{r.issueNum}</div>
+    {#if r.agent}
+      <div class="muted">
+        Tool: {r.agent}{#if r.vendor} ({r.vendor}){/if}
+      </div>
+    {/if}
+    {#if r.result?.model || r.requestedModel}
+      <div class="muted">
+        Model: {r.result?.model || "—"}
+        {#if r.requestedModel && r.requestedModel !== r.result?.model}
+          · requested {r.requestedModel}
+        {/if}
+      </div>
+    {/if}
+    {#if r.account}
+      <div class="muted">Account: {r.account}</div>
+    {/if}
     {#if r.result}
       <div class="muted">Stop reason: {r.result.stopReason || "—"}</div>
       {#if r.result.errorMessage}

@@ -1304,6 +1304,123 @@ func TestRunAbsentStartFailure(t *testing.T) {
 	}
 }
 
+// TestRunModelDetails asserts that Run surfaces the effective model (from the
+// ACP stream in output.json) plus the tool, vendor, requested model and
+// account derived from the run's staged acpx-config (issue #987). A run with
+// no acpx-config leaves the config-derived fields empty rather than failing.
+func TestRunModelDetails(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nplan body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// output.json binds the session to an effective model that differs from
+	// the one the config requested — the motivating case for issue #987.
+	output := `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","models":{"currentModelId":"claude-opus-4-8"}}}` + "\n" +
+		stopReasonResult("end_turn")
+
+	now := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 9, issueFixture{
+		prompt:    "plan",
+		runStart:  now,
+		runOutput: output,
+		runConfig: &agent.Config{
+			Agent:      "claude",
+			PromptArgs: []string{"--model", "claude-sonnet-4-5"},
+			Account:    "work@acme",
+		},
+	})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	rd, err := d.Run("demo", 9, runDirName(now))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rd.Result == nil {
+		t.Fatal("Result = nil, want populated")
+	}
+	if got := rd.Result.Model; got != "claude-opus-4-8" {
+		t.Errorf("Result.Model = %q, want claude-opus-4-8", got)
+	}
+	if got := rd.Agent; got != "claude" {
+		t.Errorf("Agent = %q, want claude", got)
+	}
+	if got := rd.Vendor; got != "Anthropic" {
+		t.Errorf("Vendor = %q, want Anthropic", got)
+	}
+	if got := rd.RequestedModel; got != "claude-sonnet-4-5" {
+		t.Errorf("RequestedModel = %q, want claude-sonnet-4-5", got)
+	}
+	if got := rd.Account; got != "work@acme" {
+		t.Errorf("Account = %q, want work@acme", got)
+	}
+
+	// A run with no staged acpx-config leaves the config-derived fields empty
+	// without failing the lookup — older runs predate the dispatcher staging.
+	now2 := now.Add(time.Hour)
+	writeIssue(t, dataDir, "demo", 10, issueFixture{
+		prompt:    "plan",
+		runStart:  now2,
+		runOutput: stopReasonResult("end_turn"),
+	})
+	rd2, err := d.Run("demo", 10, runDirName(now2))
+	if err != nil {
+		t.Fatalf("Run (no config): %v", err)
+	}
+	if rd2.Agent != "" || rd2.Vendor != "" || rd2.RequestedModel != "" || rd2.Account != "" {
+		t.Errorf("config-derived fields = %q/%q/%q/%q, want all empty",
+			rd2.Agent, rd2.Vendor, rd2.RequestedModel, rd2.Account)
+	}
+}
+
+// TestVendorForAgent covers the known-agent mapping, the title-cased fallback
+// for unknown tools (so the field is meaningful for any acpx tool) and the
+// empty-agent case.
+func TestVendorForAgent(t *testing.T) {
+	cases := []struct{ agent, want string }{
+		{"claude", "Anthropic"},
+		{"codex", "OpenAI"},
+		{"gemini", "Google"},
+		{"grok", "Grok"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := vendorForAgent(c.agent); got != c.want {
+			t.Errorf("vendorForAgent(%q) = %q, want %q", c.agent, got, c.want)
+		}
+	}
+}
+
+// TestRequestedModelFromArgs covers both `--model X` and `--model=X` forms,
+// the absent case and a trailing `--model` with no value.
+func TestRequestedModelFromArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"space form", []string{"--model", "claude-opus-4-8"}, "claude-opus-4-8"},
+		{"equals form", []string{"--max-turns", "5", "--model=claude-sonnet-4-5"}, "claude-sonnet-4-5"},
+		{"absent", []string{"--max-turns", "5"}, ""},
+		{"dangling flag", []string{"--model"}, ""},
+		{"nil", nil, ""},
+	}
+	for _, c := range cases {
+		if got := requestedModelFromArgs(c.args); got != c.want {
+			t.Errorf("%s: requestedModelFromArgs(%v) = %q, want %q", c.name, c.args, got, c.want)
+		}
+	}
+}
+
 // TestRunFileAllowsStartFailure asserts start-failure.json passes the
 // RunFile allow-list so the SPA can offer a raw download link alongside
 // prompt/output/stderr (issue #602).
