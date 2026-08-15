@@ -867,9 +867,10 @@ func TestAPIv1GetRunFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// prompt.md is rendered to a styled HTML page (#993), so it is served as
-	// text/html with the markdown turned into elements rather than dumped raw;
-	// the other files keep their raw MIME type and inline Content-Disposition.
+	// prompt.md (#993) and stderr (#1005) are rendered to styled HTML pages, so
+	// they are served as text/html with the content wrapped in elements rather
+	// than dumped raw; the other files keep their raw MIME type and inline
+	// Content-Disposition.
 	cases := []struct {
 		file       string
 		wantCT     string
@@ -878,7 +879,7 @@ func TestAPIv1GetRunFile(t *testing.T) {
 	}{
 		{"output.json", "application/json; charset=utf-8", `"stopReason"`, true},
 		{"prompt.md", "text/html; charset=utf-8", "<h1", false},
-		{"stderr", "text/plain; charset=utf-8", "boom", true},
+		{"stderr", "text/html; charset=utf-8", "<pre class=\"log\">boom", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {

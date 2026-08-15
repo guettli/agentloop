@@ -29,6 +29,19 @@ type crumb struct {
 	Href  string
 }
 
+// fileCrumbs builds the repo → issue → run → file breadcrumb trail shared by
+// the rendered run-file pages. The final file crumb has no Href, so it renders
+// as the current page. URLs mirror the SPA routes in frontend/src/lib/router.ts.
+func fileCrumbs(loop string, number int, run, file string) []crumb {
+	issue := fmt.Sprintf("/issues/%s/%d", url.PathEscape(loop), number)
+	return []crumb{
+		{Label: loop, Href: "/loops/" + url.PathEscape(loop)},
+		{Label: fmt.Sprintf("#%d", number), Href: issue},
+		{Label: run, Href: fmt.Sprintf("%s/runs/%s", issue, url.PathEscape(run))},
+		{Label: file},
+	}
+}
+
 // renderPromptHTML converts prompt.md source into a self-contained, styled HTML
 // document so the raw-file endpoint renders it in-tab instead of dumping plain
 // markdown text. Styling mirrors the docs site (frontend/src/app.css palette) so
@@ -36,30 +49,60 @@ type crumb struct {
 //
 // The header carries breadcrumbs (repo → issue → run → prompt.md) linking back
 // into the SPA so the reader can jump up from the raw file to the run, issue or
-// repo it belongs to (#996). URLs mirror the SPA routes in frontend/src/lib/router.ts.
+// repo it belongs to (#996).
 func renderPromptHTML(loop string, number int, run string, src []byte) ([]byte, error) {
 	var body bytes.Buffer
 	if err := promptMarkdown.Convert(src, &body); err != nil {
 		return nil, err
 	}
-	issue := fmt.Sprintf("/issues/%s/%d", url.PathEscape(loop), number)
-	crumbs := []crumb{
-		{Label: loop, Href: "/loops/" + url.PathEscape(loop)},
-		{Label: fmt.Sprintf("#%d", number), Href: issue},
-		{Label: run, Href: fmt.Sprintf("%s/runs/%s", issue, url.PathEscape(run))},
-		{Label: "prompt.md"},
+	// body is goldmark output from the safe renderer (no WithUnsafe), so
+	// wrapping it as trusted template.HTML does not reintroduce an XSS path.
+	return renderFilePage(
+		fmt.Sprintf("prompt.md · %s #%d · %s", loop, number, run),
+		fileCrumbs(loop, number, run, "prompt.md"),
+		template.HTML(body.String()),
+	)
+}
+
+// renderStderrHTML wraps a run's captured stderr in the same styled shell as the
+// prompt view so the raw-file endpoint reads nicely instead of dumping plain
+// text (#1005). Unlike the prompt, stderr is log output, not markdown, so it is
+// shown verbatim in a monospace <pre> block. The bytes are agent-controlled, so
+// they are passed to the body template as a plain string: html/template escapes
+// them, leaving no injection path. Empty stderr renders a muted placeholder
+// instead of a blank page.
+func renderStderrHTML(loop string, number int, run string, src []byte) ([]byte, error) {
+	var body bytes.Buffer
+	err := stderrBodyTmpl.Execute(&body, struct {
+		Content string
+		Empty   bool
+	}{
+		Content: string(src),
+		Empty:   len(bytes.TrimSpace(src)) == 0,
+	})
+	if err != nil {
+		return nil, err
 	}
+	// stderrBodyTmpl escaped the agent-controlled content, so the assembled
+	// body is safe to mark as trusted HTML for the shell.
+	return renderFilePage(
+		fmt.Sprintf("stderr · %s #%d · %s", loop, number, run),
+		fileCrumbs(loop, number, run, "stderr"),
+		template.HTML(body.String()),
+	)
+}
+
+// renderFilePage assembles one rendered run-file page from the shared shell.
+func renderFilePage(title string, crumbs []crumb, body template.HTML) ([]byte, error) {
 	var page bytes.Buffer
-	err := promptTmpl.Execute(&page, struct {
+	err := pageTmpl.Execute(&page, struct {
 		Title  string
 		Crumbs []crumb
-		// body is goldmark output from the safe renderer (no WithUnsafe), so
-		// wrapping it as trusted template.HTML does not reintroduce an XSS path.
-		Body template.HTML
+		Body   template.HTML
 	}{
-		Title:  fmt.Sprintf("prompt.md · %s #%d · %s", loop, number, run),
+		Title:  title,
 		Crumbs: crumbs,
-		Body:   template.HTML(body.String()),
+		Body:   body,
 	})
 	if err != nil {
 		return nil, err
@@ -67,10 +110,20 @@ func renderPromptHTML(loop string, number int, run string, src []byte) ([]byte, 
 	return page.Bytes(), nil
 }
 
-// promptTmpl is the standalone page shell. Styling is inlined so the page is
-// fully self-contained (no asset routes) and works behind any TLS/auth proxy,
-// the same posture as the docs site shell.
-var promptTmpl = template.Must(template.New("prompt").Parse(`<!doctype html>
+// stderrBodyTmpl renders the <main> body for the stderr page. Content is a plain
+// string, so html/template escapes it inside the <pre>.
+var stderrBodyTmpl = template.Must(template.New("stderrBody").Parse(
+	`<h1>stderr</h1>
+{{- if .Empty}}
+<p class="empty">(stderr is empty)</p>
+{{- else}}
+<pre class="log">{{.Content}}</pre>
+{{- end}}`))
+
+// pageTmpl is the standalone page shell shared by the rendered run-file views.
+// Styling is inlined so the page is fully self-contained (no asset routes) and
+// works behind any TLS/auth proxy, the same posture as the docs site shell.
+var pageTmpl = template.Must(template.New("filePage").Parse(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -94,6 +147,8 @@ main.content h1,main.content h2,main.content h3{scroll-margin-top:4rem}
 main.content code{background:var(--panel-2);border:1px solid var(--border);border-radius:4px;padding:.1em .35em;font-size:.9em}
 main.content pre{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:1rem;overflow-x:auto}
 main.content pre code{background:none;border:none;padding:0;font-size:.85rem;line-height:1.45}
+main.content pre.log{white-space:pre-wrap;overflow-wrap:anywhere;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.85rem;line-height:1.45}
+main.content p.empty{color:var(--muted);font-style:italic}
 main.content table{border-collapse:collapse;display:block;overflow-x:auto;max-width:100%}
 main.content th,main.content td{border:1px solid var(--border);padding:.45rem .7rem;text-align:left}
 main.content th{background:var(--panel)}
