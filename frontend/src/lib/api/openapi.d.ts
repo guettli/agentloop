@@ -1508,6 +1508,16 @@ export interface components {
              * @enum {string}
              */
             codePRCIStatus: "" | "success" | "failure" | "pending";
+            /**
+             * @description True when the plan managed block still carries an actionable
+             *     `## Questions` list AND the issue's current `loop/*` label is one of
+             *     the plan prompt's own stage labels — i.e. the answer form is
+             *     genuinely actionable. False once the issue has moved on to coding, so
+             *     the SPA does not show an "Answer questions" card for a code-done
+             *     issue whose body still lists the historical plan questions
+             *     (issue #1001).
+             */
+            openQuestions: boolean;
             hasSession: boolean;
             /**
              * @description The issue's current label set, mirrored from the forge. Empty when

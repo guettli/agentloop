@@ -365,6 +365,18 @@ func TestAPIv1ListLoopIssues(t *testing.T) {
 	}
 }
 
+// TestToAPIIssueViewOpenQuestions asserts the stage-aware OpenQuestions flag
+// (issue #1001) is carried across the apiv1 boundary so the SPA can gate its
+// "Answer questions" card on it.
+func TestToAPIIssueViewOpenQuestions(t *testing.T) {
+	if got := toAPIIssueView(IssueView{OpenQuestions: true}, "", nil); !got.OpenQuestions {
+		t.Error("OpenQuestions=true did not survive the mapper")
+	}
+	if got := toAPIIssueView(IssueView{OpenQuestions: false}, "", nil); got.OpenQuestions {
+		t.Error("OpenQuestions=false must stay false through the mapper")
+	}
+}
+
 // TestAPIv1ListLoopIssuesNewestFirst seeds three issues with distinct latest-
 // run times and asserts that the response orders them newest-first. The loop
 // view leans on this to keep recent activity at the top.

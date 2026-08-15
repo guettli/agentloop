@@ -218,6 +218,15 @@ type IssueView struct {
 	// is running, green or failed (issue #920).
 	CodePRCIStatus string
 
+	// OpenQuestions is true when the plan managed block still carries an
+	// actionable `## Questions` list AND the issue's current loop/* label is
+	// still one of the plan prompt's own stage labels — i.e. the answer form is
+	// genuinely actionable. It stays false once the issue has moved on to
+	// coding, so the SPA does not show a "Answer questions" card (and the forge
+	// deep-link's target card does not exist) for a code-done issue whose body
+	// still lists the historical plan questions (issue #1001).
+	OpenQuestions bool
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -1629,7 +1638,7 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		if !ok {
 			continue
 		}
-		v, err := d.readIssue(loopName, n, l.Config, now)
+		v, err := d.readIssue(loopName, n, l, now)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1777,7 +1786,7 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 		}
 		return nil, err
 	}
-	base, err := d.readIssue(loopName, number, l.Config, now)
+	base, err := d.readIssue(loopName, number, l, now)
 	if err != nil {
 		return nil, err
 	}
@@ -2180,7 +2189,8 @@ func runDirID(name string) string {
 	return strings.ReplaceAll(name, ".", "")
 }
 
-func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Time) (IssueView, error) {
+func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Time) (IssueView, error) {
+	cfg := repo.Config
 	metaDir := filepath.Join(d.DataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
 	v := IssueView{
 		Number:          n,
@@ -2272,7 +2282,52 @@ func (d *Data) readIssue(loopName string, n int, cfg *config.Config, now time.Ti
 			v.Closed = state == "closed"
 		}
 	}
+	v.OpenQuestions = openPlanQuestions(repo, v.Labels, v.Body)
 	return v, nil
+}
+
+// openPlanQuestions reports whether the issue should surface an actionable
+// "Answer questions" card: an UpdateIssueBody prompt's plan block still carries
+// a `## Questions` list AND the issue's current loop/* label is one of that
+// prompt's own stage labels. Once the issue leaves the plan stage (e.g. a human
+// moves it to `loop/code`), the stale questions are no longer actionable and
+// this returns false — so a code-done issue does not offer a dead answer form
+// even though its body still lists the historical questions (issue #1001).
+func openPlanQuestions(repo *config.Repo, labels []string, body string) bool {
+	if body == "" {
+		return false
+	}
+	current := map[string]bool{}
+	for _, l := range labels {
+		current[l] = true
+	}
+	for _, p := range repo.Prompts {
+		if !p.UpdateIssueBody {
+			continue
+		}
+		if !planStageActive(p, current) {
+			continue
+		}
+		section := loop.ExtractManagedSection(body, loop.PlanSectionMarker(p.Name))
+		if loop.HasOpenQuestions(section) {
+			return true
+		}
+	}
+	return false
+}
+
+// planStageActive reports whether any of the issue's current loop/* labels is
+// one of p's own stage labels (input, in-process, output, questions) — the
+// window in which p's plan questions are still answerable. Mirrors
+// promptStageActive in internal/loop; kept here so this read-only viewer stays
+// decoupled from the loop package's unexported helpers.
+func planStageActive(p *config.Prompt, current map[string]bool) bool {
+	for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel, p.QuestionsLabel} {
+		if l != "" && current[l] {
+			return true
+		}
+	}
+	return false
 }
 
 // issueURL builds the forge HTML URL for an issue from a repo URL.

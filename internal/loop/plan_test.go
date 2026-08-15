@@ -7,6 +7,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/meta"
 )
 
@@ -171,6 +172,110 @@ func TestWrapPlanQuestions(t *testing.T) {
 			t.Errorf("blank line missing between last item and </details>; got:\n%s", got)
 		}
 	})
+}
+
+// TestNeutralizePlanQuestions covers the reconcile that drops the interactive
+// "answer them in the AgentLoop UI" summary once an issue has left the plan
+// stage (issue #1001): a wrapped block is rewritten to the neutral summary with
+// the numbered list intact, an already-neutral or absent block is a no-op.
+func TestNeutralizePlanQuestions(t *testing.T) {
+	const marker = "agentloop:plan"
+
+	t.Run("wrapped questions are neutralised, list retained", func(t *testing.T) {
+		plan := wrapPlanQuestions("## Questions\n\n1. First?\n2. Second?\n\n## Plan\n", "r", 42)
+		body := prependManagedSection("Issue text.\n", marker, ensureTrailingNewline(plan))
+		got := neutralizePlanQuestions(body, marker)
+		if strings.Contains(got, planQuestionsSummaryMarker) {
+			t.Errorf("interactive summary must be gone; got:\n%s", got)
+		}
+		if strings.Contains(got, "answer them in the AgentLoop UI") {
+			t.Errorf("dead answer-link must be dropped; got:\n%s", got)
+		}
+		for _, want := range []string{
+			neutralPlanQuestionsSummary,
+			"## Questions",
+			"1. First?",
+			"2. Second?",
+			"## Plan",
+			"Issue text.",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("neutralised body missing %q; got:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("already-neutral block is a no-op (idempotent)", func(t *testing.T) {
+		plan := wrapPlanQuestions("## Questions\n\n1. Q?\n\n## Plan\n", "r", 1)
+		body := prependManagedSection("Issue text.\n", marker, ensureTrailingNewline(plan))
+		once := neutralizePlanQuestions(body, marker)
+		twice := neutralizePlanQuestions(once, marker)
+		if twice != once {
+			t.Errorf("second pass changed the body; first:\n%s\nsecond:\n%s", once, twice)
+		}
+	})
+
+	t.Run("no block returns body unchanged", func(t *testing.T) {
+		body := "Just the issue text, no plan block.\n"
+		if got := neutralizePlanQuestions(body, marker); got != body {
+			t.Errorf("absent block must round-trip unchanged; got:\n%s", got)
+		}
+	})
+
+	t.Run("plan block without questions is untouched", func(t *testing.T) {
+		body := prependManagedSection("Issue text.\n", marker, ensureTrailingNewline("## Plan\n\n- step\n"))
+		if got := neutralizePlanQuestions(body, marker); got != body {
+			t.Errorf("questionless plan must round-trip unchanged; got:\n%s", got)
+		}
+	})
+}
+
+// TestApplyStalePlanQuestions covers the per-tick reconcile seam: the plan
+// block keeps its interactive summary while the issue is parked in the plan
+// prompt's own stage (input/in-process/output/questions labels) and is
+// neutralised once the issue has moved on to a code label (issue #1001).
+func TestApplyStalePlanQuestions(t *testing.T) {
+	plan := wrapPlanQuestions("## Questions\n\n1. Q?\n\n## Plan\n", "r", 7)
+	body := prependManagedSection("Issue text.\n", planSectionMarker("plan"), ensureTrailingNewline(plan))
+	r := &Runner{Repo: &config.Repo{Prompts: []*config.Prompt{
+		{
+			Name:            "plan",
+			InputLabel:      "loop/plan",
+			InProcessLabel:  "loop/plan-in-process",
+			OutputLabel:     "loop/plan-done",
+			UpdateIssueBody: true,
+		},
+		{
+			Name:           "code",
+			InputLabel:     "loop/code",
+			InProcessLabel: "loop/code-in-process",
+			OutputLabel:    "loop/code-done",
+		},
+	}}}
+
+	stageLabels := []string{"loop/plan", "loop/plan-in-process", "loop/plan-done"}
+	for _, label := range stageLabels {
+		t.Run("kept while in "+label, func(t *testing.T) {
+			issue := forges.Issue{Labels: []forges.Label{{Name: label}}}
+			if got := r.applyStalePlanQuestions(body, issue); got != body {
+				t.Errorf("plan questions must stay actionable at %s; got:\n%s", label, got)
+			}
+		})
+	}
+
+	pastLabels := []string{"loop/code", "loop/code-in-process", "loop/code-done"}
+	for _, label := range pastLabels {
+		t.Run("neutralised once at "+label, func(t *testing.T) {
+			issue := forges.Issue{Labels: []forges.Label{{Name: label}}}
+			got := r.applyStalePlanQuestions(body, issue)
+			if strings.Contains(got, planQuestionsSummaryMarker) {
+				t.Errorf("interactive summary must be gone at %s; got:\n%s", label, got)
+			}
+			if !strings.Contains(got, neutralPlanQuestionsSummary) {
+				t.Errorf("neutral summary must be present at %s; got:\n%s", label, got)
+			}
+		})
+	}
 }
 
 // TestExtractManagedSection covers the marker round-trip used to snapshot
