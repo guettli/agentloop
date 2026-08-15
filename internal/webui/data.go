@@ -285,9 +285,30 @@ type RunDetail struct {
 	Start      time.Time
 	Result     *agent.Result
 	Transcript agent.Transcript
-	HasOutput  bool
-	HasPrompt  bool
-	HasStderr  bool
+	// Agent is the acpx agent (tool) the run used, copied from the run's
+	// acpx-config (agent.Config.Agent), e.g. "claude", "codex", "gemini".
+	// Empty when the run dir has no acpx-config (older runs predating the
+	// dispatcher staging it). The effective model the agent actually bound
+	// to rides on Result.Model.
+	Agent string
+	// Vendor is the display name of the company behind Agent (e.g.
+	// "Anthropic" for "claude"), derived from Agent via vendorForAgent.
+	// Empty when Agent is empty.
+	Vendor string
+	// RequestedModel is the model the loop asked acpx for via the config's
+	// prompt args (`--model`). It may differ from the effective Result.Model
+	// acpx reported: acpx can fall back to a different model and a resumed
+	// session keeps its first binding. Empty when no --model was configured
+	// or the run has no acpx-config.
+	RequestedModel string
+	// Account is the free-text operator label copied from the run's
+	// acpx-config (see agent.Config.Account). Empty when the run dir has no
+	// acpx-config or the operator left the field blank. Surfaced so the
+	// curious user can verify which login the agent ran under (issue #543).
+	Account   string
+	HasOutput bool
+	HasPrompt bool
+	HasStderr bool
 	// HasPodLog is true when the run directory carries a worker-pod.log
 	// sidecar — the worker container's stdout+stderr, captured by
 	// Dispatcher.Diagnostics whenever the run produced no usable output
@@ -2085,18 +2106,70 @@ func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset,
 	return runs, total, nil
 }
 
-// readRunAccount returns the operator-supplied account label stored in the
-// run directory's acpx-config, or "" when the file is missing/malformed.
-// The dispatcher writes the loop's acpx-config (which carries
-// agent.Config.Account) next to the rendered prompt for every dispatched
-// run, so newly-launched runs always have it; older runs predating that
-// staging step do not, and the empty string is the silent fallback.
-func readRunAccount(runDir string) string {
+// readRunConfig returns the acpx-config the dispatcher staged in the run
+// directory, or (nil, false) when the file is missing/malformed. The
+// dispatcher writes the loop's acpx-config (which carries the agent name,
+// account label and prompt args) next to the rendered prompt for every
+// dispatched run, so newly-launched runs always have it; older runs predating
+// that staging step do not.
+func readRunConfig(runDir string) (*agent.Config, bool) {
 	cfg, err := agent.LoadConfig(filepath.Join(runDir, agent.AcpxConfigFile))
 	if err != nil {
+		return nil, false
+	}
+	return cfg, true
+}
+
+// readRunAccount returns the operator-supplied account label stored in the
+// run directory's acpx-config, or "" when the file is missing/malformed.
+// See readRunConfig.
+func readRunAccount(runDir string) string {
+	cfg, ok := readRunConfig(runDir)
+	if !ok {
 		return ""
 	}
 	return cfg.Account
+}
+
+// vendorForAgent maps a known acpx agent name to the display name of the
+// vendor behind it, falling back to the agent name itself (title-cased) for
+// tools not in the table so the field is still meaningful for any acpx tool,
+// not just the ones listed. Returns "" for an empty agent name. Extending the
+// table with a new tool is a one-line change.
+func vendorForAgent(agentName string) string {
+	switch agentName {
+	case "":
+		return ""
+	case "claude":
+		return "Anthropic"
+	case "codex":
+		return "OpenAI"
+	case "gemini":
+		return "Google"
+	default:
+		return strings.ToUpper(agentName[:1]) + agentName[1:]
+	}
+}
+
+// requestedModelFromArgs extracts the model the loop asked acpx for from a
+// config's prompt args, handling both the `--model X` and `--model=X` forms.
+// Returns "" when no --model flag is present. This is the *requested* model,
+// which acpx may not honour (it can fall back to a different one, and a
+// resumed session keeps whichever model it first bound to) — the effective
+// model is read separately from the ACP stream (agent.Result.Model).
+func requestedModelFromArgs(args []string) string {
+	for i, a := range args {
+		if a == "--model" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if strings.HasPrefix(a, "--model=") {
+			return strings.TrimPrefix(a, "--model=")
+		}
+	}
+	return ""
 }
 
 // runDirID returns a dot-free id derived from a run directory name. The raw
@@ -2260,6 +2333,12 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	}
 	if r, err := agent.ReadResult(runDir); err == nil {
 		rd.Result = &r
+	}
+	if cfg, ok := readRunConfig(runDir); ok {
+		rd.Agent = cfg.Agent
+		rd.Vendor = vendorForAgent(cfg.Agent)
+		rd.RequestedModel = requestedModelFromArgs(cfg.PromptArgs)
+		rd.Account = cfg.Account
 	}
 	tr, err := agent.ReadTranscript(runDir)
 	if err != nil {

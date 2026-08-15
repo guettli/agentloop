@@ -1787,6 +1787,14 @@ export interface components {
              *     final ticks). Non-USD costs are dropped rather than converted.
              */
             costUSD: number;
+            /**
+             * @description Effective model id the session bound to, read from the ACP
+             *     stream (`models.currentModelId`, or a `_meta` model hint) — the
+             *     model that actually produced the run, which can differ from the
+             *     requested one (issue #975). Empty on older/modelless runs and on
+             *     runs killed before session setup completed.
+             */
+            model: string;
         };
         /** @description One `run-XXXX/` directory as the UI sees it. */
         RunView: {
@@ -1821,6 +1829,32 @@ export interface components {
             name: string;
             /** Format: date-time */
             start: string;
+            /**
+             * @description The acpx agent (tool) the run used, from the run's `acpx-config`
+             *     (`agent.Config.Agent`), e.g. "claude", "codex", "gemini". Empty
+             *     for runs predating the dispatcher staging the config. The
+             *     effective model the agent bound to is `result.model`.
+             */
+            agent: string;
+            /**
+             * @description Display name of the company behind `agent` (e.g. "Anthropic" for
+             *     "claude"), derived from `agent`. Empty when `agent` is empty.
+             */
+            vendor: string;
+            /**
+             * @description Model the loop asked acpx for via the config's `--model` prompt
+             *     arg. May differ from `result.model`, the model acpx actually
+             *     bound to (issue #975). Empty when no `--model` was configured.
+             */
+            requestedModel: string;
+            /**
+             * @description Operator-supplied account label from the run's `acpx-config`
+             *     (`agent.Config.Account`). Empty when left blank or the run
+             *     predates the dispatcher staging the file. Surfaced so a user
+             *     with several agent logins can see which one a run used
+             *     (issue #543).
+             */
+            account: string;
             result?: components["schemas"]["RunResult"];
             transcript: components["schemas"]["Transcript"];
             hasOutput: boolean;
