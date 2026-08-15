@@ -1076,6 +1076,73 @@ func TestReadIssueSurfacesCodePRCIStatus(t *testing.T) {
 	}
 }
 
+// bodyUpdatingPlanLoop writes a loop whose plan prompt rewrites the issue body
+// (updateIssueBody: true), matching the built-in plan prompt. Needed by the
+// open-questions test because openPlanQuestions only inspects UpdateIssueBody
+// prompts (issue #1001).
+func bodyUpdatingPlanLoop(t *testing.T, loopDir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(loopDir, name, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, name, "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\ndefaultPrompts: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, name, "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\nupdateIssueBody: true\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, name, "prompts", "code.md"),
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReadIssueSurfacesOpenQuestions verifies the stage-aware OpenQuestions
+// flag (issue #1001): a plan block that still lists a `## Questions` item is
+// actionable only while the issue is parked in the plan prompt's own stage. An
+// issue that has moved on to code-done — even though its body still carries the
+// historical questions — reports false so the SPA hides the answer form.
+func TestReadIssueSurfacesOpenQuestions(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	bodyUpdatingPlanLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	for _, n := range []int{8, 9} {
+		metaDir := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(n)+MetaSuffix)
+		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	planBody := "<!-- agentloop:plan -->\n## Summary\n\nPlan text.\n\n## Questions\n\n1. Which vendor?\n<!-- /agentloop:plan -->\n\nIssue text.\n"
+	labelsFor := map[int][]string{
+		8: {"loop/plan-done"}, // parked in the plan stage → actionable
+		9: {"loop/code-done"}, // moved on to coding → historical only
+	}
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+		return labelsFor[n], planBody, "t", "open", true
+	}
+
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum := map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if !byNum[8].OpenQuestions {
+		t.Error("issue 8 (loop/plan-done) OpenQuestions = false, want true")
+	}
+	if byNum[9].OpenQuestions {
+		t.Error("issue 9 (loop/code-done) OpenQuestions = true, want false (questions are historical)")
+	}
+}
+
 // TestReadIssueSurfacesPRState verifies the plan- and code-PR lifecycle
 // state resolved via Data.PRState is exposed on IssueView so the SPA can
 // render an open/merged/closed badge in the issue list's PR column (issue

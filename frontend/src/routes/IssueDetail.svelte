@@ -97,7 +97,12 @@
     const set = loadAnswered();
     return extracted.questions.filter((q) => !set.has(normaliseQuestion(q)));
   });
-  let showQuestions = $derived(visibleQuestions.length > 0);
+  // Only offer the answer form while the backend reports the questions as
+  // actionable — i.e. the issue is still parked in the plan stage. Once it has
+  // moved on to coding (up to and including code-done), `openQuestions` is false
+  // even though the body still lists the historical questions, so a code-done
+  // issue does not show a dead "Answer questions" card (issue #1001).
+  let showQuestions = $derived(visibleQuestions.length > 0 && !!detail?.issue.openQuestions);
   // Prune the stored set to just the questions still present in the current
   // plan, so entries do not accumulate across unrelated re-plans.
   $effect(() => {
