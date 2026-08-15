@@ -461,10 +461,12 @@ func (h *apiHandler) GetRun(w http.ResponseWriter, _ *http.Request, loop apiv1.L
 // renders it in-tab instead of triggering a download. nosniff blocks the
 // browser from re-classifying agent-controlled bytes as HTML.
 //
-// The prompt (prompt.md) is the exception: it is rendered from markdown into a
-// styled HTML page so bare URLs are clickable and the text reads nicely instead
-// of as a raw dump (#993). goldmark's default renderer drops raw HTML and
-// dangerous link schemes, so rendering the agent-controlled prompt stays safe.
+// The prompt (prompt.md) and stderr are exceptions: they are rendered into a
+// styled HTML page that shares the docs-site chrome so they read nicely instead
+// of as a raw dump. prompt.md is markdown, so bare URLs become clickable (#993);
+// stderr is log text shown verbatim in a monospace block (#1005). goldmark's
+// default renderer drops raw HTML and dangerous link schemes, and stderr's
+// agent-controlled bytes are HTML-escaped, so both stay safe.
 func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, number apiv1.IssueNumber, run apiv1.RunName, file apiv1.GetRunFileParamsFile) {
 	b, err := h.s.cfg.Data.RunFile(loop, int(number), run, string(file))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -475,8 +477,14 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if string(file) == agent.PromptFile {
-		html, err := renderPromptHTML(loop, int(number), run, b)
+	switch string(file) {
+	case agent.PromptFile, agent.StderrFile:
+		var html []byte
+		if string(file) == agent.PromptFile {
+			html, err = renderPromptHTML(loop, int(number), run, b)
+		} else {
+			html, err = renderStderrHTML(loop, int(number), run, b)
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -497,8 +505,8 @@ func (h *apiHandler) GetRunFile(w http.ResponseWriter, _ *http.Request, loop api
 // runFileContentType maps an allow-listed run filename to the MIME type the
 // browser should use when displaying it inline. Unknown allow-listed names
 // fall back to text/plain rather than octet-stream so the browser still
-// renders them in-tab. prompt.md is handled separately by GetRunFile (rendered
-// to HTML), so it never reaches here.
+// renders them in-tab. prompt.md and stderr are handled separately by
+// GetRunFile (rendered to HTML), so they never reach here.
 func runFileContentType(file string) string {
 	switch file {
 	case agent.OutputFile, loop.StartFailureFile:
