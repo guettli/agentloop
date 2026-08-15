@@ -21,6 +21,19 @@ where the issue is already clear. Still draft the best plan you can under
 stated assumptions; questions block nothing, they just flag what the human
 should confirm.
 
+When a question is a choice among a small set of discrete alternatives,
+enumerate them as labeled options — an indented sub-list under the numbered
+item, one option per line, each starting `Option A:`, `Option B:` and so on —
+so the reviewer can answer with just the letter instead of restating the
+choice. Add an `Option …: something else` escape where a reviewer might want a
+path you did not list. Leave genuinely open-ended questions as plain prose;
+only enumerate when there is a natural discrete set. For example:
+
+    1. Where should the retry counter live?
+       Option A: on the job struct, reset per run
+       Option B: in a package-level map keyed by job id
+       Option C: something else — tell me what you have in mind
+
 Agentloop reads the numbered list you emit and picks the issue's label for
 you: an open `## Questions` list moves the issue to `loop/plan-questions`
 (waiting for the reviewer's answers), an empty or absent list moves it to
