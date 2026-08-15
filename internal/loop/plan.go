@@ -309,6 +309,88 @@ func hasOpenQuestions(text string) bool {
 	return false
 }
 
+// HasOpenQuestions is the exported form of hasOpenQuestions so the Web UI can
+// decide whether an issue's plan block still carries an actionable numbered
+// questions list without duplicating the parsing (issue #1001).
+func HasOpenQuestions(text string) bool { return hasOpenQuestions(text) }
+
+// planQuestionsSummaryMarker is the stable phrase in the interactive <summary>
+// line wrapPlanQuestions emits. neutralizePlanQuestions keys off it to find the
+// actionable summary (the one carrying the "answer them in the AgentLoop UI"
+// deep-link) without matching the neutral summary it swaps in.
+const planQuestionsSummaryMarker = "The planning agent has open questions"
+
+// neutralPlanQuestionsSummary is the historical <summary> neutralizePlanQuestions
+// swaps in once the issue has left the plan stage: it keeps the collapsed
+// numbered list as a record but drops the "answer them in the AgentLoop UI"
+// deep-link, so an issue that has moved on to coding no longer advertises a
+// dead answer action in its forge body (issue #1001).
+const neutralPlanQuestionsSummary = "<summary>📋 Planning questions (from the plan stage)</summary>"
+
+// neutralizePlanQuestions rewrites the interactive "answer them in the AgentLoop
+// UI" <summary> in the plan managed block delimited by marker (see
+// wrapPlanQuestions) into neutralPlanQuestionsSummary, so an issue that has moved
+// past the plan stage stops advertising a dead answer-link in its forge body
+// while the questions stay readable on expand. Returns body unchanged when the
+// block is absent or its summary has already been neutralised — so the per-tick
+// reconcile that calls it stays idempotent.
+func neutralizePlanQuestions(body, marker string) string {
+	section := extractManagedSection(body, marker)
+	if section == "" {
+		return body
+	}
+	lines := strings.Split(section, "\n")
+	changed := false
+	for i, line := range lines {
+		if strings.Contains(line, planQuestionsSummaryMarker) {
+			lines[i] = neutralPlanQuestionsSummary
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return prependManagedSection(body, marker, ensureTrailingNewline(strings.Join(lines, "\n")))
+}
+
+// applyStalePlanQuestions neutralises the interactive "answer them in the
+// AgentLoop UI" summary in every UpdateIssueBody prompt's plan block once the
+// issue has left that prompt's stage, so a code-done issue no longer advertises
+// a dead answer-link (issue #1001). A block is left untouched while the issue's
+// current loop/* label is still one of the owning prompt's own stage labels
+// (input, in-process, output, questions) — that is the window in which the
+// answer form is genuinely actionable. A no-op for issues sitting in the plan
+// stage and for blocks that are absent or already neutral.
+func (r *Runner) applyStalePlanQuestions(body string, issue forges.Issue) string {
+	current := map[string]bool{}
+	for _, l := range loopLabels(issue) {
+		current[l] = true
+	}
+	for _, p := range r.Repo.Prompts {
+		if !p.UpdateIssueBody {
+			continue
+		}
+		if promptStageActive(p, current) {
+			continue
+		}
+		body = neutralizePlanQuestions(body, planSectionMarker(p.Name))
+	}
+	return body
+}
+
+// promptStageActive reports whether any of the current loop/* labels is one of
+// p's own stage labels (input, in-process, output, questions). It is the seam
+// that decides whether p's plan questions are still answerable — see
+// applyStalePlanQuestions.
+func promptStageActive(p *config.Prompt, current map[string]bool) bool {
+	for _, l := range []string{p.InputLabel, p.InProcessLabel, p.OutputLabel, p.QuestionsLabel} {
+		if l != "" && current[l] {
+			return true
+		}
+	}
+	return false
+}
+
 // isNumberedItem reports whether line begins a markdown numbered-list item
 // like "1. …" or "  10. …" (any leading whitespace, digits, a dot, then a
 // space). Mirrors the numberedRe used by extractQuestions in

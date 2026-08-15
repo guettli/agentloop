@@ -84,6 +84,11 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	newBody := forceTopManagedSection(issue.Body, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
 	newBody = applyWaitStateNote(newBody, segs, waitingDeps, open, hasLoopLabel, authorAllowed, cd)
 	newBody = applyTimelineSection(newBody, segs, open)
+	// Once the issue has left the plan stage, neutralise any stale "answer them
+	// in the AgentLoop UI" summary in a plan block so a code-done issue does not
+	// advertise a dead answer-link (issue #1001). Self-heals existing issues on
+	// the next sweep; idempotent once the summary is neutral.
+	newBody = r.applyStalePlanQuestions(newBody, *issue)
 	if newBody == issue.Body {
 		return nil
 	}
