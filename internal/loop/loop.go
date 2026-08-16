@@ -4600,7 +4600,7 @@ func ciFixBody(pr *tracker.PR) string {
 	return fmt.Sprintf(
 		"CI failed on the pull request you opened (%s, branch %s). "+
 			"Inspect the failing checks, fix the code on the same branch and push. "+
-			"Use the forge CLI (e.g. `fgj actions run view --log-failed`) to read the failure log.",
+			"Use the GitHub CLI (e.g. `gh run view <run-id> --log-failed`) to read the failure log.",
 		pr.HTMLURL, pr.Head)
 }
 
