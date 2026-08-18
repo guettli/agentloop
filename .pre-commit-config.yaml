@@ -36,7 +36,18 @@ repos:
         pass_filenames: false
       - id: golangci-lint
         name: golangci-lint
-        entry: golangci-lint run ./...
+        # GOGC=50 and --concurrency=2 cap peak RSS. Measured on the agentloop
+        # module at the VPS core count: 3359 MB at the defaults (GOGC=100,
+        # concurrency=NumCPU) vs 1875 MB here -- a 44% reduction for ~30s.
+        #
+        # This matters because agentloop's Claude agents run this hook inside
+        # worker pods on the 7.6 GB VPS, where golangci-lint was the single
+        # largest memory consumer and triggered host-wide OOM cascades that
+        # took the whole box down (gitops#134). It peaked at 2877 MB there.
+        #
+        # Deliberately set here and not in .golangci.yaml: CI runs lint through
+        # Dagger on a 24-core/62 GB host, which does not need the throttle.
+        entry: env GOGC=50 golangci-lint run --concurrency=2 ./...
         language: system
         types: [go]
         pass_filenames: false
