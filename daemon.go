@@ -236,6 +236,9 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("daemon: open --config-db %q: %w", dbPath, err)
 			}
 			defer func() { _ = repoStore.Close() }()
+			if err := reseedBuiltinPrompts(cmd.Context(), repoStore, "daemon"); err != nil {
+				return fmt.Errorf("daemon: reseed built-in prompts: %w", err)
+			}
 
 			// The Web UI read path enriches each IssueView with the issue's
 			// current labels + body from the loop's forge mirror, so the SPA can

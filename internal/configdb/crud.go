@@ -153,8 +153,8 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 			ci_pass_label, auto_merge_label, waiting_for_review_label,
 			merge_method, max_conflict_fixes, merge_fix_concurrency,
 			max_unknown_mergeability_polls, update_issue_body,
-			builtin, body
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			builtin, body, questions_label
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		repoName, p.Name, p.Path,
 		p.InputLabel, p.InProcessLabel, p.OutputLabel,
 		boolToInt(p.OpenOnly), p.Concurrency, durationToSec(p.Timeout),
@@ -164,7 +164,7 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 		p.CIPassLabel, p.AutoMergeLabel, p.WaitingForReviewLabel,
 		p.MergeMethod, p.MaxConflictFixes, p.MergeFixConcurrency,
 		p.MaxUnknownMergeabilityPolls, boolToInt(p.UpdateIssueBody),
-		boolToInt(builtin), p.Body,
+		boolToInt(builtin), p.Body, p.QuestionsLabel,
 	); err != nil {
 		return fmt.Errorf("configdb: insert prompt %q/%q: %w", repoName, p.Name, err)
 	}
@@ -462,7 +462,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 		       ci_pass_label, auto_merge_label, waiting_for_review_label,
 		       merge_method, max_conflict_fixes, merge_fix_concurrency,
 		       max_unknown_mergeability_polls, update_issue_body,
-		       builtin, body
+		       builtin, body, questions_label
 		  FROM prompt
 		 WHERE repo_name = ?
 		 ORDER BY name`,
@@ -490,7 +490,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 			&p.CIPassLabel, &p.AutoMergeLabel, &p.WaitingForReviewLabel,
 			&p.MergeMethod, &p.MaxConflictFixes, &p.MergeFixConcurrency,
 			&p.MaxUnknownMergeabilityPolls, &updateIssueBody,
-			&builtin, &p.Body,
+			&builtin, &p.Body, &p.QuestionsLabel,
 		); err != nil {
 			return nil, fmt.Errorf("configdb: scan prompt row for %q: %w", repo.Name, err)
 		}

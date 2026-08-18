@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +158,23 @@ func resolveConfigDBPath(explicit string) (string, error) {
 		return defaultConfigDBInCluster, nil
 	}
 	return xdgConfigDBPath()
+}
+
+// reseedBuiltinPrompts refreshes every builtin=1 prompt in store from the
+// embedded defaults and logs one line per prompt that actually drifted, so an
+// operator can see on a rollout which repos picked up new built-in text (issue
+// #1029). A store already in sync logs nothing. Only the long-lived daemon
+// commands call this; the one-shot read commands must not mutate config.db.
+func reseedBuiltinPrompts(ctx context.Context, store *configdb.Store, component string) error {
+	changes, err := store.ReseedBuiltinPrompts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, c := range changes {
+		slog.InfoContext(ctx, "refreshed built-in prompt from embedded defaults",
+			"component", component, "repo", c.Repo, "prompt", c.Prompt, "fields", c.Fields)
+	}
+	return nil
 }
 
 // xdgConfigDBPath returns $XDG_CONFIG_HOME/agentloop/config.db, falling back

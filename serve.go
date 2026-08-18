@@ -105,6 +105,9 @@ func newServeCmd() *cobra.Command {
 				return fmt.Errorf("serve: open --config-db %q: %w", dbPath, err)
 			}
 			defer func() { _ = repoStore.Close() }()
+			if err := reseedBuiltinPrompts(cmd.Context(), repoStore, "serve"); err != nil {
+				return fmt.Errorf("serve: reseed built-in prompts: %w", err)
+			}
 
 			// `serve` does not run any ticks, so the registry stays empty —
 			// but wiring it lets /metrics still serve build_info and a
