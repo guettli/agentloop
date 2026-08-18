@@ -9,9 +9,9 @@ import (
 )
 
 // Memory is the in-memory fake this package's tests use in place of a live
-// ClickHouse. It is test-only: production always builds a ClickHouse store
-// (CLICKHOUSE_DSN is required, with no fallback), so nothing outside _test.go
-// files constructs a Memory.
+// VictoriaMetrics store. It is test-only: production builds a VictoriaMetrics
+// store from VICTORIAMETRICS_URL, so nothing outside _test.go files constructs
+// a Memory.
 //
 // The zero value is ready to use and reports "not configured" until Write is
 // called, which lets a test exercise both the "no data yet" branch the webui
@@ -24,7 +24,7 @@ type Memory struct {
 
 // Sample is one seeded fixture row for Memory. Tests use Write to load a set
 // of (op, route, repo, loop, calls) samples that stand in for what the daemon's
-// OTLP metric push would have landed in ClickHouse via the otelhouse gateway.
+// OTLP metric push would have landed in VictoriaMetrics via the collector.
 type Sample struct {
 	Op    string
 	Route string

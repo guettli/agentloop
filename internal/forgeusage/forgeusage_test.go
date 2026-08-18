@@ -86,14 +86,3 @@ func TestMemoryForgeAPIUsageAllGroupBys(t *testing.T) {
 		}
 	}
 }
-
-// TestClickHouseForgeAPIUsageUnknownGroupBy asserts the ClickHouse
-// implementation validates the group-by column before firing the query. The
-// unit test doesn't need a live ClickHouse — the validation runs before we
-// touch the driver.
-func TestClickHouseForgeAPIUsageUnknownGroupBy(t *testing.T) {
-	var c ClickHouse
-	if _, err := c.ForgeAPIUsage(context.Background(), time.Hour, GroupBy("bogus"), 10); err == nil {
-		t.Fatalf("want error for unknown group-by")
-	}
-}
