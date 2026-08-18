@@ -59,7 +59,7 @@ func promLabel(g GroupBy) (string, bool) {
 // window and is counter-reset aware, so a daemon restart mid-window only zeroes
 // that series' contribution rather than skewing the ranking negative -- the
 // same intent as the ClickHouse max-min query this replaced. The {label!=""}
-// matcher reproduces that query's `WHERE key != ”`.
+// matcher reproduces that query's filter dropping the empty key.
 func (v VictoriaMetrics) ForgeAPIUsage(ctx context.Context, window time.Duration, groupBy GroupBy, limit int) ([]Row, error) {
 	if window <= 0 {
 		window = 24 * time.Hour
