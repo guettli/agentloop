@@ -5243,6 +5243,35 @@ func TestFeedbackForwardsIssueCommentForPlanPrompt(t *testing.T) {
 	}
 }
 
+// TestFeedbackForwardsIssueCommentForPlanQuestionsLabel guards the invariant
+// the Web UI "Plan again" button relies on (issue #1020): after a reviewer
+// answers, the issue stays on QuestionsLabel (loop/plan-questions) rather than
+// being relabeled to the plan input label, and pollPRFeedback — which scans
+// QuestionsLabel as well as OutputLabel — must still forward the new answer
+// comment into a resumed planning run. If this regressed, the answer would
+// never reach the agent and it would re-ask the same questions.
+func TestFeedbackForwardsIssueCommentForPlanQuestionsLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-questions")
+	f.authoredComments[1] = []forges.Comment{
+		{ID: 42, Author: forges.User{Login: "guettli"}, Body: "1. Which format?\n> JSON"},
+	}
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Repo.Prompts = []*config.Prompt{planPromptWithQuestions()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-in-process") || contains(got, "loop/plan-questions") {
+		t.Fatalf("answer comment on a plan-questions issue should move it to in-process, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(issueFeedbackLastIDKey); !ok || v != "42" {
+		t.Fatalf("issueFeedbackLastID = (%q, %v), want (\"42\", true)", v, ok)
+	}
+}
+
 // TestFeedbackPersistsPendingPlanFeedbackForPlanPrompt: when the resume is
 // driven by a plan-prompt feedback round, pollPRFeedbackOne stores the
 // forwarded comments and the pre-resume plan-block text in per-issue meta
