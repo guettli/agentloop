@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -37,6 +38,7 @@ type ForgeActor interface {
 	SetLabels(ctx context.Context, number int, labels []string) error
 	CreateComment(ctx context.Context, number int, body string) error
 	MergePR(ctx context.Context, number int, method string) error
+	CloseIssue(ctx context.Context, number int) error
 	ReopenIssue(ctx context.Context, number int) error
 }
 
@@ -313,6 +315,30 @@ func (h *apiHandler) MergeIssuePR(w http.ResponseWriter, r *http.Request, loopNa
 	if err := fc.client.MergePR(r.Context(), view.CodePRNumber, method); err != nil {
 		writeJSONError(w, http.StatusBadGateway, "merge PR on forge: "+err.Error())
 		return
+	}
+	// The PR has merged, so the issue is done. Close it ourselves and write the
+	// closed state through to the mirror — symmetric with ReopenIssue's "open"
+	// write-through — so the SPA's post-action reload immediately swaps the
+	// merge/auto-merge card for the Reopen button rather than waiting a loop
+	// tick (issue #1021). agentloop owns this terminal transition rather than
+	// relying on the forge's "Closes #N" auto-close, which Forgejo/Gitea do not
+	// fire reliably (mirrors the loop's closeMergedIssue).
+	//
+	// Both steps are best-effort: the merge already landed on the forge, so a
+	// failure here must not surface as a request error. The loop's idempotent
+	// closeMergedIssue reconciles a stranded issue on its next tick, and the
+	// mirror is only written through once the forge close has succeeded so it
+	// never reports a closed state the forge would flip back on resync.
+	note := fmt.Sprintf("agentloop: closing this issue — its pull request (PR #%d) has been merged.", view.CodePRNumber)
+	if err := fc.client.CreateComment(r.Context(), int(number), note); err != nil {
+		slog.WarnContext(r.Context(), "merge succeeded but close comment failed",
+			"component", "webui", "loop", loopName, "issue", int(number), "err", err)
+	}
+	if err := fc.client.CloseIssue(r.Context(), int(number)); err != nil {
+		slog.WarnContext(r.Context(), "merge succeeded but close issue failed",
+			"component", "webui", "loop", loopName, "issue", int(number), "err", err)
+	} else {
+		h.applyMirrorIssueState(loopName, int(number), "closed")
 	}
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
