@@ -43,11 +43,13 @@ type fakeForge struct {
 	setErr     error
 	commentErr error
 	mergeErr   error
+	closeErr   error
 	reopenErr  error
 
 	setLabels [][]string
 	comments  []string
 	merges    []mergePRCall
+	closes    []int
 	reopens   []int
 	gotToken  string
 }
@@ -86,6 +88,14 @@ func (f *fakeForge) MergePR(_ context.Context, number int, method string) error 
 }
 
 func (f *fakeForge) UpdatePRBranch(_ context.Context, _ int) error {
+	return nil
+}
+
+func (f *fakeForge) CloseIssue(_ context.Context, number int) error {
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	f.closes = append(f.closes, number)
 	return nil
 }
 

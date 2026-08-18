@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -256,6 +257,7 @@ func TestMergeIssuePRHappyPath(t *testing.T) {
 	s, ff, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
 	seedCodePR(t, s, "demo", 7, 42)
+	installIssueStateMirror(s)
 	ff.issue = issueWithLabels(7, "loop/code-done")
 
 	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
@@ -272,6 +274,46 @@ func TestMergeIssuePRHappyPath(t *testing.T) {
 	// prompt's default (squash) is what the manual merge picks up.
 	if ff.merges[0].method != "squash" {
 		t.Errorf("MergePR method = %q, want squash", ff.merges[0].method)
+	}
+	// After the merge the handler closes the issue and writes the "closed"
+	// state through to the mirror so the SPA's reload shows Reopen (issue
+	// #1021).
+	if len(ff.closes) != 1 || ff.closes[0] != 7 {
+		t.Errorf("CloseIssue calls = %v, want [7]", ff.closes)
+	}
+	if len(ff.comments) != 1 {
+		t.Fatalf("close comment count = %d, want 1", len(ff.comments))
+	}
+	if !strings.Contains(ff.comments[0], "PR #42") {
+		t.Errorf("close comment = %q, want mention of PR #42", ff.comments[0])
+	}
+	if got, want := issueStateFor(s), "closed"; got != want {
+		t.Errorf("mirror issue state = %q, want %q", got, want)
+	}
+}
+
+// TestMergeIssuePRCloseError — the merge landed but the follow-up CloseIssue
+// fails. The request still returns 204 (the merge is done and irreversible),
+// and the mirror is left untouched so it never reports a closed state the
+// forge would flip back on resync; the loop's closeMergedIssue reconciles the
+// issue on its next tick (issue #1021).
+func TestMergeIssuePRCloseError(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	installIssueStateMirror(s)
+	ff.issue = issueWithLabels(7, "loop/code-done")
+	ff.closeErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/merge-pr", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.merges) != 1 {
+		t.Errorf("MergePR called %d times, want 1", len(ff.merges))
+	}
+	if got := issueStateFor(s); got != "" {
+		t.Errorf("mirror issue state = %q, want unset when close fails", got)
 	}
 }
 
