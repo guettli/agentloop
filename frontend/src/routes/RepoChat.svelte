@@ -7,7 +7,7 @@
   // existing repo chats to resume. With a chatId it shows that thread and a
   // message composer. Bodies are rendered through renderMarkdown so a message
   // is never emitted as raw HTML.
-  import { onMount, tick } from "svelte";
+  import { tick } from "svelte";
   import {
     api,
     ApiError,
@@ -136,10 +136,6 @@
   function chatLabel(c: RepoChatSummary): string {
     return c.title || `Chat ${c.chatId}`;
   }
-
-  onMount(() => {
-    // meState is refreshed by the shell; nothing to subscribe to here.
-  });
 </script>
 
 <section class="chat-page">
