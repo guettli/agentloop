@@ -121,6 +121,9 @@ func newSchedulerCmd() *cobra.Command {
 				return fmt.Errorf("scheduler: open --config-db %q: %w", dbPath, err)
 			}
 			defer func() { _ = store.Close() }()
+			if err := reseedBuiltinPrompts(cmd.Context(), store, "scheduler"); err != nil {
+				return fmt.Errorf("scheduler: reseed built-in prompts: %w", err)
+			}
 			return runScheduler(cmd.Context(), schedulerOpts{
 				DataDir:      resolvedData,
 				ConfigDB:     store,
