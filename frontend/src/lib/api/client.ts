@@ -49,6 +49,9 @@ export type ChatThreadView = Schemas["ChatThreadView"];
 export type ChatMessageView = Schemas["ChatMessageView"];
 export type ChatMessageRequest = Schemas["ChatMessageRequest"];
 export type ChatChanged = Schemas["ChatChanged"];
+export type RepoChatView = Schemas["RepoChatView"];
+export type RepoChatSummary = Schemas["RepoChatSummary"];
+export type RepoChatList = Schemas["RepoChatList"];
 export type RepoConfigView = Schemas["RepoConfigView"];
 export type RepoIdentity = Schemas["RepoIdentity"];
 export type RepoAlerts = Schemas["RepoAlerts"];
@@ -291,6 +294,32 @@ export const api = {
     request<ChatMessageView>(
       "POST",
       `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/chat/messages`,
+      { text },
+    ),
+
+  // Repo-scoped chats (issue #1023): a private conversation attached to the
+  // repository rather than to a forge issue. Creating one never opens an issue.
+  listRepoChats: (loop: string) =>
+    request<RepoChatList>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/chats`),
+  createRepoChat: (loop: string, title?: string) =>
+    request<RepoChatView>(
+      "POST",
+      `/api/v1/loops/${encodeURIComponent(loop)}/chats`,
+      title ? { title } : {},
+    ),
+  getRepoChat: (loop: string, chatId: string, opts?: { since?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.since != null) params.set("since", String(opts.since));
+    const qs = params.toString();
+    return request<RepoChatView>(
+      "GET",
+      `/api/v1/loops/${encodeURIComponent(loop)}/chats/${encodeURIComponent(chatId)}${qs ? `?${qs}` : ""}`,
+    );
+  },
+  postRepoChatMessage: (loop: string, chatId: string, text: string) =>
+    request<ChatMessageView>(
+      "POST",
+      `/api/v1/loops/${encodeURIComponent(loop)}/chats/${encodeURIComponent(chatId)}/messages`,
       { text },
     ),
 

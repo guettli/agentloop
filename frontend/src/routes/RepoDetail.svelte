@@ -344,6 +344,7 @@
   {#if view}
     <div class="row" style="align-items:baseline;gap:1rem;margin-bottom:0.25rem">
       <h2 style="margin:0;margin-right:auto">{view.name}</h2>
+      <a href={links.repoChat(view.name)}>Chat →</a>
       <a href={links.loop(view.name)}>Issues →</a>
     </div>
     <p class="muted" style="margin:0 0 1rem;word-break:break-all">

@@ -529,6 +529,8 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /changelog", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /repos/{name}", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /repos/{name}/chat", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /repos/{name}/chat/{chatId}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /issues/{loop}/{number}", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /issues/{loop}/{number}/plan-diff", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /issues/{loop}/{number}/pr-diff", s.handleSPAIndex)

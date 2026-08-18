@@ -59,6 +59,22 @@ Two banner states surface at the top of the SPA:
   its stored expiry. Reconnect at a convenient time to avoid a stalled
   queue (issue #966). No runs are failing yet.
 
+## Repo chats
+
+Every repo detail page (`/repos/<loop>`) carries a **Chat →** link that
+opens a private, repo-scoped chat (`/repos/<loop>/chat`). Unlike the
+per-issue chat thread, a repo chat is attached to the repository rather
+than to a forge issue: starting one **never creates an issue on the
+forge**. Give the chat an optional title, and each message is appended to
+a private, append-only log stored on the daemon's data volume under
+`<dataDir>/<loop>/chats/<chatId>/` — it never leaves the server. Existing
+repo chats are listed on the start page so a conversation can be resumed
+after a reload.
+
+Access is gated by the same trust boundary as the issue actions: the
+signed-in user must have a connected forge identity whose login is in the
+repo's `usernames` allowlist.
+
 ## API documentation
 
 The Web UI's HTTP API is described by an OpenAPI spec served from the

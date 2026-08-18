@@ -1,0 +1,146 @@
+package webui
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/guettli/agentloop/internal/webui/apiv1"
+)
+
+// createOneRepoChat POSTs a chat and returns the minted id, failing the test
+// on any non-201 response.
+func createOneRepoChat(t *testing.T, s *Server, loop, body string) string {
+	t.Helper()
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/"+loop+"/chats", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create chat status %d — body=%s", w.Code, w.Body.String())
+	}
+	var view apiv1.RepoChatView
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if view.ChatId == "" {
+		t.Fatalf("create response has empty chatId: %s", w.Body.String())
+	}
+	return view.ChatId
+}
+
+func TestRepoChatRoundTrip(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	// No chats yet: list is 200 with an empty array.
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty list status %d — body=%s", w.Code, w.Body.String())
+	}
+	var empty apiv1.RepoChatList
+	if err := json.Unmarshal(w.Body.Bytes(), &empty); err != nil {
+		t.Fatalf("decode empty list: %v", err)
+	}
+	if len(empty.Chats) != 0 {
+		t.Fatalf("empty list = %d chats, want 0", len(empty.Chats))
+	}
+
+	id := createOneRepoChat(t, s, "demo", `{"title":"Refactor ideas"}`)
+
+	// List now reports the one chat, with its title and zero messages.
+	w2 := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats", "")
+	var list apiv1.RepoChatList
+	_ = json.Unmarshal(w2.Body.Bytes(), &list)
+	if len(list.Chats) != 1 || list.Chats[0].ChatId != id {
+		t.Fatalf("list = %+v, want single chat %q", list.Chats, id)
+	}
+	if list.Chats[0].Title != "Refactor ideas" || list.Chats[0].MessageCount != 0 {
+		t.Fatalf("summary = %+v, want title=Refactor ideas count=0", list.Chats[0])
+	}
+
+	// POST a message: 202 + the persisted envelope.
+	w3 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/chats/"+id+"/messages", `{"text":"Rename the poller."}`)
+	if w3.Code != http.StatusAccepted {
+		t.Fatalf("post message status %d — body=%s", w3.Code, w3.Body.String())
+	}
+	var msg apiv1.ChatMessageView
+	_ = json.Unmarshal(w3.Body.Bytes(), &msg)
+	if msg.Seq != 1 || msg.Role != "user" || msg.Text != "Rename the poller." {
+		t.Fatalf("posted message = %+v, want seq=1 role=user", msg)
+	}
+	if msg.Author == nil || *msg.Author != "alice" {
+		t.Fatalf("author = %v, want alice", msg.Author)
+	}
+
+	// GET returns the thread with the message.
+	w4 := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats/"+id, "")
+	if w4.Code != http.StatusOK {
+		t.Fatalf("get chat status %d — body=%s", w4.Code, w4.Body.String())
+	}
+	var got apiv1.RepoChatView
+	_ = json.Unmarshal(w4.Body.Bytes(), &got)
+	if len(got.Messages) != 1 || got.Messages[0].Seq != 1 {
+		t.Fatalf("get messages = %+v, want single seq=1", got.Messages)
+	}
+
+	// ?since=1 tails only messages beyond the first (none yet).
+	w5 := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats/"+id+"?since=1", "")
+	var tail apiv1.RepoChatView
+	_ = json.Unmarshal(w5.Body.Bytes(), &tail)
+	if len(tail.Messages) != 0 {
+		t.Fatalf("since=1 messages = %+v, want 0", tail.Messages)
+	}
+}
+
+func TestRepoChatCreateWithoutBody(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	// An empty body is valid — the title is optional.
+	id := createOneRepoChat(t, s, "demo", "")
+	if id == "" {
+		t.Fatal("expected a chat id from a body-less create")
+	}
+}
+
+func TestRepoChatPostRejectsEmptyText(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	id := createOneRepoChat(t, s, "demo", "")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/chats/"+id+"/messages", `{"text":"   "}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestRepoChatMissingChatReturnsNotFound(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats/deadbeef00ff", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("GET status %d, want 404 — body=%s", w.Code, w.Body.String())
+	}
+	w2 := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/chats/deadbeef00ff/messages", `{"text":"hi"}`)
+	if w2.Code != http.StatusNotFound {
+		t.Fatalf("POST status %d, want 404 — body=%s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestRepoChatForbiddenForNonAllowlistedUser(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	// alice's forge login resolves to mallory, who is NOT in usernames.
+	connectForge(t, s, "alice", "mallory")
+
+	for _, tc := range []struct {
+		method, target, body string
+	}{
+		{http.MethodGet, "/api/v1/loops/demo/chats", ""},
+		{http.MethodPost, "/api/v1/loops/demo/chats", `{}`},
+		{http.MethodGet, "/api/v1/loops/demo/chats/deadbeef00ff", ""},
+		{http.MethodPost, "/api/v1/loops/demo/chats/deadbeef00ff/messages", `{"text":"hi"}`},
+	} {
+		w := authedAPI(t, s, tc.method, tc.target, tc.body)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s %s status %d, want 403 — body=%s", tc.method, tc.target, w.Code, w.Body.String())
+		}
+	}
+}
