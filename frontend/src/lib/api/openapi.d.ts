@@ -727,6 +727,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the repo-scoped chats for a loop.
+         * @description Returns a summary of every private repo-scoped chat for the loop,
+         *     most-recently-active first. A repo chat is a conversation attached to
+         *     the repository rather than to a forge issue; starting one never
+         *     creates an issue on the forge (issue #1023).
+         */
+        get: operations["listRepoChats"];
+        put?: never;
+        /**
+         * Start a new repo-scoped chat.
+         * @description Creates a new private chat attached to the repository (not to any
+         *     forge issue) and returns it. No issue is created on the forge — this
+         *     is the "chat in that repo, without an issue" entry point (issue
+         *     #1023).
+         */
+        post: operations["createRepoChat"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/chats/{chatId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one repo-scoped chat thread.
+         * @description Returns the thread state and every message for one repo-scoped chat.
+         *     Pass `?since=<seq>` to tail only messages beyond a previously-observed
+         *     seq (issue #1023).
+         */
+        get: operations["getRepoChat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/loops/{loop}/chats/{chatId}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Append a user message to a repo-scoped chat thread.
+         * @description Appends one message to the chat's append-only log. Unlike the
+         *     per-issue chat, a repo chat has no parked-prompt precondition, so a
+         *     message is always accepted (issue #1023).
+         */
+        post: operations["postRepoChatMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/abandon": {
         parameters: {
             query?: never;
@@ -2849,6 +2923,38 @@ export interface components {
             time: string;
             text: string;
         };
+        /** @description Body for `POST /api/v1/loops/{loop}/chats`. */
+        RepoChatCreateRequest: {
+            /**
+             * @description Optional human label for the chat. Trimmed; when empty the chat is
+             *     listed by its creation time until the first message arrives.
+             */
+            title?: string;
+        };
+        /** @description One row in `RepoChatList` — a repo chat without its messages. */
+        RepoChatSummary: {
+            chatId: string;
+            title: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            lastActiveAt: string;
+            /** Format: int32 */
+            messageCount: number;
+        };
+        /** @description Repo-scoped chats for a loop, most-recently-active first. */
+        RepoChatList: {
+            loop: string;
+            chats: components["schemas"]["RepoChatSummary"][];
+        };
+        /** @description One repo-scoped chat thread + its messages. */
+        RepoChatView: {
+            loop: string;
+            chatId: string;
+            title: string;
+            thread: components["schemas"]["ChatThreadView"];
+            messages: components["schemas"]["ChatMessageView"][];
+        };
         /**
          * @description Envelope for one server-sent event on the `GET /api/v1/events`
          *     stream. `event` matches the SSE `event:` field and discriminates
@@ -2978,6 +3084,11 @@ export interface components {
          *     the extension.
          */
         PromptName: string;
+        /**
+         * @description Opaque identifier of a repo-scoped chat (matches
+         *     `RepoChatSummary.chatId`), minted by `POST /api/v1/loops/{loop}/chats`.
+         */
+        ChatID: string;
     };
     requestBodies: never;
     headers: never;
@@ -4046,6 +4157,156 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+        };
+    };
+    listRepoChats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The loop's repo chats. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoChatList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    createRepoChat: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RepoChatCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description The created chat. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoChatView"];
+                };
+            };
+            /** @description Invalid request body. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    getRepoChat: {
+        parameters: {
+            query?: {
+                /**
+                 * @description When set, omit messages whose `seq` is less than or equal to
+                 *     this value. Zero (the default) returns the full log.
+                 */
+                since?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /**
+                 * @description Opaque identifier of a repo-scoped chat (matches
+                 *     `RepoChatSummary.chatId`), minted by `POST /api/v1/loops/{loop}/chats`.
+                 */
+                chatId: components["parameters"]["ChatID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Chat thread and messages. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoChatView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    postRepoChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /**
+                 * @description Opaque identifier of a repo-scoped chat (matches
+                 *     `RepoChatSummary.chatId`), minted by `POST /api/v1/loops/{loop}/chats`.
+                 */
+                chatId: components["parameters"]["ChatID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Message appended. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatMessageView"];
+                };
+            };
+            /** @description Empty or invalid message text. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
         };
     };
     abandonIssue: {
