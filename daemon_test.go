@@ -50,8 +50,8 @@ func TestOpenOTelStoreRequiresDSN(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error when CLICKHOUSE_DSN is empty, got nil")
 	}
-	if s.ClickHouseStore != nil {
-		t.Errorf("want zero store on error, got %v", s)
+	if s != nil {
+		t.Errorf("want nil store on error, got %v", s)
 	}
 	if !strings.Contains(err.Error(), "CLICKHOUSE_DSN") {
 		t.Errorf("error message should mention CLICKHOUSE_DSN, got %q", err.Error())

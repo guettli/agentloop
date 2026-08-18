@@ -165,6 +165,17 @@ func newDaemonCmd() *cobra.Command {
 			}
 			defer func() { _ = otelStore.Close() }()
 
+			// Forge API usage panel reads agentloop's own counter back from
+			// VictoriaMetrics (issue #645): its OTLP metrics are remote-written
+			// there, not into otelhouse's ClickHouse, which now keeps only logs
+			// and traces. An unset URL leaves ForgeUsage nil and the panel 503s.
+			var forgeUsage forgeusage.Store
+			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
+				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
+			} else {
+				slog.WarnContext(ctx, "VICTORIAMETRICS_URL unset; forge API usage panel disabled (503)", "component", "daemon")
+			}
+
 			// The query workbench reads through the same tenant-scoped DSN.
 			explorer, err := openExplore(ctx, os.Getenv("CLICKHOUSE_DSN"), resolvedData)
 			if err != nil {
@@ -281,7 +292,7 @@ func newDaemonCmd() *cobra.Command {
 				RateLimits:            rateLimits,
 				ForgeAuth:             forgeAuth,
 				OTelStore:             otelStore,
-				ForgeUsage:            otelStore,
+				ForgeUsage:            forgeUsage,
 				TokenEncKey:           tokenEncKey,
 				SPA:                   resolveSPA("daemon"),
 				Docs:                  resolveDocs("daemon"),
@@ -419,24 +430,25 @@ func recordInstallHistory(dataDir string) {
 	}
 }
 
-// openOTelStore returns the ClickHouse-backed store, wrapped so it serves both
-// read surfaces: the shared otelstore.Store the CI viewer renders from, and
-// agentloop's own forgeusage.Store behind the forge API usage panel (which
-// queries otel_metrics_sum over the same connection). CLICKHOUSE_DSN is
-// mandatory: agentloop depends on the otelhouse ClickHouse infra and has no
-// fallback (issue #646), so an empty DSN or an unreachable ClickHouse is a
-// hard startup failure. Retention is handled by otelhouse's ClickHouse TTL,
-// not by the daemon.
-func openOTelStore(ctx context.Context, dsn string) (forgeusage.ClickHouse, error) {
+// openOTelStore returns the ClickHouse-backed otelstore the CI trace/log viewer
+// renders from. CLICKHOUSE_DSN is mandatory: agentloop depends on the otelhouse
+// ClickHouse infra and has no fallback (issue #646), so an empty DSN or an
+// unreachable ClickHouse is a hard startup failure. Retention is handled by
+// otelhouse's ClickHouse TTL, not by the daemon.
+//
+// The forge API usage panel no longer shares this store: its metric counter
+// moved to VictoriaMetrics (see forgeusage.VictoriaMetrics), so metrics are no
+// longer read out of ClickHouse.
+func openOTelStore(ctx context.Context, dsn string) (*otelstore.ClickHouseStore, error) {
 	if dsn == "" {
-		return forgeusage.ClickHouse{}, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
+		return nil, fmt.Errorf("daemon: CLICKHOUSE_DSN is required (no fallback; agentloop depends on the otelhouse ClickHouse infra)")
 	}
 	store, err := otelstore.OpenClickHouse(ctx, dsn)
 	if err != nil {
-		return forgeusage.ClickHouse{}, fmt.Errorf("daemon: open otel store: %w", err)
+		return nil, fmt.Errorf("daemon: open otel store: %w", err)
 	}
 	slog.InfoContext(ctx, "CI viewer reading OTel data from ClickHouse", "component", "daemon")
-	return forgeusage.ClickHouse{ClickHouseStore: store}, nil
+	return store, nil
 }
 
 // openExplore builds otelhouseview's query workbench, which the Web UI mounts

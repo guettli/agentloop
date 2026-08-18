@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/configdb"
+	"github.com/guettli/agentloop/internal/forgeusage"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/webui"
 
@@ -89,6 +90,15 @@ func newServeCmd() *cobra.Command {
 			}
 			defer func() { _ = otelStore.Close() }()
 
+			// Forge API usage panel reads agentloop's counter from
+			// VictoriaMetrics (issue #645), where its OTLP metrics are
+			// remote-written; ClickHouse keeps only logs and traces now. Unset
+			// URL -> nil -> the panel 503s.
+			var forgeUsage forgeusage.Store
+			if vmURL := os.Getenv("VICTORIAMETRICS_URL"); vmURL != "" {
+				forgeUsage = forgeusage.OpenVictoriaMetrics(vmURL)
+			}
+
 			// The query workbench reads through the same tenant-scoped DSN.
 			explorer, err := openExplore(cmd.Context(), os.Getenv("CLICKHOUSE_DSN"), resolvedData)
 			if err != nil {
@@ -126,7 +136,7 @@ func newServeCmd() *cobra.Command {
 				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				Metrics:       reg,
 				OTelStore:     otelStore,
-				ForgeUsage:    otelStore,
+				ForgeUsage:    forgeUsage,
 				SPA:           resolveSPA("serve"),
 				Docs:          resolveDocs("serve"),
 				Explore:       explorer.Handler(),
