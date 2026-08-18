@@ -54,6 +54,25 @@ func TestDefaultCodePromptNoChangeRoute(t *testing.T) {
 	}
 }
 
+// The built-in "plan" prompt carries the questions split (issue #904) and the
+// enumerate-choices guidance (issue #1008). These texts are what
+// configdb.ReseedBuiltinPrompts copies into every existing repo (issue #1029),
+// so a silent regression of the embedded markdown would ship a stale refresh.
+func TestDefaultPlanPromptCarriesQuestionsSplit(t *testing.T) {
+	plan, err := LoadDefaultPrompt("plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.QuestionsLabel != "loop/plan-questions" {
+		t.Errorf("plan QuestionsLabel = %q, want loop/plan-questions", plan.QuestionsLabel)
+	}
+	for _, want := range []string{"loop/plan-questions", "loop/plan-done", "Option A:", "Option B:"} {
+		if !strings.Contains(plan.Body, want) {
+			t.Errorf("plan body is missing %q", want)
+		}
+	}
+}
+
 // The built-in "code" prompt gates on CI: a successful run is held in
 // loop/code-ci-pending until the PR's CI passes before advancing to
 // loop/code-done, rather than marking the issue done the moment the agent

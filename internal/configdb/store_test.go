@@ -571,6 +571,7 @@ func fullyPopulatedRepo() *config.Repo {
 		InputLabel:                  "loop/plan",
 		InProcessLabel:              "loop/plan-in-process",
 		OutputLabel:                 "loop/plan-done",
+		QuestionsLabel:              "loop/plan-questions",
 		OpenOnly:                    true,
 		Concurrency:                 2,
 		Timeout:                     45 * time.Minute,
