@@ -226,6 +226,17 @@
     commentBox?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
+  // Short, human-friendly label for a run link. The run's directory name
+  // (e.g. run-20260815T151330.740674732Z) is precise to the nanosecond, but
+  // sub-second and even second precision is noise here — no two runs share a
+  // minute. We derive the label from run.start at minute precision instead.
+  function runLabel(start: string): string {
+    return new Date(start).toLocaleString(undefined, {
+      dateStyle: "short",
+      timeStyle: "short",
+    });
+  }
+
   // Whether a live agent currently owns this issue — actions that move the
   // issue are disabled while it does, matching the loop's own locking.
   let running = $derived(!!detail && detail.issue.hasLock && detail.issue.lockLive);
@@ -569,7 +580,6 @@
         <thead>
           <tr>
             <th>Run</th>
-            <th>Started</th>
             <th>Result</th>
             {#if showAccount}<th>Account</th>{/if}
           </tr>
@@ -577,8 +587,9 @@
         <tbody>
           {#each detail.runs as run (run.id)}
             <tr>
-              <td><a href={links.run(loop, number, run.name)}>{run.name}</a></td>
-              <td class="muted">{new Date(run.start).toLocaleString()}</td>
+              <td>
+                <a href={links.run(loop, number, run.name)} title={run.name}>{runLabel(run.start)}</a>
+              </td>
               <td>
                 {#if run.result?.success}
                   <span class="badge green">success</span>
