@@ -16,6 +16,7 @@ export type Route =
   | { name: "changelog" }
   | { name: "repos" }
   | { name: "repo"; repo: string }
+  | { name: "repo-chat"; repo: string; chatId?: string }
   | { name: "issue"; loop: string; number: number }
   | { name: "plan-diff"; loop: string; number: number }
   | { name: "pr-diff"; loop: string; number: number }
@@ -39,6 +40,9 @@ function parse(pathname: string): Route {
   }
   if (parts[0] === "repos" && !parts[1]) {
     return { name: "repos" };
+  }
+  if (parts[0] === "repos" && parts[1] && parts[2] === "chat") {
+    return { name: "repo-chat", repo: parts[1], chatId: parts[3] };
   }
   if (parts[0] === "repos" && parts[1]) {
     return { name: "repo", repo: parts[1] };
@@ -112,6 +116,10 @@ export const links = {
   changelog: () => "/changelog",
   repos: () => "/repos",
   repo: (repo: string) => `/repos/${encodeURIComponent(repo)}`,
+  repoChat: (repo: string, chatId?: string) =>
+    chatId
+      ? `/repos/${encodeURIComponent(repo)}/chat/${encodeURIComponent(chatId)}`
+      : `/repos/${encodeURIComponent(repo)}/chat`,
   issue: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}`,
   planDiff: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/plan-diff`,
   issueChat: (loop: string, n: number) => `/issues/${encodeURIComponent(loop)}/${n}/chat`,

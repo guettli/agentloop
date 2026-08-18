@@ -1268,6 +1268,162 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /api/v1/loops/{loop}/chats:
+    get:
+      operationId: listRepoChats
+      tags: [actions]
+      summary: List the repo-scoped chats for a loop.
+      description: |
+        Returns a summary of every private repo-scoped chat for the loop,
+        most-recently-active first. A repo chat is a conversation attached to
+        the repository rather than to a forge issue; starting one never
+        creates an issue on the forge (issue #1023).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+      responses:
+        "200":
+          description: The loop's repo chats.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoChatList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+    post:
+      operationId: createRepoChat
+      tags: [actions]
+      summary: Start a new repo-scoped chat.
+      description: |
+        Creates a new private chat attached to the repository (not to any
+        forge issue) and returns it. No issue is created on the forge — this
+        is the "chat in that repo, without an issue" entry point (issue
+        #1023).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoChatCreateRequest"
+      responses:
+        "201":
+          description: The created chat.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoChatView"
+        "400":
+          description: Invalid request body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/chats/{chatId}:
+    get:
+      operationId: getRepoChat
+      tags: [actions]
+      summary: Read one repo-scoped chat thread.
+      description: |
+        Returns the thread state and every message for one repo-scoped chat.
+        Pass `?since=<seq>` to tail only messages beyond a previously-observed
+        seq (issue #1023).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/ChatID"
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+          description: |
+            When set, omit messages whose `seq` is less than or equal to
+            this value. Zero (the default) returns the full log.
+      responses:
+        "200":
+          description: Chat thread and messages.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoChatView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
+  /api/v1/loops/{loop}/chats/{chatId}/messages:
+    post:
+      operationId: postRepoChatMessage
+      tags: [actions]
+      summary: Append a user message to a repo-scoped chat thread.
+      description: |
+        Appends one message to the chat's append-only log. Unlike the
+        per-issue chat, a repo chat has no parked-prompt precondition, so a
+        message is always accepted (issue #1023).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/ChatID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatMessageRequest"
+      responses:
+        "202":
+          description: Message appended.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatMessageView"
+        "400":
+          description: Empty or invalid message text.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
   /api/v1/loops/{loop}/issues/{number}/abandon:
     post:
       operationId: abandonIssue
@@ -1932,6 +2088,16 @@ components:
       schema:
         type: string
         minLength: 1
+    ChatID:
+      name: chatId
+      in: path
+      required: true
+      description: |
+        Opaque identifier of a repo-scoped chat (matches
+        `RepoChatSummary.chatId`), minted by `POST /api/v1/loops/{loop}/chats`.
+      schema:
+        type: string
+        pattern: "^[a-z0-9]{1,32}$"
 
   responses:
     Unauthorized:
@@ -4651,6 +4817,69 @@ components:
           format: date-time
         text:
           type: string
+
+    RepoChatCreateRequest:
+      type: object
+      description: Body for `POST /api/v1/loops/{loop}/chats`.
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          description: |
+            Optional human label for the chat. Trimmed; when empty the chat is
+            listed by its creation time until the first message arrives.
+
+    RepoChatSummary:
+      type: object
+      description: One row in `RepoChatList` — a repo chat without its messages.
+      additionalProperties: false
+      required: [chatId, title, createdAt, lastActiveAt, messageCount]
+      properties:
+        chatId:
+          type: string
+        title:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        lastActiveAt:
+          type: string
+          format: date-time
+        messageCount:
+          type: integer
+          format: int32
+
+    RepoChatList:
+      type: object
+      description: Repo-scoped chats for a loop, most-recently-active first.
+      additionalProperties: false
+      required: [loop, chats]
+      properties:
+        loop:
+          type: string
+        chats:
+          type: array
+          items:
+            $ref: "#/components/schemas/RepoChatSummary"
+
+    RepoChatView:
+      type: object
+      description: One repo-scoped chat thread + its messages.
+      additionalProperties: false
+      required: [loop, chatId, title, thread, messages]
+      properties:
+        loop:
+          type: string
+        chatId:
+          type: string
+        title:
+          type: string
+        thread:
+          $ref: "#/components/schemas/ChatThreadView"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatMessageView"
 
     SSEEvent:
       type: object

@@ -32,6 +32,7 @@
   import RunLogs from "./routes/RunLogs.svelte";
   import ReposList from "./routes/ReposList.svelte";
   import RepoDetail from "./routes/RepoDetail.svelte";
+  import RepoChat from "./routes/RepoChat.svelte";
   import Login from "./routes/Login.svelte";
 
   let showConnect = $state(false);
@@ -159,6 +160,8 @@
     <ReposList />
   {:else if $route.name === "repo"}
     <RepoDetail repo={$route.repo} />
+  {:else if $route.name === "repo-chat"}
+    <RepoChat repo={$route.repo} chatId={$route.chatId} />
   {:else if $route.name === "issue"}
     <IssueDetail loop={$route.loop} number={$route.number} />
   {:else if $route.name === "issue-chat"}

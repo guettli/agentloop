@@ -195,14 +195,21 @@ func (d *Data) chatMetaEntries(issuesDir string) ([]chatMetaEntry, error) {
 	return out, nil
 }
 
-// appendChatUserMessage writes one user message to the chat log. Mirrors
-// internal/loop.chatStore.Append for the user path. Duplicated here so
+// appendChatUserMessage writes one user message to the per-issue chat log.
+// Mirrors internal/loop.chatStore.Append for the user path. Duplicated here so
 // the webui package does not need to import internal/loop.
 func appendChatUserMessage(metaDir, author, text string, now time.Time) (chatMessage, error) {
+	return appendUserMessageToDir(filepath.Join(metaDir, chatDirName), author, text, now)
+}
+
+// appendUserMessageToDir appends one user message to the thread stored
+// directly under dir (thread.json + messages.jsonl). The per-issue chat wraps
+// this with the `chat/` subdir; the repo-scoped chat (issue #1023) points it
+// straight at the chat directory.
+func appendUserMessageToDir(dir, author, text string, now time.Time) (chatMessage, error) {
 	if strings.TrimSpace(text) == "" {
 		return chatMessage{}, fmt.Errorf("chat message text must not be empty")
 	}
-	dir := filepath.Join(metaDir, chatDirName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return chatMessage{}, err
 	}

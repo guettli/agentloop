@@ -97,6 +97,12 @@ func (stubServer) GetIssueChat(http.ResponseWriter, *http.Request, string, int32
 }
 func (stubServer) PostIssueChatMessage(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) ListRepoChats(http.ResponseWriter, *http.Request, string)  {}
+func (stubServer) CreateRepoChat(http.ResponseWriter, *http.Request, string) {}
+func (stubServer) GetRepoChat(http.ResponseWriter, *http.Request, string, string, apiv1.GetRepoChatParams) {
+}
+func (stubServer) PostRepoChatMessage(http.ResponseWriter, *http.Request, string, string) {
+}
 func (stubServer) ListKnownUsernames(http.ResponseWriter, *http.Request, apiv1.ListKnownUsernamesParams) {
 }
 func (stubServer) ListRepos(http.ResponseWriter, *http.Request)       {}
