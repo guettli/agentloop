@@ -318,15 +318,19 @@
     flash("Comment posted");
   });
 
-  // Posts the assembled per-question answers as a single forge comment and
-  // then transitions the loop to the follow-up state the user picked from the
-  // QuestionsForm buttons (issue #959) — one click covers both "here are the
-  // answers" and "and now do X with them", saving a wait for the plan agent's
-  // next tick. `answered` is the subset of questions the user actually filled
-  // in and gets added to the persistent answered set so they stay hidden even
-  // if the next plan revision still lists them (issue #922). `text` is empty
-  // when the user pressed "Code" / "Code + automerge" without typing any
-  // answers — the comment step is skipped in that case.
+  // Posts the assembled per-question answers as a single forge comment and,
+  // for the "code" follow-ups, transitions the loop to the state the user
+  // picked from the QuestionsForm buttons (issue #959) — one click covers both
+  // "here are the answers" and "and now do X with them", saving a wait for the
+  // plan agent's next tick. The "plan" (re-plan) action deliberately does NOT
+  // transition: the answer comment alone drives the resumed planning session
+  // via the loop's feedback poll, and relabeling to the plan input label would
+  // start a fresh, comment-blind run that re-asks the same questions (issue
+  // #1020). `answered` is the subset of questions the user actually filled in
+  // and gets added to the persistent answered set so they stay hidden even if
+  // the next plan revision still lists them (issue #922). `text` is empty when
+  // the user pressed "Code" / "Code + automerge" without typing any answers —
+  // the comment step is skipped in that case.
   async function doAnswers(
     text: string,
     answered: string[],
@@ -347,8 +351,14 @@
         answeredSetVersion++;
       }
       if (action === "plan") {
-        await api.transition(loop, number, "plan");
-        flash("Re-planning");
+        // Do NOT relabel the issue back to the plan *input* label. The answer
+        // comment we just posted is forwarded into a resumed planning session
+        // by the loop's feedback poll, which scans the plan-questions /
+        // plan-done labels the issue already carries. Transitioning to the
+        // input label would pull the issue out of those labels and start a
+        // fresh run that never sees the comment, so the agent would re-derive
+        // and re-ask the same questions (issue #1020).
+        flash("Answers posted — re-planning");
       } else if (action === "code") {
         await api.transition(loop, number, "code");
         flash("Moved to code");
