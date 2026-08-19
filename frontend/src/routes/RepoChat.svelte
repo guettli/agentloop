@@ -130,7 +130,14 @@
   function fmtTime(t: string): string {
     const d = new Date(t);
     if (Number.isNaN(d.getTime())) return "";
-    return d.toLocaleString();
+    // Deliberately drop the year and seconds — a chat timestamp only needs
+    // the day and the time of day to be useful (issue #1041).
+    return d.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
   }
 
   function chatLabel(c: RepoChatSummary): string {
@@ -275,17 +282,17 @@
     align-items: center;
   }
   .msg.user {
-    background: #dceeff;
+    background: rgba(79, 140, 255, 0.15);
     align-self: flex-end;
   }
   .msg.agent {
-    background: #f2f2f6;
+    background: var(--panel-2);
     align-self: flex-start;
   }
   .msg.system {
     background: transparent;
     align-self: center;
-    color: #888;
+    color: var(--muted);
     font-style: italic;
     max-width: 100%;
     text-align: center;
@@ -294,7 +301,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
-    border-top: 1px solid #ddd;
+    border-top: 1px solid var(--border);
     padding-top: 0.5rem;
   }
   .composer.new {
@@ -348,7 +355,7 @@
     .composer {
       position: sticky;
       bottom: 0;
-      background: white;
+      background: var(--bg);
       padding-bottom: env(safe-area-inset-bottom, 0.5rem);
     }
     .msg {
