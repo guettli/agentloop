@@ -227,6 +227,14 @@ type IssueView struct {
 	// still lists the historical plan questions (issue #1001).
 	OpenQuestions bool
 
+	// HasPlanDiff is true when the per-issue meta store carries a non-empty
+	// previous plan body (planPrevBodyKey). The plan flow only records that key
+	// when a plan is revised and the text actually changed, so a non-empty
+	// value is exactly the "there is something to diff" signal. The SPA uses it
+	// to hide the "Plan diff" link when the issue has no earlier revision to
+	// compare against (issue #1042).
+	HasPlanDiff bool
+
 	// HasSession is true when the per-issue meta store still carries the acpx
 	// session key. The loop runner deletes it only on terminal cleanup, so a
 	// successful run with a lingering session is the signal that the issue is
@@ -2364,6 +2372,13 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 	v.CodePRNumber, v.CodePRURL = readPRMeta(store, "code-pr-number", "code-pr-url")
 	if s, ok, err := store.Get("code-pr-ci-status"); err == nil && ok {
 		v.CodePRCIStatus = strings.TrimSpace(s)
+	}
+	// Record whether an earlier plan revision exists so the SPA can hide the
+	// "Plan diff" link when there is nothing to diff. The plan flow writes this
+	// key only when a plan actually changed, so a non-empty value means the
+	// plan-diff page has a before/after to show (issue #1042).
+	if prev, ok, err := store.Get(loop.PlanPrevBodyKey); err == nil && ok {
+		v.HasPlanDiff = strings.TrimSpace(prev) != ""
 	}
 	if d.PRState != nil {
 		if v.PlanPRNumber > 0 {

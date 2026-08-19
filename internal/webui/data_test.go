@@ -10,6 +10,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
+	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/meta"
 )
 
@@ -1154,6 +1155,47 @@ func TestReadIssueSurfacesOpenQuestions(t *testing.T) {
 	}
 	if byNum[9].OpenQuestions {
 		t.Error("issue 9 (loop/code-done) OpenQuestions = true, want false (questions are historical)")
+	}
+}
+
+// TestReadIssueSurfacesHasPlanDiff verifies HasPlanDiff (issue #1042) is true
+// only when an earlier plan revision was snapshotted via planPrevBodyKey. The
+// SPA gates the "Plan diff" link on it, so an issue with no prior revision
+// (nothing to diff) must report false.
+func TestReadIssueSurfacesHasPlanDiff(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	minimalLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+	for _, n := range []int{12, 13} {
+		metaDir := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(n)+MetaSuffix)
+		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Issue 13 has a prior plan revision recorded → HasPlanDiff true. Issue 12
+	// has none → false.
+	metaDir13 := filepath.Join(dataDir, "demo", "issues", "13"+MetaSuffix)
+	if err := meta.New(metaDir13).Set(loop.PlanPrevBodyKey, "previous plan text"); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum := map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if byNum[12].HasPlanDiff {
+		t.Error("issue 12 (no prior revision) HasPlanDiff = true, want false")
+	}
+	if !byNum[13].HasPlanDiff {
+		t.Error("issue 13 (prior revision recorded) HasPlanDiff = false, want true")
 	}
 }
 

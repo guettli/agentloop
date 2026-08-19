@@ -806,6 +806,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool
 		CodePRState:            apiv1.IssueViewCodePRState(v.CodePRState),
 		CodePRCIStatus:         apiv1.IssueViewCodePRCIStatus(v.CodePRCIStatus),
 		OpenQuestions:          v.OpenQuestions,
+		HasPlanDiff:            v.HasPlanDiff,
 		HasSession:             v.HasSession,
 		Stub:                   v.Stub,
 		BlockedReason:          v.BlockedReason,

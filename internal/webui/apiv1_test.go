@@ -377,6 +377,18 @@ func TestToAPIIssueViewOpenQuestions(t *testing.T) {
 	}
 }
 
+// TestToAPIIssueViewHasPlanDiff asserts the HasPlanDiff flag (issue #1042) is
+// carried across the apiv1 boundary so the SPA can hide the "Plan diff" link
+// when there is no earlier revision to diff against.
+func TestToAPIIssueViewHasPlanDiff(t *testing.T) {
+	if got := toAPIIssueView(IssueView{HasPlanDiff: true}, "", nil); !got.HasPlanDiff {
+		t.Error("HasPlanDiff=true did not survive the mapper")
+	}
+	if got := toAPIIssueView(IssueView{HasPlanDiff: false}, "", nil); got.HasPlanDiff {
+		t.Error("HasPlanDiff=false must stay false through the mapper")
+	}
+}
+
 // TestAPIv1ListLoopIssuesNewestFirst seeds three issues with distinct latest-
 // run times and asserts that the response orders them newest-first. The loop
 // view leans on this to keep recent activity at the top.

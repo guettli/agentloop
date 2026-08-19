@@ -1592,6 +1592,14 @@ export interface components {
              *     (issue #1001).
              */
             openQuestions: boolean;
+            /**
+             * @description True when the issue has a recorded earlier plan revision, so the
+             *     plan-diff page has a before/after to show. False when no previous
+             *     plan body has been stored (first-ever plan, or the plan never
+             *     changed). The SPA uses it to hide the "Plan diff" link when there is
+             *     nothing to diff (issue #1042).
+             */
+            hasPlanDiff: boolean;
             hasSession: boolean;
             /**
              * @description The issue's current label set, mirrored from the forge. Empty when
