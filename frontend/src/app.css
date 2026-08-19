@@ -132,6 +132,16 @@ button.primary {
   border-color: var(--accent);
   color: #fff;
 }
+button.danger {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+button.success {
+  background: var(--green);
+  border-color: var(--green);
+  color: #fff;
+}
 button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
