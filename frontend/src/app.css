@@ -215,6 +215,22 @@ label.field span {
 .md {
   overflow-wrap: anywhere;
 }
+/* A table wider than the card scrolls sideways instead of overflowing the
+   page — the server-rendered timeline table is easily too wide for a phone
+   (issue #1051). */
+.md-table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+/* Collapsible blocks (e.g. the agentloop:timeline <details>) rendered from the
+   issue body, styled to match the native TimelineStrip disclosure. */
+.md details {
+  margin: 0.5rem 0;
+}
+.md details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
 .md h1, .md h2, .md h3, .md h4 {
   margin: 0.8rem 0 0.4rem;
 }
