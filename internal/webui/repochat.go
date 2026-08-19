@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -64,8 +63,10 @@ func newRepoChatID() (string, error) {
 }
 
 // createRepoChat allocates a fresh chat directory (id + info.json + seeded
-// thread.json) and returns its metadata.
-func createRepoChat(dataDir, loopName, title string, now time.Time) (repoChatInfo, error) {
+// thread.json) and returns its metadata. The chat starts untitled; the agent
+// sets a title after answering the first message (issue #1038), and a title is
+// never accepted from the creating request.
+func createRepoChat(dataDir, loopName string, now time.Time) (repoChatInfo, error) {
 	for range 5 {
 		id, err := newRepoChatID()
 		if err != nil {
@@ -78,7 +79,7 @@ func createRepoChat(dataDir, loopName, title string, now time.Time) (repoChatInf
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return repoChatInfo{}, err
 		}
-		info := repoChatInfo{ID: id, Title: strings.TrimSpace(title), CreatedAt: now.UTC()}
+		info := repoChatInfo{ID: id, CreatedAt: now.UTC()}
 		if err := writeRepoChatInfo(dir, info); err != nil {
 			return repoChatInfo{}, err
 		}
@@ -246,22 +247,14 @@ func (h *apiHandler) ListRepoChats(w http.ResponseWriter, r *http.Request, loopN
 
 // CreateRepoChat starts a new repo-scoped chat and returns it. No forge issue
 // is created — this is the "chat in that repo, without an issue" entry point.
+// The chat starts untitled: a title is never taken from the request; the agent
+// sets one after answering the first message (issue #1038).
 func (h *apiHandler) CreateRepoChat(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName) {
-	var body apiv1.RepoChatCreateRequest
-	// The body is optional; an empty body decodes to io.EOF, which is fine.
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-		return
-	}
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
 		return
 	}
-	title := ""
-	if body.Title != nil {
-		title = *body.Title
-	}
-	info, err := createRepoChat(h.s.cfg.Data.DataDir, loopName, title, h.s.now())
+	info, err := createRepoChat(h.s.cfg.Data.DataDir, loopName, h.s.now())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

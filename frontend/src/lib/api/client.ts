@@ -303,11 +303,10 @@ export const api = {
   // repository rather than to a forge issue. Creating one never opens an issue.
   listRepoChats: (loop: string) =>
     request<RepoChatList>("GET", `/api/v1/loops/${encodeURIComponent(loop)}/chats`),
-  createRepoChat: (loop: string, title?: string) =>
+  createRepoChat: (loop: string) =>
     request<RepoChatView>(
       "POST",
       `/api/v1/loops/${encodeURIComponent(loop)}/chats`,
-      title ? { title } : {},
     ),
   getRepoChat: (loop: string, chatId: string, opts?: { since?: number }) => {
     const params = new URLSearchParams();

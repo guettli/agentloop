@@ -25,7 +25,6 @@
   let chats = $state<RepoChatSummary[]>([]);
   let error = $state<string | null>(null);
   let text = $state("");
-  let title = $state("");
   let busy = $state(false);
   let scroller = $state<HTMLDivElement | null>(null);
 
@@ -79,8 +78,7 @@
     busy = true;
     error = null;
     try {
-      const created = await api.createRepoChat(repo, title.trim() || undefined);
-      title = "";
+      const created = await api.createRepoChat(repo);
       navigate(links.repoChat(repo, created.chatId));
     } catch (e) {
       if (e instanceof ApiError && e.code === "forge-not-connected") {
@@ -196,10 +194,9 @@
     {/if}
   {:else}
     <div class="composer new">
-      <label class="field">
-        <span>Title <span class="muted">(optional)</span></span>
-        <input bind:value={title} placeholder="What is this chat about?" disabled={busy} />
-      </label>
+      <p class="muted">
+        Start a chat and the agent titles it for you after its first reply.
+      </p>
       <div class="actions">
         <button class="primary" onclick={startChat} disabled={busy}>
           {busy ? "Starting…" : "Start a chat"}
@@ -315,16 +312,9 @@
     font-family: inherit;
     padding: 0.4rem 0.5rem;
   }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-  }
-  .field input {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 0.4rem 0.5rem;
-    font-family: inherit;
+  .composer.new p {
+    margin: 0;
+    font-size: 0.9rem;
   }
   .composer .actions {
     display: flex;
