@@ -419,7 +419,7 @@
         {/if}
       </span>
     {/if}
-    <a href={links.planDiff(loop, number)}>Plan diff</a>
+    {#if iv.hasPlanDiff}<a href={links.planDiff(loop, number)}>Plan diff</a>{/if}
     {#if iv.codePRNumber || iv.planPRNumber}
       <a href={links.prDiff(loop, number)}>PR diff</a>
     {/if}

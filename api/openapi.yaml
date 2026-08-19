@@ -2772,6 +2772,7 @@ components:
         - codePRState
         - codePRCIStatus
         - openQuestions
+        - hasPlanDiff
         - hasSession
         - labels
         - body
@@ -2884,6 +2885,14 @@ components:
             the SPA does not show an "Answer questions" card for a code-done
             issue whose body still lists the historical plan questions
             (issue #1001).
+        hasPlanDiff:
+          type: boolean
+          description: |
+            True when the issue has a recorded earlier plan revision, so the
+            plan-diff page has a before/after to show. False when no previous
+            plan body has been stored (first-ever plan, or the plan never
+            changed). The SPA uses it to hide the "Plan diff" link when there is
+            nothing to diff (issue #1042).
         hasSession:
           type: boolean
         labels:
