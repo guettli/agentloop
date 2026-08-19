@@ -93,8 +93,11 @@
   function formatWhen(at: string): string {
     // The API ships ISO-8601 strings already in UTC, so a literal slice is
     // enough. Going through new Date() would re-normalise into the viewer's
-    // locale and de-sync with the on-issue managed block.
-    return at.replace("T", " ").slice(0, 19);
+    // locale and de-sync with the on-issue managed block. The year and seconds
+    // are dropped to match formatTimelineWhen in
+    // internal/loop/timeline_render.go (issue #1051): "2026-07-19T03:05:31Z"
+    // becomes "07-19 03:05".
+    return at.slice(5, 16).replace("T", " ");
   }
 </script>
 

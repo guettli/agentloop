@@ -75,9 +75,14 @@ func applyTimelineSection(body string, segs []Segment, openTrailing bool) string
 	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing))
 }
 
-// formatTimelineWhen renders a segment start as a compact UTC stamp.
+// formatTimelineWhen renders a segment start as a compact UTC stamp. The year
+// and seconds are dropped (#1051): the table is read at a glance, so month-day
+// and hour-minute is enough, and the narrower column stops the table from
+// overflowing on a phone. Segment starts are fixed points in time (not "now"),
+// so trimming precision here does not reintroduce the per-tick body churn #665
+// guards against.
 func formatTimelineWhen(t time.Time) string {
-	return t.UTC().Format("2006-01-02 15:04:05")
+	return t.UTC().Format("01-02 15:04")
 }
 
 // formatTimelineDuration renders a duration as the closest human-readable

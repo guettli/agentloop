@@ -4911,8 +4911,8 @@ func TestIssueToAgentStripsTimeline(t *testing.T) {
 		"<details>\n<summary>⏱ Timeline (2 steps)</summary>\n\n" +
 		"| When | Event | Duration | Waiting on |\n" +
 		"|------|-------|----------|------------|\n" +
-		"| 2026-07-19 03:05:31 | label `enhancement` set | 8h45m | 💤 waiting for agent |\n" +
-		"| 2026-07-19 11:51:22 | label `loop/code` set | ongoing | 💤 waiting for agent |\n\n" +
+		"| 07-19 03:05 | label `enhancement` set | 8h45m | 💤 waiting for agent |\n" +
+		"| 07-19 11:51 | label `loop/code` set | ongoing | 💤 waiting for agent |\n\n" +
 		"</details>\n<!-- /agentloop:timeline -->"
 
 	in := forges.Issue{

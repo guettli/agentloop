@@ -61,7 +61,11 @@ function renderTable(header: string[], rows: string[][], repoBase?: string): str
   const tbody = `<tbody>${rows
     .map((r) => `<tr>${r.map((c) => `<td>${inline(c, repoBase)}</td>`).join("")}</tr>`)
     .join("")}</tbody>`;
-  return `<table>${thead}${tbody}</table>`;
+  // Wrapped so a table wider than its container scrolls sideways instead of
+  // overflowing the card — the timeline table is easily too wide for a phone
+  // (issue #1051). The wrapper carries the overflow; the table keeps its
+  // global styling.
+  return `<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`;
 }
 
 // renderMarkdown returns a sanitized HTML string for the {@html} directive.
@@ -119,6 +123,42 @@ export function renderMarkdown(src: string, repoBase?: string): string {
     if (li) {
       flushPara();
       listBuf.push(li[1]);
+      continue;
+    }
+    // Drop standalone HTML comment lines. Managed blocks are delimited by
+    // "<!-- agentloop:... -->" markers (see extractManagedSection); rendered
+    // verbatim they show up as literal text lines wrapping the collapsible
+    // timeline block, so we swallow them the way a real markdown renderer
+    // would (issue #1051).
+    const trimmed = line.trim();
+    if (/^&lt;!--.*--&gt;$/.test(trimmed)) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    // Raw <details>/<summary> passthrough. Everything was escaped up front, so
+    // these arrive in their escaped form; we re-introduce only the exact,
+    // attribute-free tags — same "escape everything, re-add a known-safe
+    // subset" model the rest of the renderer follows. This lets the
+    // server-rendered agentloop:timeline block collapse like it does on the
+    // forge (issue #1051) instead of showing its wrapper as literal text.
+    if (trimmed === "&lt;details&gt;") {
+      flushPara();
+      flushList();
+      out.push("<details>");
+      continue;
+    }
+    if (trimmed === "&lt;/details&gt;") {
+      flushPara();
+      flushList();
+      out.push("</details>");
+      continue;
+    }
+    const summary = /^&lt;summary&gt;(.*)&lt;\/summary&gt;$/.exec(trimmed);
+    if (summary) {
+      flushPara();
+      flushList();
+      out.push(`<summary>${inline(summary[1], repoBase)}</summary>`);
       continue;
     }
     // GFM table: a header row whose successor is the separator. Detect by
