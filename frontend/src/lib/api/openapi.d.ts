@@ -748,7 +748,8 @@ export interface paths {
          * @description Creates a new private chat attached to the repository (not to any
          *     forge issue) and returns it. No issue is created on the forge — this
          *     is the "chat in that repo, without an issue" entry point (issue
-         *     #1023).
+         *     #1023). The chat starts untitled; the agent sets a title after it
+         *     answers the first message (issue #1038).
          */
         post: operations["createRepoChat"];
         delete?: never;
@@ -3021,17 +3022,13 @@ export interface components {
             time: string;
             text: string;
         };
-        /** @description Body for `POST /api/v1/loops/{loop}/chats`. */
-        RepoChatCreateRequest: {
-            /**
-             * @description Optional human label for the chat. Trimmed; when empty the chat is
-             *     listed by its creation time until the first message arrives.
-             */
-            title?: string;
-        };
         /** @description One row in `RepoChatList` — a repo chat without its messages. */
         RepoChatSummary: {
             chatId: string;
+            /**
+             * @description Agent-set label for the chat, empty until the agent answers the
+             *     first message. The UI falls back to `Chat <chatId>` while empty.
+             */
             title: string;
             /** Format: date-time */
             createdAt: string;
@@ -3049,6 +3046,10 @@ export interface components {
         RepoChatView: {
             loop: string;
             chatId: string;
+            /**
+             * @description Agent-set label for the chat, empty until the agent answers the
+             *     first message. The UI falls back to `Chat <chatId>` while empty.
+             */
             title: string;
             thread: components["schemas"]["ChatThreadView"];
             messages: components["schemas"]["ChatMessageView"][];
@@ -4294,11 +4295,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["RepoChatCreateRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description The created chat. */
             201: {
@@ -4307,15 +4304,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RepoChatView"];
-                };
-            };
-            /** @description Invalid request body. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
                 };
             };
             401: components["responses"]["Unauthorized"];
