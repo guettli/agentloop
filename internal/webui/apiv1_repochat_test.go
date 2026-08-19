@@ -43,17 +43,18 @@ func TestRepoChatRoundTrip(t *testing.T) {
 		t.Fatalf("empty list = %d chats, want 0", len(empty.Chats))
 	}
 
-	id := createOneRepoChat(t, s, "demo", `{"title":"Refactor ideas"}`)
+	id := createOneRepoChat(t, s, "demo", "")
 
-	// List now reports the one chat, with its title and zero messages.
+	// List now reports the one chat. New chats start untitled (issue #1038):
+	// the agent titles them after answering the first message.
 	w2 := authedAPI(t, s, http.MethodGet, "/api/v1/loops/demo/chats", "")
 	var list apiv1.RepoChatList
 	_ = json.Unmarshal(w2.Body.Bytes(), &list)
 	if len(list.Chats) != 1 || list.Chats[0].ChatId != id {
 		t.Fatalf("list = %+v, want single chat %q", list.Chats, id)
 	}
-	if list.Chats[0].Title != "Refactor ideas" || list.Chats[0].MessageCount != 0 {
-		t.Fatalf("summary = %+v, want title=Refactor ideas count=0", list.Chats[0])
+	if list.Chats[0].Title != "" || list.Chats[0].MessageCount != 0 {
+		t.Fatalf("summary = %+v, want empty title count=0", list.Chats[0])
 	}
 
 	// POST a message: 202 + the persisted envelope.
@@ -93,10 +94,30 @@ func TestRepoChatRoundTrip(t *testing.T) {
 func TestRepoChatCreateWithoutBody(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")
-	// An empty body is valid — the title is optional.
+	// An empty body is valid — a create takes no parameters.
 	id := createOneRepoChat(t, s, "demo", "")
 	if id == "" {
 		t.Fatal("expected a chat id from a body-less create")
+	}
+}
+
+// TestRepoChatCreateNeverTakesTitle asserts the title is never set from the
+// creating request (issue #1038): even a title in the body is ignored, and the
+// new chat is returned untitled.
+func TestRepoChatCreateNeverTakesTitle(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/chats", `{"title":"Refactor ideas"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create chat status %d — body=%s", w.Code, w.Body.String())
+	}
+	var view apiv1.RepoChatView
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if view.Title != "" {
+		t.Fatalf("title = %q, want empty — a title must never be set at creation", view.Title)
 	}
 }
 
