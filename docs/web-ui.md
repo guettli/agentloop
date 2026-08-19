@@ -92,9 +92,10 @@ Two banner states surface at the top of the SPA:
 Every repo detail page (`/repos/<loop>`) carries a **Chat →** link that
 opens a private, repo-scoped chat (`/repos/<loop>/chat`). Unlike the
 per-issue chat thread, a repo chat is attached to the repository rather
-than to a forge issue: starting one **never creates an issue on the
-forge**. Give the chat an optional title, and each message is appended to
-a private, append-only log stored on the daemon's data volume under
+than to a forge issue: it **isn't tied to a forge issue**, though the
+agent can create one on request. Give the chat an optional title, and each
+message is appended to a private, append-only log stored on the daemon's
+data volume under
 `<dataDir>/<loop>/chats/<chatId>/` — it never leaves the server. Existing
 repo chats are listed on the start page so a conversation can be resumed
 after a reload.
