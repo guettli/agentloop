@@ -43,10 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # Mint a deterministic OTel trace id for this CI run so the daemon's
-      # viewer can deep-link to the trace produced by `dagger check`. The
-      # TRACEPARENT env var is the W3C wire format the OTel exporter expects;
-      # TRACE_ID alone is what the summary link below renders.
+      # Mint the OTel trace id for this CI run up front, so the deep-link in
+      # the summary below is known before `dagger check` runs (and is therefore
+      # posted even when the run fails). The TRACEPARENT env var is the W3C
+      # wire format Dagger's exporter reads as the parent context, which is
+      # what makes every span it emits land under this trace id.
       - name: generate trace id
         id: traceid
         run: |
@@ -88,6 +89,39 @@ jobs:
         uses: dagger/dagger-for-github@v6
         env:
           TRACEPARENT: ${{ env.TRACEPARENT }}
+          # Where the spans go (#1062). Without this the CLI exports nothing
+          # and the trace link posted below is a dead link -- which is what it
+          # was until this was wired.
+          #
+          # Target the in-cluster buffering collector, not tc's gateway
+          # directly: otelhouse lives on tc (gitops k8s/plain/tc/otelhouse) and
+          # is reachable only over the WireGuard tunnel. The collector holds
+          # the tenant JWT, queues to disk and retries, so a tunnel blip during
+          # a CI run costs nothing. The runners are Pods in the same cluster
+          # (ns arc-runners), so the .svc name resolves for them. sharedinbox
+          # CI exports the same way.
+          #
+          # No Authorization header: the collector's OTLP receiver is
+          # unauthenticated by design (it is cluster-internal); the credential
+          # that matters is the JWT the collector presents to the gateway.
+          OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.agentloop.svc.cluster.local:4318
+          OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+          # Commit attribution, so a slow run can be tied to the commit that
+          # made it slow -- the whole point of #1062. Dagger stamps its own
+          # `dagger.io/git.*` attributes already; these are the stable `ci.*`
+          # keys the analysis queries use, and they are set for PR runs too so
+          # a regression is visible before it reaches main (filter on
+          # ci.branch).
+          #
+          # ci.commit is the HEAD commit, not github.sha: on pull_request
+          # github.sha is the ephemeral merge commit, which no analysis can be
+          # keyed on.
+          #
+          # Kept on ONE line on purpose: the value is a comma-separated
+          # W3C-Baggage list, and a YAML folded block would join the lines with
+          # spaces, leaving whitespace inside the list that parsers are not
+          # required to strip.
+          OTEL_RESOURCE_ATTRIBUTES: "ci.repo=${{ github.repository }},ci.commit=${{ github.event.pull_request.head.sha || github.sha }},ci.branch=${{ github.head_ref || github.ref_name }},ci.event=${{ github.event_name }},ci.run_id=${{ github.run_id }},ci.run_attempt=${{ github.run_attempt }},ci.actor=${{ github.actor }}"
         with:
           version: ${{ env.DAGGER_VERSION }}
           module: .dagger
@@ -95,7 +129,8 @@ jobs:
 
       # Always post the viewer link so reviewers can inspect the CI trace,
       # even when `dagger check` failed and the link is the fastest way to
-      # see why.
+      # see why. Spans are exported at the end of the run, so the page can lag
+      # this step by a few seconds.
       - name: post trace link
         if: always()
         run: |
