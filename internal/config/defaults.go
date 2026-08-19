@@ -9,10 +9,12 @@ import (
 //go:embed defaults/*.md
 var defaultFS embed.FS
 
-// DefaultNames is the closed set of built-in prompt names, in the order they
-// run in the default plan -> code workflow. Iteration order here is the order
-// built-ins are appended to a loop's prompt set when not overridden.
-var DefaultNames = []string{"plan", "code"}
+// DefaultNames is the closed set of built-in prompt names. plan and code are
+// the default plan -> code workflow; monitoring-report is a standalone loop that
+// reviews the weekly infra report (gitops#181) and only fires on issues carrying
+// its inputLabel. Iteration order here is the order built-ins are appended to a
+// loop's prompt set when not overridden.
+var DefaultNames = []string{"plan", "code", "monitoring-report"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.
