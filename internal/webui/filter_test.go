@@ -176,6 +176,35 @@ func TestClassifyWait(t *testing.T) {
 			agentLabels: planAgentLabels,
 			want:        WaitStateClosed,
 		},
+		{
+			// Issue #1037: NeedSupervisor overrides the run outcome. Without the
+			// escalation branch this failed run would read as WaitStateFailed.
+			name: "NeedSupervisor label overrides a failed run",
+			iv:   IssueView{Labels: []string{"loop/code", "NeedSupervisor"}, Result: &agent.Result{ErrorMessage: "boom"}},
+			want: WaitStateSupervisor,
+		},
+		{
+			// Issue #1037: NeedSupervisor overrides the agent-owned breadcrumb
+			// label the escalated issue still carries — otherwise it would read
+			// as WaitStateAgent as if a dispatch were imminent.
+			name:        "NeedSupervisor label overrides the agent-owned breadcrumb",
+			iv:          IssueView{Labels: []string{"loop/plan", "NeedSupervisor"}, Result: &agent.Result{Success: true}},
+			agentLabels: planAgentLabels,
+			want:        WaitStateSupervisor,
+		},
+		{
+			// A live lock still wins — an agent is provably running.
+			name: "live lock dominates the NeedSupervisor label",
+			iv:   IssueView{HasLock: true, LockLive: true, Labels: []string{"NeedSupervisor"}},
+			want: WaitStateRunning,
+		},
+		{
+			// Closed is terminal — a supervisor escalation on a retired ticket
+			// is not something anyone is waiting on.
+			name: "closed dominates the NeedSupervisor label",
+			iv:   IssueView{Closed: true, Labels: []string{"NeedSupervisor"}},
+			want: WaitStateClosed,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -190,7 +219,7 @@ func TestClassifyWait(t *testing.T) {
 // and rejects anything else, since the API handler relies on it to reject
 // bad ?wait= values with 400 instead of silently dropping them.
 func TestParseWaitState(t *testing.T) {
-	for _, s := range []string{"running", "stale", "ci", "human", "agent", "failed", "closed", "nolabel"} {
+	for _, s := range []string{"running", "stale", "ci", "human", "supervisor", "agent", "failed", "closed", "nolabel"} {
 		if _, ok := ParseWaitState(s); !ok {
 			t.Errorf("ParseWaitState(%q) = false, want true", s)
 		}

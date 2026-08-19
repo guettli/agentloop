@@ -1,44 +1,43 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import {
-    api,
-    type DashboardView,
-    type LoopView,
-    type RecentIssueRow,
-  } from "../lib/api/client";
-  import { on } from "../lib/sse";
+  import { api, type LoopView, type RecentIssueRow } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
   import { statusOf } from "../lib/issueStatus";
+  import { dashboardState, initDashboardStream } from "../lib/state.svelte";
+  import WaitingForYou from "../lib/WaitingForYou.svelte";
+  import WaitBadge from "../lib/WaitBadge.svelte";
 
   // How many "last issues" rows are shown before the "…" affordance appears
   // (issue #755). Older rows past this cap ride in the same payload but stay
   // hidden until the user expands the strip.
   const RECENT_COLLAPSED = 7;
 
-  let dashboard = $state<DashboardView | null>(null);
+  // The DashboardView comes from the shared store so the "Waiting for you"
+  // view, the breadcrumb badge and the repo pages all read one live snapshot
+  // kept fresh over the `dashboard` SSE event (issue #1037). The loops list
+  // rarely changes, so it keeps its own one-off fetch.
+  const dashboard = $derived(dashboardState.view);
   let loops = $state<LoopView[]>([]);
-  let error = $state<string | null>(null);
+  let loopsError = $state<string | null>(null);
   let loading = $state(true);
   let recentExpanded = $state(false);
+  const error = $derived(loopsError ?? dashboardState.error);
+  const waitingTotal = $derived(dashboard?.waitingForYou.total ?? 0);
 
-  async function load() {
+  async function loadLoops() {
     try {
-      [dashboard, loops] = await Promise.all([api.getDashboard(), api.listLoops()]);
-      error = null;
+      loops = await api.listLoops();
+      loopsError = null;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      loopsError = e instanceof Error ? e.message : String(e);
     } finally {
       loading = false;
     }
   }
 
   onMount(() => {
-    load();
-    // The dashboard event carries a fresh DashboardView snapshot; the loops
-    // list rarely changes so we keep the initial fetch.
-    return on("dashboard", (data) => {
-      dashboard = data as DashboardView;
-    });
+    initDashboardStream();
+    loadLoops();
   });
 
   function badgeClass(health: string): string {
@@ -80,10 +79,14 @@
   );
 </script>
 
-<h2>Dashboard</h2>
+<h2>
+  Dashboard<WaitBadge count={waitingTotal} title={`${waitingTotal} waiting for you across all repos`} />
+</h2>
 {#if error}
   <p class="error">{error}</p>
 {/if}
+
+<WaitingForYou view={dashboard?.waitingForYou} />
 
 {#if recentIssues.length > 0}
   <div class="card" style="margin-bottom:1rem">

@@ -1638,9 +1638,12 @@ export interface components {
              *     for issues the forge reports as closed (issue #763). `nolabel`
              *     is an open issue that carries no `loop/*` label, so agentloop
              *     will not process it until a human classifies it (issue #949).
+             *     `supervisor` is an issue carrying the `NeedSupervisor` escalation
+             *     label, which agentloop excludes until a human clears it (issue
+             *     #1037).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel";
+            waitState: "running" | "stale" | "ci" | "human" | "supervisor" | "agent" | "failed" | "closed" | "nolabel";
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the
@@ -2321,6 +2324,13 @@ export interface components {
              *     stub would otherwise pin to the top forever.
              */
             recentIssues: components["schemas"]["RecentIssueRow"][];
+            /**
+             * @description Cross-loop "Waiting for you" payload (issue #1037): the issues
+             *     whose next move is a human's, split into the three ordered
+             *     sections the dashboard renders and counted per loop so the
+             *     breadcrumb badges read off the same snapshot.
+             */
+            waitingForYou: components["schemas"]["WaitingForYouView"];
         };
         /**
          * @description One row of the cross-loop "last issues" strip on the dashboard
@@ -2351,7 +2361,7 @@ export interface components {
              *     human classifies it (issue #949).
              * @enum {string}
              */
-            waitState: "running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel";
+            waitState: "running" | "stale" | "ci" | "human" | "supervisor" | "agent" | "failed" | "closed" | "nolabel";
             /**
              * @description True when the row was first written by the webhook layer
              *     before any tick adopted the issue. Same field as
@@ -2393,6 +2403,86 @@ export interface components {
              *     known. Omitted when the block has no countdown.
              */
             blockedUntil?: string;
+        };
+        /**
+         * @description Cross-loop "Waiting for you" payload (issue #1037): the issues whose
+         *     next move is a human's, split into the three ordered sections the
+         *     dashboard renders top-to-bottom (`needSupervisor`, then `prsReady`,
+         *     then `waitingHuman`), plus a per-loop count and a grand total so the
+         *     breadcrumb badges render off the same snapshot.
+         */
+        WaitingForYouView: {
+            /**
+             * @description Issues carrying the `NeedSupervisor` escalation label. Shown
+             *     first — a stuck loop needs attention before routine review work.
+             */
+            needSupervisor: components["schemas"]["WaitingRow"][];
+            /**
+             * @description Issues whose agent finished and left an open code PR for a human
+             *     to merge, oldest agent activity first.
+             */
+            prsReady: components["schemas"]["WaitingRow"][];
+            /**
+             * @description The remaining issues waiting on a human (plan questions answered,
+             *     plan done, code done without an open code PR, …), oldest agent
+             *     activity first.
+             */
+            waitingHuman: components["schemas"]["WaitingRow"][];
+            /**
+             * @description Per-loop total across all three sections, keyed by loop name. The
+             *     repo breadcrumb badge renders its number from this map.
+             */
+            counts: {
+                [key: string]: number;
+            };
+            /**
+             * Format: int32
+             * @description Sum of `counts` across every loop — the number the Dashboard
+             *     breadcrumb badge shows.
+             */
+            total: number;
+        };
+        /**
+         * @description One row of the "Waiting for you" view (issue #1037). Carries the same
+         *     identity + status + PR subset of `IssueView` the row renders, so the
+         *     sections show the identical badges as the loop view and the "last
+         *     issues" strip.
+         */
+        WaitingRow: {
+            /** @description Loop name (config key) the issue belongs to. */
+            loop: string;
+            /** Format: int32 */
+            number: number;
+            /**
+             * @description Issue title as mirrored from the forge, or empty when no mirror
+             *     is available.
+             */
+            title: string;
+            prompt: string;
+            issueURL: string;
+            /**
+             * @description Same `IssueView.waitState` bucket, so the badge matches the loop
+             *     view. Rows in this view are always `supervisor` or `human`.
+             * @enum {string}
+             */
+            waitState: "running" | "stale" | "ci" | "human" | "supervisor" | "agent" | "failed" | "closed" | "nolabel";
+            /** Format: date-time */
+            latestRunStart: string;
+            /**
+             * @description False when the issue has no recorded run yet — such rows sort to
+             *     the bottom of their section.
+             */
+            hasLatestRun: boolean;
+            /** Format: int32 */
+            planPRNumber: number;
+            planPRURL: string;
+            /** @enum {string} */
+            planPRState: "" | "open" | "closed" | "merged";
+            /** Format: int32 */
+            codePRNumber: number;
+            codePRURL: string;
+            /** @enum {string} */
+            codePRState: "" | "open" | "closed" | "merged";
         };
         /**
          * @description Per-loop "Token Spent" overview (issue #525). `topIssues` answers
@@ -3158,7 +3248,7 @@ export interface operations {
                  *     Closed issues are excluded by default (issue #895) — pass
                  *     `wait=closed` (optionally alongside other buckets) to see them.
                  */
-                wait?: ("running" | "stale" | "ci" | "human" | "agent" | "failed" | "closed" | "nolabel")[];
+                wait?: ("running" | "stale" | "ci" | "human" | "supervisor" | "agent" | "failed" | "closed" | "nolabel")[];
                 /**
                  * @description Require every named label to be present on the issue (AND-match).
                  *     Repeat the parameter to require several labels. Labels rely on

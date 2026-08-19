@@ -9,8 +9,19 @@
     forgeLabelFromRepo,
   } from "../lib/rateLimits.svelte";
   import { statusOf } from "../lib/issueStatus";
+  import { dashboardState, initDashboardStream } from "../lib/state.svelte";
+  import WaitingForYou from "../lib/WaitingForYou.svelte";
+  import WaitBadge from "../lib/WaitBadge.svelte";
 
   let { loop }: { loop: string } = $props();
+
+  // Live "Waiting for you" counts for the breadcrumb badges and the repo-scoped
+  // view at the top of the page. Sourced from the shared dashboard store so the
+  // numbers stay in lockstep with the dashboard without a second fetch (issue
+  // #1037).
+  const waitingForYou = $derived(dashboardState.view?.waitingForYou ?? null);
+  const waitingTotal = $derived(waitingForYou?.total ?? 0);
+  const repoWaiting = $derived(waitingForYou?.counts?.[loop] ?? 0);
 
   // Webhook-wired status drives the "no webhook wired" warning banner.
   // Sourced from listLoops rather than a per-loop endpoint so we do not add
@@ -42,6 +53,7 @@
     | "stale"
     | "ci"
     | "human"
+    | "supervisor"
     | "agent"
     | "failed"
     | "closed"
@@ -53,6 +65,7 @@
   const WAIT_STATES: { value: WaitState; label: string }[] = [
     { value: "running", label: "running" },
     { value: "ci", label: "waiting for CI" },
+    { value: "supervisor", label: "needs supervisor" },
     { value: "human", label: "waiting for human" },
     { value: "agent", label: "waiting for agent" },
     { value: "failed", label: "failed" },
@@ -197,6 +210,9 @@
   });
 
   onMount(() => {
+    // Populate + keep the shared dashboard store fresh so the breadcrumb
+    // badges and the repo-scoped "Waiting for you" view have live counts.
+    initDashboardStream();
     const off = on("issue", () => refreshHead());
     // Fallback poll (issue #907): if the SSE stream drops out (e.g. a
     // reverse proxy buffering text/event-stream), refresh the list on a
@@ -343,12 +359,19 @@
   }
 </script>
 
-<div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / {loop}</div>
+<div class="crumbs">
+  <a href={links.dashboard()}
+    >Dashboard<WaitBadge count={waitingTotal} title={`${waitingTotal} waiting for you across all repos`} /></a
+  >
+  / {loop}<WaitBadge count={repoWaiting} title={`${repoWaiting} waiting for you in ${loop}`} />
+</div>
 <div class="row" style="align-items:baseline;gap:1rem">
   <h2 style="margin-right:auto">{loop}</h2>
   <a href={links.repo(loop)}>Repo config →</a>
   <a href={links.loopTokens(loop)}>Token spend overview →</a>
 </div>
+
+<WaitingForYou view={waitingForYou} repo={loop} />
 
 {#if webhookConfigured === false}
   <div class="no-webhook-banner" role="status" aria-live="polite">

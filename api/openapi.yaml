@@ -169,7 +169,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [running, stale, ci, human, agent, failed, closed, nolabel]
+              enum: [running, stale, ci, human, supervisor, agent, failed, closed, nolabel]
         - name: label
           in: query
           description: |
@@ -2927,7 +2927,7 @@ components:
             when the block has no countdown (e.g. a generic forge error).
         waitState:
           type: string
-          enum: [running, stale, ci, human, agent, failed, closed, nolabel]
+          enum: [running, stale, ci, human, supervisor, agent, failed, closed, nolabel]
           description: |
             Coarse bucket describing what the issue is waiting on right now.
             Computed server-side (see `internal/webui.ClassifyWait`) so the
@@ -2936,6 +2936,9 @@ components:
             for issues the forge reports as closed (issue #763). `nolabel`
             is an open issue that carries no `loop/*` label, so agentloop
             will not process it until a human classifies it (issue #949).
+            `supervisor` is an issue carrying the `NeedSupervisor` escalation
+            label, which agentloop excludes until a human clears it (issue
+            #1037).
 
     IssueDetail:
       type: object
@@ -3904,7 +3907,7 @@ components:
         operator sees what has moved lately without paging into individual
         loops.
       additionalProperties: false
-      required: [perLoop, total, recentIssues]
+      required: [perLoop, total, recentIssues, waitingForYou]
       properties:
         perLoop:
           type: object
@@ -3922,6 +3925,13 @@ components:
             tiebreaker. Capped server-side at `MaxRecentIssues` (30). Only
             issues with at least one recorded run appear — a never-run
             stub would otherwise pin to the top forever.
+        waitingForYou:
+          $ref: "#/components/schemas/WaitingForYouView"
+          description: |
+            Cross-loop "Waiting for you" payload (issue #1037): the issues
+            whose next move is a human's, split into the three ordered
+            sections the dashboard renders and counted per loop so the
+            breadcrumb badges read off the same snapshot.
 
     RecentIssueRow:
       type: object
@@ -3969,7 +3979,7 @@ components:
           format: date-time
         waitState:
           type: string
-          enum: [running, stale, ci, human, agent, failed, closed, nolabel]
+          enum: [running, stale, ci, human, supervisor, agent, failed, closed, nolabel]
           description: |
             Same `IssueView.waitState` bucket as the loop-view row, so the
             badge on the strip and the badge on the loop view stay in
@@ -4022,6 +4032,124 @@ components:
           description: |
             Wall-clock time the per-issue block is expected to lift, when
             known. Omitted when the block has no countdown.
+
+    WaitingForYouView:
+      type: object
+      description: |
+        Cross-loop "Waiting for you" payload (issue #1037): the issues whose
+        next move is a human's, split into the three ordered sections the
+        dashboard renders top-to-bottom (`needSupervisor`, then `prsReady`,
+        then `waitingHuman`), plus a per-loop count and a grand total so the
+        breadcrumb badges render off the same snapshot.
+      additionalProperties: false
+      required: [needSupervisor, prsReady, waitingHuman, counts, total]
+      properties:
+        needSupervisor:
+          type: array
+          items:
+            $ref: "#/components/schemas/WaitingRow"
+          description: |
+            Issues carrying the `NeedSupervisor` escalation label. Shown
+            first — a stuck loop needs attention before routine review work.
+        prsReady:
+          type: array
+          items:
+            $ref: "#/components/schemas/WaitingRow"
+          description: |
+            Issues whose agent finished and left an open code PR for a human
+            to merge, oldest agent activity first.
+        waitingHuman:
+          type: array
+          items:
+            $ref: "#/components/schemas/WaitingRow"
+          description: |
+            The remaining issues waiting on a human (plan questions answered,
+            plan done, code done without an open code PR, …), oldest agent
+            activity first.
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int32
+          description: |
+            Per-loop total across all three sections, keyed by loop name. The
+            repo breadcrumb badge renders its number from this map.
+        total:
+          type: integer
+          format: int32
+          description: |
+            Sum of `counts` across every loop — the number the Dashboard
+            breadcrumb badge shows.
+
+    WaitingRow:
+      type: object
+      description: |
+        One row of the "Waiting for you" view (issue #1037). Carries the same
+        identity + status + PR subset of `IssueView` the row renders, so the
+        sections show the identical badges as the loop view and the "last
+        issues" strip.
+      additionalProperties: false
+      required:
+        - loop
+        - number
+        - title
+        - prompt
+        - issueURL
+        - waitState
+        - latestRunStart
+        - hasLatestRun
+        - planPRNumber
+        - planPRURL
+        - planPRState
+        - codePRNumber
+        - codePRURL
+        - codePRState
+      properties:
+        loop:
+          type: string
+          description: Loop name (config key) the issue belongs to.
+        number:
+          type: integer
+          format: int32
+        title:
+          type: string
+          description: |
+            Issue title as mirrored from the forge, or empty when no mirror
+            is available.
+        prompt:
+          type: string
+        issueURL:
+          type: string
+        waitState:
+          type: string
+          enum: [running, stale, ci, human, supervisor, agent, failed, closed, nolabel]
+          description: |
+            Same `IssueView.waitState` bucket, so the badge matches the loop
+            view. Rows in this view are always `supervisor` or `human`.
+        latestRunStart:
+          type: string
+          format: date-time
+        hasLatestRun:
+          type: boolean
+          description: |
+            False when the issue has no recorded run yet — such rows sort to
+            the bottom of their section.
+        planPRNumber:
+          type: integer
+          format: int32
+        planPRURL:
+          type: string
+        planPRState:
+          type: string
+          enum: ["", open, closed, merged]
+        codePRNumber:
+          type: integer
+          format: int32
+        codePRURL:
+          type: string
+        codePRState:
+          type: string
+          enum: ["", open, closed, merged]
 
     TokenStatsView:
       type: object

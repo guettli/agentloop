@@ -1770,6 +1770,136 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 	return out, nil
 }
 
+// WaitingRow is one entry of the cross-loop "Waiting for you" view (issue
+// #1037). It carries the same small subset of IssueView as RecentIssueRow so
+// the sections render with the identical status/PR badges, minus the fields
+// that view does not use.
+type WaitingRow struct {
+	Loop           string
+	Number         int
+	Title          string
+	Prompt         string
+	IssueURL       string
+	WaitState      WaitState
+	LatestRunStart time.Time
+	HasLatestRun   bool
+
+	PlanPRNumber int
+	PlanPRURL    string
+	PlanPRState  string
+	CodePRNumber int
+	CodePRURL    string
+	CodePRState  string
+}
+
+// WaitingForYouView is the cross-loop "Waiting for you" payload (issue #1037):
+// the issues whose next move is a human's, split into the three ordered
+// sections the dashboard renders top-to-bottom, plus per-loop counts and a
+// grand total so the breadcrumb badges read off the same snapshot.
+type WaitingForYouView struct {
+	// NeedSupervisor holds issues carrying the NeedSupervisor escalation label
+	// (WaitStateSupervisor). Shown first — a stuck loop needs attention before
+	// routine review work.
+	NeedSupervisor []WaitingRow
+	// PRsReady holds issues whose agent finished (WaitStateHuman) and left an
+	// open code PR for a human to merge. Oldest-activity first.
+	PRsReady []WaitingRow
+	// WaitingHuman holds the remaining WaitStateHuman issues (plan-questions,
+	// plan-done, code-done without an open code PR, …). Oldest-activity first.
+	WaitingHuman []WaitingRow
+
+	// Counts is the per-loop total across all three sections, so the repo
+	// breadcrumb badge can render its number without re-walking. Total is the
+	// same sum across every loop, for the Dashboard breadcrumb badge.
+	Counts map[string]int
+	Total  int
+}
+
+// WaitingForYou walks every loop and buckets the issues a human still owes a
+// move on into the three "Waiting for you" sections (issue #1037). It reuses
+// ClassifyWait so the sections stay in lockstep with the loop-view chips: an
+// issue is a supervisor escalation, a merge-ready PR, or a plain human wait —
+// never two at once. Ordering within PRsReady and WaitingHuman is oldest agent
+// activity first (the mirror carries no issue creation timestamp, so
+// LatestRunStart is the closest stable "has waited longest" signal); rows with
+// no recorded run sink to the bottom. A loop whose issues cannot be read is
+// skipped silently so one broken loop does not blank the whole view.
+func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
+	// Instrumented like Summaries / RecentIssues (issue #908): this walk rides
+	// on the same 5s dashboard tick, so its wall-clock cost is a knob to watch.
+	start := time.Now()
+	defer func() {
+		slog.Debug("webui: WaitingForYou built",
+			"component", "webui",
+			"duration_ms", time.Since(start).Milliseconds())
+	}()
+	loops, err := d.Loops()
+	if err != nil {
+		return WaitingForYouView{}, err
+	}
+	view := WaitingForYouView{Counts: make(map[string]int, len(loops))}
+	for _, lv := range loops {
+		issues, _, err := d.issues(lv.Name, now)
+		if err != nil {
+			continue
+		}
+		ciGates := d.ciGatesFor(lv.Name)
+		agentLabels := d.agentLabelsForLoop(lv.Name)
+		for _, iv := range issues {
+			wait := ClassifyWait(iv, ciGates[iv.Prompt], agentLabels)
+			row := WaitingRow{
+				Loop:           lv.Name,
+				Number:         iv.Number,
+				Title:          iv.Title,
+				Prompt:         iv.Prompt,
+				IssueURL:       iv.IssueURL,
+				WaitState:      wait,
+				LatestRunStart: iv.LatestRunStart,
+				HasLatestRun:   iv.HasLatestRun,
+				PlanPRNumber:   iv.PlanPRNumber,
+				PlanPRURL:      iv.PlanPRURL,
+				PlanPRState:    iv.PlanPRState,
+				CodePRNumber:   iv.CodePRNumber,
+				CodePRURL:      iv.CodePRURL,
+				CodePRState:    iv.CodePRState,
+			}
+			switch {
+			case wait == WaitStateSupervisor:
+				view.NeedSupervisor = append(view.NeedSupervisor, row)
+			case wait == WaitStateHuman && iv.CodePRNumber > 0 && iv.CodePRState == "open":
+				view.PRsReady = append(view.PRsReady, row)
+			case wait == WaitStateHuman:
+				view.WaitingHuman = append(view.WaitingHuman, row)
+			default:
+				continue
+			}
+			view.Counts[lv.Name]++
+			view.Total++
+		}
+	}
+	sortWaitingOldestFirst(view.NeedSupervisor)
+	sortWaitingOldestFirst(view.PRsReady)
+	sortWaitingOldestFirst(view.WaitingHuman)
+	return view, nil
+}
+
+// sortWaitingOldestFirst orders a "Waiting for you" section oldest agent
+// activity first: rows with a recorded run come first sorted by LatestRunStart
+// ascending, then the run-less rows by issue number ascending. Stable so equal
+// keys keep the loop-walk order.
+func sortWaitingOldestFirst(rows []WaitingRow) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.HasLatestRun != b.HasLatestRun {
+			return a.HasLatestRun
+		}
+		if a.HasLatestRun && !a.LatestRunStart.Equal(b.LatestRunStart) {
+			return a.LatestRunStart.Before(b.LatestRunStart)
+		}
+		return a.Number < b.Number
+	})
+}
+
 // Issue returns the detailed view of one issue. Only the first
 // DefaultRunPageSize most recent runs are materialised — the rest are
 // reachable via IssueRuns through the "show older runs" affordance — so the

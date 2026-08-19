@@ -15,6 +15,34 @@ grouped by loop. The first seven rows show immediately; a "…" affordance
 expands the strip to the full server-side cap so operators can scan
 recent movement without paging into individual loops.
 
+## Waiting for you
+
+Inlined at the top of the dashboard is a **Waiting for you** view: the
+issues whose next move is a human's, across every repo. It has three
+ordered sections (issue #1037):
+
+1. **Needs supervisor** — issues carrying the `NeedSupervisor` escalation
+   label, which agentloop excludes until a human clears it. Shown first
+   because a stuck loop needs attention before routine review work.
+2. **PRs ready to merge** — issues whose coding agent finished and left an
+   open code PR for a human to merge, oldest agent activity first.
+3. **Waiting for human** — the remaining issues waiting on a human
+   (questions answered, plan done, code done without an open PR, …),
+   oldest agent activity first.
+
+A repo dropdown narrows the whole view to a single repo. The same view,
+already scoped to that repo, is repeated at the top of each repo page.
+
+The counts are derived entirely from the local forge mirror plus on-disk
+run metadata — no forge API calls — and ride on the same 5-second
+dashboard poll that already streams over SSE, so they stay live without a
+separate background job.
+
+The breadcrumbs carry the count as a round badge: **yellow** when
+something is waiting, a neutral **grey** ball when the count is zero. The
+root "Dashboard" breadcrumb shows the total across all repos; a repo's
+breadcrumb shows that repo's own count.
+
 ## Forge identities
 
 Every mutation the Web UI performs on the forge (transitioning an

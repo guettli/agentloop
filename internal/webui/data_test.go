@@ -324,6 +324,20 @@ func writeIssue(t *testing.T, dataDir, loopName string, n int, f issueFixture) {
 	}
 }
 
+// setMeta writes extra key/value pairs into an issue's meta store after
+// writeIssue has created it — used to stage PR-number/URL fields the mirror
+// would otherwise supply.
+func setMeta(t *testing.T, dataDir, loopName string, n int, kv map[string]string) {
+	t.Helper()
+	metaDir := filepath.Join(dataDir, loopName, "issues", strconv.Itoa(n)+MetaSuffix)
+	store := meta.New(metaDir)
+	for k, v := range kv {
+		if err := store.Set(k, v); err != nil {
+			t.Fatalf("setMeta %s=%s: %v", k, v, err)
+		}
+	}
+}
+
 // liveLockInfo returns a lock.Info pointing at the running test process. The
 // match string is taken from /proc/self/cmdline so lock.Live considers the
 // process alive at read time.
@@ -1724,5 +1738,138 @@ func TestRecentIssues_TiebreakOnIssueNumber(t *testing.T) {
 	}
 	if rows[0].Number != 42 || rows[1].Number != 7 {
 		t.Errorf("tiebreak order = [%d, %d], want [42, 7]", rows[0].Number, rows[1].Number)
+	}
+}
+
+// TestWaitingForYou pins the three-section split, the oldest-first ordering and
+// the per-loop counts of the "Waiting for you" view (issue #1037): a
+// NeedSupervisor escalation, a code-done issue with an open PR ready to merge,
+// two plain human waits, and an agent-owned issue that must be excluded.
+func TestWaitingForYou(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	writeMinimalLoop(t, loopDir, "alpha")
+	writeMinimalLoop(t, loopDir, "zeta")
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// alpha#1 — NeedSupervisor escalation. The label overrides the failed run.
+	writeIssue(t, dataDir, "alpha", 1, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-2 * time.Hour),
+		runOutput: `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"error","error":"boom"}}` + "\n",
+	})
+	// alpha#2 — code done with an open code PR: ready to merge.
+	writeIssue(t, dataDir, "alpha", 2, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-4 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	setMeta(t, dataDir, "alpha", 2, map[string]string{
+		"code-pr-number": "201",
+		"code-pr-url":    "https://forge.example/pr/201",
+	})
+	// alpha#3 — plain human wait, older run than zeta#5 so it sorts first.
+	writeIssue(t, dataDir, "alpha", 3, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-5 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+	// alpha#4 — agent still owes the next move (loop/plan label, no run): the
+	// view must exclude it.
+	writeIssue(t, dataDir, "alpha", 4, issueFixture{prompt: "plan"})
+	// zeta#5 — plain human wait, fresher run so it sorts after alpha#3.
+	writeIssue(t, dataDir, "zeta", 5, issueFixture{
+		prompt:    "plan",
+		runStart:  now.Add(-1 * time.Hour),
+		runOutput: stopReasonResult("end_turn"),
+	})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	// Mirror the label sets the classifier reads: the escalation label on #1,
+	// the plan-done breadcrumb on the human waits, and the agent-owned label
+	// on #4. #4 must classify as WaitStateAgent and drop out of the view.
+	d.IssueMirror = func(loop string, n int) ([]string, string, string, string, bool) {
+		switch {
+		case loop == "alpha" && n == 1:
+			return []string{"loop/code", "NeedSupervisor"}, "", "", "open", true
+		case loop == "alpha" && n == 4:
+			return []string{"loop/plan"}, "", "", "open", true
+		default:
+			return []string{"loop/plan-done"}, "", "", "open", true
+		}
+	}
+	// The open code PR on alpha#2 is what promotes it into the PRs-ready
+	// section rather than the plain human-wait one.
+	d.PRState = func(loop string, prNumber int) (string, bool) {
+		if loop == "alpha" && prNumber == 201 {
+			return "open", true
+		}
+		return "", false
+	}
+
+	view, err := d.WaitingForYou(now)
+	if err != nil {
+		t.Fatalf("WaitingForYou: %v", err)
+	}
+
+	assertRows := func(section string, rows []WaitingRow, want [][2]any) {
+		t.Helper()
+		if len(rows) != len(want) {
+			t.Fatalf("%s: len = %d, want %d — rows=%+v", section, len(rows), len(want), rows)
+		}
+		for i, w := range want {
+			if rows[i].Loop != w[0] || rows[i].Number != w[1] {
+				t.Errorf("%s[%d] = (%q, %d), want (%q, %d)",
+					section, i, rows[i].Loop, rows[i].Number, w[0], w[1])
+			}
+		}
+	}
+
+	assertRows("NeedSupervisor", view.NeedSupervisor, [][2]any{{"alpha", 1}})
+	if len(view.NeedSupervisor) == 1 && view.NeedSupervisor[0].WaitState != WaitStateSupervisor {
+		t.Errorf("NeedSupervisor[0].WaitState = %q, want %q", view.NeedSupervisor[0].WaitState, WaitStateSupervisor)
+	}
+	assertRows("PRsReady", view.PRsReady, [][2]any{{"alpha", 2}})
+	if len(view.PRsReady) == 1 && view.PRsReady[0].CodePRNumber != 201 {
+		t.Errorf("PRsReady[0].CodePRNumber = %d, want 201", view.PRsReady[0].CodePRNumber)
+	}
+	// Oldest agent activity first: alpha#3 (-5h) before zeta#5 (-1h).
+	assertRows("WaitingHuman", view.WaitingHuman, [][2]any{{"alpha", 3}, {"zeta", 5}})
+
+	if got := view.Counts["alpha"]; got != 3 {
+		t.Errorf("Counts[alpha] = %d, want 3", got)
+	}
+	if got := view.Counts["zeta"]; got != 1 {
+		t.Errorf("Counts[zeta] = %d, want 1", got)
+	}
+	if view.Total != 4 {
+		t.Errorf("Total = %d, want 4", view.Total)
+	}
+}
+
+// TestWaitingForYou_Empty asserts the view is empty (not nil-panicking) when no
+// issue is waiting on a human — every issue is agent-owned.
+func TestWaitingForYou_Empty(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeMinimalLoop(t, loopDir, "solo")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "solo", 1, issueFixture{prompt: "plan"})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return []string{"loop/plan"}, "", "", "open", true
+	}
+	view, err := d.WaitingForYou(now)
+	if err != nil {
+		t.Fatalf("WaitingForYou: %v", err)
+	}
+	if len(view.NeedSupervisor)+len(view.PRsReady)+len(view.WaitingHuman) != 0 {
+		t.Errorf("expected an empty view, got %+v", view)
+	}
+	if view.Total != 0 {
+		t.Errorf("Total = %d, want 0", view.Total)
 	}
 }
