@@ -83,7 +83,7 @@ jobs:
       # listed functions while CI reported success.
       #
       # DAGGER_VERSION must equal the engine tag pinned in
-      # gitops: ansible/p16/systemd/system/dagger-engine.service -- CLI and
+      # gitops: ansible/tc/systemd/system/dagger-engine.service -- CLI and
       # engine are lock-stepped and a mismatch fails the handshake.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
