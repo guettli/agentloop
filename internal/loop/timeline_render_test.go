@@ -203,6 +203,17 @@ func TestRenderTimelineEventRateLimited(t *testing.T) {
 	}
 }
 
+// TestFormatTimelineWhen guards the compact UTC stamp (#1051): the year and
+// seconds are dropped so the When column stays narrow on a phone, and the
+// stamp stays in UTC regardless of the input location.
+func TestFormatTimelineWhen(t *testing.T) {
+	loc := time.FixedZone("UTC+2", 2*60*60)
+	in := time.Date(2026, 7, 19, 5, 5, 31, 0, loc) // 03:05:31 UTC
+	if got, want := formatTimelineWhen(in), "07-19 03:05"; got != want {
+		t.Errorf("formatTimelineWhen = %q, want %q", got, want)
+	}
+}
+
 func TestFormatTimelineDuration(t *testing.T) {
 	cases := []struct {
 		in   time.Duration
