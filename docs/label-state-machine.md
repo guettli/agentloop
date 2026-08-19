@@ -34,6 +34,7 @@ The default workflow is embedded in the binary:
 |--------|-------------|------------------|-----------------------|------------------------|-------------|
 | plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
+| monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
 implementation plan into a managed block at the top of the issue body,
