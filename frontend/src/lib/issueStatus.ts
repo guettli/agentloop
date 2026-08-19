@@ -41,6 +41,11 @@ export function statusOf(iv: IssueStatusInput): IssueStatus {
       return { label: "waiting for CI", cls: "amber" };
     case "human":
       return { label: "waiting for human", cls: "green" };
+    // "supervisor" is an issue carrying the NeedSupervisor escalation label —
+    // agentloop excludes it until a human clears the label (issue #1037). Red
+    // to match the "needs attention" tone.
+    case "supervisor":
+      return { label: "needs supervisor", cls: "red" };
     case "agent":
       return { label: "waiting for agent", cls: "grey" };
     // "nolabel" is an open issue that carries no loop/* label (issue #949).

@@ -208,10 +208,16 @@ func (h *apiHandler) GetDashboard(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	waiting, err := h.s.cfg.Data.WaitingForYou(now)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	out := apiv1.DashboardView{
-		PerLoop:      make(map[string]apiv1.SummaryView, len(perLoop)),
-		Total:        toAPISummaryView(total, now),
-		RecentIssues: make([]apiv1.RecentIssueRow, 0, len(recent)),
+		PerLoop:       make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:         toAPISummaryView(total, now),
+		RecentIssues:  make([]apiv1.RecentIssueRow, 0, len(recent)),
+		WaitingForYou: toAPIWaitingForYouView(waiting),
 	}
 	for name, sv := range perLoop {
 		out.PerLoop[name] = toAPISummaryView(sv, now)
@@ -835,6 +841,46 @@ func toAPIRecentIssueRow(r RecentIssueRow) apiv1.RecentIssueRow {
 		BlockedDetail:  r.BlockedDetail,
 		BlockedUntil:   blockedUntil,
 	}
+}
+
+func toAPIWaitingForYouView(v WaitingForYouView) apiv1.WaitingForYouView {
+	out := apiv1.WaitingForYouView{
+		NeedSupervisor: toAPIWaitingRows(v.NeedSupervisor),
+		PrsReady:       toAPIWaitingRows(v.PRsReady),
+		WaitingHuman:   toAPIWaitingRows(v.WaitingHuman),
+		Counts:         make(map[string]int32, len(v.Counts)),
+		Total:          int32(v.Total),
+	}
+	for loop, n := range v.Counts {
+		out.Counts[loop] = int32(n)
+	}
+	return out
+}
+
+// toAPIWaitingRows maps a section slice, always returning a non-nil slice so
+// the JSON payload carries `[]` (matching the required schema) rather than
+// `null` for an empty section.
+func toAPIWaitingRows(rows []WaitingRow) []apiv1.WaitingRow {
+	out := make([]apiv1.WaitingRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, apiv1.WaitingRow{
+			Loop:           r.Loop,
+			Number:         int32(r.Number),
+			Title:          r.Title,
+			Prompt:         r.Prompt,
+			IssueURL:       r.IssueURL,
+			WaitState:      apiv1.WaitingRowWaitState(r.WaitState),
+			LatestRunStart: r.LatestRunStart,
+			HasLatestRun:   r.HasLatestRun,
+			PlanPRNumber:   int32(r.PlanPRNumber),
+			PlanPRURL:      r.PlanPRURL,
+			PlanPRState:    apiv1.WaitingRowPlanPRState(r.PlanPRState),
+			CodePRNumber:   int32(r.CodePRNumber),
+			CodePRURL:      r.CodePRURL,
+			CodePRState:    apiv1.WaitingRowCodePRState(r.CodePRState),
+		})
+	}
+	return out
 }
 
 func toAPIRunResult(r *agent.Result) *apiv1.RunResult {
