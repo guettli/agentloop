@@ -44,12 +44,14 @@ type fakeForge struct {
 	commentErr error
 	mergeErr   error
 	closeErr   error
+	closePRErr error
 	reopenErr  error
 
 	setLabels [][]string
 	comments  []string
 	merges    []mergePRCall
 	closes    []int
+	closePRs  []int
 	reopens   []int
 	gotToken  string
 }
@@ -96,6 +98,14 @@ func (f *fakeForge) CloseIssue(_ context.Context, number int) error {
 		return f.closeErr
 	}
 	f.closes = append(f.closes, number)
+	return nil
+}
+
+func (f *fakeForge) ClosePR(_ context.Context, number int) error {
+	if f.closePRErr != nil {
+		return f.closePRErr
+	}
+	f.closePRs = append(f.closePRs, number)
 	return nil
 }
 
@@ -285,6 +295,20 @@ func seedCodePR(t *testing.T, s *Server, loopName string, issueNum, prNumber int
 		t.Fatal(err)
 	}
 	if err := meta.New(metaDir).Set("code-pr-number", strconv.Itoa(prNumber)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedPlanPR writes the plan-pr-number meta as if the loop discovered a plan
+// PR, so a handler that reads plan-pr-number sees it without a live loop tick.
+func seedPlanPR(t *testing.T, s *Server, loopName string, issueNum, prNumber int) {
+	t.Helper()
+	metaDir := filepath.Join(s.cfg.Data.DataDir, loopName, "issues",
+		strconv.Itoa(issueNum)+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("plan-pr-number", strconv.Itoa(prNumber)); err != nil {
 		t.Fatal(err)
 	}
 }

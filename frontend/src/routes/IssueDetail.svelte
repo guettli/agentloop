@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, ApiError, type IssueDetail, type LoopView } from "../lib/api/client";
   import { on, onSSEStatus, type FeedbackReceived, type SSEStatus } from "../lib/sse";
-  import { links } from "../lib/router";
+  import { links, navigate } from "../lib/router";
   import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
   import { extractQuestions, normaliseQuestion } from "../lib/questions";
@@ -297,6 +297,25 @@
     flash("Issue reopened");
     await load();
   });
+  // Close the issue and any open plan/code PR on the forge (issue #1050). The
+  // backend closes the PRs best-effort and writes the closed state through to
+  // the mirror, so the post-action reload swaps the Actions card for Reopen.
+  // Guarded by a confirm() because it discards the PR without merging.
+  const doCloseAction = guarded(async () => {
+    await api.close(loop, number);
+    flash("Issue closed");
+    await load();
+  });
+  function doClose() {
+    if (!confirm("Close this issue and its pull request(s) on the forge?")) return;
+    doCloseAction();
+  }
+  // Start a fresh issue for this repo (issue #1050). Creating an issue in the
+  // UI happens through the repo chat, which can open one on request, so the
+  // green "New" button just navigates there.
+  function doNew() {
+    navigate(links.repoChat(loop));
+  }
   const doEnableAutomerge = guarded(async () => {
     await api.markAutomerge(loop, number);
     flash("Auto-merge enabled — agentloop will merge when CI is green");
@@ -408,10 +427,23 @@
       #{iv.number} {iv.title || iv.prompt || "no title"}
       {#if iv.title && iv.prompt}<span class="muted" style="font-weight:normal">({iv.prompt})</span>{/if}
     </h2>
-    <div class="row" style="gap:0.5rem;flex-shrink:0">
+    <div class="row" style="gap:0.5rem;flex-shrink:0;align-items:center">
       {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
       {#if isUrgent}<span class="badge amber">Urgent</span>{/if}
       {#if running}<span class="badge accent">agent running</span>{/if}
+      {#if !closed}
+        <button
+          class="danger"
+          onclick={doClose}
+          disabled={busy || running}
+          title="Close this issue and any open plan/code PR on the forge"
+        >
+          Close
+        </button>
+      {/if}
+      <button class="success" onclick={doNew} disabled={busy} title="Create a new issue via repo chat">
+        New
+      </button>
     </div>
   </div>
 

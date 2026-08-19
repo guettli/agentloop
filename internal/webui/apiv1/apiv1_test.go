@@ -91,6 +91,8 @@ func (stubServer) AbandonIssue(http.ResponseWriter, *http.Request, string, int32
 }
 func (stubServer) ReopenIssue(http.ResponseWriter, *http.Request, string, int32) {
 }
+func (stubServer) CloseIssue(http.ResponseWriter, *http.Request, string, int32) {
+}
 func (stubServer) MergeIssuePR(http.ResponseWriter, *http.Request, string, int32) {
 }
 func (stubServer) GetIssueChat(http.ResponseWriter, *http.Request, string, int32, apiv1.GetIssueChatParams) {
