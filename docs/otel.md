@@ -193,6 +193,41 @@ dagger -m .dagger call check --source=.
 OTLP/JSON (`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is accepted too; pick
 whichever your exporter prefers.
 
+### AgentLoop's own CI
+
+`.github/workflows/ci.yml` is exactly this case, with two differences worth
+knowing (issue #1062).
+
+**It exports to the in-cluster collector, not to the gateway.** The gateway
+lives on `tc` and is reachable only over the WireGuard tunnel, while the CI
+runners are Pods in the same cluster as the daemon — so they post to
+`http://otel-collector.agentloop.svc.cluster.local:4318` and let the
+collector queue to disk, hold the tenant JWT and forward over the tunnel. A
+tunnel blip mid-run therefore costs nothing, and no OTLP credential has to
+exist as a GitHub secret.
+
+**Every run is stamped with `ci.*` resource attributes**, so a run's duration
+can be tied to the commit that produced it:
+
+| Attribute | Value |
+| --- | --- |
+| `ci.repo` | `guettli/agentloop` |
+| `ci.commit` | the **head** commit — on `pull_request`, `github.sha` is the ephemeral merge commit and is useless for attribution |
+| `ci.branch` | the source branch (`github.head_ref` on PRs, `github.ref_name` otherwise) |
+| `ci.event` | `push`, `pull_request`, `workflow_dispatch` |
+| `ci.run_id`, `ci.run_attempt`, `ci.actor` | the GitHub run identity |
+
+Dagger stamps its own `dagger.io/git.*` and `dagger.io/vcs.*` attributes on
+top of these; the `ci.*` set exists because it is stable across whatever
+Dagger decides to emit, and because it is what the per-commit comparison
+queries key on. PR runs are exported too — a regression is more useful seen
+before it reaches `main` than after — so an analysis that means "main only"
+must say `ci.branch = 'main'`.
+
+The workflow mints the trace id itself (`TRACEPARENT`), so the run's summary
+can deep-link to `/ci/<TRACE_ID>` before `dagger check` has produced a single
+span.
+
 ## The forge API budget dashboard
 
 The agentloop UI does not render arbitrary meters, but the daemon exposes

@@ -49,7 +49,7 @@ echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080" >> "$GITHUB_ENV"
 # later as an opaque `dagger check` hang.
 if ! timeout 10 bash -c 'until (exec 3<>/dev/tcp/localhost/8080) 2>/dev/null; do sleep 1; done'; then
     echo "::error::SSH tunnel to the Dagger engine is not accepting connections on localhost:8080."
-    echo "::error::Check dagger-engine on the remote host (gitops: ansible/p16/systemd/system/dagger-engine.service)."
+    echo "::error::Check dagger-engine on the remote host (gitops: ansible/tc/systemd/system/dagger-engine.service)."
     exit 1
 fi
 
@@ -59,4 +59,4 @@ echo "Dagger tunnel up: _EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080"
 # engine look unreachable even though the tunnel is healthy, because what fails
 # is the protocol handshake, not the network. There is no fallback. Keep
 # DAGGER_VERSION in ci.yml in lock-step with the engine tag pinned in
-# gitops: ansible/p16/systemd/system/dagger-engine.service.
+# gitops: ansible/tc/systemd/system/dagger-engine.service.
