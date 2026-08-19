@@ -18,6 +18,12 @@
   let busy = $state(false);
   let comment = $state("");
   let commentBox = $state<HTMLTextAreaElement | null>(null);
+  // Close-with-reason modal (issue #1059): the red "Close" button opens a
+  // pop-up asking for a reason, which is posted as a forge comment before the
+  // issue is closed.
+  let showClose = $state(false);
+  let closeReason = $state("");
+  let closeError = $state("");
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -300,16 +306,29 @@
   // Close the issue and any open plan/code PR on the forge (issue #1050). The
   // backend closes the PRs best-effort and writes the closed state through to
   // the mirror, so the post-action reload swaps the Actions card for Reopen.
-  // Guarded by a confirm() because it discards the PR without merging.
-  const doCloseAction = guarded(async () => {
-    await api.close(loop, number);
+  // The "Close" button opens a modal that asks for a reason (issue #1059); the
+  // reason is posted as a forge comment before the issue is closed, so it stays
+  // attached even if the close call itself fails.
+  function doClose() {
+    closeReason = "";
+    closeError = "";
+    showClose = true;
+  }
+  const confirmClose = guarded(async () => {
+    const reason = closeReason.trim();
+    if (!reason) return;
+    closeError = "";
+    try {
+      await api.comment(loop, number, reason);
+      await api.close(loop, number);
+    } catch (e) {
+      closeError = e instanceof ApiError ? e.message : String(e);
+      return;
+    }
+    showClose = false;
     flash("Issue closed");
     await load();
   });
-  function doClose() {
-    if (!confirm("Close this issue and its pull request(s) on the forge?")) return;
-    doCloseAction();
-  }
   // Start a fresh issue for this repo (issue #1050). Creating an issue in the
   // UI happens through the repo chat, which can open one on request, so the
   // green "New" button just navigates there.
@@ -654,6 +673,36 @@
         <p class="muted">Showing {detail.runs.length} of {detail.totalRuns} runs.</p>
       {/if}
     {/if}
+  </div>
+{/if}
+
+{#if showClose}
+  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Close issue">
+    <div class="modal">
+      <h3 style="margin-top:0">Close issue #{number}?</h3>
+      <p class="muted">
+        This closes the issue and any open plan/code PR on the forge without
+        merging. Your reason is posted as a public comment on the issue.
+      </p>
+      <textarea
+        aria-label="Close reason"
+        bind:value={closeReason}
+        placeholder="Why are you closing this issue?"
+        disabled={busy}
+      ></textarea>
+      {#if closeError}<p class="error">{closeError}</p>{/if}
+      <div class="actions">
+        <button type="button" onclick={() => (showClose = false)} disabled={busy}>Cancel</button>
+        <button
+          type="button"
+          class="danger"
+          onclick={confirmClose}
+          disabled={busy || !closeReason.trim()}
+        >
+          Close issue
+        </button>
+      </div>
+    </div>
   </div>
 {/if}
 
