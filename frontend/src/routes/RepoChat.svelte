@@ -1,7 +1,7 @@
 <script lang="ts">
   // Repo-scoped chat (issue #1023): a private conversation attached to the
-  // repository rather than to a forge issue. Starting one never creates an
-  // issue on the forge.
+  // repository rather than to a forge issue. A chat isn't tied to a forge
+  // issue, but the agent can create one on request.
   //
   // With no chatId the page shows a "new chat" composer plus the list of
   // existing repo chats to resume. With a chatId it shows that thread and a
@@ -150,8 +150,8 @@
     <a class="back" href={links.repo(repo)}>← Back to {repo}</a>
     <h2>Repo chat</h2>
     <p class="muted">
-      A private conversation about <code>{repo}</code>. Starting a chat here
-      never creates an issue on the forge.
+      A private conversation about <code>{repo}</code>. It isn't tied to a
+      forge issue, but you can ask the agent to create one.
     </p>
   </header>
 
