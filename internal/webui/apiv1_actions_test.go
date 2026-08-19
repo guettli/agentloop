@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -636,6 +637,109 @@ func TestClosedIssueRejectsMutatingActions(t *testing.T) {
 				t.Errorf("MergePR called %d times on a closed issue, want 0", len(ff.merges))
 			}
 		})
+	}
+}
+
+// TestCloseIssueHappyPath pins the red "Close" button flow (issue #1050): with
+// a plan and code PR discovered on disk, a POST to .../close closes both PRs
+// and the issue, then writes the "closed" state through to the mirror so the
+// SPA's reload swaps the Actions card for Reopen.
+func TestCloseIssueHappyPath(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	seedPlanPR(t, s, "demo", 7, 41)
+	installIssueStateMirror(s)
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/close", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.closes) != 1 || ff.closes[0] != 7 {
+		t.Errorf("CloseIssue calls = %v, want [7]", ff.closes)
+	}
+	closed := append([]int(nil), ff.closePRs...)
+	sort.Ints(closed)
+	if len(closed) != 2 || closed[0] != 41 || closed[1] != 42 {
+		t.Errorf("ClosePR calls = %v, want plan #41 and code #42", ff.closePRs)
+	}
+	if got, want := issueStateFor(s), "closed"; got != want {
+		t.Errorf("mirror issue state = %q, want %q", got, want)
+	}
+}
+
+// TestCloseIssueNoPRs — no on-disk meta at all: the issue still closes and the
+// mirror is written, with no PRs to close.
+func TestCloseIssueNoPRs(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	installIssueStateMirror(s)
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/close", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.closes) != 1 || ff.closes[0] != 7 {
+		t.Errorf("CloseIssue calls = %v, want [7]", ff.closes)
+	}
+	if len(ff.closePRs) != 0 {
+		t.Errorf("ClosePR calls = %v, want none", ff.closePRs)
+	}
+	if got, want := issueStateFor(s), "closed"; got != want {
+		t.Errorf("mirror issue state = %q, want %q", got, want)
+	}
+}
+
+// TestCloseIssueClosePRErrorStillCloses — a PR that cannot be closed is logged
+// but does not fail the request: the issue still closes with 204 and the
+// mirror flips to closed.
+func TestCloseIssueClosePRErrorStillCloses(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	seedCodePR(t, s, "demo", 7, 42)
+	installIssueStateMirror(s)
+	ff.closePRErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/close", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.closes) != 1 || ff.closes[0] != 7 {
+		t.Errorf("CloseIssue calls = %v, want [7]", ff.closes)
+	}
+	if got, want := issueStateFor(s), "closed"; got != want {
+		t.Errorf("mirror issue state = %q, want %q", got, want)
+	}
+}
+
+// TestCloseIssueForgeError — the forge rejects the issue close, which surfaces
+// as 502 with no write-through to the mirror.
+func TestCloseIssueForgeError(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	installIssueStateMirror(s)
+	ff.closeErr = context.DeadlineExceeded
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/close", "")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502 — body=%s", w.Code, w.Body.String())
+	}
+	if got := issueStateFor(s); got != "" {
+		t.Errorf("mirror issue state = %q, want unset on failure", got)
+	}
+}
+
+// TestCloseIssueNoForgeConnected — same trust boundary as every other action.
+func TestCloseIssueNoForgeConnected(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues/7/close", "")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "forge-not-connected" {
+		t.Errorf("code = %v, want forge-not-connected", e.Code)
 	}
 }
 

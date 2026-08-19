@@ -847,6 +847,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Close an issue and any open plan/code PR on the forge.
+         * @description Closes the issue on the forge and, if the loop has discovered a plan
+         *     and/or code PR for it, closes those pull requests too. Closing the
+         *     PRs is best-effort — a PR that is already closed or cannot be closed
+         *     does not fail the request, so the issue still closes. Used by the
+         *     red "Close" button on the Web UI issue view. When the issue is
+         *     already closed the endpoint no-ops with 204.
+         */
+        post: operations["closeIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/merge-pr": {
         parameters: {
             query?: never;
@@ -4437,6 +4462,33 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Issue reopened (no-op if already open). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
+        };
+    };
+    closeIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Issue closed (no-op if already closed). */
             204: {
                 headers: {
                     [name: string]: unknown;

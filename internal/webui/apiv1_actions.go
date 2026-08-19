@@ -39,6 +39,7 @@ type ForgeActor interface {
 	CreateComment(ctx context.Context, number int, body string) error
 	MergePR(ctx context.Context, number int, method string) error
 	CloseIssue(ctx context.Context, number int) error
+	ClosePR(ctx context.Context, number int) error
 	ReopenIssue(ctx context.Context, number int) error
 }
 
@@ -383,6 +384,44 @@ func (h *apiHandler) ReopenIssue(w http.ResponseWriter, r *http.Request, loopNam
 		return
 	}
 	h.applyMirrorIssueState(loopName, int(number), "open")
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// CloseIssue closes an issue on the forge and, if the loop has discovered a
+// plan and/or code PR for it, closes those pull requests too — driven by the
+// red "Close" button on the Web UI issue view. The PR numbers come from the
+// per-issue view (populated by the loop when it opens/discovers a PR). Closing
+// the PRs is best-effort: a PR that is already closed or that the forge rejects
+// is logged but does not fail the request, so the issue still closes. On a
+// successful close the "closed" state is written through to the mirror so the
+// SPA's post-action reload swaps the Actions card for the Reopen button without
+// waiting a loop tick — symmetric with the merge path (issue #960 / #1021).
+func (h *apiHandler) CloseIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	// Best-effort: close any plan/code PR the loop has recorded before closing
+	// the issue itself. A missing view (fresh pod, `agentloop serve`) just means
+	// no PRs to close — the issue close below is unaffected.
+	if view, err := h.s.cfg.Data.Issue(loopName, int(number), h.s.now()); err == nil {
+		for _, pr := range []int{view.PlanPRNumber, view.CodePRNumber} {
+			if pr <= 0 {
+				continue
+			}
+			if err := fc.client.ClosePR(r.Context(), pr); err != nil {
+				slog.WarnContext(r.Context(), "close issue: closing PR failed",
+					"component", "webui", "loop", loopName, "issue", int(number), "pr", pr, "err", err)
+			}
+		}
+	}
+	if err := fc.client.CloseIssue(r.Context(), int(number)); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "close issue on forge: "+err.Error())
+		return
+	}
+	h.applyMirrorIssueState(loopName, int(number), "closed")
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)

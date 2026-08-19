@@ -1468,6 +1468,36 @@ paths:
         "409":
           $ref: "#/components/responses/ForgeNotConnected"
 
+  /api/v1/loops/{loop}/issues/{number}/close:
+    post:
+      operationId: closeIssue
+      tags: [actions]
+      summary: Close an issue and any open plan/code PR on the forge.
+      description: |
+        Closes the issue on the forge and, if the loop has discovered a plan
+        and/or code PR for it, closes those pull requests too. Closing the
+        PRs is best-effort — a PR that is already closed or cannot be closed
+        does not fail the request, so the issue still closes. Used by the
+        red "Close" button on the Web UI issue view. When the issue is
+        already closed the endpoint no-ops with 204.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: Issue closed (no-op if already closed).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+
   /api/v1/loops/{loop}/issues/{number}/merge-pr:
     post:
       operationId: mergeIssuePR
