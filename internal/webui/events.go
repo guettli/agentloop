@@ -335,10 +335,15 @@ func (p *Poller) tickDashboard(now time.Time) {
 	if err != nil {
 		return
 	}
+	waiting, err := p.Data.WaitingForYou(now)
+	if err != nil {
+		return
+	}
 	dv := apiv1.DashboardView{
-		PerLoop:      make(map[string]apiv1.SummaryView, len(perLoop)),
-		Total:        toAPISummaryView(total, now),
-		RecentIssues: make([]apiv1.RecentIssueRow, 0, len(recent)),
+		PerLoop:       make(map[string]apiv1.SummaryView, len(perLoop)),
+		Total:         toAPISummaryView(total, now),
+		RecentIssues:  make([]apiv1.RecentIssueRow, 0, len(recent)),
+		WaitingForYou: toAPIWaitingForYouView(waiting),
 	}
 	for name, sv := range perLoop {
 		dv.PerLoop[name] = toAPISummaryView(sv, now)

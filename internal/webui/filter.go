@@ -28,6 +28,14 @@ const (
 	// its session — the next move is a human one (review, merge, close, or
 	// flipping a label to advance the loop).
 	WaitStateHuman WaitState = "human"
+	// WaitStateSupervisor: the issue carries the NeedSupervisor escalation
+	// label (config.SupervisorLabel). agentloop excludes it globally until a
+	// human removes the label, so the next move is unambiguously a human's —
+	// the "Waiting for you" view (issue #1037) surfaces these at the very top.
+	// The label takes precedence over the underlying loop/* breadcrumb and the
+	// last run's outcome (which would otherwise bucket the row as failed or
+	// agent), so a supervisor issue never double-counts in another section.
+	WaitStateSupervisor WaitState = "supervisor"
 	// WaitStateAgent: no run yet, or the latest run failed and agentloop is
 	// expected to retry/dispatch the next run.
 	WaitStateAgent WaitState = "agent"
@@ -54,14 +62,15 @@ const (
 // allWaitStates is the canonical set the API handler validates against. Kept
 // in sync with the constants above; ordering doesn't matter, only membership.
 var allWaitStates = map[WaitState]bool{
-	WaitStateRunning: true,
-	WaitStateStale:   true,
-	WaitStateCI:      true,
-	WaitStateHuman:   true,
-	WaitStateAgent:   true,
-	WaitStateFailed:  true,
-	WaitStateClosed:  true,
-	WaitStateNoLabel: true,
+	WaitStateRunning:    true,
+	WaitStateStale:      true,
+	WaitStateCI:         true,
+	WaitStateHuman:      true,
+	WaitStateSupervisor: true,
+	WaitStateAgent:      true,
+	WaitStateFailed:     true,
+	WaitStateClosed:     true,
+	WaitStateNoLabel:    true,
 }
 
 // ParseWaitState returns the WaitState for the given query-param value, or
@@ -115,6 +124,19 @@ func ClassifyWait(iv IssueView, ciGateLabel string, agentLabels map[string]bool)
 	}
 	if iv.HasLock && !iv.LockLive {
 		return WaitStateStale
+	}
+	// NeedSupervisor escalation: agentloop excludes the issue globally until a
+	// human removes the label, so the next move is a human's regardless of the
+	// underlying loop/* breadcrumb or the last run's outcome (issue #1037).
+	// Runs before the agent-owned-label loop so a supervisor issue that still
+	// carries e.g. loop/code as a breadcrumb does not read as WaitStateAgent,
+	// and before the run-outcome branches so it does not read as WaitStateFailed.
+	// Skipped when the mirror is not wired (iv.Labels == nil), matching the
+	// convention the branches below use.
+	for _, l := range iv.Labels {
+		if l == config.SupervisorLabel {
+			return WaitStateSupervisor
+		}
 	}
 	// Agent-owned label (InputLabel or InProcessLabel) on the issue means the
 	// loop owes the next move — override any stale successful Result that

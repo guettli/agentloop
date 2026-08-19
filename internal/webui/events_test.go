@@ -349,6 +349,13 @@ func TestPollerDashboardCarriesRecentIssues(t *testing.T) {
 				t.Errorf("RecentIssues[0] = %+v, want #99 in loop demo",
 					dv.RecentIssues[0])
 			}
+			// The "Waiting for you" payload (issue #1037) rides on the same
+			// event; its sections and counts must serialize as arrays/object
+			// (never null) so the SPA can index them without a nil guard.
+			if dv.WaitingForYou.NeedSupervisor == nil || dv.WaitingForYou.PrsReady == nil ||
+				dv.WaitingForYou.WaitingHuman == nil || dv.WaitingForYou.Counts == nil {
+				t.Errorf("waitingForYou has a null section/counts: %+v", dv.WaitingForYou)
+			}
 			return
 		case <-deadline:
 			t.Fatal("did not receive a dashboard event with recentIssues after seeding a fresh run")
