@@ -176,6 +176,10 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
+	// Mount the optional instance/repo/issue Secrets so operator-managed
+	// secrets reach the worker (and the agent) as env vars without any secret
+	// value passing through the config DB or the leader. See secrets.go.
+	podSpec = injectSecretEnvFrom(podSpec, d.LoopName, issue.Number)
 	// Prefer the per-prompt budget (StartSpec.TimeoutSecs) when set so the
 	// Job's activeDeadlineSeconds matches what the prompt asked for; fall back
 	// to the loop-wide acpx-config default otherwise.
