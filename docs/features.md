@@ -34,6 +34,10 @@ form and the underlying DB rows use:
   [Supervisor notifications](#supervisor-notifications) below.
 - **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
   `OPENAI_BASE_URL` on the worker.
+- **Injected secrets** — hand the agent secrets as env vars at three
+  levels (instance / repo / issue) via optional, convention-named
+  Kubernetes Secrets; no value is stored in the config DB. See
+  [Injecting secrets into workers](../KUBERNETES.md#injecting-secrets-into-workers).
 
 ## Supervisor notifications
 

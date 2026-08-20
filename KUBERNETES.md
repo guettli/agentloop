@@ -992,6 +992,56 @@ Claude Max login (e.g. one repo on each), but it is not required by the
 OpenRouter path on its own — the agent CLI reads the API key from env on
 every run and never writes credential state to disk.
 
+## Injecting secrets into workers
+
+A worker (and therefore the agent running inside it) inherits its Pod's
+environment, so any env var on the worker Pod is available to the agent. On
+top of the template-level `env`/`envFrom` described above, the dispatcher
+mounts up to three **optional** Secrets on every worker container by naming
+convention, giving you secret injection at three levels:
+
+| Level        | Secret name                                    | Scope                                  |
+| ------------ | ---------------------------------------------- | -------------------------------------- |
+| Instance     | `agentloop-worker-secrets`                     | every worker in the namespace          |
+| Per repo     | `agentloop-repo-<loop>-secrets`                | every issue of one loop (repo)         |
+| Per issue    | `agentloop-repo-<loop>-issue-<number>-secrets` | one issue                              |
+
+`<loop>` is the loop name (`loop/REPO-NAME` → `REPO-NAME`) lowercased to a
+valid Secret name (any character outside `[a-z0-9-]` becomes `-`). Each
+Secret's data keys become environment variables on the worker verbatim.
+
+**No secret value is ever stored by AgentLoop** — not in the config DB, not
+in the leader process. You create and own the Secrets out-of-band
+(`kubectl`/GitOps); the dispatcher only *references* them by name. Every ref
+is `optional`, so a Secret that does not exist is a plain no-op — you only
+create the levels you need.
+
+```sh
+# Instance-wide: available to every worker.
+kubectl -n agentloop create secret generic agentloop-worker-secrets \
+  --from-literal=MY_SHARED_TOKEN=...
+
+# Per repo: only workers of loop "acme".
+kubectl -n agentloop create secret generic agentloop-repo-acme-secrets \
+  --from-literal=ACME_DEPLOY_KEY=...
+
+# Per issue: only the worker for issue 42 of loop "acme".
+kubectl -n agentloop create secret generic agentloop-repo-acme-issue-42-secrets \
+  --from-literal=ONE_OFF_TOKEN=...
+```
+
+**Precedence:** the refs are mounted instance → repo → issue, and Kubernetes
+lets a later `envFrom` override an earlier one on a duplicate key, so the
+most specific level wins — a var set in the per-issue Secret beats the same
+var in the per-repo Secret, which beats the instance-wide one. Any explicit
+`env` entry (including the template's own `env`) still overrides all three.
+
+This reuses the same verbatim-passthrough machinery as the OpenRouter and
+forge-token examples above (`internal/k8s/dispatcher.go`,
+`internal/k8s/secrets.go`); the instance level in particular overlaps with
+adding an `envFrom` to the worker template — the convention just lets you add
+repo- and issue-scoped Secrets without editing the template.
+
 ## Operational notes
 
 - **Replicas.** `daemon` must stay at one replica (no leader election).
