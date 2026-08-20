@@ -235,9 +235,10 @@ func TestReadRunStatsBackCompatOldSidecar(t *testing.T) {
 }
 
 // TestWriteWorkerDiagnosticsPersistsLogAndEvents verifies the helper writes
-// both sidecars into the run directory, appends a "[truncated]" marker when
-// the dispatcher reported a truncated log, and swallows Dispatcher errors so
-// the run's outcome is never flipped by a diagnostics-collection failure.
+// both sidecars into the run directory, prepends an "[earlier output
+// truncated]" marker when the dispatcher reported a truncated (tail-captured)
+// log, and swallows Dispatcher errors so the run's outcome is never flipped by
+// a diagnostics-collection failure.
 func TestWriteWorkerDiagnosticsPersistsLogAndEvents(t *testing.T) {
 	dir := t.TempDir()
 	d := stubDispatcher{diag: agent.WorkerDiagnostics{
@@ -257,11 +258,13 @@ func TestWriteWorkerDiagnosticsPersistsLogAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read worker-pod.log: %v", err)
 	}
-	if !strings.HasPrefix(string(logBody), "hello\nworld\n") {
+	if !strings.Contains(string(logBody), "hello\nworld\n") {
 		t.Errorf("worker-pod.log missing the captured log tail: %s", logBody)
 	}
-	if !strings.Contains(string(logBody), "[truncated]") {
-		t.Errorf("worker-pod.log should carry a truncation marker: %s", logBody)
+	// The marker is prepended: the tail is kept, so whatever was dropped is at
+	// the start of the log.
+	if !strings.HasPrefix(string(logBody), "[earlier output truncated]") {
+		t.Errorf("worker-pod.log should start with a truncation marker: %s", logBody)
 	}
 
 	eventsBody, err := os.ReadFile(filepath.Join(dir, WorkerPodEventsFile))
