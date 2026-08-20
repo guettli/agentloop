@@ -7193,7 +7193,7 @@ func TestRunUnschedulableCommentsOncePerWait(t *testing.T) {
 	r := newRunner(t, f, "")
 	r.Dispatcher = &infraTestDispatcher{sf: capacityFailure(), infra: true}
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		f.issues[1].Labels = toLabels([]string{"loop/plan-in-process"})
 		stageInfraFailure(t, r, 1)
 		if err := r.Run(context.Background()); err != nil {

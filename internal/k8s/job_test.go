@@ -1631,7 +1631,7 @@ func TestLiveSkipsPodLookupOnceScheduled(t *testing.T) {
 	defer ts.Close()
 
 	d := liveTestDispatcher(t, ts.URL, now)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if !d.Live(lock.Info{Match: "worker-job"}) {
 			t.Fatalf("Live = false on call %d for a scheduled Pod, want true", i+1)
 		}
