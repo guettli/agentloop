@@ -1,0 +1,69 @@
+// runstore.proto is the worker↔leader gRPC contract for issue #1089.
+//
+// The worker (acpx Pod) dials the leader (scheduler). The leader keeps its
+// existing PVC for durability — gRPC only transports the bytes; the leader
+// writes them to its PVC, keyed by RunRef. There is no object store.
+//
+// This file is the design contract for the transport landing in a later phase;
+// the code generated from it (server on the leader, client on the worker) is
+// added when the grpc RunStore backend is implemented. The filesystem backend
+// (runstore.FS) needs none of this.
+syntax = "proto3";
+
+package agentloop.runstore.v1;
+
+option go_package = "github.com/guettli/agentloop/internal/runstore/runstorepb";
+
+// RunRef identifies a run. Its keyspace mirrors the leader's run directory,
+// <loop>/issues/<issue>/run-<run_ts>. ReportResult is idempotent, keyed by
+// RunRef, so an at-least-once redelivery (e.g. after a leader rolling redeploy)
+// is a no-op rather than a double-append.
+message RunRef {
+  string loop = 1;
+  int64 issue = 2;
+  string run_ts = 3;
+}
+
+// Inputs the leader stages for the worker at run start.
+message Inputs {
+  bytes prompt = 1;             // prompt.md
+  bytes acpx_config = 2;        // acpx-config
+  // session_snapshot is streamed as SnapshotChunk in GetInputs' response
+  // stream; kept out of this message so large snapshots are not buffered whole.
+}
+
+message SnapshotChunk {
+  bytes data = 1;
+}
+
+message LogChunk {
+  RunRef ref = 1;
+  bytes data = 2; // appended to the run's stderr/log stream, live
+}
+
+message Ack {}
+
+// ResultChunk streams output.json followed by the updated session snapshot.
+message ResultChunk {
+  RunRef ref = 1;
+  oneof payload {
+    bytes output = 2;   // output.json bytes (may span multiple chunks)
+    bytes snapshot = 3; // tar-gzipped $HOME/.acpx/sessions (may span chunks)
+  }
+}
+
+message CommitAck {
+  bool committed = 1; // false when the RunRef was already committed (idempotent)
+}
+
+// RunStore is the leader-hosted service the worker calls.
+service RunStore {
+  // GetInputs streams prompt.md, acpx-config and the session snapshot to the
+  // worker at run start.
+  rpc GetInputs(RunRef) returns (stream SnapshotChunk);
+  // StreamLogs carries the worker's live stderr/logs to the leader.
+  rpc StreamLogs(stream LogChunk) returns (Ack);
+  // ReportResult commits output.json + the updated session snapshot. Idempotent
+  // by RunRef.
+  rpc ReportResult(stream ResultChunk) returns (CommitAck);
+}
