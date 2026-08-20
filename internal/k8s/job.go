@@ -184,6 +184,10 @@ type PodCondition struct {
 	Status  string `json:"status"`
 	Reason  string `json:"reason,omitempty"`
 	Message string `json:"message,omitempty"`
+	// LastTransitionTime is when the condition last flipped, RFC3339. Live
+	// uses it to tell "the scheduler has not got to this Pod yet" from "this
+	// Pod has been unplaceable for minutes" (issue #1086).
+	LastTransitionTime string `json:"lastTransitionTime,omitempty"`
 }
 
 // ContainerStatus is the (small) subset of v1.ContainerStatus we read: the

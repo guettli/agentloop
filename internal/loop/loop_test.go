@@ -7079,3 +7079,156 @@ func TestRunnerWorkerHelperFallback(t *testing.T) {
 		t.Errorf("WorkerHelperCmd should take precedence, got %q", got)
 	}
 }
+
+// capacityFailure is the StartFailure the k8s dispatcher reports for a Pod the
+// scheduler could not place — the shape every capacity test drives.
+func capacityFailure() agent.StartFailure {
+	return agent.StartFailure{
+		Reason:  reasonUnschedulable,
+		Message: "0/1 nodes are available: 1 Insufficient memory.",
+	}
+}
+
+// TestRunUnschedulableWaitsForCapacity: an unschedulable worker Pod means the
+// cluster is full, not that the issue is broken. It must go back to InputLabel
+// behind a backoff WITHOUT consuming the infra-retry budget, so a busy cluster
+// can never walk an otherwise-healthy issue into NeedSupervisor (issue #1086).
+func TestRunUnschedulableWaitsForCapacity(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{sf: capacityFailure(), infra: true}
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("capacity backpressure must never escalate, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("capacity wait must move the issue back to InputLabel, labels = %v", got)
+	}
+	// The infra budget belongs to broken infrastructure. A full cluster must
+	// not spend it — otherwise five busy ticks quarantine the issue.
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); ok {
+		t.Errorf("infra-retries counter = %q, want unset on a capacity wait", v)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter = %q, want unset on a capacity wait", v)
+	}
+	if v, ok, _ := r.store(1).Get(infraNextAttemptKey); !ok || v == "" {
+		t.Fatalf("next-attempt timestamp = (%q, %v), want a backoff timestamp", v, ok)
+	}
+	if r.stats.capacityWaited != 1 {
+		t.Errorf("capacityWaited = %d, want 1", r.stats.capacityWaited)
+	}
+	if r.stats.infraRetried != 0 || r.stats.infraEscalated != 0 {
+		t.Errorf("infraRetried/infraEscalated = %d/%d, want 0/0 (capacity is its own lane)",
+			r.stats.infraRetried, r.stats.infraEscalated)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("comments = %d, want 1", len(f.comments[1]))
+	}
+	for _, want := range []string{"Unschedulable", "Insufficient memory", "capacity backpressure"} {
+		if !strings.Contains(f.comments[1][0], want) {
+			t.Errorf("comment missing %q in %q", want, f.comments[1][0])
+		}
+	}
+	// The sidecar must say "capacity" so the per-run UI and retro tooling can
+	// tell a queued run from a broken one.
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir(1): ok=%v err=%v", ok, err)
+	}
+	body, err := os.ReadFile(filepath.Join(runDir, StartFailureFile))
+	if err != nil {
+		t.Fatalf("read start-failure.json: %v", err)
+	}
+	if !strings.Contains(string(body), `"kind":"capacity"`) {
+		t.Errorf("start-failure.json kind is not capacity: %s", body)
+	}
+}
+
+// TestRunUnschedulableNeverEscalatesWithBudgetSpent: even with the infra-retry
+// budget already exhausted by earlier, genuine infra failures, a capacity wait
+// still re-queues rather than escalating — the budget is not consulted at all.
+func TestRunUnschedulableNeverEscalatesWithBudgetSpent(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{sf: capacityFailure(), infra: true}
+	stageInfraFailure(t, r, 1)
+	if err := r.store(1).Set(infraRetriesKey, "99"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("capacity wait escalated with the infra budget spent, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") {
+		t.Fatalf("issue not re-queued to InputLabel, labels = %v", got)
+	}
+	if v, _, _ := r.store(1).Get(infraRetriesKey); v != "99" {
+		t.Errorf("infra-retries = %q, want it left at 99 (untouched)", v)
+	}
+	if r.stats.infraEscalated != 0 {
+		t.Errorf("infraEscalated = %d, want 0", r.stats.infraEscalated)
+	}
+}
+
+// TestRunUnschedulableCommentsOncePerWait: waiting for a slot spans many ticks,
+// so the "cluster is full" note is posted once and then suppressed — otherwise
+// a busy afternoon buries the issue in identical comments.
+func TestRunUnschedulableCommentsOncePerWait(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{sf: capacityFailure(), infra: true}
+
+	for i := range 2 {
+		f.issues[1].Labels = toLabels([]string{"loop/plan-in-process"})
+		stageInfraFailure(t, r, 1)
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run %d: %v", i+1, err)
+		}
+	}
+
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("comments after two capacity waits = %d, want 1: %v", len(f.comments[1]), f.comments[1])
+	}
+	if r.stats.capacityWaited == 0 {
+		t.Errorf("capacityWaited = 0, want the wait counted on every tick even when the comment is suppressed")
+	}
+}
+
+// TestRunNonCapacityInfraFailureStillUsesInfraBudget: the capacity lane must
+// not swallow real infra failures — an ImagePullBackOff still bumps the
+// infra-retry counter and still escalates once the budget runs out.
+func TestRunNonCapacityInfraFailureStillUsesInfraBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "ImagePullBackOff", Message: "Back-off pulling image"},
+		infra: true,
+	}
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, ok, _ := r.store(1).Get(infraRetriesKey); !ok || v != "1" {
+		t.Fatalf("infra-retries = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if r.stats.capacityWaited != 0 {
+		t.Errorf("capacityWaited = %d, want 0 for a non-capacity infra failure", r.stats.capacityWaited)
+	}
+}
