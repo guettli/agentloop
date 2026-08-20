@@ -245,17 +245,30 @@ func (c *Client) ListPodsForJob(ctx context.Context, namespace, jobName string) 
 	return out.Items, nil
 }
 
-// GetPodLog fetches the container log for pod/container in namespace. When
-// container is empty the API server picks the pod's only container (and 400s
-// if there are several); the dispatcher always passes the worker container's
-// name to keep this deterministic. tailBytes, when > 0, becomes limitBytes on
-// the query so we do not stream unbounded output — useful for a bad loop that
-// spammed multiple megabytes before dying.
+// GetPodLog fetches the tail of the container log for pod/container in
+// namespace. When container is empty the API server picks the pod's only
+// container (and 400s if there are several); the dispatcher always passes the
+// worker container's name to keep this deterministic.
+//
+// We deliberately capture the TAIL, not the head: a worker's failure is always
+// at the end of its log (the crash line, the "exec: not found", the panic). The
+// obvious knob, limitBytes, truncates from the HEAD — so on a devcontainer
+// worker the multi-thousand-line envbuilder build fills the byte budget and the
+// real error at the end is evicted (issue: the failure was invisible in the UI
+// even though a worker-pod.log was captured). tailLines anchors to the end
+// instead; tailBytes then bounds memory by keeping only the last N bytes of
+// whatever those lines contain.
+//
+//   - tailLines, when > 0, becomes tailLines on the query so the API server
+//     streams only the last N lines rather than the whole (possibly multi-MB)
+//     log.
+//   - tailBytes, when > 0, trims the returned body client-side to its last N
+//     bytes, guaranteeing the final lines survive regardless of line length.
 //
 // The endpoint returns text/plain, not JSON. Non-2xx responses are surfaced as
 // *APIError so callers can distinguish 400 ("container is waiting to start")
 // and 404 ("Pod / container gone") without reparsing the body.
-func (c *Client) GetPodLog(ctx context.Context, namespace, podName, container string, tailBytes int64) ([]byte, error) {
+func (c *Client) GetPodLog(ctx context.Context, namespace, podName, container string, tailLines, tailBytes int64) ([]byte, error) {
 	if namespace == "" {
 		namespace = c.Namespace
 	}
@@ -263,14 +276,28 @@ func (c *Client) GetPodLog(ctx context.Context, namespace, podName, container st
 	if container != "" {
 		q.Set("container", container)
 	}
-	if tailBytes > 0 {
-		q.Set("limitBytes", fmt.Sprintf("%d", tailBytes))
+	if tailLines > 0 {
+		q.Set("tailLines", fmt.Sprintf("%d", tailLines))
 	}
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/log", namespace, podName)
 	if len(q) > 0 {
 		path += "?" + q.Encode()
 	}
-	return c.getRaw(ctx, path)
+	body, err := c.getRaw(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return lastBytes(body, tailBytes), nil
+}
+
+// lastBytes returns the final max bytes of b (the whole slice when max <= 0 or
+// b is already within budget). Trimming keeps the tail because that is where a
+// crashing worker's error lives; the caller marks the result truncated.
+func lastBytes(b []byte, max int64) []byte {
+	if max <= 0 || int64(len(b)) <= max {
+		return b
+	}
+	return b[int64(len(b))-max:]
 }
 
 // Event is the (small) subset of v1.Event the loop reads to surface Pod/Job

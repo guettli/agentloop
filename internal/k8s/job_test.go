@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1443,4 +1444,98 @@ func TestOverlayWorkerCommandWithoutHomeAddsNoQueueVolume(t *testing.T) {
 	if _, ok := out["volumes"]; ok {
 		t.Errorf("unexpected volumes added: %v", out["volumes"])
 	}
+}
+
+func TestGetPodLogCapturesTailNotHead(t *testing.T) {
+	// A worker log whose failure is on the LAST line, preceded by a lot of
+	// build noise — the devcontainer shape that used to hide the real error.
+	var full strings.Builder
+	for i := range 5000 {
+		full.WriteString("Get:")
+		full.WriteString(itoa(i))
+		full.WriteString(" building noise line padding padding padding\n")
+	}
+	full.WriteString("exec: /usr/local/bin/agentloop: not found\n")
+
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		// Emulate the API server honouring tailLines: return only the last N.
+		lines := strings.SplitAfter(full.String(), "\n")
+		if tl := r.URL.Query().Get("tailLines"); tl != "" {
+			n := atoiSafe(tl)
+			if n > 0 && n < len(lines) {
+				lines = lines[len(lines)-n:]
+			}
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(strings.Join(lines, "")))
+	}))
+	defer ts.Close()
+	client := newTestClient(t, ts.URL)
+
+	const tailBytes = 4 * 1024
+	body, err := client.GetPodLog(context.Background(), "agentloop", "worker-pod", "worker", 4000, tailBytes)
+	if err != nil {
+		t.Fatalf("GetPodLog: %v", err)
+	}
+
+	// It must ask for the tail by lines, never the head by bytes.
+	if gotQuery.Get("tailLines") != "4000" {
+		t.Errorf("tailLines query = %q, want 4000", gotQuery.Get("tailLines"))
+	}
+	if gotQuery.Has("limitBytes") {
+		t.Errorf("limitBytes must not be set (it truncates the head): %q", gotQuery.Get("limitBytes"))
+	}
+	// The captured tail must contain the actual failure line...
+	if !strings.Contains(string(body), "exec: /usr/local/bin/agentloop: not found") {
+		t.Errorf("captured log dropped the failure line; got last 120 bytes: %q", lastString(string(body), 120))
+	}
+	// ...and be bounded to the byte budget.
+	if int64(len(body)) > tailBytes {
+		t.Errorf("captured %d bytes, want <= %d", len(body), tailBytes)
+	}
+}
+
+func TestLastBytesKeepsTail(t *testing.T) {
+	in := []byte("0123456789")
+	if got := lastBytes(in, 4); string(got) != "6789" {
+		t.Errorf("lastBytes(_, 4) = %q, want 6789", got)
+	}
+	if got := lastBytes(in, 0); string(got) != "0123456789" {
+		t.Errorf("lastBytes(_, 0) should be unbounded, got %q", got)
+	}
+	if got := lastBytes(in, 100); string(got) != "0123456789" {
+		t.Errorf("lastBytes(_, 100) over-length should return all, got %q", got)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
+}
+
+func atoiSafe(s string) int {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+func lastString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
 }

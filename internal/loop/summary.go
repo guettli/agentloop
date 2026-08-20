@@ -179,7 +179,9 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 	if len(diag.PodLog) > 0 {
 		body := diag.PodLog
 		if diag.PodLogTruncated {
-			body = append(body, []byte("\n\n[truncated]\n")...)
+			// The capture keeps the tail (where the failure is), so anything
+			// dropped is at the start — mark it there, not at the end.
+			body = append([]byte("[earlier output truncated]\n\n"), body...)
 		}
 		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), body, 0o644)
 	}

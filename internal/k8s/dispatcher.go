@@ -478,6 +478,13 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 // applies to stderr.
 const workerPodLogTailBytes = 64 * 1024
 
+// workerPodLogTailLines bounds how many trailing lines we ask the API server
+// for, so we never stream a multi-MB devcontainer build log in full. It is set
+// well above any expected failure epilogue: the crash line is the last line, so
+// this only needs to comfortably exceed the noise between "build done" and the
+// exec, then workerPodLogTailBytes trims the rest.
+const workerPodLogTailLines = 4000
+
 // Diagnostics captures the worker Pod's container log and any Pod-/Job-level
 // Events for a finished run that produced no usable output. Both are best-
 // effort: a missing Pod, a container still stuck in Waiting, or a Pod that has
@@ -507,7 +514,7 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 		// container name is available; treat 400/404 as "no log to fetch"
 		// and fall through to Events.
 		if out.PodName != "" {
-			logBytes, logErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, out.ContainerName, workerPodLogTailBytes)
+			logBytes, logErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, out.ContainerName, workerPodLogTailLines, workerPodLogTailBytes)
 			if logErr == nil {
 				out.PodLog = logBytes
 				out.PodLogTruncated = int64(len(logBytes)) >= workerPodLogTailBytes
