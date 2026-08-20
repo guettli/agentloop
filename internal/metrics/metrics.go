@@ -102,6 +102,7 @@ type Snapshot struct {
 	WaitingForReview          int
 	InfraRetried              int
 	InfraEscalated            int
+	CapacityWaited            int
 	TimedOut                  int
 	CodePRsReaped             int
 	StackRetargeted           int
@@ -153,6 +154,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"waiting_for_review":           int64(s.WaitingForReview),
 		"infra_retried":                int64(s.InfraRetried),
 		"infra_escalated":              int64(s.InfraEscalated),
+		"capacity_waited":              int64(s.CapacityWaited),
 		"timed_out":                    int64(s.TimedOut),
 		"code_prs_reaped":              int64(s.CodePRsReaped),
 		"stack_retargeted":             int64(s.StackRetargeted),

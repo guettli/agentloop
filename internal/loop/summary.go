@@ -149,9 +149,12 @@ type startFailure struct {
 	Message      string    `json:"message"`
 	AgentStarted bool      `json:"agentStarted"`
 	Timeout      bool      `json:"timeout"`
-	// Kind is "infra", "timeout" or "setup" — see classifyRunFailure and
-	// startOne. "setup" covers leader-side git/credential-helper failures
-	// that abort the run before the worker Pod is dispatched.
+	// Kind is "infra", "timeout", "setup" or "capacity" — see
+	// classifyRunFailure and startOne. "setup" covers leader-side
+	// git/credential-helper failures that abort the run before the worker Pod
+	// is dispatched. "capacity" means the Pod was dispatched but the scheduler
+	// had nowhere to put it, so the run was re-queued rather than failed
+	// (issue #1086).
 	Kind string `json:"kind,omitempty"`
 }
 

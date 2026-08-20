@@ -70,6 +70,14 @@ const infraRetriesKey = "infra-retries"
 // Reset by cleanup on terminal transitions.
 const infraNextAttemptKey = "infra-next-attempt"
 
+// capacityWaitNotedKey is the per-issue meta key recording that the issue has
+// already been told (once) that it is queued for cluster capacity. Waiting for
+// a free Pod slot can span many ticks, and one comment per requeue would bury
+// the issue in identical notes — so the note is posted on the first wait and
+// suppressed until cleanup clears the key on the next terminal transition
+// (issue #1086).
+const capacityWaitNotedKey = "capacity-wait-noted"
+
 // timeoutsKey is the per-issue meta key counting how many times the acpx
 // session has been resumed after a mid-flight Job timeout (the worker
 // container ran but was killed by activeDeadlineSeconds). Separate from

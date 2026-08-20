@@ -220,6 +220,7 @@ const (
 	FailureClassTimeout   = "timeout"
 	FailureClassCrash     = "crash"
 	FailureClassInfra     = "infra"
+	FailureClassCapacity  = "capacity"
 	FailureClassTransient = "transient"
 	FailureClassOther     = "other"
 	FailureClassNoOutput  = "no_output"
@@ -459,11 +460,18 @@ func classifyFailure(res agent.Result) string {
 }
 
 // classifyStartFailure buckets a start-failure sidecar. The Kind field is the
-// runner's own diagnosis ("infra", "timeout", "setup"); Reason carries the
-// specific classifier verdict.
+// runner's own diagnosis ("infra", "timeout", "setup", "capacity"); Reason
+// carries the specific classifier verdict.
 func classifyStartFailure(sf startFailureOnDisk) string {
 	if sf.Timeout || strings.EqualFold(sf.Kind, "timeout") {
 		return FailureClassTimeout
+	}
+	// Capacity gets its own class rather than folding into infra: the cluster
+	// being full is not breakage, and a retro that reports it as an infra
+	// failure sends the reader hunting for a fault that does not exist
+	// (issue #1086).
+	if strings.EqualFold(sf.Kind, "capacity") {
+		return FailureClassCapacity
 	}
 	if strings.EqualFold(sf.Kind, "infra") || strings.EqualFold(sf.Kind, "setup") {
 		return FailureClassInfra

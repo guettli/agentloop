@@ -2270,6 +2270,14 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, info lock.Info, runDir string) error {
 	n := issue.Number
 	st := r.store(n)
+	// An unschedulable Pod is the cluster saying "full", not the issue being
+	// broken: every node is busy running other agents. Spending an infra retry
+	// on it — and, five rounds later, escalating to NeedSupervisor — quarantines
+	// work that has nothing wrong with it, so capacity gets its own lane that
+	// consumes no budget and never escalates (issue #1086).
+	if sf.Reason == reasonUnschedulable {
+		return r.handleCapacityWait(ctx, p, issue, sf, runDir)
+	}
 	count, _ := readCounter(st, infraRetriesKey)
 
 	// Release the lock unconditionally: the worker Pod is gone (or never ran),
@@ -2458,6 +2466,72 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	return r.watchStartup(ctx, p, issue, info)
 }
 
+// reasonUnschedulable is the StartFailure.Reason the k8s dispatcher reports for
+// a Pod the scheduler could not place (PodScheduled=False). It mirrors the
+// upstream condition reason verbatim.
+const reasonUnschedulable = "Unschedulable"
+
+// capacityBackoff is how long an issue waits before the loop runner tries to
+// dispatch it again after finding the cluster full. Long enough that a queued
+// issue is not re-dispatching every tick, short enough that a slot freed by a
+// finishing agent is picked up promptly.
+const capacityBackoff = 5 * time.Minute
+
+// handleCapacityWait routes a run whose worker Pod could not be scheduled:
+// release the lock, put the issue back in the input queue behind a short
+// backoff, and leave every retry budget untouched. This is deliberately NOT a
+// failure path — there is no counter to exhaust and no escalation, because the
+// issue is only waiting for another agent to finish (issue #1086).
+//
+// The run directory still gets its stats + start-failure sidecars so the
+// per-run Web UI page explains why the run produced nothing, and the issue
+// gets exactly one comment per waiting spell (see capacityWaitNotedKey).
+func (r *Runner) handleCapacityWait(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, runDir string) error {
+	n := issue.Number
+	st := r.store(n)
+
+	// Release the lock: the Pod never ran, so a held lock would only wedge
+	// eligibility on an issue we are about to re-queue.
+	_ = lock.Release(r.lockPath(n))
+
+	writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+	writeStartFailure(runDir, sf, "capacity", r.now())
+
+	resumeAt := r.now().Add(capacityBackoff)
+	if err := st.Set(infraNextAttemptKey, resumeAt.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	// The agent never ran, so this attempt's session/prompt bookkeeping is
+	// stale — clear it so the next dispatch starts fresh.
+	_ = st.Delete(promptKey)
+	_ = st.Delete(sessionKey)
+
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	r.stats.capacityWaited++
+	slog.InfoContext(ctx, "worker queued for cluster capacity", "component", "loop",
+		"loop", r.Repo.Name, "issue", n, "reason", sf.Reason, "retry_after", capacityBackoff)
+
+	if _, noted, _ := st.Get(capacityWaitNotedKey); !noted {
+		note := fmt.Sprintf(
+			"agentloop: the cluster had no room to schedule this issue's worker Pod (%s): %s\n\n"+
+				"This is capacity backpressure, not a failure: the issue goes back to `%s` and is "+
+				"re-dispatched once another agent finishes. No retry budget is consumed and it will "+
+				"not be escalated to %s. Retrying in %s.",
+			sf.Reason, sf.Message, p.InputLabel, SupervisorLabel, capacityBackoff)
+		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
+		if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+			return err
+		}
+		if err := st.Set(capacityWaitNotedKey, r.now().UTC().Format(time.RFC3339)); err != nil {
+			return err
+		}
+	}
+	r.refreshAndSummarize(ctx, n)
+	return nil
+}
+
 // infraBackoff returns the delay before the n-th infra retry attempt:
 // exponential with a 30s base, capped at 30 minutes. The cap keeps a
 // chronically flaky cluster from sitting on an issue indefinitely while
@@ -2611,6 +2685,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(restartsKey)
 	_ = r.store(n).Delete(infraRetriesKey)
 	_ = r.store(n).Delete(infraNextAttemptKey)
+	_ = r.store(n).Delete(capacityWaitNotedKey)
 	_ = r.store(n).Delete(timeoutsKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)

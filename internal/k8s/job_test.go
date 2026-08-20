@@ -1539,3 +1539,124 @@ func lastString(s string, n int) string {
 	}
 	return s[len(s)-n:]
 }
+
+// liveTestServer serves one Job (always Active) and one Pod whose PodScheduled
+// condition the caller controls, which is all Live needs to decide whether a
+// run is queued or genuinely alive.
+func liveTestServer(t *testing.T, cond PodCondition) (*httptest.Server, *int) {
+	t.Helper()
+	podCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/agentloop/jobs/", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(Job{Status: JobStatus{Active: 1}})
+	})
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods", func(w http.ResponseWriter, _ *http.Request) {
+		podCalls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []Pod{{
+				Metadata: ObjectMeta{Name: "worker-job-abc"},
+				Status:   PodStatus{Phase: "Pending", Conditions: []PodCondition{cond}},
+			}},
+		})
+	})
+	return httptest.NewServer(mux), &podCalls
+}
+
+func liveTestDispatcher(t *testing.T, url string, now time.Time) *JobDispatcher {
+	t.Helper()
+	return &JobDispatcher{
+		Client:             newTestClient(t, url),
+		Namespace:          "agentloop",
+		LoopName:           "acme",
+		PollInterval:       time.Second,
+		UnschedulableGrace: 2 * time.Minute,
+		Now:                func() time.Time { return now },
+		scheduled:          map[string]bool{},
+	}
+}
+
+// TestLiveReportsLongUnschedulablePodAsDead: a Pod the scheduler has refused to
+// place for longer than the grace period is not going to start on its own, and
+// every minute it waits comes off its own activeDeadlineSeconds. Live must hand
+// it back to the loop runner now so it can be re-queued as capacity
+// backpressure instead of dying of DeadlineExceeded much later (issue #1086).
+func TestLiveReportsLongUnschedulablePodAsDead(t *testing.T) {
+	now := time.Date(2026, 8, 20, 16, 0, 0, 0, time.UTC)
+	ts, _ := liveTestServer(t, PodCondition{
+		Type:               "PodScheduled",
+		Status:             "False",
+		Reason:             "Unschedulable",
+		Message:            "0/1 nodes are available: 1 Insufficient memory.",
+		LastTransitionTime: now.Add(-5 * time.Minute).Format(time.RFC3339),
+	})
+	defer ts.Close()
+
+	d := liveTestDispatcher(t, ts.URL, now)
+	if d.Live(lock.Info{Match: "worker-job"}) {
+		t.Fatal("Live = true for a Pod unschedulable for 5m, want false (grace is 2m)")
+	}
+}
+
+// TestLiveKeepsBrieflyUnschedulablePodAlive: a Pod that has been waiting for
+// less than the grace period is just a normal scheduling delay — another worker
+// is about to exit and free the memory. Cutting that run short would turn every
+// transient queue into a re-dispatch.
+func TestLiveKeepsBrieflyUnschedulablePodAlive(t *testing.T) {
+	now := time.Date(2026, 8, 20, 16, 0, 0, 0, time.UTC)
+	ts, _ := liveTestServer(t, PodCondition{
+		Type:               "PodScheduled",
+		Status:             "False",
+		Reason:             "Unschedulable",
+		LastTransitionTime: now.Add(-30 * time.Second).Format(time.RFC3339),
+	})
+	defer ts.Close()
+
+	d := liveTestDispatcher(t, ts.URL, now)
+	if !d.Live(lock.Info{Match: "worker-job"}) {
+		t.Fatal("Live = false for a Pod unschedulable for 30s, want true (grace is 2m)")
+	}
+}
+
+// TestLiveSkipsPodLookupOnceScheduled: a placed Pod can never become
+// unschedulable again, so Live must memoise that and stop listing Pods — the
+// extra API call is meant to be paid once per run while it is pending, not on
+// every liveness check of every running worker.
+func TestLiveSkipsPodLookupOnceScheduled(t *testing.T) {
+	now := time.Date(2026, 8, 20, 16, 0, 0, 0, time.UTC)
+	ts, podCalls := liveTestServer(t, PodCondition{
+		Type:               "PodScheduled",
+		Status:             "True",
+		LastTransitionTime: now.Add(-time.Minute).Format(time.RFC3339),
+	})
+	defer ts.Close()
+
+	d := liveTestDispatcher(t, ts.URL, now)
+	for i := range 3 {
+		if !d.Live(lock.Info{Match: "worker-job"}) {
+			t.Fatalf("Live = false on call %d for a scheduled Pod, want true", i+1)
+		}
+		d.liveCache = newLiveCache() // defeat the short-lived liveness cache
+	}
+	if *podCalls != 1 {
+		t.Errorf("pod list calls = %d, want 1 (result must be memoised after PodScheduled=True)", *podCalls)
+	}
+}
+
+// TestLiveTolerantOfUnreadablePodState: an unparseable transition timestamp
+// must not cut a run short. Live falls back to "still live" and leaves the
+// outcome to the pre-existing DeadlineExceeded path.
+func TestLiveTolerantOfUnreadablePodState(t *testing.T) {
+	now := time.Date(2026, 8, 20, 16, 0, 0, 0, time.UTC)
+	ts, _ := liveTestServer(t, PodCondition{
+		Type:               "PodScheduled",
+		Status:             "False",
+		Reason:             "Unschedulable",
+		LastTransitionTime: "not-a-timestamp",
+	})
+	defer ts.Close()
+
+	d := liveTestDispatcher(t, ts.URL, now)
+	if !d.Live(lock.Info{Match: "worker-job"}) {
+		t.Fatal("Live = false for a Pod with an unparseable condition timestamp, want true")
+	}
+}
