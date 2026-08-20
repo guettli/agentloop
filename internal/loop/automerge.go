@@ -618,7 +618,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 		return err
 	}
 	if r.HelperCmd != "" {
-		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
 			return err
 		}
 	}
