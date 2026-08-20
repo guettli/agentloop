@@ -3143,7 +3143,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 	n := issue.Number
 	st := r.store(n)
 
-	session := r.sessionName(n)
+	session := r.sessionName(n, healScope(p))
 	count, err := readCIFixCount(st)
 	if err != nil {
 		return err
@@ -3452,8 +3452,10 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 
 	// The session name is deterministic, so we can resume it even after
-	// cleanup cleared the stored sessionKey.
-	session := r.sessionName(n)
+	// cleanup cleared the stored sessionKey. PR-review feedback is a
+	// conversational follow-up on the coding work, so it resumes the same
+	// coding-scoped session (p.Name) rather than starting fresh.
+	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
@@ -4413,7 +4415,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		return err
 	}
 
-	session := r.sessionName(n)
+	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
@@ -4460,18 +4462,31 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	return r.watchStartup(ctx, p, issue, info)
 }
 
-// sessionName is the stable acpx session name for an issue. It is unique per
-// repo+issue (so two issues never share a session) and stable across restarts
-// (so a relaunch resumes the same conversation rather than starting fresh).
+// sessionName is the stable acpx session name for an issue's phase. It is
+// unique per repo+issue+scope and stable across restarts (so a relaunch
+// resumes the same conversation rather than starting fresh).
+//
+// scope is the phase identity — the prompt name for a normal phase run
+// (plan, code, …), or a healing-run scope (see healScope). Because each phase
+// gets its own session, the coding agent no longer resumes the planning
+// transcript and a CI-fix relaunch no longer resumes the full coding
+// transcript: after planning the source of truth is the plan in the issue
+// body, and the PR is enough to fix CI, so dropping that history reins in the
+// ever-growing cached-read cost (issue #1074). Within-phase resumes (crash
+// restart, timeout, PR-feedback) pass the same scope, so they still resume the
+// same conversation.
 //
 // The name carries the issue's session generation (sessionGenKey) as a "-gN"
 // suffix when N > 0. Bumping the generation deliberately changes the name so
 // the next start()/resume creates a brand-new acpx session instead of resuming
 // the previous one — the escape hatch for an unrecoverable session (e.g. acpx
 // "agent needs reconnect", issue #36). Generation 0 keeps the historical
-// un-suffixed name so existing sessions resume unchanged.
-func (r *Runner) sessionName(n int) string {
+// -gN-less name so existing per-phase sessions resume unchanged.
+func (r *Runner) sessionName(n int, scope string) string {
 	base := fmt.Sprintf("agentloop-%s-issue-%d", r.Repo.Name, n)
+	if scope != "" {
+		base += "-" + scope
+	}
 	gen, err := readCounter(r.store(n), sessionGenKey)
 	if err != nil {
 		// A meta read failure is unexpected; fall back to the base name so the
@@ -4484,6 +4499,18 @@ func (r *Runner) sessionName(n int) string {
 		return base
 	}
 	return fmt.Sprintf("%s-g%d", base, gen)
+}
+
+// healScope is the session scope for post-PR healing runs (CI-fix and
+// conflict-fix relaunches). It differs from the phase's coding scope
+// (p.Name) so a healing run starts a fresh acpx session instead of resuming
+// the full coding conversation: the open PR — its diff, branch and CI logs —
+// is enough to fix CI or resolve a conflict, and dropping the coding history
+// keeps cached reads down (issue #1074). All healing runs on one PR share
+// this scope, so successive CI-fix / conflict-fix attempts still resume each
+// other's session.
+func healScope(p *config.Prompt) string {
+	return p.Name + "-cifix"
 }
 
 // watchStartup watches a freshly started agent for CrashWatch. If the agent
