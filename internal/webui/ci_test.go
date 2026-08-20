@@ -84,15 +84,16 @@ func TestOTLPEndpointsRemoved(t *testing.T) {
 
 func TestCIIndexRendersStoredTraces(t *testing.T) {
 	s, mem := newOTelTestServer(t)
-	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t0 := time.Now().Add(-time.Hour)
 	if err := mem.WriteSpans(context.Background(), []otelstore.Span{{
-		TraceID:     "abc",
-		SpanID:      "root",
-		Name:        "build",
-		ServiceName: "dagger",
-		StartTime:   t0,
-		EndTime:     t0.Add(time.Second),
-		StatusCode:  1,
+		TraceID:            "abc",
+		SpanID:             "root",
+		Name:               "build",
+		ServiceName:        "dagger",
+		StartTime:          t0,
+		EndTime:            t0.Add(time.Second),
+		StatusCode:         1,
+		ResourceAttributes: map[string]string{"ci.commit": "deadbeef"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +105,72 @@ func TestCIIndexRendersStoredTraces(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "abc") {
 		t.Errorf("trace id not in index: %s", w.Body.String())
+	}
+}
+
+// The index is a CI viewer, not a trace dump. The daemon shares this tenant
+// and emits a span per forge API call; before the filter those drowned every
+// CI run out of a 200-row listing.
+func TestCIIndexListsOnlyCIRuns(t *testing.T) {
+	s, mem := newOTelTestServer(t)
+	t0 := time.Now().Add(-time.Hour)
+	if err := mem.WriteSpans(context.Background(), []otelstore.Span{{
+		// A CI run: Dagger stamps dagger.io/git.ref even when the workflow
+		// sets no ci.* of its own.
+		TraceID:            "cirun",
+		SpanID:             "r1",
+		Name:               "check",
+		ServiceName:        "dagger-cli",
+		StartTime:          t0,
+		EndTime:            t0.Add(time.Minute),
+		ResourceAttributes: map[string]string{"dagger.io/git.ref": "cafebabe"},
+	}, {
+		// The daemon's own trace.
+		TraceID:            "daemontick",
+		SpanID:             "r2",
+		Name:               "tick",
+		ServiceName:        "agentloop",
+		StartTime:          t0.Add(time.Minute),
+		EndTime:            t0.Add(2 * time.Minute),
+		ResourceAttributes: map[string]string{"tenant": "agentloop"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "cirun") {
+		t.Errorf("CI run missing from the index: %s", body)
+	}
+	if strings.Contains(body, "daemontick") {
+		t.Errorf("daemon trace listed on the CI index: %s", body)
+	}
+}
+
+// A run older than the scan window is not listed. Without the bound the query
+// scans the whole retention window on every request.
+func TestCIIndexDropsRunsOutsideTheWindow(t *testing.T) {
+	s, mem := newOTelTestServer(t)
+	old := time.Now().Add(-ciIndexWindow - 24*time.Hour)
+	if err := mem.WriteSpans(context.Background(), []otelstore.Span{{
+		TraceID:            "ancient",
+		SpanID:             "r1",
+		Name:               "check",
+		StartTime:          old,
+		EndTime:            old.Add(time.Minute),
+		ResourceAttributes: map[string]string{"ci.commit": "deadbeef"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if strings.Contains(w.Body.String(), "ancient") {
+		t.Errorf("run older than the window was listed")
 	}
 }
 

@@ -109,6 +109,13 @@
     <a href={links.changelog()}>Changelog</a>
   {/if}
   {#if meState.loaded && meState.me}
+    <!-- The CI trace viewer is server-rendered HTML from otelhouseview's
+         ciview, served by the Go binary at /ci/. Like Explore below it is not
+         an SPA route, so this is a real navigation. It was previously reachable
+         only by pasting a trace id from a CI run summary. -->
+    <a href="/ci/">CI</a>
+  {/if}
+  {#if meState.loaded && meState.me}
     <!-- The query workbench is otelhouseview's own SPA, mounted by the Go
          binary at /explore. It is a separate app, not an SPA route, so this is
          a real navigation — same reasoning as the Docs link below. -->

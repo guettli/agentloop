@@ -254,9 +254,18 @@ wired, so the SPA can render a clean "not configured" state.
 
 ## Viewing runs
 
-- `GET /ci/` — index of recent runs (root span name, service, status,
-  duration, link to the trace page). Traces whose root span hasn't arrived
-  yet are omitted.
+- `GET /ci/` — index of recent CI runs (status, service, pipeline, repo,
+  branch, commit, duration, link to the trace page), reachable from the **CI**
+  link in the Web UI's top bar.
+
+  It lists **CI traces only**: a trace qualifies by carrying `ci.commit` (what
+  a workflow sets deliberately) or `dagger.io/git.ref` (what the Dagger CLI
+  stamps on its own). The daemon shares this tenant and emits a span per forge
+  API call, so without that filter a 200-row listing covered about ten seconds
+  of daemon traffic and not one CI run. Daemon traces are still reachable by id
+  at `/ci/<traceID>` and queryable at `/explore`.
+
+  The scan is bounded to the last 30 days.
 - `GET /ci/<traceID>` — static HTML page for a single run. The span tree is
   collapsible and the per-span logs hide behind a `Logs` toggle so noisy
   steps don't drown out the rest of the page.
