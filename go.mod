@@ -9,7 +9,7 @@ require (
 	github.com/git-pkgs/forge v0.5.1
 	github.com/go-webauthn/webauthn v0.17.4
 	github.com/google/go-github/v82 v82.0.0
-	github.com/guettli/otelhouseview v0.1.0
+	github.com/guettli/otelhouseview v0.1.1-0.20260819201343-eba507b3151b
 	github.com/guettli/sync-branch v0.0.14
 	github.com/oapi-codegen/runtime v1.1.2
 	github.com/prometheus/client_golang v1.23.2

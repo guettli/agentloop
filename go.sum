@@ -125,10 +125,8 @@ github.com/graph-gophers/graphql-go v1.9.0 h1:yu0ucKHLc5qGpRwLYKIWtr9bOoxovkWasu
 github.com/graph-gophers/graphql-go v1.9.0/go.mod h1:23olKZ7duEvHlF/2ELEoSZaY1aNPfShjP782SOoNTyM=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 h1:5VipnvEpbqr2gA2VbM+nYVbkIF28c5ZQfqCBQ5g2xfk=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0/go.mod h1:Hyl3n6Twe1hvtd9XUXDec4pTvgMSEixRuQKPTMH2bNs=
-github.com/guettli/otelhouseview v0.0.0-20260711173028-ef60bad81577 h1:m0jt7tzTBBwRG//CxZk3cPfsgQ2XjRvuUAQFzHCgxog=
-github.com/guettli/otelhouseview v0.0.0-20260711173028-ef60bad81577/go.mod h1:TG54zlL9DA/z56gmMSA24sO/jYXGJi+Ir/MR+fZNge4=
-github.com/guettli/otelhouseview v0.1.0 h1:JZyvZ/XLIy4SWX0W7xPcrgIGDbPtJubUf4qb8kfzxOo=
-github.com/guettli/otelhouseview v0.1.0/go.mod h1:TG54zlL9DA/z56gmMSA24sO/jYXGJi+Ir/MR+fZNge4=
+github.com/guettli/otelhouseview v0.1.1-0.20260819201343-eba507b3151b h1:XubXv+DpPn0RViAff0DzWxOJejGlI/1CRDP+p5dCHjQ=
+github.com/guettli/otelhouseview v0.1.1-0.20260819201343-eba507b3151b/go.mod h1:TG54zlL9DA/z56gmMSA24sO/jYXGJi+Ir/MR+fZNge4=
 github.com/guettli/sync-branch v0.0.14 h1:mBgDCorWbD17MuxM8vnCEP98lkwCUZsU78xdFkDZfGM=
 github.com/guettli/sync-branch v0.0.14/go.mod h1:248mgvndwwFdqCIvOYfNobSwESTWsvX15KRs89RXBjo=
 github.com/hashicorp/go-cleanhttp v0.5.2 h1:035FKYIWjmULyFRBKPs8TBQoi0x6d9G4xc9neXJWAZQ=
