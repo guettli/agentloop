@@ -406,7 +406,7 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 		wg.Add(1)
 		go func(src repoSource, loopHint, loopOpened *loopHints) {
 			defer wg.Done()
-			if err := runLoopFromSource(ctx, src, opts.DataDir, factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened); err != nil {
+			if err := runLoopFromSource(ctx, src, opts.DataDir, workerHelperCmd(opts.WorkerBinary), factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened); err != nil {
 				slog.ErrorContext(ctx, "loop tick failed", "component", "loop", "loop", src.name, "err", err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
@@ -472,8 +472,8 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 // runLoopFromSource delegates to runLoopForRepo now that every source comes
 // from the v2 config DB (src.repo is always populated). Kept as a thin shim
 // so tickOnce reads the same before/after the file loader was removed.
-func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	return runLoopForRepo(ctx, src.repo, dataDir, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened)
+func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+	return runLoopForRepo(ctx, src.repo, dataDir, workerHelper, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened)
 }
 
 // runLoopForRepo is the tick body once a *config.Repo is already in hand.
@@ -481,7 +481,7 @@ func runLoopFromSource(ctx context.Context, src repoSource, dataDir string, fact
 // config.yaml (issue #687), so the tick parses it in-memory instead of
 // re-reading from disk. See k8s/dispatcher.Start for the "acpx-config on
 // the shared volume" pattern the worker Pod reads back.
-func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
@@ -564,18 +564,19 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir string, fact
 		webhookReason = "scheduler mode does not install webhooks"
 	}
 	r := &loop.Runner{
-		Repo:          repo,
-		Acpx:          acpxConfig,
-		Tracker:       tr,
-		Notifier:      notifier,
-		IssuesDir:     filepath.Join(dataDir, repo.Name, "issues"),
-		HelperCmd:     helperCmd(),
-		Dispatcher:    dispatcher,
-		Metrics:       reg,
-		RateLimits:    rateLimits,
-		ForgeAuth:     forgeAuth,
-		WebhookOK:     webhookOK,
-		WebhookReason: webhookReason,
+		Repo:            repo,
+		Acpx:            acpxConfig,
+		Tracker:         tr,
+		Notifier:        notifier,
+		IssuesDir:       filepath.Join(dataDir, repo.Name, "issues"),
+		HelperCmd:       helperCmd(),
+		WorkerHelperCmd: workerHelper,
+		Dispatcher:      dispatcher,
+		Metrics:         reg,
+		RateLimits:      rateLimits,
+		ForgeAuth:       forgeAuth,
+		WebhookOK:       webhookOK,
+		WebhookReason:   webhookReason,
 	}
 	if hints != nil {
 		r.PriorityIssues = hints.Issues

@@ -7064,3 +7064,18 @@ func TestRunningCommandNoteEmptyTranscriptNamesRunID(t *testing.T) {
 		t.Errorf("expected 'daemon log' hint in note, got %q", note)
 	}
 }
+
+func TestRunnerWorkerHelperFallback(t *testing.T) {
+	// With no WorkerHelperCmd set (non-devcontainer / tests), the install path
+	// falls back to HelperCmd — preserving existing behaviour.
+	r := &Runner{HelperCmd: "!'/usr/local/bin/agentloop' git-credential"}
+	if got := r.workerHelper(); got != r.HelperCmd {
+		t.Errorf("empty WorkerHelperCmd should fall back to HelperCmd, got %q", got)
+	}
+	// When set (devcontainer worker), it wins over HelperCmd so the per-clone
+	// helper points at the injected binary the worker can actually exec.
+	r.WorkerHelperCmd = "!'/agentloop-bin/agentloop' git-credential"
+	if got := r.workerHelper(); got != r.WorkerHelperCmd {
+		t.Errorf("WorkerHelperCmd should take precedence, got %q", got)
+	}
+}
