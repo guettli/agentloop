@@ -3420,7 +3420,7 @@ func TestCIGateFailWithoutSessionRelaunches(t *testing.T) {
 	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
 		t.Fatal("lock should be written for the relaunched agent")
 	}
-	want := r.sessionName(1)
+	want := r.sessionName(1, healScope(codeWithCIGatePrompt()))
 	if v, ok, _ := r.store(1).Get(sessionKey); !ok || v != want {
 		t.Fatalf("sessionKey = (%q, %v), want (%q, true)", v, ok, want)
 	}
@@ -6288,6 +6288,46 @@ func TestRunManualRestartRoutesBackToInputLabel(t *testing.T) {
 	}
 }
 
+// TestSessionNamePhaseScoped: each phase gets its own acpx session so the
+// coding agent does not resume the planning transcript and a CI-fix relaunch
+// does not resume the full coding transcript (issue #1074). Same scope +
+// generation resolves to a stable name so within-phase resumes reconnect; a
+// different scope resolves to a different name so a phase change starts fresh.
+func TestSessionNamePhaseScoped(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	plan := r.sessionName(1, "plan")
+	code := r.sessionName(1, "code")
+	heal := r.sessionName(1, healScope(codeWithCIGatePrompt()))
+
+	if plan != "agentloop-r-issue-1-plan" {
+		t.Fatalf("plan session = %q, want agentloop-r-issue-1-plan", plan)
+	}
+	if code != "agentloop-r-issue-1-code" {
+		t.Fatalf("code session = %q, want agentloop-r-issue-1-code", code)
+	}
+	if heal != "agentloop-r-issue-1-code-cifix" {
+		t.Fatalf("heal session = %q, want agentloop-r-issue-1-code-cifix", heal)
+	}
+	// A phase change must change the session name so the next start is fresh.
+	if plan == code || code == heal || plan == heal {
+		t.Fatalf("distinct scopes must resolve to distinct sessions: %q %q %q", plan, code, heal)
+	}
+	// Same scope is stable so within-phase resumes reconnect.
+	if again := r.sessionName(1, "code"); again != code {
+		t.Fatalf("same scope must be stable; got %q then %q", code, again)
+	}
+	// The generation suffix is appended after the scope.
+	if err := r.bumpSessionGen(1); err != nil {
+		t.Fatalf("bumpSessionGen: %v", err)
+	}
+	if got := r.sessionName(1, "code"); got != code+"-g1" {
+		t.Fatalf("generation suffix must follow the scope; got %q, want %q", got, code+"-g1")
+	}
+}
+
 // TestRunManualRestartBumpsSessionGeneration: a manual restart must abandon the
 // previous acpx session so an unrecoverable session (e.g. acpx "agent needs
 // reconnect", issue #36) is not resumed again. The session name is otherwise
@@ -6301,7 +6341,7 @@ func TestRunManualRestartBumpsSessionGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before := r.sessionName(1)
+	before := r.sessionName(1, "plan")
 
 	if err := r.adoptManualRestart(context.Background()); err != nil {
 		t.Fatalf("adoptManualRestart: %v", err)
@@ -6314,7 +6354,7 @@ func TestRunManualRestartBumpsSessionGeneration(t *testing.T) {
 	if gen != 1 {
 		t.Fatalf("manual restart must bump the session generation to 1, got %d", gen)
 	}
-	after := r.sessionName(1)
+	after := r.sessionName(1, "plan")
 	if after == before {
 		t.Fatalf("manual restart must change the session name so a fresh acpx session is started; still %q", after)
 	}
@@ -6328,8 +6368,8 @@ func TestRunManualRestartBumpsSessionGeneration(t *testing.T) {
 	if gen2, _ := readCounter(r.store(1), sessionGenKey); gen2 != 1 {
 		t.Fatalf("cleanup must preserve the session generation, got %d", gen2)
 	}
-	if r.sessionName(1) != before+"-g1" {
-		t.Fatalf("session name must stay generation-suffixed after cleanup; got %q", r.sessionName(1))
+	if r.sessionName(1, "plan") != before+"-g1" {
+		t.Fatalf("session name must stay generation-suffixed after cleanup; got %q", r.sessionName(1, "plan"))
 	}
 }
 

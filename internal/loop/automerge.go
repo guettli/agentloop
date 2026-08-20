@@ -644,8 +644,10 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	}
 
 	// The session name is deterministic, so we can resume it even after
-	// cleanup cleared the stored sessionKey.
-	session := r.sessionName(n)
+	// cleanup cleared the stored sessionKey. This is a post-PR healing run
+	// (CI-fix / conflict-fix), so it uses the healing scope to start fresh
+	// from the PR rather than resuming the full coding conversation.
+	session := r.sessionName(n, healScope(p))
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
 		Config:      r.Acpx,
