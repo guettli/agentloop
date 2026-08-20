@@ -21,6 +21,15 @@ import (
 // devcontainer worker mode when the dispatcher's EnvbuilderImage is empty.
 const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 
+// UnschedulableGrace is how long a worker Pod may sit unschedulable before
+// Live stops reporting its run as live. A Pod that cannot be placed is not
+// running the agent, but the Job's activeDeadlineSeconds is already counting
+// down — so without this the whole runtime budget is spent queueing and the
+// run dies of DeadlineExceeded having done nothing (issue #1086). The grace
+// period keeps a normal scheduling delay (image pull hasn't started, a node
+// is briefly full while another worker exits) from looking like backpressure.
+const UnschedulableGrace = 2 * time.Minute
+
 // devcontainerBuildMarginSecs is added to a devcontainer-mode Job's
 // activeDeadlineSeconds to cover the in-Pod image build before the agent runs,
 // so build time is not charged against the agent's own timeout budget.
@@ -92,6 +101,17 @@ type JobDispatcher struct {
 	// Now is the clock (tests).
 	Now func() time.Time
 
+	// UnschedulableGrace overrides the package-level UnschedulableGrace for
+	// this dispatcher (tests). Zero means "use the default".
+	UnschedulableGrace time.Duration
+
+	// scheduled memoises the Job names whose Pod has been observed with
+	// PodScheduled=True. Once a Pod is placed it can never go back to
+	// unschedulable, so this is what keeps Live from listing Pods for every
+	// running worker on every cache miss — the extra API call is paid once per
+	// run, while the Pod is still pending.
+	scheduled map[string]bool
+
 	// liveCache memoises Live() lookups for a short window so a busy
 	// watchStartup poll loop does not flood the API server. The cache key is
 	// the Job name (lock.Info.Match).
@@ -116,6 +136,7 @@ func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, 
 		Devcontainer:    devcontainer,
 		PollInterval:    3 * time.Second,
 		liveCache:       newLiveCache(),
+		scheduled:       map[string]bool{},
 	}, nil
 }
 
@@ -270,8 +291,70 @@ func (d *JobDispatcher) Live(info lock.Info) bool {
 	// (active Pods, pending scheduling, even Init phases) we treat as live so
 	// finish() does not race to read output.json while the worker is still
 	// writing it.
+	//
+	// The exception is a Pod the scheduler cannot place at all: that run is
+	// not going to start on its own, and every minute it stays queued is a
+	// minute off its own activeDeadlineSeconds. Reporting it as not-live hands
+	// it to the loop runner now, which routes it back to the input queue as
+	// capacity backpressure instead of letting it die of DeadlineExceeded
+	// 30 minutes later (issue #1086).
+	if live && d.queuedTooLong(ctx, info.Match) {
+		live = false
+	}
 	d.cacheLive(info.Match, live)
 	return live
+}
+
+// grace returns the effective unschedulable grace period.
+func (d *JobDispatcher) grace() time.Duration {
+	if d.UnschedulableGrace > 0 {
+		return d.UnschedulableGrace
+	}
+	return UnschedulableGrace
+}
+
+// queuedTooLong reports whether jobName's Pod has been sitting
+// PodScheduled=False (reason Unschedulable) for longer than the grace period.
+//
+// Errors and ambiguity resolve to false: a Pod we cannot read, or a condition
+// without a parseable timestamp, must not cut a run short — the pre-existing
+// DeadlineExceeded path still catches it, just later.
+func (d *JobDispatcher) queuedTooLong(ctx context.Context, jobName string) bool {
+	if d.scheduled[jobName] {
+		return false
+	}
+	pods, err := d.Client.ListPodsForJob(ctx, d.Namespace, jobName)
+	if err != nil || len(pods) == 0 {
+		return false
+	}
+	for i := range pods {
+		for _, c := range pods[i].Status.Conditions {
+			if c.Type != "PodScheduled" {
+				continue
+			}
+			if c.Status == "True" {
+				if d.scheduled == nil {
+					d.scheduled = map[string]bool{}
+				}
+				d.scheduled[jobName] = true
+				return false
+			}
+			since, perr := time.Parse(time.RFC3339, c.LastTransitionTime)
+			if perr != nil {
+				return false
+			}
+			waited := d.now().Sub(since)
+			if waited < d.grace() {
+				return false
+			}
+			slog.WarnContext(ctx, "worker pod cannot be scheduled",
+				"component", "k8s", "job", jobName, "loop", d.LoopName,
+				"reason", c.Reason, "waited", waited.Round(time.Second),
+				"message", c.Message)
+			return true
+		}
+	}
+	return false
 }
 
 // Adopt enumerates the live worker Jobs this dispatcher's loop owns and

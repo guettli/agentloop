@@ -182,6 +182,14 @@ type tickStats struct {
 	// per-tick summary.
 	infraEscalated int
 
+	// capacityWaited counts agent runs whose worker Pod the scheduler could
+	// not place, and that the loop runner therefore put back in the input
+	// queue behind a short backoff. Distinct from infraRetried because no
+	// budget is consumed and the issue is never escalated: a non-zero value
+	// here means the cluster is full, not that anything is broken
+	// (issue #1086).
+	capacityWaited int
+
 	// timedOut counts agent runs whose worker container ran but was killed
 	// mid-flight by the Job's activeDeadlineSeconds (Kubernetes SIGTERM
 	// after the deadline elapsed). Includes both resumed runs (the same
@@ -261,6 +269,7 @@ func (s *tickStats) log(loopName string) {
 		"waiting_for_review", s.waitingForReview,
 		"infra_retried", s.infraRetried,
 		"infra_escalated", s.infraEscalated,
+		"capacity_waited", s.capacityWaited,
 		"timed_out", s.timedOut,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
@@ -310,6 +319,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		WaitingForReview:          s.waitingForReview,
 		InfraRetried:              s.infraRetried,
 		InfraEscalated:            s.infraEscalated,
+		CapacityWaited:            s.capacityWaited,
 		TimedOut:                  s.timedOut,
 		CodePRsReaped:             s.codePRsReaped,
 		StackRetargeted:           s.stackRetargeted,
