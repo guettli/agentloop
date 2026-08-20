@@ -167,8 +167,10 @@ type StartSpec struct {
 	// CloneDir is the working directory for the agent (the issue's clone).
 	CloneDir string
 
-	// Session is the acpx session name (passed via -s). Stable per issue so
-	// that a relaunch after a crash resumes the same conversation.
+	// Session is the acpx session name (passed via -s). Stable per issue+phase
+	// so that a within-phase relaunch (crash, timeout) resumes the same
+	// conversation, while a phase change (plan→code, or a CI-fix healing run)
+	// starts a fresh session — see loop.sessionName.
 	Session string
 
 	// PromptPath is the rendered prompt file passed to acpx via --file.
