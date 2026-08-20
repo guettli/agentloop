@@ -174,7 +174,31 @@ func helperCmd() string {
 		slog.Error("own binary path is not absolute; git credential helper needs an absolute path", "path", exe)
 		os.Exit(1)
 	}
+	return helperCmdForPath(exe)
+}
+
+// helperCmdForPath renders the git credential.helper shell-callback for a
+// specific absolute agentloop binary path. Used for helperCmd() (the leader's
+// own path) and for the worker-side helper installed into each clone, which
+// must use the --worker-binary path so it resolves inside a devcontainer worker
+// whose image lacks the leader's /usr/local/bin/agentloop.
+func helperCmdForPath(exe string) string {
 	return "!'" + exe + "' git-credential"
+}
+
+// workerHelperCmd returns the credential.helper to INSTALL into each clone for
+// the WORKER to invoke on push. It uses the --worker-binary path so the helper
+// binary resolves inside a devcontainer worker (whose envbuilder image does not
+// carry the leader's binary path). An empty/non-absolute workerBinary falls
+// back to the leader's own path: in non-devcontainer mode the worker runs the
+// same image as the leader, so the two paths coincide and behaviour is
+// unchanged. The leader's own transient git ops keep using helperCmd() via
+// clone.CredArgs, so they are unaffected by this.
+func workerHelperCmd(workerBinary string) string {
+	if filepath.IsAbs(workerBinary) {
+		return helperCmdForPath(workerBinary)
+	}
+	return helperCmd()
 }
 
 // resolveDataDir returns the runtime data dir to use. An explicit dataDir is

@@ -94,11 +94,20 @@ type Runner struct {
 	// Bin overrides the acpx binary (tests). Empty means "acpx".
 	Bin string
 
-	// HelperCmd is the git credential.helper installed into each clone so the
-	// agent can push (see internal/gitcred). It is typically
-	// "!'<abs agentloop path>' git-credential". Empty disables installation
-	// (tests use file:// origins that need no credentials).
+	// HelperCmd is the git credential.helper used for the LEADER's own transient
+	// git ops (clone/fetch via clone.CredArgs). It is typically
+	// "!'<abs agentloop path>' git-credential" pointing at the leader's own
+	// binary. Empty disables credential handling entirely (tests use file://
+	// origins that need no credentials).
 	HelperCmd string
+
+	// WorkerHelperCmd is the git credential.helper INSTALLED into each clone
+	// (see internal/gitcred) for the WORKER to invoke on push. It points at the
+	// --worker-binary path so the helper binary resolves inside a devcontainer
+	// worker, whose image lacks the leader's binary path. Empty falls back to
+	// HelperCmd — correct for non-devcontainer mode, where the worker runs the
+	// same image as the leader so the paths coincide.
+	WorkerHelperCmd string
 
 	// CrashWatch is how long startOne watches a freshly started agent for an
 	// early crash; defaults to 5s. CrashPoll is the poll interval.
@@ -269,6 +278,17 @@ func (r *Runner) dispatcher() agent.Dispatcher {
 		panic("loop.Runner: Dispatcher is required (wire a k8s.JobDispatcher; agentloop has no local fallback)")
 	}
 	return r.Dispatcher
+}
+
+// workerHelper is the credential.helper to install into a clone for the worker
+// to run. It prefers WorkerHelperCmd (the --worker-binary path, which resolves
+// inside a devcontainer worker) and falls back to HelperCmd when unset, so
+// non-devcontainer deployments and tests keep their existing behaviour.
+func (r *Runner) workerHelper() string {
+	if r.WorkerHelperCmd != "" {
+		return r.WorkerHelperCmd
+	}
+	return r.HelperCmd
 }
 
 // dispatch starts an agent run via the configured dispatcher.
@@ -3188,7 +3208,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	if r.HelperCmd != "" {
-		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
 			return err
 		}
 	}
@@ -3425,7 +3445,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		return err
 	}
 	if r.HelperCmd != "" {
-		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
 			return err
 		}
 	}
@@ -4339,7 +4359,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// forge token at push time (see internal/gitcred). Skipped when HelperCmd is
 	// empty (tests use file:// origins).
 	if r.HelperCmd != "" {
-		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
 			return err
 		}
 	}

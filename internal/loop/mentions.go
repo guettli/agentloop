@@ -329,7 +329,7 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 		return err
 	}
 	if r.HelperCmd != "" {
-		if err := gitcred.Install(ctx, r.cloneDir(n), r.HelperCmd); err != nil {
+		if err := gitcred.Install(ctx, r.cloneDir(n), r.workerHelper()); err != nil {
 			return err
 		}
 	}

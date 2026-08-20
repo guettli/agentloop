@@ -108,3 +108,21 @@ func TestResolveDataDirInCluster(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerHelperCmd(t *testing.T) {
+	// An absolute --worker-binary is used verbatim, so the installed helper
+	// resolves inside a devcontainer worker whose image lacks the leader path.
+	if got, want := workerHelperCmd("/agentloop-bin/agentloop"), "!'/agentloop-bin/agentloop' git-credential"; got != want {
+		t.Errorf("workerHelperCmd(abs) = %q, want %q", got, want)
+	}
+	// Empty falls back to the leader's own path (non-devcontainer mode).
+	leader := helperCmd()
+	if got := workerHelperCmd(""); got != leader {
+		t.Errorf("workerHelperCmd(\"\") = %q, want leader helper %q", got, leader)
+	}
+	// A bare (non-absolute) name must NOT be treated as the helper path — it
+	// would $PATH-resolve and drift; fall back to the leader path instead.
+	if got := workerHelperCmd("agentloop"); got != leader {
+		t.Errorf("workerHelperCmd(bare) = %q, want leader fallback %q", got, leader)
+	}
+}
