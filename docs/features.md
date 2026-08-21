@@ -32,12 +32,88 @@ form and the underlying DB rows use:
   every `NeedSupervisor` escalation, on an idle repo, or on an
   unexplained zero-starts tick. See
   [Supervisor notifications](#supervisor-notifications) below.
-- **OpenRouter** — no code change; export `ANTHROPIC_BASE_URL` /
-  `OPENAI_BASE_URL` on the worker.
+- **AI tools** (`tools:`) — route individual issues to different
+  agents/accounts by label, on top of one repo's base acpx-config. See
+  [AI tools](#ai-tools) below.
+- **OpenRouter** — no code change; point an AI tool (or the base
+  acpx-config) at OpenRouter by exporting `ANTHROPIC_BASE_URL` /
+  `OPENAI_BASE_URL` on the worker via an injected secret. See
+  [AI tools](#ai-tools).
 - **Injected secrets** — hand the agent secrets as env vars at three
   levels (instance / repo / issue) via optional, convention-named
   Kubernetes Secrets; no value is stored in the config DB. See
   [Injecting secrets into workers](../KUBERNETES.md#injecting-secrets-into-workers).
+
+## AI tools
+
+A repo runs one **base acpx-config** (which agent to invoke and with
+what flags — the `agent` / `agents` / `globalArgs` / `promptArgs` /
+`account` / `timeout` fields). AI tools let you keep that base and route
+*individual issues* to a different agent or account by label — for
+example a Claude subscription for most work and an OpenRouter-backed
+agent for the rest — without a second repo.
+
+Declare them under `tools:` in the same acpx-config (edit it in the Web
+UI, or via the repo's `acpxConfig` field). Each tool has an
+operator-chosen `name` and `label`, both required and unique, plus any
+of the base fields to override:
+
+```yaml
+agent: claude
+globalArgs:
+  - --approve-all
+
+tools:
+  # Same Claude CLI, pointed at OpenRouter. The base URL and key are
+  # supplied as env on the worker via an injected Secret (see below);
+  # this tool just selects the account label used in the write-back note.
+  - name: openrouter
+    label: ai/openrouter
+    account: openrouter
+    promptArgs:
+      - --model
+      - anthropic/claude-sonnet-4
+
+  # A different agent CLI entirely for issues labelled ai/codex.
+  - name: codex
+    label: ai/codex
+    agent: codex
+```
+
+Routing rules:
+
+- An issue that carries a tool's `label` is dispatched with that tool's
+  fields applied on top of the base config; a set field replaces the
+  base value (lists replace wholesale — they are not appended), and an
+  unset field inherits the base. Overriding `agent`/`agents` also resets
+  the fallback agent list, so the base agent never leaks into the run.
+- The **name and label are yours** — agentloop hard-codes no provider
+  or tool names. Name them for whatever they mean to you.
+- With **no** tool label the issue runs the base config unchanged, so
+  existing repos are unaffected until you add a `tools:` block.
+- If an issue somehow carries several tool labels, the **first tool in
+  declaration order** wins, deterministically.
+- Tool selection is orthogonal to the `loop/*` state machine: add the
+  tool label alongside `loop/plan` / `loop/code`. The resolved config is
+  what the worker Pod runs; the worker never sees the tool list.
+
+### OpenRouter
+
+OpenRouter is just an AI tool (or base config) whose worker env points
+the agent CLI at OpenRouter. No code change is needed:
+
+1. Put the endpoint and key on the worker as env, via a convention-named
+   Kubernetes Secret (see [Injecting secrets into
+   workers](../KUBERNETES.md#injecting-secrets-into-workers)) — e.g. a
+   Secret with `ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1` and
+   `ANTHROPIC_AUTH_TOKEN=<your OpenRouter key>` for a Claude-family CLI,
+   or `OPENAI_BASE_URL` / `OPENAI_API_KEY` for an OpenAI-compatible one.
+   No secret value is ever stored in the config DB.
+2. Add a `tools:` entry with a label of your choice (e.g. `ai/openrouter`)
+   selecting the agent/account/model you want, and label an issue with
+   it. Because env is applied at the instance/repo/issue Secret levels,
+   scope the OpenRouter env to a per-issue or per-repo Secret if you want
+   Claude-native and OpenRouter runs to coexist on the same instance.
 
 ## Supervisor notifications
 
