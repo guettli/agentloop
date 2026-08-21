@@ -9,6 +9,7 @@
 - State must survive a fresh worker Pod on every tick — persist it under `repo-data/REPO/issues/NNNN.meta/`, never only in memory.
 - Issue-tracker access goes through forge (`github.com/git-pkgs/forge`); agents are run via `acpx`.
 - For manual end-to-end testing use this repo itself (guettli/agentloop).
+- Verify an external integration (a provider base URL, an API dialect, an auth header) against the live API *before* documenting it — do not write the recipe from memory. E.g. OpenRouter serves the Anthropic Messages API at `/api/v1/messages`, so `ANTHROPIC_BASE_URL` is `https://openrouter.ai/api` (the client appends `/v1/messages`), while `OPENAI_BASE_URL` is `https://openrouter.ai/api/v1`; a guessed `/api/v1` for the Anthropic path 404s (fixed in #1103).
 - See README.md for the design (big picture, components, label state machine).
 - Kubernetes is the only deployment target: agentloop ships only the k8s JobDispatcher, no local fallback.
 - Merge to `main` auto-deploys: builds `:latest` and `keel` rolls the Pod. Docs-only pushes (`*.md`/`LICENSE`) skip the rebuild and don't roll — **except** `docs/**` and `KUBERNETES.md`, which are served at `/docs` from the binary (embedded via `docsite.go`) and so do roll. See `.github/workflows/version-bump.yml`.
