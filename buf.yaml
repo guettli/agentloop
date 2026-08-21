@@ -1,0 +1,7 @@
+version: v2
+modules:
+  - path: internal/runstore
+lint:
+  use: [STANDARD]
+breaking:
+  use: [FILE]
