@@ -237,7 +237,7 @@ func TestAppendStartupDiagnosticIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	var store runstore.RunStore = runstore.FS{}
 	diag := "queue-dir probe: EPERM"
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		w, err := store.StderrWriter(dir)
 		if err != nil {
 			t.Fatalf("run %d StderrWriter: %v", i, err)
@@ -651,7 +651,7 @@ func TestAppendResultErrorLineIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	var store runstore.RunStore = runstore.FS{}
 	res := Result{ErrorKind: "rate_limit", ErrorMessage: "hit the limit"}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		w, err := store.StderrWriter(dir)
 		if err != nil {
 			t.Fatalf("run %d StderrWriter: %v", i, err)
