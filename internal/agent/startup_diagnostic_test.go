@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // TestQueueOwnerStartupFailedRecognisesOutputSignature: the wrapper acpx
@@ -226,19 +229,30 @@ func TestQueueDirDiagnosticChmodsTheDirectoryNotAFile(t *testing.T) {
 // races, ...) would duplicate the section and confuse a reader into
 // thinking it happened twice. Guard against that with a marker check.
 func TestAppendStartupDiagnosticIdempotent(t *testing.T) {
+	// The diagnostic no longer dedups by re-reading the file; it rides the same
+	// RunStore stderr writer as the acpx stream (issue #1117). Idempotency
+	// across a Run retried in one worker Pod now comes from StderrWriter's
+	// per-run truncate: two runs against the same run dir still leave a single
+	// header. Exercise exactly that.
 	dir := t.TempDir()
-	stderrPath := filepath.Join(dir, "stderr")
-	if err := os.WriteFile(stderrPath, []byte("original acpx stderr\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	var store runstore.RunStore = runstore.FS{}
 	diag := "queue-dir probe: EPERM"
-	if err := appendStartupDiagnostic(stderrPath, diag); err != nil {
-		t.Fatalf("first append: %v", err)
+	for i := range 2 {
+		w, err := store.StderrWriter(dir)
+		if err != nil {
+			t.Fatalf("run %d StderrWriter: %v", i, err)
+		}
+		if _, err := w.Write([]byte("original acpx stderr\n")); err != nil {
+			t.Fatalf("run %d write acpx stderr: %v", i, err)
+		}
+		if err := writeStartupDiagnostic(w, diag); err != nil {
+			t.Fatalf("run %d writeStartupDiagnostic: %v", i, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("run %d close: %v", i, err)
+		}
 	}
-	if err := appendStartupDiagnostic(stderrPath, diag); err != nil {
-		t.Fatalf("second append: %v", err)
-	}
-	data, err := os.ReadFile(stderrPath)
+	data, err := os.ReadFile(filepath.Join(dir, StderrFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,24 +581,18 @@ func TestRunPreflightFailsFastOnUnchmodableQueueDir(t *testing.T) {
 // data.errorKind, formatted with acpx's own "·" separator so a grep for the
 // banner pattern finds it too.
 func TestAppendResultErrorLineIncludesKindAndMessage(t *testing.T) {
-	dir := t.TempDir()
-	stderrPath := filepath.Join(dir, "stderr")
-	banner := "[acpx] session agentloop-r-issue-1 (u) · /cwd · agent needs reconnect\n"
-	if err := os.WriteFile(stderrPath, []byte(banner), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// The banner stands in for acpx's stderr already streamed through the
+	// writer; the summary line must land after it.
+	var buf bytes.Buffer
+	buf.WriteString("[acpx] session agentloop-r-issue-1 (u) · /cwd · agent needs reconnect\n")
 	res := Result{
 		ErrorKind:    "rate_limit",
 		ErrorMessage: "Internal error: You've hit your session limit · resets 9:50pm (UTC)",
 	}
-	if err := appendResultErrorLine(stderrPath, "agentloop-r-issue-1", res); err != nil {
-		t.Fatalf("appendResultErrorLine: %v", err)
+	if err := writeResultErrorLine(&buf, "agentloop-r-issue-1", res); err != nil {
+		t.Fatalf("writeResultErrorLine: %v", err)
 	}
-	data, err := os.ReadFile(stderrPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(data)
+	got := buf.String()
 	if !strings.Contains(got, "rate_limit") {
 		t.Errorf("stderr missing errorKind:\n%s", got)
 	}
@@ -618,17 +626,12 @@ func TestAppendResultErrorLineIncludesKindAndMessage(t *testing.T) {
 // JSON-RPC error whose data.errorKind is empty. Rendering a bare "·" for
 // the missing segment would look broken; drop the segment cleanly instead.
 func TestAppendResultErrorLineOmitsKindWhenAbsent(t *testing.T) {
-	dir := t.TempDir()
-	stderrPath := filepath.Join(dir, "stderr")
+	var buf bytes.Buffer
 	res := Result{ErrorMessage: "something broke"}
-	if err := appendResultErrorLine(stderrPath, "agentloop-r-issue-1", res); err != nil {
-		t.Fatalf("appendResultErrorLine: %v", err)
+	if err := writeResultErrorLine(&buf, "agentloop-r-issue-1", res); err != nil {
+		t.Fatalf("writeResultErrorLine: %v", err)
 	}
-	data, err := os.ReadFile(stderrPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := string(data)
+	got := buf.String()
 	if !strings.Contains(got, "something broke") {
 		t.Errorf("stderr missing message:\n%s", got)
 	}
@@ -642,19 +645,28 @@ func TestAppendResultErrorLineOmitsKindWhenAbsent(t *testing.T) {
 // for the analogue on the queue-dir path). A second append must be a no-op
 // so an operator reading the file does not see the same error line twice.
 func TestAppendResultErrorLineIdempotent(t *testing.T) {
+	// Idempotency across a Run retried in one worker Pod comes from
+	// StderrWriter's per-run truncate, not a file re-read (issue #1117): two
+	// runs against the same run dir leave a single result-error header.
 	dir := t.TempDir()
-	stderrPath := filepath.Join(dir, "stderr")
-	if err := os.WriteFile(stderrPath, []byte("original acpx stderr\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	var store runstore.RunStore = runstore.FS{}
 	res := Result{ErrorKind: "rate_limit", ErrorMessage: "hit the limit"}
-	if err := appendResultErrorLine(stderrPath, "sess", res); err != nil {
-		t.Fatalf("first append: %v", err)
+	for i := range 2 {
+		w, err := store.StderrWriter(dir)
+		if err != nil {
+			t.Fatalf("run %d StderrWriter: %v", i, err)
+		}
+		if _, err := w.Write([]byte("original acpx stderr\n")); err != nil {
+			t.Fatalf("run %d write acpx stderr: %v", i, err)
+		}
+		if err := writeResultErrorLine(w, "sess", res); err != nil {
+			t.Fatalf("run %d writeResultErrorLine: %v", i, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("run %d close: %v", i, err)
+		}
 	}
-	if err := appendResultErrorLine(stderrPath, "sess", res); err != nil {
-		t.Fatalf("second append: %v", err)
-	}
-	data, err := os.ReadFile(stderrPath)
+	data, err := os.ReadFile(filepath.Join(dir, StderrFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,20 +684,13 @@ func TestAppendResultErrorLineIdempotent(t *testing.T) {
 // stderr file untouched — appending a bare "[acpx] session ...·" would
 // misdirect an operator by looking like a real error line.
 func TestAppendResultErrorLineNoopOnEmptyMessage(t *testing.T) {
-	dir := t.TempDir()
-	stderrPath := filepath.Join(dir, "stderr")
-	if err := os.WriteFile(stderrPath, []byte("original\n"), 0o644); err != nil {
-		t.Fatal(err)
+	var buf bytes.Buffer
+	buf.WriteString("original\n")
+	if err := writeResultErrorLine(&buf, "sess", Result{}); err != nil {
+		t.Fatalf("writeResultErrorLine: %v", err)
 	}
-	if err := appendResultErrorLine(stderrPath, "sess", Result{}); err != nil {
-		t.Fatalf("appendResultErrorLine: %v", err)
-	}
-	data, err := os.ReadFile(stderrPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "original\n" {
-		t.Errorf("stderr modified on empty message: %q", data)
+	if buf.String() != "original\n" {
+		t.Errorf("stderr modified on empty message: %q", buf.String())
 	}
 }
 
