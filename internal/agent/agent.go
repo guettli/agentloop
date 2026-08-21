@@ -484,6 +484,13 @@ func Run(ctx context.Context, spec StartSpec) error {
 			break
 		}
 
+		// The leader stages every run-dir file at <runDir>/<name>, so the run
+		// directory is the parent of the output path. Route the worker's
+		// output.json / stderr writes (and the read-back below) through the
+		// RunStore seam: the fs backend writes the same files byte-for-byte,
+		// while the grpc backend streams them to the leader (issue #1089).
+		runDir := filepath.Dir(spec.OutputPath)
+
 		runErr := func() error {
 			stdin, err := os.Open(os.DevNull)
 			if err != nil {
@@ -491,13 +498,13 @@ func Run(ctx context.Context, spec StartSpec) error {
 			}
 			defer func() { _ = stdin.Close() }()
 
-			out, err := os.Create(spec.OutputPath)
+			out, err := fsStore.OutputWriter(runDir)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = out.Close() }()
 
-			errf, err := os.Create(spec.StderrPath)
+			errf, err := fsStore.StderrWriter(runDir)
 			if err != nil {
 				return err
 			}
@@ -513,7 +520,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		}()
 
 		res := Result{}
-		if outBytes, readErr := os.ReadFile(spec.OutputPath); readErr == nil {
+		if outBytes, readErr := fsStore.GetOutput(runDir); readErr == nil {
 			res = ParseResult(outBytes)
 		}
 
