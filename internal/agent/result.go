@@ -754,9 +754,10 @@ func IsAuthError(res Result) bool {
 	return AuthError(res.ErrorMessage)
 }
 
-// ReadResult reads and parses runDir/OutputFile.
+// ReadResult reads and parses runDir/OutputFile. The read goes through the
+// RunStore seam (issue #1089); the fs backend reads the file as before.
 func ReadResult(runDir string) (Result, error) {
-	data, err := os.ReadFile(filepath.Join(runDir, OutputFile))
+	data, err := fsStore.GetOutput(runDir)
 	if err != nil {
 		return Result{}, err
 	}

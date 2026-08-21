@@ -35,13 +35,22 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
-// File names written inside a run directory (NNNN.meta/run-XXXX/).
+// fsStore is the filesystem RunStore backend the agent package routes its
+// worker-visible file I/O through. It wraps today's behaviour byte-for-byte;
+// the storage backend becomes selectable (fs→grpc) in a later phase of #1089.
+var fsStore runstore.RunStore = runstore.FS{}
+
+// File names written inside a run directory (NNNN.meta/run-XXXX/). These alias
+// the canonical names in internal/runstore, the storage seam the leader and
+// worker share (issue #1089), so both sides agree on the run-directory layout.
 const (
-	PromptFile = "prompt.md"
-	OutputFile = "output.json"
-	StderrFile = "stderr"
+	PromptFile = runstore.PromptFile
+	OutputFile = runstore.OutputFile
+	StderrFile = runstore.StderrFile
 
 	// ExeName is the executable base name recorded in the per-issue lock.
 	ExeName = "acpx"
@@ -452,18 +461,16 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 	return nil
 }
 
-// WritePrompt writes content to runDir/PromptFile and returns its path.
+// WritePrompt writes content to runDir/PromptFile and returns its path. The
+// write is routed through the RunStore seam (issue #1089); the fs backend keeps
+// today's behaviour byte-for-byte.
 func WritePrompt(runDir, content string) (string, error) {
-	path := filepath.Join(runDir, PromptFile)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return "", err
-	}
-	return path, nil
+	return fsStore.PutPrompt(runDir, content)
 }
 
 // AcpxConfigFile is the acpx-config filename staged in a run directory for the
 // Kubernetes worker Pod to load via --acpx-config.
-const AcpxConfigFile = "acpx-config"
+const AcpxConfigFile = runstore.ConfigFile
 
 // WriteConfig marshals c to runDir/AcpxConfigFile and returns its path.
 //
@@ -477,11 +484,7 @@ func WriteConfig(runDir string, c *Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(runDir, AcpxConfigFile)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return "", err
-	}
-	return path, nil
+	return fsStore.PutConfig(runDir, data)
 }
 
 // queueOwnerStartupSignature is the wrapper acpx throws when the detached
