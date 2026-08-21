@@ -145,6 +145,114 @@ func TestEnsureSessionArgs(t *testing.T) {
 	}
 }
 
+// TestParseConfigTools parses an acpx-config with two AI tools and checks the
+// tool list round-trips with its overrides intact.
+func TestParseConfigTools(t *testing.T) {
+	yaml := "agent: claude\nglobalArgs: [--approve-all]\n" +
+		"tools:\n" +
+		"  - name: openrouter-sonnet\n" +
+		"    label: ai/openrouter\n" +
+		"    agent: codex\n" +
+		"    promptArgs: [--model, anthropic/claude-sonnet-4]\n" +
+		"    account: openrouter\n" +
+		"  - name: claude-native\n" +
+		"    label: ai/claude\n"
+	c, err := ParseConfig([]byte(yaml))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if len(c.Tools) != 2 {
+		t.Fatalf("got %d tools, want 2", len(c.Tools))
+	}
+	if c.Tools[0].Name != "openrouter-sonnet" || c.Tools[0].Label != "ai/openrouter" ||
+		c.Tools[0].Agent != "codex" || c.Tools[0].Account != "openrouter" {
+		t.Errorf("tool[0] = %+v", c.Tools[0])
+	}
+}
+
+// TestParseConfigToolsValidation rejects tools that are missing a name/label or
+// that duplicate another tool's name or label.
+func TestParseConfigToolsValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"missing name", "agent: claude\ntools:\n  - label: ai/x\n", "name is required"},
+		{"missing label", "agent: claude\ntools:\n  - name: x\n", "label is required"},
+		{"dup name", "agent: claude\ntools:\n  - {name: x, label: ai/a}\n  - {name: x, label: ai/b}\n", "duplicate tool name"},
+		{"dup label", "agent: claude\ntools:\n  - {name: a, label: ai/x}\n  - {name: b, label: ai/x}\n", "duplicate tool label"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseConfig([]byte(tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveSelectsToolByLabel checks that an issue's labels pick the matching
+// tool, apply its overrides on top of the base, reset the fallback agent list
+// coherently, and strip the tool list from the result.
+func TestResolveSelectsToolByLabel(t *testing.T) {
+	base, err := ParseConfig([]byte(
+		"agent: claude\nglobalArgs: [--approve-all]\naccount: work\n" +
+			"tools:\n" +
+			"  - name: or\n    label: ai/openrouter\n    agent: codex\n    account: openrouter\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	// No tool label: base config, Tools cleared, base untouched.
+	got := base.Resolve([]string{"loop/code"})
+	if got.Agent != "claude" || got.Account != "work" || len(got.Tools) != 0 {
+		t.Errorf("no-match resolve = %+v", got)
+	}
+	if base.ResolvedTool([]string{"loop/code"}) != "" {
+		t.Errorf("ResolvedTool should be empty with no tool label")
+	}
+
+	// Tool label present: overrides applied, Agents reset to [codex].
+	got = base.Resolve([]string{"loop/code", "ai/openrouter"})
+	if got.Agent != "codex" || got.Account != "openrouter" {
+		t.Errorf("matched resolve = %+v", got)
+	}
+	if len(got.Agents) != 1 || got.Agents[0] != "codex" {
+		t.Errorf("Agents not reset to [codex]: %+v", got.Agents)
+	}
+	if len(got.GlobalArgs) != 1 || got.GlobalArgs[0] != "--approve-all" {
+		t.Errorf("base GlobalArgs should be inherited: %+v", got.GlobalArgs)
+	}
+	if got.Timeout != base.Timeout {
+		t.Errorf("Timeout should inherit base: got %d want %d", got.Timeout, base.Timeout)
+	}
+	if name := base.ResolvedTool([]string{"ai/openrouter"}); name != "or" {
+		t.Errorf("ResolvedTool = %q, want %q", name, "or")
+	}
+	// Base must be unmodified by Resolve.
+	if base.Agent != "claude" || base.Account != "work" {
+		t.Errorf("Resolve mutated base: %+v", base)
+	}
+}
+
+// TestResolveFirstToolWins: when an issue carries several tool labels, the
+// first tool in declaration order is selected deterministically.
+func TestResolveFirstToolWins(t *testing.T) {
+	base, err := ParseConfig([]byte(
+		"agent: claude\ntools:\n" +
+			"  - {name: first, label: ai/a, agent: codex}\n" +
+			"  - {name: second, label: ai/b, agent: gemini}\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	got := base.Resolve([]string{"ai/b", "ai/a"})
+	if got.Agent != "codex" {
+		t.Errorf("first-declared tool should win: got agent %q", got.Agent)
+	}
+}
+
 func TestRenderPrompt(t *testing.T) {
 	out := RenderPrompt("do the thing", Issue{Number: 7, Title: "Fix", URL: "http://x/7", Body: "details"})
 	for _, want := range []string{"do the thing", "Issue #7: Fix", "http://x/7", "details"} {

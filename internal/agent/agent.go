@@ -110,6 +110,45 @@ type Config struct {
 	// it is killed. Defaults to defaultTimeout when zero or unset.
 	// Set to -1 to disable the timeout entirely.
 	Timeout int `yaml:"timeout"`
+
+	// Tools is an optional list of named, label-selected acpx-config overrides
+	// — the operator's "AI tools". An issue that carries a tool's Label is
+	// dispatched with that tool's overrides applied on top of this base config
+	// (see Resolve); an issue with no tool label runs the base config. Every
+	// name and label is operator-chosen — agentloop bakes in no provider name.
+	Tools []ToolConfig `yaml:"tools"`
+}
+
+// ToolConfig is one named "AI tool": a label-selected override of the base
+// acpx-config. Operators list any number of these under the acpx-config's
+// `tools:` key to let a single repo route different issues to different agents
+// or accounts (e.g. a Claude subscription for most work, an OpenRouter-backed
+// agent for others) purely by adding a label to the issue.
+//
+// Name and Label are both operator-chosen and required, and each must be
+// unique across the config. When an issue carries Label, Config.Resolve
+// applies the tool's non-empty fields on top of the base config; a zero/unset
+// field inherits the base value, and a set field replaces it (slices replace
+// wholesale — they are not appended). Overriding Agent (or Agents) resets the
+// fallback agent list so the base agents cannot leak into the tool's run.
+type ToolConfig struct {
+	// Name is the operator-chosen identifier for this tool. Required, unique.
+	// It is not passed to acpx; it exists so operators (and logs) can refer to
+	// the tool by a stable, human-readable name.
+	Name string `yaml:"name"`
+
+	// Label is the operator-chosen issue label that selects this tool.
+	// Required, unique. Adding it to an issue routes that issue to this tool.
+	Label string `yaml:"label"`
+
+	// The remaining fields mirror Config and override it when the tool is
+	// selected. See Config for the meaning of each.
+	Agent      string   `yaml:"agent"`
+	Agents     []string `yaml:"agents"`
+	GlobalArgs []string `yaml:"globalArgs"`
+	PromptArgs []string `yaml:"promptArgs"`
+	Account    string   `yaml:"account"`
+	Timeout    int      `yaml:"timeout"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -149,7 +188,118 @@ func ParseConfig(data []byte) (*Config, error) {
 	if c.Timeout == 0 {
 		c.Timeout = defaultTimeout
 	}
+	if err := validateTools(c.Tools); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// validateTools enforces that every AI tool has a non-empty name and label and
+// that names and labels are each unique across the config. Selection is by
+// label, so a duplicate label would make routing ambiguous; a duplicate or
+// empty name would make the tool impossible to refer to unambiguously.
+func validateTools(tools []ToolConfig) error {
+	seenName := make(map[string]bool, len(tools))
+	seenLabel := make(map[string]bool, len(tools))
+	for i, tl := range tools {
+		if strings.TrimSpace(tl.Name) == "" {
+			return fmt.Errorf("tools[%d]: name is required", i)
+		}
+		if strings.TrimSpace(tl.Label) == "" {
+			return fmt.Errorf("tools[%d] (%q): label is required", i, tl.Name)
+		}
+		if seenName[tl.Name] {
+			return fmt.Errorf("tools[%d]: duplicate tool name %q", i, tl.Name)
+		}
+		if seenLabel[tl.Label] {
+			return fmt.Errorf("tools[%d] (%q): duplicate tool label %q", i, tl.Name, tl.Label)
+		}
+		seenName[tl.Name] = true
+		seenLabel[tl.Label] = true
+	}
+	return nil
+}
+
+// Resolve returns the acpx-config to run for an issue carrying the given label
+// names. When exactly one configured tool's Label is present, that tool's
+// overrides are applied on top of a copy of the base config; when several tool
+// labels are present the first tool in declaration order wins, so the outcome
+// is deterministic. With no tool label present (or no tools configured) the
+// base config is returned with its Tools list cleared.
+//
+// The returned config never carries Tools, so the value handed to the
+// dispatcher — and staged for the worker Pod — is always a plain, fully
+// resolved acpx-config. The receiver is left unmodified.
+func (c *Config) Resolve(labels []string) *Config {
+	if c == nil {
+		return nil
+	}
+	if len(c.Tools) > 0 {
+		present := make(map[string]bool, len(labels))
+		for _, l := range labels {
+			present[l] = true
+		}
+		for i := range c.Tools {
+			if present[c.Tools[i].Label] {
+				return c.applyTool(&c.Tools[i])
+			}
+		}
+	}
+	base := *c
+	base.Tools = nil
+	return &base
+}
+
+// ResolvedTool returns the name of the tool Resolve would select for the given
+// labels, or "" when none matches. Used for logging and issue-note attribution
+// so a reader can tell which AI tool produced a run.
+func (c *Config) ResolvedTool(labels []string) string {
+	if c == nil || len(c.Tools) == 0 {
+		return ""
+	}
+	present := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		present[l] = true
+	}
+	for i := range c.Tools {
+		if present[c.Tools[i].Label] {
+			return c.Tools[i].Name
+		}
+	}
+	return ""
+}
+
+// applyTool returns a copy of the base config with the tool's non-empty
+// overrides applied and Tools cleared. Overriding the agent selection resets
+// the fallback list (Agents) coherently so the base agents cannot leak into
+// the tool's run — Run iterates Config.Agents, not Config.Agent.
+func (c *Config) applyTool(tl *ToolConfig) *Config {
+	out := *c
+	out.Tools = nil
+	switch {
+	case len(tl.Agents) > 0:
+		out.Agents = append([]string(nil), tl.Agents...)
+		out.Agent = tl.Agents[0]
+		if tl.Agent != "" {
+			out.Agent = tl.Agent
+		}
+	case tl.Agent != "":
+		out.Agent = tl.Agent
+		out.Agents = []string{tl.Agent}
+	}
+	if tl.GlobalArgs != nil {
+		out.GlobalArgs = tl.GlobalArgs
+	}
+	if tl.PromptArgs != nil {
+		out.PromptArgs = tl.PromptArgs
+	}
+	if tl.Account != "" {
+		out.Account = tl.Account
+	}
+	if tl.Timeout != 0 {
+		out.Timeout = tl.Timeout
+	}
+	return &out
 }
 
 // Issue is the issue context passed to the agent in addition to the prompt.
