@@ -13,7 +13,10 @@
 - **Agent** — the AI assistant that does the actual work. Picked per
   repo and invoked through an adapter that abstracts over agent
   providers (Claude, Codex, Gemini, …) and keeps a persistent session
-  per issue so a mid-run crash can resume where it left off. The agent
+  per issue so a mid-run crash can resume where it left off.
+  Individual issues can override the repo's agent/account by label via
+  [AI tools](features.md#ai-tools) — operator-named `tools:` entries in
+  the acpx-config. The agent
   reads the issue title, body and comments, but only comments authored
   by the `usernames` / `botUsernames` allowlist are forwarded — random
   commenters (and agentloop's own automated notes) are filtered out —

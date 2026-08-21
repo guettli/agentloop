@@ -365,7 +365,7 @@ func (r *Runner) dispatchAnswer(ctx context.Context, n int, surface string, issu
 	session := r.answerSessionName(n)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,

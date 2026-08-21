@@ -650,7 +650,7 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 	session := r.sessionName(n, healScope(p))
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
