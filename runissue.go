@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/runstore"
+	"github.com/guettli/agentloop/internal/sessionsnap"
 )
 
 // preflightErrorKind is the error.data.errorKind tag ParseResult observes on
@@ -154,6 +156,23 @@ func newRunIssueCmd() *cobra.Command {
 				PromptPath: promptPath,
 				OutputPath: outputPath,
 				StderrPath: stderrPath,
+			}
+			// In grpc mode the acpx session store ($HOME/.acpx/sessions) is not
+			// carried by a PVC subPath, so the worker snapshots it through the run
+			// store: restore before the run so `acpx -s <session>` resumes prior
+			// conversation state, and persist after — even on failure, since a
+			// failed attempt still advances the conversation the next tick resumes.
+			if backend == runstore.BackendGRPC {
+				runDir := filepath.Dir(outputPath)
+				sessionsDir := acpxSessionsDir()
+				if err := restoreSession(store, runDir, sessionsDir); err != nil {
+					return fmt.Errorf("run-issue: restore session: %w", err)
+				}
+				defer func() {
+					if err := saveSession(store, runDir, sessionsDir); err != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: save session snapshot: %v\n", err)
+					}
+				}()
 			}
 			return agent.Run(cmd.Context(), spec)
 		},
@@ -306,6 +325,38 @@ func writePreflightFailure(outputPath, stderrPath string, cause error) error {
 	// under runDir. Routed through the seam so a grpc worker's preflight failure
 	// still reaches the leader (issue #1089).
 	return agent.WritePreflightFailure(filepath.Dir(outputPath), preflightErrorKind, cause)
+}
+
+// acpxSessionsDir is the acpx session store the worker snapshots in grpc mode.
+// It mirrors the dispatcher's $HOME/.acpx/sessions layout (isolateAcpxQueueDir).
+func acpxSessionsDir() string {
+	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
+}
+
+// restoreSession unpacks the run's stored session snapshot into sessionsDir so a
+// resumed run picks up prior conversation state. A first run for the session has
+// no snapshot yet — that is not an error, acpx creates the session fresh.
+func restoreSession(store runstore.RunStore, runDir, sessionsDir string) error {
+	rc, err := store.GetSessionSnapshot(runDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	return sessionsnap.Unpack(rc, sessionsDir)
+}
+
+// saveSession packs sessionsDir and stores it as the run's session snapshot. The
+// tar.gz is streamed through an io.Pipe so the whole session never buffers in
+// memory.
+func saveSession(store runstore.RunStore, runDir, sessionsDir string) error {
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(sessionsnap.Pack(sessionsDir, pw))
+	}()
+	return store.PutSessionSnapshot(runDir, pr)
 }
 
 // fetchRunInputs materialises the leader-staged run inputs for a PV-free
