@@ -9,6 +9,7 @@ package sessionsnap
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,11 +69,14 @@ func Pack(dir string, w io.Writer) error {
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			if _, err := io.Copy(tw, f); err != nil {
-				return fmt.Errorf("copy %s: %w", rel, err)
+			// Close now rather than defer: Walk stays in this closure for the
+			// whole tree, so a deferred close would leak an fd per file.
+			_, copyErr := io.Copy(tw, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return fmt.Errorf("copy %s: %w", rel, copyErr)
 			}
-			return nil
+			return closeErr
 		default:
 			// Symlinks, sockets, devices: skip.
 			return nil
@@ -96,7 +100,7 @@ func Unpack(r io.Reader, dest string) error {
 	if err != nil {
 		return fmt.Errorf("gzip: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
 
 	if err := os.MkdirAll(dest, 0o700); err != nil {
@@ -104,7 +108,7 @@ func Unpack(r io.Reader, dest string) error {
 	}
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -128,7 +132,7 @@ func Unpack(r io.Reader, dest string) error {
 				return err
 			}
 			if _, err := io.Copy(f, tr); err != nil {
-				f.Close()
+				_ = f.Close()
 				return fmt.Errorf("write %s: %w", hdr.Name, err)
 			}
 			if err := f.Close(); err != nil {

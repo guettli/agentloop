@@ -344,7 +344,7 @@ func restoreSession(store runstore.RunStore, runDir, sessionsDir string) error {
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	return sessionsnap.Unpack(rc, sessionsDir)
 }
 

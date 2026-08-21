@@ -74,8 +74,8 @@ func TestUnpackRejectsTraversal(t *testing.T) {
 	if _, err := io.WriteString(tw, "bad"); err != nil {
 		t.Fatal(err)
 	}
-	tw.Close()
-	gz.Close()
+	_ = tw.Close()
+	_ = gz.Close()
 
 	if err := Unpack(&buf, t.TempDir()); err == nil {
 		t.Fatal("want error for traversal entry, got nil")
