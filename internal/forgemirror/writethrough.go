@@ -8,32 +8,35 @@ import "fmt"
 // known change here so the next read observes it immediately. They are no-ops
 // when the row is not yet mirrored (a MarkDirty + reconcile will fill it).
 //
-// The setters below advance fetched_at AND updated_at to "now". Bumping
-// updated_at matters because downstream caches (notably the label-events sync
-// marker in CachedClient.ListIssueLabelEvents) key off it: without a bump, a
-// self-authored label change would leave the marker matching the pre-change
-// timestamp and serve stale label events on the next call. A later
-// authoritative reconcile still wins — UpsertIssue replaces updated_at with
-// the forge's value — so at most this bumps the mirror's clock a moment
-// ahead of the forge's, which the next reconcile corrects.
+// The issue setters advance fetched_at only, never updated_at. updated_at is
+// the forge's authoritative clock, and two things compare against it: the
+// UpsertIssue monotonic guard (excluded.updated_at > issues.updated_at) and the
+// reconcile stale-drop (mirrorRegistry.suppressAsSelfEcho). Stamping it with the
+// local wall clock here poisons both: a sub-second local "now" sits numerically
+// ahead of the forge's next same-second updated_at, so the authoritative state
+// is rejected as "older" — permanently, even by the hourly resync — until a
+// later forge edit advances updated_at past the local bump (issue #1092).
+//
+// The one thing that relied on the bump — the ListIssueLabelEvents sync marker,
+// which keys off updated_at to tell "changed" from "unchanged" — is now
+// invalidated explicitly by CachedClient.SetLabels (DeleteETag(LabelEventsKey))
+// on the self-authored path, so a self-authored label change still re-fetches
+// its timeline without corrupting the authoritative clock.
 
 // SetIssueLabels overwrites an issue row's label snapshot.
 func (m *Mirror) SetIssueLabels(n int, labels []string) error {
-	now := rfc3339(m.now())
-	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=?, updated_at=? WHERE number=?`,
-		marshalLabels(labels), now, now, n)
+	return m.exec(`UPDATE issues SET labels_json=?, fetched_at=? WHERE number=?`,
+		marshalLabels(labels), rfc3339(m.now()), n)
 }
 
 // SetIssueBody overwrites an issue row's body.
 func (m *Mirror) SetIssueBody(n int, body string) error {
-	now := rfc3339(m.now())
-	return m.exec(`UPDATE issues SET body=?, fetched_at=?, updated_at=? WHERE number=?`, body, now, now, n)
+	return m.exec(`UPDATE issues SET body=?, fetched_at=? WHERE number=?`, body, rfc3339(m.now()), n)
 }
 
 // SetIssueState overwrites an issue row's state (e.g. "closed").
 func (m *Mirror) SetIssueState(n int, state string) error {
-	now := rfc3339(m.now())
-	return m.exec(`UPDATE issues SET state=?, fetched_at=?, updated_at=? WHERE number=?`, state, now, now, n)
+	return m.exec(`UPDATE issues SET state=?, fetched_at=? WHERE number=?`, state, rfc3339(m.now()), n)
 }
 
 // SetPRLabels overwrites a PR row's label snapshot.

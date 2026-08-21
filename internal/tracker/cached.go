@@ -555,8 +555,9 @@ func (c *CachedClient) RerunFailedJobs(ctx context.Context, runID int64) error {
 }
 
 // ListIssueLabelEvents serves the issue's label timeline from the mirror unless
-// the issue changed since the timeline was last synced. A label add/remove
-// always bumps the issue's updated_at, so an unchanged updated_at means the
+// the issue changed since the timeline was last synced. A forge-side label
+// add/remove advances the issue's updated_at (and a self-authored one drops
+// this marker outright — see SetLabels), so an unchanged marker means the
 // mirrored (append-only) timeline is still complete — and the per-issue
 // GET /issues/{n}/events fetch, which paginates the whole event history and was
 // the top REST consumer (#628), becomes a zero-call mirror read on the common
@@ -746,6 +747,12 @@ func (c *CachedClient) SetLabels(ctx context.Context, number int, labels []strin
 		return err
 	}
 	_ = c.mirror.SetIssueLabels(number, labels)
+	// A self-authored label change adds a label event but no longer advances the
+	// issue's updated_at (write-through keeps updated_at forge-authoritative — see
+	// forgemirror/writethrough.go / issue #1092). Drop the label-events sync marker
+	// so the next ListIssueLabelEvents re-fetches the timeline instead of serving
+	// the pre-change one; forge-side changes still bust it via updated_at.
+	_ = c.mirror.DeleteETag(forgemirror.LabelEventsKey(number))
 	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
 	return nil
 }
