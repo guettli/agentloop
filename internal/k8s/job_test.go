@@ -81,7 +81,7 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
-	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
+	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	if len(containers) != 1 {
 		t.Fatalf("containers = %d, want 1", len(containers))
@@ -125,7 +125,7 @@ func TestOverlayWorkerCommandOverridesImage(t *testing.T) {
 	out := overlayWorkerCommand(template, "/bin/agentloop", "ghcr.io/acme/repo-dev:latest", "",
 		agent.Issue{Number: 7}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-		})
+		}, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
 	if c0["image"] != "ghcr.io/acme/repo-dev:latest" {
@@ -162,7 +162,7 @@ func TestOverlayDevcontainerWorker(t *testing.T) {
 	}
 	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest",
-		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec)
+		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
 
@@ -226,7 +226,7 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-		})
+		}, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
 	for _, e := range c0["env"].([]any) {
@@ -261,7 +261,7 @@ func TestOverlayWorkerCommandPreservesImagePullSecrets(t *testing.T) {
 	}
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	refs, ok := out["imagePullSecrets"].([]any)
 	if !ok || len(refs) != 1 {
 		t.Fatalf("imagePullSecrets dropped by overlay: %v", out["imagePullSecrets"])
@@ -278,7 +278,7 @@ func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	}
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	// Mutating the output should not touch the source template.
 	outContainers, _ := out["containers"].([]any)
 	if c0, ok := outContainers[0].(map[string]any); ok {
@@ -1302,7 +1302,7 @@ func pvcWorkerTemplate() PodSpec {
 func TestOverlayWorkerCommandIsolatesAcpxQueueDir(t *testing.T) {
 	out := overlayWorkerCommand(pvcWorkerTemplate(), "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	if got, want := acpxHomeMountPath(t, out), "/data/home/.acpx"; got != want {
 		t.Errorf("acpx home mountPath = %q, want %q", got, want)
 	}
@@ -1335,7 +1335,7 @@ func TestOverlayWorkerCommandIsolatesAcpxQueueDir(t *testing.T) {
 func TestOverlayWorkerCommandLetsAcpxOwnItsQueueDir(t *testing.T) {
 	out := overlayWorkerCommand(pvcWorkerTemplate(), "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	if m := mountAt(out, "/data/home/.acpx/queues"); m != nil {
 		t.Errorf("nothing may be mounted at .acpx/queues: a root-owned mountpoint makes acpx's chmod fail with EPERM "+
 			"and every run dies at queue-owner startup; got %v", m)
@@ -1356,7 +1356,7 @@ func TestOverlayWorkerCommandLetsAcpxOwnItsQueueDir(t *testing.T) {
 func TestOverlayWorkerCommandKeepsAcpxSessionsOnThePVC(t *testing.T) {
 	out := overlayWorkerCommand(pvcWorkerTemplate(), "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	m := mountAt(out, "/data/home/.acpx/sessions")
 	if m == nil {
 		t.Fatal("the private .acpx hides the persisted sessions; they must be mounted back from the PVC or conversation resume breaks")
@@ -1380,7 +1380,7 @@ func TestOverlayWorkerCommandComposesSessionsSubPath(t *testing.T) {
 	}
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	m := mountAt(out, "/data/home/.acpx/sessions")
 	if m == nil {
 		t.Fatal("no sessions mount")
@@ -1405,7 +1405,7 @@ func TestOverlayWorkerCommandLeavesUnsharedHomeAlone(t *testing.T) {
 	}
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	if hasAcpxHomeEmptyDir(out) {
 		t.Error("HOME is not on a shared volume: nothing to isolate, and an emptyDir over .acpx would throw the sessions away")
 	}
@@ -1417,7 +1417,7 @@ func TestOverlayDevcontainerWorkerIsolatesAcpxQueueDir(t *testing.T) {
 	out := overlayDevcontainerWorker(pvcWorkerTemplate(), "/agentloop-bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-		})
+		}, nil)
 	if got, want := acpxHomeMountPath(t, out), "/data/home/.acpx"; got != want {
 		t.Errorf("acpx home mountPath = %q, want %q", got, want)
 	}
@@ -1437,7 +1437,7 @@ func TestOverlayWorkerCommandWithoutHomeAddsNoQueueVolume(t *testing.T) {
 	}
 	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-	})
+	}, nil)
 	if got := acpxHomeMountPath(t, out); got != "" {
 		t.Errorf("unexpected acpx mount %q for a template without HOME", got)
 	}
@@ -1658,5 +1658,66 @@ func TestLiveTolerantOfUnreadablePodState(t *testing.T) {
 	d := liveTestDispatcher(t, ts.URL, now)
 	if !d.Live(lock.Info{Match: "worker-job"}) {
 		t.Fatal("Live = false for a Pod with an unparseable condition timestamp, want true")
+	}
+}
+
+// TestOverlayWorkerCommandGRPC verifies the PV-free dispatch: with a
+// GRPCWorkerConfig the worker gets the grpc backend, its clone inputs, and the
+// RunStore endpoint/token env — and NOT --acpx-config (it fetches config from
+// the store).
+func TestOverlayWorkerCommandGRPC(t *testing.T) {
+	template := PodSpec{
+		"restartPolicy": "Never",
+		"containers": []any{
+			map[string]any{"name": "worker", "image": "img", "env": []any{}},
+		},
+	}
+	issue := agent.Issue{Number: 42}
+	spec := agent.StartSpec{
+		Session:    "s",
+		CloneDir:   "/w/issues/42",
+		PromptPath: "/w/issues/42.meta/run-1/prompt.md",
+		OutputPath: "/w/issues/42.meta/run-1/output.json",
+		StderrPath: "/w/issues/42.meta/run-1/stderr",
+	}
+	grpc := &GRPCWorkerConfig{
+		RepoURL:          "https://forge/acme/repo.git",
+		HeadBranch:       "main",
+		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
+		Endpoint:         "agentloop-runstore.agentloop.svc:8090",
+		Token:            "s3cr3t",
+	}
+
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "/w/issues/42.meta/run-1/acpx-config", issue, spec, grpc)
+	c0, _ := out["containers"].([]any)[0].(map[string]any)
+	args, _ := c0["args"].([]string)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--storage-backend grpc",
+		"--repo-url https://forge/acme/repo.git",
+		"--head-branch main",
+		"--git-credential-helper !'/agentloop-bin/agentloop' git-credential",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args missing %q in %q", want, joined)
+		}
+	}
+	if strings.Contains(joined, "--acpx-config") {
+		t.Errorf("grpc mode must not pass --acpx-config; got %q", joined)
+	}
+
+	envs, _ := c0["env"].([]any)
+	got := map[string]string{}
+	for _, e := range envs {
+		m, _ := e.(map[string]any)
+		name, _ := m["name"].(string)
+		val, _ := m["value"].(string)
+		got[name] = val
+	}
+	if got["RUNSTORE_ENDPOINT"] != "agentloop-runstore.agentloop.svc:8090" {
+		t.Errorf("RUNSTORE_ENDPOINT = %q", got["RUNSTORE_ENDPOINT"])
+	}
+	if got["RUNSTORE_TOKEN"] != "s3cr3t" {
+		t.Errorf("RUNSTORE_TOKEN = %q", got["RUNSTORE_TOKEN"])
 	}
 }
