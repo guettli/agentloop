@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/guettli/agentloop/internal/runstore"
@@ -102,4 +105,69 @@ func TestRestoreSessionNoSnapshot(t *testing.T) {
 	if err := restoreSession(store, t.TempDir(), filepath.Join(t.TempDir(), "sessions")); err != nil {
 		t.Fatalf("restoreSession with no snapshot: %v", err)
 	}
+}
+
+// TestPrepareWorkerClone proves a grpc-mode worker reconstructs its clone from
+// the forge: it clones the requested branch fresh, lands the tracked file,
+// installs the credential helper for the agent's push, and points origin at the
+// forge. A local bare repo stands in for the forge (git accepts a filesystem
+// path as a URL; the helper is never invoked for a local clone).
+func TestPrepareWorkerClone(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	bare := filepath.Join(root, "forge.git")
+	git(t, "", "init", "--bare", "-b", "main", bare)
+
+	// Seed the forge with one commit on main.
+	work := filepath.Join(root, "work")
+	git(t, "", "clone", bare, work)
+	git(t, work, "config", "user.email", "t@example.com")
+	git(t, work, "config", "user.name", "tester")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-m", "init")
+	git(t, work, "push", "origin", "main")
+
+	dest := filepath.Join(root, "clone")
+	if err := prepareWorkerClone(ctx, bare, "main", dest, "!/bin/true"); err != nil {
+		t.Fatalf("prepareWorkerClone: %v", err)
+	}
+
+	// The tracked file is present.
+	if body, err := os.ReadFile(filepath.Join(dest, "README.md")); err != nil || string(body) != "hi" {
+		t.Fatalf("README.md = %q, err %v; want %q", body, err, "hi")
+	}
+	// The credential helper is installed for the agent's push.
+	if got := gitOut(t, dest, "config", "--get", "credential.helper"); got != "!/bin/true" {
+		t.Fatalf("credential.helper = %q, want %q", got, "!/bin/true")
+	}
+	// origin points at the forge, not any local cache.
+	if got := gitOut(t, dest, "remote", "get-url", "origin"); got != bare {
+		t.Fatalf("origin = %q, want %q", got, bare)
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func gitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %s: %v", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(string(out))
 }
