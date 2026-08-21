@@ -39,6 +39,18 @@ func newOTelTestServer(t *testing.T) (*Server, *otelstore.MemoryStore) {
 	return s, mem
 }
 
+// ciAuth gives a request a valid session cookie. The /ci/... routes are
+// session-guarded (issue #1066), so the render tests below must authenticate to
+// reach the handler at all.
+func ciAuth(t *testing.T, s *Server, r *http.Request) {
+	t.Helper()
+	sess, err := s.cfg.Store.NewSession("alice", time.Hour, s.now())
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
+}
+
 // TestNewRequiresOTelStore pins the fail-hard invariant from issue #646:
 // agentloop depends on the otelhouse ClickHouse infra with no fallback, so
 // constructing a Server without an OTelStore must be a hard configuration
@@ -98,6 +110,7 @@ func TestCIIndexRendersStoredTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	ciAuth(t, s, req)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -105,6 +118,33 @@ func TestCIIndexRendersStoredTraces(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "abc") {
 		t.Errorf("trace id not in index: %s", w.Body.String())
+	}
+}
+
+// The /ci/... viewer renders private-repo CI metadata and per-span log records,
+// so it rides the same session guard as /explore (issue #1066). A logged-out
+// browser navigation lands on the login page; a logged-out fetch gets a 401.
+func TestCIRequiresSession(t *testing.T) {
+	s, _ := newOTelTestServer(t)
+
+	for _, path := range []string{"/ci/", "/ci/abc"} {
+		nav := httptest.NewRequest(http.MethodGet, path, nil)
+		nav.Header.Set("Accept", "text/html,application/xhtml+xml")
+		nw := httptest.NewRecorder()
+		s.ServeHTTP(nw, nav)
+		if nw.Code != http.StatusSeeOther {
+			t.Errorf("GET %s (browser) status %d, want 303 to login", path, nw.Code)
+		}
+		if got := nw.Header().Get("Location"); got != "/" {
+			t.Errorf("GET %s Location = %q, want %q", path, got, "/")
+		}
+
+		fetch := httptest.NewRequest(http.MethodGet, path, nil)
+		fw := httptest.NewRecorder()
+		s.ServeHTTP(fw, fetch)
+		if fw.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s (fetch) status %d, want 401", path, fw.Code)
+		}
 	}
 }
 
@@ -137,6 +177,7 @@ func TestCIIndexListsOnlyCIRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	ciAuth(t, s, req)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -167,6 +208,7 @@ func TestCIIndexDropsRunsOutsideTheWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	ciAuth(t, s, req)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	if strings.Contains(w.Body.String(), "ancient") {
@@ -187,6 +229,7 @@ func TestCITracePage(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/ci/abc", nil)
+	ciAuth(t, s, req)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -197,6 +240,7 @@ func TestCITracePage(t *testing.T) {
 	}
 
 	miss := httptest.NewRequest(http.MethodGet, "/ci/nope", nil)
+	ciAuth(t, s, miss)
 	mw := httptest.NewRecorder()
 	s.ServeHTTP(mw, miss)
 	if mw.Code != http.StatusNotFound {
