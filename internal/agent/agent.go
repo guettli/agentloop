@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -491,6 +492,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		// while the grpc backend streams them to the leader (issue #1089).
 		runDir := filepath.Dir(spec.OutputPath)
 
+		var res Result
 		runErr := func() error {
 			stdin, err := os.Open(os.DevNull)
 			if err != nil {
@@ -502,12 +504,25 @@ func Run(ctx context.Context, spec StartSpec) error {
 			if err != nil {
 				return err
 			}
-			defer func() { _ = out.Close() }()
+			outClosed := false
+			closeOut := func() error {
+				if outClosed {
+					return nil
+				}
+				outClosed = true
+				return out.Close()
+			}
+			defer func() { _ = closeOut() }()
 
 			errf, err := fsStore.StderrWriter(runDir)
 			if err != nil {
 				return err
 			}
+			// The stderr writer stays open past cmd.Run so the failure-path
+			// diagnostics below ride the same write the acpx stderr stream did:
+			// on the shared volume in fs mode, and streamed to the leader in
+			// grpc mode, where spec.StderrPath does not exist so a reopen-append
+			// would drop them (issues #1089, #1117).
 			defer func() { _ = errf.Close() }()
 
 			cmd := exec.CommandContext(ctx, bin, runSpec.args()...)
@@ -516,42 +531,48 @@ func Run(ctx context.Context, spec StartSpec) error {
 			cmd.Stdout = out
 			cmd.Stderr = errf
 			setGracefulCancel(cmd)
-			return cmd.Run()
-		}()
+			runErr := cmd.Run()
 
-		res := Result{}
-		if outBytes, readErr := fsStore.GetOutput(runDir); readErr == nil {
-			res = ParseResult(outBytes)
-		}
+			// Flush output.json before reading it back so the diagnostics (and
+			// res, used by the caller) see the parsed acpx result — in grpc mode
+			// the bytes only reach the leader on Close.
+			_ = closeOut()
+			if outBytes, readErr := fsStore.GetOutput(runDir); readErr == nil {
+				res = ParseResult(outBytes)
+			}
 
-		if runErr != nil || !res.Success {
-			// On a queue-owner startup failure acpx swallows the child's
-			// cause (stdio:"ignore"; see issue #815) and reports only a bare
-			// "Session queue owner failed to start". Emit a self-diagnostic on
-			// the failing environment (queue-directory ownership, whether we
-			// can create and chmod a probe file there) and append it to the
-			// stderr file so the leader's escalation surfaces the real cause
-			// instead of the unhelpful wrapper. Best-effort: a diagnostic
-			// write failure is logged and not fatal to the run.
-			if queueOwnerStartupFailed(res, runErr) {
-				if diag := queueDirDiagnostic(os.Getenv("HOME")); diag != "" {
-					if err := appendStartupDiagnostic(spec.StderrPath, diag); err != nil {
-						slog.WarnContext(ctx, "writing acpx queue-dir diagnostic failed", "component", "agent", "err", err)
+			if runErr != nil || !res.Success {
+				// On a queue-owner startup failure acpx swallows the child's
+				// cause (stdio:"ignore"; see issue #815) and reports only a bare
+				// "Session queue owner failed to start". Emit a self-diagnostic
+				// on the failing environment (queue-directory ownership, whether
+				// we can create and chmod a probe file there) and append it to
+				// the stderr writer so the leader's escalation surfaces the real
+				// cause instead of the unhelpful wrapper. Best-effort: a
+				// diagnostic write failure is logged and not fatal to the run.
+				if queueOwnerStartupFailed(res, runErr) {
+					if diag := queueDirDiagnostic(os.Getenv("HOME")); diag != "" {
+						if err := writeStartupDiagnostic(errf, diag); err != nil {
+							slog.WarnContext(ctx, "writing acpx queue-dir diagnostic failed", "component", "agent", "err", err)
+						}
+					}
+				}
+
+				// Surface the JSON-RPC error from output.json to stderr so an
+				// operator reading the raw stderr file (kubectl logs, or the
+				// per-run stderr page) learns the actual cause of the failure,
+				// not just the cosmetic "agent needs reconnect" session banner
+				// acpx prints on every run (issue #936).
+				if res.ErrorMessage != "" {
+					if err := writeResultErrorLine(errf, runSpec.Session, res); err != nil {
+						slog.WarnContext(ctx, "writing acpx result-error line to stderr failed", "component", "agent", "err", err)
 					}
 				}
 			}
+			return runErr
+		}()
 
-			// Surface the JSON-RPC error from output.json to stderr so an
-			// operator reading the raw stderr file (kubectl logs, or the
-			// per-run stderr page) learns the actual cause of the failure,
-			// not just the cosmetic "agent needs reconnect" session banner
-			// acpx prints on every run (issue #936).
-			if res.ErrorMessage != "" {
-				if err := appendResultErrorLine(spec.StderrPath, runSpec.Session, res); err != nil {
-					slog.WarnContext(ctx, "writing acpx result-error line to stderr failed", "component", "agent", "err", err)
-				}
-			}
-
+		if runErr != nil || !res.Success {
 			lastErr = wrapRunErr(runErr, res, spec.StderrPath)
 
 			if i < len(agents)-1 && IsRateLimit(res) {
@@ -891,10 +912,10 @@ func queueDirDiagnostic(home string) string {
 	return buf.String()
 }
 
-// startupDiagnosticHeader marks the section appendStartupDiagnostic writes
-// so an operator scanning the stderr tail can spot it, and so a second run
-// that also fails does not double the diagnostic in the same file (only the
-// first append actually happens, subsequent appends are no-ops).
+// startupDiagnosticHeader marks the section writeStartupDiagnostic writes so
+// an operator scanning the stderr tail can spot it. A second run against the
+// same run dir does not double the diagnostic because StderrWriter truncates
+// the file afresh at the start of each run.
 const startupDiagnosticHeader = "--- agentloop startup diagnostic ---"
 
 // QueueDirPreflightErrorKind is the error.data.errorKind tag ParseResult
@@ -968,34 +989,32 @@ func WritePreflightFailure(runDir, errorKind string, cause error) error {
 	return ew.Close()
 }
 
-// resultErrorLineHeader marks the section appendResultErrorLine writes so a
-// retry of Run against the same stderr file inside one worker Pod does not
-// duplicate the summary line, mirroring startupDiagnosticHeader.
+// resultErrorLineHeader marks the section writeResultErrorLine writes,
+// mirroring startupDiagnosticHeader.
 const resultErrorLineHeader = "--- agentloop acpx result error ---"
 
-// appendResultErrorLine appends a one-line summary of the JSON-RPC error
-// parsed from output.json to stderrPath so an operator running
-// `tail -1 stderr` (kubectl logs, the per-run stderr page) sees the failure
-// class and message at a glance instead of just acpx's cosmetic
-// "agent needs reconnect" session banner. See issue #936 — every failed
-// run in the 2026-07-15 → 2026-07-19 window carried a single-line stderr
-// whose only content was the banner; the real error (rate_limit + reset
-// time, auth failure, ...) was buried in the multi-MB output.json.
+// writeResultErrorLine writes a one-line summary of the JSON-RPC error parsed
+// from output.json to w — the run's still-open stderr writer — so an operator
+// running `tail -1 stderr` (kubectl logs, the per-run stderr page) sees the
+// failure class and message at a glance instead of just acpx's cosmetic
+// "agent needs reconnect" session banner. See issue #936 — every failed run in
+// the 2026-07-15 → 2026-07-19 window carried a single-line stderr whose only
+// content was the banner; the real error (rate_limit + reset time, auth
+// failure, ...) was buried in the multi-MB output.json.
+//
+// It writes through the same RunStore stderr writer the acpx stream did, so on
+// a PV-free grpc-mode worker it reaches the leader's stderr file instead of a
+// local path that does not exist (issue #1117); the fresh-per-run truncate that
+// opened that writer is what keeps the line from repeating across runs.
 //
 // The line is formatted "[acpx] session <session> · <kind> · <message>"
 // (the errorKind segment is omitted when absent) so it composes with the
 // existing banner-shaped grep patterns operators already run against the
-// stderr file. A missing path or empty message is a no-op; a write failure
-// is returned so the caller can log it (the outer run error still
-// propagates).
-func appendResultErrorLine(stderrPath, session string, res Result) error {
-	if stderrPath == "" || res.ErrorMessage == "" {
+// stderr file. An empty message is a no-op; a write failure is returned so the
+// caller can log it (the outer run error still propagates).
+func writeResultErrorLine(w io.Writer, session string, res Result) error {
+	if res.ErrorMessage == "" {
 		return nil
-	}
-	if existing, err := os.ReadFile(stderrPath); err == nil {
-		if bytes.Contains(existing, []byte(resultErrorLineHeader)) {
-			return nil
-		}
 	}
 	var line strings.Builder
 	line.WriteString("[acpx]")
@@ -1009,40 +1028,20 @@ func appendResultErrorLine(stderrPath, session string, res Result) error {
 	}
 	line.WriteString(" · ")
 	line.WriteString(res.ErrorMessage)
-	f, err := os.OpenFile(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := fmt.Fprintf(f, "\n%s\n%s\n", resultErrorLineHeader, line.String()); err != nil {
-		return err
-	}
-	return nil
+	_, err := fmt.Fprintf(w, "\n%s\n%s\n", resultErrorLineHeader, line.String())
+	return err
 }
 
-// appendStartupDiagnostic appends the queue-dir diagnostic to the run's
-// stderr file so internal/loop.stderrTail folds it into the escalation
-// comment automatically. A missing or unwritable stderr path is not fatal —
-// the run is already failing; a diagnostic that we cannot persist is logged
-// and dropped by the caller.
-func appendStartupDiagnostic(stderrPath, diag string) error {
-	if stderrPath == "" || diag == "" {
+// writeStartupDiagnostic writes the queue-dir diagnostic to w — the run's
+// still-open stderr writer — so internal/loop.stderrTail folds it into the
+// escalation comment automatically. Like writeResultErrorLine it rides the same
+// RunStore stderr writer as the acpx stream, reaching the leader in grpc mode
+// (issue #1117). An empty diag is a no-op; a failure to persist the diagnostic
+// is not fatal — the run is already failing — and is logged by the caller.
+func writeStartupDiagnostic(w io.Writer, diag string) error {
+	if diag == "" {
 		return nil
 	}
-	// Read-then-append so we do not repeat the diagnostic if Run is retried
-	// against the same stderr file inside one Kubernetes worker Pod.
-	if existing, err := os.ReadFile(stderrPath); err == nil {
-		if bytes.Contains(existing, []byte(startupDiagnosticHeader)) {
-			return nil
-		}
-	}
-	f, err := os.OpenFile(stderrPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := fmt.Fprintf(f, "\n%s\n%s", startupDiagnosticHeader, diag); err != nil {
-		return err
-	}
-	return nil
+	_, err := fmt.Fprintf(w, "\n%s\n%s", startupDiagnosticHeader, diag)
+	return err
 }
