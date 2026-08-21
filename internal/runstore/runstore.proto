@@ -52,6 +52,18 @@ message SnapshotChunk {
   bytes data = 2;
 }
 
+// CredentialChunk streams the tar-gzipped Claude auth store ($HOME/.claude and
+// $HOME/.claude.json). Unlike SnapshotChunk it carries NO RunRef: the credential
+// is fleet-global (one per leader), not per-run. A PV-free worker pulls it before
+// a run and pushes the CLI-refreshed copy back after, so the leader stays the
+// durable source of truth for the OAuth token (issue #1089).
+message CredentialChunk {
+  bytes data = 1;
+}
+
+// GetCredentialRequest is empty: there is a single global credential to fetch.
+message GetCredentialRequest {}
+
 message Ack {}
 
 // RunStore is the leader-hosted service the worker calls. Reads of a file that
@@ -69,4 +81,9 @@ service RunStore {
 
   rpc PutSessionSnapshot(stream SnapshotChunk) returns (Ack);
   rpc GetSessionSnapshot(RunRef) returns (stream SnapshotChunk);
+
+  // Fleet-global Claude credential (not run-keyed): a PV-free worker pulls it
+  // before acpx and pushes the CLI-refreshed copy back after.
+  rpc PutCredential(stream CredentialChunk) returns (Ack);
+  rpc GetCredential(GetCredentialRequest) returns (stream CredentialChunk);
 }

@@ -27,42 +27,68 @@ import (
 func Pack(dir string, w io.Writer) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		// Nothing to pack yet: still emit a valid empty archive.
-		if err := tw.Close(); err != nil {
+	if _, err := os.Stat(dir); err == nil {
+		if err := tarTree(tw, dir, dir); err != nil {
 			return err
 		}
-		return gz.Close()
+	} else if !os.IsNotExist(err) {
+		// A missing dir is fine (empty archive); other stat errors are not.
+		return err
 	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gz.Close()
+}
 
-	walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+// PackEntries writes a gzip-compressed tar of the named entries (files or
+// directories, each given relative to base) to w, with archive names relative to
+// base so Unpack restores them directly under its destination. Missing entries
+// are skipped, so a leader with e.g. no $HOME/.claude.json yet still produces a
+// valid archive. Used for the fleet-global Claude credential blob, which spans
+// two entries at different depths under $HOME (.claude/ and .claude.json).
+func PackEntries(base string, entries []string, w io.Writer) error {
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		root := filepath.Join(base, e)
+		if _, err := os.Stat(root); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := tarTree(tw, base, root); err != nil {
+			return err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gz.Close()
+}
+
+// tarTree walks root and writes each regular file and directory to tw with an
+// archive name relative to base. The base directory itself (rel ".") is skipped.
+// Symlinks and other special files are skipped, since neither the acpx session
+// store nor the Claude credential store contains them and copying them across a
+// trust boundary would be a needless hazard.
+func tarTree(tw *tar.Writer, base, root string) error {
+	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if path == dir {
-			return nil // skip the root itself; entries are relative to it
-		}
-		rel, err := filepath.Rel(dir, path)
+		rel, err := filepath.Rel(base, path)
 		if err != nil {
 			return err
+		}
+		if rel == "." {
+			return nil
 		}
 		switch {
 		case info.IsDir():
-			hdr := &tar.Header{
-				Name:     rel + "/",
-				Mode:     0o700,
-				Typeflag: tar.TypeDir,
-			}
-			return tw.WriteHeader(hdr)
+			return tw.WriteHeader(&tar.Header{Name: rel + "/", Mode: 0o700, Typeflag: tar.TypeDir})
 		case info.Mode().IsRegular():
-			hdr := &tar.Header{
-				Name:     rel,
-				Mode:     0o600,
-				Size:     info.Size(),
-				Typeflag: tar.TypeReg,
-			}
-			if err := tw.WriteHeader(hdr); err != nil {
+			if err := tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o600, Size: info.Size(), Typeflag: tar.TypeReg}); err != nil {
 				return err
 			}
 			f, err := os.Open(path)
@@ -78,17 +104,9 @@ func Pack(dir string, w io.Writer) error {
 			}
 			return closeErr
 		default:
-			// Symlinks, sockets, devices: skip.
 			return nil
 		}
 	})
-	if walkErr != nil {
-		return walkErr
-	}
-	if err := tw.Close(); err != nil {
-		return err
-	}
-	return gz.Close()
 }
 
 // Unpack restores a Pack'd tar.gz stream into dest, creating dest and any
