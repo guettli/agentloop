@@ -1,18 +1,21 @@
 package runstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
+	"github.com/guettli/agentloop/internal/sessionsnap"
 )
 
 // Server is the leader-hosted RunStore service. It delegates every call to the
@@ -23,10 +26,20 @@ type Server struct {
 	runstorepb.UnimplementedRunStoreServer
 	base string
 	fs   FS
+	// credentialHome is the leader's $HOME, under which the fleet-global Claude
+	// credential (CredentialEntries) lives. Empty disables the credential RPCs.
+	credentialHome string
+	// credMu serialises credential reads/writes so a worker's PutCredential
+	// cannot interleave with another worker's read of the same files.
+	credMu sync.Mutex
 }
 
-// NewServer returns a RunStore server whose files live under base/<RunRef.Path>.
-func NewServer(base string) *Server { return &Server{base: base} }
+// NewServer returns a RunStore server whose per-run files live under
+// base/<RunRef.Path> and whose global Claude credential lives under
+// credentialHome (empty disables the credential RPCs).
+func NewServer(base, credentialHome string) *Server {
+	return &Server{base: base, credentialHome: credentialHome}
+}
 
 func (s *Server) runDir(ref *runstorepb.RunRef) string {
 	r := RunRef{Loop: ref.GetLoop(), Issue: int(ref.GetIssue()), RunTS: ref.GetRunTs()}
@@ -180,6 +193,80 @@ func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerSt
 	}
 }
 
+// PutCredential unpacks a worker's credential archive over the leader's durable
+// $HOME copy — how an in-run OAuth refresh persists. Serialised so concurrent
+// pushes cannot interleave writes to .credentials.json.
+func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]) error {
+	if s.credentialHome == "" {
+		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
+	}
+	r := &credentialRecvReader{stream: stream}
+	s.credMu.Lock()
+	err := sessionsnap.Unpack(r, s.credentialHome)
+	s.credMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return stream.SendAndClose(&runstorepb.Ack{})
+}
+
+// GetCredential streams the leader's Claude credential archive. It packs into a
+// buffer under the lock (the credential is small) and streams without holding
+// it, so a slow client cannot block a concurrent PutCredential. An
+// unauthenticated leader packs to a valid empty archive.
+func (s *Server) GetCredential(_ *runstorepb.GetCredentialRequest, stream grpc.ServerStreamingServer[runstorepb.CredentialChunk]) error {
+	if s.credentialHome == "" {
+		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
+	}
+	var buf bytes.Buffer
+	s.credMu.Lock()
+	err := sessionsnap.PackEntries(s.credentialHome, CredentialEntries, &buf)
+	s.credMu.Unlock()
+	if err != nil {
+		return err
+	}
+	data := buf.Bytes()
+	for len(data) > 0 {
+		n := chunkBytes
+		if n > len(data) {
+			n = len(data)
+		}
+		if err := stream.Send(&runstorepb.CredentialChunk{Data: data[:n]}); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// credentialRecvReader adapts the server's CredentialChunk client-stream into an
+// io.Reader for sessionsnap.Unpack.
+type credentialRecvReader struct {
+	stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]
+	buf    []byte
+	eof    bool
+}
+
+func (r *credentialRecvReader) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 && !r.eof {
+		msg, err := r.stream.Recv()
+		if errors.Is(err, io.EOF) {
+			r.eof = true
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		r.buf = msg.GetData()
+	}
+	if len(r.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
 // snapshotRecvReader adapts the server's SnapshotChunk stream into an io.Reader
 // for FS.PutSessionSnapshot. It yields the first message's data (usually empty,
 // the opening chunk) then each subsequent chunk.
@@ -209,18 +296,19 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Serve registers a RunStore server backed by base on lis and blocks until the
+// Serve registers a RunStore server backed by base (per-run files) and
+// credentialHome (the global Claude credential) on lis and blocks until the
 // listener errors or the server stops. token, when non-empty, is required as a
 // bearer credential on every RPC. It is the leader daemon's entry point for the
 // grpc backend.
-func Serve(lis net.Listener, base, token string) error {
+func Serve(lis net.Listener, base, credentialHome, token string) error {
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),
 		grpc.UnaryInterceptor(authUnary(token)),
 		grpc.StreamInterceptor(authStream(token)),
 	)
-	runstorepb.RegisterRunStoreServer(srv, NewServer(base))
+	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome))
 	return srv.Serve(lis)
 }
 

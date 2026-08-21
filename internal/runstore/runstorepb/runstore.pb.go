@@ -345,6 +345,92 @@ func (x *SnapshotChunk) GetData() []byte {
 	return nil
 }
 
+// CredentialChunk streams the tar-gzipped Claude auth store ($HOME/.claude and
+// $HOME/.claude.json). Unlike SnapshotChunk it carries NO RunRef: the credential
+// is fleet-global (one per leader), not per-run. A PV-free worker pulls it before
+// a run and pushes the CLI-refreshed copy back after, so the leader stays the
+// durable source of truth for the OAuth token (issue #1089).
+type CredentialChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CredentialChunk) Reset() {
+	*x = CredentialChunk{}
+	mi := &file_runstore_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CredentialChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CredentialChunk) ProtoMessage() {}
+
+func (x *CredentialChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_runstore_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CredentialChunk.ProtoReflect.Descriptor instead.
+func (*CredentialChunk) Descriptor() ([]byte, []int) {
+	return file_runstore_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *CredentialChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// GetCredentialRequest is empty: there is a single global credential to fetch.
+type GetCredentialRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetCredentialRequest) Reset() {
+	*x = GetCredentialRequest{}
+	mi := &file_runstore_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetCredentialRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetCredentialRequest) ProtoMessage() {}
+
+func (x *GetCredentialRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_runstore_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetCredentialRequest.ProtoReflect.Descriptor instead.
+func (*GetCredentialRequest) Descriptor() ([]byte, []int) {
+	return file_runstore_proto_rawDescGZIP(), []int{7}
+}
+
 type Ack struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -353,7 +439,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_runstore_proto_msgTypes[6]
+	mi := &file_runstore_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -365,7 +451,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_runstore_proto_msgTypes[6]
+	mi := &file_runstore_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -378,7 +464,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_runstore_proto_rawDescGZIP(), []int{6}
+	return file_runstore_proto_rawDescGZIP(), []int{8}
 }
 
 var File_runstore_proto protoreflect.FileDescriptor
@@ -403,8 +489,11 @@ const file_runstore_proto_rawDesc = "" +
 	"\x04data\x18\x02 \x01(\fR\x04data\"T\n" +
 	"\rSnapshotChunk\x12/\n" +
 	"\x03ref\x18\x01 \x01(\v2\x1d.agentloop.runstore.v1.RunRefR\x03ref\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x05\n" +
-	"\x03Ack2\x89\x06\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"%\n" +
+	"\x0fCredentialChunk\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"\x16\n" +
+	"\x14GetCredentialRequest\"\x05\n" +
+	"\x03Ack2\xc8\a\n" +
 	"\bRunStore\x12Y\n" +
 	"\tPutPrompt\x12&.agentloop.runstore.v1.PutBytesRequest\x1a$.agentloop.runstore.v1.PutBytesReply\x12Y\n" +
 	"\tPutConfig\x12&.agentloop.runstore.v1.PutBytesRequest\x1a$.agentloop.runstore.v1.PutBytesReply\x12P\n" +
@@ -414,7 +503,9 @@ const file_runstore_proto_rawDesc = "" +
 	"\tPutStderr\x12!.agentloop.runstore.v1.WriteChunk\x1a\x1a.agentloop.runstore.v1.Ack(\x01\x12P\n" +
 	"\tGetOutput\x12\x1d.agentloop.runstore.v1.RunRef\x1a$.agentloop.runstore.v1.GetBytesReply\x12X\n" +
 	"\x12PutSessionSnapshot\x12$.agentloop.runstore.v1.SnapshotChunk\x1a\x1a.agentloop.runstore.v1.Ack(\x01\x12[\n" +
-	"\x12GetSessionSnapshot\x12\x1d.agentloop.runstore.v1.RunRef\x1a$.agentloop.runstore.v1.SnapshotChunk0\x01B;Z9github.com/guettli/agentloop/internal/runstore/runstorepbb\x06proto3"
+	"\x12GetSessionSnapshot\x12\x1d.agentloop.runstore.v1.RunRef\x1a$.agentloop.runstore.v1.SnapshotChunk0\x01\x12U\n" +
+	"\rPutCredential\x12&.agentloop.runstore.v1.CredentialChunk\x1a\x1a.agentloop.runstore.v1.Ack(\x01\x12f\n" +
+	"\rGetCredential\x12+.agentloop.runstore.v1.GetCredentialRequest\x1a&.agentloop.runstore.v1.CredentialChunk0\x01B;Z9github.com/guettli/agentloop/internal/runstore/runstorepbb\x06proto3"
 
 var (
 	file_runstore_proto_rawDescOnce sync.Once
@@ -428,15 +519,17 @@ func file_runstore_proto_rawDescGZIP() []byte {
 	return file_runstore_proto_rawDescData
 }
 
-var file_runstore_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_runstore_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_runstore_proto_goTypes = []any{
-	(*RunRef)(nil),          // 0: agentloop.runstore.v1.RunRef
-	(*PutBytesRequest)(nil), // 1: agentloop.runstore.v1.PutBytesRequest
-	(*PutBytesReply)(nil),   // 2: agentloop.runstore.v1.PutBytesReply
-	(*GetBytesReply)(nil),   // 3: agentloop.runstore.v1.GetBytesReply
-	(*WriteChunk)(nil),      // 4: agentloop.runstore.v1.WriteChunk
-	(*SnapshotChunk)(nil),   // 5: agentloop.runstore.v1.SnapshotChunk
-	(*Ack)(nil),             // 6: agentloop.runstore.v1.Ack
+	(*RunRef)(nil),               // 0: agentloop.runstore.v1.RunRef
+	(*PutBytesRequest)(nil),      // 1: agentloop.runstore.v1.PutBytesRequest
+	(*PutBytesReply)(nil),        // 2: agentloop.runstore.v1.PutBytesReply
+	(*GetBytesReply)(nil),        // 3: agentloop.runstore.v1.GetBytesReply
+	(*WriteChunk)(nil),           // 4: agentloop.runstore.v1.WriteChunk
+	(*SnapshotChunk)(nil),        // 5: agentloop.runstore.v1.SnapshotChunk
+	(*CredentialChunk)(nil),      // 6: agentloop.runstore.v1.CredentialChunk
+	(*GetCredentialRequest)(nil), // 7: agentloop.runstore.v1.GetCredentialRequest
+	(*Ack)(nil),                  // 8: agentloop.runstore.v1.Ack
 }
 var file_runstore_proto_depIdxs = []int32{
 	0,  // 0: agentloop.runstore.v1.PutBytesRequest.ref:type_name -> agentloop.runstore.v1.RunRef
@@ -451,17 +544,21 @@ var file_runstore_proto_depIdxs = []int32{
 	0,  // 9: agentloop.runstore.v1.RunStore.GetOutput:input_type -> agentloop.runstore.v1.RunRef
 	5,  // 10: agentloop.runstore.v1.RunStore.PutSessionSnapshot:input_type -> agentloop.runstore.v1.SnapshotChunk
 	0,  // 11: agentloop.runstore.v1.RunStore.GetSessionSnapshot:input_type -> agentloop.runstore.v1.RunRef
-	2,  // 12: agentloop.runstore.v1.RunStore.PutPrompt:output_type -> agentloop.runstore.v1.PutBytesReply
-	2,  // 13: agentloop.runstore.v1.RunStore.PutConfig:output_type -> agentloop.runstore.v1.PutBytesReply
-	3,  // 14: agentloop.runstore.v1.RunStore.GetPrompt:output_type -> agentloop.runstore.v1.GetBytesReply
-	3,  // 15: agentloop.runstore.v1.RunStore.GetConfig:output_type -> agentloop.runstore.v1.GetBytesReply
-	6,  // 16: agentloop.runstore.v1.RunStore.PutOutput:output_type -> agentloop.runstore.v1.Ack
-	6,  // 17: agentloop.runstore.v1.RunStore.PutStderr:output_type -> agentloop.runstore.v1.Ack
-	3,  // 18: agentloop.runstore.v1.RunStore.GetOutput:output_type -> agentloop.runstore.v1.GetBytesReply
-	6,  // 19: agentloop.runstore.v1.RunStore.PutSessionSnapshot:output_type -> agentloop.runstore.v1.Ack
-	5,  // 20: agentloop.runstore.v1.RunStore.GetSessionSnapshot:output_type -> agentloop.runstore.v1.SnapshotChunk
-	12, // [12:21] is the sub-list for method output_type
-	3,  // [3:12] is the sub-list for method input_type
+	6,  // 12: agentloop.runstore.v1.RunStore.PutCredential:input_type -> agentloop.runstore.v1.CredentialChunk
+	7,  // 13: agentloop.runstore.v1.RunStore.GetCredential:input_type -> agentloop.runstore.v1.GetCredentialRequest
+	2,  // 14: agentloop.runstore.v1.RunStore.PutPrompt:output_type -> agentloop.runstore.v1.PutBytesReply
+	2,  // 15: agentloop.runstore.v1.RunStore.PutConfig:output_type -> agentloop.runstore.v1.PutBytesReply
+	3,  // 16: agentloop.runstore.v1.RunStore.GetPrompt:output_type -> agentloop.runstore.v1.GetBytesReply
+	3,  // 17: agentloop.runstore.v1.RunStore.GetConfig:output_type -> agentloop.runstore.v1.GetBytesReply
+	8,  // 18: agentloop.runstore.v1.RunStore.PutOutput:output_type -> agentloop.runstore.v1.Ack
+	8,  // 19: agentloop.runstore.v1.RunStore.PutStderr:output_type -> agentloop.runstore.v1.Ack
+	3,  // 20: agentloop.runstore.v1.RunStore.GetOutput:output_type -> agentloop.runstore.v1.GetBytesReply
+	8,  // 21: agentloop.runstore.v1.RunStore.PutSessionSnapshot:output_type -> agentloop.runstore.v1.Ack
+	5,  // 22: agentloop.runstore.v1.RunStore.GetSessionSnapshot:output_type -> agentloop.runstore.v1.SnapshotChunk
+	8,  // 23: agentloop.runstore.v1.RunStore.PutCredential:output_type -> agentloop.runstore.v1.Ack
+	6,  // 24: agentloop.runstore.v1.RunStore.GetCredential:output_type -> agentloop.runstore.v1.CredentialChunk
+	14, // [14:25] is the sub-list for method output_type
+	3,  // [3:14] is the sub-list for method input_type
 	3,  // [3:3] is the sub-list for extension type_name
 	3,  // [3:3] is the sub-list for extension extendee
 	0,  // [0:3] is the sub-list for field type_name
@@ -478,7 +575,7 @@ func file_runstore_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_runstore_proto_rawDesc), len(file_runstore_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

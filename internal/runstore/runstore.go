@@ -69,3 +69,24 @@ type RunStore interface {
 	// closes the returned reader.
 	GetSessionSnapshot(runDir string) (io.ReadCloser, error)
 }
+
+// CredentialEntries are the paths, relative to the leader's (and worker's)
+// $HOME, that make up the Claude auth store: the OAuth token dir and the account
+// identity file. The credential blob a PV-free worker pulls/pushes is a tar.gz of
+// exactly these.
+var CredentialEntries = []string{".claude", ".claude.json"}
+
+// CredentialSyncer transfers the fleet-global Claude credential between a
+// PV-free worker and the leader. It is separate from RunStore because the
+// credential is NOT keyed by a run: there is one credential per leader. Only the
+// grpc backend implements it — in fs mode the credential lives on the shared
+// volume and needs no transfer, so the worker skips the sync entirely.
+type CredentialSyncer interface {
+	// GetCredential streams the leader's Claude credential archive (tar.gz of
+	// CredentialEntries under $HOME). The caller closes the returned reader. An
+	// unauthenticated leader yields a valid empty archive, not an error.
+	GetCredential() (io.ReadCloser, error)
+	// PutCredential streams a credential archive back to the leader, which
+	// overwrites its durable copy so an in-run OAuth refresh persists.
+	PutCredential(r io.Reader) error
+}

@@ -83,12 +83,16 @@ func newDaemonCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
 				}
+				// credentialHome is the leader's $HOME, under which its durable
+				// Claude credential lives; the server packs/unpacks it for PV-free
+				// workers that pull it before a run and push the refreshed copy back.
+				credentialHome := os.Getenv("HOME")
 				go func() {
-					if serveErr := runstore.Serve(lis, resolvedData, os.Getenv("RUNSTORE_TOKEN")); serveErr != nil {
+					if serveErr := runstore.Serve(lis, resolvedData, credentialHome, os.Getenv("RUNSTORE_TOKEN")); serveErr != nil {
 						slog.Error("runstore gRPC server stopped", "err", serveErr)
 					}
 				}()
-				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData)
+				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
 
 			originList := splitOrigins(origins)

@@ -185,6 +185,18 @@ func newRunIssueCmd() *cobra.Command {
 			// failed attempt still advances the conversation the next tick resumes.
 			if backend == runstore.BackendGRPC {
 				runDir := filepath.Dir(outputPath)
+				home := os.Getenv("HOME")
+				// The Claude OAuth credential is fleet-global shared state that
+				// lived on the PVC; pull it so acpx authenticates, and push the
+				// CLI-refreshed copy back after the run so the leader stays current.
+				if err := restoreCredential(store, home); err != nil {
+					return fmt.Errorf("run-issue: restore credential: %w", err)
+				}
+				defer func() {
+					if err := saveCredential(store, home); err != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
+					}
+				}()
 				sessionsDir := acpxSessionsDir()
 				if err := restoreSession(store, runDir, sessionsDir); err != nil {
 					return fmt.Errorf("run-issue: restore session: %w", err)
@@ -369,6 +381,42 @@ func prepareWorkerClone(ctx context.Context, repoURL, headBranch, cloneDir, help
 		return fmt.Errorf("activate pre-commit: %w", err)
 	}
 	return nil
+}
+
+// restoreCredential pulls the leader's fleet-global Claude credential into the
+// worker's $HOME so acpx can authenticate. It is a no-op for the fs backend
+// (which does not implement CredentialSyncer — the credential is already on the
+// shared volume) so callers need not branch on the backend.
+func restoreCredential(store runstore.RunStore, home string) error {
+	cs, ok := store.(runstore.CredentialSyncer)
+	if !ok {
+		return nil
+	}
+	rc, err := cs.GetCredential()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+	return sessionsnap.Unpack(rc, home)
+}
+
+// saveCredential pushes the worker's (CLI-refreshed) Claude credential back to
+// the leader so its durable copy stays current. No-op for the fs backend. It
+// skips the push when the run never established a credential, so a failed auth
+// cannot clobber the leader's good copy with an empty one.
+func saveCredential(store runstore.RunStore, home string) error {
+	cs, ok := store.(runstore.CredentialSyncer)
+	if !ok {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", ".credentials.json")); err != nil {
+		return nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(sessionsnap.PackEntries(home, runstore.CredentialEntries, pw))
+	}()
+	return cs.PutCredential(pr)
 }
 
 // acpxSessionsDir is the acpx session store the worker snapshots in grpc mode.
