@@ -1189,6 +1189,69 @@ func TestJobDispatcherDiagnosticsSkipsLogWhenContainerWaiting(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode verifies that a grpc-mode
+// (PV-free) dispatcher never hits the kubelet container-log endpoint — which
+// 502s on a Liqo virtual node — but still collects Events and records that the
+// pod log is unavailable there (issue #1120).
+func TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error",
+				}},
+			}},
+		},
+	}}
+	events := []Event{{
+		Type: "Warning", Reason: "BackOff",
+		Message: "Back-off restarting failed container",
+	}}
+	// Serve 502 on the log endpoint (as the API server does for a virtual-node
+	// worker) and fail the test if it is ever reached: grpc mode must skip it.
+	logFetched := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/log"):
+			logFetched = true
+			writeAPIError(w, http.StatusBadGateway, "BadGateway", "502 Bad Gateway")
+		case strings.Contains(r.URL.Path, "/events"):
+			_ = json.NewEncoder(w).Encode(eventList{Items: events})
+		case strings.Contains(r.URL.Path, "/pods"):
+			_ = json.NewEncoder(w).Encode(podList{Items: pods})
+		default:
+			writeAPIError(w, http.StatusNotFound, "NotFound", r.URL.Path)
+		}
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop", GRPC: &GRPCWorkerConfig{}}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("Diagnostics on a virtual node should not surface an error, got %v", err)
+	}
+	if logFetched {
+		t.Error("grpc-mode Diagnostics must not hit the kubelet container-log endpoint")
+	}
+	if len(diag.PodLog) != 0 {
+		t.Errorf("PodLog should be empty on a virtual node, got %q", diag.PodLog)
+	}
+	if diag.PodLogUnavailable == "" {
+		t.Error("PodLogUnavailable should explain why the container log is missing")
+	}
+	if len(diag.Events) == 0 {
+		t.Fatal("Events should still be collected for a virtual-node worker")
+	}
+	if !strings.Contains(diag.Events[0], "Back-off restarting") {
+		t.Errorf("event line missing BackOff: %q", diag.Events[0])
+	}
+}
+
 func TestJobDispatcherDiagnosticsEmptyMatchIsNoop(t *testing.T) {
 	d := &JobDispatcher{Namespace: "agentloop"}
 	diag, err := d.Diagnostics(context.Background(), lock.Info{})
