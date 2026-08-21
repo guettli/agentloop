@@ -296,6 +296,25 @@ func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.Sta
 	return r.dispatcher().Start(ctx, issue, spec)
 }
 
+// acpxFor resolves the acpx-config to run for a specific issue. When the
+// repo's acpx-config declares AI tools (see agent.ToolConfig) and the issue
+// carries a tool's label, the returned config is the base config with that
+// tool's overrides applied; otherwise it is the base config. The result never
+// carries the tool list, so the worker Pod only ever sees a plain resolved
+// config. A nil r.Acpx passes through unchanged (defensive; a live loop always
+// has one).
+func (r *Runner) acpxFor(ctx context.Context, issue forges.Issue) *agent.Config {
+	if r.Acpx == nil {
+		return nil
+	}
+	labels := labelNames(issue)
+	if tool := r.Acpx.ResolvedTool(labels); tool != "" {
+		slog.InfoContext(ctx, "issue routed to AI tool by label",
+			"component", "loop", "issue", issue.Number, "tool", tool)
+	}
+	return r.Acpx.Resolve(labels)
+}
+
 // promptTimeoutSecs returns the prompt's per-run timeout budget in whole
 // seconds, for use as StartSpec.TimeoutSecs. Zero means "no per-prompt
 // override" — the dispatcher then falls back to the loop-wide acpx-config
@@ -1979,7 +1998,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -2099,7 +2118,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -2435,7 +2454,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -3319,7 +3338,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -3553,7 +3572,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -4513,7 +4532,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.Acpx,
+		Config:      r.acpxFor(ctx, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,

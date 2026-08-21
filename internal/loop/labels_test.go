@@ -1,10 +1,41 @@
 package loop
 
 import (
+	"context"
 	"testing"
 
 	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
+
+// TestAcpxForRoutesByLabel checks that acpxFor applies an AI tool's overrides
+// when the issue carries the tool's label and returns the base config
+// otherwise.
+func TestAcpxForRoutesByLabel(t *testing.T) {
+	base, err := agent.ParseConfig([]byte(
+		"agent: claude\ntools:\n  - {name: or, label: ai/openrouter, agent: codex}\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	r := &Runner{Acpx: base}
+
+	plain := r.acpxFor(context.Background(), forges.Issue{Number: 1})
+	if plain.Agent != "claude" {
+		t.Errorf("unlabelled issue: agent = %q, want claude", plain.Agent)
+	}
+
+	routed := r.acpxFor(context.Background(), forges.Issue{
+		Number: 2,
+		Labels: []forges.Label{{Name: "ai/openrouter"}},
+	})
+	if routed.Agent != "codex" {
+		t.Errorf("labelled issue: agent = %q, want codex", routed.Agent)
+	}
+	if len(routed.Tools) != 0 {
+		t.Errorf("resolved config must not carry tools: %+v", routed.Tools)
+	}
+}
 
 func TestSortByPriorityOldestFirst(t *testing.T) {
 	issues := []forges.Issue{
