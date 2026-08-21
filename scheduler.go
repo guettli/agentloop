@@ -23,6 +23,7 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/ratelimits"
+	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -149,6 +150,17 @@ type schedulerOpts struct {
 	Interval    time.Duration
 	LeaseName   string
 	JobTemplate string
+
+	// StorageBackend selects how workers exchange run files with the leader:
+	// BackendFS (shared volume, default) or BackendGRPC (PV-free workers dial the
+	// leader's RunStore; issue #1089). In grpc mode the dispatcher factory stamps
+	// each loop's JobDispatcher with a GRPCWorkerConfig.
+	StorageBackend runstore.Backend
+	// RunStoreEndpoint is the gRPC address PV-free workers dial (the leader's
+	// in-cluster Service); RunStoreToken is the bearer token they present. Both
+	// are read from the daemon's env and used only when StorageBackend is grpc.
+	RunStoreEndpoint string
+	RunStoreToken    string
 
 	// ConfigDB is the v2 "config in the DB" store the tick reads its repo set
 	// from (issue #661). Required: the v1 file loader is gone (issue #687), so
@@ -335,6 +347,19 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)
 		if err != nil {
 			return nil, fmt.Errorf("build dispatcher for loop %s: %w", r.Name, err)
+		}
+		if opts.StorageBackend == runstore.BackendGRPC {
+			// PV-free workers: the branch is always the base branch (the leader
+			// resets its clone to base every dispatch; the agent recovers its PR
+			// branch in-session), and the credential helper uses the worker-binary
+			// path so it resolves inside a devcontainer worker too.
+			d.GRPC = &k8s.GRPCWorkerConfig{
+				RepoURL:          r.Config.RepoURL,
+				HeadBranch:       r.Config.HeadBranch,
+				CredentialHelper: workerHelperCmd(binary),
+				Endpoint:         opts.RunStoreEndpoint,
+				Token:            opts.RunStoreToken,
+			}
 		}
 		return d, nil
 	}, nil

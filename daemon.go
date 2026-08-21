@@ -386,6 +386,14 @@ func newDaemonCmd() *cobra.Command {
 				RateLimits:   rateLimits,
 				ForgeAuth:    forgeAuth,
 				Mirrors:      mirrors,
+				// PV-free worker dispatch (issue #1089). When the leader hosts the
+				// RunStore server (backend==grpc) it also tells each worker how to
+				// reach it: RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS,
+				// RUNSTORE_TOKEN the shared bearer token — both from the daemon's env
+				// (the same token the server above authenticates with).
+				StorageBackend:   backend,
+				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
+				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
 			}
 			factory, err := schedulerDispatcherFactory(ctx, client, schedOpts)
 			if err != nil {
