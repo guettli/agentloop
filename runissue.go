@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/doctor"
@@ -70,6 +71,9 @@ func newRunIssueCmd() *cobra.Command {
 		outputPath     string
 		stderrPath     string
 		storageBackend string
+		repoURL        string
+		headBranch     string
+		credHelper     string
 	)
 	cmd := &cobra.Command{
 		Use:           "run-issue",
@@ -99,6 +103,23 @@ func newRunIssueCmd() *cobra.Command {
 			agent.SetStore(store)
 			if session == "" || cloneDir == "" || promptPath == "" || outputPath == "" || stderrPath == "" {
 				return fmt.Errorf("--session, --clone-dir, --prompt, --output and --stderr are all required")
+			}
+			// In grpc mode the leader no longer pre-seeds the clone on a shared
+			// volume, so the worker clones the repo fresh from the forge itself
+			// (issue #1089). A fresh clone is always at the branch's forge tip, so
+			// none of the leader's stale-clone syncing is needed here — just the
+			// same push-auth (credential helper) and pre-commit setup the leader
+			// used to install before dispatch.
+			if backend == runstore.BackendGRPC {
+				if repoURL == "" || headBranch == "" || credHelper == "" {
+					return fmt.Errorf("--repo-url, --head-branch and --git-credential-helper are required with --storage-backend=grpc")
+				}
+				if err := prepareWorkerClone(cmd.Context(), repoURL, headBranch, cloneDir, credHelper); err != nil {
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					os.Exit(preflightExitCode)
+				}
 			}
 			if err := workerPreflight(cmd.Context(), cloneDir); err != nil {
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
@@ -187,6 +208,9 @@ func newRunIssueCmd() *cobra.Command {
 	cmd.Flags().StringVar(&outputPath, "output", "", "where to write the acpx JSON output stream")
 	cmd.Flags().StringVar(&stderrPath, "stderr", "", "where to write acpx stderr")
 	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker-visible file I/O backend: "fs" (shared volume, default) or "grpc" (dial the leader; issue #1089)`)
+	cmd.Flags().StringVar(&repoURL, "repo-url", "", "forge repo URL to clone (grpc mode only; the leader stages the clone on the shared volume in fs mode)")
+	cmd.Flags().StringVar(&headBranch, "head-branch", "", "branch to check out in the fresh clone (grpc mode only): the base branch for a new issue, the PR head branch on resume")
+	cmd.Flags().StringVar(&credHelper, "git-credential-helper", "", "git credential.helper callback the worker installs for clone/push auth (grpc mode only)")
 	return cmd
 }
 
@@ -325,6 +349,26 @@ func writePreflightFailure(outputPath, stderrPath string, cause error) error {
 	// under runDir. Routed through the seam so a grpc worker's preflight failure
 	// still reaches the leader (issue #1089).
 	return agent.WritePreflightFailure(filepath.Dir(outputPath), preflightErrorKind, cause)
+}
+
+// prepareWorkerClone materialises a PV-free (grpc-backend) worker's clone the
+// way the leader used to before dispatch, but from the forge instead of a
+// shared-volume cache: it clones headBranch fresh (clone.Ensure authenticates
+// via the credential helper), installs that helper into the clone so the agent's
+// push authenticates, and activates pre-commit hooks if the repo ships a config.
+// Because every run clones fresh, the checkout is already at the branch's forge
+// tip — the leader's stale-clone syncBranch step is unnecessary here.
+func prepareWorkerClone(ctx context.Context, repoURL, headBranch, cloneDir, helper string) error {
+	if err := clone.Ensure(ctx, repoURL, headBranch, cloneDir, helper); err != nil {
+		return fmt.Errorf("clone %s (%s): %w", repoURL, headBranch, err)
+	}
+	if err := gitcred.Install(ctx, cloneDir, helper); err != nil {
+		return fmt.Errorf("install credential helper: %w", err)
+	}
+	if err := clone.ActivatePreCommit(ctx, cloneDir); err != nil {
+		return fmt.Errorf("activate pre-commit: %w", err)
+	}
+	return nil
 }
 
 // acpxSessionsDir is the acpx session store the worker snapshots in grpc mode.
