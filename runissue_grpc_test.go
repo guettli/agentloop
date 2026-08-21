@@ -62,3 +62,44 @@ func TestFetchRunInputsMissingPrompt(t *testing.T) {
 		t.Fatal("want error for missing prompt, got nil")
 	}
 }
+
+// TestSessionSnapshotRoundTrip proves the worker persists its acpx session
+// after a run and restores it before the next, through the RunStore contract.
+func TestSessionSnapshotRoundTrip(t *testing.T) {
+	var store runstore.FS
+	runDir := t.TempDir()
+
+	// A session tree as acpx would leave it, then save it.
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "conv"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "conv", "state.json"), []byte(`{"turns":3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSession(store, runDir, src); err != nil {
+		t.Fatalf("saveSession: %v", err)
+	}
+
+	// A cold worker restores it into an empty sessions dir.
+	dest := filepath.Join(t.TempDir(), "sessions")
+	if err := restoreSession(store, runDir, dest); err != nil {
+		t.Fatalf("restoreSession: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "conv", "state.json"))
+	if err != nil {
+		t.Fatalf("restored state: %v", err)
+	}
+	if string(got) != `{"turns":3}` {
+		t.Fatalf("restored = %q", got)
+	}
+}
+
+// TestRestoreSessionNoSnapshot: the first run for a session has no snapshot and
+// restore is a clean no-op, not an error.
+func TestRestoreSessionNoSnapshot(t *testing.T) {
+	var store runstore.FS
+	if err := restoreSession(store, t.TempDir(), filepath.Join(t.TempDir(), "sessions")); err != nil {
+		t.Fatalf("restoreSession with no snapshot: %v", err)
+	}
+}
