@@ -1,9 +1,12 @@
 <script lang="ts">
   // "Waiting for you" view (issue #1037): the issues whose next move is a
   // human's, in three ordered sections — NeedSupervisor first, then PRs ready
-  // to merge, then the remaining issues waiting for a human. Inlined at the top
-  // of the dashboard (cross-repo, with a repo filter) and at the top of each
-  // repo page (scoped to that repo via the `repo` prop, no filter).
+  // to merge, then the remaining issues waiting for a human. The backend orders
+  // the first two sections oldest-activity first and the "Waiting for human"
+  // section newest-first (issue #1124); this view renders each in the order it
+  // receives them. Inlined at the top of the dashboard (cross-repo, with a repo
+  // filter) and at the top of each repo page (scoped to that repo via the
+  // `repo` prop, no filter).
   import type { WaitingForYouView, WaitingRow } from "./api/client";
   import { links, navigate } from "./router";
   import { statusOf } from "./issueStatus";

@@ -2458,8 +2458,9 @@ export interface components {
             prsReady: components["schemas"]["WaitingRow"][];
             /**
              * @description The remaining issues waiting on a human (plan questions answered,
-             *     plan done, code done without an open code PR, …), oldest agent
-             *     activity first.
+             *     plan done, code done without an open code PR, …), newest agent
+             *     activity first (issue #1124) — matching the "Newest at top"
+             *     convention the loop-view issue list already uses.
              */
             waitingHuman: components["schemas"]["WaitingRow"][];
             /**

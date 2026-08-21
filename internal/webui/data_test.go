@@ -1783,7 +1783,7 @@ func TestRecentIssues_TiebreakOnIssueNumber(t *testing.T) {
 	}
 }
 
-// TestWaitingForYou pins the three-section split, the oldest-first ordering and
+// TestWaitingForYou pins the three-section split, the section orderings and
 // the per-loop counts of the "Waiting for you" view (issue #1037): a
 // NeedSupervisor escalation, a code-done issue with an open PR ready to merge,
 // two plain human waits, and an agent-owned issue that must be excluded.
@@ -1812,7 +1812,8 @@ func TestWaitingForYou(t *testing.T) {
 		"code-pr-number": "201",
 		"code-pr-url":    "https://forge.example/pr/201",
 	})
-	// alpha#3 — plain human wait, older run than zeta#5 so it sorts first.
+	// alpha#3 — plain human wait, older run than zeta#5 so it sorts last now
+	// that WaitingHuman is newest-first (issue #1124).
 	writeIssue(t, dataDir, "alpha", 3, issueFixture{
 		prompt:    "plan",
 		runStart:  now.Add(-5 * time.Hour),
@@ -1821,7 +1822,7 @@ func TestWaitingForYou(t *testing.T) {
 	// alpha#4 — agent still owes the next move (loop/plan label, no run): the
 	// view must exclude it.
 	writeIssue(t, dataDir, "alpha", 4, issueFixture{prompt: "plan"})
-	// zeta#5 — plain human wait, fresher run so it sorts after alpha#3.
+	// zeta#5 — plain human wait, fresher run so it sorts before alpha#3.
 	writeIssue(t, dataDir, "zeta", 5, issueFixture{
 		prompt:    "plan",
 		runStart:  now.Add(-1 * time.Hour),
@@ -1877,8 +1878,8 @@ func TestWaitingForYou(t *testing.T) {
 	if len(view.PRsReady) == 1 && view.PRsReady[0].CodePRNumber != 201 {
 		t.Errorf("PRsReady[0].CodePRNumber = %d, want 201", view.PRsReady[0].CodePRNumber)
 	}
-	// Oldest agent activity first: alpha#3 (-5h) before zeta#5 (-1h).
-	assertRows("WaitingHuman", view.WaitingHuman, [][2]any{{"alpha", 3}, {"zeta", 5}})
+	// Newest agent activity first (issue #1124): zeta#5 (-1h) before alpha#3 (-5h).
+	assertRows("WaitingHuman", view.WaitingHuman, [][2]any{{"zeta", 5}, {"alpha", 3}})
 
 	if got := view.Counts["alpha"]; got != 3 {
 		t.Errorf("Counts[alpha] = %d, want 3", got)
