@@ -210,7 +210,7 @@ type Config struct {
 	//
 	// This handler authenticates NOTHING on its own; it is a read-only SQL
 	// endpoint that expects its host to decide who may reach it. It is
-	// registered only behind exploreGuard, and must never be registered
+	// registered only behind sessionGuard, and must never be registered
 	// without it.
 	Explore http.Handler
 
@@ -429,11 +429,17 @@ func (s *Server) routes() {
 	// CI viewer. cfg.OTelStore is required (validated in New), so the routes
 	// are always registered. Producers (agentloop itself, Dagger) export OTLP
 	// to the multi-tenant otelhouse gateway, which lands the data in the
-	// shared ClickHouse; the daemon queries those tables read-only. The viewer
-	// reuses the listener so a single TLS / auth-proxy fronting the Web UI also
-	// fronts /ci/... — same posture as /metrics.
-	s.mux.HandleFunc("GET /ci/", s.handleCIIndex)
-	s.mux.HandleFunc("GET /ci/{traceID}", s.handleCITrace)
+	// shared ClickHouse; the daemon queries those tables read-only.
+	//
+	// Session-guarded (issue #1066): the index lists private-repo CI runs with
+	// ci.repo, ci.branch, ci.commit and pipeline span names, and the per-trace
+	// page renders the log records emitted under each span. That is not
+	// world-readable data, so /ci/... sits behind the same sessionGuard as
+	// /explore rather than trusting a fronting auth proxy the way /metrics does.
+	// The link the CI workflow posts into each run summary still resolves for a
+	// logged-in reader; a logged-out browser is redirected to the login page.
+	s.mux.Handle("GET /ci/", s.sessionGuard(http.HandlerFunc(s.handleCIIndex)))
+	s.mux.Handle("GET /ci/{traceID}", s.sessionGuard(http.HandlerFunc(s.handleCITrace)))
 
 	// /api/v1/summary is the unauthenticated operator view consumed by the
 	// `agentloop cluster-status` CLI via the API server's pod-proxy subresource
@@ -496,12 +502,12 @@ func (s *Server) routes() {
 	// unlike /docs it is not read-only navigation — the SPA POSTs SQL to its
 	// own /api routes underneath this prefix.
 	//
-	// exploreGuard is not optional. The handler underneath runs arbitrary
+	// sessionGuard is not optional. The handler underneath runs arbitrary
 	// read-only SQL and authenticates nothing itself, so the guard is what
 	// stands between it and the internet. Do not register cfg.Explore without
 	// it, and do not add a "just for local testing" bypass.
 	if s.cfg.Explore != nil {
-		s.mux.Handle(ExplorePrefix+"/", s.exploreGuard(
+		s.mux.Handle(ExplorePrefix+"/", s.sessionGuard(
 			http.StripPrefix(ExplorePrefix, s.cfg.Explore)))
 		s.mux.HandleFunc("GET "+ExplorePrefix, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, ExplorePrefix+"/", http.StatusMovedPermanently)
