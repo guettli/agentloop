@@ -20,7 +20,7 @@ func (e *exploreProbe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newExploreServer(t *testing.T, probe http.Handler) *Server {
 	t.Helper()
 	s := &Server{mux: http.NewServeMux(), cfg: Config{Explore: probe}}
-	s.mux.Handle(ExplorePrefix+"/", s.exploreGuard(
+	s.mux.Handle(ExplorePrefix+"/", s.sessionGuard(
 		http.StripPrefix(ExplorePrefix, s.cfg.Explore)))
 	return s
 }
