@@ -1813,7 +1813,11 @@ type WaitingForYouView struct {
 	// open code PR for a human to merge. Oldest-activity first.
 	PRsReady []WaitingRow
 	// WaitingHuman holds the remaining WaitStateHuman issues (plan-questions,
-	// plan-done, code-done without an open code PR, …). Oldest-activity first.
+	// plan-done, code-done without an open code PR, …). Newest-activity first,
+	// unlike the two sections above (issue #1124): these are fresh questions and
+	// finished plans a human reviews, so the freshest belongs on top — matching
+	// the "Newest at top" convention the loop-view issue list and issue timeline
+	// already use.
 	WaitingHuman []WaitingRow
 
 	// Counts is the per-loop total across all three sections, so the repo
@@ -1827,11 +1831,13 @@ type WaitingForYouView struct {
 // move on into the three "Waiting for you" sections (issue #1037). It reuses
 // ClassifyWait so the sections stay in lockstep with the loop-view chips: an
 // issue is a supervisor escalation, a merge-ready PR, or a plain human wait —
-// never two at once. Ordering within PRsReady and WaitingHuman is oldest agent
-// activity first (the mirror carries no issue creation timestamp, so
-// LatestRunStart is the closest stable "has waited longest" signal); rows with
-// no recorded run sink to the bottom. A loop whose issues cannot be read is
-// skipped silently so one broken loop does not blank the whole view.
+// never two at once. NeedSupervisor and PRsReady order oldest agent activity
+// first (the mirror carries no issue creation timestamp, so LatestRunStart is
+// the closest stable "has waited longest" signal); WaitingHuman orders newest
+// first instead (issue #1124), matching the repo-wide "Newest at top"
+// convention. In both directions rows with no recorded run sink to the bottom.
+// A loop whose issues cannot be read is skipped silently so one broken loop
+// does not blank the whole view.
 func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	// Instrumented like Summaries / RecentIssues (issue #908): this walk rides
 	// on the same 5s dashboard tick, so its wall-clock cost is a knob to watch.
@@ -1887,7 +1893,7 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	}
 	sortWaitingOldestFirst(view.NeedSupervisor)
 	sortWaitingOldestFirst(view.PRsReady)
-	sortWaitingOldestFirst(view.WaitingHuman)
+	sortWaitingNewestFirst(view.WaitingHuman)
 	return view, nil
 }
 
@@ -1905,6 +1911,25 @@ func sortWaitingOldestFirst(rows []WaitingRow) {
 			return a.LatestRunStart.Before(b.LatestRunStart)
 		}
 		return a.Number < b.Number
+	})
+}
+
+// sortWaitingNewestFirst orders a "Waiting for you" section newest agent
+// activity first — the mirror image of sortWaitingOldestFirst, used for the
+// WaitingHuman section (issue #1124): rows with a recorded run come first
+// sorted by LatestRunStart descending, then the run-less rows by issue number
+// descending. Rows with no run still sink to the bottom. Stable so equal keys
+// keep the loop-walk order.
+func sortWaitingNewestFirst(rows []WaitingRow) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.HasLatestRun != b.HasLatestRun {
+			return a.HasLatestRun
+		}
+		if a.HasLatestRun && !a.LatestRunStart.Equal(b.LatestRunStart) {
+			return a.LatestRunStart.After(b.LatestRunStart)
+		}
+		return a.Number > b.Number
 	})
 }
 
