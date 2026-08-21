@@ -104,24 +104,48 @@ func newRunIssueCmd() *cobra.Command {
 				}
 				os.Exit(preflightExitCode)
 			}
-			cfgPath := acpxConfigPath
-			if cfgPath == "" {
-				resolvedData, err := resolveDataDir(dataDir)
-				if err != nil {
-					return err
+			// Resolve the acpx-config and the prompt file acpx opens with --file.
+			// In grpc mode the worker carries no shared volume, so both arrive
+			// from the run store rather than a mounted path (issue #1089); in fs
+			// mode they are already local, exactly as before.
+			var acpxConfig *agent.Config
+			switch backend {
+			case runstore.BackendGRPC:
+				// The DB-backed acpx-config fallback needs the config DB on the
+				// shared volume, which a PV-free worker does not have: the leader
+				// must resolve the config and stage it in the store. An explicit
+				// --acpx-config path is equally unavailable, so reject it loudly.
+				if acpxConfigPath != "" {
+					return fmt.Errorf("run-issue: --acpx-config is not supported with --storage-backend=grpc; the leader stages the acpx-config in the run store")
 				}
-				dbPath, err := resolveConfigDBPath(configDB)
+				dest, err := os.MkdirTemp("", "run-inputs-")
 				if err != nil {
-					return err
+					return fmt.Errorf("run-issue: create local input dir: %w", err)
 				}
-				cfgPath, err = inferAcpxConfigPath(cmd.Context(), resolvedData, cloneDir, dbPath)
+				promptPath, acpxConfig, err = fetchRunInputs(store, filepath.Dir(outputPath), dest)
 				if err != nil {
-					return err
+					return fmt.Errorf("run-issue: %w", err)
 				}
-			}
-			acpxConfig, err := agent.LoadConfig(cfgPath)
-			if err != nil {
-				return fmt.Errorf("run-issue: load acpx-config: %w", err)
+			default:
+				cfgPath := acpxConfigPath
+				if cfgPath == "" {
+					resolvedData, err := resolveDataDir(dataDir)
+					if err != nil {
+						return err
+					}
+					dbPath, err := resolveConfigDBPath(configDB)
+					if err != nil {
+						return err
+					}
+					cfgPath, err = inferAcpxConfigPath(cmd.Context(), resolvedData, cloneDir, dbPath)
+					if err != nil {
+						return err
+					}
+				}
+				acpxConfig, err = agent.LoadConfig(cfgPath)
+				if err != nil {
+					return fmt.Errorf("run-issue: load acpx-config: %w", err)
+				}
 			}
 			spec := agent.StartSpec{
 				Config:     acpxConfig,
@@ -282,6 +306,32 @@ func writePreflightFailure(outputPath, stderrPath string, cause error) error {
 	// under runDir. Routed through the seam so a grpc worker's preflight failure
 	// still reaches the leader (issue #1089).
 	return agent.WritePreflightFailure(filepath.Dir(outputPath), preflightErrorKind, cause)
+}
+
+// fetchRunInputs materialises the leader-staged run inputs for a PV-free
+// (grpc-backend) worker: it pulls the prompt and acpx-config from the run store
+// and lands the prompt as a local file acpx can open with --file. In fs mode
+// these already live on the shared volume and this is never called. runDir is
+// the logical run directory (…/<loop>/issues/<n>/run-<ts>) both leader and
+// worker key on; dest is a worker-local scratch dir (an emptyDir in the Pod).
+func fetchRunInputs(store runstore.RunStore, runDir, dest string) (string, *agent.Config, error) {
+	prompt, err := store.GetPrompt(runDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("fetch prompt from run store: %w", err)
+	}
+	promptPath := filepath.Join(dest, "prompt.md")
+	if err := os.WriteFile(promptPath, prompt, 0o600); err != nil {
+		return "", nil, fmt.Errorf("write local prompt: %w", err)
+	}
+	cfgBytes, err := store.GetConfig(runDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("fetch acpx-config from run store: %w", err)
+	}
+	cfg, err := agent.ParseConfig(cfgBytes)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse acpx-config from run store: %w", err)
+	}
+	return promptPath, cfg, nil
 }
 
 // inferAcpxConfigPath finds the right acpx-config for the run. The worker
