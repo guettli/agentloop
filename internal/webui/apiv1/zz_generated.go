@@ -2002,8 +2002,9 @@ type WaitingForYouView struct {
 	Total int32 `json:"total"`
 
 	// WaitingHuman The remaining issues waiting on a human (plan questions answered,
-	// plan done, code done without an open code PR, …), oldest agent
-	// activity first.
+	// plan done, code done without an open code PR, …), newest agent
+	// activity first (issue #1124) — matching the "Newest at top"
+	// convention the loop-view issue list already uses.
 	WaitingHuman []WaitingRow `json:"waitingHuman"`
 }
 
