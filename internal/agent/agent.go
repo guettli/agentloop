@@ -914,38 +914,58 @@ const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 // Missing paths are a no-op; a write failure is returned so the caller can
 // log it (the outer preflight error still propagates).
 func writeStartupPreflightFailure(outputPath, stderrPath string, cause error) error {
+	if cause == nil || outputPath == "" {
+		return nil
+	}
+	return WritePreflightFailure(filepath.Dir(outputPath), QueueDirPreflightErrorKind, cause)
+}
+
+// WritePreflightFailure stages a worker preflight failure as the run's
+// output.json (a JSON-RPC error line ParseResult expects, tagged errorKind) and
+// stderr (plain text for internal/loop.stderrTail), routed through the RunStore
+// seam so it lands wherever the run's outputs go — the shared volume, or the
+// leader with the grpc backend (issue #1089). runDir is the run directory; a nil
+// cause is a no-op. It is the single writer both the agent's startup preflight
+// and run-issue's environment preflight delegate to.
+func WritePreflightFailure(runDir, errorKind string, cause error) error {
 	if cause == nil {
 		return nil
 	}
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return err
+	}
 	msg := cause.Error()
-	if outputPath != "" {
-		rec := map[string]any{
-			"jsonrpc": "2.0",
-			"error": map[string]any{
-				"message": msg,
-				"data": map[string]any{
-					"errorKind": QueueDirPreflightErrorKind,
-				},
-			},
-		}
-		line, err := json.Marshal(rec)
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(outputPath, append(line, '\n'), 0o644); err != nil {
-			return err
-		}
+	rec := map[string]any{
+		"jsonrpc": "2.0",
+		"error": map[string]any{
+			"message": msg,
+			"data":    map[string]any{"errorKind": errorKind},
+		},
 	}
-	if stderrPath != "" {
-		if err := os.MkdirAll(filepath.Dir(stderrPath), 0o755); err != nil {
-			return err
-		}
-		_ = os.WriteFile(stderrPath, []byte(msg+"\n"), 0o644)
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
 	}
-	return nil
+	ow, err := fsStore.OutputWriter(runDir)
+	if err != nil {
+		return err
+	}
+	if _, err := ow.Write(append(line, '\n')); err != nil {
+		_ = ow.Close()
+		return err
+	}
+	if err := ow.Close(); err != nil {
+		return err
+	}
+	ew, err := fsStore.StderrWriter(runDir)
+	if err != nil {
+		return err
+	}
+	if _, err := ew.Write([]byte(msg + "\n")); err != nil {
+		_ = ew.Close()
+		return err
+	}
+	return ew.Close()
 }
 
 // resultErrorLineHeader marks the section appendResultErrorLine writes so a

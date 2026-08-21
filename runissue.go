@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -279,33 +278,10 @@ func helperBinaryPath(helper string) string {
 // to stderrPath. The error.data.errorKind is preflightErrorKind so #602 can
 // render "worker environment broken" distinct from "agent errored".
 func writePreflightFailure(outputPath, stderrPath string, cause error) error {
-	msg := cause.Error()
-	rec := map[string]any{
-		"jsonrpc": "2.0",
-		"error": map[string]any{
-			"message": msg,
-			"data": map[string]any{
-				"errorKind": preflightErrorKind,
-			},
-		},
-	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(outputPath, append(line, '\n'), 0o644); err != nil {
-		return err
-	}
-	if stderrPath != "" {
-		if err := os.MkdirAll(filepath.Dir(stderrPath), 0o755); err != nil {
-			return err
-		}
-		_ = os.WriteFile(stderrPath, []byte(msg+"\n"), 0o644)
-	}
-	return nil
+	// stderrPath shares the run directory with outputPath; the store writes both
+	// under runDir. Routed through the seam so a grpc worker's preflight failure
+	// still reaches the leader (issue #1089).
+	return agent.WritePreflightFailure(filepath.Dir(outputPath), preflightErrorKind, cause)
 }
 
 // inferAcpxConfigPath finds the right acpx-config for the run. The worker
