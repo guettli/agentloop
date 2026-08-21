@@ -46,6 +46,24 @@ import (
 // treated as a global exclusion label.
 const SupervisorLabel = config.SupervisorLabel
 
+// RouteClose is the reserved route target that makes finishOne close the issue
+// (after posting the agent's final message as a comment) instead of relabeling
+// it. See config.RouteClose and the built-in triage prompt.
+const RouteClose = config.RouteClose
+
+// promptHasCloseRoute reports whether any of the prompt's routes target
+// RouteClose — i.e. this is a triage-style prompt that can close issues. Such
+// a prompt must record a reason for every decision, so finishOne rejects a run
+// that produced no final message (see the empty-text guard).
+func promptHasCloseRoute(p *config.Prompt) bool {
+	for _, target := range p.Routes {
+		if target == RouteClose {
+			return true
+		}
+	}
+	return false
+}
+
 // PlanPRLabel marked the do-not-merge plan PRs the loop used to open
 // before #432 moved the plan into the issue body itself. The loop no
 // longer opens such PRs, but the label and the constant are retained so
@@ -629,7 +647,10 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 		// in-process/output/gate/merge label are visited a second time, but
 		// EnsureLabel is idempotent so the extra call is a no-op.
 		for token, target := range p.Routes {
-			if target == "" || target == SupervisorLabel {
+			// SupervisorLabel is ensured above; RouteClose is a reserved
+			// target that names no label (finishOne closes the issue
+			// instead of relabeling), so there is nothing to EnsureLabel.
+			if target == "" || target == SupervisorLabel || target == config.RouteClose {
 				continue
 			}
 			if err := tr.EnsureLabel(ctx, target, routeLabelDescription(p, token, target)); err != nil {
@@ -1649,6 +1670,16 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, fmt.Sprintf("agentloop: %v", err))
 	}
 
+	// A triage-style prompt (one that can close issues) must record a reason
+	// for every decision: the comment postResult posts is the only trace a
+	// closed or relabeled issue keeps. An empty final message would apply the
+	// route silently — worst of all, close an issue with no explanation — so
+	// treat it as a failure and escalate instead of acting on it.
+	if res.Text == "" && promptHasCloseRoute(p) {
+		r.stats.finishedFail++
+		return r.fail(ctx, issue, "agentloop: triage run produced no final message; every triage decision must state its reason. Not applied.")
+	}
+
 	// Chat-park route: the agent emitted the configured question-route
 	// token to ask the human something (issue #851). Fold the question
 	// into the private chat thread, post a one-line ping so a mobile
@@ -1703,6 +1734,25 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			target = override
 		}
 	}
+	// Close route: the agent decided the issue is done / obsolete / a
+	// duplicate. postResult posted the reason as a comment above, so the
+	// closed issue records why. Strip the loop/* label (a closed issue that
+	// still shows loop/triage-in-process would be misleading and could be
+	// re-picked if reopened) and close. Reopening leaves it with no input
+	// label, so it stays put until a human re-adds one — no re-triage loop.
+	if target == RouteClose {
+		if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, "")); err != nil {
+			return err
+		}
+		if err := r.Tracker.CloseIssue(ctx, issue.Number); err != nil {
+			return err
+		}
+		r.cleanup(issue.Number)
+		r.stats.finishedOK++
+		r.refreshAndSummarize(ctx, issue.Number)
+		return nil
+	}
+
 	next := withLoopLabel(issue, target)
 	if target == SupervisorLabel {
 		// Routing to NeedSupervisor uses the same shape as a failure:

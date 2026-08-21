@@ -171,6 +171,11 @@ func reseedBuiltinPrompts(ctx context.Context, store *configdb.Store, component 
 		return err
 	}
 	for _, c := range changes {
+		if c.Added {
+			slog.InfoContext(ctx, "added missing built-in prompt from embedded defaults",
+				"component", component, "repo", c.Repo, "prompt", c.Prompt)
+			continue
+		}
 		slog.InfoContext(ctx, "refreshed built-in prompt from embedded defaults",
 			"component", component, "repo", c.Repo, "prompt", c.Prompt, "fields", c.Fields)
 	}

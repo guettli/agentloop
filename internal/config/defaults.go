@@ -14,7 +14,7 @@ var defaultFS embed.FS
 // reviews the weekly infra report (gitops#181) and only fires on issues carrying
 // its inputLabel. Iteration order here is the order built-ins are appended to a
 // loop's prompt set when not overridden.
-var DefaultNames = []string{"plan", "code", "monitoring-report"}
+var DefaultNames = []string{"plan", "code", "monitoring-report", "triage"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.

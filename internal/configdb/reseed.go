@@ -8,29 +8,44 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 )
 
-// ReseedChange records that ReseedBuiltinPrompts refreshed one prompt row from
-// the embedded defaults. Fields names the parts that actually drifted (a
-// subset of "body", "routes", "questionsLabel") so the caller can log exactly
-// what a rollout changed.
+// ReseedChange records that ReseedBuiltinPrompts touched one prompt row from
+// the embedded defaults. When Added is true the prompt did not exist in the
+// repo and was inserted whole; otherwise Fields names the parts that drifted
+// on an existing row (a subset of "body", "routes", "questionsLabel") so the
+// caller can log exactly what a rollout changed.
 type ReseedChange struct {
 	Repo   string
 	Prompt string
 	Fields []string
+	Added  bool
 }
 
-// ReseedBuiltinPrompts refreshes every builtin=1 prompt whose name is a known
-// default (config.DefaultNames) from the embedded defaults, so an updated
-// binary carries its new prompt text into every existing repo instead of
-// leaving stale bodies in config.db forever (issue #1029).
+// ReseedBuiltinPrompts brings every repo's built-in prompts into line with the
+// embedded defaults (config.DefaultNames). It does two things:
 //
-// This is lossless by construction: builtin=1 means no user has ever edited
-// the prompt — UpdateRepoPrompt clears the flag on every PUT — so refreshing
-// the body/routes/questionsLabel can never clobber a user override. Rows with
-// builtin=0 are left untouched.
+//  1. Refreshes every existing builtin=1 prompt whose body / routes /
+//     questionsLabel has drifted, so an updated binary carries its new prompt
+//     text into every existing repo instead of leaving stale bodies in
+//     config.db forever (issue #1029).
+//  2. Inserts any built-in default a repo is missing entirely, so a newly
+//     shipped built-in (e.g. the triage prompt) reaches existing repos on the
+//     next rollout instead of only brand-new repos seeded through the Web UI.
+//     A repo that intentionally deleted a built-in will see it come back — that
+//     is the accepted trade-off: adding a missing default is far more common
+//     than deliberately removing one, and the alternative (new built-ins never
+//     reaching existing repos) is the worse failure mode.
 //
-// Only body, prompt_route and questions_label are refreshed; the stored labels
-// and scalar knobs are deliberately left as-is so a future default-label rename
-// cannot silently move the forge labels a running loop watches. The refresh is
+// Both operations are lossless for user edits: builtin=1 means no user has ever
+// edited the prompt — UpdateRepoPrompt clears the flag on every PUT — so
+// refreshing can never clobber a user override, and a user-authored prompt that
+// happens to share a default's name (builtin=0) is left untouched by the
+// refresh pass and blocks the insert pass (the name is already present).
+//
+// On the refresh pass only body, prompt_route and questions_label are updated;
+// the stored labels and scalar knobs are deliberately left as-is so a future
+// default-label rename cannot silently move the forge labels a running loop
+// watches. Inserted prompts, by contrast, take all of the default's labels and
+// knobs — they have no prior forge state to preserve. The whole operation is
 // content-comparing, so a store already in sync makes no writes and returns an
 // empty slice.
 func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error) {
@@ -52,7 +67,9 @@ func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error
 
 	var changes []ReseedChange
 	for _, repo := range repos {
+		present := make(map[string]bool, len(repo.Prompts))
 		for _, p := range repo.Prompts {
+			present[p.Name] = true
 			base, ok := bases[p.Name]
 			if !ok || !repo.Builtin[p.Name] {
 				continue
@@ -66,8 +83,39 @@ func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error
 			}
 			changes = append(changes, ReseedChange{Repo: repo.Name, Prompt: p.Name, Fields: fields})
 		}
+
+		// Insert any default the repo is missing entirely. Walk DefaultNames
+		// (not the map) so inserts happen in the canonical order and the
+		// change list is deterministic.
+		for _, name := range config.DefaultNames {
+			if present[name] {
+				continue
+			}
+			if err := s.addBuiltinPrompt(ctx, repo.Name, bases[name]); err != nil {
+				return nil, err
+			}
+			changes = append(changes, ReseedChange{Repo: repo.Name, Prompt: name, Added: true})
+		}
 	}
 	return changes, nil
+}
+
+// addBuiltinPrompt inserts a whole built-in prompt (row + routes) into repoName
+// as builtin=1, in one transaction. Used by ReseedBuiltinPrompts to backfill a
+// newly shipped default into repos created before it existed.
+func (s *Store) addBuiltinPrompt(ctx context.Context, repoName string, base *config.Prompt) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("configdb: begin add builtin %q/%q: %w", repoName, base.Name, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := insertPrompt(ctx, tx, repoName, base, true); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("configdb: commit add builtin %q/%q: %w", repoName, base.Name, err)
+	}
+	return nil
 }
 
 // driftedFields returns the names of the reseeded parts that differ between the

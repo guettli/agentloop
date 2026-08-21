@@ -1363,6 +1363,147 @@ func TestRunFinishesWithUnknownRouteFails(t *testing.T) {
 	}
 }
 
+// triagePrompt mirrors the built-in triage prompt: two routes close the issue
+// (RouteClose), one hands it to the planner and one parks it under `later`.
+func triagePrompt() *config.Prompt {
+	return &config.Prompt{
+		Name:            "triage",
+		InputLabel:      "loop/triage",
+		InProcessLabel:  "loop/triage-in-process",
+		OutputLabel:     "loop/triage-done",
+		OpenOnly:        true,
+		Concurrency:     3,
+		Timeout:         config.DefaultTimeout,
+		MaxRestarts:     config.DefaultMaxRestarts,
+		MaxInfraRetries: config.DefaultMaxInfraRetries,
+		MaxTimeouts:     config.DefaultMaxTimeouts,
+		Routes: map[string]string{
+			"close-done":      config.RouteClose,
+			"close-duplicate": config.RouteClose,
+			"queue":           "loop/plan",
+			"backlog":         "later",
+		},
+		Body: "triage it",
+	}
+}
+
+// runTriageWith stages a dead-lock + run output for issue 1 (carrying
+// loop/triage-in-process) whose final agent message is text, drives one tick,
+// and returns the fake so callers can assert the terminal state.
+func runTriageWith(t *testing.T, text string) (*fakeTracker, *Runner) {
+	t.Helper()
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/triage-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{triagePrompt()}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(successOutput(text)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return f, r
+}
+
+// A triage run that routes to close closes the issue AND posts the reason as a
+// comment first, so the closed issue records why. The loop/* label is stripped
+// (a closed issue must not keep loop/triage-in-process).
+func TestTriageCloseRouteClosesIssue(t *testing.T) {
+	f, _ := runTriageWith(t, "Already implemented in status.go:42.\\n\\n<!-- loop-route: close-done -->")
+	if len(f.closed) != 1 || f.closed[0] != 1 {
+		t.Fatalf("close-done route should call CloseIssue(1) exactly once; closed=%v", f.closed)
+	}
+	if got := f.issues[1].State; got != "closed" {
+		t.Fatalf("issue state = %q, want closed", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "Already implemented in status.go:42.") {
+		t.Fatalf("close route must post the reason comment before closing; comments=%v", f.comments[1])
+	}
+	for _, l := range labelsOf(f, 1) {
+		if strings.HasPrefix(l, config.LabelNamespace) {
+			t.Fatalf("closed triaged issue should carry no loop/* label, got %v", labelsOf(f, 1))
+		}
+	}
+}
+
+// A triage run that routes to queue hands the issue to the planner
+// (loop/plan), still comments, and does NOT close it.
+func TestTriageQueueRouteSetsPlanLabel(t *testing.T) {
+	f, _ := runTriageWith(t, "Actionable, planning it.\\n\\n<!-- loop-route: queue -->")
+	if f.issues[1].State == "closed" {
+		t.Fatalf("queue route must not close the issue; closed=%v", f.closed)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan") || contains(got, "loop/triage-in-process") {
+		t.Fatalf("queue route should move loop/triage-in-process -> loop/plan, got %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("queue route must still leave a comment")
+	}
+}
+
+// A triage run that routes to backlog parks the issue under the plain `later`
+// label with no loop/* state, and does not close it.
+func TestTriageBacklogRouteParksLater(t *testing.T) {
+	f, _ := runTriageWith(t, "Valid but not now.\\n\\n<!-- loop-route: backlog -->")
+	if f.issues[1].State == "closed" {
+		t.Fatalf("backlog route must not close the issue; closed=%v", f.closed)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "later") {
+		t.Fatalf("backlog route should add `later`, got %v", got)
+	}
+	for _, l := range got {
+		if strings.HasPrefix(l, config.LabelNamespace) {
+			t.Fatalf("parked issue should carry no loop/* label, got %v", got)
+		}
+	}
+}
+
+// A triage run (a prompt that can close) whose final message is EMPTY — the
+// agent emitted tokens (so the run is a success) but its whole final message
+// was the route marker, leaving no comment text — is rejected: an unexplained
+// triage decision must never be applied, least of all a silent close. It
+// escalates to NeedSupervisor instead of closing. The usage_update gives the
+// run a non-zero output-token count so Result.Success is true and this
+// genuinely exercises the empty-text guard (not the empty-and-no-tokens
+// not-a-success path).
+func TestTriageEmptyTextEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/triage-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{triagePrompt()}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":100,"size":200000,"_meta":{"usage":{"inputTokens":1000,"outputTokens":50}}}}}` + "\n" +
+		successOutput("<!-- loop-route: close-done -->")
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if f.issues[1].State == "closed" {
+		t.Fatalf("empty-message triage must not close the issue; closed=%v", f.closed)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("empty-message triage should escalate to NeedSupervisor, got %v", got)
+	}
+}
+
 func TestRunFailureGoesToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan-in-process")

@@ -73,6 +73,43 @@ func TestDefaultPlanPromptCarriesQuestionsSplit(t *testing.T) {
 	}
 }
 
+// The built-in "triage" prompt sweeps a single open issue to a terminal
+// decision: two of its routes close the issue (RouteClose), one hands it to
+// the planner (loop/plan) and one parks it (later). RouteClose is a reserved
+// target that names no label, so it must survive parsing verbatim rather than
+// being rejected as an unknown route target.
+func TestDefaultTriagePromptRoutes(t *testing.T) {
+	triage, err := LoadDefaultPrompt("triage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if triage.InputLabel != "loop/triage" {
+		t.Errorf("triage InputLabel = %q, want loop/triage", triage.InputLabel)
+	}
+	want := map[string]string{
+		"close-done":      RouteClose,
+		"close-duplicate": RouteClose,
+		"queue":           "loop/plan",
+		"backlog":         "later",
+	}
+	for token, target := range want {
+		if got := triage.Routes[token]; got != target {
+			t.Errorf("triage routes[%q] = %q, want %q", token, got, target)
+		}
+	}
+	if len(triage.Routes) != len(want) {
+		t.Errorf("triage routes = %#v, want exactly %#v", triage.Routes, want)
+	}
+	// The prompt must forbid unexplained closes; the "close without evidence"
+	// guidance is the load-bearing instruction, so guard it against silent
+	// removal the way the plan-prompt test guards its questions split.
+	for _, phrase := range []string{"Never close without evidence", "loop-route: close-done", "loop-route: queue"} {
+		if !strings.Contains(triage.Body, phrase) {
+			t.Errorf("triage body is missing %q", phrase)
+		}
+	}
+}
+
 // The built-in "code" prompt gates on CI: a successful run is held in
 // loop/code-ci-pending until the PR's CI passes before advancing to
 // loop/code-done, rather than marking the issue done the moment the agent
