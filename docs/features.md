@@ -72,7 +72,7 @@ tools:
     account: openrouter
     promptArgs:
       - --model
-      - anthropic/claude-sonnet-4
+      - anthropic/claude-sonnet-5
 
   # A different agent CLI entirely for issues labelled ai/codex.
   - name: codex
@@ -104,16 +104,26 @@ the agent CLI at OpenRouter. No code change is needed:
 
 1. Put the endpoint and key on the worker as env, via a convention-named
    Kubernetes Secret (see [Injecting secrets into
-   workers](../KUBERNETES.md#injecting-secrets-into-workers)) — e.g. a
-   Secret with `ANTHROPIC_BASE_URL=https://openrouter.ai/api/v1` and
-   `ANTHROPIC_AUTH_TOKEN=<your OpenRouter key>` for a Claude-family CLI,
-   or `OPENAI_BASE_URL` / `OPENAI_API_KEY` for an OpenAI-compatible one.
-   No secret value is ever stored in the config DB.
+   workers](../KUBERNETES.md#injecting-secrets-into-workers)). No secret
+   value is ever stored in the config DB. **Mind the base-URL suffix — it
+   differs per API dialect, because each client appends its own path:**
+
+   | Agent CLI | Env | Value |
+   |-----------|-----|-------|
+   | Claude-family (Anthropic Messages API — appends `/v1/messages`) | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` | `https://openrouter.ai/api` |
+   | OpenAI-compatible (appends `/chat/completions`) | `OPENAI_BASE_URL` + `OPENAI_API_KEY` | `https://openrouter.ai/api/v1` |
+
+   The Claude path is `…/api`, **not** `…/api/v1` — OpenRouter serves the
+   Anthropic Messages API (streaming included) at `/api/v1/messages`, and
+   the client adds the `/v1/messages`, so `…/api/v1` would double it to
+   `/api/v1/v1/messages` (404). Verified against OpenRouter 2026-08-21.
 2. Add a `tools:` entry with a label of your choice (e.g. `ai/openrouter`)
-   selecting the agent/account/model you want, and label an issue with
-   it. Because env is applied at the instance/repo/issue Secret levels,
-   scope the OpenRouter env to a per-issue or per-repo Secret if you want
-   Claude-native and OpenRouter runs to coexist on the same instance.
+   selecting the agent/account/model you want (`--model
+   anthropic/claude-…` or any id from OpenRouter's model list), and label
+   an issue with it. Because env is applied at the instance/repo/issue
+   Secret levels, scope the OpenRouter env to a per-issue or per-repo
+   Secret if you want Claude-native and OpenRouter runs to coexist on the
+   same instance.
 
 ## Supervisor notifications
 
