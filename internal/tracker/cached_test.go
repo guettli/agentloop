@@ -901,3 +901,51 @@ func TestCachedListIssueLabelEventsMirrorGate(t *testing.T) {
 		t.Fatalf("changed issue must re-fetch; hits=%d, want 2", n)
 	}
 }
+
+// TestCachedSetLabelsInvalidatesLabelEventsCache covers issue #1092: a
+// self-authored label change no longer advances the issue's updated_at, so the
+// label-events cache must be invalidated explicitly (SetLabels -> DeleteETag)
+// or the next ListIssueLabelEvents would serve the pre-change timeline.
+func TestCachedSetLabelsInvalidatesLabelEventsCache(t *testing.T) {
+	c, under, m := cachedTestClient(t)
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+
+	upd := time.Unix(1_699_000_000, 0).UTC()
+	if _, err := m.UpsertIssue(forgemirror.IssueRow{Number: 8, State: "open", Labels: []string{"old"}, UpdatedAt: upd}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+	under.labelEvents = []LabelEvent{
+		{Name: "old", Action: LabelActionLabeled, CreatedAt: time.Unix(1_698_000_000, 0).UTC()},
+	}
+
+	// Prime the cache: fetch live once, then serve from the mirror.
+	if _, err := c.ListIssueLabelEvents(context.Background(), 8); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	if _, err := c.ListIssueLabelEvents(context.Background(), 8); err != nil {
+		t.Fatalf("cached: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 1 {
+		t.Fatalf("second call must hit the mirror; hits=%d, want 1", n)
+	}
+
+	// Self-authored label change: updated_at is unchanged, but the marker must
+	// be dropped so the timeline re-fetches.
+	if err := c.SetLabels(context.Background(), 8, []string{"new"}); err != nil {
+		t.Fatalf("SetLabels: %v", err)
+	}
+	row, err := m.GetIssue(8)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if !row.UpdatedAt.Equal(upd) {
+		t.Fatalf("updated_at = %s, want %s (SetLabels must not advance the forge clock)", row.UpdatedAt, upd)
+	}
+	if _, err := c.ListIssueLabelEvents(context.Background(), 8); err != nil {
+		t.Fatalf("post-SetLabels: %v", err)
+	}
+	if n := atomic.LoadInt32(&under.listLabelEventsHit); n != 2 {
+		t.Fatalf("self-authored label change must invalidate the timeline cache; hits=%d, want 2", n)
+	}
+}
