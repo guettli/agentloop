@@ -8,20 +8,19 @@
 // the shared volume so worker Pods can carry no PersistentVolume at all and the
 // leader's PVC can be narrowed from RWX to RWO. This package introduces the
 // interface and the byte-for-byte filesystem backend; a gRPC backend (worker
-// dials the leader) lands in a later phase behind --storage-backend=grpc. The
-// gRPC service contract is documented in runstore.proto.
+// dials the leader), the --storage-backend selector and the run reference it
+// keys commits by land in a later phase, when main() actually reaches them (the
+// deadcode gate rejects shipping that API before it is wired). The gRPC service
+// contract is sketched in runstore.proto.
 //
-// Keys. A run is identified by a RunRef{loop, issue, runTs} whose on-disk
-// layout is <loop>/issues/<N>/run-<ts> — the same run directory the leader
-// creates today (see meta.Store.CreateRun). The filesystem backend operates on
-// the absolute run directory directly; the gRPC backend maps a RunRef to that
-// directory on the leader side and keys idempotent commits by it.
+// Keys. A run lives in the directory <loop>/issues/<N>/run-<ts> — the same run
+// directory the leader creates today (see meta.Store.CreateRun). The filesystem
+// backend operates on that absolute run directory directly; the future gRPC
+// backend maps it to a run reference on the leader side and keys idempotent
+// commits by it.
 package runstore
 
-import (
-	"fmt"
-	"io"
-)
+import "io"
 
 // File names written inside a run directory. These mirror the constants the
 // agent package has always used; runstore is the single source of truth so the
@@ -46,7 +45,7 @@ const (
 // (GetOutput); the worker reads inputs (GetPrompt/GetConfig), streams outputs
 // (OutputWriter/StderrWriter) and round-trips its session snapshot
 // (Put/GetSessionSnapshot). Every method identifies the run by its absolute
-// run directory; a gRPC backend maps that to a RunRef on the wire.
+// run directory; a future gRPC backend maps that to a run reference on the wire.
 type RunStore interface {
 	// PutPrompt writes content as the run's prompt file and returns its path.
 	PutPrompt(runDir, content string) (string, error)
@@ -69,44 +68,4 @@ type RunStore interface {
 	// GetSessionSnapshot opens the run's stored session snapshot. The caller
 	// closes the returned reader.
 	GetSessionSnapshot(runDir string) (io.ReadCloser, error)
-}
-
-// Backend selects a RunStore implementation. The rollout (issue #1089) is
-// staged behind --storage-backend: "fs" is the default until the gRPC path is
-// proven, then the default flips to "grpc" and "fs" is deleted.
-type Backend string
-
-const (
-	// BackendFS keeps today's behaviour: every file lives on the shared
-	// filesystem (the RWX PVC).
-	BackendFS Backend = "fs"
-	// BackendGRPC routes the worker↔leader data path over gRPC. Implemented in
-	// a later phase.
-	BackendGRPC Backend = "grpc"
-)
-
-// ParseBackend validates a --storage-backend value.
-func ParseBackend(s string) (Backend, error) {
-	switch Backend(s) {
-	case BackendFS:
-		return BackendFS, nil
-	case BackendGRPC:
-		return BackendGRPC, nil
-	default:
-		return "", fmt.Errorf("runstore: unknown storage backend %q (want %q or %q)", s, BackendFS, BackendGRPC)
-	}
-}
-
-// New returns the RunStore for the selected backend. Only the filesystem
-// backend is wired today; grpc returns a not-implemented error so the flag
-// surface exists ahead of the transport landing.
-func New(b Backend) (RunStore, error) {
-	switch b {
-	case BackendFS:
-		return FS{}, nil
-	case BackendGRPC:
-		return nil, fmt.Errorf("runstore: %q backend not implemented yet", BackendGRPC)
-	default:
-		return nil, fmt.Errorf("runstore: unknown backend %q", b)
-	}
 }
