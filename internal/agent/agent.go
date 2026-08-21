@@ -44,6 +44,13 @@ import (
 // the storage backend becomes selectable (fs→grpc) in a later phase of #1089.
 var fsStore runstore.RunStore = runstore.FS{}
 
+// SetStore selects the RunStore backend the agent package routes worker-visible
+// file I/O through. The worker entrypoint (run-issue) calls it once at startup
+// from --storage-backend, so a PV-free worker (grpc backend) and today's shared
+// volume (fs backend) run the same agent code. Not safe for concurrent use;
+// call it before agent.Run.
+func SetStore(s runstore.RunStore) { fsStore = s }
+
 // File names written inside a run directory (NNNN.meta/run-XXXX/). These alias
 // the canonical names in internal/runstore, the storage seam the leader and
 // worker share (issue #1089), so both sides agree on the run-directory layout.

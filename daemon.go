@@ -19,6 +19,7 @@ import (
 	"github.com/guettli/agentloop/internal/k8s"
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/ratelimits"
+	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/webhook"
 	"github.com/guettli/agentloop/internal/webui"
 	"github.com/guettli/agentloop/internal/webui/store"
@@ -42,6 +43,8 @@ func newDaemonCmd() *cobra.Command {
 		jobTemplate    string
 		workerBinary   string
 		webhookBaseURL string
+		storageBackend string
+		runstoreAddr   string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -66,6 +69,27 @@ func newDaemonCmd() *cobra.Command {
 				return err
 			}
 			recordInstallHistory(resolvedData)
+
+			// RunStore gRPC server: once workers run PV-free (--storage-backend
+			// =grpc on the worker Pod), the leader hosts the RunStore they dial
+			// and writes their bytes to its own PVC (issue #1089). Off by default;
+			// starting it is harmless while no worker connects.
+			backend, err := runstore.ParseBackend(storageBackend)
+			if err != nil {
+				return err
+			}
+			if backend == runstore.BackendGRPC {
+				lis, err := net.Listen("tcp", runstoreAddr)
+				if err != nil {
+					return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
+				}
+				go func() {
+					if serveErr := runstore.Serve(lis, resolvedData, os.Getenv("RUNSTORE_TOKEN")); serveErr != nil {
+						slog.Error("runstore gRPC server stopped", "err", serveErr)
+					}
+				}()
+				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData)
+			}
 
 			originList := splitOrigins(origins)
 			if len(originList) == 0 {
@@ -400,6 +424,8 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
+	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker↔leader data path: "fs" (shared volume, default) or "grpc" (host the RunStore server workers dial; issue #1089)`)
+	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on when --storage-backend=grpc")
 	return cmd
 }
 
