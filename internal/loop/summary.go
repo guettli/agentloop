@@ -187,6 +187,11 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 			body = append([]byte("[earlier output truncated]\n\n"), body...)
 		}
 		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), body, 0o644)
+	} else if diag.PodLogUnavailable != "" {
+		// No container log could be fetched (e.g. a virtual-node worker whose
+		// kubelet the API server cannot proxy). Record why, so the UI shows a
+		// reason rather than an empty file (issue #1120).
+		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), []byte(diag.PodLogUnavailable+"\n"), 0o644)
 	}
 	if len(diag.Events) > 0 {
 		body := strings.Join(diag.Events, "\n") + "\n"

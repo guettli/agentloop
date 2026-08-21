@@ -85,6 +85,14 @@ type WorkerDiagnostics struct {
 	// PodLogTruncated is true when the log was clipped to a tail. Callers
 	// surface a "truncated" note in the UI.
 	PodLogTruncated bool
+	// PodLogUnavailable, when non-empty, explains why no container log could
+	// be fetched even though the Pod exists — e.g. a PV-free worker on a Liqo
+	// virtual node, whose kubelet log endpoint the API server cannot proxy to
+	// (502 Bad Gateway). The dispatcher skips the known-unreachable fetch and
+	// sets this note instead; the loop runner writes it into worker-pod.log so
+	// the UI shows why the container log is missing rather than an empty file.
+	// The RunStore output.json/stderr remain the primary record (issue #1120).
+	PodLogUnavailable string
 	// Events is the deduped Pod-and-Job Event list, formatted one entry per
 	// slot as "<TIMESTAMP>  <TYPE>  <REASON>  <MESSAGE> (xN)". Callers write
 	// it verbatim as worker-pod-events.txt.
