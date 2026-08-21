@@ -48,6 +48,27 @@ const kindLabel = "agentloop.io/kind"
 // implementation: one Job per run gives us per-run resource accounting,
 // per-run logs (kubectl logs job/<name>), and a clean kill signal (just
 // delete the Job).
+// GRPCWorkerConfig carries the per-loop constants a PV-free worker needs to run
+// off the shared volume (issue #1089): where to reach the leader's RunStore and
+// how to reconstruct its clone. Every field is constant for the loop's lifetime
+// — the branch is always the base branch (the leader resets its clone to base on
+// every dispatch anyway; the agent recovers its PR branch in-session from the
+// forge), so nothing here varies per issue or per dispatch.
+type GRPCWorkerConfig struct {
+	// RepoURL is the forge repo the worker clones fresh (clone.Ensure).
+	RepoURL string
+	// HeadBranch is the base branch the worker checks out.
+	HeadBranch string
+	// CredentialHelper is the git credential.helper callback the worker installs
+	// into its clone for clone/push auth (workerHelperCmd form).
+	CredentialHelper string
+	// Endpoint is the RunStore gRPC address the worker dials — the leader's
+	// in-cluster Service, reached from a virtual node via Liqo service reflection.
+	Endpoint string
+	// Token is the bearer token the worker presents to the RunStore.
+	Token string
+}
+
 type JobDispatcher struct {
 	// Client is the in-cluster API client.
 	Client *Client
@@ -93,6 +114,12 @@ type JobDispatcher struct {
 	// EnvbuilderImage is the coder/envbuilder image used in devcontainer mode.
 	// Empty falls back to DefaultEnvbuilderImage.
 	EnvbuilderImage string
+
+	// GRPC, when non-nil, makes this loop's worker Pods PV-free (issue #1089):
+	// the dispatcher tells each worker to route its file I/O over gRPC to the
+	// leader's RunStore and to clone the repo itself, instead of sharing the
+	// leader's volume. Nil selects the fs backend (shared volume), unchanged.
+	GRPC *GRPCWorkerConfig
 
 	// PollInterval bounds how often Live polls the API server. The default
 	// (3s) keeps watchStartup snappy without hammering the API.
@@ -190,9 +217,9 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 
 	var podSpec PodSpec
 	if d.Devcontainer {
-		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, acpxConfigPath, issue, spec)
+		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, acpxConfigPath, issue, spec, d.GRPC)
 	} else {
-		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec)
+		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec, d.GRPC)
 	}
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
@@ -777,7 +804,7 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 // per-loop override); otherwise the template's image is kept. Everything else
 // (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
 // untouched so the operator's PodSpec is the source of truth.
-func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
+func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -800,9 +827,13 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 		c0["image"] = workerImage
 	}
 	c0["command"] = []string{binary}
-	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath)
+	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath, grpc)
 	envs, _ := c0["env"].([]any)
-	c0["env"] = append(envs, issueEnv(issue)...)
+	extra := issueEnv(issue)
+	if grpc != nil {
+		extra = append(extra, runstoreEnv(grpc)...)
+	}
+	c0["env"] = append(envs, extra...)
 	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
@@ -967,7 +998,7 @@ func mountCarrying(mounts []any, target string) (mountRef, bool) {
 //
 // fallbackImage, when set, becomes ENVBUILDER_FALLBACK_IMAGE so a repo with no
 // .devcontainer/ still produces a usable worker.
-func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec) PodSpec {
+func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -995,10 +1026,13 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 	if home != "" {
 		script.WriteString("export HOME=" + shellQuote(home) + "; ")
 	}
-	script.WriteString("exec " + shellJoin(append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath)...)))
+	script.WriteString("exec " + shellJoin(append([]string{binary}, runIssueArgs(issue, spec, acpxConfigPath, grpc)...)))
 
 	envs, _ := c0["env"].([]any)
 	envs = append(envs, issueEnv(issue)...)
+	if grpc != nil {
+		envs = append(envs, runstoreEnv(grpc)...)
+	}
 	envs = append(envs,
 		envVar("ENVBUILDER_WORKSPACE_FOLDER", spec.CloneDir),
 		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
@@ -1029,7 +1063,7 @@ func (d *JobDispatcher) envbuilderImage() string {
 // When acpxConfigPath is non-empty it appends --acpx-config so the worker can
 // load the loop's acpx-config staged on the shared volume (issue #687 removed
 // the --loop-dir fallback; the config DB is the sole source of truth).
-func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string) []string {
+func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string, grpc *GRPCWorkerConfig) []string {
 	args := []string{
 		"run-issue",
 		"--issue", strconv.Itoa(issue.Number),
@@ -1039,10 +1073,29 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 		"--output", spec.OutputPath,
 		"--stderr", spec.StderrPath,
 	}
+	if grpc != nil {
+		// PV-free worker: it fetches the prompt + acpx-config from the RunStore
+		// (so no --acpx-config path) and clones the repo itself. RUNSTORE_ENDPOINT
+		// / RUNSTORE_TOKEN arrive via env (runstoreEnv).
+		return append(args,
+			"--storage-backend", "grpc",
+			"--repo-url", grpc.RepoURL,
+			"--head-branch", grpc.HeadBranch,
+			"--git-credential-helper", grpc.CredentialHelper,
+		)
+	}
 	if acpxConfigPath != "" {
 		args = append(args, "--acpx-config", acpxConfigPath)
 	}
 	return args
+}
+
+// runstoreEnv is the env a PV-free worker needs to reach the leader's RunStore.
+func runstoreEnv(grpc *GRPCWorkerConfig) []any {
+	return []any{
+		envVar("RUNSTORE_ENDPOINT", grpc.Endpoint),
+		envVar("RUNSTORE_TOKEN", grpc.Token),
+	}
 }
 
 // issueEnv is the per-issue env every worker gets, in PodSpec map form.
