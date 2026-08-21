@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -181,6 +182,84 @@ func (g *grpcClient) GetSessionSnapshot(runDir string) (io.ReadCloser, error) {
 	}
 	return &snapshotReader{stream: stream, buf: first.GetData()}, nil
 }
+
+// GetCredential streams the leader's fleet-global Claude credential archive. The
+// server always sends a valid (possibly empty) tar.gz, so there is no not-found
+// case: an unauthenticated leader simply yields an empty archive.
+func (g *grpcClient) GetCredential() (io.ReadCloser, error) {
+	stream, err := g.c.GetCredential(context.Background(), &runstorepb.GetCredentialRequest{})
+	if err != nil {
+		return nil, err
+	}
+	first, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &credentialReader{stream: stream, buf: first.GetData()}, nil
+}
+
+// PutCredential streams a Claude credential archive back to the leader, which
+// overwrites its durable copy — this is how a worker's in-run OAuth refresh
+// persists off the ephemeral Pod.
+func (g *grpcClient) PutCredential(r io.Reader) error {
+	stream, err := g.c.PutCredential(context.Background())
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, chunkBytes)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if err := stream.Send(&runstorepb.CredentialChunk{Data: buf[:n]}); err != nil {
+				_, _ = stream.CloseAndRecv()
+				return err
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			_, _ = stream.CloseAndRecv()
+			return rerr
+		}
+	}
+	_, err = stream.CloseAndRecv()
+	return err
+}
+
+// credentialReader adapts the CredentialChunk server stream into an io.Reader.
+type credentialReader struct {
+	stream interface {
+		Recv() (*runstorepb.CredentialChunk, error)
+	}
+	buf []byte
+	eof bool
+}
+
+func (r *credentialReader) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 && !r.eof {
+		msg, err := r.stream.Recv()
+		if errors.Is(err, io.EOF) {
+			r.eof = true
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		r.buf = msg.GetData()
+	}
+	if len(r.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+func (r *credentialReader) Close() error { return nil }
 
 // chunkStream is the subset of the generated WriteChunk client stream the
 // writer uses.

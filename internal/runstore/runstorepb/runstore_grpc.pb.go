@@ -41,6 +41,8 @@ const (
 	RunStore_GetOutput_FullMethodName          = "/agentloop.runstore.v1.RunStore/GetOutput"
 	RunStore_PutSessionSnapshot_FullMethodName = "/agentloop.runstore.v1.RunStore/PutSessionSnapshot"
 	RunStore_GetSessionSnapshot_FullMethodName = "/agentloop.runstore.v1.RunStore/GetSessionSnapshot"
+	RunStore_PutCredential_FullMethodName      = "/agentloop.runstore.v1.RunStore/PutCredential"
+	RunStore_GetCredential_FullMethodName      = "/agentloop.runstore.v1.RunStore/GetCredential"
 )
 
 // RunStoreClient is the client API for RunStore service.
@@ -60,6 +62,10 @@ type RunStoreClient interface {
 	GetOutput(ctx context.Context, in *RunRef, opts ...grpc.CallOption) (*GetBytesReply, error)
 	PutSessionSnapshot(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SnapshotChunk, Ack], error)
 	GetSessionSnapshot(ctx context.Context, in *RunRef, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SnapshotChunk], error)
+	// Fleet-global Claude credential (not run-keyed): a PV-free worker pulls it
+	// before acpx and pushes the CLI-refreshed copy back after.
+	PutCredential(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[CredentialChunk, Ack], error)
+	GetCredential(ctx context.Context, in *GetCredentialRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CredentialChunk], error)
 }
 
 type runStoreClient struct {
@@ -178,6 +184,38 @@ func (c *runStoreClient) GetSessionSnapshot(ctx context.Context, in *RunRef, opt
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RunStore_GetSessionSnapshotClient = grpc.ServerStreamingClient[SnapshotChunk]
 
+func (c *runStoreClient) PutCredential(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[CredentialChunk, Ack], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RunStore_ServiceDesc.Streams[4], RunStore_PutCredential_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[CredentialChunk, Ack]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RunStore_PutCredentialClient = grpc.ClientStreamingClient[CredentialChunk, Ack]
+
+func (c *runStoreClient) GetCredential(ctx context.Context, in *GetCredentialRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CredentialChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RunStore_ServiceDesc.Streams[5], RunStore_GetCredential_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetCredentialRequest, CredentialChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RunStore_GetCredentialClient = grpc.ServerStreamingClient[CredentialChunk]
+
 // RunStoreServer is the server API for RunStore service.
 // All implementations must embed UnimplementedRunStoreServer
 // for forward compatibility.
@@ -195,6 +233,10 @@ type RunStoreServer interface {
 	GetOutput(context.Context, *RunRef) (*GetBytesReply, error)
 	PutSessionSnapshot(grpc.ClientStreamingServer[SnapshotChunk, Ack]) error
 	GetSessionSnapshot(*RunRef, grpc.ServerStreamingServer[SnapshotChunk]) error
+	// Fleet-global Claude credential (not run-keyed): a PV-free worker pulls it
+	// before acpx and pushes the CLI-refreshed copy back after.
+	PutCredential(grpc.ClientStreamingServer[CredentialChunk, Ack]) error
+	GetCredential(*GetCredentialRequest, grpc.ServerStreamingServer[CredentialChunk]) error
 	mustEmbedUnimplementedRunStoreServer()
 }
 
@@ -231,6 +273,12 @@ func (UnimplementedRunStoreServer) PutSessionSnapshot(grpc.ClientStreamingServer
 }
 func (UnimplementedRunStoreServer) GetSessionSnapshot(*RunRef, grpc.ServerStreamingServer[SnapshotChunk]) error {
 	return status.Error(codes.Unimplemented, "method GetSessionSnapshot not implemented")
+}
+func (UnimplementedRunStoreServer) PutCredential(grpc.ClientStreamingServer[CredentialChunk, Ack]) error {
+	return status.Error(codes.Unimplemented, "method PutCredential not implemented")
+}
+func (UnimplementedRunStoreServer) GetCredential(*GetCredentialRequest, grpc.ServerStreamingServer[CredentialChunk]) error {
+	return status.Error(codes.Unimplemented, "method GetCredential not implemented")
 }
 func (UnimplementedRunStoreServer) mustEmbedUnimplementedRunStoreServer() {}
 func (UnimplementedRunStoreServer) testEmbeddedByValue()                  {}
@@ -375,6 +423,24 @@ func _RunStore_GetSessionSnapshot_Handler(srv interface{}, stream grpc.ServerStr
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RunStore_GetSessionSnapshotServer = grpc.ServerStreamingServer[SnapshotChunk]
 
+func _RunStore_PutCredential_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(RunStoreServer).PutCredential(&grpc.GenericServerStream[CredentialChunk, Ack]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RunStore_PutCredentialServer = grpc.ClientStreamingServer[CredentialChunk, Ack]
+
+func _RunStore_GetCredential_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetCredentialRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(RunStoreServer).GetCredential(m, &grpc.GenericServerStream[GetCredentialRequest, CredentialChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RunStore_GetCredentialServer = grpc.ServerStreamingServer[CredentialChunk]
+
 // RunStore_ServiceDesc is the grpc.ServiceDesc for RunStore service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -422,6 +488,16 @@ var RunStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "GetSessionSnapshot",
 			Handler:       _RunStore_GetSessionSnapshot_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "PutCredential",
+			Handler:       _RunStore_PutCredential_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "GetCredential",
+			Handler:       _RunStore_GetCredential_Handler,
 			ServerStreams: true,
 		},
 	},

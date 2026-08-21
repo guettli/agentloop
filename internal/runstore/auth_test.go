@@ -22,7 +22,7 @@ import (
 func TestServeRequiresToken(t *testing.T) {
 	base := t.TempDir()
 	lis := bufconn.Listen(1 << 20)
-	go func() { _ = Serve(lis, base, "s3cr3t") }()
+	go func() { _ = Serve(lis, base, base, "s3cr3t") }()
 	t.Cleanup(func() { _ = lis.Close() })
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }
 	runDir := filepath.Join(base, "demo", "issues", "1.meta", "run-x")
