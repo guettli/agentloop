@@ -17,6 +17,7 @@ import (
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // preflightErrorKind is the error.data.errorKind tag ParseResult observes on
@@ -67,6 +68,7 @@ func newRunIssueCmd() *cobra.Command {
 		promptPath     string
 		outputPath     string
 		stderrPath     string
+		storageBackend string
 	)
 	cmd := &cobra.Command{
 		Use:           "run-issue",
@@ -78,6 +80,22 @@ func newRunIssueCmd() *cobra.Command {
 			if issueNumber <= 0 {
 				return fmt.Errorf("--issue is required and must be > 0")
 			}
+			// Select the RunStore backend the agent routes worker-visible file
+			// I/O through. "fs" (default) keeps today's shared-volume behaviour;
+			// "grpc" dials the leader (issue #1089). Endpoint/token come from the
+			// operator-injected Secret env when grpc is selected.
+			backend, err := runstore.ParseBackend(storageBackend)
+			if err != nil {
+				return err
+			}
+			store, err := runstore.New(backend, runstore.Config{
+				Endpoint: os.Getenv("RUNSTORE_ENDPOINT"),
+				Token:    os.Getenv("RUNSTORE_TOKEN"),
+			})
+			if err != nil {
+				return err
+			}
+			agent.SetStore(store)
 			if session == "" || cloneDir == "" || promptPath == "" || outputPath == "" || stderrPath == "" {
 				return fmt.Errorf("--session, --clone-dir, --prompt, --output and --stderr are all required")
 			}
@@ -126,6 +144,7 @@ func newRunIssueCmd() *cobra.Command {
 	cmd.Flags().StringVar(&promptPath, "prompt", "", "absolute path to the rendered prompt file")
 	cmd.Flags().StringVar(&outputPath, "output", "", "where to write the acpx JSON output stream")
 	cmd.Flags().StringVar(&stderrPath, "stderr", "", "where to write acpx stderr")
+	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker-visible file I/O backend: "fs" (shared volume, default) or "grpc" (dial the leader; issue #1089)`)
 	return cmd
 }
 

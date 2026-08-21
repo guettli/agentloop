@@ -4,10 +4,12 @@
 // existing PVC for durability — gRPC only transports the bytes; the leader
 // writes them to its PVC, keyed by RunRef. There is no object store.
 //
-// This file is the design contract for the transport landing in a later phase;
-// the code generated from it (server on the leader, client on the worker) is
-// added when the grpc RunStore backend is implemented. The filesystem backend
-// (runstore.FS) needs none of this.
+// The RPCs mirror the runstore.RunStore interface method-for-method so the gRPC
+// client is a thin transport over it: the worker's RunStore (--storage-backend
+// =grpc) forwards each call to the leader-hosted server, which delegates to a
+// filesystem RunStore rooted at <base>/<RunRef.Path()>. The leader's own code
+// keeps using runstore.FS directly against the same PVC; only the worker speaks
+// gRPC.
 syntax = "proto3";
 
 package agentloop.runstore.v1;
@@ -15,55 +17,56 @@ package agentloop.runstore.v1;
 option go_package = "github.com/guettli/agentloop/internal/runstore/runstorepb";
 
 // RunRef identifies a run. Its keyspace mirrors the leader's run directory,
-// <loop>/issues/<issue>/run-<run_ts>. ReportResult is idempotent, keyed by
-// RunRef, so an at-least-once redelivery (e.g. after a leader rolling redeploy)
-// is a no-op rather than a double-append.
+// <loop>/issues/<issue>/run-<run_ts>.
 message RunRef {
   string loop = 1;
   int64 issue = 2;
   string run_ts = 3;
 }
 
-// Inputs the leader stages for the worker at run start.
-message Inputs {
-  bytes prompt = 1;             // prompt.md
-  bytes acpx_config = 2;        // acpx-config
-  // session_snapshot is streamed as SnapshotChunk in GetInputs' response
-  // stream; kept out of this message so large snapshots are not buffered whole.
+message PutBytesRequest {
+  RunRef ref = 1;
+  bytes data = 2;
 }
 
-message SnapshotChunk {
+message PutBytesReply {
+  string path = 1; // server-side path, echoed for parity with the fs backend
+}
+
+message GetBytesReply {
   bytes data = 1;
 }
 
-message LogChunk {
+// WriteChunk streams a file body (output.json or stderr). ref is set on every
+// message; the server uses the first message's ref and truncates the target on
+// stream open, matching os.Create in the fs backend.
+message WriteChunk {
   RunRef ref = 1;
-  bytes data = 2; // appended to the run's stderr/log stream, live
+  bytes data = 2;
+}
+
+// SnapshotChunk streams the tar-gzipped acpx session store. Client→server (Put)
+// carries ref on every message; server→client (Get) carries only data.
+message SnapshotChunk {
+  RunRef ref = 1;
+  bytes data = 2;
 }
 
 message Ack {}
 
-// ResultChunk streams output.json followed by the updated session snapshot.
-message ResultChunk {
-  RunRef ref = 1;
-  oneof payload {
-    bytes output = 2;   // output.json bytes (may span multiple chunks)
-    bytes snapshot = 3; // tar-gzipped $HOME/.acpx/sessions (may span chunks)
-  }
-}
-
-message CommitAck {
-  bool committed = 1; // false when the RunRef was already committed (idempotent)
-}
-
-// RunStore is the leader-hosted service the worker calls.
+// RunStore is the leader-hosted service the worker calls. Reads of a file that
+// was never written return gRPC NOT_FOUND, which the client maps back to
+// os.ErrNotExist so RunStore semantics are identical across backends.
 service RunStore {
-  // GetInputs streams prompt.md, acpx-config and the session snapshot to the
-  // worker at run start.
-  rpc GetInputs(RunRef) returns (stream SnapshotChunk);
-  // StreamLogs carries the worker's live stderr/logs to the leader.
-  rpc StreamLogs(stream LogChunk) returns (Ack);
-  // ReportResult commits output.json + the updated session snapshot. Idempotent
-  // by RunRef.
-  rpc ReportResult(stream ResultChunk) returns (CommitAck);
+  rpc PutPrompt(PutBytesRequest) returns (PutBytesReply);
+  rpc PutConfig(PutBytesRequest) returns (PutBytesReply);
+  rpc GetPrompt(RunRef) returns (GetBytesReply);
+  rpc GetConfig(RunRef) returns (GetBytesReply);
+
+  rpc PutOutput(stream WriteChunk) returns (Ack);
+  rpc PutStderr(stream WriteChunk) returns (Ack);
+  rpc GetOutput(RunRef) returns (GetBytesReply);
+
+  rpc PutSessionSnapshot(stream SnapshotChunk) returns (Ack);
+  rpc GetSessionSnapshot(RunRef) returns (stream SnapshotChunk);
 }

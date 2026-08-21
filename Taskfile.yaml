@@ -41,6 +41,16 @@ tasks:
           exit 1
         fi
 
+  proto:
+    desc: Regenerate internal/runstore/runstorepb from runstore.proto (grpc backend, issue #1089)
+    # The generated *.pb.go are committed, so CI only compiles them — this task
+    # is the dev-side regen. Needs $(go env GOPATH)/bin on PATH for buf + plugins.
+    cmds:
+      - go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+      - go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+      - go install github.com/bufbuild/buf/cmd/buf@latest
+      - buf generate
+
   build:spa:
     desc: Build the Web UI SPA bundle into internal/webui/spa/dist (embedded by Go)
     cmds:
