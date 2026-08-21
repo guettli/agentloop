@@ -25,7 +25,7 @@ func TestServeRequiresToken(t *testing.T) {
 	go func() { _ = Serve(lis, base, "s3cr3t") }()
 	t.Cleanup(func() { _ = lis.Close() })
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }
-	runDir := filepath.Join(base, "demo", "issues", "1", "run-x")
+	runDir := filepath.Join(base, "demo", "issues", "1.meta", "run-x")
 
 	// No token → Unauthenticated.
 	noTok, err := grpc.NewClient("passthrough:///bufnet",

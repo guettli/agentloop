@@ -37,8 +37,8 @@ func TestGRPCConformance(t *testing.T) {
 	var n int64
 	runConformance(t, func(t *testing.T) (runstore.RunStore, string) {
 		id := atomic.AddInt64(&n, 1)
-		// A valid <base>/<loop>/issues/<N>/run-<ts> path: the client parses the
+		// A valid <base>/<loop>/issues/<N>.meta/run-<ts> path: the client parses the
 		// tail into a RunRef, the server maps it back under base to the same dir.
-		return client, filepath.Join(base, "demo", "issues", "1", "run-"+strconv.FormatInt(id, 10))
+		return client, filepath.Join(base, "demo", "issues", "1.meta", "run-"+strconv.FormatInt(id, 10))
 	})
 }
