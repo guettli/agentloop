@@ -225,9 +225,11 @@ plan body
 
 // A plain (non-loop-namespace) route target is a valid free-form parking
 // label: it takes the issue out of the loop/* state machine and is ensured on
-// first run, exactly like autoMergeLabel. The built-in triage prompt uses this
-// to route "valid but not now" issues to `later`. Cross-prompt existence of a
-// loop/*-namespaced target is still enforced, but at repo scope
+// first run, exactly like autoMergeLabel. It MUST be declared in parkingLabels,
+// so a typo in the destructive `close` route cannot silently create a junk
+// label (TestLoadPromptRoutesUndeclaredPlainTargetFails). The built-in triage
+// prompt uses this to route "valid but not now" issues to `later`. Cross-prompt
+// existence of a loop/*-namespaced target is still enforced, but at repo scope
 // (TestLoadRepoRouteToUnknownLabelFails), not here.
 func TestLoadPromptRoutesPlainParkTarget(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
@@ -237,6 +239,7 @@ outputLabel: loop/x-done
 routes:
   backlog: later
   done: close
+parkingLabels: [later]
 ---
 body
 `)
@@ -249,6 +252,49 @@ body
 	}
 	if p.Routes["done"] != RouteClose {
 		t.Errorf("Routes[done] = %q, want %q (RouteClose sentinel)", p.Routes["done"], RouteClose)
+	}
+	if len(p.ParkingLabels) != 1 || p.ParkingLabels[0] != "later" {
+		t.Errorf("ParkingLabels = %#v, want [later]", p.ParkingLabels)
+	}
+}
+
+// A typo in the destructive `close` route (`closed` instead of `close`) is a
+// plain target not declared in parkingLabels. Before, it was silently accepted
+// as a free-form parking label — EnsureLabel would then create a junk label and
+// park the issue instead of closing it. It must now be rejected at load time,
+// with the offending target named.
+func TestLoadPromptRoutesUndeclaredPlainTargetFails(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+routes:
+  done: closed
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected an undeclared-target error mentioning %q, got: %v", "closed", err)
+	}
+}
+
+// A parking label declared in the loop/* namespace is a misconfiguration: a
+// parking target must take the issue OUT of the state machine.
+func TestLoadPromptParkingLabelInNamespaceFails(t *testing.T) {
+	path := writePrompt(t, "x.md", `---
+inputLabel: loop/x
+inProcessLabel: loop/x-in-process
+outputLabel: loop/x-done
+routes:
+  backlog: loop/parked
+parkingLabels: [loop/parked]
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "namespace") {
+		t.Fatalf("expected a namespace error for a loop/* parkingLabel, got: %v", err)
 	}
 }
 

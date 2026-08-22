@@ -82,6 +82,31 @@ func triageInputLabel() (string, error) {
 	return p.InputLabel, nil
 }
 
+// triageParkingLabels returns the built-in triage prompt's parking labels: the
+// route targets that take an issue out of the loop WITHOUT leaving a loop/*
+// label behind (e.g. `later`, applied on a `backlog` decision). It is derived
+// from every plain, non-sentinel route target rather than one hardcoded label,
+// so it stays correct if a route is renamed or another parking route is added.
+// These labels mark an issue as already-decided, so the seed command must not
+// re-triage them — otherwise `seed` would churn parked issues on every run.
+func triageParkingLabels() (map[string]bool, error) {
+	p, err := config.LoadDefaultPrompt("triage")
+	if err != nil {
+		return nil, err
+	}
+	parked := map[string]bool{}
+	for _, target := range p.Routes {
+		if target == config.SupervisorLabel || target == config.RouteClose {
+			continue
+		}
+		if strings.HasPrefix(target, config.LabelNamespace) {
+			continue
+		}
+		parked[target] = true
+	}
+	return parked, nil
+}
+
 // repoURLFromFlag turns a --repo value into a URL forges.ParseRepoURL accepts.
 // A bare "owner/name" is assumed to be on github.com (every repo this command
 // targets today); anything containing "://" or a host is passed through.
@@ -96,11 +121,17 @@ func repoURLFromFlag(repo string) string {
 	return repo
 }
 
-// isUntriaged reports whether the issue carries no loop/* label at all — the
-// signal that the state machine has never handled it and it is safe to seed.
-func isUntriaged(iss forges.Issue) bool {
+// isUntriaged reports whether the issue is safe to seed: it carries no loop/*
+// label (the state machine has never handled it) AND none of the triage
+// prompt's parking labels (a `backlog` decision parks an issue on a plain label
+// like `later` with no loop/* label, and re-seeding it would churn an issue the
+// triage agent has already decided on).
+func isUntriaged(iss forges.Issue, parked map[string]bool) bool {
 	for _, l := range iss.Labels {
 		if strings.HasPrefix(l.Name, config.LabelNamespace) {
+			return false
+		}
+		if parked[l.Name] {
 			return false
 		}
 	}
@@ -111,6 +142,10 @@ func isUntriaged(iss forges.Issue) bool {
 // without cobra plumbing.
 func runTriageSeed(ctx context.Context, out io.Writer, repo string, limit int, dryRun bool) error {
 	input, err := triageInputLabel()
+	if err != nil {
+		return err
+	}
+	parked, err := triageParkingLabels()
 	if err != nil {
 		return err
 	}
@@ -137,7 +172,7 @@ func runTriageSeed(ctx context.Context, out io.Writer, repo string, limit int, d
 
 	seeded := 0
 	for _, iss := range issues {
-		if !isUntriaged(iss) {
+		if !isUntriaged(iss, parked) {
 			continue
 		}
 		if limit > 0 && seeded >= limit {

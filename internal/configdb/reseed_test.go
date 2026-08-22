@@ -131,6 +131,12 @@ func TestReseedAddsMissingBuiltin(t *testing.T) {
 	if triage.InputLabel != base.InputLabel || triage.Body != base.Body || !routesEqual(triage.Routes, base.Routes) {
 		t.Errorf("inserted triage prompt does not match the embedded default")
 	}
+	// The triage prompt declares `later` as a parking label (issue #1128); it
+	// must survive the insert or the reloaded prompt fails validation on its
+	// `backlog: later` route.
+	if !stringsEqual(triage.ParkingLabels, base.ParkingLabels) {
+		t.Errorf("inserted triage parkingLabels = %v, want %v", triage.ParkingLabels, base.ParkingLabels)
+	}
 	if !got.Builtin["triage"] {
 		t.Errorf("inserted triage prompt should be flagged builtin=1")
 	}

@@ -15,10 +15,11 @@ func issueWithLabels(names ...string) forges.Issue {
 }
 
 // isUntriaged is the seed command's inclusion filter: an issue is a candidate
-// only when it carries no loop/* label, so mid-flight and already-decided
-// issues are never re-seeded (which would break the single-loop-label
-// invariant).
+// only when it carries no loop/* label AND no triage parking label, so
+// mid-flight, already-decided and backlog-parked issues are never re-seeded
+// (which would break the single-loop-label invariant and churn parked issues).
 func TestIsUntriaged(t *testing.T) {
+	parked := map[string]bool{"later": true}
 	cases := []struct {
 		name   string
 		issue  forges.Issue
@@ -29,10 +30,31 @@ func TestIsUntriaged(t *testing.T) {
 		{"already triaged", issueWithLabels("loop/triage"), false},
 		{"mid-flight plan", issueWithLabels("loop/plan-in-process"), false},
 		{"done", issueWithLabels("bug", "loop/plan-done"), false},
+		{"backlog parked", issueWithLabels("later"), false},
+		{"backlog parked with other labels", issueWithLabels("bug", "later"), false},
 	}
 	for _, c := range cases {
-		if got := isUntriaged(c.issue); got != c.wantOK {
+		if got := isUntriaged(c.issue, parked); got != c.wantOK {
 			t.Errorf("%s: isUntriaged = %v, want %v", c.name, got, c.wantOK)
+		}
+	}
+}
+
+// triageParkingLabels derives the parked-label set from the built-in triage
+// prompt's routes, so a renamed backlog target stays in sync without touching
+// the seed command.
+func TestTriageParkingLabels(t *testing.T) {
+	parked, err := triageParkingLabels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parked["later"] {
+		t.Errorf("triageParkingLabels = %v, want it to contain %q", parked, "later")
+	}
+	// Sentinels and loop/* targets are transitions, not parking labels.
+	for _, notParked := range []string{"close", "loop/plan", "NeedSupervisor"} {
+		if parked[notParked] {
+			t.Errorf("triageParkingLabels = %v, must NOT contain %q", parked, notParked)
 		}
 	}
 }

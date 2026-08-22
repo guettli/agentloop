@@ -11,8 +11,8 @@ import (
 // ReseedChange records that ReseedBuiltinPrompts touched one prompt row from
 // the embedded defaults. When Added is true the prompt did not exist in the
 // repo and was inserted whole; otherwise Fields names the parts that drifted
-// on an existing row (a subset of "body", "routes", "questionsLabel") so the
-// caller can log exactly what a rollout changed.
+// on an existing row (a subset of "body", "routes", "questionsLabel",
+// "parkingLabels") so the caller can log exactly what a rollout changed.
 type ReseedChange struct {
 	Repo   string
 	Prompt string
@@ -24,9 +24,9 @@ type ReseedChange struct {
 // embedded defaults (config.DefaultNames). It does two things:
 //
 //  1. Refreshes every existing builtin=1 prompt whose body / routes /
-//     questionsLabel has drifted, so an updated binary carries its new prompt
-//     text into every existing repo instead of leaving stale bodies in
-//     config.db forever (issue #1029).
+//     questionsLabel / parkingLabels has drifted, so an updated binary carries
+//     its new prompt text into every existing repo instead of leaving stale
+//     bodies in config.db forever (issue #1029).
 //  2. Inserts any built-in default a repo is missing entirely, so a newly
 //     shipped built-in (e.g. the triage prompt) reaches existing repos on the
 //     next rollout instead of only brand-new repos seeded through the Web UI.
@@ -41,8 +41,9 @@ type ReseedChange struct {
 // happens to share a default's name (builtin=0) is left untouched by the
 // refresh pass and blocks the insert pass (the name is already present).
 //
-// On the refresh pass only body, prompt_route and questions_label are updated;
-// the stored labels and scalar knobs are deliberately left as-is so a future
+// On the refresh pass only body, prompt_route, questions_label and
+// prompt_parking_label are updated; the stored labels and scalar knobs are
+// deliberately left as-is so a future
 // default-label rename cannot silently move the forge labels a running loop
 // watches. Inserted prompts, by contrast, take all of the default's labels and
 // knobs — they have no prior forge state to preserve. The whole operation is
@@ -131,6 +132,9 @@ func driftedFields(stored, base *config.Prompt) []string {
 	if stored.QuestionsLabel != base.QuestionsLabel {
 		fields = append(fields, "questionsLabel")
 	}
+	if !stringsEqual(stored.ParkingLabels, base.ParkingLabels) {
+		fields = append(fields, "parkingLabels")
+	}
 	return fields
 }
 
@@ -146,9 +150,22 @@ func routesEqual(a, b map[string]string) bool {
 	return true
 }
 
-// reseedPrompt overwrites the body, questions_label and prompt_route rows of a
-// single builtin prompt with the embedded default, in one transaction so a
-// crash mid-write leaves the row fully old or fully new.
+func stringsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// reseedPrompt overwrites the body, questions_label, prompt_route and
+// prompt_parking_label rows of a single builtin prompt with the embedded
+// default, in one transaction so a crash mid-write leaves the row fully old or
+// fully new.
 func (s *Store) reseedPrompt(ctx context.Context, repoName string, base *config.Prompt) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -183,6 +200,24 @@ func (s *Store) reseedPrompt(ctx context.Context, repoName string, base *config.
 			repoName, base.Name, tok, base.Routes[tok],
 		); err != nil {
 			return fmt.Errorf("configdb: reseed route %q/%q/%q: %w", repoName, base.Name, tok, err)
+		}
+	}
+
+	// Full replace of the parking-label set: a store seeded before #1128 has no
+	// declared parking labels, so this writes the default's allowlist (e.g. the
+	// triage prompt's `later`) back onto the stored row.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM prompt_parking_label WHERE repo_name = ? AND prompt_name = ?`,
+		repoName, base.Name,
+	); err != nil {
+		return fmt.Errorf("configdb: reseed clear parking labels %q/%q: %w", repoName, base.Name, err)
+	}
+	for i, lbl := range base.ParkingLabels {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO prompt_parking_label (repo_name, prompt_name, label, ordinal) VALUES (?,?,?,?)`,
+			repoName, base.Name, lbl, i,
+		); err != nil {
+			return fmt.Errorf("configdb: reseed parking label %q/%q/%q: %w", repoName, base.Name, lbl, err)
 		}
 	}
 

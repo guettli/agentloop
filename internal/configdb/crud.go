@@ -184,6 +184,16 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 			return fmt.Errorf("configdb: insert route %q/%q/%q: %w", repoName, p.Name, tok, err)
 		}
 	}
+	// ParkingLabels are stored in declaration order (ordinal) so the round-trip
+	// is stable and Prompt.Validate sees the same allowlist the file loader did.
+	for i, lbl := range p.ParkingLabels {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO prompt_parking_label (repo_name, prompt_name, label, ordinal) VALUES (?,?,?,?)`,
+			repoName, p.Name, lbl, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert parking label %q/%q/%q: %w", repoName, p.Name, lbl, err)
+		}
+	}
 	return nil
 }
 
@@ -443,6 +453,9 @@ func (s *Store) loadPrompts(ctx context.Context, repo *config.Repo) error {
 		if err := s.loadRoutes(ctx, repo.Name, p); err != nil {
 			return err
 		}
+		if err := s.loadParkingLabels(ctx, repo.Name, p); err != nil {
+			return err
+		}
 		if err := p.Validate(); err != nil {
 			return fmt.Errorf("configdb: invalid prompt %q/%q: %w", repo.Name, p.Name, err)
 		}
@@ -532,6 +545,22 @@ func (s *Store) loadRoutes(ctx context.Context, repoName string, p *config.Promp
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("configdb: iterate routes for %q/%q: %w", repoName, p.Name, err)
 	}
+	return nil
+}
+
+func (s *Store) loadParkingLabels(ctx context.Context, repoName string, p *config.Prompt) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT label FROM prompt_parking_label WHERE repo_name = ? AND prompt_name = ? ORDER BY ordinal`,
+		repoName, p.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load parking labels for %q/%q: %w", repoName, p.Name, err)
+	}
+	labels, err := scanStrings(rows)
+	if err != nil {
+		return fmt.Errorf("configdb: scan parking labels for %q/%q: %w", repoName, p.Name, err)
+	}
+	p.ParkingLabels = labels
 	return nil
 }
 
