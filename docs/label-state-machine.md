@@ -35,6 +35,7 @@ The default workflow is embedded in the binary:
 | plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
+| triage | `loop/triage` | `loop/triage-done` | — | — | 3 |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
 implementation plan into a managed block at the top of the issue body,
@@ -85,6 +86,64 @@ options: **Enable auto-merge** (adds the label so agentloop merges as
 soon as CI is green), **Review PR** (opens the PR in the forge) and
 **Request changes** (focuses the comment box; a comment resumes the
 coding agent).
+
+## Built-in `triage` prompt
+
+The `triage` prompt walks the issue backlog one issue at a time and drives
+each open issue to a terminal decision. A human (or `agentloop triage seed`,
+below) adds `loop/triage`; the agent reads the issue **and the repository
+code**, then routes the issue to exactly one outcome:
+
+| Route token | Target | Effect |
+|-------------|--------|--------|
+| `close-done` | `close` | already implemented / obsolete — issue is closed |
+| `close-duplicate` | `close` | duplicate of another issue — issue is closed |
+| `queue` | `loop/plan` | actionable — handed to the planner |
+| `backlog` | `later` | valid but not now — parked under the `later` label |
+| *(no route)* | `loop/triage-done` | needs a human decision the code can't settle |
+
+Two things make triage different from the other built-ins:
+
+- **The `close` route target.** `close` is a reserved route target (not a
+  label), like `NeedSupervisor`. When a route resolves to `close`, agentloop
+  posts the agent's final message as a comment **and then closes the issue** —
+  so a closed issue always records why. The prompt forbids a `close-*` route
+  without concrete evidence (a `path:line`, commit SHA, merged PR, or the
+  canonical duplicate issue number); with no evidence the agent must route
+  `backlog` instead.
+
+- **Triage always comments.** The agent's final message is posted on every
+  route before the transition. A triage run that finishes with an *empty*
+  final message is rejected and escalated to `NeedSupervisor`: an unexplained
+  decision — least of all a silent close — is never applied.
+
+`backlog` routes to `later`, a plain (non-`loop/`) label: it takes the issue
+out of the state machine entirely (no `loop/*` label remains) and is created on
+first run like any other label. Route targets may now be any of: a `loop/*`
+label owned by some prompt, `NeedSupervisor`, `close`, or a plain parking label
+such as `later`.
+
+### Seeding the backlog
+
+A prompt does nothing until an issue carries its input label. To feed the
+triage loop an existing backlog, run:
+
+```
+agentloop triage seed --repo guettli/otelhouse [--limit N] [--dry-run]
+```
+
+It adds `loop/triage` to every **open** issue that carries **no** `loop/*`
+label (issues the state machine has never touched), skipping anything already
+mid-flight or already decided. `--dry-run` previews the issues it would seed
+without writing anything; `--limit` caps how many are seeded in one run. The
+forge token is read from the environment (`GITHUB_TOKEN` / `GH_TOKEN` /
+`FORGE_TOKEN`) exactly like the other commands.
+
+The triage prompt reaches existing repos automatically: on daemon start,
+`ReseedBuiltinPrompts` inserts any built-in default a repo is missing (in
+addition to refreshing drifted bodies), so a repo created before triage shipped
+picks it up on the next rollout — no manual per-repo config needed. The next
+tick's `EnsureLabels` then creates the `loop/triage` labels on the forge.
 
 Drop a file in `prompts/` to override or extend the built-ins; see
 [`internal/config/defaults/`](https://github.com/guettli/agentloop/tree/main/internal/config/defaults)

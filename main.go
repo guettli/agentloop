@@ -118,6 +118,7 @@ func newRootCmd() *cobra.Command {
 		newDoctorCmd(),
 		newConfigCmd(),
 		newRetroCmd(),
+		newTriageCmd(),
 	)
 	return cmd
 }

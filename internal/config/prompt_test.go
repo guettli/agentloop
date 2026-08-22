@@ -223,19 +223,32 @@ plan body
 	}
 }
 
-func TestLoadPromptRoutesBadTarget(t *testing.T) {
+// A plain (non-loop-namespace) route target is a valid free-form parking
+// label: it takes the issue out of the loop/* state machine and is ensured on
+// first run, exactly like autoMergeLabel. The built-in triage prompt uses this
+// to route "valid but not now" issues to `later`. Cross-prompt existence of a
+// loop/*-namespaced target is still enforced, but at repo scope
+// (TestLoadRepoRouteToUnknownLabelFails), not here.
+func TestLoadPromptRoutesPlainParkTarget(t *testing.T) {
 	path := writePrompt(t, "x.md", `---
 inputLabel: loop/x
 inProcessLabel: loop/x-in-process
 outputLabel: loop/x-done
 routes:
-  go: not-a-loop-label
+  backlog: later
+  done: close
 ---
 body
 `)
-	_, err := LoadPrompt(path)
-	if err == nil || !strings.Contains(err.Error(), "not-a-loop-label") {
-		t.Fatalf("expected bad-target error, got: %v", err)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.Routes["backlog"] != "later" {
+		t.Errorf("Routes[backlog] = %q, want later", p.Routes["backlog"])
+	}
+	if p.Routes["done"] != RouteClose {
+		t.Errorf("Routes[done] = %q, want %q (RouteClose sentinel)", p.Routes["done"], RouteClose)
 	}
 }
 

@@ -26,6 +26,16 @@ const (
 	// at config-load time without a config→loop dependency.
 	SupervisorLabel = "NeedSupervisor"
 
+	// RouteClose is a reserved route target (not a label): a prompt whose
+	// Routes map a token to RouteClose has agentloop CLOSE the issue on that
+	// route instead of relabeling it. The agent's final message is posted as
+	// a comment first (see loop.finishOne), so the closed issue always
+	// records why. Used by the built-in triage prompt for its
+	// verified-done / duplicate decisions. Like SupervisorLabel it is a
+	// valid route target that names no real label, so EnsureLabel is skipped
+	// for it and the route-target validator accepts it.
+	RouteClose = "close"
+
 	// CIFailureLabel marks issues that agentloop opened to report a failing
 	// CI workflow (see internal/loop checkCIWorkflows). It deliberately
 	// lives outside LabelNamespace so the loop/* state-machine
@@ -593,12 +603,14 @@ func (p *Prompt) validate() error {
 		if target == "" {
 			return fmt.Errorf("routes[%q]: target label must not be empty", token)
 		}
-		if target == SupervisorLabel {
+		// SupervisorLabel and RouteClose are reserved sentinels, not labels
+		// (finishOne escalates / closes the issue). A loop/*-namespaced
+		// target is a state transition, validated for existence at repo
+		// scope. Any other plain label (e.g. `later`) is a free-form
+		// parking target: it takes the issue out of the loop and is
+		// ensured on first run, exactly like AutoMergeLabel.
+		if target == SupervisorLabel || target == RouteClose {
 			continue
-		}
-		if !strings.HasPrefix(target, LabelNamespace) {
-			return fmt.Errorf("routes[%q]: target %q must be %q or in the %q namespace",
-				token, target, SupervisorLabel, LabelNamespace)
 		}
 	}
 	return nil
