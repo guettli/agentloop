@@ -18,7 +18,10 @@ func TestReseedRefreshesStaleBuiltin(t *testing.T) {
 	repo := builtinRepo("stale")
 	// Simulate a repo seeded before #904/#1008/#1002: an empty questions
 	// label, a stale plan body, and a code prompt missing the no-change route.
-	repo.Prompts = []*config.Prompt{stalePlan(plan), stripRoutes(code)}
+	// The other built-ins stay current so this exercises the refresh pass in
+	// isolation (no insert-missing changes mixed in).
+	repo.Prompts[0] = stalePlan(plan)
+	repo.Prompts[1] = stripRoutes(code)
 	if err := s.UpsertRepo(ctx, repo); err != nil {
 		t.Fatalf("UpsertRepo: %v", err)
 	}
@@ -70,6 +73,78 @@ func TestReseedRefreshesStaleBuiltin(t *testing.T) {
 	}
 }
 
+// TestReseedAddsMissingBuiltin covers the insert-missing pass: a repo seeded by
+// an older binary that predates a built-in (here: everything except plan/code
+// is stripped, standing in for a repo created before monitoring-report/triage
+// shipped) has those defaults inserted whole, flagged Added, and a second pass
+// is a silent no-op.
+func TestReseedAddsMissingBuiltin(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	repo := builtinRepo("old")
+	// Keep only plan and code — the built-ins an early repo would have had.
+	repo.Prompts = repo.Prompts[:2]
+	repo.Builtin = map[string]bool{"plan": true, "code": true}
+	if err := s.UpsertRepo(ctx, repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+
+	changes, err := s.ReseedBuiltinPrompts(ctx)
+	if err != nil {
+		t.Fatalf("ReseedBuiltinPrompts: %v", err)
+	}
+
+	// Every default beyond plan/code should have been added, in DefaultNames order.
+	var wantAdded []string
+	for _, n := range config.DefaultNames {
+		if n != "plan" && n != "code" {
+			wantAdded = append(wantAdded, n)
+		}
+	}
+	var gotAdded []string
+	for _, c := range changes {
+		if !c.Added {
+			t.Errorf("unexpected refresh change on a fresh repo: %+v", c)
+			continue
+		}
+		if c.Repo != "old" {
+			t.Errorf("change for unexpected repo %q", c.Repo)
+		}
+		gotAdded = append(gotAdded, c.Prompt)
+	}
+	if !equalStrings(gotAdded, wantAdded) {
+		t.Fatalf("added prompts = %v, want %v", gotAdded, wantAdded)
+	}
+
+	// The inserted prompt is a complete, loadable built-in: labels, routes and
+	// body all come from the embedded default.
+	got, err := s.LoadOne(ctx, "old")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	triage := promptByName(t, got, "triage")
+	base, err := config.LoadDefaultPrompt("triage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if triage.InputLabel != base.InputLabel || triage.Body != base.Body || !routesEqual(triage.Routes, base.Routes) {
+		t.Errorf("inserted triage prompt does not match the embedded default")
+	}
+	if !got.Builtin["triage"] {
+		t.Errorf("inserted triage prompt should be flagged builtin=1")
+	}
+
+	// Second pass: everything is present and in sync, so no writes and no changes.
+	again, err := s.ReseedBuiltinPrompts(ctx)
+	if err != nil {
+		t.Fatalf("ReseedBuiltinPrompts (second pass): %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second pass reported changes on an in-sync store: %+v", again)
+	}
+}
+
 // TestReseedNoopWhenInSync verifies a store already carrying the current
 // defaults is left untouched.
 func TestReseedNoopWhenInSync(t *testing.T) {
@@ -95,13 +170,16 @@ func TestReseedLeavesUserEditedPromptUntouched(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 
-	plan, code := loadDefaults(t)
+	_, code := loadDefaults(t)
 	repo := builtinRepo("mixed")
-	// Keep plan builtin+in-sync; mark code as a user override with a custom body.
+	// Keep every built-in present and in sync EXCEPT code, which becomes a user
+	// override (builtin=0) with a custom body. With nothing missing, the
+	// insert-missing pass adds nothing, so the only thing that could change is
+	// the code body — and it must not.
 	userCode := *code
 	userCode.Body = "# Custom code prompt\n\nUser wrote this."
-	repo.Prompts = []*config.Prompt{plan, &userCode}
-	repo.Builtin = map[string]bool{"plan": true} // code is NOT builtin
+	repo.Prompts[1] = &userCode // index 1 is code in DefaultNames order
+	repo.Builtin["code"] = false
 	if err := s.UpsertRepo(ctx, repo); err != nil {
 		t.Fatalf("UpsertRepo: %v", err)
 	}
@@ -155,11 +233,19 @@ func loadDefaults(t *testing.T) (plan, code *config.Prompt) {
 	return plan, code
 }
 
-// builtinRepo assembles a repo whose plan/code prompts are the genuine embedded
-// defaults, flagged builtin=1 exactly as apiv1_repos seeds them at creation.
+// builtinRepo assembles a repo whose prompts are the genuine embedded defaults
+// (every name in config.DefaultNames), flagged builtin=1 exactly as apiv1_repos
+// seeds them at creation. Seeding the full default set — not just plan/code —
+// keeps "in sync" meaning "carries every current built-in", so the reseed
+// insert-missing pass has nothing to add for a freshly-seeded repo.
 func builtinRepo(name string) *config.Repo {
-	plan, _ := config.LoadDefaultPrompt("plan")
-	code, _ := config.LoadDefaultPrompt("code")
+	prompts := make([]*config.Prompt, 0, len(config.DefaultNames))
+	builtin := make(map[string]bool, len(config.DefaultNames))
+	for _, n := range config.DefaultNames {
+		p, _ := config.LoadDefaultPrompt(n)
+		prompts = append(prompts, p)
+		builtin[n] = true
+	}
 	return &config.Repo{
 		Name: name,
 		Dir:  "/tmp/" + name,
@@ -173,8 +259,8 @@ func builtinRepo(name string) *config.Repo {
 			IdleAlertWindow:  config.DefaultIdleAlertWindow,
 			StuckAlertWindow: config.DefaultStuckAlertWindow,
 		},
-		Prompts: []*config.Prompt{plan, code},
-		Builtin: map[string]bool{"plan": true, "code": true},
+		Prompts: prompts,
+		Builtin: builtin,
 	}
 }
 

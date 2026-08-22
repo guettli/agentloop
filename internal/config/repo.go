@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 )
 
 // AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML the
@@ -85,7 +86,7 @@ func (r *Repo) validate() error {
 
 	// Build the sets of valid / forbidden route targets.
 	type holding struct{ owner, kind string }
-	validTargets := map[string]bool{SupervisorLabel: true}
+	validTargets := map[string]bool{SupervisorLabel: true, RouteClose: true}
 	inputLabels := map[string]bool{}
 	processing := map[string]holding{} // holding-state label -> {prompt, kind}
 	for _, p := range r.Prompts {
@@ -103,7 +104,17 @@ func (r *Repo) validate() error {
 				return fmt.Errorf("prompt %s: routes[%q] target %q is %s's %s; routes must not target a processing state",
 					p.Name, token, target, h.owner, h.kind)
 			}
-			if !validTargets[target] {
+			if validTargets[target] {
+				continue
+			}
+			// A non-loop-namespace label (e.g. `later`) is a valid free-form
+			// parking target: it takes the issue out of the loop/* state
+			// machine and is ensured on first run. It cannot collide with any
+			// prompt's state label, so it needs no cross-prompt check. A
+			// loop/*-namespaced target, by contrast, MUST be a known
+			// input/output label — otherwise it is a typo that would strand
+			// the issue on a label no poll acts on.
+			if strings.HasPrefix(target, LabelNamespace) {
 				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this repo (and is not %q)",
 					p.Name, token, target, SupervisorLabel)
 			}
