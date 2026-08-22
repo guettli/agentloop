@@ -137,7 +137,7 @@ func TestFileRepoCheckReport_Idempotent(t *testing.T) {
 	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := r.fileRepoCheckReport(context.Background(), 1, "same run", "", runID); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
