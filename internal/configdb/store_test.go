@@ -678,6 +678,7 @@ func fullyPopulatedRepo() *config.Repo {
 		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
 		Routes:                      nil,
 		UpdateIssueBody:             false,
+		ReportIssue:                 true,
 		Body:                        "# Code\n\nImplement the plan.",
 	}
 	return &config.Repo{
