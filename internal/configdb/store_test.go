@@ -80,6 +80,58 @@ func TestMigrateRejectsNewerSchema(t *testing.T) {
 	_ = s.Close()
 }
 
+// TestMigrateV5BackfillsParkingLabels pins that a store seeded before #1128
+// (a prompt with a plain, non-loop/* route target and no declared parking
+// labels) is made loadable by the v5 migration: the backfill derives the
+// parking-label allowlist from the existing routes, so the stricter
+// Prompt.Validate passes on the next LoadOne instead of tripping. loop/* and
+// reserved-sentinel targets are excluded — they are transitions, not parking.
+func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	// Persist a repo whose plan prompt routes backlog -> later (a plain parking
+	// target) alongside loop/* and NeedSupervisor routes.
+	repo := fullyPopulatedRepo()
+	if err := s.UpsertRepo(ctx, repo); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+
+	// Simulate a pre-v5 store: drop the parking-label table and rewind the
+	// recorded schema version so migrate() re-applies schema_v5.sql (which
+	// re-creates the table and backfills it from prompt_route).
+	if _, err := s.db.Exec(`DROP TABLE prompt_parking_label`); err != nil {
+		t.Fatalf("drop parking table: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
+		t.Fatalf("rewind version: %v", err)
+	}
+	if err := migrate(s.db); err != nil {
+		t.Fatalf("migrate to v5: %v", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT label FROM prompt_parking_label WHERE repo_name = ? AND prompt_name = ? ORDER BY ordinal`,
+		repo.Name, "plan",
+	)
+	if err != nil {
+		t.Fatalf("query parking labels: %v", err)
+	}
+	got, err := scanStrings(rows)
+	if err != nil {
+		t.Fatalf("scan parking labels: %v", err)
+	}
+	if len(got) != 1 || got[0] != "later" {
+		t.Fatalf("backfilled parking labels = %v, want [later] (loop/* and sentinels excluded)", got)
+	}
+
+	// The whole repo must load cleanly again: without the backfill the stored
+	// backlog -> later route would fail the stricter Prompt.Validate.
+	if _, err := s.LoadOne(ctx, repo.Name); err != nil {
+		t.Fatalf("LoadOne after v5 backfill: %v", err)
+	}
+}
+
 // TestExpectedTablesExist enumerates the tables listed in the issue so a
 // future refactor of schema_v1.sql cannot silently drop one.
 func TestExpectedTablesExist(t *testing.T) {
@@ -98,6 +150,7 @@ func TestExpectedTablesExist(t *testing.T) {
 		"repo_supervisor_notify_url",
 		"prompt",
 		"prompt_route",
+		"prompt_parking_label",
 	}
 	for _, tbl := range want {
 		var name string
@@ -593,7 +646,9 @@ func fullyPopulatedRepo() *config.Repo {
 		Routes: map[string]string{
 			"escalate":   config.SupervisorLabel,
 			"code-ready": "loop/code",
+			"backlog":    "later",
 		},
+		ParkingLabels:   []string{"later"},
 		UpdateIssueBody: true,
 		Body:            "# Plan\n\nDo the thing.",
 	}

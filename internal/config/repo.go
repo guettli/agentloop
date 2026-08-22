@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"strings"
 )
 
 // AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML the
@@ -92,6 +91,9 @@ func (r *Repo) validate() error {
 	for _, p := range r.Prompts {
 		validTargets[p.InputLabel] = true
 		validTargets[p.OutputLabel] = true
+		for _, l := range p.ParkingLabels {
+			validTargets[l] = true
+		}
 		inputLabels[p.InputLabel] = true
 		processing[p.InProcessLabel] = holding{owner: p.Name, kind: "inProcessLabel"}
 		if p.CIGateLabel != "" {
@@ -107,17 +109,16 @@ func (r *Repo) validate() error {
 			if validTargets[target] {
 				continue
 			}
-			// A non-loop-namespace label (e.g. `later`) is a valid free-form
-			// parking target: it takes the issue out of the loop/* state
-			// machine and is ensured on first run. It cannot collide with any
-			// prompt's state label, so it needs no cross-prompt check. A
-			// loop/*-namespaced target, by contrast, MUST be a known
-			// input/output label — otherwise it is a typo that would strand
-			// the issue on a label no poll acts on.
-			if strings.HasPrefix(target, LabelNamespace) {
-				return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label in this repo (and is not %q)",
-					p.Name, token, target, SupervisorLabel)
-			}
+			// Unknown target. A loop/*-namespaced one is a typo'd state label
+			// that would strand the issue on a label no poll acts on. A plain
+			// one is a parking target that no prompt declared in its
+			// parkingLabels — most dangerously a typo in the destructive
+			// `close` route (`closed`, `Close`, `cls`), which would create a
+			// junk label and park the issue instead of closing it. Both are
+			// rejected. (validTargets already holds every prompt's input,
+			// output and declared parking labels plus the reserved sentinels.)
+			return fmt.Errorf("prompt %s: routes[%q] target %q is not a known input/output label, declared parkingLabels entry, or reserved sentinel (%q or %q) in this repo",
+				p.Name, token, target, SupervisorLabel, RouteClose)
 		}
 		// ciPassLabel must name an InputLabel of some prompt in this repo:
 		// moving to an OutputLabel would not re-trigger anything, and a

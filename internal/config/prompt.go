@@ -321,6 +321,16 @@ type Prompt struct {
 	// OutputLabel".
 	Routes map[string]string
 
+	// ParkingLabels is the allowlist of plain (non-loop/*) labels this prompt
+	// may route an issue to as a free-form parking target — one that takes the
+	// issue out of the loop/* state machine and is ensured on first run (e.g.
+	// `later` for a backlog decision). A route to a plain label not in this
+	// list is rejected at validation time, so a typo in the destructive
+	// `close` route (`closed`, `Close`, `cls`) cannot silently create a junk
+	// label and park the issue instead of closing it. Reserved sentinels
+	// (NeedSupervisor / close) and loop/* targets never need declaring here.
+	ParkingLabels []string
+
 	// UpdateIssueBody, when true, makes the prompt's final message rewrite
 	// a delimited section in the issue body instead of being posted as a
 	// new comment. The section is wrapped in
@@ -358,6 +368,7 @@ type frontMatter struct {
 	MergeFixConcurrency         *int              `yaml:"mergeFixConcurrency"`
 	MaxUnknownMergeabilityPolls *int              `yaml:"maxUnknownMergeabilityPolls"`
 	Routes                      map[string]string `yaml:"routes"`
+	ParkingLabels               []string          `yaml:"parkingLabels"`
 	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
 	Default                     string            `yaml:"default"`
 }
@@ -405,6 +416,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		MergeFixConcurrency:         DefaultMergeFixConcurrency,
 		MaxUnknownMergeabilityPolls: DefaultMaxUnknownMergeabilityPolls,
 		Routes:                      fm.Routes,
+		ParkingLabels:               fm.ParkingLabels,
 		Body:                        strings.TrimSpace(string(body)),
 	}
 	if fm.MergeMethod != "" {
@@ -596,6 +608,16 @@ func (p *Prompt) validate() error {
 	if p.Body == "" {
 		return fmt.Errorf("prompt body must not be empty")
 	}
+	parking := map[string]bool{}
+	for _, l := range p.ParkingLabels {
+		if l == "" {
+			return fmt.Errorf("parkingLabels: empty label is not allowed")
+		}
+		if strings.HasPrefix(l, LabelNamespace) {
+			return fmt.Errorf("parkingLabels %q must NOT be in the %q namespace (a parking target takes the issue OUT of the loop state machine)", l, LabelNamespace)
+		}
+		parking[l] = true
+	}
 	for token, target := range p.Routes {
 		if token == "" {
 			return fmt.Errorf("routes: empty token is not allowed")
@@ -604,13 +626,18 @@ func (p *Prompt) validate() error {
 			return fmt.Errorf("routes[%q]: target label must not be empty", token)
 		}
 		// SupervisorLabel and RouteClose are reserved sentinels, not labels
-		// (finishOne escalates / closes the issue). A loop/*-namespaced
-		// target is a state transition, validated for existence at repo
-		// scope. Any other plain label (e.g. `later`) is a free-form
-		// parking target: it takes the issue out of the loop and is
-		// ensured on first run, exactly like AutoMergeLabel.
-		if target == SupervisorLabel || target == RouteClose {
+		// (finishOne escalates / closes the issue). A loop/*-namespaced target
+		// is a state transition, validated for existence at repo scope.
+		if target == SupervisorLabel || target == RouteClose || strings.HasPrefix(target, LabelNamespace) {
 			continue
+		}
+		// Any other plain label is a free-form parking target: it takes the
+		// issue out of the loop and is ensured on first run. It MUST be
+		// declared in parkingLabels so a typo in the destructive `close` route
+		// (`closed`, `Close`, `cls`) is rejected here instead of silently
+		// creating a junk label and parking the issue instead of closing it.
+		if !parking[target] {
+			return fmt.Errorf("routes[%q] target %q is not a reserved sentinel (%q or %q), a %q label, or a declared parkingLabels entry", token, target, SupervisorLabel, RouteClose, LabelNamespace)
 		}
 	}
 	return nil

@@ -8,6 +8,7 @@ routes:
   close-duplicate: close
   queue: loop/plan
   backlog: later
+parkingLabels: [later]
 ---
 You are a triage agent working inside a clean checkout of this repository.
 
