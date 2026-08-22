@@ -185,6 +185,44 @@ func TestLoadRepoRouteToUnknownLabelFails(t *testing.T) {
 	}
 }
 
+// A plain (non-loop/*) route target that no prompt declared in its
+// parkingLabels is rejected at repo scope — most dangerously a typo in the
+// destructive `close` route (`closed`), which would otherwise create a junk
+// label and park the issue instead of closing it.
+func TestLoadRepoRouteToUndeclaredParkTargetFails(t *testing.T) {
+	dir := writeRepo(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  done: closed\n" +
+			"---\nplan",
+	})
+	_, err := LoadRepo(dir)
+	if err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected undeclared-park-target error mentioning %q, got: %v", "closed", err)
+	}
+}
+
+// A plain route target declared in the prompt's parkingLabels loads cleanly at
+// repo scope (the built-in triage prompt's `backlog: later`).
+func TestLoadRepoRouteToDeclaredParkTarget(t *testing.T) {
+	dir := writeRepo(t, validCfg, map[string]string{
+		"plan.md": "---\n" +
+			"inputLabel: loop/plan\n" +
+			"inProcessLabel: loop/plan-in-process\n" +
+			"outputLabel: loop/plan-done\n" +
+			"routes:\n" +
+			"  backlog: later\n" +
+			"parkingLabels: [later]\n" +
+			"---\nplan",
+	})
+	if _, err := LoadRepo(dir); err != nil {
+		t.Fatalf("LoadRepo: %v", err)
+	}
+}
+
 // One prompt's outputLabel collides with another prompt's inputLabel.
 func TestLoadRepoLabelCollisionFails(t *testing.T) {
 	dir := writeRepo(t, validCfg, map[string]string{
