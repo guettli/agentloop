@@ -2,6 +2,8 @@ package loop
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,12 +14,14 @@ import (
 )
 
 // repoCheckRunner builds a minimal Runner wired to the in-memory fakeTracker.
-// fileRepoCheckReport only touches r.Tracker and r.Repo.Name, so none of the
-// dispatch/clone machinery newRunner sets up is needed here.
-func repoCheckRunner(f *fakeTracker) *Runner {
+// fileRepoCheckReport touches r.Tracker, r.Repo.Name and the per-issue meta
+// store (r.IssuesDir), so a temp IssuesDir is wired for the durable state.
+func repoCheckRunner(t *testing.T, f *fakeTracker) *Runner {
+	t.Helper()
 	return &Runner{
-		Repo:    &config.Repo{Name: "r", Config: &config.Config{}},
-		Tracker: f,
+		Repo:      &config.Repo{Name: "r", Config: &config.Config{}},
+		Tracker:   f,
+		IssuesDir: filepath.Join(t.TempDir(), "issues"),
 	}
 }
 
@@ -50,10 +54,10 @@ func itoa(n int) string { return strconv.Itoa(n) }
 func TestFileRepoCheckReport_First(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/repo-check-in-process") // the trigger issue
-	r := repoCheckRunner(f)
+	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
-	if err := r.fileRepoCheckReport(context.Background(), 1, "## Verdict\nready\n", runID); err != nil {
+	if err := r.fileRepoCheckReport(context.Background(), 1, "## Verdict\nready\n", "", runID); err != nil {
 		t.Fatalf("fileRepoCheckReport: %v", err)
 	}
 
@@ -96,14 +100,14 @@ func TestFileRepoCheckReport_First(t *testing.T) {
 func TestFileRepoCheckReport_ChainsToPrevious(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/repo-check-in-process")
-	r := repoCheckRunner(f)
+	r := repoCheckRunner(t, f)
 
-	if err := r.fileRepoCheckReport(context.Background(), 1, "first report", "run-20260822T193015.000000000Z"); err != nil {
+	if err := r.fileRepoCheckReport(context.Background(), 1, "first report", "", "run-20260822T193015.000000000Z"); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	first := latestReportNumber(reportList(f))
 
-	if err := r.fileRepoCheckReport(context.Background(), 1, "second report", "run-20260822T194500.000000000Z"); err != nil {
+	if err := r.fileRepoCheckReport(context.Background(), 1, "second report", "", "run-20260822T194500.000000000Z"); err != nil {
 		t.Fatalf("second: %v", err)
 	}
 
@@ -130,11 +134,11 @@ func TestFileRepoCheckReport_ChainsToPrevious(t *testing.T) {
 func TestFileRepoCheckReport_Idempotent(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/repo-check-in-process")
-	r := repoCheckRunner(f)
+	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
 	for i := 0; i < 3; i++ {
-		if err := r.fileRepoCheckReport(context.Background(), 1, "same run", runID); err != nil {
+		if err := r.fileRepoCheckReport(context.Background(), 1, "same run", "", runID); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}
@@ -144,6 +148,62 @@ func TestFileRepoCheckReport_Idempotent(t *testing.T) {
 	// And it must not spam the trigger with a pointer comment on every retry.
 	if got := len(f.comments[1]); got != 1 {
 		t.Errorf("trigger pointer comments = %d, want 1", got)
+	}
+}
+
+// TestFileRepoCheckReport_DurableAcrossBodyRewrite guards finding #1: the
+// report carries loop/plan and the planner rewrites its body (updateIssueBody),
+// dropping the in-body run marker. A retry of the same run must still recognise
+// the report as already filed — via the durable meta record, not the mutated
+// body — and not duplicate it.
+func TestFileRepoCheckReport_DurableAcrossBodyRewrite(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/repo-check-in-process")
+	r := repoCheckRunner(t, f)
+
+	const runID = "run-20260822T193015.123456789Z"
+	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	reports := reportIssues(f)
+	if len(reports) != 1 {
+		t.Fatalf("want one report, got %v", reports)
+	}
+	// The planner rewrites the report body and the run marker is gone.
+	f.issues[reports[0]].Body = "# Plan\n\nrewritten by the planner; marker dropped"
+
+	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := reportIssues(f); len(got) != 1 {
+		t.Fatalf("a body rewrite must not cause a duplicate report: got %v", got)
+	}
+	if got := len(f.comments[1]); got != 1 {
+		t.Errorf("retry must not re-post the trigger pointer: comments = %d, want 1", got)
+	}
+}
+
+// TestFileRepoCheckReport_AdoptsOnMetaWipe guards the secondary body-marker
+// guard: if the meta dir is wiped (fresh volume) after the report was filed but
+// before the run finished, the retry re-adopts the existing report via its body
+// marker instead of filing a duplicate.
+func TestFileRepoCheckReport_AdoptsOnMetaWipe(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/repo-check-in-process")
+	r := repoCheckRunner(t, f)
+
+	const runID = "run-20260822T193015.123456789Z"
+	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if err := os.RemoveAll(r.metaDir(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+		t.Fatalf("retry after meta wipe: %v", err)
+	}
+	if got := reportIssues(f); len(got) != 1 {
+		t.Fatalf("meta wipe must re-adopt via the body marker, not duplicate: got %v", got)
 	}
 }
 

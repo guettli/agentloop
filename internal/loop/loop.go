@@ -1796,8 +1796,12 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// File the run's report as a fresh, chained issue instead of
 		// commenting on the triggering issue. The trigger itself still
 		// transitions to OutputLabel below so it can be re-armed to run
-		// the check again. res.Text is non-empty (guarded above).
-		if err := r.fileRepoCheckReport(ctx, issue.Number, res.Text, filepath.Base(runDir)); err != nil {
+		// the check again. res.Text is non-empty (guarded above). The
+		// provenance footer is loaded from the run's acpx config the same
+		// way postResult does, so the report names the agent/account that
+		// produced it.
+		footer := runFooter(repoCheckAcpxConfig(runDir, r.Acpx))
+		if err := r.fileRepoCheckReport(ctx, issue.Number, res.Text, footer, filepath.Base(runDir)); err != nil {
 			r.stats.finishedFail++
 			return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not file the repo-check report: %v", err))
 		}
@@ -2832,6 +2836,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
+	_ = r.store(n).Delete(repoCheckReportKey)
+	_ = r.store(n).Delete(repoCheckLinkedKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
