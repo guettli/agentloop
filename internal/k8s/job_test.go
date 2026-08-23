@@ -893,6 +893,38 @@ func TestJobDispatcherClassifyContainerRanIsNotInfra(t *testing.T) {
 	}
 }
 
+func TestJobDispatcherClassifyMissingDevcontainerConfig(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  "error: no Dockerfile or devcontainer.json found: no fallback image has been specified",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if ok {
+		t.Errorf("Classify ok = true, want false (agent/config failure)")
+	}
+	if sf.Reason != "MissingDevcontainerConfig" {
+		t.Errorf("sf.Reason = %q, want MissingDevcontainerConfig", sf.Reason)
+	}
+	if !strings.Contains(sf.Message, "devcontainer mode") {
+		t.Errorf("sf.Message = %q, want devcontainer explanation", sf.Message)
+	}
+}
+
 func TestJobDispatcherClassifyDeadlineExceededBeforeStart(t *testing.T) {
 	// No Pods reported (the Pod was GC'd or never recorded a containerStatus
 	// before the kubelet noticed the Job deadline). The Job condition is the
