@@ -860,6 +860,36 @@ func TestToAPIRunDetailModelFields(t *testing.T) {
 	}
 }
 
+func TestToAPIRunDetailDiagnosticsFields(t *testing.T) {
+	d := &RunDetail{
+		LoopName:           "demo",
+		IssueNum:           7,
+		Name:               "run-x",
+		HasStderr:          true,
+		StderrTail:         "stderr tail line",
+		StderrTruncated:    true,
+		HasPodLog:          true,
+		PodLogTail:         "worker pod log tail",
+		PodLogTruncated:    true,
+		HasPodEvents:       true,
+		PodEventsTail:      "pod event line",
+		PodEventsTruncated: false,
+	}
+	got := toAPIRunDetail(d)
+	if !got.HasStderr || got.StderrTail != "stderr tail line" || !got.StderrTruncated {
+		t.Errorf("Stderr fields = %v/%q/%v, want true/'stderr tail line'/true",
+			got.HasStderr, got.StderrTail, got.StderrTruncated)
+	}
+	if !got.HasPodLog || got.PodLogTail != "worker pod log tail" || !got.PodLogTruncated {
+		t.Errorf("PodLog fields = %v/%q/%v, want true/'worker pod log tail'/true",
+			got.HasPodLog, got.PodLogTail, got.PodLogTruncated)
+	}
+	if !got.HasPodEvents || got.PodEventsTail != "pod event line" || got.PodEventsTruncated {
+		t.Errorf("PodEvents fields = %v/%q/%v, want true/'pod event line'/false",
+			got.HasPodEvents, got.PodEventsTail, got.PodEventsTruncated)
+	}
+}
+
 func TestAPIv1GetRunNotFound(t *testing.T) {
 	s, _ := newTestServer(t)
 	dataDir := s.cfg.Data.DataDir

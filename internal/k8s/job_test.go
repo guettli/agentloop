@@ -1252,6 +1252,58 @@ func TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode(t *testing.T) {
 	}
 }
 
+func TestJobDispatcherDiagnosticsFetchesInitContainerLogWhenMainLogEmpty(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Status: PodStatus{
+			Phase: "Failed",
+			InitContainerStatuses: []ContainerStatus{{
+				Name: "inject-agentloop",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error",
+				}},
+			}},
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "PodInitializing",
+					Message: "Waiting for init containers to complete",
+				}},
+			}},
+		},
+	}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(podList{Items: pods})
+	})
+	mux.HandleFunc("/api/v1/namespaces/agentloop/pods/worker-pod-1/log", func(w http.ResponseWriter, r *http.Request) {
+		container := r.URL.Query().Get("container")
+		if container == "worker" {
+			writeAPIError(w, http.StatusBadRequest, "BadRequest", "container is waiting to start")
+			return
+		}
+		if container == "inject-agentloop" {
+			_, _ = w.Write([]byte("init container error details\n"))
+			return
+		}
+		writeAPIError(w, http.StatusNotFound, "NotFound", container)
+	})
+	mux.HandleFunc("/api/v1/namespaces/agentloop/events", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(eventList{})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("Diagnostics failed: %v", err)
+	}
+	if !strings.Contains(string(diag.PodLog), "init container error details") {
+		t.Errorf("PodLog = %q, want it to contain init container log", string(diag.PodLog))
+	}
+}
+
 func TestJobDispatcherDiagnosticsEmptyMatchIsNoop(t *testing.T) {
 	d := &JobDispatcher{Namespace: "agentloop"}
 	diag, err := d.Diagnostics(context.Background(), lock.Info{})
