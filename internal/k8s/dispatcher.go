@@ -1164,6 +1164,7 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		return clone
 	}
 
+	templateImage, _ := c0["image"].(string)
 	home := envValue(c0["env"], "HOME")
 	c0["image"] = envbuilderImage
 	// envbuilder is the image entrypoint; a command/args overlay would replace
@@ -1190,8 +1191,12 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
 		envVar("ENVBUILDER_INIT_SCRIPT", script.String()),
 	)
-	if fallbackImage != "" {
-		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
+	fallback := fallbackImage
+	if fallback == "" {
+		fallback = templateImage
+	}
+	if fallback != "" {
+		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallback))
 	}
 	c0["env"] = envs
 	if _, set := c0["terminationMessagePolicy"]; !set {
