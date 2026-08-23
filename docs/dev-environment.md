@@ -32,11 +32,10 @@ the failure surfaces at worker start rather than deep inside the agent run.
 | Mechanism      | Best for                                | Cold-start cost | Status  |
 |----------------|-----------------------------------------|-----------------|---------|
 | devcontainer   | polyglot repos, VS Code / Codespaces parity | one image build | ships   |
-| flake.nix      | Nix shops, hermetically pinned toolchains | first-run only  | planned |
 | setup script   | small repos, quick bootstrap            | every issue     | planned |
 
 Pick one — agentloop does not chain fallbacks. `.devcontainer/` plus a
-`flake.nix` in the same repo is fine (both files exist for their own
+setup script in the same repo is fine (both exist for their own
 reasons), but agentloop only follows whichever mechanism the loop config
 selects; the other is ignored.
 
@@ -116,59 +115,7 @@ stateless — rebuilding it does not lose the login.
 - **Alpine/musl base** — the injected `agentloop` binary refuses to
   execute on musl. Switch to a glibc base image.
 
-## Mechanism 2 — flake.nix (planned)
-
-**Status: not yet implemented.**
-
-Repos that pin their toolchain with Nix ship a `flake.nix` with a
-`devShell`. Every dependency version is content-addressed, so a CI run
-in April and an agentloop run in November of the same commit resolve to
-the exact same tools.
-
-### Target UX
-
-The Web UI's **Add repo** form would grow a new selector — the exact
-key name is still open (`devEnvironment: flake` is the working
-shorthand) — and the worker would run:
-
-```
-nix develop --command agentloop run-issue <flags>
-```
-
-Every process the agent forks (build commands, `pytest`, `pre-commit`,
-`git`) then inherits the devShell environment.
-
-### Example flake
-
-```nix
-# flake.nix
-{
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.05";
-  outputs = { self, nixpkgs }:
-    let pkgs = nixpkgs.legacyPackages.x86_64-linux;
-    in {
-      devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [
-          pkgs.nodejs_20
-          pkgs.pre-commit
-        ];
-      };
-    };
-}
-```
-
-### Open questions (design decisions before implementation)
-
-- **Ephemeral vs. baked.** Build a Nix-derived image once (like envbuilder
-  does for devcontainer) or invoke `nix develop --command` on every run?
-  Baked caches better; on-demand is simpler.
-- **Nix in the worker image.** The worker image needs a working Nix
-  installation. Ship a separate `-nix` worker image tag, or expect the
-  operator to point `workerImage:` at their own?
-- **Store persistence.** Reuse a shared `/nix` cache across runs so the
-  first run pays the fetch cost and subsequent runs are instant.
-
-## Mechanism 3 — Setup script (planned)
+## Mechanism 2 — Setup script (planned)
 
 **Status: not yet implemented.**
 
@@ -237,7 +184,7 @@ apt-get install -y --no-install-recommends libpq-dev
 ## Non-goals
 
 - **No autodetection.** agentloop does not scan the repo for
-  `.devcontainer/`, `flake.nix` and `.agentloop/setup.sh` and pick one.
+  `.devcontainer/` and `.agentloop/setup.sh` and pick one.
   The operator selects explicitly in the loop config — silence beats
   guessing (see AGENTS.md).
 - **No fallback chain.** Selecting `script` and shipping a broken script
