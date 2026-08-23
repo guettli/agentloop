@@ -248,28 +248,38 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	}
 }
 
-func TestOverlayDevcontainerWorkerFallbackFromTemplateImage(t *testing.T) {
+func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/agentloop:latest"}},
 	}
+	grpc := &GRPCWorkerConfig{
+		Endpoint:         "leader:9090",
+		Token:            "secret",
+		RepoURL:          "https://github.com/guettli/sharedinbox",
+		HeadBranch:       "main",
+		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
+	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
-			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
-		}, nil)
-	containers, _ := out["containers"].([]any)
-	c0, _ := containers[0].(map[string]any)
-	found := false
-	for _, e := range c0["env"].([]any) {
-		m := e.(map[string]any)
-		if m["name"] == "ENVBUILDER_FALLBACK_IMAGE" {
-			found = true
-			if m["value"] != "ghcr.io/guettli/agentloop:latest" {
-				t.Errorf("ENVBUILDER_FALLBACK_IMAGE = %q, want ghcr.io/guettli/agentloop:latest", m["value"])
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, agent.StartSpec{
+			Session: "s", CloneDir: "/data/agentloop/sharedinbox/issues/702", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		}, grpc)
+	ics, _ := out["initContainers"].([]any)
+	foundClone := false
+	for _, icRaw := range ics {
+		ic := icRaw.(map[string]any)
+		if ic["name"] == "clone-repo" {
+			foundClone = true
+			if ic["image"] != "ghcr.io/guettli/agentloop:latest" {
+				t.Errorf("clone-repo image = %v, want ghcr.io/guettli/agentloop:latest", ic["image"])
+			}
+			cmd := ic["command"].([]string)
+			if len(cmd) < 3 || !strings.Contains(cmd[2], "git -c credential.helper=") {
+				t.Errorf("clone-repo command = %v, want git clone with credential helper", cmd)
 			}
 		}
 	}
-	if !found {
-		t.Errorf("ENVBUILDER_FALLBACK_IMAGE should be set from template image")
+	if !foundClone {
+		t.Errorf("clone-repo init container should be added in grpc mode")
 	}
 }
 
