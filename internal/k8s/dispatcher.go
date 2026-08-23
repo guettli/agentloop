@@ -653,6 +653,20 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 			} else if !isBenignLogError(logErr) {
 				return out, logErr
 			}
+			// If the main worker container yielded no log (e.g. failed during
+			// init), try fetching init-container logs.
+			if len(out.PodLog) == 0 {
+				for _, ics := range pod.Status.InitContainerStatuses {
+					if ics.Name != "" {
+						initBytes, initErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, ics.Name, workerPodLogTailLines, workerPodLogTailBytes)
+						if initErr == nil && len(initBytes) > 0 {
+							out.PodLog = append([]byte(fmt.Sprintf("[%s init-container log]\n", ics.Name)), initBytes...)
+							out.PodLogTruncated = int64(len(out.PodLog)) >= workerPodLogTailBytes
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 	// Union Pod and Job Events. A pending Pod's FailedScheduling / FailedMount
