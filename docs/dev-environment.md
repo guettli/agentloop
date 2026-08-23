@@ -7,7 +7,7 @@ linters — must be present on that worker.
 
 Baking every toolchain into the shared agentloop image does not scale
 across a fleet where each repo has its own stack. Instead, each repo
-declares its own build environment through one of three mechanisms below
+declares its own build environment through one of two mechanisms below
 and agentloop picks it up on every run.
 
 This page is the **end-user spec**. Some mechanisms already ship; some are
@@ -24,7 +24,7 @@ or the agent works around the missing toolchain in ways that look correct
 on paper but fail in CI.
 
 Silently missing tools is one of the most expensive failure modes agentloop
-has. The three mechanisms below let the repo make its own declaration, so
+has. The two mechanisms below let the repo make its own declaration, so
 the failure surfaces at worker start rather than deep inside the agent run.
 
 ## Choosing a mechanism
@@ -132,7 +132,7 @@ Repo layout:
 ```
 
 The repo's Web UI form would grow a matching `devEnvironment: script`
-selector (name TBD, same as the flake mechanism above).
+selector (name TBD).
 
 The worker then executes `.agentloop/setup.sh` once per per-issue clone,
 before invoking the agent. Contract:

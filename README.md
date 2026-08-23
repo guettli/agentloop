@@ -35,7 +35,7 @@ authored as markdown under [`docs/`](docs/):
 - [Observability](docs/otel.md) — logs, metrics and traces over OTLP; the
   CI trace viewer; health probes.
 - [Dev environment](docs/dev-environment.md) — how the worker Pod
-  picks up your repo's toolchain (devcontainer today; flake.nix and
+  picks up your repo's toolchain (devcontainer today;
   setup script planned).
 - [Deployment](KUBERNETES.md) — the full Kubernetes model.
 
