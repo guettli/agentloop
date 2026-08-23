@@ -986,6 +986,7 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 		extra = append(extra, runstoreEnv(grpc)...)
 	}
 	c0["env"] = append(envs, extra...)
+	ensurePrepDataDirs(clone, spec)
 	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
@@ -1211,13 +1212,49 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 			}
 		}
 	}
-	// envbuilder lays the built image down over "/", but mounted volumes are
-	// not part of that rootfs, so the emptyDir survives the build exactly like
-	// the init-container's agentloop binary does.
+	ensurePrepDataDirs(clone, spec)
 	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
+}
+
+// ensurePrepDataDirs updates the prep-data init container (if present in the template)
+// to pre-create the workspace and prompt/output parent directories on the emptyDir /data
+// volume with open permissions (chmod -R 777) before the worker or envbuilder runs.
+func ensurePrepDataDirs(clone PodSpec, spec agent.StartSpec) {
+	initContainers, ok := clone["initContainers"].([]any)
+	if !ok {
+		return
+	}
+	for _, icRaw := range initContainers {
+		ic, ok := icRaw.(map[string]any)
+		if !ok || ic["name"] != "prep-data" {
+			continue
+		}
+		dirs := []string{
+			"/data/home",
+			"/data/cache",
+			"/data/bin",
+			"/data/agentloop",
+			filepath.Dir(spec.CloneDir),
+			filepath.Dir(spec.PromptPath),
+			filepath.Dir(spec.OutputPath),
+		}
+		var dirArgs []string
+		for _, d := range dirs {
+			if d != "" && strings.HasPrefix(d, "/data") {
+				dirArgs = append(dirArgs, d)
+			}
+		}
+		if len(dirArgs) > 0 {
+			ic["command"] = []string{
+				"sh",
+				"-c",
+				fmt.Sprintf("mkdir -p %s && chmod -R 777 /data/agentloop", strings.Join(dirArgs, " ")),
+			}
+		}
+	}
 }
 
 // envbuilderImage returns the configured envbuilder image or the pinned default.

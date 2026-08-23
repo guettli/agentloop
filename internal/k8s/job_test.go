@@ -273,6 +273,30 @@ func TestOverlayDevcontainerWorkerFallbackFromTemplateImage(t *testing.T) {
 	}
 }
 
+func TestEnsurePrepDataDirs(t *testing.T) {
+	template := PodSpec{
+		"initContainers": []any{
+			map[string]any{
+				"name":    "prep-data",
+				"command": []string{"sh", "-c", "mkdir -p /data/home /data/cache /data/bin"},
+			},
+		},
+		"containers": []any{map[string]any{"name": "worker"}},
+	}
+	spec := agent.StartSpec{
+		CloneDir:   "/data/agentloop/sharedinbox/issues/702",
+		PromptPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/prompt.md",
+		OutputPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/output.json",
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, spec, nil)
+	ics, _ := out["initContainers"].([]any)
+	ic0, _ := ics[0].(map[string]any)
+	cmd, _ := ic0["command"].([]string)
+	if len(cmd) < 3 || !strings.Contains(cmd[2], "/data/agentloop/sharedinbox/issues") {
+		t.Errorf("prep-data command = %v, want it to pre-create workspace and meta dirs", cmd)
+	}
+}
+
 func TestOverlayWorkerCommandPreservesImagePullSecrets(t *testing.T) {
 	// imagePullSecrets is the operator's way to make a private worker image
 	// pullable (issue #219). The dispatcher must not strip the field during
