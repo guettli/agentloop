@@ -842,13 +842,17 @@ func classifyContainerState(pod *Pod) (agentStarted bool, sf agent.StartFailure)
 		if c.State.Terminated.ExitCode != 0 {
 			name := firstNonEmpty(c.Name, "worker")
 			msg := c.State.Terminated.Message
-			if msg == "" {
+			reason := firstNonEmpty(c.State.Terminated.Reason, "ContainerFailed")
+			if strings.Contains(msg, "no Dockerfile or devcontainer.json found") {
+				reason = "MissingDevcontainerConfig"
+				msg = "Repository is configured with devcontainer mode, but no .devcontainer/devcontainer.json or Dockerfile was found in the repository."
+			} else if msg == "" {
 				msg = fmt.Sprintf("Worker container %q terminated with exit code %d.", name, c.State.Terminated.ExitCode)
 			} else {
 				msg = fmt.Sprintf("Worker container %q terminated with exit code %d: %s", name, c.State.Terminated.ExitCode, msg)
 			}
 			return true, agent.StartFailure{
-				Reason:       firstNonEmpty(c.State.Terminated.Reason, "ContainerFailed"),
+				Reason:       reason,
 				Message:      msg,
 				AgentStarted: true,
 			}

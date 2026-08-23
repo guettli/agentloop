@@ -1586,6 +1586,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					Reason:  reason,
 					Message: msg,
 				}, "unknown", r.now())
+				if reason == "MissingDevcontainerConfig" {
+					note := fmt.Sprintf("agentloop: %s\n\nTo fix: add a `.devcontainer/devcontainer.json` or `Dockerfile` to the repository, or disable devcontainer mode in repo settings.", msg)
+					return r.fail(ctx, issue, note)
+				}
 			}
 		}
 		var base string
