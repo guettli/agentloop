@@ -158,15 +158,93 @@
     {/if}
   </div>
 
+  {@const hasAnyLog = !!(r.stderrTail || r.podLogTail || r.podEventsTail)}
   <div class="card" style="margin-top:1rem">
-    <h3>Logs</h3>
-    <p class="muted" style="margin-top:0">
+    <div class="row" style="justify-content:space-between;align-items:baseline">
+      <h3 style="margin:0">Logs</h3>
+      {#if hasAnyLog}
+        <a href={links.runLogs(loop, number, run)}>Open logs page →</a>
+      {/if}
+    </div>
+    <p class="muted" style="margin-top:0.4rem;margin-bottom:0">
       Stderr, worker Pod log and Pod events for this run — captured on every
-      terminal transition (success and failure) so an operator does not have
-      to shell into the cluster to see what the worker did.
+      terminal transition (success and failure).
     </p>
-    <a href={links.runLogs(loop, number, run)}>View worker logs →</a>
+    {#if !hasAnyLog}
+      <p class="muted" style="margin-top:0.5rem">
+        No worker logs were captured for this run.
+      </p>
+    {/if}
   </div>
+
+  {#if r.stderrTail}
+    <div class="card" style="margin-top:1rem">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <h3 style="margin:0">Stderr</h3>
+        <a
+          href={api.runFileURL(loop, number, run, "stderr")}
+          target="_blank"
+          rel="noopener"
+        >
+          Download raw
+        </a>
+      </div>
+      <p class="muted" style="margin-top:0.4rem">
+        {#if r.stderrTruncated}
+          Showing the last chunk of the worker's captured stderr.
+        {:else}
+          Worker's captured stderr.
+        {/if}
+      </p>
+      <pre class="pre">{r.stderrTail}</pre>
+    </div>
+  {/if}
+
+  {#if r.podLogTail}
+    <div class="card" style="margin-top:1rem">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <h3 style="margin:0">Worker log</h3>
+        <a
+          href={api.runFileURL(loop, number, run, "worker-pod.log")}
+          target="_blank"
+          rel="noopener"
+        >
+          Download raw
+        </a>
+      </div>
+      <p class="muted" style="margin-top:0.4rem">
+        {#if r.podLogTruncated}
+          Showing the last chunk of the worker's log.
+        {:else}
+          Worker's stdout+stderr, captured by the dispatcher.
+        {/if}
+      </p>
+      <pre class="pre">{r.podLogTail}</pre>
+    </div>
+  {/if}
+
+  {#if r.podEventsTail}
+    <div class="card" style="margin-top:1rem">
+      <div class="row" style="justify-content:space-between;align-items:baseline">
+        <h3 style="margin:0">Worker events</h3>
+        <a
+          href={api.runFileURL(loop, number, run, "worker-pod-events.txt")}
+          target="_blank"
+          rel="noopener"
+        >
+          Download raw
+        </a>
+      </div>
+      <p class="muted" style="margin-top:0.4rem">
+        {#if r.podEventsTruncated}
+          Showing the last chunk of worker events.
+        {:else}
+          Infrastructure events recovered alongside the worker log.
+        {/if}
+      </p>
+      <pre class="pre">{r.podEventsTail}</pre>
+    </div>
+  {/if}
 
   {#if r.hasOutput || r.hasPrompt || r.hasStderr || r.hasPodLog || r.hasPodEvents || sf}
     <div class="card" style="margin-top:1rem">
