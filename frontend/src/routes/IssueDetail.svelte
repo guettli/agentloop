@@ -32,6 +32,7 @@
   let labels = $derived(detail?.issue.labels ?? []);
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
+  let isNeedSupervisor = $derived(labels.includes("NeedSupervisor"));
   // Whether the forge reports this issue as closed (issue #960). The loop
   // skips closed issues, so the Move-to-state / Mark urgent / Abandon
   // buttons are no-ops until it reopens — the Actions card collapses to a
@@ -290,6 +291,10 @@
     await api.clearUrgent(loop, number);
     flash("Urgent cleared");
   });
+  const doClearSupervisor = guarded(async () => {
+    await api.clearSupervisor(loop, number);
+    flash("NeedSupervisor cleared");
+  });
   const doAbandon = guarded(async () => {
     await api.abandon(loop, number);
     flash("Loop state removed");
@@ -449,6 +454,7 @@
     <div class="row" style="gap:0.5rem;flex-shrink:0;align-items:center">
       {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
       {#if isUrgent}<span class="badge amber">Urgent</span>{/if}
+      {#if isNeedSupervisor}<span class="badge red" title="Escalated to a supervisor; the loop is paused until this label is removed">NeedSupervisor</span>{/if}
       {#if running}<span class="badge accent">agent running</span>{/if}
       {#if !closed}
         <button
@@ -555,6 +561,16 @@
         </button>
       </div>
     {:else}
+      {#if isNeedSupervisor}
+        <div class="card" style="border-left:3px solid var(--red, #ef4444); background:rgba(239, 68, 68, 0.08); margin-bottom:0.8rem; padding:0.6rem 0.8rem">
+          <p class="muted" style="margin:0 0 0.4rem; color:var(--text)">
+            ⚠️ This issue is escalated (<code>NeedSupervisor</code>). The loop is paused until this label is removed.
+          </p>
+          <button class="danger" onclick={doClearSupervisor} disabled={busy}>
+            Remove NeedSupervisor
+          </button>
+        </div>
+      {/if}
       {#if canStartCoding}
         <!-- Contextual primary actions when the plan is done: pick between
              starting the coding agent, or starting it with auto-merge already

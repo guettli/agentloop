@@ -1070,6 +1070,29 @@ paths:
         "409":
           $ref: "#/components/responses/MutationConflict"
 
+  /api/v1/loops/{loop}/issues/{number}/supervisor:
+    delete:
+      operationId: clearIssueSupervisor
+      tags: [actions]
+      summary: Remove the NeedSupervisor label from an issue.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+        - $ref: "#/components/parameters/IssueNumber"
+      responses:
+        "204":
+          description: NeedSupervisor label removed (no-op if absent).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/MutationConflict"
+
   /api/v1/loops/{loop}/issues/{number}/automerge:
     post:
       operationId: markIssueAutomerge
