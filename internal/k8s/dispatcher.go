@@ -1237,6 +1237,7 @@ func ensurePrepDataDirs(clone PodSpec, spec agent.StartSpec) {
 			"/data/cache",
 			"/data/bin",
 			"/data/agentloop",
+			spec.CloneDir,
 			filepath.Dir(spec.CloneDir),
 			filepath.Dir(spec.PromptPath),
 			filepath.Dir(spec.OutputPath),
