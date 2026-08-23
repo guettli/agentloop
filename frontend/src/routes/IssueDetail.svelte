@@ -617,8 +617,10 @@
 
   {#if extracted.bodyWithoutQuestions}
     <div class="card" style="margin-top:1rem">
-      <h3>Issue body</h3>
-      <div class="md">{@html renderMarkdown(extracted.bodyWithoutQuestions, repoBase)}</div>
+      <details open class="collapsible-card">
+        <summary>Issue body</summary>
+        <div class="md" style="margin-top:0.6rem">{@html renderMarkdown(extracted.bodyWithoutQuestions, repoBase)}</div>
+      </details>
     </div>
   {/if}
 
@@ -725,3 +727,11 @@
 {#if toast}
   <div class="toast">{toast}</div>
 {/if}
+
+<style>
+  .collapsible-card > summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 1.17em;
+  }
+</style>
