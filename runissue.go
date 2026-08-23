@@ -102,7 +102,11 @@ func newRunIssueCmd() *cobra.Command {
 			}
 			agent.SetStore(store)
 			if session == "" || cloneDir == "" || promptPath == "" || outputPath == "" || stderrPath == "" {
-				return fmt.Errorf("--session, --clone-dir, --prompt, --output and --stderr are all required")
+				err := fmt.Errorf("--session, --clone-dir, --prompt, --output and --stderr are all required")
+				if outputPath != "" {
+					_ = writePreflightFailure(outputPath, stderrPath, err)
+				}
+				return err
 			}
 			// In grpc mode the leader no longer pre-seeds the clone on a shared
 			// volume, so the worker clones the repo fresh from the forge itself
@@ -112,7 +116,11 @@ func newRunIssueCmd() *cobra.Command {
 			// used to install before dispatch.
 			if backend == runstore.BackendGRPC {
 				if repoURL == "" || headBranch == "" || credHelper == "" {
-					return fmt.Errorf("--repo-url, --head-branch and --git-credential-helper are required with --storage-backend=grpc")
+					err := fmt.Errorf("--repo-url, --head-branch and --git-credential-helper are required with --storage-backend=grpc")
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 				if err := prepareWorkerClone(cmd.Context(), repoURL, headBranch, cloneDir, credHelper); err != nil {
 					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
@@ -139,35 +147,60 @@ func newRunIssueCmd() *cobra.Command {
 				// must resolve the config and stage it in the store. An explicit
 				// --acpx-config path is equally unavailable, so reject it loudly.
 				if acpxConfigPath != "" {
-					return fmt.Errorf("run-issue: --acpx-config is not supported with --storage-backend=grpc; the leader stages the acpx-config in the run store")
+					err := fmt.Errorf("run-issue: --acpx-config is not supported with --storage-backend=grpc; the leader stages the acpx-config in the run store")
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 				dest, err := os.MkdirTemp("", "run-inputs-")
 				if err != nil {
-					return fmt.Errorf("run-issue: create local input dir: %w", err)
+					err = fmt.Errorf("run-issue: create local input dir: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 				promptPath, acpxConfig, err = fetchRunInputs(store, filepath.Dir(outputPath), dest)
 				if err != nil {
-					return fmt.Errorf("run-issue: %w", err)
+					err = fmt.Errorf("run-issue: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 			default:
 				cfgPath := acpxConfigPath
 				if cfgPath == "" {
 					resolvedData, err := resolveDataDir(dataDir)
 					if err != nil {
+						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+						}
 						return err
 					}
 					dbPath, err := resolveConfigDBPath(configDB)
 					if err != nil {
+						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+						}
 						return err
 					}
 					cfgPath, err = inferAcpxConfigPath(cmd.Context(), resolvedData, cloneDir, dbPath)
 					if err != nil {
+						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+						}
 						return err
 					}
 				}
 				acpxConfig, err = agent.LoadConfig(cfgPath)
 				if err != nil {
-					return fmt.Errorf("run-issue: load acpx-config: %w", err)
+					err = fmt.Errorf("run-issue: load acpx-config: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 			}
 			spec := agent.StartSpec{
@@ -190,7 +223,11 @@ func newRunIssueCmd() *cobra.Command {
 				// lived on the PVC; pull it so acpx authenticates, and push the
 				// CLI-refreshed copy back after the run so the leader stays current.
 				if err := restoreCredential(store, home); err != nil {
-					return fmt.Errorf("run-issue: restore credential: %w", err)
+					err = fmt.Errorf("run-issue: restore credential: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 				defer func() {
 					if err := saveCredential(store, home); err != nil {
@@ -199,7 +236,11 @@ func newRunIssueCmd() *cobra.Command {
 				}()
 				sessionsDir := acpxSessionsDir()
 				if err := restoreSession(store, runDir, sessionsDir); err != nil {
-					return fmt.Errorf("run-issue: restore session: %w", err)
+					err = fmt.Errorf("run-issue: restore session: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					return err
 				}
 				defer func() {
 					if err := saveSession(store, runDir, sessionsDir); err != nil {

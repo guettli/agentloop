@@ -436,6 +436,9 @@ func Run(ctx context.Context, spec StartSpec) error {
 		bin = ExeName
 	}
 	if err := runWorkspaceSetup(ctx, spec.CloneDir); err != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
+			slog.ErrorContext(ctx, "writing workspace setup failure failed", "component", "agent", "err", wErr)
+		}
 		return err
 	}
 
@@ -482,6 +485,9 @@ func Run(ctx context.Context, spec StartSpec) error {
 		if err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
 			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
+			if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, lastErr); wErr != nil {
+				slog.ErrorContext(ctx, "writing ensureSession failure failed", "component", "agent", "err", wErr)
+			}
 			break
 		}
 
