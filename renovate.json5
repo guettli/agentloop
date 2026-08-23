@@ -16,20 +16,8 @@
   postUpdateOptions: ["gomodTidy", "gomodUpdateImportPaths"],
 
   // Renovate's built-in managers cover: gomod (go.mod/go.sum),
-  // nix (flake.nix/flake.lock), pre-commit (.pre-commit-config.yaml)
-  // and npm (package.json/pnpm-lock.yaml). The customManagers block
-  // below adds the one version string none of them can see on its
-  // own: the `go_1_26` attribute used twice in flake.nix to pull the
-  // Go toolchain out of nixpkgs.
+  // pre-commit (.pre-commit-config.yaml) and npm (package.json/pnpm-lock.yaml).
   customManagers: [
-    {
-      customType: "regex",
-      fileMatch: ["^flake\\.nix$"],
-      matchStrings: ["go_(?<currentValue>\\d+_\\d+)"],
-      depNameTemplate: "go",
-      datasourceTemplate: "golang-version",
-      versioningTemplate: "regex:^(?<major>\\d+)_(?<minor>\\d+)$",
-    },
     // pre-commit is pip-installed at a pinned version in docker/Dockerfile
     // (Debian's apt package is too old for modern hook manifests). None of
     // the built-in managers see that pin, so track it against PyPI here.
@@ -46,24 +34,11 @@
   // one file, so a bump always lands as a single PR that touches
   // every copy at once.
   packageRules: [
-    // Go toolchain: `go 1.26.3` in go.mod plus `pkgs.go_1_26` (twice)
-    // in flake.nix. The custom manager above gives both flake.nix
-    // occurrences the same depName as the go.mod directive, so they
-    // merge into one group.
+    // golang.org/x/* modules share a release cadence; bumping them
+    // separately just creates noise.
     {
-      matchDepNames: ["go"],
-      groupName: "go toolchain",
-    },
-    // forge: `github.com/git-pkgs/forge` in go.mod and the
-    // `git-pkgs/forge` flake input in flake.nix / flake.lock.
-    // Updating one without the other drifts the CLI built by nix
-    // away from the SDK linked into the binary.
-    {
-      matchPackageNames: [
-        "github.com/git-pkgs/forge",
-        "git-pkgs/forge",
-      ],
-      groupName: "forge",
+      matchPackageNames: ["/^golang\\.org\\/x\\//"],
+      groupName: "golang.org/x",
     },
     // golang.org/x/* modules share a release cadence; bumping them
     // separately just creates noise.
