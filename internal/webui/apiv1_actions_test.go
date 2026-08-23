@@ -109,6 +109,20 @@ func TestMarkAndClearUrgent(t *testing.T) {
 	}
 }
 
+func TestClearSupervisor(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = issueWithLabels(7, "loop/code", "NeedSupervisor")
+
+	w := authedAPI(t, s, http.MethodDelete, "/api/v1/loops/demo/issues/7/supervisor", "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("clear supervisor status %d — body=%s", w.Code, w.Body.String())
+	}
+	if !sameSet(ff.setLabels[0], []string{"loop/code"}) {
+		t.Errorf("clear labels = %v, want [loop/code]", ff.setLabels[0])
+	}
+}
+
 func TestMarkAndClearAutomerge(t *testing.T) {
 	s, ff, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")

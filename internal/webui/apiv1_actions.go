@@ -179,6 +179,30 @@ func (h *apiHandler) ClearIssueUrgent(w http.ResponseWriter, r *http.Request, lo
 	h.toggleUrgent(w, r, loopName, number, false)
 }
 
+// ClearIssueSupervisor removes the NeedSupervisor label so the loop can resume.
+func (h *apiHandler) ClearIssueSupervisor(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber) {
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	if !h.checkIssueOpen(w, loopName, int(number)) {
+		return
+	}
+	issue, ok := h.getIssueOrError(w, r, fc, int(number), loopName)
+	if !ok {
+		return
+	}
+	labels := removeLabel(labelNames(issue), loop.SupervisorLabel)
+	if err := fc.client.SetLabels(r.Context(), int(number), labels); err != nil {
+		writeJSONError(w, http.StatusBadGateway, "set labels on forge: "+err.Error())
+		return
+	}
+	h.applyMirrorLabels(loopName, int(number), labels)
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, int(number))
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *apiHandler) toggleUrgent(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, number apiv1.IssueNumber, urgent bool) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
