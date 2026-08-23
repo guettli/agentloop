@@ -770,3 +770,68 @@ exit 1
 		t.Errorf("last line is still just the acpx banner: %q", lastLine)
 	}
 }
+
+// TestRunEnsureSessionFailureStagesPreflightOutputAndStderr verifies that when
+// ensureSession fails, Run stages the error into output.json and stderr so
+// virtual-node and PV-free workers record the cause even when kubelet container
+// logs are unavailable.
+func TestRunEnsureSessionFailureStagesPreflightOutputAndStderr(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(dir, "failing-ensure")
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ensure" ]; then
+    echo "ensure: cannot connect to backend" >&2
+    exit 2
+  fi
+done
+exit 0
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputPath := filepath.Join(runDir, OutputFile)
+	stderrPath := filepath.Join(runDir, StderrFile)
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-r-issue-1",
+		PromptPath: promptPath,
+		OutputPath: outputPath,
+		StderrPath: stderrPath,
+	}
+	if runErr := Run(context.Background(), spec); runErr == nil {
+		t.Fatal("Run returned nil, want error from ensure failure")
+	}
+
+	outBytes, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("output.json must be written on ensureSession failure: %v", err)
+	}
+	if !strings.Contains(string(outBytes), "ensureSession failed") {
+		t.Errorf("output.json missing ensureSession error: %s", string(outBytes))
+	}
+
+	errBytes, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatalf("stderr must be written on ensureSession failure: %v", err)
+	}
+	if !strings.Contains(string(errBytes), "ensureSession failed") {
+		t.Errorf("stderr missing ensureSession error: %s", string(errBytes))
+	}
+}
