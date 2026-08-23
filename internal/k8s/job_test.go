@@ -1119,7 +1119,6 @@ func TestJobDispatcherClassifyInitContainerWaiting(t *testing.T) {
 	}
 }
 
-
 // diagnosticsHandler serves the three endpoints Diagnostics touches: the
 // namespace's pod list (job-name selector), the individual pod-log endpoint,
 // and the events list (field selector). The optional podLog and events
