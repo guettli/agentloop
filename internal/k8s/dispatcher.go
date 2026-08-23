@@ -634,6 +634,7 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 		// returns 400 "container is waiting to start". Ask anyway when a
 		// container name is available; treat 400/404 as "no log to fetch"
 		// and fall through to Events.
+		summary := summarizePodContainers(pod)
 		if out.PodName != "" && d.GRPC != nil {
 			// PV-free workers (issue #1089) land on Liqo virtual nodes whose
 			// "kubelet" is the virtual-kubelet Pod. The API server cannot proxy
@@ -642,7 +643,11 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 			// error. Skip the known-unreachable fetch and note it instead; the
 			// RunStore output.json/stderr are the primary record. Events are
 			// fetched from the k8s API (not the kubelet) and still work below.
-			out.PodLogUnavailable = virtualNodePodLogNote
+			note := virtualNodePodLogNote
+			if summary != "" {
+				note += "\n\n" + summary
+			}
+			out.PodLogUnavailable = note
 			slog.DebugContext(ctx, "skipping worker pod-log fetch on virtual node",
 				"component", "worker-diagnostics", "pod", out.PodName)
 		} else if out.PodName != "" {
@@ -778,35 +783,117 @@ func (d *JobDispatcher) deadlineAfterStart(ctx context.Context, jobName string) 
 	return agent.StartFailure{}, false, nil
 }
 
-// classifyContainerState inspects pod.Status.ContainerStatuses[0] and reports
-// whether the worker container ever reached Running/Terminated (agentStarted)
-// and, when it has not, what waiting-reason we should surface as the infra
-// failure. The returned StartFailure has Reason="" when no infra signal is
-// detected; the caller then falls back to Pod- and Job-level checks.
+// classifyContainerState inspects pod.Status.InitContainerStatuses and
+// pod.Status.ContainerStatuses and reports whether the worker container ever
+// reached Running/Terminated (agentStarted) and, when it has not, what
+// init or waiting/terminated reason we should surface as the infra failure.
 func classifyContainerState(pod *Pod) (agentStarted bool, sf agent.StartFailure) {
-	if pod == nil || len(pod.Status.ContainerStatuses) == 0 {
+	if pod == nil {
+		return false, agent.StartFailure{}
+	}
+	// Init containers run first and sequentially. If any init container failed or
+	// is blocked waiting, the worker never started.
+	for _, ic := range pod.Status.InitContainerStatuses {
+		if ic.State.Terminated != nil && ic.State.Terminated.ExitCode != 0 {
+			name := firstNonEmpty(ic.Name, "init")
+			msg := ic.State.Terminated.Message
+			if msg == "" {
+				msg = fmt.Sprintf("Init container %q failed with exit code %d.", name, ic.State.Terminated.ExitCode)
+			} else {
+				msg = fmt.Sprintf("Init container %q failed (exit %d): %s", name, ic.State.Terminated.ExitCode, msg)
+			}
+			return false, agent.StartFailure{
+				Reason:  firstNonEmpty(ic.State.Terminated.Reason, "InitContainerFailed"),
+				Message: msg,
+			}
+		}
+		if ic.State.Waiting != nil && ic.State.Waiting.Reason != "" && ic.State.Waiting.Reason != "PodInitializing" {
+			name := firstNonEmpty(ic.Name, "init")
+			return false, agent.StartFailure{
+				Reason:  ic.State.Waiting.Reason,
+				Message: fmt.Sprintf("Init container %q waiting: %s", name, firstNonEmpty(ic.State.Waiting.Message, ic.State.Waiting.Reason)),
+			}
+		}
+	}
+	if len(pod.Status.ContainerStatuses) == 0 {
 		return false, agent.StartFailure{}
 	}
 	c := pod.Status.ContainerStatuses[0]
+	if c.State.Waiting != nil {
+		switch c.State.Waiting.Reason {
+		case "ImagePullBackOff", "ErrImagePull", "RegistryUnavailable":
+			return false, agent.StartFailure{
+				Reason:  c.State.Waiting.Reason,
+				Message: firstNonEmpty(c.State.Waiting.Message, "Worker container image could not be pulled."),
+			}
+		case "CreateContainerConfigError", "CreateContainerError", "InvalidImageName":
+			return false, agent.StartFailure{
+				Reason:  c.State.Waiting.Reason,
+				Message: firstNonEmpty(c.State.Waiting.Message, "Worker container could not be created."),
+			}
+		case "CrashLoopBackOff":
+			return false, agent.StartFailure{
+				Reason:  c.State.Waiting.Reason,
+				Message: firstNonEmpty(c.State.Waiting.Message, "Worker container is crashing repeatedly."),
+			}
+		}
+	}
 	if c.State.Running != nil || c.State.Terminated != nil {
 		return true, agent.StartFailure{}
 	}
-	if c.State.Waiting == nil {
-		return false, agent.StartFailure{}
-	}
-	switch c.State.Waiting.Reason {
-	case "ImagePullBackOff", "ErrImagePull", "RegistryUnavailable":
-		return false, agent.StartFailure{
-			Reason:  c.State.Waiting.Reason,
-			Message: firstNonEmpty(c.State.Waiting.Message, "Worker container image could not be pulled."),
-		}
-	case "CreateContainerConfigError", "CreateContainerError", "InvalidImageName":
-		return false, agent.StartFailure{
-			Reason:  c.State.Waiting.Reason,
-			Message: firstNonEmpty(c.State.Waiting.Message, "Worker container could not be created."),
-		}
-	}
 	return false, agent.StartFailure{}
+}
+
+// summarizePodContainers formats the phase, init containers, and containers
+// from a Pod's status into a human-readable diagnostic text block.
+func summarizePodContainers(pod *Pod) string {
+	if pod == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Pod Container Statuses:\n")
+	if len(pod.Status.InitContainerStatuses) > 0 {
+		b.WriteString("  Init Containers:\n")
+		for _, ic := range pod.Status.InitContainerStatuses {
+			b.WriteString(formatContainerStatusLine(ic))
+		}
+	}
+	if len(pod.Status.ContainerStatuses) > 0 {
+		b.WriteString("  Containers:\n")
+		for _, c := range pod.Status.ContainerStatuses {
+			b.WriteString(formatContainerStatusLine(c))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatContainerStatusLine(cs ContainerStatus) string {
+	name := cs.Name
+	if name == "" {
+		name = "unknown"
+	}
+	if cs.State.Running != nil {
+		return fmt.Sprintf("    - %s: Running\n", name)
+	}
+	if cs.State.Terminated != nil {
+		t := cs.State.Terminated
+		reason := firstNonEmpty(t.Reason, "Terminated")
+		msg := t.Message
+		if msg != "" {
+			return fmt.Sprintf("    - %s: %s (exit %d: %s)\n", name, reason, t.ExitCode, msg)
+		}
+		return fmt.Sprintf("    - %s: %s (exit %d)\n", name, reason, t.ExitCode)
+	}
+	if cs.State.Waiting != nil {
+		w := cs.State.Waiting
+		reason := firstNonEmpty(w.Reason, "Waiting")
+		msg := w.Message
+		if msg != "" {
+			return fmt.Sprintf("    - %s: %s (%s)\n", name, reason, msg)
+		}
+		return fmt.Sprintf("    - %s: %s\n", name, reason)
+	}
+	return fmt.Sprintf("    - %s: Unknown state\n", name)
 }
 
 func firstNonEmpty(a, b string) string {
@@ -860,6 +947,18 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 	}
 	c0["command"] = []string{binary}
 	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath, grpc)
+	if _, set := c0["terminationMessagePolicy"]; !set {
+		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
+	}
+	if initContainers, ok := clone["initContainers"].([]any); ok {
+		for _, icRaw := range initContainers {
+			if ic, ok := icRaw.(map[string]any); ok {
+				if _, set := ic["terminationMessagePolicy"]; !set {
+					ic["terminationMessagePolicy"] = "FallbackToLogsOnError"
+				}
+			}
+		}
+	}
 	envs, _ := c0["env"].([]any)
 	extra := issueEnv(issue)
 	if grpc != nil {
@@ -1074,6 +1173,18 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
 	}
 	c0["env"] = envs
+	if _, set := c0["terminationMessagePolicy"]; !set {
+		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
+	}
+	if initContainers, ok := clone["initContainers"].([]any); ok {
+		for _, icRaw := range initContainers {
+			if ic, ok := icRaw.(map[string]any); ok {
+				if _, set := ic["terminationMessagePolicy"]; !set {
+					ic["terminationMessagePolicy"] = "FallbackToLogsOnError"
+				}
+			}
+		}
+	}
 	// envbuilder lays the built image down over "/", but mounted volumes are
 	// not part of that rootfs, so the emptyDir survives the build exactly like
 	// the init-container's agentloop binary does.

@@ -1055,6 +1055,71 @@ func TestJobDispatcherClassifyFailedMountInPodMessage(t *testing.T) {
 	}
 }
 
+func TestJobDispatcherClassifyInitContainerFailed(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			InitContainerStatuses: []ContainerStatus{{
+				Name: "doctor",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  "claude CLI not found on PATH",
+				}},
+			}},
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "PodInitializing",
+					Message: "Waiting for init containers to complete",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "Error" {
+		t.Errorf("Reason = %q, want Error", sf.Reason)
+	}
+	if !strings.Contains(sf.Message, "Init container \"doctor\" failed (exit 1)") || !strings.Contains(sf.Message, "claude CLI not found") {
+		t.Errorf("Message = %q, expected doctor failure description", sf.Message)
+	}
+}
+
+func TestJobDispatcherClassifyInitContainerWaiting(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			InitContainerStatuses: []ContainerStatus{{
+				Name: "inject-agentloop",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: "Back-off pulling image ghcr.io/guettli/agentloop:latest",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "ImagePullBackOff" {
+		t.Errorf("Reason = %q, want ImagePullBackOff", sf.Reason)
+	}
+	if !strings.Contains(sf.Message, "Init container \"inject-agentloop\" waiting") {
+		t.Errorf("Message = %q, expected init container waiting description", sf.Message)
+	}
+}
+
+
 // diagnosticsHandler serves the three endpoints Diagnostics touches: the
 // namespace's pod list (job-name selector), the individual pod-log endpoint,
 // and the events list (field selector). The optional podLog and events
