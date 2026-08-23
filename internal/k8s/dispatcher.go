@@ -1192,16 +1192,52 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		envVar("ENVBUILDER_INIT_COMMAND", "/bin/sh"),
 		envVar("ENVBUILDER_INIT_SCRIPT", script.String()),
 	)
-	fallback := fallbackImage
-	if fallback == "" {
-		fallback = templateImage
-	}
-	if fallback != "" {
-		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallback))
+	if fallbackImage != "" {
+		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
 	}
 	c0["env"] = envs
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
+	}
+	if grpc != nil {
+		cloneCmd := fmt.Sprintf("git clone --branch %s -- %s %s",
+			shellQuote(grpc.HeadBranch),
+			shellQuote(grpc.RepoURL),
+			shellQuote(spec.CloneDir),
+		)
+		if grpc.CredentialHelper != "" {
+			cloneCmd = fmt.Sprintf("git -c credential.helper= -c credential.helper=%s clone --branch %s -- %s %s",
+				shellQuote(grpc.CredentialHelper),
+				shellQuote(grpc.HeadBranch),
+				shellQuote(grpc.RepoURL),
+				shellQuote(spec.CloneDir),
+			)
+		}
+		cloneImage := templateImage
+		if cloneImage == "" {
+			cloneImage = "ghcr.io/guettli/agentloop:latest"
+		}
+		cloneInit := map[string]any{
+			"name":  "clone-repo",
+			"image": cloneImage,
+			"command": []string{
+				"sh",
+				"-c",
+				cloneCmd,
+			},
+			"volumeMounts": []any{
+				map[string]any{"name": "data", "mountPath": "/data"},
+				map[string]any{"name": "bin", "mountPath": "/agentloop-bin"},
+			},
+			"env":                      runstoreEnv(grpc),
+			"terminationMessagePolicy": "FallbackToLogsOnError",
+		}
+		if envFrom, ok := c0["envFrom"]; ok {
+			cloneInit["envFrom"] = envFrom
+		}
+		initContainers, _ := clone["initContainers"].([]any)
+		initContainers = append(initContainers, cloneInit)
+		clone["initContainers"] = initContainers
 	}
 	if initContainers, ok := clone["initContainers"].([]any); ok {
 		for _, icRaw := range initContainers {
