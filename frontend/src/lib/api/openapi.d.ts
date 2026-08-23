@@ -633,6 +633,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loops/{loop}/issues/{number}/supervisor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove the NeedSupervisor label from an issue. */
+        delete: operations["clearIssueSupervisor"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/automerge": {
         parameters: {
             query?: never;
@@ -4068,6 +4085,33 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Urgent label removed (no-op if absent). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["MutationConflict"];
+        };
+    };
+    clearIssueSupervisor: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+                /** @description Forge-side issue number. */
+                number: components["parameters"]["IssueNumber"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description NeedSupervisor label removed (no-op if absent). */
             204: {
                 headers: {
                     [name: string]: unknown;
