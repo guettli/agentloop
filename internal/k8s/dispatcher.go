@@ -838,7 +838,24 @@ func classifyContainerState(pod *Pod) (agentStarted bool, sf agent.StartFailure)
 			}
 		}
 	}
-	if c.State.Running != nil || c.State.Terminated != nil {
+	if c.State.Terminated != nil {
+		if c.State.Terminated.ExitCode != 0 {
+			name := firstNonEmpty(c.Name, "worker")
+			msg := c.State.Terminated.Message
+			if msg == "" {
+				msg = fmt.Sprintf("Worker container %q terminated with exit code %d.", name, c.State.Terminated.ExitCode)
+			} else {
+				msg = fmt.Sprintf("Worker container %q terminated with exit code %d: %s", name, c.State.Terminated.ExitCode, msg)
+			}
+			return true, agent.StartFailure{
+				Reason:       firstNonEmpty(c.State.Terminated.Reason, "ContainerFailed"),
+				Message:      msg,
+				AgentStarted: true,
+			}
+		}
+		return true, agent.StartFailure{}
+	}
+	if c.State.Running != nil {
 		return true, agent.StartFailure{}
 	}
 	return false, agent.StartFailure{}
