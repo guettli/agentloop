@@ -1555,7 +1555,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// its own MaxTimeouts budget (issue #298). Otherwise — agent ran and
 		// died, or classifier had no signal — fall through to the existing
 		// transient-retry path.
-		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+		sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue)
+		if classifyErr != nil {
 			writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 			writeStartFailure(runDir, agent.StartFailure{
 				Reason:  "classifier-error",
@@ -1570,17 +1571,29 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
 			default:
 				writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
-				// The worker produced no usable output but the dispatcher
-				// has no Pod-level signal to name — record a sentinel so
+				// The worker produced no usable output — record a sentinel so
 				// the per-run Web UI still shows a human-readable reason
 				// instead of an empty "Transcript is empty." page (#602).
+				reason := sf.Reason
+				if reason == "" {
+					reason = "no-result"
+				}
+				msg := sf.Message
+				if msg == "" {
+					msg = fmt.Sprintf("the agent run did not produce a parseable result: %v", err)
+				}
 				writeStartFailure(runDir, agent.StartFailure{
-					Reason:  "no-result",
-					Message: fmt.Sprintf("the agent run did not produce a parseable result: %v", err),
+					Reason:  reason,
+					Message: msg,
 				}, "unknown", r.now())
 			}
 		}
-		base := fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
+		var base string
+		if sf.Message != "" {
+			base = fmt.Sprintf("agentloop: %s", sf.Message) + stderrTail(runDir)
+		} else {
+			base = fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
+		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
 	// Mid-flight Job timeout signature: the stream produced JSON (so the
@@ -2318,7 +2331,7 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 		return agent.StartFailure{}, "", info, err
 	}
 	if !ok {
-		return agent.StartFailure{}, "", info, nil
+		return sf, "", info, nil
 	}
 	switch {
 	case sf.Timeout:
