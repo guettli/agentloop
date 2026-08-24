@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DAGGER_VERSION: "0.21.7"
+  DAGGER_VERSION: "0.21.8"
 
 jobs:
   check:
@@ -87,6 +87,8 @@ jobs:
       # engine are lock-stepped and a mismatch fails the handshake.
       - name: dagger check
         uses: dagger/dagger-for-github@v6
+        with:
+          version: ${{ env.DAGGER_VERSION }}
         env:
           TRACEPARENT: ${{ env.TRACEPARENT }}
           # Where the spans go (#1062). Without this the CLI exports nothing
