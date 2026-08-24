@@ -743,3 +743,53 @@ exit 2
 		t.Errorf("expected staged config agent to be 'codex', got %q", cfg.Agent)
 	}
 }
+
+func TestAllAgents(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *Config
+		want []string
+	}{
+		{
+			name: "nil config",
+			cfg:  nil,
+			want: nil,
+		},
+		{
+			name: "base agent only",
+			cfg:  &Config{Agent: "claude"},
+			want: []string{"claude"},
+		},
+		{
+			name: "base agents list",
+			cfg:  &Config{Agent: "claude", Agents: []string{"claude", "gemini"}},
+			want: []string{"claude", "gemini"},
+		},
+		{
+			name: "with tools overrides",
+			cfg: &Config{
+				Agent:  "claude",
+				Agents: []string{"claude", "gemini"},
+				Tools: []ToolConfig{
+					{Name: "codex-tool", Label: "ai/codex", Agent: "codex"},
+					{Name: "multi-tool", Label: "ai/multi", Agents: []string{"qwen", "codex", "claude"}},
+				},
+			},
+			want: []string{"claude", "gemini", "codex", "qwen"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.cfg.AllAgents()
+			if len(got) != len(tc.want) {
+				t.Fatalf("AllAgents() = %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("AllAgents()[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
