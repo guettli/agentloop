@@ -4,9 +4,11 @@ AgentLoop is both an OpenTelemetry *producer* and an OpenTelemetry *reader*.
 It emits all three signals — logs, metrics and traces — over OTLP, and it
 reads spans and logs back to render the CI viewer at `/ci/<traceID>`.
 
-The daemon talks OTLP directly to a multi-tenant **otelhouse gateway**, which
-authenticates the tenant, stamps the tenant attribute and writes into a shared
-ClickHouse cluster.
+In production, the daemon, worker Pods and local CI runners emit OTLP to an
+in-cluster buffering OpenTelemetry Collector (`http://otel-collector.agentloop.svc:4318`).
+The collector queues to disk, holds the tenant JWT, and forwards over WireGuard:
+logs and traces to the multi-tenant **otelhouse gateway** (ClickHouse), and metrics to
+VictoriaMetrics.
 
 ```
  agentloop daemon / scheduler / worker        Dagger, other producers
@@ -14,29 +16,43 @@ ClickHouse cluster.
    • metrics (metrics)                                     │
    • logs    (logging)                                     │
             │                                              │
-            └──────── OTLP/HTTP + Bearer <tenant JWT> ─────┘
+            └──────── OTLP/HTTP (in-cluster) ──────────────┘
                                 │
                                 ▼
-                       otelhouse gateway
-                     • verifies the tenant JWT
-                     • stamps ResourceAttributes['tenant']
+                   in-cluster otel-collector
+                     • disk-backed buffering queue
+                     • attaches tenant JWT
                                 │
-                                ▼
-                     shared ClickHouse (otelhouse)
-                       otel_traces / otel_logs /
-                       otel_metrics_* — contrib schema
-                                │
-                                │ SQL, read-only, scoped by row policy
-                                │ (rows are scoped to the caller's tenant)
-                                ▼
-                          agentloop daemon
-                            • /ci/<traceID> viewer (spans + logs)
-                            • /forge-api historical usage panel (metrics)
+                    ┌───────────┴───────────┐
+       (logs/traces)│                       │ (metrics)
+                    ▼                       ▼
+            otelhouse gateway        VictoriaMetrics
+          • verifies tenant JWT
+          • stamps tenant attribute
+                    │
+                    ▼
+          shared ClickHouse
+          (traces + logs)
+                    │
+                    │ SQL (read-only, scoped by row policy)
+                    ▼
+              agentloop daemon
+                • /ci/<traceID> viewer (spans + logs)
+                • /forge-api historical usage panel (metrics)
 ```
 
 ## Configuration
 
-Export is the standard OTel environment, read by the SDK itself:
+In cluster deployments, export points to the in-cluster collector without extra headers:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://otel-collector.agentloop.svc:4318"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_RESOURCE_ATTRIBUTES="tenant=agentloop"
+```
+
+When talking directly to an otelhouse gateway (e.g. standalone / external setups),
+include the tenant JWT header:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://otelhouse.example.com"
@@ -54,7 +70,7 @@ fails the work).
 
 **With no endpoint set, export is off and costs nothing.** That is the normal
 state for the local subcommands (`doctor`, `init`, `status`). An unreachable
-gateway never keeps agentloop down: telemetry is not a dependency of doing
+gateway or collector never keeps agentloop down: telemetry is not a dependency of doing
 the work.
 
 Read-back is `CLICKHOUSE_DSN`, pointing at the same shared ClickHouse as the
