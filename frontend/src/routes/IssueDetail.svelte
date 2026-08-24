@@ -294,6 +294,7 @@
   const doClearSupervisor = guarded(async () => {
     await api.clearSupervisor(loop, number);
     flash("NeedSupervisor cleared");
+    await load();
   });
   const doAbandon = guarded(async () => {
     await api.abandon(loop, number);
