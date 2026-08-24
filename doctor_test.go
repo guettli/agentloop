@@ -289,4 +289,3 @@ func TestDoctorCmdRejectsBadProfile(t *testing.T) {
 		t.Errorf("error should name unknown profile, got %q", err)
 	}
 }
-

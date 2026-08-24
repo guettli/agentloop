@@ -20,11 +20,11 @@ import (
 // contract in the same code path.
 func newDoctorCmd() *cobra.Command {
 	var (
-		profile     string
-		hosts       []string
-		agents      []string
-		tools       []string
-		shadowRoots []string
+		profile        string
+		hosts          []string
+		agents         []string
+		tools          []string
+		shadowRoots    []string
 		homeDir        string
 		format         string
 		binPath        string
