@@ -96,6 +96,10 @@ Routing rules:
 - Tool selection is orthogonal to the `loop/*` state machine: add the
   tool label alongside `loop/plan` / `loop/code`. The resolved config is
   what the worker Pod runs; the worker never sees the tool list.
+- **Validation via doctor**: Passing `--acpx-config <file>` to `agentloop doctor`
+  extracts and validates all agent binaries declared across both the base configuration
+  and every `tools:` override, catching missing executables before an issue with that
+  label is dispatched.
 
 ### OpenRouter
 

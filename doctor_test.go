@@ -213,6 +213,61 @@ func TestDoctorCmdReportsMissingBasicTool(t *testing.T) {
 	}
 }
 
+func TestDoctorCmdWithAcpxConfigTools(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	makeStubBinForCmd(t, binDir, "acpx", "acpx 0.10.0")
+	makeStubBinForCmd(t, binDir, "claude", "claude 1.0")
+	agentloopStub := makeStubBinForCmd(t, binDir, "agentloop", "agentloop v-test")
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	if err := os.Symlink(gitPath, filepath.Join(binDir, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/bin/sh", filepath.Join(binDir, "sh")); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+	isolatedPATHForCmd(t, binDir)
+	isolateAuthCmd(t)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	if err := os.MkdirAll(os.Getenv("XDG_CACHE_HOME"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write an acpx-config referencing a tool with a missing agent binary "codex"
+	cfgPath := filepath.Join(tmp, "acpx-config.yaml")
+	cfgContent := `agent: claude
+tools:
+  - name: codex-tool
+    label: ai/codex
+    agent: codex
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := newDoctorCmd()
+	cmd.SetArgs([]string{
+		"--profile", "ci",
+		"--host", "github.com",
+		"--acpx-config", cfgPath,
+		"--home", tmp,
+		"--agentloop-bin", agentloopStub,
+		"--format", "json",
+	})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.Execute(); err == nil {
+		t.Fatalf("doctor should fail when a tool agent binary is missing, output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "codex") {
+		t.Errorf("report should name the missing tool agent binary 'codex', got:\n%s", out.String())
+	}
+}
+
 // isolateAuthCmd matches the internal/doctor helper.
 func isolateAuthCmd(t *testing.T) {
 	t.Helper()
@@ -234,3 +289,4 @@ func TestDoctorCmdRejectsBadProfile(t *testing.T) {
 		t.Errorf("error should name unknown profile, got %q", err)
 	}
 }
+

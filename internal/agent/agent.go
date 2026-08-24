@@ -310,6 +310,36 @@ func (c *Config) applyTool(tl *ToolConfig) *Config {
 	return &out
 }
 
+// AllAgents returns the deduplicated list of every agent binary referenced by
+// this config — the base agents (Config.Agents and Config.Agent) plus every
+// agent declared in a tool override (ToolConfig.Agent and ToolConfig.Agents).
+// Order preserves first-seen declaration order.
+func (c *Config) AllAgents() []string {
+	if c == nil {
+		return nil
+	}
+	var res []string
+	seen := make(map[string]bool)
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			res = append(res, name)
+		}
+	}
+	for _, a := range c.Agents {
+		add(a)
+	}
+	add(c.Agent)
+	for _, t := range c.Tools {
+		for _, a := range t.Agents {
+			add(a)
+		}
+		add(t.Agent)
+	}
+	return res
+}
+
 // Issue is the issue context passed to the agent in addition to the prompt.
 type Issue struct {
 	Number int

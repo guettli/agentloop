@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/doctor"
 )
 
@@ -24,9 +25,10 @@ func newDoctorCmd() *cobra.Command {
 		agents      []string
 		tools       []string
 		shadowRoots []string
-		homeDir     string
-		format      string
-		binPath     string
+		homeDir        string
+		format         string
+		binPath        string
+		acpxConfigPath string
 	)
 	cmd := &cobra.Command{
 		Use:   "doctor",
@@ -45,6 +47,32 @@ it. Passing --format=json prints a stable machine-readable report.`,
 			p, err := parseProfile(profile)
 			if err != nil {
 				return err
+			}
+			if acpxConfigPath != "" {
+				cfg, err := agent.LoadConfig(acpxConfigPath)
+				if err != nil {
+					return fmt.Errorf("doctor: load --acpx-config: %w", err)
+				}
+				configAgents := cfg.AllAgents()
+				if cmd.Flags().Changed("agent") {
+					seen := make(map[string]bool)
+					var combined []string
+					for _, a := range agents {
+						if !seen[a] {
+							seen[a] = true
+							combined = append(combined, a)
+						}
+					}
+					for _, a := range configAgents {
+						if !seen[a] {
+							seen[a] = true
+							combined = append(combined, a)
+						}
+					}
+					agents = combined
+				} else {
+					agents = configAgents
+				}
 			}
 			opts := doctor.Options{
 				Hosts:        hosts,
@@ -77,6 +105,8 @@ it. Passing --format=json prints a stable machine-readable report.`,
 	cmd.Flags().StringVar(&format, "format", "text", "output format: text or json")
 	cmd.Flags().StringVar(&binPath, "agentloop-bin", "",
 		"explicit path to the agentloop binary the bin.agentloop check probes; default os.Executable()")
+	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "",
+		"path to acpx-config file; if set, extracts and validates all base and tool agent binaries")
 	return cmd
 }
 
