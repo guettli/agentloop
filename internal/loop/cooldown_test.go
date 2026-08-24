@@ -13,6 +13,14 @@ import (
 	"github.com/guettli/agentloop/internal/lock"
 )
 
+// setCooldown writes a bare loop-wide cooldown (no reason, scope or message).
+// Production always records a classified cooldown via setRateLimitCooldown or
+// setAuthCooldown, so this plain helper lives here for the tests that only care
+// about the until-timestamp.
+func (r *Runner) setCooldown(until time.Time) error {
+	return r.writeCooldown(cooldownFile{Until: until})
+}
+
 // TestRateLimitWait covers the rate-limit classifier used in finishOne. It
 // must fire on both signals: an explicit error.data.errorKind == "rate_limit"
 // (newer acpx), and the message text alone (older acpx / bare-API errors

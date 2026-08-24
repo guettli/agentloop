@@ -5046,10 +5046,6 @@ func authEpisodeOf(cd cooldownFile) string {
 	return cd.Creds
 }
 
-func (r *Runner) setCooldown(until time.Time) error {
-	return r.writeCooldown(cooldownFile{Until: until})
-}
-
 // setRateLimitCooldown records an Anthropic-quota cooldown, carrying the quota
 // scope and the original error text so the Web UI banner can name which limit
 // was hit and echo Claude's own message (issue #1145).
