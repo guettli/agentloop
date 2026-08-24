@@ -1874,7 +1874,11 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	// new event — for notification and for the park comment below.
 	episode := r.authEpisode()
 	newHold := cd.Reason != cooldownReasonAuth || authEpisodeOf(cd) != episode
-	if err := r.setAuthCooldown(until); err != nil {
+	// The account-stripped failure message: quoted in the park comment below and
+	// persisted on the cooldown so the Web UI banner can report the real cause
+	// instead of guessing "expired / revoked / 401" (issue #1163).
+	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
+	if err := r.setAuthCooldown(until, authHoldDetail(errMsg)); err != nil {
 		return err
 	}
 	_ = lock.Release(r.lockPath(issue.Number))
@@ -1882,7 +1886,6 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 		return err
 	}
 	r.cleanup(issue.Number)
-	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
 	// One park comment per issue per auth event: the fingerprint of the failing
 	// credentials is the idempotency key, so re-entering the hold after the
@@ -4915,6 +4918,14 @@ type cooldownFile struct {
 	// someone re-authenticated. Empty on rate-limit cooldowns and on legacy
 	// auth files written before issue #794.
 	Creds string `json:"creds,omitempty"`
+
+	// Detail is the sanitized error the failing run reported when the auth
+	// hold was armed (see setAuthCooldown). The Web UI surfaces it verbatim
+	// so the banner describes what actually happened — the classifier does
+	// not distinguish an expired token from a revoked one or a 401 from any
+	// other authentication_failed, so the copy must not either (issue #1163).
+	// Empty on rate-limit cooldowns and on legacy auth files.
+	Detail string `json:"detail,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -4979,18 +4990,11 @@ func (r *Runner) getCooldown() (time.Time, error) {
 }
 
 // authHoldReleased reports whether the auth hold recorded in cd is over: the
-// credentials must be unexpired AND different from the ones that failed.
+// credentials must be unexpired AND different from the ones that failed. The
+// rule lives in agent.AuthHoldReleased so the Web UI banner reader applies
+// exactly the same test (issue #1163).
 func (r *Runner) authHoldReleased(cd cooldownFile) bool {
-	home := os.Getenv("HOME")
-	if !agent.AuthCredentialsValid(home, r.now()) {
-		return false
-	}
-	if cd.Creds == "" {
-		// Legacy hold (pre-#794): no fingerprint to compare, so fall back to
-		// the expiry-only rule rather than pinning the loop until the backstop.
-		return true
-	}
-	return agent.CredentialsFingerprint(home) != cd.Creds
+	return agent.AuthHoldReleased(os.Getenv("HOME"), r.now(), cd.Creds)
 }
 
 // authEpisode identifies the current auth event by the credentials on disk:
@@ -5020,14 +5024,33 @@ func (r *Runner) setCooldown(until time.Time) error {
 
 // setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733),
 // fingerprinting the credentials that just failed so the hold survives until
-// they are replaced (issue #794). The backstop until value bounds the wait if
-// nobody ever reconnects.
-func (r *Runner) setAuthCooldown(until time.Time) error {
+// they are replaced (issue #794). detail is the sanitized failure the run
+// reported, carried through so the Web UI banner can quote it (issue #1163).
+// The backstop until value bounds the wait if nobody ever reconnects.
+func (r *Runner) setAuthCooldown(until time.Time, detail string) error {
 	return r.writeCooldown(cooldownFile{
 		Until:  until,
 		Reason: cooldownReasonAuth,
 		Creds:  agent.CredentialsFingerprint(os.Getenv("HOME")),
+		Detail: detail,
 	})
+}
+
+// authHoldDetailMax caps the persisted failure message so a runaway stderr tail
+// cannot bloat cooldown.json or the banner. One line, generously sized.
+const authHoldDetailMax = 300
+
+// authHoldDetail normalizes a failure message for storage on the cooldown and
+// display in the Web UI banner: collapsed to a single line and truncated. It is
+// already account-stripped by the caller; acpx session banners are stripped so
+// a cosmetic "agent starting" line never masquerades as the failure.
+func authHoldDetail(msg string) string {
+	msg = strings.TrimSpace(stripAcpxSessionBanner(msg))
+	msg = strings.Join(strings.Fields(msg), " ")
+	if r := []rune(msg); len(r) > authHoldDetailMax {
+		msg = strings.TrimSpace(string(r[:authHoldDetailMax])) + "…"
+	}
+	return msg
 }
 
 func (r *Runner) writeCooldown(cd cooldownFile) error {
