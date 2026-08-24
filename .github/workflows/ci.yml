@@ -89,6 +89,8 @@ jobs:
         uses: dagger/dagger-for-github@v6
         with:
           version: "0.21.8"
+          module: .dagger
+          args: check --source=.
         env:
           TRACEPARENT: ${{ env.TRACEPARENT }}
           # Where the spans go (#1062). Without this the CLI exports nothing
@@ -124,10 +126,6 @@ jobs:
           # spaces, leaving whitespace inside the list that parsers are not
           # required to strip.
           OTEL_RESOURCE_ATTRIBUTES: "ci.repo=${{ github.repository }},ci.commit=${{ github.event.pull_request.head.sha || github.sha }},ci.branch=${{ github.head_ref || github.ref_name }},ci.event=${{ github.event_name }},ci.run_id=${{ github.run_id }},ci.run_attempt=${{ github.run_attempt }},ci.actor=${{ github.actor }}"
-        with:
-          version: ${{ env.DAGGER_VERSION }}
-          module: .dagger
-          args: check --source=.
 
       # Always post the viewer link so reviewers can inspect the CI trace,
       # even when `dagger check` failed and the link is the fastest way to
