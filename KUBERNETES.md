@@ -60,8 +60,8 @@ bare process did not:
 The repo ships a Dockerfile at [`docker/Dockerfile`](docker/Dockerfile), and
 CI publishes an **amd64-only** image to `ghcr.io/guettli/agentloop` on every
 version bump, tagged both `:vMAJOR.MINOR.PATCH` and `:latest`. amd64-only
-roughly halves the publish wall-clock and therefore the time until keel rolls
-the Deployment (see "Auto-deploy with keel" below). If you need arm64, build
+roughly halves the publish wall-clock and therefore the time until
+the Deployment rolls (see "Auto-deploy with keel" below). If you need arm64, build
 your own image from `docker/Dockerfile`. Use the published image directly (as
 the manifests below do), or build your own:
 
@@ -843,7 +843,7 @@ running image plus the history of every image digest this daemon has ever
 booted under. The commit list is embedded at build time by
 `scripts/dump-changelog.sh` (invoked from `docker/Dockerfile`); the install
 history is an append-only JSON file at `<repo-data>/install-history.json`,
-so keel rollovers survive the Pod being replaced. Both are behind the same
+so install history survives the Pod being replaced. Both are behind the same
 session/bearer auth as the rest of the UI (issue #864).
 
 ## Agent authentication

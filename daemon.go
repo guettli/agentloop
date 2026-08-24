@@ -448,7 +448,7 @@ func logStartupBuildInfo() {
 }
 
 // recordInstallHistory appends a row to <dataDir>/install-history.json when
-// the running commit is new. keel restarts the container on every image
+// the running commit is new. The container restarts on every image
 // digest change (see KUBERNETES.md), and the Web UI's /changelog page reads
 // this file to answer "which commit was live at which date". Called at
 // startup for daemon and scheduler modes.
