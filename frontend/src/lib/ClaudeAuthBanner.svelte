@@ -33,21 +33,28 @@
   );
   const expired = $derived(claudeAuthState.status?.expired ?? false);
   const connected = $derived(claudeAuthState.status?.connected ?? false);
-  // A token that is present and unexpired but still rejected by the API with a
-  // 401: the loops are parked in an auth hold. Name that state explicitly
-  // rather than claiming the token "expired", which the file says it has not
-  // (issue #794).
+  // A token that is present and unexpired on disk but whose runs are still
+  // failing to authenticate: the loops are parked in an auth hold. Name that
+  // state explicitly rather than claiming the token "expired", which the file
+  // says it has not (issue #794).
   //
   // This banner used to tell the operator that "runs are failing with 'needs
   // reconnect'". They were — but that string is acpx's session banner, printed
   // on every run, and it never meant the credential was bad (issue #801). The
   // banner accused a healthy token and sent operators to re-authenticate, which
-  // could not help. An auth hold now only arms on a real 401, so the copy below
-  // describes the credential, not an acpx log line.
+  // could not help.
+  //
+  // It then over-corrected into diagnosing "a 401 … most likely revoked … has
+  // not expired" (issue #1163). None of that is checked: errorKind
+  // authentication_failed covers an expired-and-unrefreshable session too, and
+  // `!expired` reflects the token currently on disk — after a reconnect a
+  // different token from the one that failed. So the copy now quotes the run's
+  // actual error (authHoldError) and states only what is known.
   const rejected = $derived(
     (claudeAuthState.status?.authHold ?? false) && connected && !expired,
   );
   const heldLoops = $derived(claudeAuthState.status?.authHoldLoops ?? []);
+  const authHoldError = $derived(claudeAuthState.status?.authHoldError ?? "");
   const daysLeft = $derived(claudeAuthState.status?.daysUntilExpiry ?? 0);
 
   // How long until the stored token expires, phrased for the heads-up banner.
@@ -104,11 +111,12 @@
       — the stored token expires {expiryText}.
       Reconnect at a convenient time to avoid a stalled queue.
     {:else if rejected}
-      — the Claude API is rejecting the stored token with a 401, even though it
-      has not expired. It was most likely revoked; reconnecting will issue a new
-      one.
-      {#if heldLoops.length > 0}
-        Paused: {heldLoops.join(", ")}.
+      — {heldLoops.length > 0
+        ? `runs on ${heldLoops.join(", ")} are failing to authenticate`
+        : "agent runs are failing to authenticate"}. Reconnecting will issue a
+      fresh token.
+      {#if authHoldError}
+        Last error: <code>{authHoldError}</code>.
       {/if}
     {:else}
       — agent runs cannot reach the Claude API until you reconnect.
@@ -135,5 +143,12 @@
     font-weight: 600;
     color: inherit;
     white-space: nowrap;
+  }
+  .claudeauth-banner code {
+    font-size: 0.85em;
+    padding: 0 0.2em;
+    border-radius: 3px;
+    background: rgba(0, 0, 0, 0.06);
+    word-break: break-word;
   }
 </style>

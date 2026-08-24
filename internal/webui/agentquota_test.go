@@ -73,7 +73,7 @@ func TestAgentQuotaStatusIgnoresAuthHold(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s := newSummaryTestServer(t, now)
 
-	writeAuthCooldown(t, s.cfg.Data.DataDir, "demo", now.Add(2*time.Hour))
+	writeAuthCooldown(t, s.cfg.Data.DataDir, "demo", now.Add(2*time.Hour), "deadbeef", "")
 
 	w := authedAPI(t, s, "GET", "/api/v1/agent-quota", "")
 	if w.Code != 200 {
