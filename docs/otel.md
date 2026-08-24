@@ -296,11 +296,3 @@ table — and the same map is what the row policies filter on.
 
 Retention is owned by the otelhouse ClickHouse TTL. The daemon runs no
 purge loop.
-
-## History
-
-The daemon used to accept OTLP itself (`POST /v1/traces`, `POST /v1/logs`)
-into Postgres, and later fronted ClickHouse with a per-tenant collector.
-Both are gone: there is no OTLP receiver in agentloop, no `/v1/*` ingest
-path on `agentloop.thomas-guettler.de`, and no collector in front. Historical
-data was not migrated; the retention window ages it out either way.
