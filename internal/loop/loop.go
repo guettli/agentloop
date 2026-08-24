@@ -602,6 +602,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
 	}
+	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
+	// from every prompt lane and the @-mention lane skips it too, so a plain
+	// comment left by a human would otherwise fall through silently. Post a
+	// one-time explanatory reply on the first new allowlisted comment after the
+	// escalation so the commenter learns the issue is paused and how to resume
+	// it (issue #1052).
+	if err := r.pollSupervisorFeedback(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("poll supervisor feedback: %w", err))
+	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
 	// every start in this tick.

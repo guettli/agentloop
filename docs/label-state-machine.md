@@ -22,6 +22,15 @@ loop/plan-in-process   (InProcessLabel — an agent is working)
 globally excluded until a human removes it; agentloop then restores the
 issue's `InputLabel` and dispatches a fresh agent.
 
+Because an escalated issue is skipped by every prompt lane (and by the
+`@`-mention answer lane), a plain comment left on it would otherwise go
+unacknowledged. To close that gap, agentloop watches `NeedSupervisor`
+issues and, on the first new comment from an allowlisted author after an
+escalation, posts a single explanatory reply — the issue is paused, and
+removing the label resumes it. The reply is once per escalation (a
+supervisor and reporter can keep discussing without agentloop chiming
+in), and it re-arms when the label is cleared and later re-applied.
+
 AgentLoop enforces `loop/*` uniqueness itself (most forges have no
 mutually-exclusive label groups). Missing labels are created on first
 run.
