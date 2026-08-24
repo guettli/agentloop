@@ -55,8 +55,8 @@ jobs:
 
       # If every changed path matches the docs allowlist (*.md / LICENSE),
       # the image-retag job below will tag the new vX.Y.Z onto the existing
-      # :latest digest instead of rebuilding. :latest stays put, so keel
-      # does not roll the leader Pod for README-only pushes.
+      # :latest digest instead of rebuilding. :latest stays put, so no
+      # automatic leader Pod rollout is triggered for README-only pushes.
       #
       # Exception: the docs/ pages and KUBERNETES.md are served at /docs by the
       # binary (they are //go:embed-ed via docsite.go), so a change to them only
@@ -209,7 +209,7 @@ jobs:
           file: docker/Dockerfile
           # amd64-only: the target cluster is amd64 and building both
           # arches roughly doubles wall-clock (and therefore the time until
-          # keel rolls the Deployment to the new digest). See KUBERNETES.md.
+          # the Deployment rolls to the new digest). See KUBERNETES.md.
           platforms: linux/amd64
           push: true
           tags: ${{ steps.image.outputs.tags }}
@@ -224,7 +224,7 @@ jobs:
   # Docs-only push: keep tags monotonic (the bump job already pushed the new
   # vX.Y.Z) but skip the rebuild. Attach the new tag to the existing :latest
   # manifest digest so vX.Y.Z is still pullable; :latest itself is left
-  # untouched, so keel sees no digest change and does not roll the leader.
+  # untouched, so no digest change occurs and the leader does not roll.
   image-retag:
     name: retag latest as new patch (docs-only)
     needs: bump
