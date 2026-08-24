@@ -14,6 +14,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	// Embed the IANA time-zone database in the binary. The daemon must
+	// resolve named zones like Europe/Berlin when parsing an Anthropic
+	// weekly-limit reset ("resets Aug 24, 3pm (Europe/Berlin)", issue #1145);
+	// the node:22-slim runtime image ships without /usr/share/zoneinfo, so
+	// without this embed time.LoadLocation would fail and the reset would
+	// silently fall back to a 30-minute retry loop.
+	_ "time/tzdata"
 
 	"github.com/spf13/cobra"
 

@@ -154,6 +154,60 @@ func TestAgentQuotaStatusRequiresAuth(t *testing.T) {
 	}
 }
 
+// TestAgentQuotaStatusWeeklyScopeAndMessage covers issue #1145: a weekly-limit
+// cooldown must surface its scope and original message so the banner can render
+// a distinct heading and echo Claude's text verbatim. The soonest-resuming
+// loop drives the top-level scope/message.
+func TestAgentQuotaStatusWeeklyScopeAndMessage(t *testing.T) {
+	now := time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
+	s := newSummaryTestServer(t, now)
+
+	until := now.Add(3 * 24 * time.Hour)
+	msg := "You've hit your weekly limit · resets Aug 27, 3pm (Europe/Berlin)"
+	writeQuotaCooldownFull(t, s.cfg.Data.DataDir, "demo", until, "weekly", msg)
+
+	w := authedAPI(t, s, "GET", "/api/v1/agent-quota", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var st agentQuotaStatus
+	decode(t, w, &st)
+	if !st.Active {
+		t.Fatalf("Active = false with a live cooldown; got %+v", st)
+	}
+	if st.Scope != "weekly" {
+		t.Errorf("Scope = %q, want weekly", st.Scope)
+	}
+	if st.Message != msg {
+		t.Errorf("Message = %q, want %q", st.Message, msg)
+	}
+	if len(st.Loops) != 1 || st.Loops[0].Scope != "weekly" || st.Loops[0].Message != msg {
+		t.Errorf("Loops = %+v, want one weekly loop carrying the message", st.Loops)
+	}
+}
+
+// writeQuotaCooldownFull writes a rate-limit cooldown.json carrying a scope and
+// original message, the shape setRateLimitCooldown persists for a weekly / hourly
+// quota park (issue #1145).
+func writeQuotaCooldownFull(t *testing.T, dataDir, loopName string, until time.Time, scope, message string) {
+	t.Helper()
+	dir := filepath.Join(dataDir, loopName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(struct {
+		Until   time.Time `json:"until"`
+		Scope   string    `json:"scope,omitempty"`
+		Message string    `json:"message,omitempty"`
+	}{Until: until, Scope: scope, Message: message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cooldown.json"), body, 0o644); err != nil {
+		t.Fatalf("write cooldown: %v", err)
+	}
+}
+
 // writeQuotaCooldown writes a cooldown.json with no reason set, the shape the
 // loop runner persists when it parks on an Anthropic-quota rate-limit
 // (setCooldown in internal/loop). Mirrors writeAuthCooldown so both cooldown

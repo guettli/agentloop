@@ -23,7 +23,7 @@ func TestRateLimitWait(t *testing.T) {
 
 	t.Run("message text alone (errorKind empty) uses parsed reset", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 9am (UTC)"}
-		got, ok := rateLimitWait(res, now)
+		got, _, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true (message text alone must trigger detection)")
 		}
@@ -35,7 +35,7 @@ func TestRateLimitWait(t *testing.T) {
 
 	t.Run("errorKind without parseable text falls back to 30 minutes", func(t *testing.T) {
 		res := agent.Result{ErrorKind: "rate_limit", ErrorMessage: "Internal error"}
-		got, ok := rateLimitWait(res, now)
+		got, _, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false, want true")
 		}
@@ -47,7 +47,7 @@ func TestRateLimitWait(t *testing.T) {
 
 	t.Run("unrelated failure does not trigger", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "boom"}
-		if _, ok := rateLimitWait(res, now); ok {
+		if _, _, ok := rateLimitWait(res, now); ok {
 			t.Error("ok = true on unrelated failure, want false")
 		}
 	})
@@ -59,7 +59,7 @@ func TestRateLimitWait(t *testing.T) {
 			ErrorKind:    "rate_limit",
 			ErrorMessage: "Internal error: You've hit your limit · resets 9:30pm (UTC)",
 		}
-		got, ok := rateLimitWait(res, now)
+		got, _, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false")
 		}
@@ -71,7 +71,7 @@ func TestRateLimitWait(t *testing.T) {
 
 	t.Run("parsed reset time less than 30 minutes is preserved", func(t *testing.T) {
 		res := agent.Result{ErrorMessage: "Internal error: You've hit your limit · resets 5:15am (UTC)"}
-		got, ok := rateLimitWait(res, now)
+		got, _, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false")
 		}
@@ -91,7 +91,7 @@ func TestRateLimitWait(t *testing.T) {
 			ErrorKind:    "rate_limit",
 			ErrorMessage: "Internal error: You're out of extra usage · resets 9am (UTC)",
 		}
-		got, ok := rateLimitWait(res, now)
+		got, _, ok := rateLimitWait(res, now)
 		if !ok {
 			t.Fatal("ok = false")
 		}
@@ -162,6 +162,74 @@ func TestRunnerCooldown(t *testing.T) {
 	}
 	if !got.Equal(cooldownTime) {
 		t.Errorf("got %v, want %v", got, cooldownTime)
+	}
+}
+
+// TestRateLimitWaitWeekly covers the weekly-limit path (issue #1145): the scope
+// is classified as weekly and the parsed reset — a named date days out — is
+// honoured under the wider weekly guard-rail rather than clamped to the 6h
+// hourly cap.
+func TestRateLimitWaitWeekly(t *testing.T) {
+	now := time.Date(2026, 8, 24, 6, 0, 0, 0, time.UTC)
+	res := agent.Result{
+		ErrorKind:    "rate_limit",
+		ErrorMessage: "Internal error: You've hit your weekly limit · resets Aug 27, 9am (UTC)",
+	}
+	got, scope, ok := rateLimitWait(res, now)
+	if !ok {
+		t.Fatal("ok = false, want true")
+	}
+	if scope != agent.RateLimitScopeWeekly {
+		t.Errorf("scope = %q, want %q", scope, agent.RateLimitScopeWeekly)
+	}
+	want := time.Date(2026, 8, 27, 9, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("until = %v, want %v (weekly reset must not clamp to the 6h hourly cap)", got, want)
+	}
+}
+
+// TestSetRateLimitCooldownPersistsScopeAndMessage pins that a rate-limit
+// cooldown records the quota scope and the original (account-stripped) message
+// so the Web UI banner can name the limit and echo Claude's text (issue #1145).
+func TestSetRateLimitCooldownPersistsScopeAndMessage(t *testing.T) {
+	tmp, err := os.MkdirTemp("", "agentloop-rl-cooldown-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+
+	runner := &Runner{IssuesDir: filepath.Join(tmp, "issues")}
+	until := time.Date(2026, 8, 27, 9, 0, 0, 0, time.UTC)
+	msg := "You've hit your weekly limit · resets Aug 27, 9am (UTC)"
+	if err := runner.setRateLimitCooldown(until, agent.RateLimitScopeWeekly, msg); err != nil {
+		t.Fatal(err)
+	}
+	cd, err := runner.readCooldown()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cd.Scope != agent.RateLimitScopeWeekly {
+		t.Errorf("Scope = %q, want %q", cd.Scope, agent.RateLimitScopeWeekly)
+	}
+	if cd.Message != msg {
+		t.Errorf("Message = %q, want %q", cd.Message, msg)
+	}
+	if cd.Reason != "" {
+		t.Errorf("Reason = %q, want empty (a rate-limit cooldown is not an auth hold)", cd.Reason)
+	}
+}
+
+// TestRateLimitMessageStripsAccount pins that the operator's account email is
+// stripped from the message before it is persisted / surfaced (issue #574),
+// while the rest of Claude's text is preserved verbatim (issue #1145).
+func TestRateLimitMessageStripsAccount(t *testing.T) {
+	res := agent.Result{
+		ErrorMessage: "You've hit your weekly limit · resets Aug 27, 9am (UTC) (account: secret@example.com)",
+	}
+	got := rateLimitMessage(res)
+	want := "You've hit your weekly limit · resets Aug 27, 9am (UTC)"
+	if got != want {
+		t.Errorf("rateLimitMessage = %q, want %q", got, want)
 	}
 }
 

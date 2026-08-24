@@ -399,6 +399,17 @@ type CooldownView struct {
 	// that runs are really failing to authenticate, which the credentials file
 	// alone cannot (issue #794).
 	Reason string `json:"reason,omitempty"`
+
+	// Scope classifies a rate-limit cooldown's Anthropic quota — "weekly" for
+	// the multi-day weekly cap, empty for the hourly / extra-usage limit — so
+	// the banner heading can distinguish a week-long park from a short hourly
+	// one (issue #1145).
+	Scope string `json:"scope,omitempty"`
+
+	// Message is the original Anthropic quota error text (account suffix
+	// stripped) the cooldown was written from, shown verbatim in the banner
+	// (issue #1145). Empty on auth / legacy cooldowns.
+	Message string `json:"message,omitempty"`
 }
 
 // CooldownReasonAuth mirrors the loop package's cooldownReasonAuth. The webui
@@ -995,8 +1006,10 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 		return CooldownView{}, err
 	}
 	var cd struct {
-		Until  time.Time `json:"until"`
-		Reason string    `json:"reason"`
+		Until   time.Time `json:"until"`
+		Reason  string    `json:"reason"`
+		Scope   string    `json:"scope"`
+		Message string    `json:"message"`
 	}
 	if err := json.Unmarshal(data, &cd); err != nil {
 		return CooldownView{}, err
@@ -1004,7 +1017,7 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 	if cd.Until.IsZero() {
 		return CooldownView{}, nil
 	}
-	return CooldownView{Held: true, Until: cd.Until.UTC(), Reason: cd.Reason}, nil
+	return CooldownView{Held: true, Until: cd.Until.UTC(), Reason: cd.Reason, Scope: cd.Scope, Message: cd.Message}, nil
 }
 
 // AuthHeldLoops returns the loops currently parked in an auth-hold cooldown
@@ -1034,6 +1047,12 @@ func (d *Data) AuthHeldLoops(now time.Time) []string {
 type QuotaHeldLoop struct {
 	Name  string    `json:"name"`
 	Until time.Time `json:"until"`
+	// Scope classifies the quota that parked the loop — "weekly" for the
+	// multi-day cap, empty for the hourly / extra-usage limit (issue #1145).
+	Scope string `json:"scope,omitempty"`
+	// Message is the original Anthropic quota error text (account suffix
+	// stripped) shown verbatim in the banner (issue #1145).
+	Message string `json:"message,omitempty"`
 }
 
 // QuotaHeldLoops returns the loops currently parked in a rate-limit (non-auth)
@@ -1059,7 +1078,7 @@ func (d *Data) QuotaHeldLoops(now time.Time) []QuotaHeldLoop {
 		if !cd.Held || cd.Reason == CooldownReasonAuth || !now.Before(cd.Until) {
 			continue
 		}
-		held = append(held, QuotaHeldLoop{Name: l.Name, Until: cd.Until})
+		held = append(held, QuotaHeldLoop{Name: l.Name, Until: cd.Until, Scope: cd.Scope, Message: cd.Message})
 	}
 	sort.SliceStable(held, func(i, j int) bool {
 		if !held[i].Until.Equal(held[j].Until) {

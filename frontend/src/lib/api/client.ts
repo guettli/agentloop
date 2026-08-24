@@ -101,7 +101,19 @@ export type ClaudeAuthStatus = {
 export type AgentQuotaStatus = {
   active: boolean;
   soonestLimitedUntil?: string;
-  loops?: { name: string; limitedUntil: string }[];
+  // scope classifies the soonest-resuming loop's quota — "weekly" for the
+  // multi-day cap, empty/undefined for the hourly limit — so the banner can
+  // pick a distinct heading (issue #1145).
+  scope?: string;
+  // message is the original Anthropic quota error text (account suffix
+  // stripped), shown verbatim in the banner (issue #1145).
+  message?: string;
+  loops?: {
+    name: string;
+    limitedUntil: string;
+    scope?: string;
+    message?: string;
+  }[];
 };
 
 // ForgeAuthStatus mirrors the hand-written /api/v1/forge-auth response (see

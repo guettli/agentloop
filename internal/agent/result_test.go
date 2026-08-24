@@ -464,7 +464,54 @@ func TestRateLimitReset(t *testing.T) {
 			ok:   true,
 		},
 		{
-			name: "non-UTC time is rejected",
+			// A weekly-limit reset names a full calendar date in an IANA zone
+			// that can be days out; schedule the exact instant (issue #1145).
+			// 3pm Europe/Berlin on 2026-08-24 is CEST (UTC+2) == 13:00 UTC.
+			name: "weekly limit with dated reset in a named zone",
+			msg:  "You've hit your weekly limit · resets Aug 24, 3pm (Europe/Berlin)",
+			now:  time.Date(2026, 8, 24, 6, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 8, 24, 13, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			// A dated reset several days out is honoured verbatim, not rolled
+			// to "today/tomorrow" like a bare clock time.
+			name: "weekly limit dated several days out",
+			msg:  "You've hit your weekly limit · resets Aug 27, 9:30am (UTC)",
+			now:  time.Date(2026, 8, 24, 6, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 8, 27, 9, 30, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			// A named date already in the past rolls forward a year, guarding
+			// the Dec→Jan boundary (a "Jan 2" reset seen on Dec 31).
+			name: "dated reset in the past rolls to next year",
+			msg:  "resets Jan 2, 9am (UTC)",
+			now:  time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC),
+			want: time.Date(2027, 1, 2, 9, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			// Full month name is accepted as well as the abbreviation.
+			name: "full month name",
+			msg:  "resets August 24, 3pm (UTC)",
+			now:  time.Date(2026, 8, 24, 6, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 8, 24, 15, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			// A bare clock time in a named IANA zone (no date) anchors to
+			// today in that zone. 9am Europe/Berlin (CEST) == 07:00 UTC.
+			name: "bare clock time in a named zone",
+			msg:  "resets 9am (Europe/Berlin)",
+			now:  time.Date(2026, 8, 24, 4, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 8, 24, 7, 0, 0, 0, time.UTC),
+			ok:   true,
+		},
+		{
+			// An abbreviation LoadLocation cannot resolve is still rejected:
+			// we will not guess at an instant we cannot anchor.
+			name: "unresolvable zone abbreviation is rejected",
 			msg:  "resets 9am (PST)",
 			now:  noon,
 			ok:   false,
@@ -505,6 +552,49 @@ func TestRateLimitReset(t *testing.T) {
 			}
 			if got.Location() != time.UTC {
 				t.Errorf("location = %v, want UTC", got.Location())
+			}
+		})
+	}
+}
+
+// TestRateLimitScope pins the weekly-vs-default quota classification the Web UI
+// banner heading keys off (issue #1145).
+func TestRateLimitScope(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want string
+	}{
+		{
+			name: "weekly limit",
+			msg:  "You've hit your weekly limit · resets Aug 24, 3pm (Europe/Berlin)",
+			want: RateLimitScopeWeekly,
+		},
+		{
+			name: "weekly limit case insensitive",
+			msg:  "You've hit your WEEKLY LIMIT · resets 3pm (UTC)",
+			want: RateLimitScopeWeekly,
+		},
+		{
+			name: "hourly limit is default scope",
+			msg:  "You've hit your limit · resets 9am (UTC)",
+			want: RateLimitScopeDefault,
+		},
+		{
+			name: "extra-usage limit is default scope",
+			msg:  "You're out of extra usage · resets 1pm (UTC)",
+			want: RateLimitScopeDefault,
+		},
+		{
+			name: "non-quota message is default scope",
+			msg:  "boom",
+			want: RateLimitScopeDefault,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RateLimitScope(tc.msg); got != tc.want {
+				t.Errorf("RateLimitScope(%q) = %q, want %q", tc.msg, got, tc.want)
 			}
 		})
 	}
