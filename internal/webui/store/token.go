@@ -139,6 +139,20 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 	wantHash := hashToken(plaintext)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Fast path: a recent positive lookup is served from memory, avoiding the
+	// per-request directory scan. Expiry is re-checked against now.
+	if e, ok := s.tokenCache[wantHash]; ok && now.Sub(e.cachedAt) < authCacheTTL {
+		if !e.token.ExpiresAt.IsZero() && now.After(e.token.ExpiresAt) {
+			delete(s.tokenCache, wantHash)
+			return nil, false, nil
+		}
+		t := e.token
+		if err := s.touchTokenLocked(&t, now); err != nil {
+			return nil, false, err
+		}
+		s.tokenCache[wantHash] = tokenCacheEntry{token: t, cachedAt: e.cachedAt}
+		return &t, true, nil
+	}
 	dir := filepath.Join(s.dir, "tokens")
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -162,13 +176,29 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 		if !t.ExpiresAt.IsZero() && now.After(t.ExpiresAt) {
 			return nil, false, nil
 		}
-		t.LastUsedAt = now
-		if err := writeJSON(s.tokenPath(t.ID), &t); err != nil {
+		if err := s.touchTokenLocked(&t, now); err != nil {
 			return nil, false, err
 		}
+		s.tokenCache[wantHash] = tokenCacheEntry{token: t, cachedAt: now}
 		return &t, true, nil
 	}
 	return nil, false, nil
+}
+
+// touchTokenLocked records now as t's LastUsedAt, flushing the token file at
+// most once per lastUsedThrottle. On a throttled call t.LastUsedAt is left at
+// its last-persisted value so the returned record and the cache stay in sync
+// with disk. Must be called with s.mu held.
+func (s *Store) touchTokenLocked(t *Token, now time.Time) error {
+	if last, ok := s.lastUsedWrite[t.ID]; ok && now.Sub(last) < lastUsedThrottle {
+		return nil
+	}
+	t.LastUsedAt = now
+	if err := writeJSON(s.tokenPath(t.ID), t); err != nil {
+		return err
+	}
+	s.lastUsedWrite[t.ID] = now
+	return nil
 }
 
 // GetToken returns the token record for id, or (nil, false) if no such token
@@ -236,7 +266,21 @@ func (s *Store) DeleteToken(id string) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return fs.ErrNotExist
 	}
+	s.evictTokenLocked(id)
 	return err
+}
+
+// evictTokenLocked drops any cached lookup and throttle bookkeeping for the
+// token with the given ID, so a revocation takes effect immediately. The cache
+// is keyed by hash, so this scans it; the cache only ever holds a handful of
+// active tokens. Must be called with s.mu held.
+func (s *Store) evictTokenLocked(id string) {
+	for hash, e := range s.tokenCache {
+		if e.token.ID == id {
+			delete(s.tokenCache, hash)
+		}
+	}
+	delete(s.lastUsedWrite, id)
 }
 
 func (s *Store) tokenPath(id string) string {
