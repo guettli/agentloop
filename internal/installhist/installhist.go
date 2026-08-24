@@ -1,6 +1,6 @@
 // Package installhist persists the list of images this agentloop deployment
 // has ever run under. The daemon and scheduler call Record once at startup so
-// each keel rollover (or manual pod restart onto a new image digest) leaves a
+// each container image update (or manual pod restart onto a new image digest) leaves a
 // permanent row on the shared repo-data PVC.
 //
 // The file lives at <repo-data>/install-history.json as a JSON array, newest
@@ -25,12 +25,12 @@ import (
 const Filename = "install-history.json"
 
 // MaxEntries caps how many rows the file keeps. Older rows are dropped so the
-// file stays bounded even after months of keel rollovers.
+// file stays bounded even after months of container image updates.
 const MaxEntries = 500
 
 // Entry is one row of the install history: the commit hash, the version /
-// tag if the binary was stamped with one, the pod's hostname (so a keel
-// rollover involving multiple replicas is legible in retrospect) and the
+// tag if the binary was stamped with one, the pod's hostname (so a rollout
+// involving multiple replicas is legible in retrospect) and the
 // wall-clock time this commit was first seen running.
 type Entry struct {
 	Commit      string    `json:"commit"`

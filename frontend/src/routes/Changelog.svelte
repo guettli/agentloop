@@ -73,7 +73,7 @@
       Currently running <b>{view.current.version}</b>{#if view.current.commitShort}
         (<a href={commitURL(view.repoURL, view.current.commit)} target="_blank" rel="noopener"
           ><code>{view.current.commitShort}</code></a>){/if}.
-      Each keel rollover appends a new row; a container restart on the same
+      Each container image update appends a new row; a container restart on the same
       image is a no-op.
     </p>
     {#if view.installs.length === 0}

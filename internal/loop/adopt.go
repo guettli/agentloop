@@ -20,8 +20,8 @@ import (
 // It is the first pass of every tick and the only pass that talks to the
 // dispatcher without first reading a lockfile.
 //
-// Why this exists: when the leader Pod is replaced mid-tick (deploy / keel
-// roll / crash) the previous leader's worker Jobs keep running, but the new
+// Why this exists: when the leader Pod is replaced mid-tick (deploy / rollout
+// / crash) the previous leader's worker Jobs keep running, but the new
 // leader inherits an inconsistent on-disk state — either no lockfile at all
 // (the previous leader died between start()'s Job-create and lock.Write
 // calls), or a lockfile whose Match no longer points at the live Job. The

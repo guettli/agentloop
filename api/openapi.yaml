@@ -528,8 +528,8 @@ paths:
           author, ISO date and the trailing `(#N)` PR number if any.
         - `installs` is the append-only log of every distinct commit hash
           this daemon has ever booted under, persisted at
-          `<repo-data>/install-history.json` so keel rollovers survive
-          the pod being replaced. Newest first, capped at 500 entries.
+          `<repo-data>/install-history.json` so install history survives
+          container image updates and Pod replacements. Newest first, capped at 500 entries.
         - `current` is the buildinfo of the running binary and `repoURL`
           is the hardcoded upstream GitHub URL used to build per-commit
           and per-PR links in the SPA.
