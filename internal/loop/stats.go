@@ -74,6 +74,11 @@ type tickStats struct {
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
 
+	// supervisorRepliesPosted counts NeedSupervisor issues for which the
+	// one-time explanatory reply was posted this tick because an allowlisted
+	// human left a new comment on the escalation (see pollSupervisorFeedback).
+	supervisorRepliesPosted int
+
 	// issueUpdated counts successful agent runs that were resumed because
 	// the user updated the issue between the agent's start and its
 	// finish (see maybeRedoForUpdate).
@@ -252,6 +257,7 @@ func (s *tickStats) log(loopName string) {
 		"code_pr_closed", s.codePRClosed,
 		"no_code_pr_timed_out", s.noCodePRTimedOut,
 		"supervisor_notified", s.supervisorNotified,
+		"supervisor_replies", s.supervisorRepliesPosted,
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
