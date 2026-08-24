@@ -89,9 +89,9 @@ type Options struct {
 	Hosts []string
 
 	// Agents lists the agent CLI executables (by base name) that must resolve
-	// on PATH under the worker profile — usually the value of Config.Agents
-	// from the loop's acpx-config. The bin.agent check is skipped when this
-	// is empty.
+	// on PATH under the worker profile — usually the value of Config.AllAgents()
+	// (base agents plus AI tools) from the loop's acpx-config. The bin.agent
+	// check is skipped when this is empty.
 	Agents []string
 
 	// Tools lists the basic CLI executables (by base name) that must resolve
