@@ -159,6 +159,29 @@ func TestClaudeAuthStatusExpired(t *testing.T) {
 	}
 }
 
+// TestClaudeAuthStatusZeroExpiry covers the 2026-08-25 auth incident: a
+// credentials file whose token has expiresAt <= 0 is unusable (acpx's
+// AuthCredentialsValid rejects it and every run fails with "OAuth session
+// expired and could not be refreshed"), so Status must report Expired=true.
+// Before the fix the `expiresAt > 0` guard skipped, leaving Expired=false while
+// Connected stayed true, and needsReconnect() hid the banner on a dead fleet.
+func TestClaudeAuthStatusZeroExpiry(t *testing.T) {
+	for _, exp := range []int64{0, -1} {
+		c, home := newTestClaudeAuth(t, 0, "x")
+		creds := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":%d,"subscriptionType":"max"}}`, exp)
+		if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(creds), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st := c.Status()
+		if !st.Connected || !st.Expired {
+			t.Fatalf("expiresAt=%d: expected connected & expired, got %+v", exp, st)
+		}
+		if st.ExpiringSoon {
+			t.Errorf("expiresAt=%d: unusable token must not be expiringSoon; got %+v", exp, st)
+		}
+	}
+}
+
 // TestClaudeAuthStatusExpiringSoon is the issue #966 heads-up test.
 //
 // A token that is still valid but close to expiry should raise the
