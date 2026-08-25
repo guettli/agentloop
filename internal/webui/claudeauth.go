@@ -483,6 +483,16 @@ func (c *claudeAuth) Status() claudeAuthStatus {
 				st.DaysUntilExpiry = int(remaining / (24 * time.Hour))
 			}
 		}
+	} else {
+		// A token with no positive expiry (expiresAt <= 0) is unusable, not
+		// "never expires": agent.AuthCredentialsValid rejects it and every run
+		// fails with "OAuth session expired and could not be refreshed". Before
+		// this, the guard above simply skipped, leaving Expired=false while
+		// Connected stayed true — so needsReconnect() read the token as healthy
+		// and the reconnect banner never fired even though the whole fleet was
+		// dead in the water. Flag it expired so the banner matches reality and
+		// stays consistent with AuthCredentialsValid (2026-08-25 auth incident).
+		st.Expired = true
 	}
 	st.Account = readClaudeAccount(c.home)
 	return st
