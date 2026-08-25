@@ -835,6 +835,19 @@ func CredentialsFingerprint(home string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// CredentialsModTime returns the modification time of $HOME/.claude/.credentials.json
+// and true if the file exists and can be stat'd, or zero time and false otherwise.
+func CredentialsModTime(home string) (time.Time, bool) {
+	if home == "" {
+		return time.Time{}, false
+	}
+	info, err := os.Stat(filepath.Join(home, ".claude", ".credentials.json"))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}
+
 // AuthHoldReleased reports whether an auth hold recorded against the token
 // fingerprint recordedCreds has been resolved by an operator reconnect. It is
 // the single predicate behind both readers of an auth-reason cooldown — the
