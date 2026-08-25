@@ -253,6 +253,71 @@ func TestResolveFirstToolWins(t *testing.T) {
 	}
 }
 
+// TestResolveToolEnv checks that tool-level env overrides and extends the base
+// env configuration properly.
+func TestResolveToolEnv(t *testing.T) {
+	base, err := ParseConfig([]byte(`
+agent: claude
+env:
+  SHARED_VAR: "base_val"
+  ANTHROPIC_BASE_URL: "https://native.api"
+tools:
+  - name: openrouter
+    label: ai/openrouter
+    env:
+      ANTHROPIC_BASE_URL: "https://openrouter.ai/api/v1"
+      MODEL_ROUTING: "anthropic/claude-sonnet-5"
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	// Without tool label: base env returned, untouched.
+	unmatched := base.Resolve([]string{"loop/code"})
+	if unmatched.Env["SHARED_VAR"] != "base_val" || unmatched.Env["ANTHROPIC_BASE_URL"] != "https://native.api" {
+		t.Errorf("unmatched Env = %+v", unmatched.Env)
+	}
+	if _, ok := unmatched.Env["MODEL_ROUTING"]; ok {
+		t.Errorf("unmatched Env should not contain MODEL_ROUTING")
+	}
+
+	// With tool label: tool overrides ANTHROPIC_BASE_URL and adds MODEL_ROUTING.
+	matched := base.Resolve([]string{"loop/code", "ai/openrouter"})
+	if matched.Env["SHARED_VAR"] != "base_val" {
+		t.Errorf("matched Env should retain SHARED_VAR: got %q", matched.Env["SHARED_VAR"])
+	}
+	if matched.Env["ANTHROPIC_BASE_URL"] != "https://openrouter.ai/api/v1" {
+		t.Errorf("matched Env ANTHROPIC_BASE_URL = %q, want openrouter URL", matched.Env["ANTHROPIC_BASE_URL"])
+	}
+	if matched.Env["MODEL_ROUTING"] != "anthropic/claude-sonnet-5" {
+		t.Errorf("matched Env MODEL_ROUTING = %q, want sonnet-5", matched.Env["MODEL_ROUTING"])
+	}
+
+	// Mutating resolved env must not mutate base env.
+	matched.Env["SHARED_VAR"] = "mutated"
+	if base.Env["SHARED_VAR"] != "base_val" {
+		t.Errorf("base Env was mutated: got %q, want base_val", base.Env["SHARED_VAR"])
+	}
+}
+
+func TestOverlayEnv(t *testing.T) {
+	base := []string{"ALPHA=1", "BETA=old", "PATH=/usr/bin"}
+	overlay := map[string]string{
+		"BETA":  "new",
+		"GAMMA": "added",
+	}
+	out := overlayEnv(base, overlay)
+	want := []string{"ALPHA=1", "BETA=new", "GAMMA=added", "PATH=/usr/bin"}
+	if strings.Join(out, ",") != strings.Join(want, ",") {
+		t.Errorf("overlayEnv = %v, want %v", out, want)
+	}
+
+	// Empty overlay returns base unchanged
+	if len(overlayEnv(base, nil)) != len(base) {
+		t.Errorf("overlayEnv with nil should return base")
+	}
+}
+
 func TestRenderPrompt(t *testing.T) {
 	out := RenderPrompt("do the thing", Issue{Number: 7, Title: "Fix", URL: "http://x/7", Body: "details"})
 	for _, want := range []string{"do the thing", "Issue #7: Fix", "http://x/7", "details"} {

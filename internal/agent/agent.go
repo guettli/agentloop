@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,6 +120,10 @@ type Config struct {
 	// Set to -1 to disable the timeout entirely.
 	Timeout int `yaml:"timeout"`
 
+	// Env is an optional map of environment variables passed to the agent
+	// execution (e.g. ANTHROPIC_BASE_URL for OpenRouter routing).
+	Env map[string]string `yaml:"env,omitempty"`
+
 	// Tools is an optional list of named, label-selected acpx-config overrides
 	// — the operator's "AI tools". An issue that carries a tool's Label is
 	// dispatched with that tool's overrides applied on top of this base config
@@ -151,12 +156,13 @@ type ToolConfig struct {
 
 	// The remaining fields mirror Config and override it when the tool is
 	// selected. See Config for the meaning of each.
-	Agent      string   `yaml:"agent"`
-	Agents     []string `yaml:"agents"`
-	GlobalArgs []string `yaml:"globalArgs"`
-	PromptArgs []string `yaml:"promptArgs"`
-	Account    string   `yaml:"account"`
-	Timeout    int      `yaml:"timeout"`
+	Agent      string            `yaml:"agent"`
+	Agents     []string          `yaml:"agents"`
+	GlobalArgs []string          `yaml:"globalArgs"`
+	PromptArgs []string          `yaml:"promptArgs"`
+	Account    string            `yaml:"account"`
+	Timeout    int               `yaml:"timeout"`
+	Env        map[string]string `yaml:"env,omitempty"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -254,6 +260,13 @@ func (c *Config) Resolve(labels []string) *Config {
 		}
 	}
 	base := *c
+	if c.Env != nil {
+		copied := make(map[string]string, len(c.Env))
+		for k, v := range c.Env {
+			copied[k] = v
+		}
+		base.Env = copied
+	}
 	base.Tools = nil
 	return &base
 }
@@ -306,6 +319,22 @@ func (c *Config) applyTool(tl *ToolConfig) *Config {
 	}
 	if tl.Timeout != 0 {
 		out.Timeout = tl.Timeout
+	}
+	if tl.Env != nil {
+		merged := make(map[string]string, len(c.Env)+len(tl.Env))
+		for k, v := range c.Env {
+			merged[k] = v
+		}
+		for k, v := range tl.Env {
+			merged[k] = v
+		}
+		out.Env = merged
+	} else if c.Env != nil {
+		copied := make(map[string]string, len(c.Env))
+		for k, v := range c.Env {
+			copied[k] = v
+		}
+		out.Env = copied
 	}
 	return &out
 }
@@ -566,6 +595,9 @@ func Run(ctx context.Context, spec StartSpec) error {
 			cmd.Stdin = stdin
 			cmd.Stdout = out
 			cmd.Stderr = errf
+			if runSpec.Config != nil && len(runSpec.Config.Env) > 0 {
+				cmd.Env = overlayEnv(os.Environ(), runSpec.Config.Env)
+			}
 			setGracefulCancel(cmd)
 			runErr := cmd.Run()
 
@@ -675,11 +707,41 @@ func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
+	if spec.Config != nil && len(spec.Config.Env) > 0 {
+		cmd.Env = overlayEnv(os.Environ(), spec.Config.Env)
+	}
 	setGracefulCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
 	}
 	return nil
+}
+
+// overlayEnv returns a copy of base with the key/value pairs in overlay applied.
+// Existing entries with matching keys are replaced; new keys are appended.
+func overlayEnv(base []string, overlay map[string]string) []string {
+	if len(overlay) == 0 {
+		return base
+	}
+	envMap := make(map[string]string, len(base)+len(overlay))
+	for _, env := range base {
+		if idx := strings.IndexByte(env, '='); idx >= 0 {
+			envMap[env[:idx]] = env[idx+1:]
+		}
+	}
+	for k, v := range overlay {
+		envMap[k] = v
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
 }
 
 // WritePrompt writes content to runDir/PromptFile and returns its path. The
