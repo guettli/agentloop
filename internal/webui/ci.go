@@ -35,9 +35,12 @@ var ciAttrKeys = []string{"ci.commit", "dagger.io/git.ref"}
 
 // handleCIIndex renders the list of recent CI runs read back from otelhouse's
 // shared ClickHouse — where the otelhouse gateway landed the spans Dagger
-// exported over OTLP. cfg.OTelStore is mandatory (validated in New), so this
-// route is always registered.
+// exported over OTLP.
 func (s *Server) handleCIIndex(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OTelStore == nil {
+		http.Error(w, "CI trace viewer is unavailable (ClickHouse is disconnected)", http.StatusServiceUnavailable)
+		return
+	}
 	summaries, err := s.cfg.OTelStore.ListTracesFiltered(r.Context(), otelstore.ListOptions{
 		Limit:            ciIndexLimit,
 		ResourceAttrKeys: ciAttrKeys,
@@ -59,6 +62,10 @@ func (s *Server) handleCIIndex(w http.ResponseWriter, r *http.Request) {
 // handleCITrace renders the HTML page for a single CI run identified by its
 // OTLP trace id.
 func (s *Server) handleCITrace(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OTelStore == nil {
+		http.Error(w, "CI trace viewer is unavailable (ClickHouse is disconnected)", http.StatusServiceUnavailable)
+		return
+	}
 	traceID := r.PathValue("traceID")
 	if traceID == "" {
 		http.NotFound(w, r)

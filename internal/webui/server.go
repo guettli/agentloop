@@ -294,9 +294,6 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("store is required")
 	}
-	if cfg.OTelStore == nil {
-		return nil, fmt.Errorf("otel-store is required (agentloop depends on the otelhouse ClickHouse infra with no fallback)")
-	}
 	displayName := cfg.RPDisplayName
 	if displayName == "" {
 		displayName = "AgentLoop"
@@ -426,8 +423,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /healthz", s.handleLivez)
 
-	// CI viewer. cfg.OTelStore is required (validated in New), so the routes
-	// are always registered. Producers (agentloop itself, Dagger) export OTLP
+	// CI viewer. When cfg.OTelStore is nil, the routes return 503 Service
+	// Unavailable. Producers (agentloop itself, Dagger) export OTLP
 	// to the multi-tenant otelhouse gateway, which lands the data in the
 	// shared ClickHouse; the daemon queries those tables read-only.
 	//

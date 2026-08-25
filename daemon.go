@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -183,15 +184,21 @@ func newDaemonCmd() *cobra.Command {
 			// JWT and writes them into otelhouse's shared ClickHouse with the
 			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
 			// agentloop_ro user (row policies on ResourceAttributes['tenant']
-			// do the isolation); it is mandatory (issue #646: agentloop
-			// depends on the otelhouse ClickHouse infra with no fallback). The
-			// read layer and the viewer are the shared
-			// github.com/guettli/otelhouseview otelstore + ciview packages.
-			otelStore, err := openOTelStore(ctx, os.Getenv("CLICKHOUSE_DSN"))
-			if err != nil {
-				return err
+			// do the isolation). ClickHouse is a soft dependency (issue #1036):
+			// if unreachable or unset at startup, the daemon logs a warning
+			// and starts with OTel / query workbench surfaces returning 503.
+			var otelStore *otelstore.ClickHouseStore
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				s, err := openOTelStore(ctx, dsn)
+				if err != nil {
+					slog.WarnContext(ctx, "ClickHouse unreachable at startup; CI trace viewer disabled (503)", "component", "daemon", "err", err)
+				} else {
+					otelStore = s
+					defer func() { _ = otelStore.Close() }()
+				}
+			} else {
+				slog.WarnContext(ctx, "CLICKHOUSE_DSN unset; CI trace viewer disabled (503)", "component", "daemon")
 			}
-			defer func() { _ = otelStore.Close() }()
 
 			// Forge API usage panel reads agentloop's own counter back from
 			// VictoriaMetrics (issue #645): its OTLP metrics are remote-written
@@ -205,11 +212,16 @@ func newDaemonCmd() *cobra.Command {
 			}
 
 			// The query workbench reads through the same tenant-scoped DSN.
-			explorer, err := openExplore(ctx, os.Getenv("CLICKHOUSE_DSN"), resolvedData)
-			if err != nil {
-				return err
+			var exploreHandler http.Handler
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				explorer, err := openExplore(ctx, dsn, resolvedData)
+				if err != nil {
+					slog.WarnContext(ctx, "open explore workbench failed; query workbench disabled", "component", "daemon", "err", err)
+				} else {
+					exploreHandler = explorer.Handler()
+					defer func() { _ = explorer.Close() }()
+				}
 			}
-			defer func() { _ = explorer.Close() }()
 
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
@@ -324,7 +336,7 @@ func newDaemonCmd() *cobra.Command {
 				TokenEncKey:           tokenEncKey,
 				SPA:                   resolveSPA("daemon"),
 				Docs:                  resolveDocs("daemon"),
-				Explore:               explorer.Handler(),
+				Explore:               exploreHandler,
 				ConfigDB:              repoStore,
 				// Inline "add repo" onboarding (issue #700). Runs the write-access
 				// probe, label ensure and webhook install synchronously so POST
