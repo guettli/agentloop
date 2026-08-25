@@ -15,6 +15,10 @@ form and the underlying DB rows use:
   parent PR's branch and retarget it once the parent merges.
 - **Routing** (`routes:`) — let the agent pick the next label itself
   by emitting `<!-- loop-route: <token> -->`.
+- **Repo readiness check** (`reportIssue`) — run an agent in the real
+  worker environment to verify it has the tools, docs and tokens to plan
+  and develop, and file the findings as a fresh, chained issue. See
+  [Repo readiness check](#repo-readiness-check) below.
 - **Crash recovery** — a mid-run agent crash is transparently resumed
   against the same session (`maxRestarts`, `maxInfraRetries`,
   `maxTimeouts` — each budget independent).
@@ -162,6 +166,45 @@ syntax of each service):
 URLs are validated when the repo is saved: a malformed URL is rejected
 so the misconfiguration surfaces at edit time rather than on the first
 event.
+
+## Repo readiness check
+
+The most expensive failure mode agentloop has is a worker that *looks*
+ready but silently lacks a tool, a doc or a token: the agent shells out,
+the command is missing, and the run "succeeds" while producing broken
+commits (see [Dev environment](dev-environment.md)). The **repo-check**
+built-in prompt is a preflight for exactly that.
+
+It is a normal loop prompt, so you start it the same way as any other:
+add its input label `loop/repo-check` to an issue (the *trigger* issue),
+from the Web UI or the forge. Because it runs as an ordinary loop run it
+lands in the **real worker environment** a planning or coding agent would
+get — same image, same clone, same mounted secrets — and checks, by
+actually running things:
+
+1. the build/test/lint toolchain is present and works,
+2. the repo carries enough docs (`CLAUDE.md`/`AGENTS.md`, README, …) to
+   orient an agent,
+3. every API token and secret the workflow needs is set (presence only —
+   values are never printed, and the write boundary redacts them anyway),
+4. the forge API is reachable and the worker has the write access needed
+   to push a branch and open a PR.
+
+Unlike other prompts, a repo-check run does **not** comment on the
+trigger issue. Its final message — a readiness report with a verdict, a
+per-item ✅/⚠️/❌ checklist and a *Gaps & fixes* section — is filed as a
+**new issue** each run, labelled `repo-check-report` (a plain,
+non-`loop/` marker so it survives the plan workflow) plus `loop/plan`, so
+the planner picks up whatever gaps it found and turns them into work.
+Each report links back to the previous one and the previous report gets a
+forward-link comment, so the readiness history forms a chain. The trigger
+issue itself moves to `loop/repo-check-done` and can be re-armed to run
+the check again; it accumulates a one-line pointer to each report it
+files.
+
+The `reportIssue: true` front-matter flag is what turns a prompt's final
+message into a filed-and-chained issue; it ships only on the built-in
+repo-check prompt.
 
 ## Inspecting state
 
