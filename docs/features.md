@@ -64,12 +64,14 @@ globalArgs:
   - --approve-all
 
 tools:
-  # Same Claude CLI, pointed at OpenRouter. The base URL and key are
-  # supplied as env on the worker via an injected Secret (see below);
-  # this tool just selects the account label used in the write-back note.
+  # Same Claude CLI, pointed at OpenRouter. The non-secret base URL is
+  # configured directly in tool `env:`, while the secret API key is supplied
+  # via the Kubernetes Secret.
   - name: openrouter
     label: ai/openrouter
     account: openrouter
+    env:
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
     promptArgs:
       - --model
       - anthropic/claude-sonnet-5
@@ -84,9 +86,10 @@ Routing rules:
 
 - An issue that carries a tool's `label` is dispatched with that tool's
   fields applied on top of the base config; a set field replaces the
-  base value (lists replace wholesale — they are not appended), and an
-  unset field inherits the base. Overriding `agent`/`agents` also resets
-  the fallback agent list, so the base agent never leaks into the run.
+  base value (lists replace wholesale — they are not appended; `env` maps
+  are merged with tool keys overriding base keys), and an unset field inherits
+  the base. Overriding `agent`/`agents` also resets the fallback agent list,
+  so the base agent never leaks into the run.
 - The **name and label are yours** — agentloop hard-codes no provider
   or tool names. Name them for whatever they mean to you.
 - With **no** tool label the issue runs the base config unchanged, so
@@ -104,9 +107,9 @@ Routing rules:
 ### OpenRouter
 
 OpenRouter is just an AI tool (or base config) whose worker env points
-the agent CLI at OpenRouter. No code change is needed:
+the agent CLI at OpenRouter:
 
-1. Put the endpoint and key on the worker as env, via a convention-named
+1. Put the secret key on the worker as env, via a convention-named
    Kubernetes Secret (see [Injecting secrets into
    workers](../KUBERNETES.md#injecting-secrets-into-workers)). No secret
    value is ever stored in the config DB. **Mind the base-URL suffix — it
@@ -114,20 +117,20 @@ the agent CLI at OpenRouter. No code change is needed:
 
    | Agent CLI | Env | Value |
    |-----------|-----|-------|
-   | Claude-family (Anthropic Messages API — appends `/v1/messages`) | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` | `https://openrouter.ai/api` |
-   | OpenAI-compatible (appends `/chat/completions`) | `OPENAI_BASE_URL` + `OPENAI_API_KEY` | `https://openrouter.ai/api/v1` |
+   | Claude-family (Anthropic Messages API — appends `/v1/messages`) | `ANTHROPIC_BASE_URL` | `https://openrouter.ai/api` |
+   | OpenAI-compatible (appends `/chat/completions`) | `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` |
 
    The Claude path is `…/api`, **not** `…/api/v1` — OpenRouter serves the
    Anthropic Messages API (streaming included) at `/api/v1/messages`, and
    the client adds the `/v1/messages`, so `…/api/v1` would double it to
    `/api/v1/v1/messages` (404). Verified against OpenRouter 2026-08-21.
 2. Add a `tools:` entry with a label of your choice (e.g. `ai/openrouter`)
-   selecting the agent/account/model you want (`--model
-   anthropic/claude-…` or any id from OpenRouter's model list), and label
-   an issue with it. Because env is applied at the instance/repo/issue
-   Secret levels, scope the OpenRouter env to a per-issue or per-repo
-   Secret if you want Claude-native and OpenRouter runs to coexist on the
-   same instance.
+   setting `env: {ANTHROPIC_BASE_URL: https://openrouter.ai/api}` and
+   selecting the agent/account/model you want (`--model anthropic/claude-…`
+   or any id from OpenRouter's model list), and label an issue with it.
+   Because non-secret base URLs can be set directly in tool `env:`, Claude-native
+   and OpenRouter runs seamlessly coexist on the same instance without requiring
+   per-issue Secrets.
 
 ## Supervisor notifications
 
