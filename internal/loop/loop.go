@@ -578,6 +578,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.reconcileCodePRs(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile code PRs: %w", err))
 	}
+	// Warn if a user sets loop/* labels on a pull request (#1129).
+	if err := r.reconcilePRLoopWarnings(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile PR loop warnings: %w", err))
+	}
 	// Sync the agentloop:reverse-deps block on every open issue so an issue
 	// that is depended on by another open issue carries a visible back-link
 	// (issue #333). Runs once per tick after the prompts have processed, so
