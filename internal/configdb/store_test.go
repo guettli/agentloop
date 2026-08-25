@@ -99,9 +99,14 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 
 	// Simulate a pre-v5 store: drop the parking-label table and rewind the
 	// recorded schema version so migrate() re-applies schema_v5.sql (which
-	// re-creates the table and backfills it from prompt_route).
+	// re-creates the table and backfills it from prompt_route). Rewinding to 4
+	// also re-runs every later migration, so revert v6's column too (its
+	// ADD COLUMN is not idempotent) — the re-migration re-adds it.
 	if _, err := s.db.Exec(`DROP TABLE prompt_parking_label`); err != nil {
 		t.Fatalf("drop parking table: %v", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE prompt DROP COLUMN report_issue`); err != nil {
+		t.Fatalf("drop report_issue column: %v", err)
 	}
 	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
@@ -678,6 +683,7 @@ func fullyPopulatedRepo() *config.Repo {
 		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
 		Routes:                      nil,
 		UpdateIssueBody:             false,
+		ReportIssue:                 true,
 		Body:                        "# Code\n\nImplement the plan.",
 	}
 	return &config.Repo{

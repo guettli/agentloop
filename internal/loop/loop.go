@@ -1745,6 +1745,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, "agentloop: triage run produced no final message; every triage decision must state its reason. Not applied.")
 	}
 
+	// A report prompt's whole deliverable is the report it files as a new
+	// issue (see fileRepoCheckReport). An empty final message means there is
+	// nothing to file, so escalate rather than open a blank report issue.
+	if res.Text == "" && p.ReportIssue {
+		r.stats.finishedFail++
+		return r.fail(ctx, issue, "agentloop: repo-check run produced no report; every readiness check must state what it found. Not filed.")
+	}
+
 	// Chat-park route: the agent emitted the configured question-route
 	// token to ask the human something (issue #851). Fold the question
 	// into the private chat thread, post a one-line ping so a mobile
@@ -1783,7 +1791,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 
 	_ = lock.Release(r.lockPath(issue.Number))
-	if res.Text != "" {
+	switch {
+	case p.ReportIssue:
+		// File the run's report as a fresh, chained issue instead of
+		// commenting on the triggering issue. The trigger itself still
+		// transitions to OutputLabel below so it can be re-armed to run
+		// the check again. res.Text is non-empty (guarded above). The
+		// provenance footer is loaded from the run's acpx config the same
+		// way postResult does, so the report names the agent/account that
+		// produced it.
+		footer := runFooter(repoCheckAcpxConfig(runDir, r.Acpx))
+		if err := r.fileRepoCheckReport(ctx, issue.Number, res.Text, footer, filepath.Base(runDir)); err != nil {
+			r.stats.finishedFail++
+			return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not file the repo-check report: %v", err))
+		}
+	case res.Text != "":
 		override, err := r.postResult(ctx, p, issue, res.Text)
 		if err != nil {
 			return err
@@ -2814,6 +2836,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
+	_ = r.store(n).Delete(repoCheckReportKey)
+	_ = r.store(n).Delete(repoCheckLinkedKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)

@@ -339,6 +339,18 @@ type Prompt struct {
 	// Designed for the built-in plan prompt: see internal/loop/loop.go.
 	UpdateIssueBody bool
 
+	// ReportIssue, when true, makes a successful run file its final
+	// message as a NEW issue rather than commenting on or updating the
+	// triggering issue. The loop opens a fresh report issue each run,
+	// labelled with the report marker label plus loop/plan (so the
+	// planner picks up any gaps), and chains it to the previous report:
+	// the new issue links back to its predecessor and a comment on the
+	// predecessor points forward to it. The triggering issue itself
+	// transitions to OutputLabel as usual and can be re-armed to run the
+	// check again. Designed for the built-in repo-check prompt: see
+	// internal/loop/repocheck.go.
+	ReportIssue bool
+
 	// Body is the markdown prompt text (front-matter stripped).
 	Body string
 }
@@ -370,6 +382,7 @@ type frontMatter struct {
 	Routes                      map[string]string `yaml:"routes"`
 	ParkingLabels               []string          `yaml:"parkingLabels"`
 	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
+	ReportIssue                 *bool             `yaml:"reportIssue"`
 	Default                     string            `yaml:"default"`
 }
 
@@ -433,6 +446,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.UpdateIssueBody != nil {
 		p.UpdateIssueBody = *fm.UpdateIssueBody
+	}
+	if fm.ReportIssue != nil {
+		p.ReportIssue = *fm.ReportIssue
 	}
 	if fm.OpenOnly != nil {
 		p.OpenOnly = *fm.OpenOnly
