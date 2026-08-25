@@ -51,11 +51,10 @@ func ciAuth(t *testing.T, s *Server, r *http.Request) {
 	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: sess.Token})
 }
 
-// TestNewRequiresOTelStore pins the fail-hard invariant from issue #646:
-// agentloop depends on the otelhouse ClickHouse infra with no fallback, so
-// constructing a Server without an OTelStore must be a hard configuration
-// error rather than a silently-disabled CI viewer.
-func TestNewRequiresOTelStore(t *testing.T) {
+// TestNilOTelStoreReturns503 pins the soft-dependency behaviour from issue #1036:
+// when ClickHouse is unreachable at startup, constructing a Server with a nil
+// OTelStore succeeds and the /ci/ endpoints return 503 Service Unavailable.
+func TestNilOTelStoreReturns503(t *testing.T) {
 	loopDir := t.TempDir()
 	storeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
@@ -65,17 +64,29 @@ func TestNewRequiresOTelStore(t *testing.T) {
 		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(Config{
-		RPID:    "localhost",
-		Origins: []string{"http://localhost"},
-		Data:    NewData(storeFromDir(t, loopDir), t.TempDir()),
-		Store:   store.New(storeDir),
+	s, err := New(Config{
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(storeFromDir(t, loopDir), t.TempDir()),
+		Store:     store.New(storeDir),
+		OTelStore: nil,
 	})
-	if err == nil {
-		t.Fatal("want error when OTelStore is nil, got nil")
+	if err != nil {
+		t.Fatalf("want nil OTelStore to be accepted, got error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "otel-store") {
-		t.Errorf("error should mention otel-store, got %q", err.Error())
+
+	req := httptest.NewRequest("GET", "/ci/", nil)
+	rec := httptest.NewRecorder()
+	s.handleCIIndex(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("handleCIIndex with nil OTelStore = %d, want 503", rec.Code)
+	}
+
+	req = httptest.NewRequest("GET", "/ci/abc123trace", nil)
+	rec = httptest.NewRecorder()
+	s.handleCITrace(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("handleCITrace with nil OTelStore = %d, want 503", rec.Code)
 	}
 }
 
