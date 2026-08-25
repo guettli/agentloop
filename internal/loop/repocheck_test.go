@@ -51,6 +51,18 @@ func reportList(f *fakeTracker) []forges.Issue {
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// latestReportNumber returns the highest issue number among the given report
+// issues, or 0 when there is none — the report ordering the chain asserts on.
+func latestReportNumber(issues []forges.Issue) int {
+	highest := 0
+	for _, iss := range issues {
+		if iss.Number > highest {
+			highest = iss.Number
+		}
+	}
+	return highest
+}
+
 func TestFileRepoCheckReport_First(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/repo-check-in-process") // the trigger issue

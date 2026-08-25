@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	forges "github.com/git-pkgs/forge"
-
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/meta"
@@ -273,17 +271,4 @@ func repoCheckTitle(runID string) string {
 		return fmt.Sprintf("%s — %s UTC", repoCheckTitlePrefix, t.Format("2006-01-02 15:04:05"))
 	}
 	return fmt.Sprintf("%s — %s", repoCheckTitlePrefix, strings.TrimPrefix(runID, "run-"))
-}
-
-// latestReportNumber returns the highest issue number among the given report
-// issues, or 0 when there is none. Kept for tests that assert on report
-// ordering; production paths go through previousReportNumber.
-func latestReportNumber(issues []forges.Issue) int {
-	highest := 0
-	for _, iss := range issues {
-		if iss.Number > highest {
-			highest = iss.Number
-		}
-	}
-	return highest
 }
