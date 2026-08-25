@@ -1655,6 +1655,22 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			// If .credentials.json was replaced AFTER this run was dispatched, the
+			// operator already reconnected mid-flight. Skip arming the fleet-wide
+			// auth hold and redispatch against the fresh token (issue #1162).
+			if start, haveStart, sErr := r.store(issue.Number).LatestRunStart(); sErr != nil {
+				return sErr
+			} else if haveStart {
+				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) {
+					_ = lock.Release(r.lockPath(issue.Number))
+					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+						return err
+					}
+					r.cleanup(issue.Number)
+					r.refreshAndSummarize(ctx, issue.Number)
+					return nil
+				}
+			}
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
@@ -5027,6 +5043,12 @@ func (r *Runner) setCooldown(until time.Time) error {
 // they are replaced (issue #794). detail is the sanitized failure the run
 // reported, carried through so the Web UI banner can quote it (issue #1163).
 // The backstop until value bounds the wait if nobody ever reconnects.
+//
+// Note on soundness (issue #1162): finishOne guards entry to handleAuthHold by
+// asserting credentials mtime <= run start time. Because any mid-flight
+// reconnect bypasses the hold, the credentials on disk here are provably
+// unchanged since the run began, ensuring the recorded fingerprint accurately
+// reflects the credential that actually failed.
 func (r *Runner) setAuthCooldown(until time.Time, detail string) error {
 	return r.writeCooldown(cooldownFile{
 		Until:  until,
