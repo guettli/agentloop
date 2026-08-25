@@ -75,14 +75,14 @@ func TestNilOTelStoreReturns503(t *testing.T) {
 		t.Fatalf("want nil OTelStore to be accepted, got error: %v", err)
 	}
 
-	req := httptest.NewRequest("GET", "/ci/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/ci/", nil)
 	rec := httptest.NewRecorder()
 	s.handleCIIndex(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("handleCIIndex with nil OTelStore = %d, want 503", rec.Code)
 	}
 
-	req = httptest.NewRequest("GET", "/ci/abc123trace", nil)
+	req = httptest.NewRequest(http.MethodGet, "/ci/abc123trace", nil)
 	rec = httptest.NewRecorder()
 	s.handleCITrace(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
