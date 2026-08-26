@@ -35,6 +35,13 @@ const UnschedulableGrace = 2 * time.Minute
 // so build time is not charged against the agent's own timeout budget.
 const devcontainerBuildMarginSecs = 600
 
+// workerTerminationGraceSecs is the terminationGracePeriodSeconds set on PV-free
+// worker Pods so Kubernetes does not SIGKILL them mid-snapshot at the deadline.
+// It must exceed the worker's wind-down window (config.DefaultWindDown, 90s) so
+// the environment snapshot (session + working-tree delta) completes, which in
+// turn exceeds acpx's own shutdownGrace (25s). See issue #1200.
+const workerTerminationGraceSecs int64 = 120
+
 // kindLabel identifies which agentloop lane a worker Job belongs to
 // (agent.KindIssue for the label state machine, agent.KindAnswer for the
 // mention-answer lane). Both lanes share loop and issue labels, so Adopt
@@ -253,6 +260,16 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// not the routine outcome — agentloop's own Timeout watchdog should
 	// catch the issue first.
 	timeoutSecs += 60
+	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
+	// environment before the wall (issue #1200). Give it room on both sides:
+	// set terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack
+	// (the default 30s is eaten by acpx's own 25s shutdownGrace), and make
+	// activeDeadlineSeconds additive with that grace so the hard wall lands
+	// strictly after the wind-down + grace, never during them.
+	if d.GRPC != nil {
+		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
+		timeoutSecs += workerTerminationGraceSecs
+	}
 	// Devcontainer mode builds the image inside the Pod before the agent even
 	// starts; that build time would otherwise eat into the agent's run budget,
 	// so give the Job a larger margin to cover the first-run build.
