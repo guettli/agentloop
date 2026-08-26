@@ -55,6 +55,7 @@ func newServeCmd() *cobra.Command {
 		addr         string
 		rpID, rpName string
 		origins      string
+		debugAddr    string
 	)
 	cmd := &cobra.Command{
 		Use:           "serve",
@@ -63,6 +64,9 @@ func newServeCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
+				return fmt.Errorf("serve: %w", err)
+			}
 			dbPath, err := resolveConfigDBPath(configDB)
 			if err != nil {
 				return err
@@ -174,6 +178,7 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
+	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }
 
