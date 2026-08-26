@@ -413,6 +413,16 @@ type StartSpec struct {
 	// default. Zero falls back to Config.Timeout.
 	TimeoutSecs int
 
+	// TimedOut, when non-nil and returning true after acpx exits, means the run
+	// was cut short by the worker's wind-down deadline rather than finishing on
+	// its own. Run then appends a synthetic timeout terminal record to the
+	// output stream so the leader classifies the run as a resumable timeout
+	// (issue #1200) — the same acpx session (and the snapshotted working tree)
+	// resume on the next run — instead of a crash. It is independent of the
+	// Kubernetes Job's DeadlineExceeded signal, which a self-wound-down worker
+	// never trips because it exits before the hard wall.
+	TimedOut func() bool
+
 	// Kind names the lane this run belongs to: KindIssue for the label state
 	// machine (agent.lock) or KindAnswer for the mention-answer lane
 	// (answer.lock). The Kubernetes dispatcher stamps this on the worker Job
@@ -600,6 +610,17 @@ func Run(ctx context.Context, spec StartSpec) error {
 			}
 			setGracefulCancel(cmd)
 			runErr := cmd.Run()
+
+			// If the worker wound down at its own timeout deadline, mark the
+			// stream with a synthetic timeout terminal record before flushing so
+			// the leader classifies it as a resumable timeout rather than a crash
+			// (issue #1200). Written to the still-open output writer so it rides
+			// the same transport acpx's own output did.
+			if runSpec.TimedOut != nil && runSpec.TimedOut() {
+				if werr := writeTimeoutTerminalRecord(out); werr != nil {
+					slog.WarnContext(ctx, "writing wind-down timeout record failed", "component", "agent", "err", werr)
+				}
+			}
 
 			// Flush output.json before reading it back so the diagnostics (and
 			// res, used by the caller) see the parsed acpx result — in grpc mode
@@ -1127,6 +1148,40 @@ func writeResultErrorLine(w io.Writer, session string, res Result) error {
 	line.WriteString(" · ")
 	line.WriteString(res.ErrorMessage)
 	_, err := fmt.Fprintf(w, "\n%s\n%s\n", resultErrorLineHeader, line.String())
+	return err
+}
+
+// TimeoutErrorKind is the error.data.errorKind a wound-down worker stamps on
+// the output stream so the leader (ParseResult → Result.ErrorKind) routes the
+// run through the timeout-resume budget rather than the crash path (issue #1200).
+const TimeoutErrorKind = "timeout"
+
+// timeoutTerminalMessage is the human-readable message on the synthetic timeout
+// record; it surfaces in the leader's escalation/resume comment.
+const timeoutTerminalMessage = "agentloop: run wound down at the timeout deadline before finishing; resuming the session"
+
+// writeTimeoutTerminalRecord appends a JSON-RPC error line carrying
+// errorKind:"timeout" to the output stream. ParseResult reads it as a non-success
+// terminus with ErrorKind==TimeoutErrorKind, which the leader recognises as a
+// self-initiated wind-down (issue #1200). The stream is JSON-per-line, so this
+// is one newline-terminated object appended after acpx's own output.
+func writeTimeoutTerminalRecord(w io.Writer) error {
+	rec := struct {
+		JSONRPC string `json:"jsonrpc"`
+		Error   struct {
+			Message string `json:"message"`
+			Data    struct {
+				ErrorKind string `json:"errorKind"`
+			} `json:"data"`
+		} `json:"error"`
+	}{JSONRPC: "2.0"}
+	rec.Error.Message = timeoutTerminalMessage
+	rec.Error.Data.ErrorKind = TimeoutErrorKind
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", b)
 	return err
 }
 

@@ -1,0 +1,369 @@
+// Package envsnap packs and unpacks a worker's *environment* — the acpx session
+// store ($HOME/.acpx/sessions) together with a replayable snapshot of the
+// agent's working-tree delta — as a single tar.gz stream (issue #1200).
+//
+// A PV-free (grpc-backend) worker carries no shared volume: its clone is created
+// fresh each run and $HOME is a per-Pod emptyDir. So when a worker is killed at
+// its deadline, both the code the agent wrote and its loaded acpx conversation
+// are lost unless they were explicitly pushed to the RunStore. The sessionsnap
+// package already round-trips the session tree; envsnap extends that to the
+// working tree so a resumed run continues from where the killed one stopped
+// instead of restarting from zero.
+//
+// # Code capture
+//
+// Rather than a bundle-plus-stash pair, the code delta is captured as one
+// 3-way-applicable binary patch: the diff from the branch's forge base
+// (@{upstream}) to a throwaway commit whose tree is the current index after
+// `git add -A`. This single mechanism covers committed-but-unpushed history,
+// staged and unstaged edits, new files and deletions alike — whatever the agent
+// changed relative to the base it was handed. Intermediate local-commit
+// granularity is intentionally collapsed: what a resumed run needs is the final
+// tree plus the conversation, and the agent commits properly once it finishes.
+//
+// On restore the patch is applied to the fresh clone with `git apply --3way`,
+// so base-branch commits that landed while the run was in flight merge cleanly;
+// a genuine conflict surfaces as ConflictError for the caller to escalate rather
+// than resuming on a broken tree.
+package envsnap
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/guettli/agentloop/internal/sessionsnap"
+)
+
+// ManifestFile is the first entry in the archive; it records what the snapshot
+// carries so Unpack can route the rest without guessing.
+const ManifestFile = "manifest.json"
+
+// sessionsTarName and codePatchName are the in-archive locations of the acpx
+// session tree (itself a sessionsnap tar.gz, reusing that vetted codec) and the
+// code delta patch.
+const (
+	sessionsTarName = "sessions.tar.gz"
+	codePatchName   = "code/delta.patch"
+)
+
+// DefaultMaxCodeBytes caps the code delta patch so a stray build directory the
+// agent forgot to gitignore cannot blow up the gRPC transfer. On exceed the
+// session tree is still captured and the code blob is dropped (Result.CodeSkipped
+// records it) — losing the code is bad, losing the conversation too is worse.
+const DefaultMaxCodeBytes = 64 << 20 // 64 MiB
+
+// Manifest is the archive's self-description.
+type Manifest struct {
+	// Version is the envsnap format version, for forward compatibility.
+	Version int `json:"version"`
+	// HasCode is true when the archive carries a code delta patch.
+	HasCode bool `json:"hasCode"`
+	// CodeSkipped is true when a code delta existed but exceeded the size cap
+	// and was dropped; CodeSkipReason explains why.
+	CodeSkipped    bool   `json:"codeSkipped,omitempty"`
+	CodeSkipReason string `json:"codeSkipReason,omitempty"`
+	// Base is the forge base commit (@{upstream}) the delta is relative to,
+	// recorded for diagnostics.
+	Base string `json:"base,omitempty"`
+}
+
+const manifestVersion = 1
+
+// PackOptions configures Pack.
+type PackOptions struct {
+	// SessionsDir is the acpx session store ($HOME/.acpx/sessions). A missing
+	// dir packs to an empty session tree (a first run has no session yet).
+	SessionsDir string
+	// CloneDir is the agent's git clone. When empty the code delta is skipped
+	// and only the session tree is packed.
+	CloneDir string
+	// MaxCodeBytes caps the code delta patch; 0 uses DefaultMaxCodeBytes.
+	MaxCodeBytes int64
+}
+
+// PackResult reports what Pack captured, for the caller to log (no silent
+// truncation — a dropped code blob is always surfaced).
+type PackResult struct {
+	// HasCode is true when a code delta patch was written.
+	HasCode bool
+	// CodeBytes is the size of the code delta patch (0 when none/skipped).
+	CodeBytes int64
+	// CodeSkipped is true when a code delta existed but was dropped for size.
+	CodeSkipped bool
+	// CodeSkipReason explains a skip.
+	CodeSkipReason string
+	// Base is the forge base the delta was taken against.
+	Base string
+}
+
+// ConflictError is returned by Unpack when the code patch does not apply cleanly
+// onto the fresh clone — typically a merge conflict against base-branch commits
+// that landed while the run was in flight. The caller escalates instead of
+// resuming on a broken tree.
+type ConflictError struct {
+	Detail string
+}
+
+func (e *ConflictError) Error() string {
+	return "envsnap: code snapshot did not replay cleanly onto the fresh clone: " + e.Detail
+}
+
+// Pack writes a combined environment snapshot (session tree + code delta) as a
+// gzip-compressed tar to w. The manifest is written first so Unpack can read it
+// from the stream head. The whole session tree is streamed, never buffered; only
+// the (size-capped) code patch is held in memory.
+func Pack(ctx context.Context, w io.Writer, opt PackOptions) (PackResult, error) {
+	maxCode := opt.MaxCodeBytes
+	if maxCode <= 0 {
+		maxCode = DefaultMaxCodeBytes
+	}
+
+	var res PackResult
+	man := Manifest{Version: manifestVersion}
+
+	// Build the code delta first so the manifest can declare it up front.
+	var patch []byte
+	if opt.CloneDir != "" {
+		p, base, err := captureCodeDelta(ctx, opt.CloneDir)
+		if err != nil {
+			return res, fmt.Errorf("envsnap: capture code delta: %w", err)
+		}
+		man.Base = base
+		res.Base = base
+		switch {
+		case len(p) == 0:
+			// No delta — a clean tree (or a run that committed and pushed).
+		case int64(len(p)) > maxCode:
+			man.CodeSkipped = true
+			man.CodeSkipReason = fmt.Sprintf("code delta %d bytes exceeds cap %d", len(p), maxCode)
+			res.CodeSkipped = true
+			res.CodeSkipReason = man.CodeSkipReason
+		default:
+			patch = p
+			man.HasCode = true
+			res.HasCode = true
+			res.CodeBytes = int64(len(p))
+		}
+	}
+
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+
+	manBytes, err := json.Marshal(man)
+	if err != nil {
+		return res, fmt.Errorf("envsnap: marshal manifest: %w", err)
+	}
+	if err := writeTarFile(tw, ManifestFile, manBytes); err != nil {
+		return res, err
+	}
+	if man.HasCode {
+		if err := writeTarFile(tw, codePatchName, patch); err != nil {
+			return res, err
+		}
+	}
+	if opt.SessionsDir != "" {
+		// Reuse the sessionsnap codec for the session tree, nested as one entry.
+		// A session store is conversation JSON, small enough to buffer — the same
+		// in-memory tar.gz pattern the credential path already uses.
+		var sessBuf bytes.Buffer
+		if err := sessionsnap.Pack(opt.SessionsDir, &sessBuf); err != nil {
+			return res, fmt.Errorf("envsnap: pack sessions: %w", err)
+		}
+		if err := writeTarFile(tw, sessionsTarName, sessBuf.Bytes()); err != nil {
+			return res, err
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		return res, fmt.Errorf("envsnap: close tar: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return res, fmt.Errorf("envsnap: close gzip: %w", err)
+	}
+	return res, nil
+}
+
+// UnpackOptions configures Unpack.
+type UnpackOptions struct {
+	// SessionsDir is where the acpx session tree is restored.
+	SessionsDir string
+	// CloneDir is the fresh clone the code delta is replayed onto. When empty
+	// the code delta (if any) is ignored.
+	CloneDir string
+}
+
+// Unpack restores an envsnap stream: the session tree into SessionsDir and, when
+// present, the code delta onto CloneDir via `git apply --3way`. A replay
+// conflict is returned as *ConflictError.
+func Unpack(ctx context.Context, r io.Reader, opt UnpackOptions) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("envsnap: open gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+
+	var patch []byte
+	var haveManifest bool
+	var man Manifest
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("envsnap: read tar: %w", err)
+		}
+		name := filepath.ToSlash(filepath.Clean(hdr.Name))
+		switch name {
+		case ManifestFile:
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				return fmt.Errorf("envsnap: read manifest: %w", err)
+			}
+			if err := json.Unmarshal(b, &man); err != nil {
+				return fmt.Errorf("envsnap: parse manifest: %w", err)
+			}
+			haveManifest = true
+		case codePatchName:
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				return fmt.Errorf("envsnap: read code patch: %w", err)
+			}
+			patch = b
+		case sessionsTarName:
+			if opt.SessionsDir == "" {
+				continue
+			}
+			if err := sessionsnap.Unpack(tr, opt.SessionsDir); err != nil {
+				return fmt.Errorf("envsnap: unpack sessions: %w", err)
+			}
+		default:
+			// Unknown entry from a newer format: ignore for forward compat.
+		}
+	}
+	if !haveManifest {
+		return fmt.Errorf("envsnap: archive has no %s", ManifestFile)
+	}
+
+	if len(patch) > 0 && opt.CloneDir != "" {
+		if err := applyCodeDelta(ctx, opt.CloneDir, patch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// captureCodeDelta stages the whole worktree (`git add -A`) and returns a binary
+// patch of the agent's changes relative to the branch's forge base, plus the
+// base commit. An empty patch (nil) means the tree matches the base. The index
+// mutation is deliberate and harmless: the worker Pod is about to be discarded.
+func captureCodeDelta(ctx context.Context, dir string) (patch []byte, base string, err error) {
+	base, err = gitOut(ctx, dir, "rev-parse", "@{upstream}")
+	if err != nil {
+		// No upstream configured (unexpected for a fresh clone): fall back to
+		// HEAD so the delta at least captures uncommitted work.
+		base, err = gitOut(ctx, dir, "rev-parse", "HEAD")
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve base commit: %w", err)
+		}
+	}
+	if _, err := gitOut(ctx, dir, "add", "-A"); err != nil {
+		return nil, "", fmt.Errorf("git add -A: %w", err)
+	}
+	tree, err := gitOut(ctx, dir, "write-tree")
+	if err != nil {
+		return nil, "", fmt.Errorf("git write-tree: %w", err)
+	}
+	// A throwaway commit whose parent is the base makes `git diff base..wip`
+	// the agent's full delta whether it committed locally or not.
+	wip, err := gitOut(ctx, dir, "commit-tree", tree, "-p", base, "-m", "agentloop wip snapshot")
+	if err != nil {
+		return nil, "", fmt.Errorf("git commit-tree: %w", err)
+	}
+	out, err := gitOutRaw(ctx, dir, "diff", "--binary", base, wip)
+	if err != nil {
+		return nil, "", fmt.Errorf("git diff: %w", err)
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, base, nil
+	}
+	return out, base, nil
+}
+
+// applyCodeDelta replays the captured patch onto the fresh clone. `git apply
+// --3way` applies cleanly when the base is unchanged and does a 3-way merge when
+// base-branch commits landed meanwhile; a real conflict is reported as
+// *ConflictError. --index leaves the result staged, matching the `git add -A`
+// state the agent was in.
+func applyCodeDelta(ctx context.Context, dir string, patch []byte) error {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "apply", "--3way", "--index", "--binary", "--whitespace=nowarn")
+	cmd.Stdin = bytes.NewReader(patch)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return &ConflictError{Detail: strings.TrimSpace(stderr.String())}
+	}
+	return nil
+}
+
+// --- tar helpers ---
+
+func writeTarFile(tw *tar.Writer, name string, data []byte) error {
+	if err := tw.WriteHeader(&tar.Header{
+		Typeflag: tar.TypeReg,
+		Name:     name,
+		Mode:     0o600,
+		Size:     int64(len(data)),
+	}); err != nil {
+		return fmt.Errorf("envsnap: write tar header %s: %w", name, err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		return fmt.Errorf("envsnap: write tar body %s: %w", name, err)
+	}
+	return nil
+}
+
+// --- git helpers ---
+
+// gitEnv gives commit-tree a deterministic identity so it never falls back to a
+// missing user.name/user.email config on a bare worker.
+func gitEnv() []string {
+	return append(os.Environ(),
+		"GIT_AUTHOR_NAME=agentloop",
+		"GIT_AUTHOR_EMAIL=agentloop@localhost",
+		"GIT_COMMITTER_NAME=agentloop",
+		"GIT_COMMITTER_EMAIL=agentloop@localhost",
+	)
+}
+
+func gitOutRaw(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitOutRaw(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}

@@ -54,6 +54,15 @@ const DefaultConcurrency = 1
 // the watchdog (see internal/loop).
 const DefaultTimeout = 30 * time.Minute
 
+// DefaultWindDown is how long before the run deadline the worker begins a
+// graceful wind-down: it cancels the acpx session and snapshots the environment
+// (session + working-tree delta) to the RunStore so a killed run resumes instead
+// of restarting (issue #1200). It must comfortably exceed acpx's own SIGTERM
+// grace (shutdownGrace, 25s) plus the snapshot pack+upload, and the worker Pod's
+// terminationGracePeriodSeconds must exceed it in turn so Kubernetes does not
+// SIGKILL mid-upload.
+const DefaultWindDown = 90 * time.Second
+
 // DefaultMaxRestarts caps how many times the loop runner may relaunch a
 // crashed acpx process against the same session before giving up and routing
 // the issue to NeedSupervisor. Zero disables restart entirely.
