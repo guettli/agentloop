@@ -608,7 +608,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 	// it nil and the feature stays inert.
 	if jd, ok := dispatcher.(*k8s.JobDispatcher); ok {
 		r.DispatchRepoJob = func(ctx context.Context, name string, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error) {
-			return jd.DispatchRepoJob(ctx, name, labels, k8s.PodSpec(podSpec), backoffLimit, deadlineSecs)
+			return jd.DispatchRepoJob(ctx, name, labels, podSpec, backoffLimit, deadlineSecs)
 		}
 	}
 	if hints != nil {
