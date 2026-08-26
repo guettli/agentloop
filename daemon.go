@@ -46,6 +46,7 @@ func newDaemonCmd() *cobra.Command {
 		webhookBaseURL string
 		storageBackend string
 		runstoreAddr   string
+		debugAddr      string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -55,6 +56,9 @@ func newDaemonCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logStartupBuildInfo()
+			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
 			if err := k8s.RequireInCluster(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
@@ -450,6 +454,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker↔leader data path: "fs" (shared volume, default) or "grpc" (host the RunStore server workers dial; issue #1089)`)
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on when --storage-backend=grpc")
+	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }
 
