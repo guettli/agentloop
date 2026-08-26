@@ -35,6 +35,7 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/ratelimits"
+	"github.com/guettli/agentloop/internal/repotrigger"
 	"github.com/guettli/agentloop/internal/tracing"
 	"github.com/guettli/agentloop/internal/tracker"
 
@@ -156,6 +157,18 @@ type Runner struct {
 	// tests inject a stub that returns true so synthetic SHA fixtures keep
 	// passing without staging a full git commit just to satisfy the verify.
 	HasCommit func(ctx context.Context, dir, sha string) (bool, error)
+
+	// repoTriggerScan lists (path, blobSHA) at the clone-cache head plus the
+	// head SHA, for the repo-triggered-jobs scan (issue #1209). nil means the
+	// real clone-backed implementation (defaultRepoTriggerScan); tests inject
+	// canned trees so the tick stays hermetic.
+	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
+
+	// dispatchRepoJob creates a policy-clamped, TTL-less Job for a
+	// repo-triggered job config. The scheduler wires it to the k8s
+	// JobDispatcher's DispatchRepoJob; nil disables the feature (the local
+	// dispatcher cannot run cluster Jobs). Tests capture the requests.
+	DispatchRepoJob func(ctx context.Context, name string, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error)
 
 	// Dispatcher launches the per-issue agent and reports whether previously
 	// launched instances are still alive. It is a hard requirement: agentloop
@@ -569,6 +582,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// keeps the start-of-tick concurrency snapshot accurate.
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
+	}
+	// Repo-triggered jobs: scan the checkout for .agentloop/jobs/*.yaml and,
+	// for any pinned-and-changed config, dispatch a clamped Job and file its
+	// job-request issue (issue #1209). Runs after CI-failure filing for the
+	// same start-of-tick concurrency-snapshot reason. A no-op unless the loop
+	// opted in (Config.RepoTriggeredJobs).
+	if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo-triggered jobs: %w", err))
 	}
 	// Close orphan code PRs whose owning issue is closed or has been
 	// deleted (issue #311). Runs after the prompts so a code PR opened in

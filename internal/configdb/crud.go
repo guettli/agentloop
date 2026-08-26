@@ -80,8 +80,9 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			idle_alert_window_sec, stuck_alert_window_sec,
 			webhook_secret, worker_image, devcontainer,
 			acpx_config,
-			chat_enabled, chat_question_route, chat_retention_sec
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			chat_enabled, chat_question_route, chat_retention_sec,
+			repo_triggered_jobs
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
@@ -89,6 +90,7 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 		cfg.WebhookSecret, cfg.WorkerImage, boolToInt(cfg.Devcontainer),
 		r.AcpxConfigYAML,
 		boolToInt(cfg.Chat.Enabled), cfg.Chat.QuestionRoute, durationToSec(cfg.Chat.Retention),
+		boolToInt(cfg.RepoTriggeredJobs),
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -123,6 +125,25 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			r.Name, u, i,
 		); err != nil {
 			return fmt.Errorf("configdb: insert supervisorNotifyURL[%d] for %q: %w", i, r.Name, err)
+		}
+	}
+
+	// repo_job_fingerprint: the operator's pin list for repo-triggered jobs
+	// (issue #1209). Sorted by job name so a round-trip Upsert -> LoadOne is
+	// stable regardless of Go map iteration order.
+	{
+		names := make([]string, 0, len(cfg.ApprovedJobHashes))
+		for name := range cfg.ApprovedJobHashes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO repo_job_fingerprint (repo_name, job_name, content_hash) VALUES (?,?,?)`,
+				r.Name, name, cfg.ApprovedJobHashes[name],
+			); err != nil {
+				return fmt.Errorf("configdb: insert jobFingerprint %q for %q: %w", name, r.Name, err)
+			}
 		}
 	}
 
@@ -311,6 +332,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		chatEnabled                             int
 		chatQuestionRoute                       string
 		chatRetentionSec                        int64
+		repoTriggeredJobs                       int
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
@@ -318,7 +340,8 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		       idle_alert_window_sec, stuck_alert_window_sec,
 		       webhook_secret, worker_image, devcontainer,
 		       acpx_config,
-		       chat_enabled, chat_question_route, chat_retention_sec
+		       chat_enabled, chat_question_route, chat_retention_sec,
+		       repo_triggered_jobs
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -329,6 +352,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&webhookSecret, &workerImage, &devcontainer,
 		&acpxConfig,
 		&chatEnabled, &chatQuestionRoute, &chatRetentionSec,
+		&repoTriggeredJobs,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -356,6 +380,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 				QuestionRoute: chatQuestionRoute,
 				Retention:     secToDuration(chatRetentionSec),
 			},
+			RepoTriggeredJobs: repoTriggeredJobs != 0,
 		},
 		Builtin:        map[string]bool{},
 		AcpxConfigYAML: acpxConfig,
@@ -377,7 +402,10 @@ func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error
 	if err := s.loadExclusionLabels(ctx, repo); err != nil {
 		return err
 	}
-	return s.loadSupervisorURLs(ctx, repo)
+	if err := s.loadSupervisorURLs(ctx, repo); err != nil {
+		return err
+	}
+	return s.loadJobFingerprints(ctx, repo)
 }
 
 func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
@@ -438,6 +466,36 @@ func (s *Store) loadSupervisorURLs(ctx context.Context, repo *config.Repo) error
 		return fmt.Errorf("configdb: scan supervisor URLs for %q: %w", repo.Name, err)
 	}
 	repo.Config.SupervisorNotifyURLs = strs
+	return nil
+}
+
+// loadJobFingerprints rehydrates Config.ApprovedJobHashes (issue #1209). It
+// leaves the map nil when the loop has no pins, so a loop that never used the
+// feature round-trips identically (nil in, nil out).
+func (s *Store) loadJobFingerprints(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT job_name, content_hash FROM repo_job_fingerprint WHERE repo_name = ? ORDER BY job_name`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load job fingerprints for %q: %w", repo.Name, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var m map[string]string
+	for rows.Next() {
+		var name, hash string
+		if err := rows.Scan(&name, &hash); err != nil {
+			return fmt.Errorf("configdb: scan job fingerprint for %q: %w", repo.Name, err)
+		}
+		if m == nil {
+			m = map[string]string{}
+		}
+		m[name] = hash
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("configdb: iterate job fingerprints for %q: %w", repo.Name, err)
+	}
+	repo.Config.ApprovedJobHashes = m
 	return nil
 }
 
