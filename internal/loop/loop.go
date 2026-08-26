@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -1494,7 +1495,12 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
-		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+		note += assistantMessagesNote(runDir)
+		// A watchdog kill is a runtime-budget timeout, not a generic crash:
+		// record errorKind:"timeout" so retro tooling buckets it with the
+		// handleTimeout paths instead of the catch-all "other" (issues #974,
+		// #1197).
+		writeRunStats(runDir, agent.Result{}, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1725,7 +1731,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return r.retryOrFail(ctx, p, issue, failNote(res)+stderrTail(runDir))
 		}
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir))
+		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir)+assistantMessagesNote(runDir))
 	}
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
@@ -2360,6 +2366,7 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	note := r.retryDeclinedNote(issue.Number, p, base)
 	if runDir, ok, _ := r.store(issue.Number).LatestRunDir(); ok {
 		note += runningCommandNote(runDir)
+		note += assistantMessagesNote(runDir)
 	}
 	// fail() appends the "View detailed output in AgentLoop UI" deep-link
 	// itself — the per-run Web UI page is where the newly-captured worker
@@ -2508,6 +2515,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
 		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
+		note += assistantMessagesNote(runDir)
 		// fail() appends the per-run Web UI deep-link itself (issue #703).
 		return r.fail(ctx, issue, note)
 	}
@@ -4108,6 +4116,83 @@ func runningCommandNote(runDir string) string {
 	default: // EndGeneratingMsg
 		return "\n\nNo command was running when the run was stopped (the agent was generating a response)."
 	}
+}
+
+// assistantTailMaxMessages bounds how many trailing assistant messages
+// assistantMessagesNote lifts into a failure comment. Three is enough to show
+// the agent's last narration (e.g. "running the test sweep" → "everything
+// green" → "let me verify the opt-in") without flooding the comment — the
+// exact shape the run that motivated this left on the PVC (issue #1197).
+const assistantTailMaxMessages = 3
+
+// assistantTailMaxCharsPerMessage caps each surfaced message so one very long
+// assistant turn cannot push the comment past the tracker's per-comment length
+// limit. The head carries the point of a narration message ("Everything green.
+// Let me run …"), so truncation keeps the start and marks the cut.
+const assistantTailMaxCharsPerMessage = 1200
+
+// assistantMessagesNote reads the trailing assistant messages from runDir's
+// output.json and renders them as a collapsible block suitable for appending
+// to a failure/timeout escalation, so a supervisor can see what the agent was
+// doing when the run was killed without grepping output.json on the PVC. A run
+// killed at the Job deadline stops mid-work and writes no final summary, so
+// these last narration messages are the only record of how far it got — and
+// they are already on disk, merely never surfaced (issue #1197).
+//
+// Returns "" when the transcript carries no assistant message (empty stream,
+// or the agent never narrated) so callers can append it unconditionally. Like
+// runningCommandNote it carries per-run content, so it must be appended to the
+// escalation note only — never folded into the crash signature that same-run
+// streak detection keys on (see retryOrFail, issue #652).
+func assistantMessagesNote(runDir string) string {
+	if runDir == "" {
+		return ""
+	}
+	msgs := agent.LastAssistantMessages(runDir, assistantTailMaxMessages)
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n<details><summary>last agent messages before the run was stopped</summary>\n\n")
+	for i, m := range msgs {
+		if i > 0 {
+			// A blank line between blockquotes renders them as separate quotes.
+			b.WriteString("\n")
+		}
+		b.WriteString(quoteMarkdown(truncateAssistantMessage(m)))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n</details>")
+	return b.String()
+}
+
+// truncateAssistantMessage caps a single assistant message so a long turn does
+// not blow the comment length limit. It keeps the head (where a narration
+// message states its point) and appends a marker so the supervisor knows there
+// was more.
+func truncateAssistantMessage(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= assistantTailMaxCharsPerMessage {
+		return s
+	}
+	cut := s[:assistantTailMaxCharsPerMessage]
+	// Back off to the last valid UTF-8 boundary so truncation never splits a
+	// multi-byte rune into a replacement character.
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return strings.TrimRight(cut, " \t\r\n") + " … (truncated)"
+}
+
+// quoteMarkdown prefixes every line of s with "> " so it renders as a Markdown
+// blockquote — matching how the run that motivated this quoted the recovered
+// messages in the issue (issue #1197).
+func quoteMarkdown(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = "> " + ln
+	}
+	return strings.Join(lines, "\n")
 }
 
 // startFailureTail reads runDir/start-failure.json and renders its Reason
