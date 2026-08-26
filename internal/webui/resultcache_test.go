@@ -3,6 +3,7 @@ package webui
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -116,5 +117,54 @@ func TestResultCacheIsBounded(t *testing.T) {
 	d.results.mu.Unlock()
 	if n > maxResultCacheEntries {
 		t.Errorf("cache grew to %d entries, cap is %d", n, maxResultCacheEntries)
+	}
+}
+
+// TestResultCacheSurvivesFullWorkingSet is the regression test for the bug the
+// first version shipped with: a cap below the working set does not degrade the
+// cache, it disables it. The live deployment polls 993 issues per tick against
+// what was a 512-entry cap, so the map filled, evicted, refilled and evicted
+// again within one tick and essentially every lookup missed.
+//
+// Simulates a steady-state poller: build a working set, then sweep it
+// repeatedly and require nearly every read to be a hit.
+func TestResultCacheSurvivesFullWorkingSet(t *testing.T) {
+	const workingSet = 1000 // > the old 512 cap, ~the live issue count
+
+	base := t.TempDir()
+	d := &Data{}
+	runDirs := make([]string, 0, workingSet)
+	for i := range workingSet {
+		runDir := filepath.Join(base, strconv.Itoa(i))
+		if err := os.MkdirAll(runDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeOutput(t, runDir, "run-"+strconv.Itoa(i))
+		runDirs = append(runDirs, runDir)
+	}
+
+	// Tick 1 populates.
+	for _, rd := range runDirs {
+		if _, err := d.readResult(rd); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Tick 2: nothing on disk changed, so every read should be served warm.
+	// Count real hits by checking the cache directly -- a miss would re-parse.
+	hits := 0
+	for _, rd := range runDirs {
+		path := filepath.Join(rd, agent.OutputFile)
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.results.lookup(path, fi); ok {
+			hits++
+		}
+	}
+	if hits < workingSet*9/10 {
+		t.Errorf("cache served %d/%d of an unchanged working set; a cap below the "+
+			"working set disables the cache instead of degrading it", hits, workingSet)
 	}
 }
