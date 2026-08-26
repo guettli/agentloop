@@ -513,6 +513,79 @@ func TestJobDispatcherStartUsesSpecTimeoutSecs(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline proves a PV-free (grpc)
+// worker Job gets terminationGracePeriodSeconds so Kubernetes does not SIGKILL
+// mid-snapshot, and that activeDeadlineSeconds is made additive with that grace
+// so the hard wall lands strictly after the wind-down window (issue #1200).
+func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		PollInterval: time.Second,
+		liveCache:    newLiveCache(),
+		GRPC: &GRPCWorkerConfig{
+			RepoURL:          "https://forge/acme.git",
+			HeadBranch:       "main",
+			CredentialHelper: "!/bin/true",
+			Endpoint:         "runstore:9090",
+			Token:            "tok",
+		},
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42-code",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	grace, ok := lastJob.Spec.Template.Spec["terminationGracePeriodSeconds"]
+	if !ok {
+		t.Fatal("terminationGracePeriodSeconds was not set on a grpc worker Pod")
+	}
+	// The Job round-trips through JSON, so the numeric value decodes as float64.
+	graceF, ok := grace.(float64)
+	if !ok || int64(graceF) != workerTerminationGraceSecs {
+		t.Errorf("terminationGracePeriodSeconds = %v (%T), want %d", grace, grace, workerTerminationGraceSecs)
+	}
+	if lastJob.Spec.ActiveDeadlineSeconds == nil {
+		t.Fatal("ActiveDeadlineSeconds was not set")
+	}
+	// budget(1800) + 60 margin + grace(120), all additive.
+	if got, want := *lastJob.Spec.ActiveDeadlineSeconds, int64(1800)+60+workerTerminationGraceSecs; got != want {
+		t.Errorf("ActiveDeadlineSeconds = %d, want %d (budget+60+grace)", got, want)
+	}
+}
+
 func TestJobDispatcherLiveCachesAndExpires(t *testing.T) {
 	var getCount int
 	mux := http.NewServeMux()

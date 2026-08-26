@@ -886,3 +886,30 @@ func TestParseResultNoModel(t *testing.T) {
 		t.Errorf("Model = %q, want empty (no model id in stream)", r.Model)
 	}
 }
+
+// TestWindDownTimeoutRecord proves a worker that appends the synthetic wind-down
+// record to a partial stream yields a non-success terminus classified as a
+// timeout (not a crash), which the leader routes to the timeout-resume budget
+// (issue #1200).
+func TestWindDownTimeoutRecord(t *testing.T) {
+	var buf strings.Builder
+	// A partial run: the agent did work but never reached a terminal result.
+	buf.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"halfway"}}}}` + "\n")
+	if err := writeTimeoutTerminalRecord(&buf); err != nil {
+		t.Fatalf("writeTimeoutTerminalRecord: %v", err)
+	}
+
+	r := ParseResult([]byte(buf.String()))
+	if r.Success {
+		t.Error("Success should be false after a wind-down")
+	}
+	if r.ErrorKind != TimeoutErrorKind {
+		t.Errorf("ErrorKind = %q, want %q", r.ErrorKind, TimeoutErrorKind)
+	}
+	if r.Crashed {
+		t.Error("Crashed should be false: a wind-down is a clean timeout terminus, not a truncated stream")
+	}
+	if r.ErrorMessage == "" {
+		t.Error("ErrorMessage should carry the wind-down explanation")
+	}
+}

@@ -70,9 +70,17 @@ func TestFetchRunInputsMissingPrompt(t *testing.T) {
 // after a run and restores it before the next, through the RunStore contract.
 func TestSessionSnapshotRoundTrip(t *testing.T) {
 	var store runstore.FS
-	runDir := t.TempDir()
+	// The snapshot is keyed by session name, so a real run-dir shape is needed
+	// for sessionSnapshotKeyDir to derive the sibling key.
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "1.meta")
+	runDir := filepath.Join(meta, "run-20260101T000000Z")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keyDir := sessionSnapshotKeyDir(runDir, "agentloop-r-issue-1-code")
 
-	// A session tree as acpx would leave it, then save it.
+	// A session tree as acpx would leave it, then save it (session-only: no
+	// clone, so no code delta).
 	src := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(src, "conv"), 0o700); err != nil {
 		t.Fatal(err)
@@ -80,14 +88,14 @@ func TestSessionSnapshotRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "conv", "state.json"), []byte(`{"turns":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveSession(store, runDir, src); err != nil {
-		t.Fatalf("saveSession: %v", err)
+	if err := saveEnv(context.Background(), store, keyDir, src, ""); err != nil {
+		t.Fatalf("saveEnv: %v", err)
 	}
 
 	// A cold worker restores it into an empty sessions dir.
 	dest := filepath.Join(t.TempDir(), "sessions")
-	if err := restoreSession(store, runDir, dest); err != nil {
-		t.Fatalf("restoreSession: %v", err)
+	if err := restoreEnv(context.Background(), store, keyDir, dest, ""); err != nil {
+		t.Fatalf("restoreEnv: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dest, "conv", "state.json"))
 	if err != nil {
@@ -98,12 +106,62 @@ func TestSessionSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRestoreSessionNoSnapshot: the first run for a session has no snapshot and
+// TestRestoreEnvNoSnapshot: the first run for a session has no snapshot and
 // restore is a clean no-op, not an error.
-func TestRestoreSessionNoSnapshot(t *testing.T) {
+func TestRestoreEnvNoSnapshot(t *testing.T) {
 	var store runstore.FS
-	if err := restoreSession(store, t.TempDir(), filepath.Join(t.TempDir(), "sessions")); err != nil {
-		t.Fatalf("restoreSession with no snapshot: %v", err)
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "1.meta")
+	keyDir := sessionSnapshotKeyDir(filepath.Join(meta, "run-x"), "s")
+	if err := restoreEnv(context.Background(), store, keyDir, filepath.Join(t.TempDir(), "sessions"), ""); err != nil {
+		t.Fatalf("restoreEnv with no snapshot: %v", err)
+	}
+}
+
+// TestSnapshotKeyedBySessionAcrossRuns is the standing-bug (#1200 gap #3)
+// regression: a snapshot saved under one run's dir must be found by a *later*
+// run whose run-dir differs, because both key by the same acpx session name.
+// Keyed by the per-run dir (the old behaviour) this lookup missed every time,
+// so no grpc-mode resume ever reloaded state.
+func TestSnapshotKeyedBySessionAcrossRuns(t *testing.T) {
+	var store runstore.FS
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "7.meta")
+	session := "agentloop-r-issue-7-code"
+
+	killedRun := filepath.Join(meta, "run-20260101T100000Z")
+	resumedRun := filepath.Join(meta, "run-20260101T110000Z") // different run dir
+	for _, d := range []string{killedRun, resumedRun} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "conv.json"), []byte(`{"resume":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveEnv(context.Background(), store, sessionSnapshotKeyDir(killedRun, session), src, ""); err != nil {
+		t.Fatalf("saveEnv (killed run): %v", err)
+	}
+
+	dest := filepath.Join(t.TempDir(), "sessions")
+	if err := restoreEnv(context.Background(), store, sessionSnapshotKeyDir(resumedRun, session), dest, ""); err != nil {
+		t.Fatalf("restoreEnv (resumed run): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "conv.json")); err != nil {
+		t.Fatalf("resumed run did not find the killed run's snapshot: %v", err)
+	}
+}
+
+// TestSnapshotKeyChangesWithSession is the generation guard (#1200): a session
+// reset changes the session name (loop.sessionName's -gN suffix), so the key
+// changes and the resumed run does NOT replay the previous generation's tree.
+func TestSnapshotKeyChangesWithSession(t *testing.T) {
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "9.meta")
+	run := filepath.Join(meta, "run-20260101T120000Z")
+	gen0 := sessionSnapshotKeyDir(run, "agentloop-r-issue-9-code")
+	gen1 := sessionSnapshotKeyDir(run, "agentloop-r-issue-9-code-g1")
+	if gen0 == gen1 {
+		t.Fatalf("session generation must change the snapshot key: both %q", gen0)
 	}
 }
 

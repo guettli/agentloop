@@ -7373,3 +7373,55 @@ func TestRunNonCapacityInfraFailureStillUsesInfraBudget(t *testing.T) {
 		t.Errorf("capacityWaited = %d, want 0 for a non-capacity infra failure", r.stats.capacityWaited)
 	}
 }
+
+// stageWindDownOutput is the self-initiated wind-down signature (#1200): the
+// worker snapshotted its environment and exited on its own before the
+// Kubernetes deadline, stamping errorKind:"timeout" on the output stream. The
+// Job therefore never trips DeadlineExceeded, so the dispatcher classifier has
+// no timeout signal — finishOne must still route it to handleTimeout from the
+// output marker alone.
+func stageWindDownOutput(t *testing.T, r *Runner, n int) {
+	t.Helper()
+	stageTimeoutMissingOutput(t, r, n)
+	runDir, ok, err := r.store(n).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir: %v / ok=%v", err, ok)
+	}
+	body := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"nearly done"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","error":{"message":"agentloop: run wound down at the timeout deadline before finishing; resuming the session","data":{"errorKind":"timeout"}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunWindDownTimeoutResumesSession: a worker that wound down at its own
+// deadline (issue #1200) is routed through the timeout-resume budget even though
+// the dispatcher reports no DeadlineExceeded — the errorKind:"timeout" marker on
+// the output stream is enough. It bumps the timeouts counter, leaves the restart
+// counter untouched, and resumes the same session.
+func TestRunWindDownTimeoutResumesSession(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	// ok:false → the dispatcher has no timeout classification of its own; only
+	// the output marker routes this to handleTimeout.
+	r.Dispatcher = &timeoutTestDispatcher{ok: false}
+	stageWindDownOutput(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if v, ok, _ := r.store(1).Get(timeoutsKey); !ok || v != "1" {
+		t.Fatalf("timeouts counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should not be incremented for a wind-down timeout")
+	}
+	if r.stats.timedOut != 1 {
+		t.Errorf("timedOut = %d, want 1", r.stats.timedOut)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Errorf("a resumable wind-down should not escalate, labels = %v", got)
+	}
+}

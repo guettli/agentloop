@@ -1619,6 +1619,29 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
+	// Self-initiated wind-down signature (issue #1200): a PV-free worker that
+	// reached its own soft deadline stamps errorKind:"timeout" on the output
+	// stream, then exits cleanly after snapshotting the environment — so the
+	// Job never trips Kubernetes' DeadlineExceeded and Classify would not call
+	// it a timeout. Recognise the marker here and route it through the same
+	// MaxTimeouts resume budget; the snapshotted session and working tree are
+	// restored on the next run. classifyRunFailure still supplies the lock info
+	// (and any dispatcher-side detail); the reason/message fall back to the
+	// wind-down marker when the dispatcher has no timeout signal of its own.
+	if !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
+		sf, _, info, classifyErr := r.classifyRunFailure(ctx, issue)
+		if classifyErr != nil {
+			slog.ErrorContext(ctx, "classify wind-down run failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
+		}
+		sf.Timeout = true
+		if sf.Reason == "" {
+			sf.Reason = "wind-down"
+		}
+		if sf.Message == "" {
+			sf.Message = res.ErrorMessage
+		}
+		return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+	}
 	// Mid-flight Job timeout signature: the stream produced JSON (so the
 	// agent did substantive work) but no terminal result, and the dispatcher
 	// reports a Job DeadlineExceeded with the container observed
