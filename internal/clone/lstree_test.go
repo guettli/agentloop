@@ -1,0 +1,63 @@
+package clone
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestListTree(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo")
+	mustGit(t, "", "init", "-b", "main", dir)
+	for _, f := range []string{"dns/zone.txt", "dns/sub/a.txt", "src/main.go"} {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(f+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-m", "init")
+
+	entries, err := ListTree(ctx, dir, "HEAD")
+	if err != nil {
+		t.Fatalf("ListTree: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries: %+v", len(entries), entries)
+	}
+	byPath := map[string]TreeEntry{}
+	for _, e := range entries {
+		byPath[e.Path] = e
+		if e.BlobSHA == "" || len(e.BlobSHA) < 7 {
+			t.Errorf("entry %q has bad sha %q", e.Path, e.BlobSHA)
+		}
+	}
+	if _, ok := byPath["dns/sub/a.txt"]; !ok {
+		t.Errorf("nested file missing: %+v", byPath)
+	}
+
+	// Editing a file changes only its blob SHA.
+	if err := os.WriteFile(filepath.Join(dir, "dns/zone.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-m", "edit")
+	after, err := ListTree(ctx, dir, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newSHA string
+	for _, e := range after {
+		if e.Path == "dns/zone.txt" {
+			newSHA = e.BlobSHA
+		}
+	}
+	if newSHA == byPath["dns/zone.txt"].BlobSHA {
+		t.Error("edited file kept the same blob SHA")
+	}
+}

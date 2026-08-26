@@ -259,6 +259,14 @@ and the leader's next tick reads the result. The Job is built from the
 envFrom, volumes, imagePullSecrets, resource requests) is passed through
 verbatim.
 
+### Repo-triggered jobs
+
+Beyond per-issue agent workers, a loop can run a Job when watched files in the
+repo change — a repo-committed, operator-pinned, policy-clamped Job dispatched
+from a git change (issue #1209). It is off by default and gated by an operator
+pin plus a restricted ServiceAccount. See
+[`docs/repo-triggered-jobs.md`](docs/repo-triggered-jobs.md).
+
 ### The acpx queue directory is Pod-local
 
 The dispatcher adds one `emptyDir` named `acpx-home`, mounted at
