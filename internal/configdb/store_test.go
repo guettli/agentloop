@@ -108,6 +108,14 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.db.Exec(`ALTER TABLE prompt DROP COLUMN report_issue`); err != nil {
 		t.Fatalf("drop report_issue column: %v", err)
 	}
+	// v7's additions are likewise not idempotent; revert them so the
+	// re-migration re-adds them cleanly (issue #1209).
+	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_triggered_jobs`); err != nil {
+		t.Fatalf("drop repo_triggered_jobs column: %v", err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE repo_job_fingerprint`); err != nil {
+		t.Fatalf("drop repo_job_fingerprint table: %v", err)
+	}
 	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -709,6 +717,11 @@ func fullyPopulatedRepo() *config.Repo {
 				Enabled:       true,
 				QuestionRoute: "question",
 				Retention:     720 * time.Hour,
+			},
+			RepoTriggeredJobs: true,
+			ApprovedJobHashes: map[string]string{
+				"dns-sync": "0123456789abcdef0123456789abcdef",
+				"backup":   "fedcba9876543210fedcba9876543210",
 			},
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},

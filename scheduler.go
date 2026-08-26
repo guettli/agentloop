@@ -603,6 +603,14 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		WebhookOK:       webhookOK,
 		WebhookReason:   webhookReason,
 	}
+	// Repo-triggered jobs (issue #1209) need cluster-Job creation, so wire the
+	// hook only for the Kubernetes JobDispatcher; a non-k8s dispatcher leaves
+	// it nil and the feature stays inert.
+	if jd, ok := dispatcher.(*k8s.JobDispatcher); ok {
+		r.DispatchRepoJob = func(ctx context.Context, name string, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error) {
+			return jd.DispatchRepoJob(ctx, name, labels, podSpec, backoffLimit, deadlineSecs)
+		}
+	}
 	if hints != nil {
 		r.PriorityIssues = hints.Issues
 		r.PriorityPRs = hints.PRs
