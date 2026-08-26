@@ -47,6 +47,12 @@ a kubeconfig, a TLS client cert, an SSH key, an `.npmrc`.
 Each level is a separate subdirectory (not one merged directory), so two levels
 may reuse the same key without colliding, and precedence stays explicit.
 
+> **Not available in devcontainer mode.** Workers built by envbuilder rebuild
+> `/` and temp-remount every existing mount, which fails on read-only Secret
+> volumes (`temp remount: … permission denied`). So the **file** mounts are
+> skipped for devcontainer repos; their Secrets still arrive as **env vars**.
+> File-shaped secrets in devcontainer mode need envbuilder ignore-path support.
+
 ## Example: a read-only kubeconfig, per repo
 
 A tenant who owns a cluster grants a coding agent read-only access **without
