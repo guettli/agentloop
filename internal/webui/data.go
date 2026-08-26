@@ -845,6 +845,11 @@ type Data struct {
 
 	DataDir string
 
+	// results memoizes parsed run Results by output-file identity. Zero value
+	// is a usable empty cache, so every existing Data construction (including
+	// the ones in tests) keeps working untouched. See resultcache.go.
+	results resultCache
+
 	// GlobalLockFile is the path to the global lock file, relative to nothing
 	// (callers pass the full path so this package does not need to repeat
 	// main's globalLockFile constant).
@@ -2294,7 +2299,7 @@ func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset,
 	for _, t := range starts[offset:end] {
 		runDir := filepath.Join(metaDir, runDirName(t))
 		var res *agent.Result
-		if r, err := agent.ReadResult(runDir); err == nil {
+		if r, err := d.readResult(runDir); err == nil {
 			res = &r
 		}
 		name := filepath.Base(runDir)
@@ -2415,7 +2420,7 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 			v.HasLatestRun = true
 			v.LatestRunStart = t
 		}
-		if r, err := agent.ReadResult(runDir); err == nil {
+		if r, err := d.readResult(runDir); err == nil {
 			v.Result = &r
 		}
 	}
@@ -2589,7 +2594,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	if t, ok := runStartFromName(runName); ok {
 		rd.Start = t
 	}
-	if r, err := agent.ReadResult(runDir); err == nil {
+	if r, err := d.readResult(runDir); err == nil {
 		rd.Result = &r
 	}
 	if cfg, ok := readRunConfig(runDir); ok {
