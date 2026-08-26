@@ -155,7 +155,7 @@ func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forg
 	return p.OutputLabel, nil
 }
 
-// maybePostPlanFeedbackComment posts a follow-up comment quoting the
+// maybePostPlanFeedbackComment posts a follow-up comment referencing the
 // feedback the just-completed plan resume worked on, links to a diff view
 // in the AgentLoop Web UI, and wipes the pending-feedback meta keys. A
 // no-op when the keys are absent (e.g. the first-ever plan run, or a
@@ -207,13 +207,6 @@ func (r *Runner) maybePostPlanFeedbackComment(ctx context.Context, number int, n
 	}
 }
 
-// maxQuotedFeedbackBytes caps each quoted comment body so a user pasting
-// a very long comment cannot push the follow-up note past forge body
-// limits. Two kilobytes is enough to read the gist of even multi-paragraph
-// review feedback in-place; longer comments are truncated with a marker
-// pointing back to the source.
-const maxQuotedFeedbackBytes = 2048
-
 // renderPlanFeedbackComment formats the follow-up comment posted by
 // publishPlanPR after a feedback-resume succeeded. The body starts with
 // agentloopCommentPrefix so filterCommentsByAuthor and
@@ -221,7 +214,10 @@ const maxQuotedFeedbackBytes = 2048
 // feedback-forwarding pipeline — otherwise the comment we just posted
 // would itself look like new maintainer feedback on the next tick and
 // re-launch the loop. The "Open plan diff" link uses uiLinkBaseURL so all
-// AgentLoop UI deep-links share one base.
+// AgentLoop UI deep-links share one base. The "Feedback addressed" section
+// lists a compact reference to each addressed comment rather than re-quoting
+// its body: the originals sit right above in the thread, so copying their
+// text verbatim is pure duplication that bloats the comment and burns tokens.
 func renderPlanFeedbackComment(loopName string, number int, forwarded []pendingFeedbackComment) string {
 	var sb strings.Builder
 	sb.WriteString(agentloopCommentPrefix)
@@ -229,43 +225,23 @@ func renderPlanFeedbackComment(loopName string, number int, forwarded []pendingF
 	fmt.Fprintf(&sb, "[Open plan diff in AgentLoop UI](%s/issues/%s/%d/plan-diff)\n\n",
 		uiLinkBaseURL, loopName, number)
 	sb.WriteString("### Feedback addressed\n\n")
-	for i, c := range forwarded {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		writeQuotedFeedback(&sb, c)
+	for _, c := range forwarded {
+		writeAddressedFeedbackRef(&sb, c)
 	}
 	return sb.String()
 }
 
-// writeQuotedFeedback renders one feedback comment as a markdown blockquote
-// with an attribution header. A multi-line comment body is prefixed line-by-
-// line with "> " so the blockquote stays a single block; long bodies are
-// truncated at maxQuotedFeedbackBytes with a marker pointing back to the
-// source comment. The header links back to the comment when an HTMLURL is
-// known; otherwise it falls back to "comment <ID>".
-func writeQuotedFeedback(sb *strings.Builder, c pendingFeedbackComment) {
-	header := fmt.Sprintf("@%s (comment %d)", c.Author, c.ID)
+// writeAddressedFeedbackRef renders one addressed feedback comment as a single
+// bullet line referencing its author and source. The reference links back to
+// the comment when an HTMLURL is known; otherwise it falls back to
+// "comment <ID>". The comment body is deliberately not re-quoted — the reader
+// can follow the link to the original.
+func writeAddressedFeedbackRef(sb *strings.Builder, c pendingFeedbackComment) {
 	if c.HTMLURL != "" {
-		header = fmt.Sprintf("@%s ([comment %d](%s))", c.Author, c.ID, c.HTMLURL)
+		fmt.Fprintf(sb, "- @%s ([comment %d](%s))\n", c.Author, c.ID, c.HTMLURL)
+		return
 	}
-	fmt.Fprintf(sb, "> %s:\n", header)
-	body := c.Body
-	truncated := false
-	if len(body) > maxQuotedFeedbackBytes {
-		body = body[:maxQuotedFeedbackBytes]
-		truncated = true
-	}
-	for _, line := range strings.Split(body, "\n") {
-		fmt.Fprintf(sb, "> %s\n", line)
-	}
-	if truncated {
-		ref := fmt.Sprintf("comment %d", c.ID)
-		if c.HTMLURL != "" {
-			ref = fmt.Sprintf("[comment %d](%s)", c.ID, c.HTMLURL)
-		}
-		fmt.Fprintf(sb, "> …(truncated, see %s)\n", ref)
-	}
+	fmt.Fprintf(sb, "- @%s (comment %d)\n", c.Author, c.ID)
 }
 
 // questionsHeading is the exact heading the planning agent writes above its
