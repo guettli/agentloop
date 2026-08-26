@@ -48,10 +48,18 @@ jobs:
         id: guard
         run: |
           set -euo pipefail
-          if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "HEAD already has a vMAJOR.MINOR.PATCH tag; nothing to do."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
+          # Don't pipe `git tag` into `grep -q`: under `pipefail`, grep closing
+          # the pipe on its first match can make `git tag` die with SIGPIPE
+          # (exit 141), failing the step. Read the tags into an array and match
+          # in-shell instead (same trick as `compute next patch tag` below).
+          mapfile -t head_tags < <(git tag --points-at HEAD)
+          for tag in "${head_tags[@]}"; do
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "HEAD already has a vMAJOR.MINOR.PATCH tag; nothing to do."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
 
       # If every changed path matches the docs allowlist (*.md / LICENSE),
       # the image-retag job below will tag the new vX.Y.Z onto the existing
