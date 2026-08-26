@@ -224,14 +224,21 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
-	// Hand the worker the optional instance/repo/issue Secrets — as env vars
-	// (envFrom) and as files under /run/agentloop/secrets/<level>/ — so
-	// operator-managed secrets, including file-shaped ones like a kubeconfig,
-	// reach the worker (and the agent) without any secret value passing through
-	// the config DB or the leader. Runs after the overlay, which preserves
-	// volumeMounts/volumes. See secrets.go.
+	// Hand the worker the optional instance/repo/issue Secrets as env vars
+	// (envFrom) so operator-managed secrets reach the worker (and the agent)
+	// without any secret value passing through the config DB or the leader.
+	// Runs after the overlay, which preserves envFrom. See secrets.go.
 	podSpec = injectSecretEnvFrom(podSpec, d.LoopName, issue.Number)
-	podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)
+	// Also mount those Secrets as files under /run/agentloop/secrets/<level>/
+	// for file-shaped credentials (kubeconfig, client cert, …) — but NOT in
+	// devcontainer mode: envbuilder rebuilds "/" and temp-remounts every
+	// existing mount, which fails on read-only Secret volumes
+	// ("temp remount: … permission denied"). Devcontainer workers still get the
+	// same Secrets as env vars above; file-shaped secrets there need envbuilder
+	// ignore-path support (follow-up).
+	if !d.Devcontainer {
+		podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)
+	}
 	// Prefer the per-prompt budget (StartSpec.TimeoutSecs) when set so the
 	// Job's activeDeadlineSeconds matches what the prompt asked for; fall back
 	// to the loop-wide acpx-config default otherwise.
