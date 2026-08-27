@@ -21,6 +21,23 @@ loop's clone-cache checkout for job configs, and for any config that is both
 Think of it as an async RPC: the config is the method, the issue is the call
 record, the Job is the work.
 
+"Changed" means *changed since the last dispatch of this job*, not "a push
+touched these files". The dedup key is a hash over the current content of every
+matched file, and it is compared against the key recorded in
+`repo-triggers.json`. Two consequences:
+
+- **The first tick after enabling dispatches immediately.** Nothing was
+  recorded before, so the current content differs from nothing. Expect a run
+  the moment you opt in and pin, with no commit involved.
+- **A revert re-runs.** Content going `A → B → A` produces key A, key B, key A;
+  the last recorded key is B, so the return to A dispatches again. The dedup is
+  against the previous dispatch, not against all history.
+
+Which cluster and namespace: the Job is created in **agentloop's own namespace,
+on the cluster agentloop itself runs in** — not on any cluster the watched repo
+happens to describe. There is no way to target another cluster or namespace
+from the config.
+
 ## Security model — three independent gates
 
 A file committed in the repo that runs a container is a privilege path: anyone
@@ -51,6 +68,47 @@ the way, none skippable:
 On an enabled loop, **push access to a matched branch plus an operator pin
 equals job-execution rights** — grant both deliberately.
 
+### There is no way to give a repo-triggered Job a credential
+
+This follows from gate 3, but it is the first wall most people hit, so it is
+worth stating outright: `volumes`, `volumeMounts`, `envFrom`,
+`env[].valueFrom.secretKeyRef` and `imagePullSecrets` are **all** denied, and
+the forced ServiceAccount runs with `automountServiceAccountToken: false`. A
+repo-triggered Job therefore has:
+
+- no Secret, no ConfigMap, no PVC, no host path,
+- no Kubernetes API token,
+- no credential of any kind beyond what is baked into its image.
+
+That is the point — the whole gate exists because the config that chooses the
+image and command is committed in a repo an agent can write to. But it means
+**a job that needs to authenticate to anything is out of scope for this
+feature as it stands.** Signing into a cloud API, pushing to a registry, or
+SSHing to a host cannot be done here.
+
+Baking the credential into a private image is not a workaround: `imagePullSecrets`
+is denied too, so the image must be pullable without credentials — i.e. public —
+and a public image with a key in it is a published key.
+
+If your job needs a credential, either use a CronJob or an operator-managed
+Deployment (both outside this feature), or extend the clamp with an
+*operator-declared* allowlist of Secret names, so the repo config can reference
+only what the operator already blessed. The second does not exist today.
+
+### What passes through unchanged
+
+The clamp is a deny-list, so anything not named above reaches the API server
+verbatim. Notably that includes **scheduling** fields: `nodeSelector`,
+`tolerations` and `affinity` are all allowed (only `nodeName` is denied), so a
+pinned config can steer its Pod onto a particular node — including, on a
+federated cluster, a virtual node belonging to another cluster. Also passed
+through: `resources`, `restartPolicy`, `securityContext` other than
+`privileged`, `command`, `args`, and plain `name`/`value` env.
+
+None of these grant access to anything the Pod could not otherwise reach, but
+"the clamp denies X" is not the same statement as "the clamp reviews the spec"
+— it does not. Read a config before pinning it.
+
 ## Config format
 
 Committed in the watched repo under `.agentloop/jobs/*.yaml`, one file per job:
@@ -60,8 +118,8 @@ name: dns-sync                 # DNS-1123 label; the pin key and Job-name part
 on:
   paths:                       # doublestar globs; a change under any triggers
     - "dns/**"
-  branches:                    # optional; empty = the loop's head branch only
-    - "main"
+  branches:                    # optional GUARD on the loop's head branch --
+    - "main"                   # NOT a way to watch another branch. See below.
 retry: 30m                     # optional; coarse re-dispatch interval on failure (issue #1212); omitted/0 = run once
 job:                           # the Pod spec (the Job's spec.template.spec)
   restartPolicy: Never
@@ -77,6 +135,49 @@ job:                           # the Pod spec (the Job's spec.template.spec)
 `job` is the **Pod spec** only. agentloop supplies the Job, metadata, namespace,
 ServiceAccount, and `automountServiceAccountToken` — the clamp overrides or
 rejects any attempt to set those.
+
+### `on.branches` narrows; it never widens
+
+Only **one** branch is ever scanned: the loop's `HeadBranch`, which is what the
+clone cache tracks. `on.branches` is matched against *that* branch name, so it
+can only ever confirm or veto the head branch:
+
+| `on.branches` | loop `HeadBranch` | result |
+|---|---|---|
+| omitted | `main` | runs on `main` |
+| `["main"]` | `main` | runs on `main` — the entry is redundant |
+| `["release"]` | `main` | **never runs**, silently |
+| `["main", "release"]` | `main` | runs on `main` only |
+
+Writing `branches: ["release"]` does not make agentloop watch `release`; it
+makes the job dead. There is no way to trigger from a non-head branch, and
+nothing reports the mismatch — the config parses, validates, and is simply
+skipped every tick. If you need a second branch, run a second loop.
+
+## From nothing to a running job
+
+The steps are spread across the sections below; in order, and with who does
+each, they are:
+
+| # | Who | Where | Do |
+|---|---|---|---|
+| 1 | operator | cluster | Create the restricted ServiceAccount (**Operator setup**). Once per namespace. |
+| 2 | operator | loop config | Set `RepoTriggeredJobs: true` (**Configuration**). Once per loop. |
+| 3 | anyone | watched repo | Commit `.agentloop/jobs/<name>.yaml` on the head branch (**Config format**). |
+| 4 | agentloop | forge | Next tick: files an **approval** issue with the hash. Nothing runs. |
+| 5 | operator | loop config | Copy that hash into `ApprovedJobHashes`, re-import (**Approving a config**). |
+| 6 | agentloop | cluster | Next tick: dispatches the Job and files a **job-request** issue. |
+
+Step 4 is not an error — an unpinned config *always* stops there, including the
+very first time. If no approval issue appears, the config never reached step 3
+or 4: check that `RepoTriggeredJobs` is on, that the file is on the loop's head
+branch under `.agentloop/jobs/`, that it parses, and that `on.branches` (if
+present) names that head branch — see
+[`on.branches` narrows; it never widens](#onbranches-narrows-it-never-widens).
+
+Editing the config later returns you to step 4 with a new hash. Editing only a
+*watched file* does not: that changes the trigger hash, not the approval hash,
+so it re-runs at the existing pin.
 
 ## Approving a config
 
@@ -148,3 +249,47 @@ RepoJobAllowedRegistries:
   lives in `repo-triggers.json`.
 - **Instant trigger.** The existing forge push-webhook wake makes a push to the
   watched repo prod the tick promptly; no new inbound endpoint.
+
+## Operational limits
+
+Three things this feature deliberately does not do. Each is easy to work
+around once you know about it, and confusing if you do not.
+
+### A hung Job blocks its trigger forever
+
+The dispatched Job gets `backoffLimit: 0` and **no** `activeDeadlineSeconds`,
+and neither is configurable from the config file. So:
+
+- Kubernetes never restarts the Pod — one attempt per dispatched Job.
+- A container that hangs is neither failed nor succeeded, so the trigger stays
+  in phase `running` indefinitely. `retry` does not help: it fires on
+  *failure*, and a hung job never fails.
+- While it is stuck, a **newer** content version still supersedes it (that path
+  does not consult the phase), so a fresh commit unblocks the trigger. But the
+  old Pod keeps running.
+
+**Put the timeout in your own command.** `timeout 600 /do-the-thing`, or the
+equivalent your image offers, is the only bound available. Do it for anything
+that talks to the network.
+
+### Finished Jobs are never cleaned up
+
+`ttlSecondsAfterFinished` is deliberately unset — a TTL would delete the Job,
+agentloop would see it missing and re-dispatch, which is a re-run loop. The
+cost is that every dispatch leaves a Job object behind forever, and each
+attempt is its own Job (`…-a1`, `…-a2`, …), so a flapping job with `retry` set
+leaves five per content version.
+
+Nothing prunes them. Delete them by label when they pile up:
+
+```sh
+kubectl -n agentloop delete job -l agentloop.io/repo-trigger=<job-name>   --field-selector status.successful=1
+```
+
+### One in-flight run per job name
+
+State is keyed by `name`, so a given config has at most one active run. A new
+content version replaces the in-flight one in agentloop's bookkeeping — it does
+**not** wait for it, and does not delete its Pod. Two Pods can briefly overlap.
+If your job is not safe to run concurrently with itself, guard it in the job
+(a lock, a lease, an idempotent design), not in the config.
