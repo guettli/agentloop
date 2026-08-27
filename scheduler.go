@@ -618,6 +618,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 	if hints != nil {
 		r.PriorityIssues = hints.Issues
 		r.PriorityPRs = hints.PRs
+		r.RepoTriggerOnly = hints.RepoTriggerOnly
 	}
 	if opened != nil {
 		r.OpenedIssues = opened.Issues

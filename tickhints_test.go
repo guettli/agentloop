@@ -129,3 +129,100 @@ func TestTickHintsBroadWakeWinsOverLoopOnly(t *testing.T) {
 		t.Errorf("other.LoopOnly = true, want false (broad caller)")
 	}
 }
+
+// --- repo-trigger (push) wakes, issue #1224 ---
+
+// A push on its own narrows the tick to the repo-trigger scan.
+func TestMarkRepoTriggerAloneNarrowsTheTick(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Error("a push wake is loop-scoped like every other webhook wake")
+	}
+	e := drained["demo"]
+	if e == nil {
+		t.Fatal("no hint entry for demo")
+	}
+	if !e.RepoTriggerOnly {
+		t.Error("RepoTriggerOnly = false, want true")
+	}
+}
+
+// The invariant that matters: a push must never narrow a tick that some other
+// wake also needs. Both orderings, because deliveries race.
+func TestMarkRepoTriggerYieldsToAnyOtherWake(t *testing.T) {
+	tests := []struct {
+		name string
+		mark func(h *tickHints)
+	}{
+		{"issue hint then push", func(h *tickHints) { h.add("demo", 7); h.markRepoTrigger("demo") }},
+		{"push then issue hint", func(h *tickHints) { h.markRepoTrigger("demo"); h.add("demo", 7) }},
+		{"PR hint then push", func(h *tickHints) { h.addPR("demo", 7); h.markRepoTrigger("demo") }},
+		{"push then PR hint", func(h *tickHints) { h.markRepoTrigger("demo"); h.addPR("demo", 7) }},
+		{"loop wake then push", func(h *tickHints) { h.markLoopOnly("demo"); h.markRepoTrigger("demo") }},
+		{"push then loop wake", func(h *tickHints) { h.markRepoTrigger("demo"); h.markLoopOnly("demo") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTickHints()
+			tc.mark(h)
+			drained, _ := h.drain()
+			e := drained["demo"]
+			if e == nil {
+				t.Fatal("no hint entry for demo")
+			}
+			if e.RepoTriggerOnly {
+				t.Error("RepoTriggerOnly = true; a push must not narrow a tick another wake needs")
+			}
+		})
+	}
+}
+
+// Two pushes are still just a push.
+func TestMarkRepoTriggerIsIdempotent(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	h.markRepoTrigger("demo")
+	drained, _ := h.drain()
+	if e := drained["demo"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("RepoTriggerOnly = %v, want true", e)
+	}
+}
+
+// Narrowing is per loop: a push for A must not narrow B's tick.
+func TestMarkRepoTriggerIsPerLoop(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a")
+	h.add("b", 3)
+	drained, _ := h.drain()
+	if e := drained["a"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("loop a: RepoTriggerOnly = %v, want true", e)
+	}
+	if e := drained["b"]; e == nil || e.RepoTriggerOnly {
+		t.Errorf("loop b: RepoTriggerOnly = %v, want false", e)
+	}
+}
+
+// drain resets, so a push in round 1 must not narrow round 2.
+func TestMarkRepoTriggerDoesNotLeakAcrossDrains(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	if _, _ = h.drain(); true {
+		h.add("demo", 1)
+	}
+	drained, _ := h.drain()
+	if e := drained["demo"]; e == nil || e.RepoTriggerOnly {
+		t.Errorf("RepoTriggerOnly = %v after a fresh round, want false", e)
+	}
+}
+
+func TestMarkRepoTriggerNilAndEmptyAreNoOps(t *testing.T) {
+	var nilHints *tickHints
+	nilHints.markRepoTrigger("demo") // must not panic
+	h := newTickHints()
+	h.markRepoTrigger("")
+	if drained, _ := h.drain(); drained != nil {
+		t.Errorf("empty loop name recorded an entry: %v", drained)
+	}
+}

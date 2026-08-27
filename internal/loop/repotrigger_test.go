@@ -390,3 +390,118 @@ func TestRepoTrigger_StateMigrationFromFlatForm(t *testing.T) {
 		t.Fatalf("flat form not migrated: %+v", state)
 	}
 }
+
+// --- push-wake short-circuit (issue #1224) ---
+
+// promptedRunner adds a prompt to a repo-trigger Runner so a full tick has
+// visible work (label ensure + input scan) to skip.
+func promptedRunner(t *testing.T, approved map[string]string, blobs []repotrigger.Blob) (*Runner, *fakeTracker, *[]capturedJob) {
+	t.Helper()
+	r, f, captured := repoTriggerRunner(t, approved, blobs)
+	r.Repo.Prompts = []*config.Prompt{{
+		Name:           "plan",
+		InputLabel:     "loop/plan",
+		InProcessLabel: "loop/plan-in-process",
+		OutputLabel:    "loop/plan-done",
+		Concurrency:    1,
+	}}
+	f.listIssuesByLabelCalls = map[string]int{}
+	// A full tick reaches adoptWorkers, which requires a dispatcher; the
+	// narrowed tick never gets that far, which is itself part of the point.
+	r.Dispatcher = localTestDispatcher{}
+	r.SyncBranch = func(context.Context, string) error { return nil }
+	r.HasCommit = func(context.Context, string, string) (bool, error) { return true, nil }
+	return r, f, captured
+}
+
+// A push wake runs the repo-trigger scan and stops. The prompt lanes are the
+// expensive part it must not touch — that is the whole reason push is routed
+// separately rather than through the normal wake.
+func TestRun_RepoTriggerOnly_RunsScanAndSkipsTheRest(t *testing.T) {
+	ctx := context.Background()
+	blobs := []repotrigger.Blob{{Path: "dns/zone.txt", SHA: "sha1"}}
+	r, f, captured := promptedRunner(t, map[string]string{"dns-sync": approvalHashOf(t)}, blobs)
+	r.RepoTriggerOnly = true
+
+	if err := r.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(*captured) != 1 {
+		t.Fatalf("dispatched %d jobs, want 1 — the scan must still run", len(*captured))
+	}
+	// The preflight still runs: the scan writes to the forge (it files
+	// job-request issues), so it wants the same write-access verdict.
+	if f.checkRepoWriteAccessCalls != 1 {
+		t.Errorf("CheckRepoWriteAccess calls = %d, want 1", f.checkRepoWriteAccessCalls)
+	}
+	if f.ensured["loop/plan"] {
+		t.Error("ensureLabels ran; a push wake must skip the label sweep")
+	}
+	if n := f.listIssuesByLabelCalls["loop/plan"]; n != 0 {
+		t.Errorf("prompt input scanned %d times, want 0", n)
+	}
+	// The two labels the scan needs are created by the scan itself.
+	if !f.ensured[RepoTriggerLabel] {
+		t.Errorf("scan did not ensure %s", RepoTriggerLabel)
+	}
+}
+
+// The same Runner without the flag must still do everything, so the
+// short-circuit cannot be mistaken for a general regression.
+func TestRun_WithoutRepoTriggerOnly_StillRunsTheFullTick(t *testing.T) {
+	ctx := context.Background()
+	blobs := []repotrigger.Blob{{Path: "dns/zone.txt", SHA: "sha1"}}
+	r, f, captured := promptedRunner(t, map[string]string{"dns-sync": approvalHashOf(t)}, blobs)
+
+	if err := r.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(*captured) != 1 {
+		t.Errorf("dispatched %d jobs, want 1", len(*captured))
+	}
+	if !f.ensured["loop/plan"] {
+		t.Error("full tick did not ensure the prompt's input label")
+	}
+	if n := f.listIssuesByLabelCalls["loop/plan"]; n == 0 {
+		t.Error("full tick never scanned the prompt input")
+	}
+}
+
+// A loop that has not opted in gets nothing from a push wake — the scan is a
+// no-op and the rest is skipped, so the tick is genuinely free.
+func TestRun_RepoTriggerOnly_NoOpWhenLoopNotOptedIn(t *testing.T) {
+	ctx := context.Background()
+	blobs := []repotrigger.Blob{{Path: "dns/zone.txt", SHA: "sha1"}}
+	r, f, captured := promptedRunner(t, map[string]string{"dns-sync": approvalHashOf(t)}, blobs)
+	r.Repo.Config.RepoTriggeredJobs = false
+	r.RepoTriggerOnly = true
+
+	if err := r.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(*captured) != 0 {
+		t.Errorf("dispatched %d jobs, want 0", len(*captured))
+	}
+	if f.ensured["loop/plan"] {
+		t.Error("ensureLabels ran on a narrowed tick")
+	}
+}
+
+// A scan failure on a narrowed tick must surface, not be swallowed by the
+// early return.
+func TestRun_RepoTriggerOnly_PropagatesScanError(t *testing.T) {
+	ctx := context.Background()
+	r, _, _ := promptedRunner(t, map[string]string{"dns-sync": approvalHashOf(t)}, nil)
+	r.RepoTriggerOnly = true
+	r.RepoTriggerScan = func(_ context.Context, _, _ string) ([]repotrigger.Blob, string, error) {
+		return nil, "", fmt.Errorf("boom")
+	}
+
+	err := r.Run(ctx)
+	if err == nil {
+		t.Fatal("want an error from the scan")
+	}
+	if !strings.Contains(err.Error(), "boom") {
+		t.Errorf("error = %v, want it to mention the scan failure", err)
+	}
+}

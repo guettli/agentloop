@@ -137,6 +137,17 @@ func newDaemonCmd() *cobra.Command {
 				hints.markLoopOnly(loopName)
 				queueTick()
 			}
+			// A push wake (issue #1224) is deliberately narrower than `wake`:
+			// it queues a tick that runs only the loop's repo-triggered-job
+			// scan. A push changes no issue's loop/* state, so running the
+			// full pass on every push would hand back the forge-quota saving
+			// issue #616 made — which is why push is opt-in per loop in the
+			// first place.
+			wakeRepoTrigger := func(loopName string) {
+				slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
+				hints.markRepoTrigger(loopName)
+				queueTick()
+			}
 			wakeIssue := func(loopName string, issue int) {
 				slog.Info("UI action; queueing prioritised tick", "component", "daemon", "loop", loopName, "issue", issue)
 				hints.add(loopName, issue)
@@ -324,6 +335,7 @@ func newDaemonCmd() *cobra.Command {
 				Data:                  uiData,
 				Store:                 store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:             wake,
+				OnRepoPush:            wakeRepoTrigger,
 				OnWebhookVerified:     mirrors.noteWebhookDelivery,
 				OnIssueActivity:       wakeIssue,
 				OnIssueOpened:         ackOpened,

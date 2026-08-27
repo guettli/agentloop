@@ -247,24 +247,26 @@ RepoJobAllowedRegistries:
   `SupervisorNotifyURLs`. `retry` omitted or `0` means run once. A newer content
   version supersedes any in-flight retry rather than stacking. Per-attempt state
   lives in `repo-triggers.json`.
-- **Latency is the scheduler interval, not a webhook.** There is no
-  push-webhook wake, in two independent places: the auto-installed hook does not
-  subscribe to `push` at all (`webhookEventsGitHub` in
-  `internal/tracker/webhook_install.go` is `issues`, `issue_comment`,
-  `pull_request`, `check_suite`, `status`), and even a hand-added push
-  subscription would be dropped — `push` is not in `relevantEvents`
-  (`internal/webhook/webhook.go`), so the handler answers 204 without waking
-  anything.
+- **Instant trigger, on an opted-in loop.** Enabling `RepoTriggeredJobs` also
+  subscribes the loop's forge hook to `push` and makes a push wake the tick, so
+  a merge is picked up in seconds rather than waiting for the scheduler's
+  `--interval` safety net (issue #1224).
 
-  Webhooks *do* wake the loop within seconds — for issue, comment, PR and CI
-  events. A repo-triggered job is not driven by any of those; it is driven by
-  file content, which only changes on a push. **So a repo-triggered job fires on
-  the next scheduled tick, up to `--interval` after the merge** (the daemon's
-  default is 1h; an in-cluster install typically sets 300s).
+  It is opt-in for both, and only for this feature. A push changes no issue's
+  `loop/*` state, and on an active repo it is a firehose — the same delivery
+  volume issue #616 cut to stop the shared forge quota being exhausted. So a
+  loop without repo-triggered jobs never subscribes to push, and a push that
+  arrives anyway (a hand-configured hook, or a leftover after the flag is
+  turned off) is answered `204` and dropped.
 
-  If you need it sooner, lower `--interval` for the whole daemon, or trigger the
-  work by opening an issue instead — that path *is* webhook-driven. Tracked as
-  issue #1224.
+  The resulting tick is narrowed too: it runs the repo-trigger scan and skips
+  the prompts, the polls and the body sweeps. Nothing else could have changed,
+  so scanning for it would spend quota to find nothing. An issue or PR event
+  arriving in the same window widens it back to a full tick.
+
+  Turning the flag on takes effect on the loop's next tick — the hook is
+  re-installed with the new event set — so there is no need to restart the
+  daemon.
 
 ## Operational limits
 
