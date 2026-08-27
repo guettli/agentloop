@@ -110,7 +110,7 @@ type loopMirror struct {
 	prLabels    []string
 	cached      *tracker.CachedClient // nil in passthrough
 
-	// webhookOK is true once installWebhookOnce has confirmed delivery is
+	// webhookOK is true once ensureWebhookInstalled has confirmed delivery is
 	// wired (auto-install succeeded). webhookReason carries a short
 	// human-readable explanation when delivery is NOT wired: the daemon
 	// secret/base URL is unset, the install attempt failed, or the forge
@@ -177,24 +177,25 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 		})
 	}
 
-	// Install the forge webhook once per loop, here rather than at daemon start:
-	// this runs on the first tick that actually finds the loop config, so it
-	// runs after the config DB has been read. EnsureWebhook is idempotent.
-	r.installWebhookOnce(ctx, lm, l)
+	// Install the forge webhook here rather than at daemon start: this runs on
+	// the first tick that actually finds the loop config, so it runs after the
+	// config DB has been read. EnsureWebhook is idempotent.
+	r.ensureWebhookInstalled(ctx, lm, l)
 
 	return lm.tr, nil
 }
 
-// installWebhookOnce registers the loop's forge webhook once per process per
-// event set. Non-fatal: the periodic tick + hourly resync keep the loop working
-// without a webhook. The install outcome is recorded on lm so the loop runner
-// can warn on issues discovered by periodic polling alone (issue #540).
+// ensureWebhookInstalled registers the loop's forge webhook, at most once per
+// process per event set. Non-fatal: the periodic tick + hourly resync keep the
+// loop working without a webhook. The install outcome is recorded on lm so the
+// loop runner can warn on issues discovered by periodic polling alone (#540).
 //
-// "Once per event set" rather than once outright: the set depends on
-// RepoTriggeredJobs (issue #1224), so a loop that gains or loses the feature
-// must have its hook updated. Unchanged config is still attempted exactly once
-// per process, success or failure — see webhookAttemptedFor.
-func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Repo) {
+// Named for what it converges on rather than how often it runs: it used to be
+// a sync.Once, but the desired event set depends on RepoTriggeredJobs (issue
+// #1224), so a loop that gains or loses the feature must have its hook updated.
+// Unchanged config is still attempted exactly once per process, success or
+// failure — see webhookAttemptedFor.
+func (r *mirrorRegistry) ensureWebhookInstalled(ctx context.Context, lm *loopMirror, l *config.Repo) {
 	if r.webhookSecret == "" || r.webhookBaseURL == "" {
 		r.mu.Lock()
 		lm.webhookOK = false
@@ -247,7 +248,7 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 }
 
 // webhookEventSetKey names the event set a loop's hook should carry. It exists
-// so installWebhookOnce can tell "already installed with the right events"
+// so ensureWebhookInstalled can tell "already installed with the right events"
 // from "installed, but the loop has since enabled repo-triggered jobs".
 func webhookEventSetKey(repoTriggeredJobs bool) string {
 	if repoTriggeredJobs {
