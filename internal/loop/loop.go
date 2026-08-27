@@ -2084,6 +2084,14 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	// Release the merge-fix lane: the resumed healing run has finished and
 	// the issue is no longer occupying the InProcessLabel slot for it.
 	_ = st.Delete(mergeFixActiveKey)
+	// A fresh entry into the CI gate begins a new "no PR yet" streak, so drop
+	// any stale no-PR watchdog timer and the supervisor-parked retry marker
+	// left by an earlier gate sojourn — otherwise a marker set while the issue
+	// was parked under SupervisorLabel in a previous episode could mis-fire an
+	// immediate re-queue against this run (issue #1233). The retry BUDGET
+	// (noCodePRRetriesKey) is deliberately preserved so re-queues stay bounded.
+	_ = st.Delete(noCodePRSinceKey)
+	_ = st.Delete(noCodePRSupervisorParkedKey)
 	if err := st.PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		slog.ErrorContext(ctx, "prune runs failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
@@ -2929,6 +2937,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(noCodePRSinceKey)
 	_ = r.store(n).Delete(noCodePRRetriesKey)
+	_ = r.store(n).Delete(noCodePRSupervisorParkedKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
@@ -3090,6 +3099,17 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		// Skip already-escalated issues so the gate is not polled (and
 		// re-escalated) again after the supervisor has been notified.
 		if hasLabel(issue, SupervisorLabel) {
+			// Remember that this gate issue is parked under SupervisorLabel so
+			// that when an operator later clears the label the no-PR watchdog
+			// can treat it as an explicit "retry now" and re-queue immediately
+			// instead of waiting out a fresh ciPendingTimeout (issue #1233).
+			// Scope the marker to the shape that can actually consume it: the
+			// watchdog enabled (matching handleNoCodePRTick's early return) and
+			// no code PR recorded yet — so a PR-exists escalation neither
+			// carries a stale marker nor pays a per-tick meta write.
+			if err := r.markSupervisorParkedIfNoPR(p, issue); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: mark supervisor-parked: %w", issue.Number, err))
+			}
 			continue
 		}
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
@@ -3149,6 +3169,9 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	// no longer applies — reset it so a later genuine no-PR streak gets its own
 	// full allowance (issue #1231).
 	_ = st.Delete(noCodePRRetriesKey)
+	// A PR exists, so any pending "operator cleared NeedSupervisor, retry now"
+	// signal is moot — this issue is not in the no-PR shape (issue #1233).
+	_ = st.Delete(noCodePRSupervisorParkedKey)
 	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 		return err
 	}
@@ -3273,20 +3296,57 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 // re-queue turns "the agent forgot to push" into an automatic retry, and the
 // eventual escalation reverts CIGateLabel -> InputLabel so clearing the label
 // finally re-runs the code phase.
+// markSupervisorParkedIfNoPR records the supervisor-parked retry marker for a
+// gate issue skipped under SupervisorLabel, but only when it is in the shape
+// that handleNoCodePRTick can consume it: the no-PR watchdog is enabled and no
+// code PR has been recorded. Marking a PR-exists or watchdog-disabled issue
+// would leave a marker that never fires and only accumulates (issue #1233).
+func (r *Runner) markSupervisorParkedIfNoPR(p *config.Prompt, issue forges.Issue) error {
+	if p.CIPendingTimeout <= 0 {
+		return nil
+	}
+	st := r.store(issue.Number)
+	v, ok, err := st.Get(codePRNumberKey)
+	if err != nil {
+		return err
+	}
+	if ok && strings.TrimSpace(v) != "" {
+		return nil // a PR was recorded; not the no-PR shape that consumes this
+	}
+	return st.Set(noCodePRSupervisorParkedKey, "1")
+}
+
 func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	if p.CIPendingTimeout <= 0 {
 		return nil
 	}
 	st := r.store(issue.Number)
+	// An operator clearing NeedSupervisor from a no-PR gate issue is an
+	// explicit "retry now": pollCIGates set noCodePRSupervisorParkedKey while
+	// the issue was parked under SupervisorLabel, so its presence here (the
+	// label is now gone, or we would not have reached the gate poll) means the
+	// escalation was just cleared. Act on the timeout this tick instead of
+	// re-arming and waiting a fresh ciPendingTimeout before the first re-queue
+	// (issue #1233).
+	_, supervisorCleared, err := st.Get(noCodePRSupervisorParkedKey)
+	if err != nil {
+		return err
+	}
 	since, ok, err := readNoCodePRSince(st)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return st.Set(noCodePRSinceKey, r.now().UTC().Format(time.RFC3339))
+		if !supervisorCleared {
+			return st.Set(noCodePRSinceKey, r.now().UTC().Format(time.RFC3339))
+		}
+		// No timer yet, but the operator asked to retry now — treat the streak
+		// as starting this instant so the re-queue comment reports 0s rather
+		// than a spurious duration.
+		since = r.now()
 	}
 	elapsed := r.now().Sub(since)
-	if elapsed < p.CIPendingTimeout {
+	if !supervisorCleared && elapsed < p.CIPendingTimeout {
 		return nil
 	}
 	retries, err := readCounter(st, noCodePRRetriesKey)
@@ -3329,6 +3389,9 @@ func (r *Runner) requeueNoCodePR(ctx context.Context, p *config.Prompt, issue fo
 		return err
 	}
 	_ = st.Delete(noCodePRSinceKey)
+	// Consume any "operator cleared NeedSupervisor, retry now" signal — this
+	// re-queue is that retry (issue #1233).
+	_ = st.Delete(noCodePRSupervisorParkedKey)
 	_ = st.Delete(ciPendingSinceKey)
 	// Defensive: none of these should be set in the "no PR ever recorded"
 	// shape, but clear any stale code-PR record so the fresh run is not

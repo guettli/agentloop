@@ -77,6 +77,15 @@ that escalation reverts the gate label back to `loop/code` — so removing
 `NeedSupervisor` re-runs the code phase instead of dropping the issue
 back into the gate to re-arm the watchdog and re-escalate forever (#1231).
 
+If a no-PR gate issue is escalated with the gate label preserved — a
+pre-#1231 escalation, or a human who set `NeedSupervisor` manually — then
+clearing `NeedSupervisor` re-queues the code phase **immediately** rather
+than waiting out a fresh `ciPendingTimeout`: while the issue is parked
+under `NeedSupervisor` the gate poll records a marker, and the next tick
+after the label is cleared treats it as an explicit "retry now" (still
+bounded by `maxCIFixes`). So the documented "remove `NeedSupervisor` to
+retry" action takes effect at once (#1233).
+
 The built-in `code` prompt declares a `no-change` route
 (`loop/code → loop/code-done`) for the case where the requested change is
 already present — for example a `ci-failure` tracker whose workflow has
