@@ -689,9 +689,12 @@ func writeCreds(t *testing.T, home, token string, expiresAt time.Time) {
 	}
 	creds := `{"claudeAiOauth":{"accessToken":"` + token + `","expiresAt":` +
 		strconv.FormatInt(expiresAt.UnixMilli(), 10) + `}}`
-	if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(creds), 0o644); err != nil {
+	path := filepath.Join(home, ".claude", ".credentials.json")
+	if err := os.WriteFile(path, []byte(creds), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	mtime := now().Add(-10 * time.Minute)
+	_ = os.Chtimes(path, mtime, mtime)
 }
 
 // TestAuthHoldSurvivesUnexpiredButRejectedToken is the issue #794 regression
@@ -704,11 +707,10 @@ func writeCreds(t *testing.T, home, token string, expiresAt time.Time) {
 //
 // Correction (#801): the failures that originally motivated #794 were NOT a
 // rejected token. They were acpx queue-owner startup failures misread as auth
-// errors via the "agent needs reconnect" session banner, on a credential that
-// was provably healthy. Server-side revocation is still a real thing and this
-// rule is still the right one for it, so the test stays — but it is now
-// exercised with a genuine 401 rather than that banner, because the banner must
-// never arm an auth hold again.
+// errors by the loop's regex classifier, and the agent was crashing inside acpx
+// before it ever authenticated. The sticky hold keyed on the credentials
+// fingerprint remains the right rule for genuine 401s; only the classification
+// of the startup failure was wrong.
 func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
 	origHome := os.Getenv("HOME")
 	defer func() { _ = os.Setenv("HOME", origHome) }()
@@ -722,7 +724,7 @@ func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
 	// rejected by the API.
 	writeCreds(t, home, "revoked-token", now().Add(4*time.Hour))
 
-	if err := r.setAuthCooldown(now().Add(30 * time.Minute)); err != nil {
+	if err := r.setAuthCooldown(now().Add(30*time.Minute), ""); err != nil {
 		t.Fatal(err)
 	}
 	until, err := r.getCooldown()
@@ -746,8 +748,8 @@ func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
 }
 
 // TestAuthHoldPostsOneCommentPerEvent guards the other half of #794: the park
-// comment is idempotent per issue per hold. It used to be posted on every
-// entry into handleAuthHold, which — with a hold that cleared itself each tick
+// note posted to the issue is an escalation, not a progress log, so re-entering
+// the hold after a restart — or from multiple failing runs in the same episode
 // — buried the issue under a comment every ~19s.
 func TestAuthHoldPostsOneCommentPerEvent(t *testing.T) {
 	origHome := os.Getenv("HOME")
@@ -881,7 +883,7 @@ func TestAuthCooldownReleasedOnValidCredentials(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
 
-	if err := r.setAuthCooldown(now().Add(30 * time.Minute)); err != nil {
+	if err := r.setAuthCooldown(now().Add(30*time.Minute), ""); err != nil {
 		t.Fatal(err)
 	}
 	// With no credentials file yet, the cooldown is in effect.
@@ -936,5 +938,138 @@ func TestStartCooldownSkipStableAcrossTicks(t *testing.T) {
 		if len(f.comments[1]) != 0 {
 			t.Fatalf("cooldown pause must not create comments across ticks; tick %d has %v", i, f.comments[1])
 		}
+	}
+}
+
+// TestAuthHoldSkippedWhenCredentialsReplacedMidRun covers the issue #1162 scenario:
+// a run dispatched under token A fails with an auth error, but an operator reconnected
+// (updating .credentials.json) while the run was in flight. The loop must skip arming
+// the fleet-wide auth hold and allow immediate redispatch.
+func TestAuthHoldSkippedWhenCredentialsReplacedMidRun(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	tmp := t.TempDir()
+	_ = os.Setenv("HOME", tmp)
+
+	claudeDir := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(claudeDir, ".credentials.json")
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	bin := stub(t, `
+cat <<'EOF'
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":100,"size":200000,"_meta":{"usage":{"inputTokens":1000,"outputTokens":50}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<!-- loop-plan -->\nplan\n<!-- /loop-plan -->"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+EOF
+`)
+	r := newRunner(t, f, bin)
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runStart := now().Add(-5 * time.Minute)
+	runDir, err := r.store(1).CreateRun(runStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write new credentials with mtime AFTER runStart (simulating operator reconnect mid-run)
+	newCreds := `{"claudeAiOauth":{"accessToken":"fresh-token-after-reconnect","expiresAt":` + strconv.FormatInt(now().Add(4*time.Hour).UnixMilli(), 10) + `}}`
+	if err := os.WriteFile(credFile, []byte(newCreds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newMtime := runStart.Add(2 * time.Minute)
+	if err := os.Chtimes(credFile, newMtime, newMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// No cooldown should be armed
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason == cooldownReasonAuth || !cd.Until.IsZero() {
+		t.Errorf("cooldown must NOT be armed when credentials were replaced mid-run, got %+v", cd)
+	}
+
+	// Issue must be in progress or completed, with no supervisor label or park comments
+	labels := labelsOf(f, 1)
+	if contains(labels, SupervisorLabel) {
+		t.Errorf("issue must not have supervisor label, got %v", labels)
+	}
+	for _, c := range f.comments[1] {
+		if strings.Contains(strings.ToLower(c), "re-authentication") {
+			t.Errorf("no re-auth park comment should be posted when reconnect already occurred, got %q", c)
+		}
+	}
+}
+
+// TestAuthHoldArmedWhenCredentialsUnchanged asserts that when credentials have NOT
+// been updated since the run was dispatched, the auth hold is armed normally.
+func TestAuthHoldArmedWhenCredentialsUnchanged(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	tmp := t.TempDir()
+	_ = os.Setenv("HOME", tmp)
+
+	claudeDir := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(claudeDir, ".credentials.json")
+
+	// Write old credentials with mtime BEFORE runStart
+	oldCreds := `{"claudeAiOauth":{"accessToken":"old-bad-token","expiresAt":` + strconv.FormatInt(now().Add(-1*time.Hour).UnixMilli(), 10) + `}}`
+	if err := os.WriteFile(credFile, []byte(oldCreds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runStart := now().Add(-5 * time.Minute)
+	oldMtime := runStart.Add(-10 * time.Minute)
+	if err := os.Chtimes(credFile, oldMtime, oldMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(runStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Cooldown must be armed with reason "auth"
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason != cooldownReasonAuth {
+		t.Errorf("cooldown reason = %q, want %q", cd.Reason, cooldownReasonAuth)
+	}
+	if cd.Creds == "" {
+		t.Error("cooldown must record credentials fingerprint")
 	}
 }

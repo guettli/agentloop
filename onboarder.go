@@ -43,7 +43,7 @@ import (
 // configuration; when either is empty the webhook install step is skipped with
 // a logged reason — the row is still created and the deliveries just stay
 // disabled until the operator wires the secret / base URL, matching the
-// installWebhookOnce (mirrors.go) behaviour at boot. reg is the shared metrics
+// ensureWebhookInstalled (mirrors.go) behaviour at boot. reg is the shared metrics
 // registry the built tracker reports into.
 func newRepoOnboarder(webhookBaseURL, webhookSecret string, reg *metrics.Registry) webui.RepoOnboarder {
 	return func(ctx context.Context, repo *config.Repo, userToken string) error {
@@ -122,7 +122,7 @@ func newRepoOffboarder(webhookBaseURL, webhookSecret string) webui.RepoOffboarde
 // an auto-install secret + base URL configured. An unset secret or base URL is
 // non-fatal: the row is created without a hook, deliveries stay disabled, and
 // a log line explains what the operator needs to set. Matches the
-// installWebhookOnce (mirrors.go) disabled-branch behaviour so the CLI setup
+// ensureWebhookInstalled (mirrors.go) disabled-branch behaviour so the CLI setup
 // and the inline "add repo" setup describe the same footgun the same way.
 func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL, webhookSecret string) error {
 	if webhookBaseURL == "" || webhookSecret == "" {
@@ -144,7 +144,7 @@ func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL
 		secret = repo.Config.WebhookSecret
 	}
 	delivery := webhookBaseURL + "/webhooks/" + repo.Name
-	if err := tracker.EnsureWebhook(ctx, repo.Config.RepoURL, delivery, secret); err != nil {
+	if err := tracker.EnsureWebhook(ctx, repo.Config.RepoURL, delivery, secret, repo.Config.RepoTriggeredJobs); err != nil {
 		return fmt.Errorf("install webhook %s -> %s: %w",
 			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
 	}

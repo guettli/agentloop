@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 // writeFakeClaude writes a stand-in `claude` binary: a shell script that mimics
@@ -154,6 +156,29 @@ func TestClaudeAuthStatusExpired(t *testing.T) {
 	// warning banner would just be noise (issue #966).
 	if st.ExpiringSoon {
 		t.Errorf("expired token should not also be expiringSoon; got %+v", st)
+	}
+}
+
+// TestClaudeAuthStatusZeroExpiry covers the 2026-08-25 auth incident: a
+// credentials file whose token has expiresAt <= 0 is unusable (acpx's
+// AuthCredentialsValid rejects it and every run fails with "OAuth session
+// expired and could not be refreshed"), so Status must report Expired=true.
+// Before the fix the `expiresAt > 0` guard skipped, leaving Expired=false while
+// Connected stayed true, and needsReconnect() hid the banner on a dead fleet.
+func TestClaudeAuthStatusZeroExpiry(t *testing.T) {
+	for _, exp := range []int64{0, -1} {
+		c, home := newTestClaudeAuth(t, 0, "x")
+		creds := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":%d,"subscriptionType":"max"}}`, exp)
+		if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(creds), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st := c.Status()
+		if !st.Connected || !st.Expired {
+			t.Fatalf("expiresAt=%d: expected connected & expired, got %+v", exp, st)
+		}
+		if st.ExpiringSoon {
+			t.Errorf("expiresAt=%d: unusable token must not be expiringSoon; got %+v", exp, st)
+		}
 	}
 }
 
@@ -337,9 +362,12 @@ func TestClaudeAuthStatusReportsAuthHold(t *testing.T) {
 		t.Errorf("no loop is parked, so authHold must be false; got %+v", st)
 	}
 
-	// Now the loop parks on an auth hold: real runs are failing to
-	// authenticate against that same unexpired token.
-	writeAuthCooldown(t, s.cfg.Data.DataDir, "demo", now.Add(2*time.Hour))
+	// Now the loop parks on an auth hold: real runs are failing to authenticate
+	// against that same unexpired token. The hold is fingerprinted against the
+	// token on disk (as setAuthCooldown does) and carries the run's real error.
+	detail := "authentication_failed: OAuth session expired and could not be refreshed"
+	writeAuthCooldown(t, s.cfg.Data.DataDir, "demo", now.Add(2*time.Hour),
+		agent.CredentialsFingerprint(home), detail)
 
 	w = authedAPI(t, s, "GET", "/api/v1/claude-auth", "")
 	if w.Code != 200 {
@@ -353,22 +381,54 @@ func TestClaudeAuthStatusReportsAuthHold(t *testing.T) {
 	if len(st.AuthHoldLoops) != 1 || st.AuthHoldLoops[0] != "demo" {
 		t.Errorf("authHoldLoops = %v, want [demo]", st.AuthHoldLoops)
 	}
+	// The banner must quote the run's actual failure, not diagnose one (#1163).
+	if st.AuthHoldError != detail {
+		t.Errorf("authHoldError = %q, want the persisted run failure %q", st.AuthHoldError, detail)
+	}
 	// The disk-derived fields must keep telling the truth: the token really is
 	// present and unexpired. It is simply not accepted.
 	if !st.Connected || st.Expired {
 		t.Errorf("authHold must not fake expiry; got %+v", st)
 	}
+
+	// A genuine reconnect replaces the token on disk. The banner must clear on
+	// the very next poll — not linger until the parked loop happens to tick and
+	// delete cooldown.json (issue #1163). The cooldown file is deliberately left
+	// in place: the Web UI reader must apply the same released-check the loop
+	// package does rather than wait for the on-disk clear.
+	fresh := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"reconnected","expiresAt":%d}}`,
+		now.Add(30*24*time.Hour).UnixMilli())
+	if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(fresh), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w = authedAPI(t, s, "GET", "/api/v1/claude-auth", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	st = claudeAuthStatus{}
+	decode(t, w, &st)
+	if st.AuthHold || len(st.AuthHoldLoops) > 0 {
+		t.Errorf("a reconnect that changed the on-disk token must release the banner at once; got %+v", st)
+	}
+	if st.AuthHoldError != "" {
+		t.Errorf("released hold must not keep quoting the stale failure; got %q", st.AuthHoldError)
+	}
 }
 
-// writeAuthCooldown writes a cooldown.json with reason=auth, the shape the
-// loop runner persists when it parks on a Claude re-auth failure.
-func writeAuthCooldown(t *testing.T, dataDir, loopName string, until time.Time) {
+// writeAuthCooldown writes a cooldown.json with reason=auth, the shape the loop
+// runner persists when it parks on a Claude re-auth failure. creds is the token
+// fingerprint the hold was armed against (setAuthCooldown records the on-disk
+// token's fingerprint, so a realistic fixture must match it or the release rule
+// reads the hold as already resolved); detail is the sanitized failure the run
+// reported.
+func writeAuthCooldown(t *testing.T, dataDir, loopName string, until time.Time, creds, detail string) {
 	t.Helper()
 	dir := filepath.Join(dataDir, loopName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"until":%q,"reason":"auth","creds":"deadbeef"}`, until.UTC().Format(time.RFC3339))
+	body := fmt.Sprintf(`{"until":%q,"reason":"auth","creds":%q,"detail":%q}`,
+		until.UTC().Format(time.RFC3339), creds, detail)
 	if err := os.WriteFile(filepath.Join(dir, "cooldown.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}

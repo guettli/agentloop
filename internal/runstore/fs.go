@@ -59,8 +59,14 @@ func (FS) GetOutput(runDir string) ([]byte, error) {
 }
 
 // PutSessionSnapshot writes the tar-gzipped session store to
-// runDir/SessionSnapshotFile.
+// runDir/SessionSnapshotFile. It creates runDir first: an environment snapshot
+// is keyed by a per-session dir (run-sess-<session>) that CreateRun never makes,
+// mirroring the gRPC server's ensureDir so both backends behave identically
+// (issue #1200).
 func (FS) PutSessionSnapshot(runDir string, r io.Reader) error {
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return err
+	}
 	f, err := os.Create(filepath.Join(runDir, SessionSnapshotFile))
 	if err != nil {
 		return err

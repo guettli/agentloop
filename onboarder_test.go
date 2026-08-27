@@ -21,7 +21,7 @@ func TestNewRepoOnboarderReturnsNonNil(t *testing.T) {
 // TestEnsureWebhookForRepoSkipsWhenDisabled covers the three "auto-install
 // disabled" branches: unset secret, unset base URL, both unset. Each is a
 // non-fatal skip so the row is still created; a log line explains what the
-// operator needs to set. This mirrors installWebhookOnce (mirrors.go) so the
+// operator needs to set. This mirrors ensureWebhookInstalled (mirrors.go) so the
 // inline "add repo" path describes the same footgun the boot path already does.
 func TestEnsureWebhookForRepoSkipsWhenDisabled(t *testing.T) {
 	repo := &config.Repo{Name: "demo", Config: &config.Config{RepoURL: "https://example.com/x/y"}}

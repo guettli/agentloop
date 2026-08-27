@@ -79,8 +79,10 @@ type runStats struct {
 	// Always false when Success is true.
 	RateLimited bool `json:"rateLimited,omitempty"`
 	// ErrorKind classifies a failure without needing to re-parse output.json.
-	// Populated only on failure: "timeout" when the run watchdog killed the
-	// worker at the Job deadline (issue #974), the ACP `error.data.errorKind`
+	// Populated only on failure: "timeout" when the run exceeded its runtime
+	// budget — the Job's activeDeadlineSeconds killed the worker mid-flight, or
+	// the leader-side watchdog stopped a run that ran past the prompt's budget
+	// (issues #974, #1197), the ACP `error.data.errorKind`
 	// (e.g. "rate_limit", "authentication_failed") when the agent reported one,
 	// otherwise "other" — so retro tooling can tell a 30-minute wall-clock kill
 	// from a quota park from a real crash at a glance (issues #941, #974).
@@ -93,10 +95,12 @@ type runStats struct {
 // are intentionally swallowed: a stats write failure must not flip the run's
 // outcome. rateLimited is true when finishOne classified the failure as a
 // quota event (see rateLimitWait); it is always false for successful runs.
-// timeout is true only on the handleTimeout paths — a worker the run watchdog
-// killed at the Job deadline — so the sidecar records errorKind:"timeout"
-// instead of the generic "other" that would otherwise bucket a 30-minute
-// wall-clock kill together with a crash on the first tool call (issue #974).
+// timeout is true on the handleTimeout paths (a worker killed mid-flight by
+// the Job's activeDeadlineSeconds) and on the leader-side watchdog kill (a live
+// run whose elapsed time passed the prompt's budget) — both are runtime-budget
+// timeouts, so the sidecar records errorKind:"timeout" instead of the generic
+// "other" that would otherwise bucket a 30-minute wall-clock kill together with
+// a crash on the first tool call (issues #974, #1197).
 //
 // The ErrorKind field is populated only when success is false: it carries
 // "timeout" for a watchdog kill, the ACP-reported classification from

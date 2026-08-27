@@ -151,6 +151,33 @@ type Config struct {
 	// surface (issue #851). The zero value keeps existing loops on today's
 	// behaviour; setting Enabled=true wires the label-park + resume flow.
 	Chat ChatConfig
+	// RepoTriggeredJobs opts this loop into running Kubernetes Jobs declared in
+	// the watched repo under .agentloop/jobs/*.yaml (issue #1209). Off by
+	// default: a job config appearing in the repo does nothing unless the
+	// operator enables it here. Even when enabled, a config runs only at a
+	// content hash pinned in ApprovedJobHashes, and only under the restricted
+	// policy clamp in internal/repotrigger. On an enabled loop, push access to
+	// a matched branch plus an operator pin equals job-execution rights.
+	RepoTriggeredJobs bool
+
+	// ApprovedJobHashes pins repo-committed job configs by content hash:
+	// job name -> approval hash (see repotrigger.ApprovalHash). A repo job
+	// runs only at a hash listed here, so a contributor — or an agentloop
+	// agent that authors commits — committing a new or edited config cannot
+	// run it until the operator pins that exact version. Empty means nothing
+	// is approved.
+	ApprovedJobHashes map[string]string
+	// RepoJobServiceAccount overrides the restricted ServiceAccount that
+	// repo-triggered Jobs run under (issue #1213). Empty uses the built-in
+	// default (repotrigger.DefaultServiceAccount). The clamp forces this SA
+	// onto every dispatched pod and rejects a config that tries to set its own.
+	RepoJobServiceAccount string
+
+	// RepoJobAllowedRegistries, when non-empty, restricts repo-triggered Job
+	// container images to those with one of these prefixes (issue #1213). A
+	// config whose image is not from an allowed registry is rejected by the
+	// policy clamp. Empty disables the registry check.
+	RepoJobAllowedRegistries []string
 }
 
 // ChatConfig configures the AgentLoop UI's private per-issue chat thread.

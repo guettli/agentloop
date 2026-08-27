@@ -108,7 +108,13 @@ jobs:
         id: next
         run: |
           set -euo pipefail
-          latest=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n1)
+          # Don't pipe `git tag` into `head`: under `pipefail`, `head` closing
+          # the pipe after the first line makes `git tag` die with SIGPIPE
+          # (exit 141) once the tag list is long enough to still be writing,
+          # failing the whole step. Read into an array and take the first
+          # element instead (same trick as `detect docs-only push` above).
+          mapfile -t tags < <(git tag --list 'v*.*.*' --sort=-v:refname)
+          latest=${tags[0]:-}
           if [ -z "$latest" ]; then
             latest=v0.0.0
           fi

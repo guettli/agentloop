@@ -603,12 +603,41 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		WebhookOK:       webhookOK,
 		WebhookReason:   webhookReason,
 	}
+	// Repo-triggered jobs (issue #1209) need cluster-Job creation, so wire the
+	// hook only for the Kubernetes JobDispatcher; a non-k8s dispatcher leaves
+	// it nil and the feature stays inert.
+	if jd, ok := dispatcher.(*k8s.JobDispatcher); ok {
+		r.DispatchRepoJob = func(ctx context.Context, name string, attempt int, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error) {
+			return jd.DispatchRepoJob(ctx, name, attempt, labels, podSpec, backoffLimit, deadlineSecs)
+		}
+		r.RepoJobPhase = func(ctx context.Context, jobName string) (string, error) {
+			p, err := jd.RepoJobPhase(ctx, jobName)
+			return string(p), err
+		}
+	}
+	applyHints(r, hints, opened)
+	return r.Run(ctx)
+}
+
+// applyHints copies the tick's wake hints onto the Runner. Extracted from
+// runLoopForRepo so the one place that decides whether a tick is narrowed is
+// directly testable — it is otherwise reachable only through a full tick.
+func applyHints(r *loop.Runner, hints, opened *loopHints) {
 	if hints != nil {
 		r.PriorityIssues = hints.Issues
 		r.PriorityPRs = hints.PRs
+		r.RepoTriggerOnly = hints.RepoTriggerOnly
 	}
-	if opened != nil {
-		r.OpenedIssues = opened.Issues
+	if opened == nil {
+		return
 	}
-	return r.Run(ctx)
+	r.OpenedIssues = opened.Issues
+	// The two hint sets are drained separately and non-atomically, so a
+	// freshly-opened issue can land in `opened` while `hints` was drained a
+	// moment earlier carrying a push. Narrowing would then consume the ack
+	// without acting on it, delaying the reporter's "received" line by a tick.
+	// Cheap to avoid: an ack means there is issue work to do.
+	if len(opened.Issues) > 0 {
+		r.RepoTriggerOnly = false
+	}
 }

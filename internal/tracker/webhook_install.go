@@ -28,6 +28,25 @@ var webhookEventsGitHub = []string{
 	"issues", "issue_comment", "pull_request", "check_suite", "status",
 }
 
+// pushEvent is appended to either base set when the loop enables
+// repo-triggered jobs (issue #1224). It is opt-in for the same reason #616
+// dropped check_run: a push firehose on an active repo is delivery volume
+// nobody else can use. A loop without the feature never subscribes to it, so
+// the quota profile of every existing loop is unchanged.
+const pushEvent = "push"
+
+// webhookEventsFor returns the event set to register for one loop. includePush
+// comes from the loop's RepoTriggeredJobs flag. The base slices are package
+// state, so this always returns a fresh slice rather than appending to them.
+func webhookEventsFor(base []string, includePush bool) []string {
+	out := make([]string, len(base), len(base)+1)
+	copy(out, base)
+	if includePush {
+		out = append(out, pushEvent)
+	}
+	return out
+}
+
 // webhookEventsGitea is the Gitea/Forgejo event set. The CI-specific GitHub
 // events do not exist there; "status" carries commit-status changes.
 var webhookEventsGitea = []string{
@@ -42,7 +61,10 @@ var webhookEventsGitea = []string{
 //
 // It re-resolves the API token the same way tracker.New does, so the daemon can
 // call it without holding a *Client.
-func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) error {
+// includePush asks the forge to deliver push events too. Pass the loop's
+// RepoTriggeredJobs flag: repo-triggered jobs key off file content, which only
+// changes on a push, and no other lane has any use for one (issue #1224).
+func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string, includePush bool) error {
 	if secret == "" {
 		return fmt.Errorf("ensure webhook: empty secret (set the webhook secret before installing)")
 	}
@@ -61,12 +83,12 @@ func EnsureWebhook(ctx context.Context, repoURL, deliveryURL, secret string) err
 
 	switch forgeType {
 	case forges.GitHub:
-		err = ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsGitHub, "web")
+		err = ensureWebhookGitHubLike(ctx, githubAPIBase(domain), "Bearer "+token, owner, repo, deliveryURL, secret, webhookEventsFor(webhookEventsGitHub, includePush), "web")
 		return hookScopeHint(err, "the GitHub token needs the 'admin:repo_hook' scope (classic PAT) or 'Webhooks: read & write' repo permission (fine-grained)")
 	case forges.Gitea, forges.Forgejo:
 		// Codeberg is detected as Forgejo (X-Forgejo-Version); it shares Gitea's
 		// /api/v1 hooks API, so handle both the same way.
-		err = ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsGitea, "gitea")
+		err = ensureWebhookGitHubLike(ctx, "https://"+domain+"/api/v1", "token "+token, owner, repo, deliveryURL, secret, webhookEventsFor(webhookEventsGitea, includePush), "gitea")
 		return hookScopeHint(err, "the Gitea/Forgejo token's user must be a repo owner/admin and the token needs the 'write:repository' scope")
 	default:
 		return fmt.Errorf("ensure webhook: forge type %v (%s) not supported for auto-install; configure the hook manually", forgeType, domain)

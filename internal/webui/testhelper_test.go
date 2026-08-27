@@ -73,6 +73,7 @@ type testConfigYAML struct {
 	WorkerImage          string        `yaml:"workerImage"`
 	Devcontainer         *bool         `yaml:"devcontainer"`
 	Chat                 *testChatYAML `yaml:"chat"`
+	RepoTriggeredJobs    *bool         `yaml:"repoTriggeredJobs"`
 }
 
 type testChatYAML struct {
@@ -113,6 +114,9 @@ func loadRepoForTest(dir string) (*config.Repo, error) {
 	}
 	if y.Devcontainer != nil {
 		cfg.Devcontainer = *y.Devcontainer
+	}
+	if y.RepoTriggeredJobs != nil {
+		cfg.RepoTriggeredJobs = *y.RepoTriggeredJobs
 	}
 	if y.DefaultPrompts != nil {
 		cfg.DefaultPrompts = *y.DefaultPrompts

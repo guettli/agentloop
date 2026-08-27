@@ -15,6 +15,10 @@ form and the underlying DB rows use:
   parent PR's branch and retarget it once the parent merges.
 - **Routing** (`routes:`) — let the agent pick the next label itself
   by emitting `<!-- loop-route: <token> -->`.
+- **Repo readiness check** (`reportIssue`) — run an agent in the real
+  worker environment to verify it has the tools, docs and tokens to plan
+  and develop, and file the findings as a fresh, chained issue. See
+  [Repo readiness check](#repo-readiness-check) below.
 - **Crash recovery** — a mid-run agent crash is transparently resumed
   against the same session (`maxRestarts`, `maxInfraRetries`,
   `maxTimeouts` — each budget independent).
@@ -64,12 +68,14 @@ globalArgs:
   - --approve-all
 
 tools:
-  # Same Claude CLI, pointed at OpenRouter. The base URL and key are
-  # supplied as env on the worker via an injected Secret (see below);
-  # this tool just selects the account label used in the write-back note.
+  # Same Claude CLI, pointed at OpenRouter. The non-secret base URL is
+  # configured directly in tool `env:`, while the secret API key is supplied
+  # via the Kubernetes Secret.
   - name: openrouter
     label: ai/openrouter
     account: openrouter
+    env:
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
     promptArgs:
       - --model
       - anthropic/claude-sonnet-5
@@ -84,9 +90,10 @@ Routing rules:
 
 - An issue that carries a tool's `label` is dispatched with that tool's
   fields applied on top of the base config; a set field replaces the
-  base value (lists replace wholesale — they are not appended), and an
-  unset field inherits the base. Overriding `agent`/`agents` also resets
-  the fallback agent list, so the base agent never leaks into the run.
+  base value (lists replace wholesale — they are not appended; `env` maps
+  are merged with tool keys overriding base keys), and an unset field inherits
+  the base. Overriding `agent`/`agents` also resets the fallback agent list,
+  so the base agent never leaks into the run.
 - The **name and label are yours** — agentloop hard-codes no provider
   or tool names. Name them for whatever they mean to you.
 - With **no** tool label the issue runs the base config unchanged, so
@@ -104,9 +111,9 @@ Routing rules:
 ### OpenRouter
 
 OpenRouter is just an AI tool (or base config) whose worker env points
-the agent CLI at OpenRouter. No code change is needed:
+the agent CLI at OpenRouter:
 
-1. Put the endpoint and key on the worker as env, via a convention-named
+1. Put the secret key on the worker as env, via a convention-named
    Kubernetes Secret (see [Injecting secrets into
    workers](../KUBERNETES.md#injecting-secrets-into-workers)). No secret
    value is ever stored in the config DB. **Mind the base-URL suffix — it
@@ -114,20 +121,20 @@ the agent CLI at OpenRouter. No code change is needed:
 
    | Agent CLI | Env | Value |
    |-----------|-----|-------|
-   | Claude-family (Anthropic Messages API — appends `/v1/messages`) | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` | `https://openrouter.ai/api` |
-   | OpenAI-compatible (appends `/chat/completions`) | `OPENAI_BASE_URL` + `OPENAI_API_KEY` | `https://openrouter.ai/api/v1` |
+   | Claude-family (Anthropic Messages API — appends `/v1/messages`) | `ANTHROPIC_BASE_URL` | `https://openrouter.ai/api` |
+   | OpenAI-compatible (appends `/chat/completions`) | `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` |
 
    The Claude path is `…/api`, **not** `…/api/v1` — OpenRouter serves the
    Anthropic Messages API (streaming included) at `/api/v1/messages`, and
    the client adds the `/v1/messages`, so `…/api/v1` would double it to
    `/api/v1/v1/messages` (404). Verified against OpenRouter 2026-08-21.
 2. Add a `tools:` entry with a label of your choice (e.g. `ai/openrouter`)
-   selecting the agent/account/model you want (`--model
-   anthropic/claude-…` or any id from OpenRouter's model list), and label
-   an issue with it. Because env is applied at the instance/repo/issue
-   Secret levels, scope the OpenRouter env to a per-issue or per-repo
-   Secret if you want Claude-native and OpenRouter runs to coexist on the
-   same instance.
+   setting `env: {ANTHROPIC_BASE_URL: https://openrouter.ai/api}` and
+   selecting the agent/account/model you want (`--model anthropic/claude-…`
+   or any id from OpenRouter's model list), and label an issue with it.
+   Because non-secret base URLs can be set directly in tool `env:`, Claude-native
+   and OpenRouter runs seamlessly coexist on the same instance without requiring
+   per-issue Secrets.
 
 ## Supervisor notifications
 
@@ -159,6 +166,45 @@ syntax of each service):
 URLs are validated when the repo is saved: a malformed URL is rejected
 so the misconfiguration surfaces at edit time rather than on the first
 event.
+
+## Repo readiness check
+
+The most expensive failure mode agentloop has is a worker that *looks*
+ready but silently lacks a tool, a doc or a token: the agent shells out,
+the command is missing, and the run "succeeds" while producing broken
+commits (see [Dev environment](dev-environment.md)). The **repo-check**
+built-in prompt is a preflight for exactly that.
+
+It is a normal loop prompt, so you start it the same way as any other:
+add its input label `loop/repo-check` to an issue (the *trigger* issue),
+from the Web UI or the forge. Because it runs as an ordinary loop run it
+lands in the **real worker environment** a planning or coding agent would
+get — same image, same clone, same mounted secrets — and checks, by
+actually running things:
+
+1. the build/test/lint toolchain is present and works,
+2. the repo carries enough docs (`CLAUDE.md`/`AGENTS.md`, README, …) to
+   orient an agent,
+3. every API token and secret the workflow needs is set (presence only —
+   values are never printed, and the write boundary redacts them anyway),
+4. the forge API is reachable and the worker has the write access needed
+   to push a branch and open a PR.
+
+Unlike other prompts, a repo-check run does **not** comment on the
+trigger issue. Its final message — a readiness report with a verdict, a
+per-item ✅/⚠️/❌ checklist and a *Gaps & fixes* section — is filed as a
+**new issue** each run, labelled `repo-check-report` (a plain,
+non-`loop/` marker so it survives the plan workflow) plus `loop/plan`, so
+the planner picks up whatever gaps it found and turns them into work.
+Each report links back to the previous one and the previous report gets a
+forward-link comment, so the readiness history forms a chain. The trigger
+issue itself moves to `loop/repo-check-done` and can be re-armed to run
+the check again; it accumulates a one-line pointer to each report it
+files.
+
+The `reportIssue: true` front-matter flag is what turns a prompt's final
+message into a filed-and-chained issue; it ships only on the built-in
+repo-check prompt.
 
 ## Inspecting state
 

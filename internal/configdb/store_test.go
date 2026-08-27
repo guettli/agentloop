@@ -99,9 +99,29 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 
 	// Simulate a pre-v5 store: drop the parking-label table and rewind the
 	// recorded schema version so migrate() re-applies schema_v5.sql (which
-	// re-creates the table and backfills it from prompt_route).
+	// re-creates the table and backfills it from prompt_route). Rewinding to 4
+	// also re-runs every later migration, so revert v6's column too (its
+	// ADD COLUMN is not idempotent) — the re-migration re-adds it.
 	if _, err := s.db.Exec(`DROP TABLE prompt_parking_label`); err != nil {
 		t.Fatalf("drop parking table: %v", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE prompt DROP COLUMN report_issue`); err != nil {
+		t.Fatalf("drop report_issue column: %v", err)
+	}
+	// v7's additions are likewise not idempotent; revert them so the
+	// re-migration re-adds them cleanly (issue #1209).
+	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_triggered_jobs`); err != nil {
+		t.Fatalf("drop repo_triggered_jobs column: %v", err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE repo_job_fingerprint`); err != nil {
+		t.Fatalf("drop repo_job_fingerprint table: %v", err)
+	}
+	// v8 additions (issue #1213), likewise not idempotent.
+	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_job_service_account`); err != nil {
+		t.Fatalf("drop repo_job_service_account column: %v", err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE repo_job_allowed_registry`); err != nil {
+		t.Fatalf("drop repo_job_allowed_registry table: %v", err)
 	}
 	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
@@ -678,6 +698,7 @@ func fullyPopulatedRepo() *config.Repo {
 		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
 		Routes:                      nil,
 		UpdateIssueBody:             false,
+		ReportIssue:                 true,
 		Body:                        "# Code\n\nImplement the plan.",
 	}
 	return &config.Repo{
@@ -704,6 +725,13 @@ func fullyPopulatedRepo() *config.Repo {
 				QuestionRoute: "question",
 				Retention:     720 * time.Hour,
 			},
+			RepoTriggeredJobs: true,
+			ApprovedJobHashes: map[string]string{
+				"dns-sync": "0123456789abcdef0123456789abcdef",
+				"backup":   "fedcba9876543210fedcba9876543210",
+			},
+			RepoJobServiceAccount:    "restricted-runner",
+			RepoJobAllowedRegistries: []string{"reg.example.com/", "ghcr.io/guettli/"},
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},
 		Builtin:        map[string]bool{"code": true},

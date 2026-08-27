@@ -87,6 +87,10 @@ export type ClaudeAuthStatus = {
   // looks unexpired on disk (issue #794).
   authHold: boolean;
   authHoldLoops?: string[];
+  // authHoldError is the sanitized failure a parked run actually reported, so
+  // the banner can quote what happened instead of asserting an unverified
+  // "expired / revoked / 401" the classifier never established (issue #1163).
+  authHoldError?: string;
   // expiringSoon is true when the token is still valid but within a few days
   // of its stored expiry. It drives a low-severity heads-up banner so the
   // operator can reconnect at a convenient time (issue #966).

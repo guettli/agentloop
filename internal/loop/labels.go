@@ -118,9 +118,23 @@ func withLoopLabel(issue forges.Issue, target string) []string {
 // matching InputLabel (only the InputLabel is written), enforcing the "single
 // loop/* label per issue" invariant.
 func (r *Runner) escalationLabels(issue forges.Issue) []string {
+	return r.escalationLabelsWithRevert(issue, nil)
+}
+
+// escalationLabelsWithRevert is escalationLabels with an optional extra label
+// remap layered on top of the standard *-in-process -> InputLabel reversion.
+// The no-PR CI-gate watchdog uses it to also revert CIGateLabel -> InputLabel
+// so that clearing NeedSupervisor lands the issue on the actionable code input
+// label instead of re-entering the gate and re-arming the watchdog (issue
+// #1231). extra may be nil, in which case this behaves exactly like
+// escalationLabels.
+func (r *Runner) escalationLabelsWithRevert(issue forges.Issue, extra map[string]string) []string {
 	revert := map[string]string{}
 	for _, p := range r.Repo.Prompts {
 		revert[p.InProcessLabel] = p.InputLabel
+	}
+	for k, v := range extra {
+		revert[k] = v
 	}
 	seen := map[string]bool{}
 	var out []string

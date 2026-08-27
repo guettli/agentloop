@@ -22,6 +22,7 @@ import (
 
 	"github.com/guettli/agentloop/internal/webui/spa"
 	"github.com/guettli/agentloop/internal/webui/store"
+	"github.com/guettli/otelhouseview/otelstore"
 )
 
 // resolveSPA returns the embedded single-page app to serve, or nil when no
@@ -54,6 +55,7 @@ func newServeCmd() *cobra.Command {
 		addr         string
 		rpID, rpName string
 		origins      string
+		debugAddr    string
 	)
 	cmd := &cobra.Command{
 		Use:           "serve",
@@ -62,6 +64,9 @@ func newServeCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
+				return fmt.Errorf("serve: %w", err)
+			}
 			dbPath, err := resolveConfigDBPath(configDB)
 			if err != nil {
 				return err
@@ -81,14 +86,21 @@ func newServeCmd() *cobra.Command {
 				originList = []string{"http://" + addr}
 			}
 
-			// CI viewer backend. `serve` renders the same /ci/... routes as
-			// the daemon, so it too depends on the otelhouse ClickHouse infra
-			// (issue #646: no fallback). CLICKHOUSE_DSN is mandatory.
-			otelStore, err := openOTelStore(cmd.Context(), os.Getenv("CLICKHOUSE_DSN"))
-			if err != nil {
-				return err
+			// CI viewer backend. ClickHouse is a soft dependency (issue #1036):
+			// if unreachable or unset at startup, serve logs a warning and starts
+			// with OTel / query workbench surfaces returning 503.
+			var otelStore *otelstore.ClickHouseStore
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				s, err := openOTelStore(cmd.Context(), dsn)
+				if err != nil {
+					slog.WarnContext(cmd.Context(), "ClickHouse unreachable at startup; CI trace viewer disabled (503)", "component", "serve", "err", err)
+				} else {
+					otelStore = s
+					defer func() { _ = otelStore.Close() }()
+				}
+			} else {
+				slog.WarnContext(cmd.Context(), "CLICKHOUSE_DSN unset; CI trace viewer disabled (503)", "component", "serve")
 			}
-			defer func() { _ = otelStore.Close() }()
 
 			// Forge API usage panel reads agentloop's counter from
 			// VictoriaMetrics (issue #645), where its OTLP metrics are
@@ -100,11 +112,16 @@ func newServeCmd() *cobra.Command {
 			}
 
 			// The query workbench reads through the same tenant-scoped DSN.
-			explorer, err := openExplore(cmd.Context(), os.Getenv("CLICKHOUSE_DSN"), resolvedData)
-			if err != nil {
-				return err
+			var exploreHandler http.Handler
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				explorer, err := openExplore(cmd.Context(), dsn, resolvedData)
+				if err != nil {
+					slog.WarnContext(cmd.Context(), "open explore workbench failed; query workbench disabled", "component", "serve", "err", err)
+				} else {
+					exploreHandler = explorer.Handler()
+					defer func() { _ = explorer.Close() }()
+				}
 			}
-			defer func() { _ = explorer.Close() }()
 
 			// v2 config-in-DB (issue #687): the config DB is the sole source
 			// of truth. `serve` opens it read/write so the /api/v1/repos edit
@@ -139,7 +156,7 @@ func newServeCmd() *cobra.Command {
 				ForgeUsage:    forgeUsage,
 				SPA:           resolveSPA("serve"),
 				Docs:          resolveDocs("serve"),
-				Explore:       explorer.Handler(),
+				Explore:       exploreHandler,
 				ConfigDB:      repoStore,
 			})
 			if err != nil {
@@ -161,6 +178,7 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
+	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }
 

@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,6 +120,10 @@ type Config struct {
 	// Set to -1 to disable the timeout entirely.
 	Timeout int `yaml:"timeout"`
 
+	// Env is an optional map of environment variables passed to the agent
+	// execution (e.g. ANTHROPIC_BASE_URL for OpenRouter routing).
+	Env map[string]string `yaml:"env,omitempty"`
+
 	// Tools is an optional list of named, label-selected acpx-config overrides
 	// — the operator's "AI tools". An issue that carries a tool's Label is
 	// dispatched with that tool's overrides applied on top of this base config
@@ -151,12 +156,13 @@ type ToolConfig struct {
 
 	// The remaining fields mirror Config and override it when the tool is
 	// selected. See Config for the meaning of each.
-	Agent      string   `yaml:"agent"`
-	Agents     []string `yaml:"agents"`
-	GlobalArgs []string `yaml:"globalArgs"`
-	PromptArgs []string `yaml:"promptArgs"`
-	Account    string   `yaml:"account"`
-	Timeout    int      `yaml:"timeout"`
+	Agent      string            `yaml:"agent"`
+	Agents     []string          `yaml:"agents"`
+	GlobalArgs []string          `yaml:"globalArgs"`
+	PromptArgs []string          `yaml:"promptArgs"`
+	Account    string            `yaml:"account"`
+	Timeout    int               `yaml:"timeout"`
+	Env        map[string]string `yaml:"env,omitempty"`
 }
 
 // LoadConfig reads and validates the acpx-config file. Parsing is strict:
@@ -254,6 +260,13 @@ func (c *Config) Resolve(labels []string) *Config {
 		}
 	}
 	base := *c
+	if c.Env != nil {
+		copied := make(map[string]string, len(c.Env))
+		for k, v := range c.Env {
+			copied[k] = v
+		}
+		base.Env = copied
+	}
 	base.Tools = nil
 	return &base
 }
@@ -306,6 +319,22 @@ func (c *Config) applyTool(tl *ToolConfig) *Config {
 	}
 	if tl.Timeout != 0 {
 		out.Timeout = tl.Timeout
+	}
+	if tl.Env != nil {
+		merged := make(map[string]string, len(c.Env)+len(tl.Env))
+		for k, v := range c.Env {
+			merged[k] = v
+		}
+		for k, v := range tl.Env {
+			merged[k] = v
+		}
+		out.Env = merged
+	} else if c.Env != nil {
+		copied := make(map[string]string, len(c.Env))
+		for k, v := range c.Env {
+			copied[k] = v
+		}
+		out.Env = copied
 	}
 	return &out
 }
@@ -383,6 +412,16 @@ type StartSpec struct {
 	// raise its budget without also raising the loop-wide acpx-config
 	// default. Zero falls back to Config.Timeout.
 	TimeoutSecs int
+
+	// TimedOut, when non-nil and returning true after acpx exits, means the run
+	// was cut short by the worker's wind-down deadline rather than finishing on
+	// its own. Run then appends a synthetic timeout terminal record to the
+	// output stream so the leader classifies the run as a resumable timeout
+	// (issue #1200) — the same acpx session (and the snapshotted working tree)
+	// resume on the next run — instead of a crash. It is independent of the
+	// Kubernetes Job's DeadlineExceeded signal, which a self-wound-down worker
+	// never trips because it exits before the hard wall.
+	TimedOut func() bool
 
 	// Kind names the lane this run belongs to: KindIssue for the label state
 	// machine (agent.lock) or KindAnswer for the mention-answer lane
@@ -566,8 +605,22 @@ func Run(ctx context.Context, spec StartSpec) error {
 			cmd.Stdin = stdin
 			cmd.Stdout = out
 			cmd.Stderr = errf
+			if runSpec.Config != nil && len(runSpec.Config.Env) > 0 {
+				cmd.Env = overlayEnv(os.Environ(), runSpec.Config.Env)
+			}
 			setGracefulCancel(cmd)
 			runErr := cmd.Run()
+
+			// If the worker wound down at its own timeout deadline, mark the
+			// stream with a synthetic timeout terminal record before flushing so
+			// the leader classifies it as a resumable timeout rather than a crash
+			// (issue #1200). Written to the still-open output writer so it rides
+			// the same transport acpx's own output did.
+			if runSpec.TimedOut != nil && runSpec.TimedOut() {
+				if werr := writeTimeoutTerminalRecord(out); werr != nil {
+					slog.WarnContext(ctx, "writing wind-down timeout record failed", "component", "agent", "err", werr)
+				}
+			}
 
 			// Flush output.json before reading it back so the diagnostics (and
 			// res, used by the caller) see the parsed acpx result — in grpc mode
@@ -675,11 +728,41 @@ func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
+	if spec.Config != nil && len(spec.Config.Env) > 0 {
+		cmd.Env = overlayEnv(os.Environ(), spec.Config.Env)
+	}
 	setGracefulCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
 	}
 	return nil
+}
+
+// overlayEnv returns a copy of base with the key/value pairs in overlay applied.
+// Existing entries with matching keys are replaced; new keys are appended.
+func overlayEnv(base []string, overlay map[string]string) []string {
+	if len(overlay) == 0 {
+		return base
+	}
+	envMap := make(map[string]string, len(base)+len(overlay))
+	for _, env := range base {
+		if idx := strings.IndexByte(env, '='); idx >= 0 {
+			envMap[env[:idx]] = env[idx+1:]
+		}
+	}
+	for k, v := range overlay {
+		envMap[k] = v
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
 }
 
 // WritePrompt writes content to runDir/PromptFile and returns its path. The
@@ -1065,6 +1148,40 @@ func writeResultErrorLine(w io.Writer, session string, res Result) error {
 	line.WriteString(" · ")
 	line.WriteString(res.ErrorMessage)
 	_, err := fmt.Fprintf(w, "\n%s\n%s\n", resultErrorLineHeader, line.String())
+	return err
+}
+
+// TimeoutErrorKind is the error.data.errorKind a wound-down worker stamps on
+// the output stream so the leader (ParseResult → Result.ErrorKind) routes the
+// run through the timeout-resume budget rather than the crash path (issue #1200).
+const TimeoutErrorKind = "timeout"
+
+// timeoutTerminalMessage is the human-readable message on the synthetic timeout
+// record; it surfaces in the leader's escalation/resume comment.
+const timeoutTerminalMessage = "agentloop: run wound down at the timeout deadline before finishing; resuming the session"
+
+// writeTimeoutTerminalRecord appends a JSON-RPC error line carrying
+// errorKind:"timeout" to the output stream. ParseResult reads it as a non-success
+// terminus with ErrorKind==TimeoutErrorKind, which the leader recognises as a
+// self-initiated wind-down (issue #1200). The stream is JSON-per-line, so this
+// is one newline-terminated object appended after acpx's own output.
+func writeTimeoutTerminalRecord(w io.Writer) error {
+	rec := struct {
+		JSONRPC string `json:"jsonrpc"`
+		Error   struct {
+			Message string `json:"message"`
+			Data    struct {
+				ErrorKind string `json:"errorKind"`
+			} `json:"data"`
+		} `json:"error"`
+	}{JSONRPC: "2.0"}
+	rec.Error.Message = timeoutTerminalMessage
+	rec.Error.Data.ErrorKind = TimeoutErrorKind
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", b)
 	return err
 }
 

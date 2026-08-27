@@ -259,6 +259,14 @@ and the leader's next tick reads the result. The Job is built from the
 envFrom, volumes, imagePullSecrets, resource requests) is passed through
 verbatim.
 
+### Repo-triggered jobs
+
+Beyond per-issue agent workers, a loop can run a Job when watched files in the
+repo change — a repo-committed, operator-pinned, policy-clamped Job dispatched
+from a git change (issue #1209). It is off by default and gated by an operator
+pin plus a restricted ServiceAccount. See
+[`docs/repo-triggered-jobs.md`](docs/repo-triggered-jobs.md).
+
 ### The acpx queue directory is Pod-local
 
 The dispatcher adds one `emptyDir` named `acpx-home`, mounted at
@@ -539,13 +547,62 @@ attach points as commented-out fields; uncomment the one you want.
   `agentloop.io/loop=<name>` rather than by counting processes on a host.
   A prompt with `concurrency: 1` therefore caps to one worker Pod across
   the entire cluster.
-* **Worker timeouts.** A Job inherits the prompt's `timeout` (Go duration)
-  as its `activeDeadlineSeconds`, plus a 60 s margin so agentloop's own
-  watchdog fires first.
+* **Worker timeouts.** A Job's `activeDeadlineSeconds` is the prompt's
+  `timeout` (Go duration) plus a 60 s margin so agentloop's own watchdog fires
+  first. PV-free (grpc-backend) workers add a further `terminationGracePeriod`
+  (120 s) on top, so the hard wall lands strictly after the wind-down + grace —
+  see **Wind-down and environment-snapshot resume** below.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
 * **PVC backups.** Back up `repo-data/` as you would any stateful volume.
+
+### Wind-down and environment-snapshot resume
+
+PV-free (grpc-backend) workers carry no shared volume: the clone is created
+fresh each run and `$HOME` is a per-Pod `emptyDir`. So when a worker is cut
+short, the only state that survives is what it pushed to the RunStore. Issue
+\#1200 makes the worker snapshot its **environment** — the acpx session tree
+*and* the agent's working-tree delta — so the next run resumes instead of
+restarting from zero.
+
+How it works:
+
+* **Wind-down (proactive).** The worker runs its own timer: at
+  `timeout - 90 s` (`config.DefaultWindDown`) it cancels acpx, lets it flush,
+  then snapshots the environment to the RunStore — well before the Job's
+  `activeDeadlineSeconds` wall. The cut-short run is stamped
+  `errorKind:"timeout"` on its output stream so the leader routes it to the
+  `maxTimeouts` resume budget (not the crash budget).
+* **Grace (headroom).** grpc worker Pods get `terminationGracePeriodSeconds:
+  120` and an **additive** `activeDeadlineSeconds` (`timeout + 60 + 120`), so
+  Kubernetes cannot SIGKILL mid-snapshot. 120 s comfortably exceeds acpx's own
+  25 s shutdown grace plus the pack + upload.
+* **Keying.** The snapshot is keyed by the **acpx session name**
+  (`agentloop-<repo>-issue-<N>-<phase>[-gN]`), not the per-run directory, so a
+  resumed run under a fresh run dir finds it. The generation suffix means a
+  deliberate session reset starts clean rather than replaying a stale tree.
+* **Restore.** The next run for that session unpacks the session tree into
+  `$HOME/.acpx/sessions` and replays the code delta onto the fresh clone with
+  `git apply --3way` (base-branch commits that landed meanwhile merge cleanly;
+  a genuine conflict escalates rather than resuming on a broken tree).
+* **Not timeout-only.** The snapshot also runs on the **reactive** path — any
+  termination that delivers SIGTERM and honours the grace period: node drain,
+  eviction, `kubectl delete pod`, or the `activeDeadlineSeconds` wall. There the
+  run isn't marked a timeout, but the leader's crash/restart path resumes the
+  same session and restore still fires. A clean successful run also saves the
+  session (so a later same-session resume — e.g. PR feedback — reloads context).
+
+Operator implications:
+
+* The 90 s wind-down **reduces the agent's effective working time** by up to
+  90 s. A prompt `timeout` at or below 90 s leaves no wind-down window, so the
+  snapshot is disabled for that prompt (it falls back to Kubernetes' grace
+  alone). Keep prompt timeouts comfortably above 90 s.
+* Work is **not** preserved on a hard node crash (power loss, kernel panic,
+  partition) — no SIGTERM, no grace — or on a shutdown window shorter than the
+  grace (e.g. aggressive spot/preemptible reclaim that SIGKILLs before ~30 s).
+  Only the last completed snapshot survives those.
 
 ### Guarding the worker environment
 
@@ -723,7 +780,7 @@ signing/verification secret := per-repo webhook_secret  (if set)
 When the resolved secret is non-empty **and** a public base URL is known
 (`--webhook-base-url`, defaulting to the first `--origins` entry), the daemon
 **auto-installs** the hook on each repo at `<base>/webhooks/<repo>`, signed with
-that secret (`mirrors.go` `installWebhookOnce` → `tracker.EnsureWebhook`,
+that secret (`mirrors.go` `ensureWebhookInstalled` → `tracker.EnsureWebhook`,
 idempotent). If `AGENTLOOP_WEBHOOK_SECRET` is unset the daemon logs
 `webhook auto-install disabled (deliveries will 401)` and every repo falls back
 to the tick alone. Auto-install needs the elevated `*_ADMIN_TOKEN` (issue #313);
@@ -738,7 +795,7 @@ Full path in the reference deployment:
 AGENTLOOP_WEBHOOK_SECRET (operator secret store)
   → Secret agentloop-secrets → Deployment envFrom
   → daemon os.Getenv → cfg.DefaultWebhookSecret
-  → installWebhookOnce auto-installs the forge hook, signed with it
+  → ensureWebhookInstalled auto-installs the forge hook, signed with it
   → handleWebhook verifies each delivery against it (per-repo override wins)
 ```
 

@@ -933,6 +933,45 @@ func CredentialsFingerprint(home string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// CredentialsModTime returns the modification time of $HOME/.claude/.credentials.json
+// and true if the file exists and can be stat'd, or zero time and false otherwise.
+func CredentialsModTime(home string) (time.Time, bool) {
+	if home == "" {
+		return time.Time{}, false
+	}
+	info, err := os.Stat(filepath.Join(home, ".claude", ".credentials.json"))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}
+
+// AuthHoldReleased reports whether an auth hold recorded against the token
+// fingerprint recordedCreds has been resolved by an operator reconnect. It is
+// the single predicate behind both readers of an auth-reason cooldown — the
+// loop runner (getCooldown / effectiveCooldown, internal/loop) and the Web UI
+// reconnect banner (Data.AuthHeldLoops, internal/webui) — so the two can no
+// longer diverge on when a hold is over (issue #1163).
+//
+// The hold releases only when the credentials on disk are unexpired AND their
+// fingerprint differs from the ones that failed: a reconnect writes a new
+// token, which is exactly the operator action we want to resume on. An empty
+// recordedCreds is a legacy hold (pre-#794) with no fingerprint to compare, so
+// it falls back to the expiry-only rule rather than pinning until the backstop.
+//
+// "Unexpired" alone is not enough — see CredentialsFingerprint: a token revoked
+// server-side keeps its future expiry on disk, so only a changed fingerprint
+// proves someone re-authenticated.
+func AuthHoldReleased(home string, now time.Time, recordedCreds string) bool {
+	if !AuthCredentialsValid(home, now) {
+		return false
+	}
+	if recordedCreds == "" {
+		return true
+	}
+	return CredentialsFingerprint(home) != recordedCreds
+}
+
 // credentials is the subset of .credentials.json the loop reads.
 type credentials struct {
 	AccessToken string `json:"accessToken"`

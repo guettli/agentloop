@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -45,6 +47,7 @@ func newDaemonCmd() *cobra.Command {
 		webhookBaseURL string
 		storageBackend string
 		runstoreAddr   string
+		debugAddr      string
 	)
 	cmd := &cobra.Command{
 		Use:           "daemon",
@@ -54,6 +57,9 @@ func newDaemonCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logStartupBuildInfo()
+			if err := startDebugServer(cmd.Context(), debugAddr); err != nil {
+				return fmt.Errorf("daemon: %w", err)
+			}
 			if err := k8s.RequireInCluster(); err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
@@ -112,6 +118,14 @@ func newDaemonCmd() *cobra.Command {
 			// of webhooks (or a ticker collision with an in-flight tick) into
 			// at most one queued follow-up tick.
 			tickChan := make(chan struct{}, 1)
+			// periodicDue is set by the ticker and cleared by the tick worker.
+			// It is deliberately NOT the channel token: the token is shared
+			// with queueTick and gets collapsed, so the worker cannot tell a
+			// safety-net tick from a webhook one. Without this flag, a webhook
+			// hint recorded while a tick was in flight would narrow the
+			// safety-net tick that runs next -- and a push hint would narrow it
+			// all the way down to one loop's repo-trigger scan (issue #1224).
+			var periodicDue atomic.Bool
 			queueTick := func() {
 				select {
 				case tickChan <- struct{}{}:
@@ -132,6 +146,13 @@ func newDaemonCmd() *cobra.Command {
 				hints.markLoopOnly(loopName)
 				queueTick()
 			}
+			// A push wake (issue #1224) is deliberately narrower than `wake`:
+			// it queues a tick that runs only the loop's repo-triggered-job
+			// scan. A push changes no issue's loop/* state, so running the
+			// full pass on every push would hand back the forge-quota saving
+			// issue #616 made — which is why push is opt-in per loop in the
+			// first place.
+			wakeRepoTrigger := newRepoPushWake(hints, queueTick)
 			wakeIssue := func(loopName string, issue int) {
 				slog.Info("UI action; queueing prioritised tick", "component", "daemon", "loop", loopName, "issue", issue)
 				hints.add(loopName, issue)
@@ -183,15 +204,21 @@ func newDaemonCmd() *cobra.Command {
 			// JWT and writes them into otelhouse's shared ClickHouse with the
 			// stock clickhouseexporter. CLICKHOUSE_DSN reads them back as the
 			// agentloop_ro user (row policies on ResourceAttributes['tenant']
-			// do the isolation); it is mandatory (issue #646: agentloop
-			// depends on the otelhouse ClickHouse infra with no fallback). The
-			// read layer and the viewer are the shared
-			// github.com/guettli/otelhouseview otelstore + ciview packages.
-			otelStore, err := openOTelStore(ctx, os.Getenv("CLICKHOUSE_DSN"))
-			if err != nil {
-				return err
+			// do the isolation). ClickHouse is a soft dependency (issue #1036):
+			// if unreachable or unset at startup, the daemon logs a warning
+			// and starts with OTel / query workbench surfaces returning 503.
+			var otelStore *otelstore.ClickHouseStore
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				s, err := openOTelStore(ctx, dsn)
+				if err != nil {
+					slog.WarnContext(ctx, "ClickHouse unreachable at startup; CI trace viewer disabled (503)", "component", "daemon", "err", err)
+				} else {
+					otelStore = s
+					defer func() { _ = otelStore.Close() }()
+				}
+			} else {
+				slog.WarnContext(ctx, "CLICKHOUSE_DSN unset; CI trace viewer disabled (503)", "component", "daemon")
 			}
-			defer func() { _ = otelStore.Close() }()
 
 			// Forge API usage panel reads agentloop's own counter back from
 			// VictoriaMetrics (issue #645): its OTLP metrics are remote-written
@@ -205,11 +232,16 @@ func newDaemonCmd() *cobra.Command {
 			}
 
 			// The query workbench reads through the same tenant-scoped DSN.
-			explorer, err := openExplore(ctx, os.Getenv("CLICKHOUSE_DSN"), resolvedData)
-			if err != nil {
-				return err
+			var exploreHandler http.Handler
+			if dsn := os.Getenv("CLICKHOUSE_DSN"); dsn != "" {
+				explorer, err := openExplore(ctx, dsn, resolvedData)
+				if err != nil {
+					slog.WarnContext(ctx, "open explore workbench failed; query workbench disabled", "component", "daemon", "err", err)
+				} else {
+					exploreHandler = explorer.Handler()
+					defer func() { _ = explorer.Close() }()
+				}
 			}
-			defer func() { _ = explorer.Close() }()
 
 			// Per-loop forge mirrors live for the daemon's lifetime (PV-backed
 			// SQLite + a Reconciler goroutine per loop), fetched per tick by the
@@ -308,6 +340,7 @@ func newDaemonCmd() *cobra.Command {
 				Data:                  uiData,
 				Store:                 store.New(filepath.Join(resolvedData, webuiStoreDirName)),
 				OnWebhook:             wake,
+				OnRepoPush:            wakeRepoTrigger,
 				OnWebhookVerified:     mirrors.noteWebhookDelivery,
 				OnIssueActivity:       wakeIssue,
 				OnIssueOpened:         ackOpened,
@@ -324,7 +357,7 @@ func newDaemonCmd() *cobra.Command {
 				TokenEncKey:           tokenEncKey,
 				SPA:                   resolveSPA("daemon"),
 				Docs:                  resolveDocs("daemon"),
-				Explore:               explorer.Handler(),
+				Explore:               exploreHandler,
 				ConfigDB:              repoStore,
 				// Inline "add repo" onboarding (issue #700). Runs the write-access
 				// probe, label ensure and webhook install synchronously so POST
@@ -368,10 +401,15 @@ func newDaemonCmd() *cobra.Command {
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
+						// Record that a full pass is due BEFORE queueing, so
+						// it survives the token being collapsed into one that
+						// is already queued.
+						periodicDue.Store(true)
 						select {
 						case tickChan <- struct{}{}:
 						default:
-							// Previous tick is still running, skip this one
+							// A tick is already queued; periodicDue makes it a
+							// full pass rather than losing this round.
 						}
 					}
 				}
@@ -414,6 +452,13 @@ func newDaemonCmd() *cobra.Command {
 						slog.InfoContext(ctx, "starting agent loop tick", "component", "daemon")
 						drained, loopOnly := hints.drain()
 						opened, _ := openedHints.drain()
+						if periodicDue.Swap(false) {
+							// The safety net is what guarantees every loop gets
+							// a complete pass; a webhook hint that happened to
+							// land in the same window must not shrink it.
+							widenToFullTick(drained)
+							loopOnly = false
+						}
 						if err := tickOnce(ctx, schedOpts, factory, drained, loopOnly, opened); err != nil {
 							slog.ErrorContext(ctx, "agent loop tick failed", "component", "daemon", "err", err)
 						} else {
@@ -438,6 +483,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
 	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker↔leader data path: "fs" (shared volume, default) or "grpc" (host the RunStore server workers dial; issue #1089)`)
 	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on when --storage-backend=grpc")
+	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }
 
@@ -512,4 +558,16 @@ func openExplore(ctx context.Context, dsn, dataDir string) (*explore.Service, er
 	}
 	slog.InfoContext(ctx, "query workbench mounted", "component", "daemon", "path", webui.ExplorePrefix)
 	return svc, nil
+}
+
+// newRepoPushWake builds the OnRepoPush callback: record a push hint for the
+// loop and queue a tick. Named rather than inline so the contract — a push
+// narrows the tick it queues, and nothing else — is testable without standing
+// up the whole daemon (issue #1224).
+func newRepoPushWake(hints *tickHints, queueTick func()) func(string) {
+	return func(loopName string) {
+		slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
+		hints.markRepoTrigger(loopName)
+		queueTick()
+	}
 }

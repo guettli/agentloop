@@ -57,3 +57,26 @@ func TestOpenOTelStoreRequiresDSN(t *testing.T) {
 		t.Errorf("error message should mention CLICKHOUSE_DSN, got %q", err.Error())
 	}
 }
+
+// The OnRepoPush callback must record a push hint and queue exactly one tick.
+// Wiring it to the wrong constructor would leave every layer's own tests green
+// while the feature did nothing (issue #1224).
+func TestNewRepoPushWakeRecordsHintAndQueuesTick(t *testing.T) {
+	h := newTickHints()
+	queued := 0
+	wake := newRepoPushWake(h, func() { queued++ })
+
+	wake("demo")
+
+	if queued != 1 {
+		t.Errorf("queueTick called %d times, want 1", queued)
+	}
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Error("a push wake must be loop-scoped")
+	}
+	e := drained["demo"]
+	if e == nil || !e.RepoTriggerOnly {
+		t.Errorf("hint = %v, want RepoTriggerOnly", e)
+	}
+}

@@ -30,7 +30,7 @@ CREATE TABLE repo (
   -- Per-repo webhook secret OVERRIDE. Empty is the NORMAL, healthy case, not
   -- "webhooks disabled": when empty the daemon signs (auto-install) and verifies
   -- deliveries with the daemon-wide AGENTLOOP_WEBHOOK_SECRET instead (see
-  -- internal/webui.handleWebhook and mirrors.go installWebhookOnce). Populate it
+  -- internal/webui.handleWebhook and mirrors.go ensureWebhookInstalled). Populate it
   -- only to give one repo a secret different from the shared one. Do NOT infer
   -- "this repo has no webhook" from an empty value here -- the authoritative
   -- wired state is mirrorRegistry.webhookStatusFor. See KUBERNETES.md "Webhooks".

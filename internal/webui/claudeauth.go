@@ -436,6 +436,13 @@ type claudeAuthStatus struct {
 	AuthHold bool `json:"authHold"`
 	// AuthHoldLoops names the parked loops, for the banner's detail line.
 	AuthHoldLoops []string `json:"authHoldLoops,omitempty"`
+	// AuthHoldError is the sanitized failure a parked run actually reported
+	// (the first held loop that carries one), so the banner can quote what
+	// happened instead of asserting an unverified "expired / revoked / 401".
+	// The classifier does not distinguish those causes, so the copy must not
+	// either (issue #1163). Empty when no held loop recorded a detail — e.g. a
+	// legacy cooldown file written before the field existed.
+	AuthHoldError string `json:"authHoldError,omitempty"`
 	// ExpiringSoon is true when the token has not yet expired but its expiry
 	// falls inside claudeAuthExpiringSoonWindow. The SPA uses it to render a
 	// low-severity heads-up banner (issue #966) so the operator can reconnect
@@ -476,6 +483,16 @@ func (c *claudeAuth) Status() claudeAuthStatus {
 				st.DaysUntilExpiry = int(remaining / (24 * time.Hour))
 			}
 		}
+	} else {
+		// A token with no positive expiry (expiresAt <= 0) is unusable, not
+		// "never expires": agent.AuthCredentialsValid rejects it and every run
+		// fails with "OAuth session expired and could not be refreshed". Before
+		// this, the guard above simply skipped, leaving Expired=false while
+		// Connected stayed true — so needsReconnect() read the token as healthy
+		// and the reconnect banner never fired even though the whole fleet was
+		// dead in the water. Flag it expired so the banner matches reality and
+		// stays consistent with AuthCredentialsValid (2026-08-25 auth incident).
+		st.Expired = true
 	}
 	st.Account = readClaudeAccount(c.home)
 	return st
@@ -556,9 +573,15 @@ func (s *Server) handleClaudeAuthStatus(w http.ResponseWriter, r *http.Request) 
 	// against it (issue #794) — the parked loops are the only honest signal
 	// that a reconnect is needed, so the banner keys off them too.
 	if s.cfg.Data != nil {
-		if held := s.cfg.Data.AuthHeldLoops(s.now()); len(held) > 0 {
+		if held := s.cfg.Data.AuthHeldLoops(s.now(), s.claudeAuth.home); len(held) > 0 {
 			st.AuthHold = true
-			st.AuthHoldLoops = held
+			st.AuthHoldLoops = make([]string, len(held))
+			for i, h := range held {
+				st.AuthHoldLoops[i] = h.Name
+				if st.AuthHoldError == "" && h.Detail != "" {
+					st.AuthHoldError = h.Detail
+				}
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, st)

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/ratelimits"
+	"github.com/guettli/agentloop/internal/repotrigger"
 	"github.com/guettli/agentloop/internal/tracing"
 	"github.com/guettli/agentloop/internal/tracker"
 
@@ -156,6 +158,25 @@ type Runner struct {
 	// passing without staging a full git commit just to satisfy the verify.
 	HasCommit func(ctx context.Context, dir, sha string) (bool, error)
 
+	// repoTriggerScan lists (path, blobSHA) at the clone-cache head plus the
+	// head SHA, for the repo-triggered-jobs scan (issue #1209). nil means the
+	// real clone-backed implementation (defaultRepoTriggerScan); tests inject
+	// canned trees so the tick stays hermetic.
+	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
+
+	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
+	// repo-triggered job config. attempt distinguishes retry re-dispatches
+	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
+	// disables the feature (the local dispatcher cannot run cluster Jobs).
+	// Tests capture the requests.
+	DispatchRepoJob func(ctx context.Context, name string, attempt int, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error)
+
+	// RepoJobPhase reports the coarse state of a dispatched repo-triggered Job
+	// ("running"/"succeeded"/"failed"/"gone") so the retry loop can reconcile
+	// it (issue #1212). nil skips reconciliation (jobs are dispatched but not
+	// followed). Set by the scheduler alongside DispatchRepoJob.
+	RepoJobPhase func(ctx context.Context, jobName string) (string, error)
+
 	// Dispatcher launches the per-issue agent and reports whether previously
 	// launched instances are still alive. It is a hard requirement: agentloop
 	// only ships the Kubernetes JobDispatcher, and callers must wire one in
@@ -189,6 +210,17 @@ type Runner struct {
 	// nil/empty leaves the broad scan behaviour (the periodic safety-net tick).
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityPRs map[int]bool
+
+	// RepoTriggerOnly narrows this tick to the repo-triggered-job scan and
+	// skips everything else — the prompts, the polls, the reconciles, the
+	// body sweeps. Set by a push-webhook wake (issue #1224), which is the only
+	// wake carrying no issue, PR or CI meaning: a push cannot have changed an
+	// issue's loop/* state, so a full pass would spend forge quota to discover
+	// nothing. The daemon clears it if any other wake for the same loop lands
+	// before the tick drains, so a push arriving alongside an issue event
+	// still runs the whole tick. Periodic safety-net ticks leave it false.
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	RepoTriggerOnly bool
 
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
@@ -471,6 +503,24 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// (and expiry, when the forge surfaced one) so a prior "unauthorized"
 	// banner clears and an approaching expiry can warn ahead of time.
 	r.noteForgeAuthOK(ctx)
+	// Push-webhook wake (issue #1224): run the repo-triggered-job scan and
+	// nothing else. Placed after the preflight because the scan does write to
+	// the forge (it files job-request and approval issues), so it wants the
+	// same write-access / rate-limit / auth handling every other lane gets —
+	// and before ensureLabels because the scan creates the two labels it needs
+	// itself, so the full label sweep would be pure cost.
+	//
+	// Skipping the rest is the point. A push cannot have changed an issue's
+	// loop/* state, so the prompts, polls and body sweeps would spend forge
+	// quota to discover nothing — and pushes are frequent. The safety-net tick
+	// still runs everything on its own cadence.
+	if r.RepoTriggerOnly {
+		r.stats.repoTriggerOnly = true
+		if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+			return fmt.Errorf("scan repo-triggered jobs: %w", err)
+		}
+		return nil
+	}
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {
@@ -569,6 +619,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
+	// Repo-triggered jobs: scan the checkout for .agentloop/jobs/*.yaml and,
+	// for any pinned-and-changed config, dispatch a clamped Job and file its
+	// job-request issue (issue #1209). Runs after CI-failure filing for the
+	// same start-of-tick concurrency-snapshot reason. A no-op unless the loop
+	// opted in (Config.RepoTriggeredJobs).
+	if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo-triggered jobs: %w", err))
+	}
 	// Close orphan code PRs whose owning issue is closed or has been
 	// deleted (issue #311). Runs after the prompts so a code PR opened in
 	// this same tick still sees its issue in an active state. The code-PR
@@ -577,6 +635,10 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// hasn't closed yet is left alone.
 	if err := r.reconcileCodePRs(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reconcile code PRs: %w", err))
+	}
+	// Warn if a user sets loop/* labels on a pull request (#1129).
+	if err := r.reconcilePRLoopWarnings(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile PR loop warnings: %w", err))
 	}
 	// Sync the agentloop:reverse-deps block on every open issue so an issue
 	// that is depended on by another open issue carries a visible back-link
@@ -601,6 +663,15 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// and is disabled when Config.BotUsername is empty (issue #597).
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
+	}
+	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
+	// from every prompt lane and the @-mention lane skips it too, so a plain
+	// comment left by a human would otherwise fall through silently. Post a
+	// one-time explanatory reply on the first new allowlisted comment after the
+	// escalation so the commenter learns the issue is paused and how to resume
+	// it (issue #1052).
+	if err := r.pollSupervisorFeedback(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("poll supervisor feedback: %w", err))
 	}
 	// Pushme: warn the operator when no agent has been launched for a
 	// configurable window. Runs last so r.stats.started already reflects
@@ -1481,7 +1552,12 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
-		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+		note += assistantMessagesNote(runDir)
+		// A watchdog kill is a runtime-budget timeout, not a generic crash:
+		// record errorKind:"timeout" so retro tooling buckets it with the
+		// handleTimeout paths instead of the catch-all "other" (issues #974,
+		// #1197).
+		writeRunStats(runDir, agent.Result{}, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
 }
@@ -1600,6 +1676,29 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
+	// Self-initiated wind-down signature (issue #1200): a PV-free worker that
+	// reached its own soft deadline stamps errorKind:"timeout" on the output
+	// stream, then exits cleanly after snapshotting the environment — so the
+	// Job never trips Kubernetes' DeadlineExceeded and Classify would not call
+	// it a timeout. Recognise the marker here and route it through the same
+	// MaxTimeouts resume budget; the snapshotted session and working tree are
+	// restored on the next run. classifyRunFailure still supplies the lock info
+	// (and any dispatcher-side detail); the reason/message fall back to the
+	// wind-down marker when the dispatcher has no timeout signal of its own.
+	if !res.Success && res.ErrorKind == agent.TimeoutErrorKind {
+		sf, _, info, classifyErr := r.classifyRunFailure(ctx, issue)
+		if classifyErr != nil {
+			slog.ErrorContext(ctx, "classify wind-down run failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
+		}
+		sf.Timeout = true
+		if sf.Reason == "" {
+			sf.Reason = "wind-down"
+		}
+		if sf.Message == "" {
+			sf.Message = res.ErrorMessage
+		}
+		return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+	}
 	// Mid-flight Job timeout signature: the stream produced JSON (so the
 	// agent did substantive work) but no terminal result, and the dispatcher
 	// reports a Job DeadlineExceeded with the container observed
@@ -1646,6 +1745,22 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
+			// If .credentials.json was replaced AFTER this run was dispatched, the
+			// operator already reconnected mid-flight. Skip arming the fleet-wide
+			// auth hold and redispatch against the fresh token (issue #1162).
+			if start, haveStart, sErr := r.store(issue.Number).LatestRunStart(); sErr != nil {
+				return sErr
+			} else if haveStart {
+				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) {
+					_ = lock.Release(r.lockPath(issue.Number))
+					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
+						return err
+					}
+					r.cleanup(issue.Number)
+					r.refreshAndSummarize(ctx, issue.Number)
+					return nil
+				}
+			}
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, scope, ok := rateLimitWait(res, r.now()); ok {
@@ -1696,7 +1811,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			return r.retryOrFail(ctx, p, issue, failNote(res)+stderrTail(runDir))
 		}
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir))
+		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir)+assistantMessagesNote(runDir))
 	}
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
@@ -1714,6 +1829,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	if res.Text == "" && promptHasCloseRoute(p) {
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, "agentloop: triage run produced no final message; every triage decision must state its reason. Not applied.")
+	}
+
+	// A report prompt's whole deliverable is the report it files as a new
+	// issue (see fileRepoCheckReport). An empty final message means there is
+	// nothing to file, so escalate rather than open a blank report issue.
+	if res.Text == "" && p.ReportIssue {
+		r.stats.finishedFail++
+		return r.fail(ctx, issue, "agentloop: repo-check run produced no report; every readiness check must state what it found. Not filed.")
 	}
 
 	// Chat-park route: the agent emitted the configured question-route
@@ -1754,7 +1877,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 
 	_ = lock.Release(r.lockPath(issue.Number))
-	if res.Text != "" {
+	switch {
+	case p.ReportIssue:
+		// File the run's report as a fresh, chained issue instead of
+		// commenting on the triggering issue. The trigger itself still
+		// transitions to OutputLabel below so it can be re-armed to run
+		// the check again. res.Text is non-empty (guarded above). The
+		// provenance footer is loaded from the run's acpx config the same
+		// way postResult does, so the report names the agent/account that
+		// produced it.
+		footer := runFooter(repoCheckAcpxConfig(runDir, r.Acpx))
+		if err := r.fileRepoCheckReport(ctx, issue.Number, res.Text, footer, filepath.Base(runDir)); err != nil {
+			r.stats.finishedFail++
+			return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not file the repo-check report: %v", err))
+		}
+	case res.Text != "":
 		override, err := r.postResult(ctx, p, issue, res.Text)
 		if err != nil {
 			return err
@@ -1865,7 +2002,11 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	// new event — for notification and for the park comment below.
 	episode := r.authEpisode()
 	newHold := cd.Reason != cooldownReasonAuth || authEpisodeOf(cd) != episode
-	if err := r.setAuthCooldown(until); err != nil {
+	// The account-stripped failure message: quoted in the park comment below and
+	// persisted on the cooldown so the Web UI banner can report the real cause
+	// instead of guessing "expired / revoked / 401" (issue #1163).
+	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
+	if err := r.setAuthCooldown(until, authHoldDetail(errMsg)); err != nil {
 		return err
 	}
 	_ = lock.Release(r.lockPath(issue.Number))
@@ -1873,7 +2014,6 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 		return err
 	}
 	r.cleanup(issue.Number)
-	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
 	uiLink := fmt.Sprintf("%s/issues/%s/%d", uiLinkBaseURL, r.Repo.Name, issue.Number)
 	// One park comment per issue per auth event: the fingerprint of the failing
 	// credentials is the idempotency key, so re-entering the hold after the
@@ -1944,6 +2084,14 @@ func (r *Runner) holdForCI(ctx context.Context, p *config.Prompt, issue forges.I
 	// Release the merge-fix lane: the resumed healing run has finished and
 	// the issue is no longer occupying the InProcessLabel slot for it.
 	_ = st.Delete(mergeFixActiveKey)
+	// A fresh entry into the CI gate begins a new "no PR yet" streak, so drop
+	// any stale no-PR watchdog timer and the supervisor-parked retry marker
+	// left by an earlier gate sojourn — otherwise a marker set while the issue
+	// was parked under SupervisorLabel in a previous episode could mis-fire an
+	// immediate re-queue against this run (issue #1233). The retry BUDGET
+	// (noCodePRRetriesKey) is deliberately preserved so re-queues stay bounded.
+	_ = st.Delete(noCodePRSinceKey)
+	_ = st.Delete(noCodePRSupervisorParkedKey)
 	if err := st.PruneRuns(r.Repo.Config.RateLimitWindow+cleanupRunMargin, cleanupKeepRuns, r.now()); err != nil {
 		slog.ErrorContext(ctx, "prune runs failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
@@ -2306,6 +2454,7 @@ func (r *Runner) retryOrFail(ctx context.Context, p *config.Prompt, issue forges
 	note := r.retryDeclinedNote(issue.Number, p, base)
 	if runDir, ok, _ := r.store(issue.Number).LatestRunDir(); ok {
 		note += runningCommandNote(runDir)
+		note += assistantMessagesNote(runDir)
 	}
 	// fail() appends the "View detailed output in AgentLoop UI" deep-link
 	// itself — the per-run Web UI page is where the newly-captured worker
@@ -2454,6 +2603,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 			p.Timeout, sf.Reason, count, p.MaxTimeouts)
 		note += runningCommandNote(runDir)
 		note += stderrTail(runDir)
+		note += assistantMessagesNote(runDir)
 		// fail() appends the per-run Web UI deep-link itself (issue #703).
 		return r.fail(ctx, issue, note)
 	}
@@ -2701,6 +2851,16 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 // bumpSessionGen in locks.go — including why acpx's "agent needs reconnect"
 // banner is NOT an example of a broken session (issue #801).
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
+	return r.failWithLabels(ctx, issue, note, r.escalationLabels(issue))
+}
+
+// failWithLabels is fail with the escalated label set computed by the caller,
+// so a caller can revert an extra label beyond the standard *-in-process ->
+// InputLabel reversion (the no-PR watchdog reverts CIGateLabel -> InputLabel so
+// clearing NeedSupervisor re-dispatches the code phase — issue #1231).
+// Everything else — the restart footer, session-generation bump and cleanup —
+// is identical to fail.
+func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note string, labels []string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
 		// Every escalation comment gets a link into the AgentLoop Web UI so the
@@ -2714,7 +2874,7 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, r.escalationLabels(issue)); err != nil {
+	if err := r.Tracker.SetLabels(ctx, issue.Number, labels); err != nil {
 		return err
 	}
 	if err := r.bumpSessionGen(issue.Number); err != nil {
@@ -2776,12 +2936,16 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(noCodePRSinceKey)
+	_ = r.store(n).Delete(noCodePRRetriesKey)
+	_ = r.store(n).Delete(noCodePRSupervisorParkedKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
+	_ = r.store(n).Delete(repoCheckReportKey)
+	_ = r.store(n).Delete(repoCheckLinkedKey)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
@@ -2935,6 +3099,17 @@ func (r *Runner) pollCIGates(ctx context.Context, p *config.Prompt) error {
 		// Skip already-escalated issues so the gate is not polled (and
 		// re-escalated) again after the supervisor has been notified.
 		if hasLabel(issue, SupervisorLabel) {
+			// Remember that this gate issue is parked under SupervisorLabel so
+			// that when an operator later clears the label the no-PR watchdog
+			// can treat it as an explicit "retry now" and re-queue immediately
+			// instead of waiting out a fresh ciPendingTimeout (issue #1233).
+			// Scope the marker to the shape that can actually consume it: the
+			// watchdog enabled (matching handleNoCodePRTick's early return) and
+			// no code PR recorded yet — so a PR-exists escalation neither
+			// carries a stale marker nor pays a per-tick meta write.
+			if err := r.markSupervisorParkedIfNoPR(p, issue); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: mark supervisor-parked: %w", issue.Number, err))
+			}
 			continue
 		}
 		if err := r.pollCIGateOne(ctx, p, issue); err != nil {
@@ -2990,6 +3165,13 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	// cleared: the PR-timeout deadline is no longer meaningful once the
 	// agent has opened one (issue #923).
 	_ = st.Delete(noCodePRSinceKey)
+	// A PR now exists, so the "code finished without opening a PR" retry budget
+	// no longer applies — reset it so a later genuine no-PR streak gets its own
+	// full allowance (issue #1231).
+	_ = st.Delete(noCodePRRetriesKey)
+	// A PR exists, so any pending "operator cleared NeedSupervisor, retry now"
+	// signal is moot — this issue is not in the no-PR shape (issue #1233).
+	_ = st.Delete(noCodePRSupervisorParkedKey)
 	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 		return err
 	}
@@ -3094,40 +3276,148 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 
 // handleNoCodePRTick advances the no-PR watchdog for one issue parked in
 // CIGateLabel that has no PR yet and none previously recorded. It records
-// (on the first observation) when the "gate set, no PR" streak began, then
-// escalates to NeedSupervisor once that streak exceeds p.CIPendingTimeout.
-// A zero p.CIPendingTimeout disables the watchdog and preserves the old
-// "wait forever" behaviour — matching handleCIPendingTick's semantics for
-// the same knob (issue #923).
+// (on the first observation) when the "gate set, no PR" streak began, then —
+// once that streak exceeds p.CIPendingTimeout — RE-QUEUES the code phase by
+// moving the issue back to p.InputLabel for a fresh code run, bounded by
+// p.MaxCIFixes re-queues; only once that budget is exhausted does it escalate
+// to NeedSupervisor. A zero p.CIPendingTimeout disables the watchdog and
+// preserves the old "wait forever" behaviour — matching handleCIPendingTick's
+// semantics for the same knob (issue #923).
 //
-// The typical trigger is a code prompt that reported success but never
-// pushed the branch / opened the PR; without this watchdog the issue sits
-// in CIGateLabel indefinitely because pollCIGateOne only records the PR
-// number after FindPRByBranchPrefix resolves one — a chicken-and-egg loop
-// that never advances on its own.
+// The typical trigger is a code prompt that reported success but never pushed
+// the branch / opened the PR; without this watchdog the issue sits in
+// CIGateLabel indefinitely because pollCIGateOne only records the PR number
+// after FindPRByBranchPrefix resolves one — a chicken-and-egg loop that never
+// advances on its own. Escalating immediately (as this used to) stranded the
+// issue: escalationLabels preserves CIGateLabel, so clearing NeedSupervisor
+// left the issue in the gate, re-armed the watchdog from zero and re-escalated
+// one CIPendingTimeout later — an infinite loop that the "remove NeedSupervisor
+// to retry" footer promised would re-dispatch but never did (issue #1231). The
+// re-queue turns "the agent forgot to push" into an automatic retry, and the
+// eventual escalation reverts CIGateLabel -> InputLabel so clearing the label
+// finally re-runs the code phase.
+// markSupervisorParkedIfNoPR records the supervisor-parked retry marker for a
+// gate issue skipped under SupervisorLabel, but only when it is in the shape
+// that handleNoCodePRTick can consume it: the no-PR watchdog is enabled and no
+// code PR has been recorded. Marking a PR-exists or watchdog-disabled issue
+// would leave a marker that never fires and only accumulates (issue #1233).
+func (r *Runner) markSupervisorParkedIfNoPR(p *config.Prompt, issue forges.Issue) error {
+	if p.CIPendingTimeout <= 0 {
+		return nil
+	}
+	st := r.store(issue.Number)
+	v, ok, err := st.Get(codePRNumberKey)
+	if err != nil {
+		return err
+	}
+	if ok && strings.TrimSpace(v) != "" {
+		return nil // a PR was recorded; not the no-PR shape that consumes this
+	}
+	return st.Set(noCodePRSupervisorParkedKey, "1")
+}
+
 func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	if p.CIPendingTimeout <= 0 {
 		return nil
 	}
 	st := r.store(issue.Number)
+	// An operator clearing NeedSupervisor from a no-PR gate issue is an
+	// explicit "retry now": pollCIGates set noCodePRSupervisorParkedKey while
+	// the issue was parked under SupervisorLabel, so its presence here (the
+	// label is now gone, or we would not have reached the gate poll) means the
+	// escalation was just cleared. Act on the timeout this tick instead of
+	// re-arming and waiting a fresh ciPendingTimeout before the first re-queue
+	// (issue #1233).
+	_, supervisorCleared, err := st.Get(noCodePRSupervisorParkedKey)
+	if err != nil {
+		return err
+	}
 	since, ok, err := readNoCodePRSince(st)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return st.Set(noCodePRSinceKey, r.now().UTC().Format(time.RFC3339))
+		if !supervisorCleared {
+			return st.Set(noCodePRSinceKey, r.now().UTC().Format(time.RFC3339))
+		}
+		// No timer yet, but the operator asked to retry now — treat the streak
+		// as starting this instant so the re-queue comment reports 0s rather
+		// than a spurious duration.
+		since = r.now()
 	}
 	elapsed := r.now().Sub(since)
-	if elapsed < p.CIPendingTimeout {
+	if !supervisorCleared && elapsed < p.CIPendingTimeout {
 		return nil
 	}
+	retries, err := readCounter(st, noCodePRRetriesKey)
+	if err != nil {
+		return err
+	}
+	if retries < p.MaxCIFixes {
+		return r.requeueNoCodePR(ctx, p, issue, elapsed, retries)
+	}
 	r.stats.noCodePRTimedOut++
-	return r.fail(ctx, issue, fmt.Sprintf(
+	// Revert CIGateLabel -> InputLabel on escalation so that once a supervisor
+	// clears NeedSupervisor the issue sits on the actionable code trigger and
+	// start() re-dispatches, instead of re-entering the gate and re-arming this
+	// watchdog forever (issue #1231).
+	labels := r.escalationLabelsWithRevert(issue, map[string]string{p.CIGateLabel: p.InputLabel})
+	return r.failWithLabels(ctx, issue, fmt.Sprintf(
 		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
-			"(noCodePRTimeout %s, reusing ciPendingTimeout). Possible causes: there was nothing to "+
-			"fix (e.g. a ci-failure whose CI is green again), the branch was committed locally but "+
-			"never pushed, or PR creation failed. Escalating so a human can inspect the run log.",
-		elapsed.Truncate(time.Second), p.CIPendingTimeout))
+			"(noCodePRTimeout %s, reusing ciPendingTimeout), and re-running the code phase %d time(s) "+
+			"still produced no PR. Possible causes: there was nothing to fix (e.g. a ci-failure whose "+
+			"CI is green again), the branch was committed locally but never pushed, or PR creation "+
+			"failed. Escalating so a human can inspect the run log.",
+		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries), labels)
+}
+
+// requeueNoCodePR moves a CI-gate issue whose code run finished without opening
+// a PR back to p.InputLabel for a fresh code run, incrementing the no-PR retry
+// counter (bounded by the caller against p.MaxCIFixes). It clears the watchdog
+// timers and any stale code-PR record, bumps the session generation and drops
+// the stored session name so the retry starts a brand-new acpx session (the
+// previous run demonstrably failed to push, so resuming it risks repeating the
+// same wedge), then posts an informational comment (no NeedSupervisor, no
+// restart footer). Issue #1231.
+func (r *Runner) requeueNoCodePR(ctx context.Context, p *config.Prompt, issue forges.Issue, elapsed time.Duration, retries int) error {
+	n := issue.Number
+	st := r.store(n)
+	// A CI-gate issue has no live lock (holdForCI released it), but release
+	// defensively so start() can acquire it for the re-dispatched run.
+	_ = lock.Release(r.lockPath(n))
+	if err := st.Set(noCodePRRetriesKey, strconv.Itoa(retries+1)); err != nil {
+		return err
+	}
+	_ = st.Delete(noCodePRSinceKey)
+	// Consume any "operator cleared NeedSupervisor, retry now" signal — this
+	// re-queue is that retry (issue #1233).
+	_ = st.Delete(noCodePRSupervisorParkedKey)
+	_ = st.Delete(ciPendingSinceKey)
+	// Defensive: none of these should be set in the "no PR ever recorded"
+	// shape, but clear any stale code-PR record so the fresh run is not
+	// mistaken for a run that already opened a PR.
+	_ = st.Delete(codePRNumberKey)
+	_ = st.Delete(codePRURLKey)
+	_ = st.Delete(codePRCIStatusKey)
+	// Fresh acpx session for the retry (see doc comment / bumpSessionGen).
+	if err := r.bumpSessionGen(n); err != nil {
+		return err
+	}
+	_ = st.Delete(sessionKey)
+	if err := r.Tracker.CreateComment(ctx, n, fmt.Sprintf(
+		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
+			"(noCodePRTimeout %s, reusing ciPendingTimeout). Re-running the code phase (attempt %d of %d) "+
+			"with a fresh session — the previous run may have committed locally without pushing, or PR "+
+			"creation may have failed.",
+		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries+1, p.MaxCIFixes)); err != nil {
+		return err
+	}
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	r.stats.noCodePRRequeued++
+	r.refreshAndSummarize(ctx, n)
+	return nil
 }
 
 // readNoCodePRSince parses the persisted "gate set without a PR" streak
@@ -4054,6 +4344,83 @@ func runningCommandNote(runDir string) string {
 	}
 }
 
+// assistantTailMaxMessages bounds how many trailing assistant messages
+// assistantMessagesNote lifts into a failure comment. Three is enough to show
+// the agent's last narration (e.g. "running the test sweep" → "everything
+// green" → "let me verify the opt-in") without flooding the comment — the
+// exact shape the run that motivated this left on the PVC (issue #1197).
+const assistantTailMaxMessages = 3
+
+// assistantTailMaxCharsPerMessage caps each surfaced message so one very long
+// assistant turn cannot push the comment past the tracker's per-comment length
+// limit. The head carries the point of a narration message ("Everything green.
+// Let me run …"), so truncation keeps the start and marks the cut.
+const assistantTailMaxCharsPerMessage = 1200
+
+// assistantMessagesNote reads the trailing assistant messages from runDir's
+// output.json and renders them as a collapsible block suitable for appending
+// to a failure/timeout escalation, so a supervisor can see what the agent was
+// doing when the run was killed without grepping output.json on the PVC. A run
+// killed at the Job deadline stops mid-work and writes no final summary, so
+// these last narration messages are the only record of how far it got — and
+// they are already on disk, merely never surfaced (issue #1197).
+//
+// Returns "" when the transcript carries no assistant message (empty stream,
+// or the agent never narrated) so callers can append it unconditionally. Like
+// runningCommandNote it carries per-run content, so it must be appended to the
+// escalation note only — never folded into the crash signature that same-run
+// streak detection keys on (see retryOrFail, issue #652).
+func assistantMessagesNote(runDir string) string {
+	if runDir == "" {
+		return ""
+	}
+	msgs := agent.LastAssistantMessages(runDir, assistantTailMaxMessages)
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n<details><summary>last agent messages before the run was stopped</summary>\n\n")
+	for i, m := range msgs {
+		if i > 0 {
+			// A blank line between blockquotes renders them as separate quotes.
+			b.WriteString("\n")
+		}
+		b.WriteString(quoteMarkdown(truncateAssistantMessage(m)))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n</details>")
+	return b.String()
+}
+
+// truncateAssistantMessage caps a single assistant message so a long turn does
+// not blow the comment length limit. It keeps the head (where a narration
+// message states its point) and appends a marker so the supervisor knows there
+// was more.
+func truncateAssistantMessage(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= assistantTailMaxCharsPerMessage {
+		return s
+	}
+	cut := s[:assistantTailMaxCharsPerMessage]
+	// Back off to the last valid UTF-8 boundary so truncation never splits a
+	// multi-byte rune into a replacement character.
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return strings.TrimRight(cut, " \t\r\n") + " … (truncated)"
+}
+
+// quoteMarkdown prefixes every line of s with "> " so it renders as a Markdown
+// blockquote — matching how the run that motivated this quoted the recovered
+// messages in the issue (issue #1197).
+func quoteMarkdown(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		lines[i] = "> " + ln
+	}
+	return strings.Join(lines, "\n")
+}
+
 // startFailureTail reads runDir/start-failure.json and renders its Reason
 // and Message as a fenced tail suitable for appending to an escalation
 // comment. Returns "" when the sidecar is absent, unreadable or empty.
@@ -4947,6 +5314,14 @@ type cooldownFile struct {
 	// exactly what Claude reported rather than only our derived countdown
 	// (issue #1145). Empty on auth / legacy cooldowns.
 	Message string `json:"message,omitempty"`
+
+	// Detail is the sanitized error the failing run reported when the auth
+	// hold was armed (see setAuthCooldown). The Web UI surfaces it verbatim
+	// so the banner describes what actually happened — the classifier does
+	// not distinguish an expired token from a revoked one or a 401 from any
+	// other authentication_failed, so the copy must not either (issue #1163).
+	// Empty on rate-limit cooldowns and on legacy auth files.
+	Detail string `json:"detail,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -5011,18 +5386,11 @@ func (r *Runner) getCooldown() (time.Time, error) {
 }
 
 // authHoldReleased reports whether the auth hold recorded in cd is over: the
-// credentials must be unexpired AND different from the ones that failed.
+// credentials must be unexpired AND different from the ones that failed. The
+// rule lives in agent.AuthHoldReleased so the Web UI banner reader applies
+// exactly the same test (issue #1163).
 func (r *Runner) authHoldReleased(cd cooldownFile) bool {
-	home := os.Getenv("HOME")
-	if !agent.AuthCredentialsValid(home, r.now()) {
-		return false
-	}
-	if cd.Creds == "" {
-		// Legacy hold (pre-#794): no fingerprint to compare, so fall back to
-		// the expiry-only rule rather than pinning the loop until the backstop.
-		return true
-	}
-	return agent.CredentialsFingerprint(home) != cd.Creds
+	return agent.AuthHoldReleased(os.Getenv("HOME"), r.now(), cd.Creds)
 }
 
 // authEpisode identifies the current auth event by the credentials on disk:
@@ -5055,14 +5423,39 @@ func (r *Runner) setRateLimitCooldown(until time.Time, scope, message string) er
 
 // setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733),
 // fingerprinting the credentials that just failed so the hold survives until
-// they are replaced (issue #794). The backstop until value bounds the wait if
-// nobody ever reconnects.
-func (r *Runner) setAuthCooldown(until time.Time) error {
+// they are replaced (issue #794). detail is the sanitized failure the run
+// reported, carried through so the Web UI banner can quote it (issue #1163).
+// The backstop until value bounds the wait if nobody ever reconnects.
+//
+// Note on soundness (issue #1162): finishOne guards entry to handleAuthHold by
+// asserting credentials mtime <= run start time. Because any mid-flight
+// reconnect bypasses the hold, the credentials on disk here are provably
+// unchanged since the run began, ensuring the recorded fingerprint accurately
+// reflects the credential that actually failed.
+func (r *Runner) setAuthCooldown(until time.Time, detail string) error {
 	return r.writeCooldown(cooldownFile{
 		Until:  until,
 		Reason: cooldownReasonAuth,
 		Creds:  agent.CredentialsFingerprint(os.Getenv("HOME")),
+		Detail: detail,
 	})
+}
+
+// authHoldDetailMax caps the persisted failure message so a runaway stderr tail
+// cannot bloat cooldown.json or the banner. One line, generously sized.
+const authHoldDetailMax = 300
+
+// authHoldDetail normalizes a failure message for storage on the cooldown and
+// display in the Web UI banner: collapsed to a single line and truncated. It is
+// already account-stripped by the caller; acpx session banners are stripped so
+// a cosmetic "agent starting" line never masquerades as the failure.
+func authHoldDetail(msg string) string {
+	msg = strings.TrimSpace(stripAcpxSessionBanner(msg))
+	msg = strings.Join(strings.Fields(msg), " ")
+	if r := []rune(msg); len(r) > authHoldDetailMax {
+		msg = strings.TrimSpace(string(r[:authHoldDetailMax])) + "…"
+	}
+	return msg
 }
 
 func (r *Runner) writeCooldown(cd cooldownFile) error {

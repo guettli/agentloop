@@ -16,6 +16,12 @@ type tickStats struct {
 	// (not the prompt name) so the log line is greppable for a specific label.
 	inputs map[string]int
 
+	// repoTriggerOnly marks a tick that ran only the repo-triggered-job scan
+	// (a push wake, issue #1224). Every other counter is 0 on such a tick
+	// because the lanes were skipped, not because they were empty — the log
+	// line says so rather than leaving the two indistinguishable.
+	repoTriggerOnly bool
+
 	// started counts agents successfully launched this tick (acpx.Start
 	// returned without error). watchStartup-detected early crashes therefore
 	// appear as both started and finished_fail.
@@ -70,9 +76,20 @@ type tickStats struct {
 	// forgot to push the branch (issue #923).
 	noCodePRTimedOut int
 
+	// noCodePRRequeued counts issues whose code phase was automatically
+	// re-queued this tick (moved back to InputLabel for a fresh code run)
+	// because the code prompt finished without opening a PR and the no-PR
+	// retry budget was not yet exhausted (issue #1231).
+	noCodePRRequeued int
+
 	// supervisorNotified counts NeedSupervisor issues for which a notification
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
+
+	// supervisorRepliesPosted counts NeedSupervisor issues for which the
+	// one-time explanatory reply was posted this tick because an allowlisted
+	// human left a new comment on the escalation (see pollSupervisorFeedback).
+	supervisorRepliesPosted int
 
 	// issueUpdated counts successful agent runs that were resumed because
 	// the user updated the issue between the agent's start and its
@@ -226,6 +243,13 @@ func newTickStats() *tickStats {
 // to see how many issues that prompt saw on each tick.
 func (s *tickStats) log(loopName string) {
 	attrs := []any{"component", "loop", "loop", loopName}
+	// A push-woken tick runs only the repo-trigger scan, so every counter
+	// below reads 0 for a reason that is not "nothing to do" (issue #1224).
+	// Without this key an input.<label>=0 on a narrowed tick is
+	// indistinguishable from an empty queue on a full one.
+	if s.repoTriggerOnly {
+		attrs = append(attrs, "repo_trigger_only", true)
+	}
 
 	keys := make([]string, 0, len(s.inputs))
 	for k := range s.inputs {
@@ -251,7 +275,9 @@ func (s *tickStats) log(loopName string) {
 		"ci_pending_timed_out", s.ciPendingTimedOut,
 		"code_pr_closed", s.codePRClosed,
 		"no_code_pr_timed_out", s.noCodePRTimedOut,
+		"no_code_pr_requeued", s.noCodePRRequeued,
 		"supervisor_notified", s.supervisorNotified,
+		"supervisor_replies", s.supervisorRepliesPosted,
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,

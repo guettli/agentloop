@@ -552,3 +552,39 @@ func LastRunEndState(runDir string) (EndState, Entry) {
 	}
 	return EndGeneratingMsg, Entry{}
 }
+
+// LastAssistantMessages returns the trailing assistant messages from runDir's
+// output.json, oldest first, capped at the last n. It is the diagnostic the
+// loop surfaces in a failure comment so an operator can see what the agent was
+// doing when a run was killed: a timeout at the Job deadline stops the stream
+// mid-work and leaves no final summary, so the last few narration messages are
+// the only on-disk record of how far the run actually got (issue #1197). The
+// evidence is already on the PVC — this just lifts it into the comment instead
+// of requiring a `kubectl exec` grep of output.json.
+//
+// Only agent_message entries carrying non-blank text are returned; thoughts,
+// tool calls, user messages and the terminal result are skipped. A missing,
+// unreadable or message-less transcript yields nil, so callers can append the
+// result unconditionally. n <= 0 also yields nil.
+func LastAssistantMessages(runDir string, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	t, err := ReadTranscript(runDir)
+	if err != nil {
+		return nil
+	}
+	var msgs []string
+	for _, e := range t.Entries {
+		if e.Kind != EntryAgentMessage {
+			continue
+		}
+		if text := strings.TrimSpace(e.Text); text != "" {
+			msgs = append(msgs, text)
+		}
+	}
+	if len(msgs) > n {
+		msgs = msgs[len(msgs)-n:]
+	}
+	return msgs
+}

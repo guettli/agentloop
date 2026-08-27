@@ -343,9 +343,9 @@ func TestEncodeDecodePendingFeedback(t *testing.T) {
 // TestRenderPlanFeedbackComment asserts the comment body shape: it starts
 // with agentloopCommentPrefix (so filterCommentsByAuthor drops it on the
 // next tick and the loop does not self-trigger), embeds the AgentLoop UI
-// deep-link to the plan-diff page, and renders one blockquote per quoted
-// feedback comment with a clickable link back to the source when
-// HTMLURL is known.
+// deep-link to the plan-diff page, and renders one compact reference line per
+// addressed feedback comment with a clickable link back to the source when
+// HTMLURL is known. The comment bodies must not be re-quoted.
 func TestRenderPlanFeedbackComment(t *testing.T) {
 	body := renderPlanFeedbackComment("demo", 7, []pendingFeedbackComment{
 		{ID: 100, Author: "alice", Body: "first feedback line\nsecond line", HTMLURL: "https://example/issuecomment/100"},
@@ -357,38 +357,30 @@ func TestRenderPlanFeedbackComment(t *testing.T) {
 	for _, want := range []string{
 		uiLinkBaseURL + "/issues/demo/7/plan-diff",
 		"### Feedback addressed",
-		"> @alice ([comment 100](https://example/issuecomment/100)):",
-		"> first feedback line",
-		"> second line",
-		"> @bob (comment 101):",
-		"> later feedback",
+		"- @alice ([comment 100](https://example/issuecomment/100))",
+		"- @bob (comment 101)",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q; got:\n%s", want, body)
 		}
 	}
-}
-
-// TestRenderPlanFeedbackCommentTruncates: a comment longer than the cap
-// is truncated and the marker points back to the source so the reader can
-// still find the full text. Without the cap a megabyte-long comment would
-// blow past the forge's comment-body limit.
-func TestRenderPlanFeedbackCommentTruncates(t *testing.T) {
-	long := strings.Repeat("z", maxQuotedFeedbackBytes+200)
-	body := renderPlanFeedbackComment("demo", 1, []pendingFeedbackComment{
-		{ID: 9, Author: "alice", Body: long, HTMLURL: "https://example/c/9"},
-	})
-	if got := strings.Count(body, "z"); got != maxQuotedFeedbackBytes {
-		t.Errorf("quoted body should be capped at %d bytes; got %d", maxQuotedFeedbackBytes, got)
-	}
-	if !strings.Contains(body, "…(truncated, see [comment 9](https://example/c/9))") {
-		t.Errorf("truncation marker missing; got:\n%s", body)
+	// The whole point of the change: the addressed comment bodies are
+	// referenced, not re-quoted, so their text never appears in the note.
+	for _, unwanted := range []string{
+		"first feedback line",
+		"second line",
+		"later feedback",
+		">",
+	} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("body should not re-quote feedback; found %q in:\n%s", unwanted, body)
+		}
 	}
 }
 
 // TestPublishPlanPRPostsFeedbackComment: when pollPRFeedbackOne persisted
 // pending feedback + the prev plan, a successful publishPlanPR follows the
-// body write with a CreateComment that quotes the feedback and clears the
+// body write with a CreateComment that references the feedback and clears the
 // pending keys.
 func TestPublishPlanPRPostsFeedbackComment(t *testing.T) {
 	f := newFake()
@@ -423,13 +415,15 @@ func TestPublishPlanPRPostsFeedbackComment(t *testing.T) {
 	got := f.comments[1][0]
 	for _, want := range []string{
 		"agentloop: revised the plan",
-		"address the empty case",
-		"@guettli",
+		"- @guettli (comment 42)",
 		"plan-diff",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("comment missing %q; got:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "address the empty case") {
+		t.Errorf("comment should not re-quote the feedback body; got:\n%s", got)
 	}
 	if _, ok, _ := st.Get(pendingPlanFeedbackKey); ok {
 		t.Errorf("pendingPlanFeedbackKey should be wiped after posting")

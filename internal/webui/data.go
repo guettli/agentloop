@@ -410,6 +410,17 @@ type CooldownView struct {
 	// stripped) the cooldown was written from, shown verbatim in the banner
 	// (issue #1145). Empty on auth / legacy cooldowns.
 	Message string `json:"message,omitempty"`
+
+	// Creds fingerprints the Claude OAuth token that was on disk when an auth
+	// hold was armed. AuthHeldLoops compares it against the current credentials
+	// so a hold that a reconnect already resolved is not reported as still held
+	// (issue #1163) — the same release rule the loop runner applies. Empty on
+	// rate-limit cooldowns and legacy auth files.
+	Creds string `json:"creds,omitempty"`
+	// Detail is the sanitized failure the run reported when the auth hold was
+	// armed, so the reconnect banner can quote what actually happened rather
+	// than assert an unverified "expired / revoked / 401" (issue #1163).
+	Detail string `json:"detail,omitempty"`
 }
 
 // CooldownReasonAuth mirrors the loop package's cooldownReasonAuth. The webui
@@ -846,6 +857,11 @@ type Data struct {
 
 	DataDir string
 
+	// results memoizes parsed run Results by output-file identity. Zero value
+	// is a usable empty cache, so every existing Data construction (including
+	// the ones in tests) keeps working untouched. See resultcache.go.
+	results resultCache
+
 	// GlobalLockFile is the path to the global lock file, relative to nothing
 	// (callers pass the full path so this package does not need to repeat
 	// main's globalLockFile constant).
@@ -1010,6 +1026,8 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 		Reason  string    `json:"reason"`
 		Scope   string    `json:"scope"`
 		Message string    `json:"message"`
+		Creds   string    `json:"creds"`
+		Detail  string    `json:"detail"`
 	}
 	if err := json.Unmarshal(data, &cd); err != nil {
 		return CooldownView{}, err
@@ -1017,27 +1035,48 @@ func (d *Data) Cooldown(loopName string) (CooldownView, error) {
 	if cd.Until.IsZero() {
 		return CooldownView{}, nil
 	}
-	return CooldownView{Held: true, Until: cd.Until.UTC(), Reason: cd.Reason, Scope: cd.Scope, Message: cd.Message}, nil
+	return CooldownView{Held: true, Until: cd.Until.UTC(), Reason: cd.Reason, Scope: cd.Scope, Message: cd.Message, Creds: cd.Creds, Detail: cd.Detail}, nil
+}
+
+// AuthHeldLoop names a loop parked in an unreleased auth-hold cooldown, with the
+// sanitized failure its runs reported when the hold was armed (Detail, possibly
+// empty for a legacy file).
+type AuthHeldLoop struct {
+	Name   string
+	Detail string
 }
 
 // AuthHeldLoops returns the loops currently parked in an auth-hold cooldown
-// that has not yet lapsed — the loops whose agent runs are failing to
-// authenticate right now. A loop whose cooldown file is missing or malformed
-// is simply not held; a broken file must not hide the banner for the others.
-func (d *Data) AuthHeldLoops(now time.Time) []string {
+// that has not yet lapsed AND that an operator reconnect has not already
+// resolved — the loops whose agent runs are genuinely failing to authenticate
+// right now. A loop whose cooldown file is missing or malformed is simply not
+// held; a broken file must not hide the banner for the others.
+//
+// home is the $HOME whose .claude/.credentials.json holds the current token.
+// A hold is dropped once that token differs from the one recorded on the
+// cooldown — the same release rule getCooldown / effectiveCooldown apply in the
+// loop package (agent.AuthHoldReleased). Without it the banner kept telling the
+// operator to reconnect until the parked loop happened to tick and delete the
+// file, which for an idle loop could be minutes — exactly when the operator is
+// watching the UI to confirm their reconnect worked (issue #1163).
+func (d *Data) AuthHeldLoops(now time.Time, home string) []AuthHeldLoop {
 	loops, err := d.Loops()
 	if err != nil {
 		return nil
 	}
-	var held []string
+	var held []AuthHeldLoop
 	for _, l := range loops {
 		cd, err := d.Cooldown(l.Name)
 		if err != nil {
 			continue
 		}
-		if cd.Held && cd.Reason == CooldownReasonAuth && now.Before(cd.Until) {
-			held = append(held, l.Name)
+		if !cd.Held || cd.Reason != CooldownReasonAuth || !now.Before(cd.Until) {
+			continue
 		}
+		if agent.AuthHoldReleased(home, now, cd.Creds) {
+			continue
+		}
+		held = append(held, AuthHeldLoop{Name: l.Name, Detail: cd.Detail})
 	}
 	return held
 }
@@ -2280,7 +2319,7 @@ func (d *Data) runsWindow(loopName string, issueNum int, metaDir string, offset,
 	for _, t := range starts[offset:end] {
 		runDir := filepath.Join(metaDir, runDirName(t))
 		var res *agent.Result
-		if r, err := agent.ReadResult(runDir); err == nil {
+		if r, err := d.readResult(runDir); err == nil {
 			res = &r
 		}
 		name := filepath.Base(runDir)
@@ -2401,7 +2440,7 @@ func (d *Data) readIssue(loopName string, n int, repo *config.Repo, now time.Tim
 			v.HasLatestRun = true
 			v.LatestRunStart = t
 		}
-		if r, err := agent.ReadResult(runDir); err == nil {
+		if r, err := d.readResult(runDir); err == nil {
 			v.Result = &r
 		}
 	}
@@ -2575,7 +2614,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	if t, ok := runStartFromName(runName); ok {
 		rd.Start = t
 	}
-	if r, err := agent.ReadResult(runDir); err == nil {
+	if r, err := d.readResult(runDir); err == nil {
 		rd.Result = &r
 	}
 	if cfg, ok := readRunConfig(runDir); ok {

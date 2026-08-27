@@ -22,6 +22,15 @@ loop/plan-in-process   (InProcessLabel — an agent is working)
 globally excluded until a human removes it; agentloop then restores the
 issue's `InputLabel` and dispatches a fresh agent.
 
+Because an escalated issue is skipped by every prompt lane (and by the
+`@`-mention answer lane), a plain comment left on it would otherwise go
+unacknowledged. To close that gap, agentloop watches `NeedSupervisor`
+issues and, on the first new comment from an allowlisted author after an
+escalation, posts a single explanatory reply — the issue is paused, and
+removing the label resumes it. The reply is once per escalation (a
+supervisor and reporter can keep discussing without agentloop chiming
+in), and it re-arms when the label is cleared and later re-applied.
+
 AgentLoop enforces `loop/*` uniqueness itself (most forges have no
 mutually-exclusive label groups). Missing labels are created on first
 run.
@@ -53,10 +62,29 @@ agent to fix failures along the way.
 the ordinary "CI has been reporting pending on the PR for too long" case
 and — since #923 — the "the code agent finished but no PR was ever
 opened for this issue" case (typically a run that committed locally but
-failed to push the branch). Both watchdogs escalate to `NeedSupervisor`
-once the timer expires, and both are disabled by setting
+failed to push the branch). Both are disabled by setting
 `ciPendingTimeout: 0` (preserving the pre-watchdog "wait forever"
 behaviour).
+
+The two watchdogs resolve their timeout differently. The CI-pending
+watchdog escalates to `NeedSupervisor` straight away (a PR exists, so a
+human needs to look). The no-PR watchdog instead **re-queues the code
+phase** — it moves the issue from `loop/code-ci-pending` back to
+`loop/code` for a fresh code run (fresh acpx session), bounded by
+`maxCIFixes` re-queues, so "the agent forgot to push" self-heals. Only
+once that budget is exhausted does it escalate to `NeedSupervisor`, and
+that escalation reverts the gate label back to `loop/code` — so removing
+`NeedSupervisor` re-runs the code phase instead of dropping the issue
+back into the gate to re-arm the watchdog and re-escalate forever (#1231).
+
+If a no-PR gate issue is escalated with the gate label preserved — a
+pre-#1231 escalation, or a human who set `NeedSupervisor` manually — then
+clearing `NeedSupervisor` re-queues the code phase **immediately** rather
+than waiting out a fresh `ciPendingTimeout`: while the issue is parked
+under `NeedSupervisor` the gate poll records a marker, and the next tick
+after the label is cleared treats it as an explicit "retry now" (still
+bounded by `maxCIFixes`). So the documented "remove `NeedSupervisor` to
+retry" action takes effect at once (#1233).
 
 The built-in `code` prompt declares a `no-change` route
 (`loop/code → loop/code-done`) for the case where the requested change is

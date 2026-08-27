@@ -286,3 +286,37 @@ func TestInferAcpxConfigPathMissingLoopErrors(t *testing.T) {
 		t.Errorf("error should name the missing loop, got: %v", err)
 	}
 }
+
+func TestEnsureDevEnvNoScriptIsNoop(t *testing.T) {
+	// A clone without scripts/ensure-env.sh must be a silent no-op, not a panic
+	// or failure (issue #1216).
+	ensureDevEnv(context.Background(), t.TempDir())
+}
+
+func TestEnsureDevEnvRunsScript(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "ran")
+	script := "#!/usr/bin/env bash\ntouch \"" + marker + "\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "ensure-env.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ensureDevEnv(context.Background(), dir)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("ensure-env.sh was not executed: %v", err)
+	}
+}
+
+func TestEnsureDevEnvNonFatalOnScriptError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A script that exits non-zero must not fail the caller.
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "ensure-env.sh"), []byte("#!/usr/bin/env bash\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ensureDevEnv(context.Background(), dir) // must return without panicking
+}

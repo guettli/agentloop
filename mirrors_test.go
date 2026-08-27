@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 	"github.com/guettli/agentloop/internal/webhook"
 )
 
-// fakeRepo returns a minimal *config.Repo suitable for installWebhookOnce in
+// fakeRepo returns a minimal *config.Repo suitable for ensureWebhookInstalled in
 // tests that only exercise the disabled/unknown branches (no real EnsureWebhook
 // is called because the function returns before consulting the config).
 func fakeRepo(name string) *config.Repo {
@@ -197,10 +198,10 @@ func TestMarkDirtyFromWebhookSuppressesSelfEchoByState(t *testing.T) {
 	})
 }
 
-// When the daemon secret / base URL are unset, installWebhookOnce records the
+// When the daemon secret / base URL are unset, ensureWebhookInstalled records the
 // disabled state on the loopMirror; the runner can then surface it on every
 // input issue. Issue #540.
-func TestInstallWebhookOnceRecordsDisabled(t *testing.T) {
+func TestEnsureWebhookInstalledRecordsDisabled(t *testing.T) {
 	cases := []struct {
 		name, secret, base string
 		wantSubstr         string
@@ -215,7 +216,7 @@ func TestInstallWebhookOnceRecordsDisabled(t *testing.T) {
 			lm := &loopMirror{}
 			// Probe directly: avoid building a full *config.Repo / tracker.New
 			// detour just to exercise the disabled branch.
-			r.installWebhookOnce(context.Background(), lm, fakeRepo("demo"))
+			r.ensureWebhookInstalled(context.Background(), lm, fakeRepo("demo"))
 			if lm.webhookOK {
 				t.Fatalf("webhookOK=true, want false")
 			}
@@ -322,5 +323,115 @@ func TestWebhookDeliveryRecordWriteIsRateLimited(t *testing.T) {
 	r.noteWebhookDelivery("demo")
 	if got := r.readDelivery("demo"); !got.Equal(later) {
 		t.Errorf("persisted=%v, want the refreshed %v", got, later)
+	}
+}
+
+// --- webhook event set / install policy (issue #1224) ---
+
+func TestWebhookEventSetKeyDistinguishesTheTwoSets(t *testing.T) {
+	if webhookEventSetKey(false) == webhookEventSetKey(true) {
+		t.Fatal("the two event sets must not share a key, or flipping the flag never re-installs")
+	}
+}
+
+// installRepo builds a repo whose EnsureWebhook fails locally: the RepoURL
+// does not parse, so the installer errors before any network call. That is
+// enough to observe the attempt policy without a fake forge.
+func installRepo(name string, repoTriggeredJobs bool) *config.Repo {
+	return &config.Repo{Name: name, Config: &config.Config{
+		RepoURL:           "not-a-valid-repo-url",
+		RepoTriggeredJobs: repoTriggeredJobs,
+	}}
+}
+
+// A failing install must be attempted once per process, not on every tick.
+// The shared forge token expiring is a recurring event here, and re-attempting
+// every tick means three HTTP calls and an ERROR line per loop, forever.
+func TestEnsureWebhookInstalledDoesNotRetryAFailureEveryTick(t *testing.T) {
+	ctx := context.Background()
+	r := newMirrorRegistry(ctx, t.TempDir(), nil, "https://example.test", "s3cret")
+	lm := &loopMirror{}
+	repo := installRepo("demo", false)
+
+	r.ensureWebhookInstalled(ctx, lm, repo)
+	if lm.webhookOK {
+		t.Fatal("precondition: this install is expected to fail")
+	}
+	first := lm.webhookReason
+	if first == "" {
+		t.Fatal("precondition: a failure records a reason")
+	}
+
+	// Mark the reason so a second attempt is detectable.
+	lm.webhookReason = "sentinel"
+	r.ensureWebhookInstalled(ctx, lm, repo)
+	if lm.webhookReason != "sentinel" {
+		t.Errorf("install was re-attempted with unchanged config (reason rewritten to %q)", lm.webhookReason)
+	}
+}
+
+// ...but flipping RepoTriggeredJobs changes the desired event set, so the hook
+// must be re-installed — otherwise a loop that gains the feature keeps a hook
+// that never delivers a push, and the docs promise it takes effect next tick.
+func TestEnsureWebhookInstalledReattemptsWhenTheEventSetChanges(t *testing.T) {
+	ctx := context.Background()
+	r := newMirrorRegistry(ctx, t.TempDir(), nil, "https://example.test", "s3cret")
+	lm := &loopMirror{}
+
+	r.ensureWebhookInstalled(ctx, lm, installRepo("demo", false))
+	lm.webhookReason = "sentinel"
+
+	r.ensureWebhookInstalled(ctx, lm, installRepo("demo", true))
+	if lm.webhookReason == "sentinel" {
+		t.Error("enabling repo-triggered jobs did not re-attempt the install")
+	}
+
+	// And back off again.
+	lm.webhookReason = "sentinel2"
+	r.ensureWebhookInstalled(ctx, lm, installRepo("demo", false))
+	if lm.webhookReason == "sentinel2" {
+		t.Error("disabling repo-triggered jobs did not re-attempt the install")
+	}
+}
+
+// The disabled branch (no daemon secret / base URL) returns before recording an
+// attempt, so configuring the secret later must still install.
+func TestEnsureWebhookInstalledStillInstallsAfterTheDisabledBranch(t *testing.T) {
+	ctx := context.Background()
+	lm := &loopMirror{}
+	repo := installRepo("demo", false)
+
+	disabled := newMirrorRegistry(ctx, t.TempDir(), nil, "", "")
+	disabled.ensureWebhookInstalled(ctx, lm, repo)
+	if lm.webhookAttemptedFor != "" {
+		t.Fatalf("the disabled branch recorded an attempt: %q", lm.webhookAttemptedFor)
+	}
+
+	enabled := newMirrorRegistry(ctx, t.TempDir(), nil, "https://example.test", "s3cret")
+	enabled.ensureWebhookInstalled(ctx, lm, repo)
+	if lm.webhookAttemptedFor == "" {
+		t.Error("install was never attempted once the daemon was configured")
+	}
+}
+
+// Two concurrent callers must not both run the install: it is list-then-create,
+// so a real race could create two hooks. sync.Once used to guarantee this.
+func TestEnsureWebhookInstalledSerializesConcurrentCallers(t *testing.T) {
+	ctx := context.Background()
+	r := newMirrorRegistry(ctx, t.TempDir(), nil, "https://example.test", "s3cret")
+	lm := &loopMirror{}
+	repo := installRepo("demo", false)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.ensureWebhookInstalled(ctx, lm, repo)
+		}()
+	}
+	wg.Wait()
+	if lm.webhookAttemptedFor != webhookEventSetKey(false) {
+		t.Errorf("webhookAttemptedFor = %q, want %q", lm.webhookAttemptedFor, webhookEventSetKey(false))
 	}
 }

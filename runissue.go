@@ -9,6 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/doctor"
+	"github.com/guettli/agentloop/internal/envsnap"
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/sessionsnap"
@@ -129,6 +133,12 @@ func newRunIssueCmd() *cobra.Command {
 					os.Exit(preflightExitCode)
 				}
 			}
+			// Provision the local toolchain (task/golangci-lint/deadcode/prek) so
+			// an agent working on this repo can reproduce the CI `task check`
+			// gate before pushing (issue #1216). Best-effort: a repo without the
+			// script, or a flaky install, is a logged no-op — never a preflight
+			// failure.
+			ensureDevEnv(cmd.Context(), cloneDir)
 			if err := workerPreflight(cmd.Context(), cloneDir); err != nil {
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
@@ -211,44 +221,99 @@ func newRunIssueCmd() *cobra.Command {
 				OutputPath: outputPath,
 				StderrPath: stderrPath,
 			}
-			// In grpc mode the acpx session store ($HOME/.acpx/sessions) is not
-			// carried by a PVC subPath, so the worker snapshots it through the run
-			// store: restore before the run so `acpx -s <session>` resumes prior
-			// conversation state, and persist after — even on failure, since a
-			// failed attempt still advances the conversation the next tick resumes.
-			if backend == runstore.BackendGRPC {
-				runDir := filepath.Dir(outputPath)
-				home := os.Getenv("HOME")
-				// The Claude OAuth credential is fleet-global shared state that
-				// lived on the PVC; pull it so acpx authenticates, and push the
-				// CLI-refreshed copy back after the run so the leader stays current.
-				if err := restoreCredential(store, home); err != nil {
-					err = fmt.Errorf("run-issue: restore credential: %w", err)
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
+			// In fs mode the shared volume carries the session and the clone, so
+			// the worker just runs the agent.
+			if backend != runstore.BackendGRPC {
+				return agent.Run(cmd.Context(), spec)
+			}
+			// grpc / PV-free worker: nothing outlives the Pod except what we push
+			// to the RunStore. Restore the environment (acpx session + the agent's
+			// working-tree delta) before the run, and snapshot it again at a soft
+			// deadline before the wall, so a killed run resumes instead of
+			// restarting from zero (issue #1200).
+			home := os.Getenv("HOME")
+			// The Claude OAuth credential is fleet-global shared state that lived
+			// on the PVC; pull it so acpx authenticates, and push the CLI-refreshed
+			// copy back after the run so the leader stays current.
+			if err := restoreCredential(store, home); err != nil {
+				err = fmt.Errorf("run-issue: restore credential: %w", err)
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
-				defer func() {
+				return err
+			}
+			// Key the environment snapshot by the acpx session name, not the
+			// per-run dir. A resumed run gets a fresh runDir, so a run-keyed
+			// snapshot would never be found — the standing grpc resume bug that
+			// left every resume (crash, PR-feedback, CI-fix, timeout) starting
+			// with an empty session. sessionName already encodes phase and
+			// generation, so a deliberate session reset (the #36 escape hatch)
+			// changes the key and starts clean instead of replaying a stale tree.
+			keyDir := sessionSnapshotKeyDir(filepath.Dir(outputPath), session)
+			sessionsDir := acpxSessionsDir()
+			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, cloneDir); err != nil {
+				// A code replay conflict (base-branch drift) needs a human;
+				// escalate rather than resume on a broken tree.
+				err = fmt.Errorf("run-issue: restore environment snapshot: %w", err)
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+				}
+				os.Exit(preflightExitCode)
+			}
+			// Save exactly once — primarily after the run below, with the exit
+			// path as a backstop. The once-guard stops the backstop from
+			// re-packing a post-cancel (or mutated) tree over a good snapshot.
+			// context.WithoutCancel keeps the git/pack work alive even when the
+			// backstop runs after cmd.Context() was cancelled by a real SIGTERM.
+			//
+			// The session is always saved (a failed attempt still advances the
+			// conversation the next tick resumes). The working-tree delta is saved
+			// only when the run was cut short: on a clean success the agent has
+			// committed and pushed, so re-capturing the delta would risk a
+			// spurious replay conflict on the next same-session resume (e.g. PR
+			// feedback) — and a session-only save overwrites any stale delta a
+			// prior wind-down left, self-healing the key.
+			var saveOnce sync.Once
+			doSave := func(includeCode bool) {
+				saveOnce.Do(func() {
 					if err := saveCredential(store, home); err != nil {
 						fmt.Fprintf(os.Stderr, "run-issue: save credential: %v\n", err)
 					}
-				}()
-				sessionsDir := acpxSessionsDir()
-				if err := restoreSession(store, runDir, sessionsDir); err != nil {
-					err = fmt.Errorf("run-issue: restore session: %w", err)
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					codeClone := cloneDir
+					if !includeCode {
+						codeClone = ""
 					}
-					return err
-				}
-				defer func() {
-					if err := saveSession(store, runDir, sessionsDir); err != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: save session snapshot: %v\n", err)
+					if err := saveEnv(context.WithoutCancel(cmd.Context()), store, keyDir, sessionsDir, codeClone); err != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: save environment snapshot: %v\n", err)
 					}
-				}()
+				})
 			}
-			return agent.Run(cmd.Context(), spec)
+			// Backstop for an abnormal early return (panic): preserve the code too.
+			defer doSave(true)
+			// Wind-down: cancel acpx at (budget - windDown) so the snapshot runs
+			// with the whole terminationGracePeriodSeconds ahead of it, not the
+			// ~5s a default-grace SIGKILL would leave after acpx's own 25s.
+			runCtx, cancel := context.WithCancel(cmd.Context())
+			defer cancel()
+			var windDownFired atomic.Bool
+			spec.TimedOut = windDownFired.Load
+			if budget := workerRunBudget(spec); budget > 0 {
+				if soft := budget - config.DefaultWindDown; soft > 0 {
+					timer := time.AfterFunc(soft, func() {
+						fmt.Fprintf(os.Stderr, "run-issue: wind-down %s before the %s budget: stopping acpx and snapshotting the environment\n", config.DefaultWindDown, budget)
+						windDownFired.Store(true)
+						cancel()
+					})
+					defer timer.Stop()
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "run-issue: no run budget configured; wind-down snapshot disabled (relying on Kubernetes grace)\n")
+			}
+			runErr := agent.Run(runCtx, spec)
+			// A cut-short run (error or wind-down) needs its working-tree delta;
+			// a clean success saves the session only.
+			doSave(runErr != nil || windDownFired.Load())
+			return runErr
 		},
 	}
 	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
@@ -274,6 +339,23 @@ func newRunIssueCmd() *cobra.Command {
 //
 // The checks are cheap and specific — each failure names the exact thing that
 // is missing so the escalated issue is diagnosable without kubectl.
+// ensureDevEnv runs the repo's scripts/ensure-env.sh in the clone before the
+// agent starts, so an agent can reproduce the CI `task check` gate locally
+// (issue #1216). It is best-effort and never returns an error: the script is
+// itself non-fatal, a repo without it is a no-op, and a flaky install must not
+// fail the run — CI is the backstop.
+func ensureDevEnv(ctx context.Context, cloneDir string) {
+	script := filepath.Join(cloneDir, "scripts", "ensure-env.sh")
+	if _, err := os.Stat(script); err != nil {
+		return // repo without the bootstrap script; nothing to do
+	}
+	c := exec.CommandContext(ctx, script)
+	c.Dir = cloneDir
+	if out, err := c.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "run-issue: ensure-env.sh failed (continuing; CI is the backstop): %v\n%s\n", err, out)
+	}
+}
+
 func workerPreflight(ctx context.Context, cloneDir string) error {
 	// git is used for every subsequent step (pre-commit install, agent's own
 	// commits, push). A missing git binary is the loudest of the failure modes
@@ -466,11 +548,56 @@ func acpxSessionsDir() string {
 	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
 }
 
-// restoreSession unpacks the run's stored session snapshot into sessionsDir so a
-// resumed run picks up prior conversation state. A first run for the session has
-// no snapshot yet — that is not an error, acpx creates the session fresh.
-func restoreSession(store runstore.RunStore, runDir, sessionsDir string) error {
-	rc, err := store.GetSessionSnapshot(runDir)
+// sessionSnapshotKeyDir derives the RunStore key for an environment snapshot
+// from the run dir and the acpx session name. It replaces the per-run
+// "run-<ts>" basename with a stable "run-sess-<session>" sibling so save and
+// restore agree across runs (a resumed run keys the same snapshot the killed
+// run wrote); the "run-" prefix keeps it parseable as a runstore.RunRef.
+func sessionSnapshotKeyDir(runDir, session string) string {
+	return filepath.Join(filepath.Dir(runDir), "run-sess-"+sanitizePathSegment(session))
+}
+
+// sanitizePathSegment maps a session name to a safe single path segment. Session
+// names are already [a-z0-9-]; this only guards against an unexpected character
+// reaching a filesystem path.
+func sanitizePathSegment(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "session"
+	}
+	return b.String()
+}
+
+// workerRunBudget is the worker's run budget as a duration: the prompt override
+// (spec.TimeoutSecs) when set, else the loop-wide acpx-config timeout. Zero when
+// neither is configured, which disables the wind-down snapshot.
+func workerRunBudget(spec agent.StartSpec) time.Duration {
+	secs := spec.TimeoutSecs
+	if secs <= 0 && spec.Config != nil {
+		secs = spec.Config.Timeout
+	}
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// restoreEnv restores a resumed run's environment snapshot — the acpx session
+// tree into sessionsDir and the agent's working-tree delta onto the fresh clone
+// — keyed by the acpx session name. A first run for the session has no snapshot
+// yet, which is not an error. A code replay conflict is surfaced (as
+// *envsnap.ConflictError) so the caller escalates instead of resuming on a
+// broken tree.
+func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
+	rc, err := store.GetSessionSnapshot(keyDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -478,18 +605,28 @@ func restoreSession(store runstore.RunStore, runDir, sessionsDir string) error {
 		return err
 	}
 	defer func() { _ = rc.Close() }()
-	return sessionsnap.Unpack(rc, sessionsDir)
+	return envsnap.Unpack(ctx, rc, envsnap.UnpackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
 }
 
-// saveSession packs sessionsDir and stores it as the run's session snapshot. The
-// tar.gz is streamed through an io.Pipe so the whole session never buffers in
-// memory.
-func saveSession(store runstore.RunStore, runDir, sessionsDir string) error {
+// saveEnv packs the environment (acpx session tree + working-tree delta) and
+// stores it keyed by the acpx session name so the next run resumes it. The
+// tar.gz is streamed through an io.Pipe so it never fully buffers in memory. A
+// dropped oversized code delta is logged — no silent truncation.
+func saveEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(sessionsnap.Pack(sessionsDir, pw))
+		res, err := envsnap.Pack(ctx, pw, envsnap.PackOptions{SessionsDir: sessionsDir, CloneDir: cloneDir})
+		if err == nil {
+			switch {
+			case res.CodeSkipped:
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot dropped code delta: %s (session still captured)\n", res.CodeSkipReason)
+			case res.HasCode:
+				fmt.Fprintf(os.Stderr, "run-issue: env snapshot captured %d bytes of code delta\n", res.CodeBytes)
+			}
+		}
+		pw.CloseWithError(err)
 	}()
-	return store.PutSessionSnapshot(runDir, pr)
+	return store.PutSessionSnapshot(keyDir, pr)
 }
 
 // fetchRunInputs materialises the leader-staged run inputs for a PV-free
