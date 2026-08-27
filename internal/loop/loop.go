@@ -2843,6 +2843,16 @@ func routeTarget(p *config.Prompt, route string) (string, error) {
 // bumpSessionGen in locks.go — including why acpx's "agent needs reconnect"
 // banner is NOT an example of a broken session (issue #801).
 func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) error {
+	return r.failWithLabels(ctx, issue, note, r.escalationLabels(issue))
+}
+
+// failWithLabels is fail with the escalated label set computed by the caller,
+// so a caller can revert an extra label beyond the standard *-in-process ->
+// InputLabel reversion (the no-PR watchdog reverts CIGateLabel -> InputLabel so
+// clearing NeedSupervisor re-dispatches the code phase — issue #1231).
+// Everything else — the restart footer, session-generation bump and cleanup —
+// is identical to fail.
+func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note string, labels []string) error {
 	_ = lock.Release(r.lockPath(issue.Number))
 	if note != "" {
 		// Every escalation comment gets a link into the AgentLoop Web UI so the
@@ -2856,7 +2866,7 @@ func (r *Runner) fail(ctx context.Context, issue forges.Issue, note string) erro
 			return err
 		}
 	}
-	if err := r.Tracker.SetLabels(ctx, issue.Number, r.escalationLabels(issue)); err != nil {
+	if err := r.Tracker.SetLabels(ctx, issue.Number, labels); err != nil {
 		return err
 	}
 	if err := r.bumpSessionGen(issue.Number); err != nil {
@@ -2918,6 +2928,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(noCodePRSinceKey)
+	_ = r.store(n).Delete(noCodePRRetriesKey)
 	_ = r.store(n).Delete(issueUpdateAttemptsKey)
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
@@ -3134,6 +3145,10 @@ func (r *Runner) pollCIGateOne(ctx context.Context, p *config.Prompt, issue forg
 	// cleared: the PR-timeout deadline is no longer meaningful once the
 	// agent has opened one (issue #923).
 	_ = st.Delete(noCodePRSinceKey)
+	// A PR now exists, so the "code finished without opening a PR" retry budget
+	// no longer applies — reset it so a later genuine no-PR streak gets its own
+	// full allowance (issue #1231).
+	_ = st.Delete(noCodePRRetriesKey)
 	if err := r.syncCodePRIssueLink(ctx, issue, pr.Number); err != nil {
 		return err
 	}
@@ -3238,17 +3253,26 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 
 // handleNoCodePRTick advances the no-PR watchdog for one issue parked in
 // CIGateLabel that has no PR yet and none previously recorded. It records
-// (on the first observation) when the "gate set, no PR" streak began, then
-// escalates to NeedSupervisor once that streak exceeds p.CIPendingTimeout.
-// A zero p.CIPendingTimeout disables the watchdog and preserves the old
-// "wait forever" behaviour — matching handleCIPendingTick's semantics for
-// the same knob (issue #923).
+// (on the first observation) when the "gate set, no PR" streak began, then —
+// once that streak exceeds p.CIPendingTimeout — RE-QUEUES the code phase by
+// moving the issue back to p.InputLabel for a fresh code run, bounded by
+// p.MaxCIFixes re-queues; only once that budget is exhausted does it escalate
+// to NeedSupervisor. A zero p.CIPendingTimeout disables the watchdog and
+// preserves the old "wait forever" behaviour — matching handleCIPendingTick's
+// semantics for the same knob (issue #923).
 //
-// The typical trigger is a code prompt that reported success but never
-// pushed the branch / opened the PR; without this watchdog the issue sits
-// in CIGateLabel indefinitely because pollCIGateOne only records the PR
-// number after FindPRByBranchPrefix resolves one — a chicken-and-egg loop
-// that never advances on its own.
+// The typical trigger is a code prompt that reported success but never pushed
+// the branch / opened the PR; without this watchdog the issue sits in
+// CIGateLabel indefinitely because pollCIGateOne only records the PR number
+// after FindPRByBranchPrefix resolves one — a chicken-and-egg loop that never
+// advances on its own. Escalating immediately (as this used to) stranded the
+// issue: escalationLabels preserves CIGateLabel, so clearing NeedSupervisor
+// left the issue in the gate, re-armed the watchdog from zero and re-escalated
+// one CIPendingTimeout later — an infinite loop that the "remove NeedSupervisor
+// to retry" footer promised would re-dispatch but never did (issue #1231). The
+// re-queue turns "the agent forgot to push" into an automatic retry, and the
+// eventual escalation reverts CIGateLabel -> InputLabel so clearing the label
+// finally re-runs the code phase.
 func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	if p.CIPendingTimeout <= 0 {
 		return nil
@@ -3265,13 +3289,72 @@ func (r *Runner) handleNoCodePRTick(ctx context.Context, p *config.Prompt, issue
 	if elapsed < p.CIPendingTimeout {
 		return nil
 	}
+	retries, err := readCounter(st, noCodePRRetriesKey)
+	if err != nil {
+		return err
+	}
+	if retries < p.MaxCIFixes {
+		return r.requeueNoCodePR(ctx, p, issue, elapsed, retries)
+	}
 	r.stats.noCodePRTimedOut++
-	return r.fail(ctx, issue, fmt.Sprintf(
+	// Revert CIGateLabel -> InputLabel on escalation so that once a supervisor
+	// clears NeedSupervisor the issue sits on the actionable code trigger and
+	// start() re-dispatches, instead of re-entering the gate and re-arming this
+	// watchdog forever (issue #1231).
+	labels := r.escalationLabelsWithRevert(issue, map[string]string{p.CIGateLabel: p.InputLabel})
+	return r.failWithLabels(ctx, issue, fmt.Sprintf(
 		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
-			"(noCodePRTimeout %s, reusing ciPendingTimeout). Possible causes: there was nothing to "+
-			"fix (e.g. a ci-failure whose CI is green again), the branch was committed locally but "+
-			"never pushed, or PR creation failed. Escalating so a human can inspect the run log.",
-		elapsed.Truncate(time.Second), p.CIPendingTimeout))
+			"(noCodePRTimeout %s, reusing ciPendingTimeout), and re-running the code phase %d time(s) "+
+			"still produced no PR. Possible causes: there was nothing to fix (e.g. a ci-failure whose "+
+			"CI is green again), the branch was committed locally but never pushed, or PR creation "+
+			"failed. Escalating so a human can inspect the run log.",
+		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries), labels)
+}
+
+// requeueNoCodePR moves a CI-gate issue whose code run finished without opening
+// a PR back to p.InputLabel for a fresh code run, incrementing the no-PR retry
+// counter (bounded by the caller against p.MaxCIFixes). It clears the watchdog
+// timers and any stale code-PR record, bumps the session generation and drops
+// the stored session name so the retry starts a brand-new acpx session (the
+// previous run demonstrably failed to push, so resuming it risks repeating the
+// same wedge), then posts an informational comment (no NeedSupervisor, no
+// restart footer). Issue #1231.
+func (r *Runner) requeueNoCodePR(ctx context.Context, p *config.Prompt, issue forges.Issue, elapsed time.Duration, retries int) error {
+	n := issue.Number
+	st := r.store(n)
+	// A CI-gate issue has no live lock (holdForCI released it), but release
+	// defensively so start() can acquire it for the re-dispatched run.
+	_ = lock.Release(r.lockPath(n))
+	if err := st.Set(noCodePRRetriesKey, strconv.Itoa(retries+1)); err != nil {
+		return err
+	}
+	_ = st.Delete(noCodePRSinceKey)
+	_ = st.Delete(ciPendingSinceKey)
+	// Defensive: none of these should be set in the "no PR ever recorded"
+	// shape, but clear any stale code-PR record so the fresh run is not
+	// mistaken for a run that already opened a PR.
+	_ = st.Delete(codePRNumberKey)
+	_ = st.Delete(codePRURLKey)
+	_ = st.Delete(codePRCIStatusKey)
+	// Fresh acpx session for the retry (see doc comment / bumpSessionGen).
+	if err := r.bumpSessionGen(n); err != nil {
+		return err
+	}
+	_ = st.Delete(sessionKey)
+	if err := r.Tracker.CreateComment(ctx, n, fmt.Sprintf(
+		"agentloop: the code prompt finished but no PR was opened for this issue within %s "+
+			"(noCodePRTimeout %s, reusing ciPendingTimeout). Re-running the code phase (attempt %d of %d) "+
+			"with a fresh session — the previous run may have committed locally without pushing, or PR "+
+			"creation may have failed.",
+		elapsed.Truncate(time.Second), p.CIPendingTimeout, retries+1, p.MaxCIFixes)); err != nil {
+		return err
+	}
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	r.stats.noCodePRRequeued++
+	r.refreshAndSummarize(ctx, n)
+	return nil
 }
 
 // readNoCodePRSince parses the persisted "gate set without a PR" streak

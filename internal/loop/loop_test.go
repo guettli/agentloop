@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -3337,19 +3338,25 @@ func TestCIGateNoPRWatchdogWaitsUntilTimeout(t *testing.T) {
 	}
 }
 
-// TestCIGateNoPRWatchdogEscalates: when the recorded "no PR yet" streak has
-// exceeded the prompt's CIPendingTimeout (the same knob the pending-CI
-// watchdog uses), pollCIGateOne escalates the issue to NeedSupervisor with a
-// comment that explains why. Guards issue #923: a code prompt that finished
-// without pushing a branch would otherwise strand its issue in CIGateLabel
-// forever.
-func TestCIGateNoPRWatchdogEscalates(t *testing.T) {
+// TestCIGateNoPRWatchdogRequeues: the first no-PR timeout re-queues the code
+// phase instead of escalating — the issue moves from CIGateLabel back to the
+// code InputLabel for a fresh code run, the retry counter increments, the
+// watchdog timer is cleared, the session generation is bumped (fresh acpx
+// session) and an informational comment is posted with no NeedSupervisor.
+// Guards issue #1231: escalating immediately stranded the issue because
+// clearing NeedSupervisor left it in the gate and re-armed the watchdog.
+func TestCIGateNoPRWatchdogRequeues(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/code-ci-pending")
 	// No PR registered, no code PR recorded.
 
 	r := newRunner(t, f, "")
 	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	genBefore, err := readCounter(r.store(1), sessionGenKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Seed the timer well past the default 30m timeout.
 	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
@@ -3361,19 +3368,112 @@ func TestCIGateNoPRWatchdogEscalates(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	got := labelsOf(f, 1)
-	if !contains(got, SupervisorLabel) {
-		t.Fatalf("timed-out no-PR gate must escalate to NeedSupervisor: %v", got)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("first no-PR timeout must re-queue, not escalate: %v", got)
 	}
-	// The CIGateLabel is preserved alongside SupervisorLabel so the supervisor
-	// sees the state the issue was escalated from (matches fail() semantics).
-	if !contains(got, "loop/code-ci-pending") {
-		t.Fatalf("loop/code-ci-pending should be preserved alongside NeedSupervisor: %v", got)
+	if !contains(got, "loop/code") || contains(got, "loop/code-ci-pending") {
+		t.Fatalf("no-PR timeout should move issue back to the code InputLabel: %v", got)
+	}
+	retries, err := readCounter(r.store(1), noCodePRRetriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retries != 1 {
+		t.Fatalf("no-PR retry counter = %d, want 1", retries)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("re-queue must clear the no-PR watchdog timer")
+	}
+	genAfter, err := readCounter(r.store(1), sessionGenKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if genAfter != genBefore+1 {
+		t.Fatalf("session generation = %d, want %d (fresh session on re-queue)", genAfter, genBefore+1)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatal("expected an informational re-queue comment")
+	}
+	if !strings.Contains(f.comments[1][0], "Re-running the code phase") {
+		t.Fatalf("comment should explain the re-queue, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGateNoPRWatchdogEscalatesAfterBudget: once the no-PR retry budget
+// (p.MaxCIFixes) is exhausted the watchdog escalates to NeedSupervisor, and
+// the escalation reverts CIGateLabel -> InputLabel so that clearing
+// NeedSupervisor re-dispatches the code phase instead of re-entering the gate
+// and re-arming the watchdog forever (issue #1231, guards the infinite loop).
+func TestCIGateNoPRWatchdogEscalatesAfterBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR registered, no code PR recorded.
+
+	p := codeWithCIGatePrompt()
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+
+	// The budget is already spent (MaxCIFixes re-queues have happened).
+	if err := r.store(1).Set(noCodePRRetriesKey, strconv.Itoa(p.MaxCIFixes)); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the timer well past the default 30m timeout.
+	start := now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	if err := r.store(1).Set(noCodePRSinceKey, start); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("exhausted no-PR budget must escalate to NeedSupervisor: %v", got)
+	}
+	// The infinite-loop regression: escalation must land the issue on the code
+	// InputLabel, NOT the gate, so removing NeedSupervisor re-runs the code
+	// phase rather than re-arming the no-PR watchdog.
+	if contains(got, "loop/code-ci-pending") {
+		t.Fatalf("escalation must revert CIGateLabel -> InputLabel: %v", got)
+	}
+	if !contains(got, "loop/code") {
+		t.Fatalf("escalation should leave the issue on the code InputLabel: %v", got)
 	}
 	if len(f.comments[1]) == 0 {
 		t.Fatal("expected a watchdog escalation comment")
 	}
 	if !strings.Contains(f.comments[1][0], "no PR was opened") {
 		t.Fatalf("comment should explain the no-PR timeout, got %q", f.comments[1][0])
+	}
+}
+
+// TestCIGatePendingEscalationKeepsGateLabel: an escalation from a genuine
+// CI-pending timeout (a PR exists and its CI stayed pending) must still
+// preserve CIGateLabel — the CIGateLabel -> InputLabel revert is scoped to the
+// no-PR path only (issue #1231).
+func TestCIGatePendingEscalationKeepsGateLabel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	f.prsByPrefix["issue-1-"] = &tracker.PR{Number: 7, Head: "issue-1-foo", HeadSHA: "abc123", HTMLURL: "u"}
+	f.ciStatus["abc123"] = tracker.CIStatusPending
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	// Seed the CI-pending timer well past the default 30m timeout.
+	if err := r.store(1).Set(ciPendingSinceKey, now().Add(-2*time.Hour).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("timed-out CI-pending gate must escalate: %v", got)
+	}
+	if !contains(got, "loop/code-ci-pending") {
+		t.Fatalf("CI-pending escalation must preserve CIGateLabel: %v", got)
 	}
 }
 
