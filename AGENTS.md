@@ -16,3 +16,23 @@
 - The per-repo Tracker (`internal/tracker/cached.go`) is long-lived across ticks; cache repeated forge calls (label ensures, list calls) there behind a TTL/backstop + write-through invalidation so the shared GitHub 5000/hr limit isn't re-hit every tick.
 - All outbound issue/PR/comment text is redacted at the `internal/tracker.Client` write boundary (`CreateComment`, `UpdateIssueBody`, `CreateIssue`, `CreatePR`, `UpdatePRBody`) via `internal/redact.Content` — do not bypass. Add new secret sources to `redact.SecretEnvVars` so they are scrubbed automatically.
 - The config DB `webhook_secret` column is a per-repo *override*; empty is normal (the daemon falls back to the daemon-wide `AGENTLOOP_WEBHOOK_SECRET`). Empty does **not** mean webhooks are off — never gate behaviour or UI on it. The authoritative wired state is `mirrorRegistry.webhookStatusFor`, which trusts an observed signature-verified delivery over the auto-install outcome (a failed install on a repo whose hook is already installed is not "no webhook" — issue #964). See KUBERNETES.md "Webhooks".
+
+## Local environment & reproducing CI before pushing
+
+- **Bootstrap once per box/clone: `./scripts/ensure-env.sh`** (idempotent, non-fatal). It installs the CI toolchain via `mise` (`task`, `golangci-lint` pinned to `.dagger/main.go`, `prek`) plus `deadcode` (`go install`, when a Go toolchain is present) and activates the `prek` commit hook. The worker Pod runs it automatically from `run-issue`'s preflight; the Go-less worker image skips the Go tools (they run in CI). See issue #1216.
+- **Reproduce the CI gate before every push** — CI (`task check`, via Dagger) fails on things `go vet`/`gofmt`/`go test` do NOT catch, so run locally first:
+  - `gofmt -l .` (must be empty), `go vet ./...`
+  - `task lint` (golangci-lint — catches `unconvert`, `errcheck`, `errorlint`, …)
+  - `task deadcode` (`scripts/deadcode.sh`) — **fails on any exported func unreachable from `main()`**; test-only helpers must live in `_test.go`, and anything `main()` can't reach must be deleted or wired up.
+  - `task generate-check` if you touched API/openapi or other generated sources.
+  - or just `task check` for the lot.
+
+## Architecture quick-map (skip the re-discovery)
+
+- **k8s is hand-rolled JSON** (`internal/k8s`): a REST `Client` over `map[string]any` `PodSpec`/`Job` structs, NOT `k8s.io/api` (an `imports_guard_test.go` enforces this). Jobs are created via `CreateJob`; labels use the `agentloop.io/*` namespace.
+- **Loop config lives in the config DB** (`internal/configdb`, SQLite): one `config.Config` row per loop + side tables, whole-repo `UpsertRepo` full-replace, numbered `schema_vN.sql` migrations (auto-discovered from the embed). Add a field: new `schema_vN.sql` + wire `crud.go` INSERT/`loadRepoRow` + extend `fullyPopulatedRepo()` (round-trip test) + drop the addition in the migration-rewind test.
+- **Mutable per-loop/per-trigger state is files, not the DB**: `internal/meta` (per-issue key/value under `NNNN.meta/`) or a JSON file at the loop root (e.g. `cooldown.json`, `repo-triggers.json`).
+- **Issue-body managed sections**: `<!-- agentloop:<name> -->…<!-- /agentloop:<name> -->`, helpers in `internal/loop/plan.go` (`appendManagedSection`, `extractManagedSection`, …).
+- **Author trust**: only issues from `Config.Usernames`/`BotUsernames` are acted on (`Runner.authorAllowed`).
+- **The clone shells out to `git`** (`internal/clone`; no go-git) — `ResolveRef`, `ListTree`, `DiffFiles`.
+- **Injectable hooks on `loop.Runner`** (exported func fields like `SyncBranch`, `DispatchRepoJob`) are set by the scheduler and stubbed in tests — follow that pattern for new tick work.
