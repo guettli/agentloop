@@ -247,8 +247,24 @@ RepoJobAllowedRegistries:
   `SupervisorNotifyURLs`. `retry` omitted or `0` means run once. A newer content
   version supersedes any in-flight retry rather than stacking. Per-attempt state
   lives in `repo-triggers.json`.
-- **Instant trigger.** The existing forge push-webhook wake makes a push to the
-  watched repo prod the tick promptly; no new inbound endpoint.
+- **Latency is the scheduler interval, not a webhook.** There is no
+  push-webhook wake, in two independent places: the auto-installed hook does not
+  subscribe to `push` at all (`webhookEventsGitHub` in
+  `internal/tracker/webhook_install.go` is `issues`, `issue_comment`,
+  `pull_request`, `check_suite`, `status`), and even a hand-added push
+  subscription would be dropped — `push` is not in `relevantEvents`
+  (`internal/webhook/webhook.go`), so the handler answers 204 without waking
+  anything.
+
+  Webhooks *do* wake the loop within seconds — for issue, comment, PR and CI
+  events. A repo-triggered job is not driven by any of those; it is driven by
+  file content, which only changes on a push. **So a repo-triggered job fires on
+  the next scheduled tick, up to `--interval` after the merge** (the daemon's
+  default is 1h; an in-cluster install typically sets 300s).
+
+  If you need it sooner, lower `--interval` for the whole daemon, or trigger the
+  work by opening an issue instead — that path *is* webhook-driven. Tracked as
+  issue #1224.
 
 ## Operational limits
 
