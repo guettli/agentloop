@@ -144,7 +144,7 @@ func ensureWebhookForRepo(ctx context.Context, repo *config.Repo, webhookBaseURL
 		secret = repo.Config.WebhookSecret
 	}
 	delivery := webhookBaseURL + "/webhooks/" + repo.Name
-	if err := tracker.EnsureWebhook(ctx, repo.Config.RepoURL, delivery, secret); err != nil {
+	if err := tracker.EnsureWebhook(ctx, repo.Config.RepoURL, delivery, secret, repo.Config.RepoTriggeredJobs); err != nil {
 		return fmt.Errorf("install webhook %s -> %s: %w",
 			redact.URLCredentials(repo.Config.RepoURL), redact.URLCredentials(delivery), err)
 	}

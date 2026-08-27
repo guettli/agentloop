@@ -232,3 +232,37 @@ func TestRepoFullNameMalformed(t *testing.T) {
 		t.Errorf("expected parse error")
 	}
 }
+
+func TestPushBranch(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantBranch string
+		wantOK     bool
+	}{
+		{"branch push", `{"ref":"refs/heads/main"}`, "main", true},
+		{"nested branch name", `{"ref":"refs/heads/agentloop/issue-42"}`, "agentloop/issue-42", true},
+		{"tag push", `{"ref":"refs/tags/v1.2.3"}`, "", false},
+		{"bare ref", `{"ref":"main"}`, "", false},
+		{"empty branch name", `{"ref":"refs/heads/"}`, "", false},
+		{"no ref field", `{"repository":{"full_name":"o/r"}}`, "", false},
+		{"empty body", ``, "", false},
+		{"not json", `nope`, "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := PushBranch([]byte(tc.body))
+			if got != tc.wantBranch || ok != tc.wantOK {
+				t.Errorf("PushBranch(%q) = (%q, %v), want (%q, %v)", tc.body, got, ok, tc.wantBranch, tc.wantOK)
+			}
+		})
+	}
+}
+
+// push must stay out of the default relevant set: it is opt-in per loop and
+// handled on its own path (issue #1224).
+func TestPushIsNotRelevantByDefault(t *testing.T) {
+	if relevantEvents[EventPush] {
+		t.Error("push is in relevantEvents; it must stay opt-in per loop")
+	}
+}

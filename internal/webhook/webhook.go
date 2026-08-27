@@ -45,6 +45,22 @@ const (
 // button reports success.
 const EventPing = "ping"
 
+// EventPush is the canonical name for a branch push on every supported forge
+// (GitHub and Gitea send "push"; GitLab's "Push Hook" normalizes to the same).
+//
+// It is deliberately NOT in relevantEvents: a push changes no issue's loop/*
+// state, and on an active repo it is a firehose — exactly the delivery volume
+// issue #616 cut to stop the shared REST quota being exhausted. So the default
+// stays "drop it".
+//
+// The one caller that does want it is the repo-triggered-jobs scan (issue
+// #1209), which keys off file content and therefore only ever changes on a
+// push. That caller opts in per loop: the hook subscribes to push only when the
+// loop enables the feature (see tracker.EnsureWebhook), and the receiver treats
+// it as a wake only for such a loop (see webui.handleWebhook). Both sides are
+// required — neither alone changes anything. Issue #1224.
+const EventPush = "push"
+
 // relevantEvents is the closed set of canonical event names that agentloop
 // treats as worth waking the tick loop. Detect maps the per-provider event
 // header to one of these (or "" for "ignore"). The set covers everything that
@@ -211,4 +227,38 @@ func RepoFullName(p Provider, body []byte) (string, error) {
 	default:
 		return payload.Repository.FullName, nil
 	}
+}
+
+// PushBranch returns the branch a push delivery targets, or ("", false) when
+// the payload names no branch — a tag push, a non-branch ref, or a body that
+// does not parse.
+//
+// GitHub, Gitea/Forgejo and GitLab all carry the fully-qualified ref in a
+// top-level "ref", so one shape covers every supported forge.
+//
+// The caller needs this because repo-triggered jobs can only ever see one
+// branch: the scan resolves the loop's HeadBranch out of the clone cache, so a
+// push to any other ref cannot change what it finds. Waking a tick for one
+// would be pure cost — and on a loop whose agents push to their own issue
+// branches, that is most pushes.
+func PushBranch(body []byte) (string, bool) {
+	if len(body) == 0 {
+		return "", false
+	}
+	var payload struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", false
+	}
+	const prefix = "refs/heads/"
+	if !strings.HasPrefix(payload.Ref, prefix) {
+		// refs/tags/*, or an unexpected shape. Not a branch.
+		return "", false
+	}
+	name := strings.TrimPrefix(payload.Ref, prefix)
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }

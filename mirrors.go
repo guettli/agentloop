@@ -82,11 +82,29 @@ type webhookDeliveryRecord struct {
 }
 
 type loopMirror struct {
-	mirror      *forgemirror.Mirror // nil in passthrough (DB unreadable)
-	tr          tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
-	metrics     forgeMetrics        // loop-scoped adapter; emits {loop="<name>"} on every series
-	coldOnce    sync.Once
-	webhookOnce sync.Once
+	mirror   *forgemirror.Mirror // nil in passthrough (DB unreadable)
+	tr       tracker.Tracker     // the Tracker the loop uses (CachedClient or bare client)
+	metrics  forgeMetrics        // loop-scoped adapter; emits {loop="<name>"} on every series
+	coldOnce sync.Once
+	// webhookMu serializes the install for this loop. sync.Once used to give
+	// that for free; the key-based replacement below does not, and the install
+	// is list-then-create, so two concurrent callers could create two hooks.
+	// Not r.mu: that guards the registry and must not be held across a network
+	// call.
+	webhookMu sync.Mutex
+	// webhookAttemptedFor is the event-set key the hook was last ATTEMPTED
+	// with, or "" when no attempt has been made this process. Attempted, not
+	// installed: a failure records the key too, so a broken install is retried
+	// once per process rather than on every tick forever — the shared forge
+	// token expiring is a recurring event here, and hammering it with three
+	// HTTP calls and an ERROR line per loop per tick is the spam #969 removed
+	// elsewhere. The auto-install outcome is surfaced to the operator through
+	// webhookOK/webhookReason instead.
+	//
+	// Keying on the event set rather than a plain bool is what makes flipping
+	// RepoTriggeredJobs take effect (issue #1224): the desired key changes, so
+	// the next tick re-attempts. Guarded by webhookMu.
+	webhookAttemptedFor string
 	// issueLabels/prLabels drive ColdSync and the hourly resync.
 	issueLabels []string
 	prLabels    []string
@@ -167,10 +185,15 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 	return lm.tr, nil
 }
 
-// installWebhookOnce registers the loop's forge webhook exactly once per
-// process. Non-fatal: the periodic tick + hourly resync keep the loop working
+// installWebhookOnce registers the loop's forge webhook once per process per
+// event set. Non-fatal: the periodic tick + hourly resync keep the loop working
 // without a webhook. The install outcome is recorded on lm so the loop runner
 // can warn on issues discovered by periodic polling alone (issue #540).
+//
+// "Once per event set" rather than once outright: the set depends on
+// RepoTriggeredJobs (issue #1224), so a loop that gains or loses the feature
+// must have its hook updated. Unchanged config is still attempted exactly once
+// per process, success or failure — see webhookAttemptedFor.
 func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror, l *config.Repo) {
 	if r.webhookSecret == "" || r.webhookBaseURL == "" {
 		r.mu.Lock()
@@ -186,28 +209,51 @@ func (r *mirrorRegistry) installWebhookOnce(ctx context.Context, lm *loopMirror,
 		r.mu.Unlock()
 		return
 	}
-	lm.webhookOnce.Do(func() {
-		secret := r.webhookSecret
-		if l.Config.WebhookSecret != "" {
-			secret = l.Config.WebhookSecret
-		}
-		delivery := r.webhookBaseURL + "/webhooks/" + l.Name
-		if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret); err != nil {
-			slog.ErrorContext(ctx, "webhook install failed", "component", "daemon", "loop", l.Name,
-				"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery), "err", err)
-			r.mu.Lock()
-			lm.webhookOK = false
-			lm.webhookReason = "auto-install failed: " + err.Error()
-			r.mu.Unlock()
-			return
-		}
-		slog.InfoContext(ctx, "webhook installed", "component", "daemon", "loop", l.Name,
-			"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery))
+	// The desired event set is a function of the loop config, so key the
+	// install on it: unchanged config installs once per process (what the old
+	// sync.Once gave us), and toggling RepoTriggeredJobs re-installs on the
+	// next tick. EnsureWebhook updates an existing hook in place, so the extra
+	// call is idempotent.
+	want := webhookEventSetKey(l.Config.RepoTriggeredJobs)
+	lm.webhookMu.Lock()
+	defer lm.webhookMu.Unlock()
+	if lm.webhookAttemptedFor == want {
+		return
+	}
+	// Recorded before the attempt, so a failure does not re-enter every tick.
+	lm.webhookAttemptedFor = want
+
+	secret := r.webhookSecret
+	if l.Config.WebhookSecret != "" {
+		secret = l.Config.WebhookSecret
+	}
+	delivery := r.webhookBaseURL + "/webhooks/" + l.Name
+	if err := tracker.EnsureWebhook(ctx, l.Config.RepoURL, delivery, secret, l.Config.RepoTriggeredJobs); err != nil {
+		slog.ErrorContext(ctx, "webhook install failed", "component", "daemon", "loop", l.Name,
+			"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery), "err", err)
 		r.mu.Lock()
-		lm.webhookOK = true
-		lm.webhookReason = ""
+		lm.webhookOK = false
+		lm.webhookReason = "auto-install failed: " + err.Error()
 		r.mu.Unlock()
-	})
+		return
+	}
+	slog.InfoContext(ctx, "webhook installed", "component", "daemon", "loop", l.Name,
+		"repo_url", redact.URLCredentials(l.Config.RepoURL), "delivery", redact.URLCredentials(delivery),
+		"events", want)
+	r.mu.Lock()
+	lm.webhookOK = true
+	lm.webhookReason = ""
+	r.mu.Unlock()
+}
+
+// webhookEventSetKey names the event set a loop's hook should carry. It exists
+// so installWebhookOnce can tell "already installed with the right events"
+// from "installed, but the loop has since enabled repo-triggered jobs".
+func webhookEventSetKey(repoTriggeredJobs bool) string {
+	if repoTriggeredJobs {
+		return "base+push"
+	}
+	return "base"
 }
 
 // noteWebhookDelivery records that a signature-verified webhook for the loop

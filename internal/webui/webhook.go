@@ -11,6 +11,7 @@ import (
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/webhook"
 )
 
@@ -23,16 +24,24 @@ const maxWebhookBody = 1 << 20
 // path. The handler:
 //
 //  1. Refuses delivery when no OnWebhook wake callback is configured (read-only
-//     `agentloop serve` returns 503).
-//  2. Looks up the loop; 404 on unknown.
-//  3. Reads the raw body (capped) and verifies the HMAC signature against the
-//     loop's webhookSecret; 401 on mismatch or when no secret is configured.
-//  4. Classifies the event from the provider's event header. A ping responds
-//     200 without waking, an irrelevant event responds 204.
-//  5. Optionally checks the payload's repository identifier against the loop's
-//     configured RepoURL (best-effort: events without a repository field still
-//     wake the loop).
-//  6. Wakes the tick loop via OnWebhook and responds 202.
+//     `agentloop serve`): HTTP 503.
+//  2. Resolves the loop from the URL path; unknown loop is 404.
+//  3. Verifies the provider's signature against the loop's (or the daemon's)
+//     secret; missing or bad signature is 401.
+//  4. Answers a ping with 200 without waking anything.
+//  5. Cross-checks the payload's repository against the loop's RepoURL; a
+//     mismatch is 400.
+//  6. Routes the event:
+//     - a push on a loop with repo-triggered jobs enabled, targeting that
+//     loop's head branch, calls OnRepoPush and responds 202. Nothing else
+//     fires: a push carries no issue, PR or CI meaning (issue #1224).
+//     - any other irrelevant event — including a push on a loop without the
+//     feature, or one targeting another branch — responds 204.
+//     - a relevant event marks mirrors dirty, records hints, may create an
+//     issue stub, then wakes the tick loop via OnWebhook and responds 202.
+//
+// Note that steps 5 and 6 interleave: the push branch runs the repo-match
+// check itself, because it returns before the shared call site below.
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.OnWebhook == nil {
 		s.cfg.Metrics.IncWebhookRejected("disabled")
@@ -111,23 +120,53 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintln(w, "pong")
 		return
 	}
+	// A push is the only signal repo-triggered jobs can act on — they key off
+	// file content, which nothing else changes (issue #1224). It is still not
+	// relevant to the label state machine, so it takes a separate, narrower
+	// path: no mirror dirtying, no issue hints, no issue stub, and a wake that
+	// asks the tick to run the repo-trigger scan and nothing else.
+	//
+	// Gated on the loop's own opt-in, matching the subscription side: a loop
+	// without RepoTriggeredJobs never asked the forge for push deliveries, so
+	// one arriving is either a hand-configured hook or a leftover from the
+	// flag being turned off. Dropping it keeps the #616 quota work intact.
+	if ev.Name == webhook.EventPush {
+		if !l.Config.RepoTriggeredJobs || s.cfg.OnRepoPush == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !s.repoMatches(w, l, ev, body, name) {
+			return
+		}
+		// Only the head branch can change what the scan sees: it resolves the
+		// loop's HeadBranch out of the clone cache, and on.branches is matched
+		// against that same name. A push to an agent's issue branch, a tag, or
+		// a branch deletion therefore cannot produce a different result — and
+		// on a busy loop those are most pushes. Waking for them would cost a
+		// live BranchHeadSHA call and a clone-cache fetch per tick to find
+		// nothing, and would keep the tick worker busy doing it.
+		head := l.Config.HeadBranch
+		if head == "" {
+			head = config.DefaultHeadBranch
+		}
+		if branch, ok := webhook.PushBranch(body); !ok || branch != head {
+			s.cfg.Metrics.IncWebhookRejected("push_other_branch")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.cfg.OnRepoPush(name)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = fmt.Fprintln(w, "repo-trigger scan queued")
+		return
+	}
 	if !ev.Relevant {
-		// e.g. push, fork, watch — not actionable for the label state machine.
+		// e.g. fork, watch — not actionable for the label state machine.
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
-	// Best-effort cross-check that the delivery's repository matches the loop's
-	// configured RepoURL. An event without a repository field (rare; some forge
-	// admin events) is accepted: the signature already proved the request came
-	// from someone holding the secret, and waking the loop is harmless.
-	if repo, err := webhook.RepoFullName(ev.Provider, body); err == nil && repo != "" {
-		want, ok := repoFullNameFromURL(l.Config.RepoURL)
-		if ok && !strings.EqualFold(want, repo) {
-			s.cfg.Metrics.IncWebhookRejected("repo_mismatch")
-			http.Error(w, fmt.Sprintf("payload repo %q does not match loop %q (%s)", repo, name, want), http.StatusBadRequest)
-			return
-		}
+	if !s.repoMatches(w, l, ev, body, name) {
+		return
 	}
 
 	// Mark the affected mirror resource(s) dirty before waking the tick. The
@@ -174,6 +213,27 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	s.cfg.OnWebhook(name)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = fmt.Fprintln(w, "tick queued")
+}
+
+// repoMatches is the best-effort cross-check that the delivery's repository
+// matches the loop's configured RepoURL. It writes the 400 and returns false
+// on a mismatch; the caller returns immediately.
+//
+// An event without a repository field (rare; some forge admin events) is
+// accepted: the signature already proved the request came from someone holding
+// the secret, and waking the loop is harmless.
+func (s *Server) repoMatches(w http.ResponseWriter, l *config.Repo, ev webhook.Event, body []byte, name string) bool {
+	repo, err := webhook.RepoFullName(ev.Provider, body)
+	if err != nil || repo == "" {
+		return true
+	}
+	want, ok := repoFullNameFromURL(l.Config.RepoURL)
+	if !ok || strings.EqualFold(want, repo) {
+		return true
+	}
+	s.cfg.Metrics.IncWebhookRejected("repo_mismatch")
+	http.Error(w, fmt.Sprintf("payload repo %q does not match loop %q (%s)", repo, name, want), http.StatusBadRequest)
+	return false
 }
 
 // repoFullNameFromURL extracts the "owner/repo" identifier from a forge repo

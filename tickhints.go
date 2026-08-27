@@ -21,6 +21,11 @@ import "sync"
 //     hint set on this tick — webhooks are loop-scoped (the URL carries the
 //     loop name), so a delivery for loop A must not trigger a full pass over
 //     loops B..E. Periodic safety-net ticks leave it false to scan everything.
+//   - RepoTriggerOnly: when true, the loop's tick runs the repo-triggered-job
+//     scan and skips the rest of the pass. Set by a push wake (issue #1224),
+//     which is the only wake that carries no issue/PR/CI meaning at all. Any
+//     other wake for the same loop before the tick drains clears it — a push
+//     and an issue event arriving together must still run the full tick.
 //
 // It is safe for concurrent use: webhook receipt, UI actions and the tick
 // worker all touch it from different goroutines.
@@ -34,6 +39,14 @@ type loopHints struct {
 	Issues   map[int]bool
 	PRs      map[int]bool
 	LoopOnly bool
+	// RepoTriggerOnly narrows this loop's tick to the repo-triggered-job scan.
+	// Derived, not set directly: markRepoTrigger sets it and every other
+	// mutator clears it, which maintains the "a push arrived AND nothing else
+	// did" invariant regardless of arrival order.
+	RepoTriggerOnly bool
+	// fullTick records that some wake other than a push touched this loop, so
+	// a later push cannot narrow the tick back down.
+	fullTick bool
 }
 
 // newTickHints returns an empty accumulator.
@@ -59,7 +72,10 @@ func (h *tickHints) add(loop string, number int) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.loopEntry(loop).Issues[number] = true
+	e := h.loopEntry(loop)
+	e.Issues[number] = true
+	e.fullTick = true
+	e.RepoTriggerOnly = false
 }
 
 // addPR records that PR number in loop should be the only PR the runner
@@ -70,19 +86,45 @@ func (h *tickHints) addPR(loop string, number int) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.loopEntry(loop).PRs[number] = true
+	e := h.loopEntry(loop)
+	e.PRs[number] = true
+	e.fullTick = true
+	e.RepoTriggerOnly = false
 }
 
 // markLoopOnly records that the next tick should only run loops that have a
 // hint entry — used by webhook-driven wakes so unrelated loops are not polled.
 // A no-op on a nil receiver or an empty loop name.
+//
+// It also marks the tick as a full one: every caller of markLoopOnly is an
+// issue/PR/CI wake, which needs the whole pass. Ordering-independent — a push
+// that arrives before or after still cannot narrow this tick (issue #1224).
 func (h *tickHints) markLoopOnly(loop string) {
 	if h == nil || loop == "" {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.loopEntry(loop).LoopOnly = true
+	e := h.loopEntry(loop)
+	e.LoopOnly = true
+	e.fullTick = true
+	e.RepoTriggerOnly = false
+}
+
+// markRepoTrigger records a push wake: run this loop's repo-triggered-job scan
+// on the next tick, and — unless some other wake also touched the loop — skip
+// the rest of the pass. Loop-scoped like every webhook wake.
+func (h *tickHints) markRepoTrigger(loop string) {
+	if h == nil || loop == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.loopEntry(loop)
+	e.LoopOnly = true
+	if !e.fullTick {
+		e.RepoTriggerOnly = true
+	}
 }
 
 // drain returns the accumulated hints and resets the accumulator. The returned
@@ -109,4 +151,30 @@ func (h *tickHints) drain() (map[string]*loopHints, bool) {
 		}
 	}
 	return out, scope
+}
+
+// widenToFullTick strips every narrowing a webhook wake applied, turning a
+// drained hint set back into a full pass over every loop.
+//
+// The periodic ticker and queueTick push the same token into a capacity-1
+// channel, so the tick worker cannot tell which one it woke on — and a hint
+// recorded while a tick was in flight is drained by whichever tick runs next.
+// Without this, a push arriving in that window would narrow the SAFETY-NET
+// tick to one loop's repo-trigger scan and skip everything else, which is
+// exactly the pass the safety net exists to guarantee (issue #1224).
+//
+// It also repairs a pre-existing hole: when the ticker's own send is dropped
+// because a webhook already queued a token, the periodic pass used to be
+// silently downgraded to that webhook's loop-scoped tick and deferred a full
+// interval. Recording "a periodic tick is due" separately from the token makes
+// the pass happen on the next tick either way.
+//
+// The drained map is owned by the caller (drain hands out a fresh map and the
+// entries are unreachable from any mutator), so mutating it here is safe.
+func widenToFullTick(drained map[string]*loopHints) {
+	for _, e := range drained {
+		e.LoopOnly = false
+		e.RepoTriggerOnly = false
+		e.fullTick = true
+	}
 }

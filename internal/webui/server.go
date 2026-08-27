@@ -66,6 +66,14 @@ type Config struct {
 	// be a non-blocking "wake the tick loop" channel send).
 	OnWebhook func(loopName string)
 
+	// OnRepoPush is invoked for a verified push delivery on a loop that has
+	// repo-triggered jobs enabled (issue #1224). It is deliberately separate
+	// from OnWebhook: a push changes no issue's loop/* state, so the tick it
+	// queues should run the repo-trigger scan and nothing else. nil (or a loop
+	// without the feature) makes a push a 204, which is the pre-#1224
+	// behaviour for every loop. Must not block.
+	OnRepoPush func(loopName string)
+
 	// OnWebhookVerified, if set, is invoked for every delivery whose signature
 	// verifies — before the ping / not-relevant branches, because those prove
 	// the hook is wired just as well as an actionable event does. The daemon
