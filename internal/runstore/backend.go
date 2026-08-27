@@ -2,8 +2,10 @@ package runstore
 
 import (
 	"fmt"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
@@ -64,9 +66,35 @@ func New(b Backend, cfg Config) (RunStore, error) {
 		conn, err := grpc.NewClient(cfg.Endpoint,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithPerRPCCredentials(bearerToken(cfg.Token)),
+			// A daemon rollout restarts the runstore server (its only endpoint
+			// is the daemon Pod itself) and can hand the runstore Service a new
+			// ClusterIP. Reconnect aggressively so the channel re-resolves DNS
+			// and recovers within a rollout window instead of backing off up to
+			// the 120s library default while an in-flight worker's saves fail.
+			// (#1228 root cause A.)
+			grpc.WithConnectParams(grpc.ConnectParams{
+				Backoff: backoff.Config{
+					BaseDelay:  500 * time.Millisecond,
+					Multiplier: 1.6,
+					Jitter:     0.2,
+					MaxDelay:   5 * time.Second,
+				},
+				MinConnectTimeout: 5 * time.Second,
+			}),
 			grpc.WithDefaultCallOptions(
 				grpc.MaxCallRecvMsgSize(maxMsgBytes),
 				grpc.MaxCallSendMsgSize(maxMsgBytes),
+				// Wait for the channel to recover from a transient runstore
+				// restart rather than fast-failing an in-flight worker's save
+				// with "connection refused" (the failure that lost partial work
+				// on sharedinbox#707). Unary calls cap this wait with a per-call
+				// timeout (client.go unaryCallTimeout) so a permanently-down
+				// runstore still fails fast at preflight; the long-lived
+				// output/stderr streams instead reconnect-and-replay in-band
+				// (client.go streamWriter). The worker Job's
+				// activeDeadlineSeconds is the ultimate backstop either way.
+				// (#1228 root cause A.)
+				grpc.WaitForReady(true),
 			),
 		)
 		if err != nil {
