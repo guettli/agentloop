@@ -62,7 +62,7 @@ on:
     - "dns/**"
   branches:                    # optional; empty = the loop's head branch only
     - "main"
-retry: 30m                     # optional; omitted/0 = run once (see below)
+retry: 30m                     # optional; coarse re-dispatch interval on failure (issue #1212); omitted/0 = run once
 job:                           # the Pod spec (the Job's spec.template.spec)
   restartPolicy: Never
   containers:
@@ -138,11 +138,13 @@ RepoJobAllowedRegistries:
 - **No `ttlSecondsAfterFinished`.** A TTL would delete the finished Job;
   agentloop would see it missing and recreate it — an unwanted re-run loop.
   Without a TTL the finished Job sits inert.
+- **Retry (issue #1212).** With `retry` set to a Go duration, a failed Job is
+  re-dispatched on that coarse interval, each attempt as its own Job
+  (attempt-suffixed name), up to a hard cap of 5 attempts. On success the
+  job-request issue is commented and closed; on exhaustion it is commented
+  ("giving up"), left open for a human, and a notification fans out through
+  `SupervisorNotifyURLs`. `retry` omitted or `0` means run once. A newer content
+  version supersedes any in-flight retry rather than stacking. Per-attempt state
+  lives in `repo-triggers.json`.
 - **Instant trigger.** The existing forge push-webhook wake makes a push to the
   watched repo prod the tick promptly; no new inbound endpoint.
-
-## Current limitations
-
-- `retry` is parsed and validated but the coarse re-dispatch loop is not yet
-  wired; jobs run once (`backoffLimit: 0`). Use the container's own retry for
-  now. (Follow-up.)
