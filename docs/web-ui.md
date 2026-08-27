@@ -60,6 +60,13 @@ it is unset or not a base64-encoded 32-byte value.
 Rotating the key invalidates every stored PAT — users need to
 reconnect.
 
+A connected forge token also unlocks **Browse my repos** in the Add-repo
+modal: instead of pasting a URL, the operator picks one of their own
+repositories from a list and the Repo URL field is filled in (name and
+the known-usernames checklist auto-derive as usual). When no token is
+connected the button is replaced by a hint pointing at the connect-token
+panel — adding a repo by pasting its URL keeps working regardless.
+
 ## Reconnecting Claude
 
 The Claude Max subscription login is an OAuth session Claude Code

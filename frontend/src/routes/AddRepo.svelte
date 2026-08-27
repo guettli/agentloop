@@ -4,7 +4,9 @@
     ApiError,
     type RepoCreate,
     type RepoConfigView,
+    type ForgeRepoSummary,
   } from "../lib/api/client";
+  import { forgeConnected, meState } from "../lib/state.svelte";
 
   // AddRepo is a modal-style form the repos list opens for a fresh row. Only the
   // fields the operator needs to bootstrap a repo are here — alerts/infra/webhook
@@ -43,6 +45,56 @@
 
   let error = $state<string | null>(null);
   let busy = $state(false);
+
+  // "Browse my repos" (issue #1095): when a forge token is connected, the
+  // operator can pick a repo from a list instead of pasting the URL. The list
+  // is fetched fresh each time the picker opens; picking a row fills the Repo
+  // URL field (which auto-derives name + known-usernames as if typed). When no
+  // token is connected the button is replaced by a non-blocking hint and the
+  // manual add flow keeps working.
+  let browsing = $state(false);
+  let browseLoading = $state(false);
+  let browseError = $state<string | null>(null);
+  let browseRepos = $state<ForgeRepoSummary[]>([]);
+  let browseFilter = $state("");
+
+  const filteredRepos = $derived.by(() => {
+    const q = browseFilter.trim().toLowerCase();
+    if (q === "") return browseRepos;
+    return browseRepos.filter(
+      (r) =>
+        r.fullName.toLowerCase().includes(q) ||
+        (r.description ?? "").toLowerCase().includes(q),
+    );
+  });
+
+  async function openBrowse() {
+    browsing = true;
+    browseError = null;
+    browseLoading = true;
+    try {
+      const view = await api.listMyForgeRepos();
+      browseRepos = view.repos;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "forge-not-connected") {
+        browseError =
+          "No forge token is connected — connect one on your profile to browse your repos.";
+      } else {
+        browseError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      browseLoading = false;
+    }
+  }
+
+  function pickRepo(repo: ForgeRepoSummary) {
+    repoURL = repo.repoURL;
+    // Reuse the manual-entry path so the name auto-derives and the
+    // known-usernames $effect refetches for the picked repo's forge base.
+    onRepoURLInput();
+    browsing = false;
+    browseFilter = "";
+  }
 
   // Track the last value we auto-derived from the URL so we can keep updating
   // the name field as the operator finishes typing the URL, but leave it alone
@@ -261,6 +313,85 @@
       <span>Repo URL</span>
       <input bind:value={repoURL} oninput={onRepoURLInput} placeholder="https://github.com/owner/repo" />
     </label>
+
+    {#if forgeConnected()}
+      <div class="row" style="align-items:center;gap:0.5rem;margin:-0.25rem 0 0.5rem">
+        <button type="button" onclick={openBrowse} disabled={browseLoading}>
+          {browseLoading ? "Loading…" : "Browse my repos"}
+        </button>
+        {#if meState.me?.forge?.login}
+          <span class="muted">as {meState.me.forge.login}</span>
+        {/if}
+      </div>
+    {:else if meState.loaded}
+      <p class="muted" style="margin:-0.25rem 0 0.5rem">
+        <button
+          type="button"
+          class="link"
+          onclick={() => window.dispatchEvent(new Event("open-forge-connect"))}
+        >
+          Connect a forge token
+        </button>
+        to browse your repos — you can still add a repo manually below.
+      </p>
+    {/if}
+
+    {#if browsing}
+      <fieldset class="field" style="border:1px solid var(--border, #ddd); padding:0.5rem 0.75rem; border-radius:4px">
+        <legend style="padding:0 0.25rem">
+          Your repos
+          <button
+            type="button"
+            class="link"
+            onclick={() => (browsing = false)}
+            style="margin-left:0.5rem"
+          >
+            close
+          </button>
+        </legend>
+        {#if browseLoading}
+          <p class="muted" style="margin:0.25rem 0">Loading your repos…</p>
+        {:else if browseError}
+          <p class="error" style="margin:0.25rem 0">{browseError}</p>
+        {:else if browseRepos.length === 0}
+          <p class="muted" style="margin:0.25rem 0">
+            No repositories found for this forge account.
+          </p>
+        {:else}
+          <input
+            type="text"
+            bind:value={browseFilter}
+            placeholder="Filter repos…"
+            autocomplete="off"
+            onkeydown={(e) => {
+              if (e.key === "Enter") e.preventDefault();
+            }}
+            style="margin:0.25rem 0 0.5rem"
+          />
+          <div style="max-height:14rem; overflow-y:auto">
+            {#each filteredRepos as repo (repo.repoURL)}
+              <button
+                type="button"
+                class="row"
+                onclick={() => pickRepo(repo)}
+                style="align-items:baseline;gap:0.5rem;width:100%;text-align:left;background:none;border:none;padding:0.25rem;cursor:pointer"
+              >
+                <span style="display:inline;margin:0">{repo.fullName}</span>
+                {#if repo.private}<span class="muted">private</span>{/if}
+                {#if repo.fork}<span class="muted">fork</span>{/if}
+                {#if repo.archived}<span class="muted">archived</span>{/if}
+              </button>
+            {/each}
+            {#if filteredRepos.length === 0}
+              <p class="muted" style="margin:0.25rem 0">
+                No repos match <code>{browseFilter}</code>.
+              </p>
+            {/if}
+          </div>
+        {/if}
+      </fieldset>
+    {/if}
+
     <label class="field">
       <span>Name <span class="muted">(primary key; unique — auto-filled from the URL, edit to override)</span></span>
       <input bind:value={name} placeholder="my-repo" autocomplete="off" required />

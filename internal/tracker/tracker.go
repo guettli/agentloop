@@ -503,6 +503,34 @@ func NewWithToken(ctx context.Context, repoURL, token string, opts ...Option) (*
 	return newWithToken(ctx, repoURL, token, opts)
 }
 
+// ListReposForOwner returns the repositories owned by owner on the forge at
+// domain, most-recently-updated first, authenticating with token. Unlike
+// New / NewWithToken it binds to no specific repository, so the Web UI can
+// offer a "browse my repos" picker before any repo URL is known (issue #1095).
+// The token is required; owner is typically the login the token resolved to.
+func ListReposForOwner(ctx context.Context, domain, token, owner string, opts ...Option) ([]forges.Repository, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("token is required")
+	}
+	co := clientOptions{}
+	for _, opt := range opts {
+		opt(&co)
+	}
+	hc := instrumentedHTTPClient(co.observer, co.loop, "")
+	forgeClient := forges.NewClient(forges.WithHTTPClient(hc))
+	if err := forgeClient.RegisterDomain(ctx, domain, token, builders); err != nil {
+		return nil, err
+	}
+	forge, err := forgeClient.ForgeFor(domain)
+	if err != nil {
+		return nil, err
+	}
+	// Sort=updated matches the forge picker's "most recently touched first"
+	// expectation; Limit caps the response so an account with thousands of
+	// repos does not blow up the modal.
+	return forge.Repos().List(ctx, owner, forges.ListRepoOpts{Sort: "updated", Limit: 500})
+}
+
 // newWithToken is the shared constructor body for New and NewWithToken.
 func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*Client, error) {
 	domain, owner, repo, err := forges.ParseRepoURL(repoURL)
