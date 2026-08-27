@@ -87,10 +87,13 @@ func New(b Backend, cfg Config) (RunStore, error) {
 				// Wait for the channel to recover from a transient runstore
 				// restart rather than fast-failing an in-flight worker's save
 				// with "connection refused" (the failure that lost partial work
-				// on sharedinbox#707). Bounded by each call's context and, as a
-				// hard backstop, the worker Job's activeDeadlineSeconds, so a
-				// permanently-down runstore still surfaces as a run timeout
-				// instead of hanging forever. (#1228 root cause A.)
+				// on sharedinbox#707). Unary calls cap this wait with a per-call
+				// timeout (client.go unaryCallTimeout) so a permanently-down
+				// runstore still fails fast at preflight; the long-lived
+				// output/stderr streams instead reconnect-and-replay in-band
+				// (client.go streamWriter). The worker Job's
+				// activeDeadlineSeconds is the ultimate backstop either way.
+				// (#1228 root cause A.)
 				grpc.WaitForReady(true),
 			),
 		)

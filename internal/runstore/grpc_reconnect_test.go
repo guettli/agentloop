@@ -117,3 +117,98 @@ func TestGRPCSurvivesRunstoreRestart(t *testing.T) {
 		t.Fatalf("GetConfig after restart = %q, want %q", got, "v2")
 	}
 }
+
+// TestGRPCOutputStreamSurvivesRunstoreRestart guards #1228 root cause A for the
+// dominant artifact: the worker wires OutputWriter to the agent's live stdout
+// for the whole run, so it is a long-lived client stream — WaitForReady cannot
+// resurrect it once a rollout tears down its transport. The streamWriter must
+// instead reconnect and replay so a restart mid-stream is invisible to the
+// caller and the final output is byte-for-byte correct.
+func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
+	base := t.TempDir() // the runstore PVC — survives the rollout intact.
+	runDir := filepath.Join(base, "demo", "issues", "1.meta", "run-20260827T103812.000000000Z")
+
+	var lis atomic.Pointer[bufconn.Listener]
+	var srv atomic.Pointer[grpc.Server]
+	start := func() {
+		l := bufconn.Listen(1 << 20)
+		s := grpc.NewServer()
+		runstorepb.RegisterRunStoreServer(s, runstore.NewServer(base, base))
+		lis.Store(l)
+		srv.Store(s)
+		go func() { _ = s.Serve(l) }()
+	}
+	start()
+	t.Cleanup(func() { srv.Load().Stop() })
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.Load().DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 20 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 100 * time.Millisecond},
+			MinConnectTimeout: 100 * time.Millisecond,
+		}),
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := runstore.NewGRPCClient(conn)
+
+	out, err := client.OutputWriter(runDir)
+	if err != nil {
+		t.Fatalf("OutputWriter: %v", err)
+	}
+
+	// First half of the agent's output streams onto the original server.
+	if _, err := out.Write([]byte("part1-")); err != nil {
+		t.Fatalf("Write before restart: %v", err)
+	}
+
+	// Rollout mid-stream: the runstore Pod dies, tearing down this stream's
+	// transport (WaitForReady is powerless here — the stream already exists).
+	srv.Load().Stop()
+	_ = lis.Load().Close()
+
+	// The agent keeps producing output during the outage. The streamWriter must
+	// absorb the teardown in-band (reconnect + replay) rather than returning an
+	// error to exec's stdout copier — which would kill the run.
+	done := make(chan error, 1)
+	go func() {
+		if _, werr := out.Write([]byte("part2")); werr != nil {
+			done <- werr
+			return
+		}
+		done <- out.Close()
+	}()
+
+	// Confirm the write is parked (not fast-failed) across the gap, then bring
+	// up the replacement runstore on a fresh listener, same PVC.
+	select {
+	case err := <-done:
+		t.Fatalf("Write/Close returned during the runstore outage (want reconnect): err=%v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	start()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Write/Close after restart: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("output stream did not recover after runstore restart")
+	}
+
+	// The replayed stream reproduced the full output on the replacement server.
+	got, err := client.GetOutput(runDir)
+	if err != nil {
+		t.Fatalf("GetOutput after restart: %v", err)
+	}
+	if string(got) != "part1-part2" {
+		t.Fatalf("GetOutput after restart = %q, want %q", got, "part1-part2")
+	}
+}
