@@ -19,7 +19,7 @@
 
 ## Local environment & reproducing CI before pushing
 
-- **Bootstrap once per box/clone: `./scripts/ensure-env.sh`** (idempotent, non-fatal). It installs the CI toolchain via `mise` (`task`, `golangci-lint` pinned to `.dagger/main.go`, `prek`) plus `deadcode` (`go install`, when a Go toolchain is present) and activates the `prek` commit hook. The worker Pod runs it automatically from `run-issue`'s preflight; the Go-less worker image skips the Go tools (they run in CI). See issue #1216.
+- **Bootstrap once per box/clone: `./scripts/ensure-env.sh`** (idempotent, non-fatal). It installs the CI toolchain via `mise` (`go` pinned to go.mod, `gh`, `task`, `golangci-lint` pinned to `.dagger/main.go`, `prek`, `shellcheck`) plus `deadcode` (`go install`) and activates the `prek` commit hook. `gh` reads `GH_TOKEN` from the env — prefer it over hand-rolled curl for PR/issue/CI ops. The worker Pod runs it automatically from `run-issue`'s preflight; the Go-less worker image skips the Go tools (they run in CI). See issue #1216.
 - **Reproduce the CI gate before every push** — CI (`task check`, via Dagger) fails on things `go vet`/`gofmt`/`go test` do NOT catch, so run locally first:
   - `gofmt -l .` (must be empty), `go vet ./...`
   - `task lint` (golangci-lint — catches `unconvert`, `errcheck`, `errorlint`, …)

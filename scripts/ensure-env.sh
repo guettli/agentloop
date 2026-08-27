@@ -27,7 +27,7 @@ cd "$repo_root" || exit 0
 if have mise; then
   mise trust --quiet "$repo_root/mise.toml" >/dev/null 2>&1 || true
   if mise install >/dev/null 2>&1; then
-    log "mise tools ready (task, golangci-lint, prek)"
+    log "mise tools ready (go, gh, task, golangci-lint, prek, shellcheck)"
   else
     log "WARN: 'mise install' reported problems; some tools may be missing"
   fi
