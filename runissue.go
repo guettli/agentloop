@@ -133,6 +133,12 @@ func newRunIssueCmd() *cobra.Command {
 					os.Exit(preflightExitCode)
 				}
 			}
+			// Provision the local toolchain (task/golangci-lint/deadcode/prek) so
+			// an agent working on this repo can reproduce the CI `task check`
+			// gate before pushing (issue #1216). Best-effort: a repo without the
+			// script, or a flaky install, is a logged no-op — never a preflight
+			// failure.
+			ensureDevEnv(cmd.Context(), cloneDir)
 			if err := workerPreflight(cmd.Context(), cloneDir); err != nil {
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
@@ -333,6 +339,23 @@ func newRunIssueCmd() *cobra.Command {
 //
 // The checks are cheap and specific — each failure names the exact thing that
 // is missing so the escalated issue is diagnosable without kubectl.
+// ensureDevEnv runs the repo's scripts/ensure-env.sh in the clone before the
+// agent starts, so an agent can reproduce the CI `task check` gate locally
+// (issue #1216). It is best-effort and never returns an error: the script is
+// itself non-fatal, a repo without it is a no-op, and a flaky install must not
+// fail the run — CI is the backstop.
+func ensureDevEnv(ctx context.Context, cloneDir string) {
+	script := filepath.Join(cloneDir, "scripts", "ensure-env.sh")
+	if _, err := os.Stat(script); err != nil {
+		return // repo without the bootstrap script; nothing to do
+	}
+	c := exec.CommandContext(ctx, script)
+	c.Dir = cloneDir
+	if out, err := c.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "run-issue: ensure-env.sh failed (continuing; CI is the backstop): %v\n%s\n", err, out)
+	}
+}
+
 func workerPreflight(ctx context.Context, cloneDir string) error {
 	// git is used for every subsequent step (pre-commit install, agent's own
 	// commits, push). A missing git binary is the loudest of the failure modes
