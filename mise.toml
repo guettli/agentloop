@@ -8,6 +8,14 @@
 # toolchain (e.g. inside the node-based worker image, where the Go tools are
 # skipped anyway).
 [tools]
+# Pinned to match go.mod / the golang:1.26 CI build image, so a mise-managed box
+# builds with the same Go as CI. On a box that already has a matching system Go
+# this is redundant; it matters for devcontainers / fresh boxes without Go.
+go = "1.26"
+# gh replaces hand-rolled curl for PR/issue/CI operations; it reads GH_TOKEN from
+# the environment. (The worker image already ships gh via apt; this is for the
+# dev box / devcontainer, which mise provisions.)
+gh = "latest"
 "aqua:go-task/task" = "latest"
 "aqua:golangci/golangci-lint" = "2.12.2"
 "aqua:j178/prek" = "latest"
