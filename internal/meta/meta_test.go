@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -260,5 +261,58 @@ func TestPruneRunsKeepsWindowAndLatest(t *testing.T) {
 	// the 4 recent runs are all still counted.
 	if n, _ := s.StartsWithin(DefaultRateLimitWindow, now); n != 4 {
 		t.Fatalf("StartsWithin after prune = %d, want 4", n)
+	}
+}
+
+// TestRunSessSnapshotDirIgnored guards #1228: the worker's environment-snapshot
+// directory "run-sess-<session>" (runissue.go sessionSnapshotKeyDir) shares the
+// "run-" prefix and lives beside the real timestamped run dirs. It is NOT a run,
+// so every enumerator must skip it — before the fix it (a) sorted lexically after
+// every "run-2026…" so LatestRunDir returned it and the finish handler read a
+// missing output.json, and (b) failed timestamp parsing, aborting the whole loop
+// tick and wedging every issue in the loop.
+func TestRunSessSnapshotDirIgnored(t *testing.T) {
+	s := newStore(t)
+	base := time.Date(2026, 8, 27, 10, 32, 28, 0, time.UTC)
+	for i := range 2 {
+		if _, err := s.CreateRun(base.Add(time.Duration(i) * time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The snapshot dir the deployed worker creates for this issue's code session.
+	sess := filepath.Join(s.Dir(), "run-sess-agentloop-sharedinbox-issue-707-code-g3")
+	if err := os.MkdirAll(sess, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// RunStarts must return only the two real runs, with no error.
+	starts, err := s.RunStarts()
+	if err != nil {
+		t.Fatalf("RunStarts errored on run-sess dir: %v", err)
+	}
+	if len(starts) != 2 {
+		t.Fatalf("RunStarts = %d entries, want 2 (run-sess must be skipped)", len(starts))
+	}
+
+	// LatestRunDir must return the newest timestamped run, not the run-sess dir.
+	dir, ok, err := s.LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir = (_, %v, %v)", ok, err)
+	}
+	if want := "run-20260827T103328.000000000Z"; filepath.Base(dir) != want {
+		t.Errorf("LatestRunDir = %s, want %s (run-sess must not win the lexical max)", filepath.Base(dir), want)
+	}
+
+	// LatestRunStart must succeed rather than fail parsing the run-sess name.
+	if _, ok, err := s.LatestRunStart(); err != nil || !ok {
+		t.Fatalf("LatestRunStart = (_, %v, %v)", ok, err)
+	}
+
+	// PruneRuns must not error and must leave the snapshot dir in place.
+	if err := s.PruneRuns(time.Hour, 1, base.Add(time.Hour)); err != nil {
+		t.Fatalf("PruneRuns errored with a run-sess dir present: %v", err)
+	}
+	if _, err := os.Stat(sess); err != nil {
+		t.Errorf("PruneRuns removed the run-sess snapshot dir: %v", err)
 	}
 }
