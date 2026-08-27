@@ -95,7 +95,8 @@ requires a fresh pin.
 ## Operator setup
 
 Create the restricted ServiceAccount the clamp forces (default name
-`agentloop-repo-job`) in agentloop's namespace — minimal or zero RBAC, and no
+`agentloop-repo-job`, or whatever `RepoJobServiceAccount` names) in agentloop's
+namespace — minimal or zero RBAC, and no
 mounted token is needed since the jobs talk to no one:
 
 ```yaml
@@ -105,6 +106,25 @@ metadata:
   name: agentloop-repo-job
   namespace: agentloop
 automountServiceAccountToken: false
+```
+
+## Configuration (operator)
+
+Per-loop config knobs (issue #1213):
+
+- `RepoTriggeredJobs` — the opt-in flag (above).
+- `ApprovedJobHashes` — the pin list (above).
+- `RepoJobServiceAccount` — override the restricted ServiceAccount the clamp
+  forces onto every Job. Empty uses the built-in default `agentloop-repo-job`.
+- `RepoJobAllowedRegistries` — an allowlist of image prefixes. When non-empty, a
+  config whose container image is not from an allowed registry is rejected by
+  the clamp. Empty disables the registry check.
+
+```yaml
+RepoJobServiceAccount: restricted-runner
+RepoJobAllowedRegistries:
+  - reg.example.com/
+  - ghcr.io/guettli/
 ```
 
 ## Dedup and lifecycle
@@ -126,5 +146,3 @@ automountServiceAccountToken: false
 - `retry` is parsed and validated but the coarse re-dispatch loop is not yet
   wired; jobs run once (`backoffLimit: 0`). Use the container's own retry for
   now. (Follow-up.)
-- The policy clamp's allowed-registry list is not yet operator-configurable
-  (no registry restriction by default). (Follow-up.)
