@@ -167,6 +167,17 @@ type Config struct {
 	// run it until the operator pins that exact version. Empty means nothing
 	// is approved.
 	ApprovedJobHashes map[string]string
+	// RepoJobServiceAccount overrides the restricted ServiceAccount that
+	// repo-triggered Jobs run under (issue #1213). Empty uses the built-in
+	// default (repotrigger.DefaultServiceAccount). The clamp forces this SA
+	// onto every dispatched pod and rejects a config that tries to set its own.
+	RepoJobServiceAccount string
+
+	// RepoJobAllowedRegistries, when non-empty, restricts repo-triggered Job
+	// container images to those with one of these prefixes (issue #1213). A
+	// config whose image is not from an allowed registry is rejected by the
+	// policy clamp. Empty disables the registry check.
+	RepoJobAllowedRegistries []string
 }
 
 // ChatConfig configures the AgentLoop UI's private per-issue chat thread.
