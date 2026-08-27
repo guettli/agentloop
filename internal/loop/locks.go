@@ -126,6 +126,17 @@ const noCodePRSinceKey = "no-code-pr-since"
 // re-queues to bound them (issue #1231).
 const noCodePRRetriesKey = "no-code-pr-retries"
 
+// noCodePRSupervisorParkedKey is the per-issue meta marker set by pollCIGates
+// while a gate issue is skipped for carrying SupervisorLabel. Its presence when
+// the no-PR watchdog next runs (SupervisorLabel now gone) means an operator has
+// cleared the escalation, which is an explicit "retry now": handleNoCodePRTick
+// then re-queues the code phase immediately instead of re-arming and waiting a
+// full ciPendingTimeout before the first re-queue. Consumed (deleted) by
+// requeueNoCodePR, cleared by pollCIGateOne once a PR is discovered and by
+// cleanup on terminal transitions. Scoped to the no-PR path — a genuine
+// CI-pending escalation (a PR exists) stays parked in the gate (issue #1233).
+const noCodePRSupervisorParkedKey = "no-code-pr-supervisor-parked"
+
 // conflictFixAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each

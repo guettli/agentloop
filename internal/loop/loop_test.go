@@ -3447,6 +3447,177 @@ func TestCIGateNoPRWatchdogEscalatesAfterBudget(t *testing.T) {
 	}
 }
 
+// TestCIGateNoPRSupervisorParkMarkerSet: a gate issue skipped for carrying
+// SupervisorLabel gets the supervisor-parked marker recorded, so that a later
+// clear of the label can be treated as an explicit retry request. The issue is
+// otherwise untouched — still parked, no re-queue, no comment (issue #1233).
+func TestCIGateNoPRSupervisorParkMarkerSet(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending", SupervisorLabel)
+	// No PR registered, no code PR recorded.
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSupervisorParkedKey); !ok {
+		t.Fatal("a supervisor-parked gate issue must record the retry-now marker")
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/code-ci-pending") || !contains(got, SupervisorLabel) {
+		t.Fatalf("a supervisor-parked gate issue must be left untouched: %v", got)
+	}
+	if len(f.comments[1]) != 0 {
+		t.Fatalf("a supervisor-parked gate issue must not be commented on: %v", f.comments[1])
+	}
+}
+
+// TestCIGateNoPRSupervisorClearedRetriesImmediately: once an operator clears
+// SupervisorLabel from a no-PR gate issue, the recorded supervisor-parked
+// marker makes the no-PR watchdog re-queue the code phase THIS tick — without
+// re-arming and waiting a fresh ciPendingTimeout. No noCodePRSinceKey is seeded
+// (and the default 30m timeout is untouched), so a re-queue proves the wait was
+// bypassed. The marker is consumed (issue #1233).
+func TestCIGateNoPRSupervisorClearedRetriesImmediately(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+	// No PR, no code PR recorded, and NO no-PR timer seeded — the marker alone
+	// must drive the immediate re-queue.
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithCIGatePrompt()}
+	if err := r.store(1).Set(noCodePRSupervisorParkedKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("operator-cleared retry must re-queue, not escalate: %v", got)
+	}
+	if !contains(got, "loop/code") || contains(got, "loop/code-ci-pending") {
+		t.Fatalf("operator-cleared retry should move the issue back to the code InputLabel: %v", got)
+	}
+	retries, err := readCounter(r.store(1), noCodePRRetriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retries != 1 {
+		t.Fatalf("no-PR retry counter = %d, want 1", retries)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSupervisorParkedKey); ok {
+		t.Fatal("the supervisor-parked marker must be consumed by the re-queue")
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("re-queue must not leave a no-PR watchdog timer behind")
+	}
+}
+
+// TestCIGateNoPRSupervisorClearedRespectsBudget: the operator-cleared immediate
+// retry is still bounded by p.MaxCIFixes. With the budget already spent, a
+// cleared marker escalates to NeedSupervisor (reverting CIGateLabel ->
+// InputLabel) rather than re-queueing forever on every clear (issue #1233).
+func TestCIGateNoPRSupervisorClearedRespectsBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending")
+
+	p := codeWithCIGatePrompt()
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+	if err := r.store(1).Set(noCodePRSupervisorParkedKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(noCodePRRetriesKey, strconv.Itoa(p.MaxCIFixes)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("exhausted budget must escalate even on an operator-cleared retry: %v", got)
+	}
+	if contains(got, "loop/code-ci-pending") {
+		t.Fatalf("escalation must revert CIGateLabel -> InputLabel: %v", got)
+	}
+	if !contains(got, "loop/code") {
+		t.Fatalf("escalation should leave the issue on the code InputLabel: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSupervisorParkedKey); ok {
+		t.Fatal("escalation cleanup must clear the supervisor-parked marker")
+	}
+}
+
+// TestCIGateNoPRSupervisorParkSkippedWhenWatchdogDisabled: with the no-PR
+// watchdog disabled (CIPendingTimeout=0) the supervisor-parked marker must not
+// be recorded — the consumer returns early, so a marker would only accumulate
+// and never fire (issue #1233, F3).
+func TestCIGateNoPRSupervisorParkSkippedWhenWatchdogDisabled(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-ci-pending", SupervisorLabel)
+
+	p := codeWithCIGatePrompt()
+	p.CIPendingTimeout = 0
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSupervisorParkedKey); ok {
+		t.Fatal("watchdog disabled: the supervisor-parked marker must not be set")
+	}
+}
+
+// TestHoldForCIClearsStaleNoPRState: a fresh entry into the CI gate must drop a
+// stale supervisor-parked marker and no-PR timer left by an earlier gate
+// sojourn, so a marker from a previous escalation cannot mis-fire an immediate
+// re-queue against a new run — while the retry BUDGET is preserved so re-queues
+// stay bounded (issue #1233, F1).
+func TestHoldForCIClearsStaleNoPRState(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/code-in-process")
+
+	p := codeWithCIGatePrompt()
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{p}
+
+	// Stale state from a previous gate sojourn.
+	if err := r.store(1).Set(noCodePRSupervisorParkedKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(noCodePRSinceKey, now().Add(-2*time.Hour).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(noCodePRRetriesKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	issue, err := f.GetIssue(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.stats = newTickStats() // holdForCI records a tick stat; Run normally seeds this.
+	if err := r.holdForCI(context.Background(), p, issue, agent.Result{}); err != nil {
+		t.Fatalf("holdForCI: %v", err)
+	}
+
+	if _, ok, _ := r.store(1).Get(noCodePRSupervisorParkedKey); ok {
+		t.Fatal("holdForCI must clear the stale supervisor-parked marker")
+	}
+	if _, ok, _ := r.store(1).Get(noCodePRSinceKey); ok {
+		t.Fatal("holdForCI must clear the stale no-PR watchdog timer")
+	}
+	if v, ok, _ := r.store(1).Get(noCodePRRetriesKey); !ok || v != "1" {
+		t.Fatalf("holdForCI must preserve the re-queue budget: got %q ok=%v, want \"1\" true", v, ok)
+	}
+}
+
 // TestCIGatePendingEscalationKeepsGateLabel: an escalation from a genuine
 // CI-pending timeout (a PR exists and its CI stayed pending) must still
 // preserve CIGateLabel — the CIGateLabel -> InputLabel revert is scoped to the
