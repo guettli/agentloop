@@ -113,6 +113,19 @@ const ciPendingSinceKey = "ci-pending-since"
 // CIGateLabel forever (issue #923).
 const noCodePRSinceKey = "no-code-pr-since"
 
+// noCodePRRetriesKey is the per-issue meta key counting how many times the
+// no-PR watchdog has re-queued the code phase because a code prompt finished
+// without ever opening a PR. On timeout handleNoCodePRTick moves the issue
+// back to the code InputLabel for a fresh code run instead of escalating
+// immediately, bounded by p.MaxCIFixes so a run that never manages to push
+// cannot re-queue forever; once the budget is exhausted it escalates to
+// NeedSupervisor (reverting CIGateLabel -> InputLabel so clearing the label
+// re-dispatches rather than re-arming the watchdog). Cleared as soon as a PR
+// is discovered (recordCodePR) and by cleanup on terminal transitions, but
+// deliberately NOT cleared on re-queue — the count must survive across
+// re-queues to bound them (issue #1231).
+const noCodePRRetriesKey = "no-code-pr-retries"
+
 // conflictFixAttemptsKey is the per-issue meta key counting how many times
 // the acpx session has been resumed to merge the base branch into the PR
 // branch and resolve a conflict. Separate from ciFixAttemptsKey so each

@@ -62,10 +62,20 @@ agent to fix failures along the way.
 the ordinary "CI has been reporting pending on the PR for too long" case
 and — since #923 — the "the code agent finished but no PR was ever
 opened for this issue" case (typically a run that committed locally but
-failed to push the branch). Both watchdogs escalate to `NeedSupervisor`
-once the timer expires, and both are disabled by setting
+failed to push the branch). Both are disabled by setting
 `ciPendingTimeout: 0` (preserving the pre-watchdog "wait forever"
 behaviour).
+
+The two watchdogs resolve their timeout differently. The CI-pending
+watchdog escalates to `NeedSupervisor` straight away (a PR exists, so a
+human needs to look). The no-PR watchdog instead **re-queues the code
+phase** — it moves the issue from `loop/code-ci-pending` back to
+`loop/code` for a fresh code run (fresh acpx session), bounded by
+`maxCIFixes` re-queues, so "the agent forgot to push" self-heals. Only
+once that budget is exhausted does it escalate to `NeedSupervisor`, and
+that escalation reverts the gate label back to `loop/code` — so removing
+`NeedSupervisor` re-runs the code phase instead of dropping the issue
+back into the gate to re-arm the watchdog and re-escalate forever (#1231).
 
 The built-in `code` prompt declares a `no-change` route
 (`loop/code → loop/code-done`) for the case where the requested change is

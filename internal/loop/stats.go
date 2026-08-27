@@ -76,6 +76,12 @@ type tickStats struct {
 	// forgot to push the branch (issue #923).
 	noCodePRTimedOut int
 
+	// noCodePRRequeued counts issues whose code phase was automatically
+	// re-queued this tick (moved back to InputLabel for a fresh code run)
+	// because the code prompt finished without opening a PR and the no-PR
+	// retry budget was not yet exhausted (issue #1231).
+	noCodePRRequeued int
+
 	// supervisorNotified counts NeedSupervisor issues for which a notification
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
@@ -269,6 +275,7 @@ func (s *tickStats) log(loopName string) {
 		"ci_pending_timed_out", s.ciPendingTimedOut,
 		"code_pr_closed", s.codePRClosed,
 		"no_code_pr_timed_out", s.noCodePRTimedOut,
+		"no_code_pr_requeued", s.noCodePRRequeued,
 		"supervisor_notified", s.supervisorNotified,
 		"supervisor_replies", s.supervisorRepliesPosted,
 		"issue_updated", s.issueUpdated,
