@@ -164,11 +164,18 @@ type Runner struct {
 	// canned trees so the tick stays hermetic.
 	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
 
-	// dispatchRepoJob creates a policy-clamped, TTL-less Job for a
-	// repo-triggered job config. The scheduler wires it to the k8s
-	// JobDispatcher's DispatchRepoJob; nil disables the feature (the local
-	// dispatcher cannot run cluster Jobs). Tests capture the requests.
-	DispatchRepoJob func(ctx context.Context, name string, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error)
+	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
+	// repo-triggered job config. attempt distinguishes retry re-dispatches
+	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
+	// disables the feature (the local dispatcher cannot run cluster Jobs).
+	// Tests capture the requests.
+	DispatchRepoJob func(ctx context.Context, name string, attempt int, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error)
+
+	// RepoJobPhase reports the coarse state of a dispatched repo-triggered Job
+	// ("running"/"succeeded"/"failed"/"gone") so the retry loop can reconcile
+	// it (issue #1212). nil skips reconciliation (jobs are dispatched but not
+	// followed). Set by the scheduler alongside DispatchRepoJob.
+	RepoJobPhase func(ctx context.Context, jobName string) (string, error)
 
 	// Dispatcher launches the per-issue agent and reports whether previously
 	// launched instances are still alive. It is a hard requirement: agentloop

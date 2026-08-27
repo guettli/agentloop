@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/repotrigger"
@@ -16,7 +17,8 @@ import (
 // Repo-triggered jobs (issue #1209): a repo commits job configs under
 // .agentloop/jobs/*.yaml; agentloop runs one as a Kubernetes Job only when the
 // loop opted in AND the operator pinned the config's exact content hash. See
-// internal/repotrigger for the security model.
+// internal/repotrigger for the security model. Retry/re-dispatch of failed
+// jobs is issue #1212.
 const (
 	// RepoTriggerLabel marks a job-request issue — the durable RPC record of a
 	// dispatched repo-triggered job. It lives in the agentloop.io/ namespace so
@@ -36,7 +38,32 @@ const (
 	// contentHashLabelKey is a Kubernetes label on the dispatched Job, for
 	// human visibility only (correctness rides on the DB pin + dedup state).
 	contentHashLabelKey = "agentloop.io/content-hash"
+
+	// maxRepoJobAttempts caps how many times a single content version is
+	// re-dispatched on failure before agentloop gives up and notifies.
+	maxRepoJobAttempts = 5
+
+	// Per-trigger lifecycle phases persisted in repo-triggers.json.
+	phaseRunning   = "running"
+	phaseSucceeded = "succeeded"
+	phaseExhausted = "exhausted"
+
+	// Coarse Kubernetes Job phases returned by the RepoJobPhase hook.
+	jobPhaseRunning   = "running"
+	jobPhaseSucceeded = "succeeded"
+	jobPhaseFailed    = "failed"
+	jobPhaseGone      = "gone"
 )
+
+// repoTriggerRecord is the durable per-trigger state (one entry per job name in
+// repo-triggers.json). It carries enough to drive the retry loop across ticks.
+type repoTriggerRecord struct {
+	DedupKey     string    `json:"dedupKey"`     // trigger hash of the current content version
+	Attempts     int       `json:"attempts"`     // dispatch attempts for this version (1-based)
+	LastDispatch time.Time `json:"lastDispatch"` // when the latest attempt was dispatched
+	JobName      string    `json:"jobName"`      // Kubernetes Job name of the latest attempt
+	Phase        string    `json:"phase"`        // running | succeeded | exhausted
+}
 
 // scanRepoTriggeredJobs is the per-tick entry point. It is a no-op unless the
 // loop opted in and a cluster dispatcher is wired.
@@ -90,7 +117,7 @@ func (r *Runner) scanRepoTriggeredJobs(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (r *Runner) processRepoTrigger(ctx context.Context, sc repotrigger.Scanned, blobs []repotrigger.Blob, headSHA string, state map[string]string) error {
+func (r *Runner) processRepoTrigger(ctx context.Context, sc repotrigger.Scanned, blobs []repotrigger.Blob, headSHA string, state map[string]repoTriggerRecord) error {
 	job := sc.Job
 	// Branch filter: empty branches means "the loop's head branch only", which
 	// is what the clone cache tracks — so an empty list always matches here.
@@ -101,35 +128,36 @@ func (r *Runner) processRepoTrigger(ctx context.Context, sc repotrigger.Scanned,
 	triggerHash := repotrigger.TriggerHash(matched, sc.Raw)
 	approvalHash := repotrigger.ApprovalHash(sc.Raw)
 
-	st := repotrigger.State{
-		LastDedupKey: state[job.Name],
-		ApprovedHash: r.Repo.Config.ApprovedJobHashes[job.Name],
+	rec, ok := state[job.Name]
+	// A new or changed content version supersedes any in-flight retry.
+	if !ok || rec.DedupKey != triggerHash {
+		return r.startRepoTrigger(ctx, sc, matched, headSHA, triggerHash, approvalHash, state)
 	}
-	switch repotrigger.Decide(triggerHash, approvalHash, st) {
-	case repotrigger.Skip:
+	// Same content version already in progress: reconcile by phase.
+	switch rec.Phase {
+	case phaseSucceeded, phaseExhausted:
+		return nil // terminal
+	case phaseRunning:
+		return r.reconcileRepoTrigger(ctx, sc, triggerHash, approvalHash, rec, state)
+	default:
 		return nil
-	case repotrigger.PendingApproval:
-		return r.fileJobApproval(ctx, sc, approvalHash, "not pinned at its current content hash")
-	case repotrigger.Dispatch:
-		return r.dispatchRepoTrigger(ctx, sc, matched, headSHA, triggerHash, approvalHash, state)
 	}
-	return nil
 }
 
-func (r *Runner) dispatchRepoTrigger(ctx context.Context, sc repotrigger.Scanned, matched []repotrigger.Blob, headSHA, triggerHash, approvalHash string, state map[string]string) error {
-	job := sc.Job
-	// Safety net across a crash between dispatch and state-write: if an open
-	// job-request issue already records this dedup key, we handled it — just
-	// record state and stop.
-	exists, err := r.repoTriggerIssueExists(ctx, RepoTriggerLabel, triggerHash)
-	if err != nil {
-		return err
+// startRepoTrigger runs the pin gate and, if the config is pinned at its current
+// content hash, dispatches attempt 1.
+func (r *Runner) startRepoTrigger(ctx context.Context, sc repotrigger.Scanned, matched []repotrigger.Blob, headSHA, triggerHash, approvalHash string, state map[string]repoTriggerRecord) error {
+	pinned := r.Repo.Config.ApprovedJobHashes[sc.Job.Name]
+	if pinned == "" || pinned != approvalHash {
+		return r.fileJobApproval(ctx, sc, approvalHash, "not pinned at its current content hash")
 	}
-	if exists {
-		state[job.Name] = triggerHash
-		return nil
-	}
+	return r.dispatchAttempt(ctx, sc, matched, headSHA, triggerHash, approvalHash, 1, state)
+}
 
+// dispatchAttempt clamps and dispatches one attempt, records/updates state, and
+// (attempt 1) files the job-request issue or (retry) comments on it.
+func (r *Runner) dispatchAttempt(ctx context.Context, sc repotrigger.Scanned, matched []repotrigger.Blob, headSHA, triggerHash, approvalHash string, attempt int, state map[string]repoTriggerRecord) error {
+	job := sc.Job
 	clamped, err := repotrigger.Clamp(job.Job, r.repoTriggerPolicy())
 	if err != nil {
 		// Pinned but unsafe: ask for a fixed-and-re-pinned config; do NOT run or
@@ -143,20 +171,138 @@ func (r *Runner) dispatchRepoTrigger(ctx context.Context, sc repotrigger.Scanned
 		RepoTriggerLabel:               job.Name,
 		contentHashLabelKey:            approvalHash,
 	}
-	jobName, err := r.DispatchRepoJob(ctx, job.Name, labels, clamped, 0, 0)
+	jobName, err := r.DispatchRepoJob(ctx, job.Name, attempt, labels, clamped, 0, 0)
 	if err != nil {
-		return fmt.Errorf("dispatch job: %w", err)
+		return fmt.Errorf("dispatch job (attempt %d): %w", attempt, err)
 	}
 
 	if err := r.Tracker.EnsureLabel(ctx, RepoTriggerLabel, repoTriggerLabelDesc); err != nil {
 		return fmt.Errorf("ensure %s label: %w", RepoTriggerLabel, err)
 	}
-	body := jobRequestBody(sc, jobName, triggerHash, approvalHash, headSHA, matched)
-	if _, err := r.Tracker.CreateIssue(ctx, fmt.Sprintf("Repo-triggered job: %s", job.Name), body, []string{RepoTriggerLabel}); err != nil {
-		return fmt.Errorf("create job-request issue: %w", err)
+	if attempt == 1 {
+		// Create the durable RPC record unless one already exists for this
+		// dedup key (crash between dispatch and state-write).
+		exists, err := r.repoTriggerIssueExists(ctx, RepoTriggerLabel, triggerHash)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			body := jobRequestBody(sc, jobName, triggerHash, approvalHash, headSHA, matched)
+			if _, err := r.Tracker.CreateIssue(ctx, fmt.Sprintf("Repo-triggered job: %s", job.Name), body, []string{RepoTriggerLabel}); err != nil {
+				return fmt.Errorf("create job-request issue: %w", err)
+			}
+		}
+	} else if n, ok, err := r.findJobRequestIssue(ctx, triggerHash); err != nil {
+		return err
+	} else if ok {
+		_ = r.Tracker.CreateComment(ctx, n, fmt.Sprintf("🔁 Retry attempt %d dispatched (Job `%s`).", attempt, jobName))
 	}
-	state[job.Name] = triggerHash
+
+	state[job.Name] = repoTriggerRecord{
+		DedupKey:     triggerHash,
+		Attempts:     attempt,
+		LastDispatch: r.now(),
+		JobName:      jobName,
+		Phase:        phaseRunning,
+	}
 	return nil
+}
+
+// reconcileRepoTrigger checks a running attempt's Job and drives success /
+// retry / exhaustion.
+func (r *Runner) reconcileRepoTrigger(ctx context.Context, sc repotrigger.Scanned, triggerHash, approvalHash string, rec repoTriggerRecord, state map[string]repoTriggerRecord) error {
+	if r.RepoJobPhase == nil {
+		return nil // no status hook wired: dispatched but not followed
+	}
+	phase, err := r.RepoJobPhase(ctx, rec.JobName)
+	if err != nil {
+		return fmt.Errorf("job phase: %w", err)
+	}
+	switch phase {
+	case jobPhaseRunning:
+		return nil
+	case jobPhaseSucceeded:
+		rec.Phase = phaseSucceeded
+		state[sc.Job.Name] = rec
+		return r.completeJobRequest(ctx, triggerHash, fmt.Sprintf("✅ Job `%s` succeeded.", rec.JobName), true)
+	case jobPhaseFailed, jobPhaseGone:
+		return r.handleRepoJobFailure(ctx, sc, triggerHash, approvalHash, rec, state)
+	default:
+		return nil
+	}
+}
+
+// handleRepoJobFailure either re-dispatches after the coarse retry interval or,
+// when retry is disabled or the attempt cap is hit, marks the run exhausted and
+// notifies.
+func (r *Runner) handleRepoJobFailure(ctx context.Context, sc repotrigger.Scanned, triggerHash, approvalHash string, rec repoTriggerRecord, state map[string]repoTriggerRecord) error {
+	retry, err := sc.Job.RetryDuration()
+	if err != nil {
+		retry = 0 // already validated at scan; treat a parse slip as run-once
+	}
+	if retry <= 0 || rec.Attempts >= maxRepoJobAttempts {
+		rec.Phase = phaseExhausted
+		state[sc.Job.Name] = rec
+		msg := fmt.Sprintf("❌ Job `%s` failed after %d attempt(s); giving up.", rec.JobName, rec.Attempts)
+		if err := r.completeJobRequest(ctx, triggerHash, msg, false); err != nil {
+			return err
+		}
+		return r.notifyRepoJobFailure(ctx, sc.Job.Name, rec.Attempts)
+	}
+	// Coarse re-dispatch interval: wait until the interval has elapsed since the
+	// last attempt.
+	if r.now().Sub(rec.LastDispatch) < retry {
+		return nil
+	}
+	return r.dispatchAttempt(ctx, sc, nil, "", triggerHash, approvalHash, rec.Attempts+1, state)
+}
+
+// completeJobRequest comments on (and optionally closes) the job-request issue
+// carrying dedupKey. A missing issue is not an error.
+func (r *Runner) completeJobRequest(ctx context.Context, dedupKey, message string, closeIssue bool) error {
+	n, ok, err := r.findJobRequestIssue(ctx, dedupKey)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if err := r.Tracker.CreateComment(ctx, n, message); err != nil {
+		return fmt.Errorf("comment job-request #%d: %w", n, err)
+	}
+	if closeIssue {
+		if err := r.Tracker.CloseIssue(ctx, n); err != nil {
+			return fmt.Errorf("close job-request #%d: %w", n, err)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) notifyRepoJobFailure(ctx context.Context, jobName string, attempts int) error {
+	if r.Notifier == nil {
+		return nil
+	}
+	title := fmt.Sprintf("agentloop: repo-triggered job %q failed", jobName)
+	body := fmt.Sprintf("Loop %s: repo-triggered job %q failed after %d attempt(s) and will not retry.", r.Repo.Name, jobName, attempts)
+	if err := r.Notifier.Notify(ctx, title, body); err != nil {
+		return fmt.Errorf("notify repo-job failure: %w", err)
+	}
+	return nil
+}
+
+// findJobRequestIssue returns the number of the open job-request issue carrying
+// dedupKey in its body, if any.
+func (r *Runner) findJobRequestIssue(ctx context.Context, dedupKey string) (int, bool, error) {
+	issues, err := r.Tracker.ListIssuesByLabel(ctx, RepoTriggerLabel, true)
+	if err != nil {
+		return 0, false, fmt.Errorf("list %s issues: %w", RepoTriggerLabel, err)
+	}
+	for _, is := range issues {
+		if containsToken(is.Body, dedupKey) {
+			return is.Number, true, nil
+		}
+	}
+	return 0, false, nil
 }
 
 // fileJobApproval files (once per content hash) an issue asking the operator to
@@ -209,30 +355,39 @@ func (r *Runner) repoTriggerPolicy() repotrigger.Policy {
 	}
 }
 
-// --- durable per-trigger dedup state (one JSON file at the loop root) ---
+// --- durable per-trigger state (one JSON file at the loop root) ---
 
 func (r *Runner) repoTriggerStatePath() string {
 	return filepath.Join(filepath.Dir(r.IssuesDir), "repo-triggers.json")
 }
 
-// readRepoTriggerState returns {jobName: lastDispatchedDedupKey}. A missing
-// file is an empty map, not an error.
-func (r *Runner) readRepoTriggerState() (map[string]string, error) {
+// readRepoTriggerState returns {jobName: record}. A missing file is an empty
+// map. It transparently migrates the pre-#1212 flat form ({jobName: dedupKey})
+// by treating each old entry as an already-succeeded run.
+func (r *Runner) readRepoTriggerState() (map[string]repoTriggerRecord, error) {
 	b, err := os.ReadFile(r.repoTriggerStatePath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]string{}, nil
+			return map[string]repoTriggerRecord{}, nil
 		}
 		return nil, fmt.Errorf("read repo-trigger state: %w", err)
 	}
-	m := map[string]string{}
-	if err := json.Unmarshal(b, &m); err != nil {
+	m := map[string]repoTriggerRecord{}
+	if err := json.Unmarshal(b, &m); err == nil {
+		return m, nil
+	}
+	// Fall back to the old flat {jobName: dedupKey} form.
+	flat := map[string]string{}
+	if err := json.Unmarshal(b, &flat); err != nil {
 		return nil, fmt.Errorf("parse repo-trigger state: %w", err)
+	}
+	for name, key := range flat {
+		m[name] = repoTriggerRecord{DedupKey: key, Attempts: 1, Phase: phaseSucceeded}
 	}
 	return m, nil
 }
 
-func (r *Runner) writeRepoTriggerState(m map[string]string) error {
+func (r *Runner) writeRepoTriggerState(m map[string]repoTriggerRecord) error {
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal repo-trigger state: %w", err)
