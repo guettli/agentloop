@@ -780,7 +780,7 @@ signing/verification secret := per-repo webhook_secret  (if set)
 When the resolved secret is non-empty **and** a public base URL is known
 (`--webhook-base-url`, defaulting to the first `--origins` entry), the daemon
 **auto-installs** the hook on each repo at `<base>/webhooks/<repo>`, signed with
-that secret (`mirrors.go` `installWebhookOnce` → `tracker.EnsureWebhook`,
+that secret (`mirrors.go` `ensureWebhookInstalled` → `tracker.EnsureWebhook`,
 idempotent). If `AGENTLOOP_WEBHOOK_SECRET` is unset the daemon logs
 `webhook auto-install disabled (deliveries will 401)` and every repo falls back
 to the tick alone. Auto-install needs the elevated `*_ADMIN_TOKEN` (issue #313);
@@ -795,7 +795,7 @@ Full path in the reference deployment:
 AGENTLOOP_WEBHOOK_SECRET (operator secret store)
   → Secret agentloop-secrets → Deployment envFrom
   → daemon os.Getenv → cfg.DefaultWebhookSecret
-  → installWebhookOnce auto-installs the forge hook, signed with it
+  → ensureWebhookInstalled auto-installs the forge hook, signed with it
   → handleWebhook verifies each delivery against it (per-repo override wins)
 ```
 
