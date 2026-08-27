@@ -607,8 +607,12 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 	// hook only for the Kubernetes JobDispatcher; a non-k8s dispatcher leaves
 	// it nil and the feature stays inert.
 	if jd, ok := dispatcher.(*k8s.JobDispatcher); ok {
-		r.DispatchRepoJob = func(ctx context.Context, name string, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error) {
-			return jd.DispatchRepoJob(ctx, name, labels, podSpec, backoffLimit, deadlineSecs)
+		r.DispatchRepoJob = func(ctx context.Context, name string, attempt int, labels map[string]string, podSpec map[string]any, backoffLimit int32, deadlineSecs int64) (string, error) {
+			return jd.DispatchRepoJob(ctx, name, attempt, labels, podSpec, backoffLimit, deadlineSecs)
+		}
+		r.RepoJobPhase = func(ctx context.Context, jobName string) (string, error) {
+			p, err := jd.RepoJobPhase(ctx, jobName)
+			return string(p), err
 		}
 	}
 	if hints != nil {
