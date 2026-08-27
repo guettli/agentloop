@@ -172,6 +172,9 @@ func TestWebhookPingReturns200WithoutWake(t *testing.T) {
 	}
 }
 
+// push is irrelevant here because the demo loop does not enable
+// repo-triggered jobs. On a loop that does, it takes the narrow path instead —
+// see TestWebhookPushWakesRepoTriggerScanWhenOptedIn (issue #1224).
 func TestWebhookIrrelevantEventReturns204(t *testing.T) {
 	s, calls, _ := newTestServerForWebhook(t, true)
 	body := []byte(`{"repository":{"full_name":"guettli/agentloop"}}`)
@@ -575,5 +578,225 @@ func TestWebhookVerifiedCallbackSkippedOnBadSignature(t *testing.T) {
 	}
 	if got := verified.Load(); got != 0 {
 		t.Errorf("OnWebhookVerified calls = %d, want 0", got)
+	}
+}
+
+// --- push deliveries for repo-triggered jobs (issue #1224) ---
+
+// pushServer builds a Server whose demo loop optionally opts into
+// repo-triggered jobs, and wires every callback the push path must NOT touch
+// so a regression shows up as a count rather than a silent behaviour change.
+type pushProbe struct {
+	repoPush   *atomic.Int32
+	webhook    *atomic.Int32
+	dirty      *atomic.Int32
+	hint       *atomic.Int32
+	openedAck  *atomic.Int32
+	lastLoop   *atomic.Value
+	httpServer *Server
+}
+
+func newPushServer(t *testing.T, repoTriggeredJobs bool) *pushProbe {
+	t.Helper()
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	storeDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, "demo", "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "repoURL: https://github.com/guettli/agentloop\nusernames: [alice]\nwebhookSecret: " + testWebhookSecret + "\n"
+	if repoTriggeredJobs {
+		cfgYAML += "repoTriggeredJobs: true\n"
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"), []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),
+		[]byte("---\ninputLabel: loop/plan\ninProcessLabel: loop/plan-in-process\noutputLabel: loop/plan-done\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &pushProbe{
+		repoPush:  new(atomic.Int32),
+		webhook:   new(atomic.Int32),
+		dirty:     new(atomic.Int32),
+		hint:      new(atomic.Int32),
+		openedAck: new(atomic.Int32),
+		lastLoop:  new(atomic.Value),
+	}
+	p.lastLoop.Store("")
+
+	cfg := Config{
+		RPID:      "localhost",
+		Origins:   []string{"http://localhost"},
+		Data:      NewData(storeFromDir(t, loopDir), dataDir),
+		Store:     store.New(storeDir),
+		OTelStore: otelstore.NewMemoryStore(),
+		OnWebhook: func(string) { p.webhook.Add(1) },
+		OnRepoPush: func(name string) {
+			p.repoPush.Add(1)
+			p.lastLoop.Store(name)
+		},
+		OnWebhookDirty: func(string, webhook.Event, []byte) { p.dirty.Add(1) },
+		OnWebhookHint:  func(string, webhook.Event, []byte) { p.hint.Add(1) },
+		OnIssueOpened:  func(string, int) { p.openedAck.Add(1) },
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.SetClock(func() time.Time { return time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC) })
+	p.httpServer = s
+	return p
+}
+
+func (p *pushProbe) deliver(t *testing.T, event string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/webhooks/demo", strings.NewReader(string(body)))
+	r.Header.Set("X-GitHub-Event", event)
+	r.Header.Set("X-Hub-Signature-256", ghSig(testWebhookSecret, body))
+	w := httptest.NewRecorder()
+	p.httpServer.ServeHTTP(w, r)
+	return w
+}
+
+var pushBody = []byte(`{"ref":"refs/heads/main","repository":{"full_name":"guettli/agentloop"}}`)
+
+func TestWebhookPushWakesRepoTriggerScanWhenOptedIn(t *testing.T) {
+	p := newPushServer(t, true)
+	w := p.deliver(t, "push", pushBody)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body = %q", w.Code, w.Body.String())
+	}
+	if got := p.repoPush.Load(); got != 1 {
+		t.Errorf("OnRepoPush calls = %d, want 1", got)
+	}
+	if got := p.lastLoop.Load(); got != "demo" {
+		t.Errorf("OnRepoPush loop = %v, want \"demo\"", got)
+	}
+}
+
+// The whole point of the separate path: a push must not drag the full tick
+// (and its forge quota) along with it.
+func TestWebhookPushDoesNotTriggerTheIssueLanePath(t *testing.T) {
+	p := newPushServer(t, true)
+	if w := p.deliver(t, "push", pushBody); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	for _, c := range []struct {
+		name string
+		got  int32
+	}{
+		{"OnWebhook", p.webhook.Load()},
+		{"OnWebhookDirty", p.dirty.Load()},
+		{"OnWebhookHint", p.hint.Load()},
+		{"OnIssueOpened", p.openedAck.Load()},
+	} {
+		if c.got != 0 {
+			t.Errorf("%s calls = %d, want 0 — a push must take the narrow path only", c.name, c.got)
+		}
+	}
+}
+
+// The subscription side never asks for push on a loop without the feature, so
+// one arriving is a hand-configured hook or a leftover from the flag being
+// turned off. Dropping it is what keeps issue #616's quota work intact.
+func TestWebhookPushWithoutOptInReturns204(t *testing.T) {
+	p := newPushServer(t, false)
+	w := p.deliver(t, "push", pushBody)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want 204", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 0 {
+		t.Errorf("OnRepoPush calls = %d, want 0", got)
+	}
+	if got := p.webhook.Load(); got != 0 {
+		t.Errorf("OnWebhook calls = %d, want 0", got)
+	}
+}
+
+func TestWebhookPushRepoMismatchReturns400(t *testing.T) {
+	p := newPushServer(t, true)
+	body := []byte(`{"ref":"refs/heads/main","repository":{"full_name":"someone/other"}}`)
+	w := p.deliver(t, "push", body)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 0 {
+		t.Errorf("OnRepoPush calls = %d, want 0", got)
+	}
+}
+
+// An opted-in loop must still take the normal path for everything else.
+func TestWebhookIssueEventStillTakesTheFullPathOnOptedInLoop(t *testing.T) {
+	p := newPushServer(t, true)
+	body := []byte(`{"action":"labeled","repository":{"full_name":"guettli/agentloop"}}`)
+	if w := p.deliver(t, "issues", body); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", w.Code)
+	}
+	if got := p.webhook.Load(); got != 1 {
+		t.Errorf("OnWebhook calls = %d, want 1", got)
+	}
+	if got := p.repoPush.Load(); got != 0 {
+		t.Errorf("OnRepoPush calls = %d, want 0", got)
+	}
+}
+
+// A nil OnRepoPush (e.g. read-only `agentloop serve`) must degrade to the
+// pre-#1224 behaviour rather than panicking.
+func TestWebhookPushWithNoRepoPushCallbackReturns204(t *testing.T) {
+	p := newPushServer(t, true)
+	p.httpServer.cfg.OnRepoPush = nil
+	if w := p.deliver(t, "push", pushBody); w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want 204", w.Code)
+	}
+}
+
+// Only the head branch can change what the repo-trigger scan sees, so
+// everything else must not wake a tick. On a loop whose agents push to their
+// own issue branches, this is most pushes (issue #1224).
+func TestWebhookPushOnNonHeadBranchReturns204(t *testing.T) {
+	for _, ref := range []string{
+		"refs/heads/agentloop/issue-42",
+		"refs/tags/v1.0.0",
+		"refs/heads/release",
+	} {
+		t.Run(ref, func(t *testing.T) {
+			p := newPushServer(t, true)
+			body := []byte(`{"ref":"` + ref + `","repository":{"full_name":"guettli/agentloop"}}`)
+			if w := p.deliver(t, "push", body); w.Code != http.StatusNoContent {
+				t.Errorf("status = %d, want 204", w.Code)
+			}
+			if got := p.repoPush.Load(); got != 0 {
+				t.Errorf("OnRepoPush calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// A push whose payload names no branch at all must not be taken as the head
+// branch by default.
+func TestWebhookPushWithoutRefReturns204(t *testing.T) {
+	p := newPushServer(t, true)
+	body := []byte(`{"repository":{"full_name":"guettli/agentloop"}}`)
+	if w := p.deliver(t, "push", body); w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want 204", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 0 {
+		t.Errorf("OnRepoPush calls = %d, want 0", got)
+	}
+}
+
+// The demo fixture sets no headBranch, so the head-branch comparison has to
+// fall back to the same default the loop config does — otherwise every push
+// would be filtered out on a loop that never customised it.
+func TestWebhookPushUsesDefaultHeadBranchWhenUnset(t *testing.T) {
+	p := newPushServer(t, true)
+	if w := p.deliver(t, "push", pushBody); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 for refs/heads/main on a loop with no explicit headBranch", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 1 {
+		t.Errorf("OnRepoPush calls = %d, want 1", got)
 	}
 }

@@ -211,6 +211,17 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	PriorityPRs map[int]bool
 
+	// RepoTriggerOnly narrows this tick to the repo-triggered-job scan and
+	// skips everything else — the prompts, the polls, the reconciles, the
+	// body sweeps. Set by a push-webhook wake (issue #1224), which is the only
+	// wake carrying no issue, PR or CI meaning: a push cannot have changed an
+	// issue's loop/* state, so a full pass would spend forge quota to discover
+	// nothing. The daemon clears it if any other wake for the same loop lands
+	// before the tick drains, so a push arriving alongside an issue event
+	// still runs the whole tick. Periodic safety-net ticks leave it false.
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	RepoTriggerOnly bool
+
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
 	// syncWaitStateForOpenIssues visits these issues first when it sweeps the
@@ -492,6 +503,24 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// (and expiry, when the forge surfaced one) so a prior "unauthorized"
 	// banner clears and an approaching expiry can warn ahead of time.
 	r.noteForgeAuthOK(ctx)
+	// Push-webhook wake (issue #1224): run the repo-triggered-job scan and
+	// nothing else. Placed after the preflight because the scan does write to
+	// the forge (it files job-request and approval issues), so it wants the
+	// same write-access / rate-limit / auth handling every other lane gets —
+	// and before ensureLabels because the scan creates the two labels it needs
+	// itself, so the full label sweep would be pure cost.
+	//
+	// Skipping the rest is the point. A push cannot have changed an issue's
+	// loop/* state, so the prompts, polls and body sweeps would spend forge
+	// quota to discover nothing — and pushes are frequent. The safety-net tick
+	// still runs everything on its own cadence.
+	if r.RepoTriggerOnly {
+		r.stats.repoTriggerOnly = true
+		if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+			return fmt.Errorf("scan repo-triggered jobs: %w", err)
+		}
+		return nil
+	}
 	// A failure to ensure labels is still fatal for this loop: the label state
 	// machine cannot run without them.
 	if err := r.ensureLabels(ctx); err != nil {

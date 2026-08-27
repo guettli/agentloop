@@ -16,6 +16,12 @@ type tickStats struct {
 	// (not the prompt name) so the log line is greppable for a specific label.
 	inputs map[string]int
 
+	// repoTriggerOnly marks a tick that ran only the repo-triggered-job scan
+	// (a push wake, issue #1224). Every other counter is 0 on such a tick
+	// because the lanes were skipped, not because they were empty — the log
+	// line says so rather than leaving the two indistinguishable.
+	repoTriggerOnly bool
+
 	// started counts agents successfully launched this tick (acpx.Start
 	// returned without error). watchStartup-detected early crashes therefore
 	// appear as both started and finished_fail.
@@ -231,6 +237,13 @@ func newTickStats() *tickStats {
 // to see how many issues that prompt saw on each tick.
 func (s *tickStats) log(loopName string) {
 	attrs := []any{"component", "loop", "loop", loopName}
+	// A push-woken tick runs only the repo-trigger scan, so every counter
+	// below reads 0 for a reason that is not "nothing to do" (issue #1224).
+	// Without this key an input.<label>=0 on a narrowed tick is
+	// indistinguishable from an empty queue on a full one.
+	if s.repoTriggerOnly {
+		attrs = append(attrs, "repo_trigger_only", true)
+	}
 
 	keys := make([]string, 0, len(s.inputs))
 	for k := range s.inputs {

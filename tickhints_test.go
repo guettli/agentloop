@@ -129,3 +129,154 @@ func TestTickHintsBroadWakeWinsOverLoopOnly(t *testing.T) {
 		t.Errorf("other.LoopOnly = true, want false (broad caller)")
 	}
 }
+
+// --- repo-trigger (push) wakes, issue #1224 ---
+
+// A push on its own narrows the tick to the repo-trigger scan.
+func TestMarkRepoTriggerAloneNarrowsTheTick(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Error("a push wake is loop-scoped like every other webhook wake")
+	}
+	e := drained["demo"]
+	if e == nil {
+		t.Fatal("no hint entry for demo")
+	}
+	if !e.RepoTriggerOnly {
+		t.Error("RepoTriggerOnly = false, want true")
+	}
+}
+
+// The invariant that matters: a push must never narrow a tick that some other
+// wake also needs. Both orderings, because deliveries race.
+func TestMarkRepoTriggerYieldsToAnyOtherWake(t *testing.T) {
+	tests := []struct {
+		name string
+		mark func(h *tickHints)
+	}{
+		{"issue hint then push", func(h *tickHints) { h.add("demo", 7); h.markRepoTrigger("demo") }},
+		{"push then issue hint", func(h *tickHints) { h.markRepoTrigger("demo"); h.add("demo", 7) }},
+		{"PR hint then push", func(h *tickHints) { h.addPR("demo", 7); h.markRepoTrigger("demo") }},
+		{"push then PR hint", func(h *tickHints) { h.markRepoTrigger("demo"); h.addPR("demo", 7) }},
+		{"loop wake then push", func(h *tickHints) { h.markLoopOnly("demo"); h.markRepoTrigger("demo") }},
+		{"push then loop wake", func(h *tickHints) { h.markRepoTrigger("demo"); h.markLoopOnly("demo") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTickHints()
+			tc.mark(h)
+			drained, _ := h.drain()
+			e := drained["demo"]
+			if e == nil {
+				t.Fatal("no hint entry for demo")
+			}
+			if e.RepoTriggerOnly {
+				t.Error("RepoTriggerOnly = true; a push must not narrow a tick another wake needs")
+			}
+		})
+	}
+}
+
+// Two pushes are still just a push.
+func TestMarkRepoTriggerIsIdempotent(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	h.markRepoTrigger("demo")
+	drained, _ := h.drain()
+	if e := drained["demo"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("RepoTriggerOnly = %v, want true", e)
+	}
+}
+
+// Narrowing is per loop: a push for A must not narrow B's tick.
+func TestMarkRepoTriggerIsPerLoop(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a")
+	h.add("b", 3)
+	drained, _ := h.drain()
+	if e := drained["a"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("loop a: RepoTriggerOnly = %v, want true", e)
+	}
+	if e := drained["b"]; e == nil || e.RepoTriggerOnly {
+		t.Errorf("loop b: RepoTriggerOnly = %v, want false", e)
+	}
+}
+
+// drain resets, so a push in round 1 must not narrow round 2.
+func TestMarkRepoTriggerDoesNotLeakAcrossDrains(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("demo")
+	if _, _ = h.drain(); true {
+		h.add("demo", 1)
+	}
+	drained, _ := h.drain()
+	if e := drained["demo"]; e == nil || e.RepoTriggerOnly {
+		t.Errorf("RepoTriggerOnly = %v after a fresh round, want false", e)
+	}
+}
+
+func TestMarkRepoTriggerNilAndEmptyAreNoOps(t *testing.T) {
+	var nilHints *tickHints
+	nilHints.markRepoTrigger("demo") // must not panic
+	h := newTickHints()
+	h.markRepoTrigger("")
+	if drained, _ := h.drain(); drained != nil {
+		t.Errorf("empty loop name recorded an entry: %v", drained)
+	}
+}
+
+// The safety-net tick is the guarantee that every loop gets a complete pass.
+// A webhook hint that happens to land while a tick is in flight is drained by
+// whichever tick runs next — so without widening, a single push could shrink
+// the periodic pass to one loop's repo-trigger scan (issue #1224).
+func TestWidenToFullTickUndoesEveryNarrowing(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a") // push-narrowed
+	h.markLoopOnly("b")    // loop-scoped, no issue hint
+	// A webhook for a specific issue: loop-scoped AND prioritised. (add alone
+	// is a UI action, which is a broad wake and already leaves LoopOnly false.)
+	h.markLoopOnly("c")
+	h.add("c", 9)
+
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Fatal("precondition: all three entries are webhook-style wakes")
+	}
+	widenToFullTick(drained)
+
+	for name, e := range drained {
+		if e.LoopOnly {
+			t.Errorf("loop %s: LoopOnly still set", name)
+		}
+		if e.RepoTriggerOnly {
+			t.Errorf("loop %s: RepoTriggerOnly still set", name)
+		}
+	}
+	// The prioritisation hints themselves are still useful on a full tick.
+	if e := drained["c"]; e == nil || !e.Issues[9] {
+		t.Errorf("widening dropped the issue hint: %v", drained["c"])
+	}
+}
+
+// After widening, a later push in the same accumulator must not re-narrow the
+// already-drained entries (they are a separate map) — and the fresh round
+// starts clean.
+func TestWidenToFullTickDoesNotAffectTheNextRound(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a")
+	drained, _ := h.drain()
+	widenToFullTick(drained)
+
+	h.markRepoTrigger("a")
+	next, _ := h.drain()
+	if e := next["a"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("next round: RepoTriggerOnly = %v, want true", e)
+	}
+}
+
+func TestWidenToFullTickHandlesEmpty(t *testing.T) {
+	widenToFullTick(nil)                     // must not panic
+	widenToFullTick(map[string]*loopHints{}) // must not panic
+}
