@@ -196,9 +196,17 @@ func (r *Runner) repoTriggerIssueExists(ctx context.Context, label, token string
 }
 
 func (r *Runner) repoTriggerPolicy() repotrigger.Policy {
-	// ServiceAccount is fixed to the restricted default; an allowed-registry
-	// list is a documented follow-up (empty = no registry restriction).
-	return repotrigger.Policy{ServiceAccount: repotrigger.DefaultServiceAccount}
+	// ServiceAccount and the allowed-registry list are operator-configurable
+	// (issue #1213); an empty SA falls back to the restricted built-in default,
+	// and an empty registry list disables the registry check.
+	sa := r.Repo.Config.RepoJobServiceAccount
+	if sa == "" {
+		sa = repotrigger.DefaultServiceAccount
+	}
+	return repotrigger.Policy{
+		ServiceAccount:    sa,
+		AllowedRegistries: r.Repo.Config.RepoJobAllowedRegistries,
+	}
 }
 
 // --- durable per-trigger dedup state (one JSON file at the loop root) ---

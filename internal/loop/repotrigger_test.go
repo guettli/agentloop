@@ -202,3 +202,40 @@ func TestRepoTrigger_BranchFilter(t *testing.T) {
 		t.Errorf("branch filter should have skipped dispatch, count = %d", len(*captured))
 	}
 }
+
+func TestRepoTrigger_ConfiguredServiceAccount(t *testing.T) {
+	ctx := context.Background()
+	r, _, captured := repoTriggerRunner(t, map[string]string{"dns-sync": approvalHashOf(t)},
+		[]repotrigger.Blob{{Path: "dns/zone.txt", SHA: "sha1"}})
+	r.Repo.Config.RepoJobServiceAccount = "restricted-runner"
+	if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*captured) != 1 {
+		t.Fatalf("dispatch count = %d", len(*captured))
+	}
+	if (*captured)[0].podSpec["serviceAccountName"] != "restricted-runner" {
+		t.Errorf("SA = %v, want configured override", (*captured)[0].podSpec["serviceAccountName"])
+	}
+}
+
+func TestRepoTrigger_DisallowedRegistryRejected(t *testing.T) {
+	ctx := context.Background()
+	// The test config's image is reg.example.com/...; allow only ghcr.io.
+	r, f, captured := repoTriggerRunner(t, map[string]string{"dns-sync": approvalHashOf(t)},
+		[]repotrigger.Blob{{Path: "dns/zone.txt", SHA: "sha1"}})
+	r.Repo.Config.RepoJobAllowedRegistries = []string{"ghcr.io/guettli/"}
+	if err := r.scanRepoTriggeredJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(*captured) != 0 {
+		t.Fatalf("dispatched despite disallowed registry: %d", len(*captured))
+	}
+	appr := issuesWithLabel(f, RepoTriggerApprovalLabel)
+	if len(appr) != 1 {
+		t.Fatalf("expected a rejection/approval issue, got %d", len(appr))
+	}
+	if !strings.Contains(f.issues[appr[0]].Body, "registry") {
+		t.Errorf("rejection issue should explain the registry violation: %s", f.issues[appr[0]].Body)
+	}
+}

@@ -81,8 +81,8 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			webhook_secret, worker_image, devcontainer,
 			acpx_config,
 			chat_enabled, chat_question_route, chat_retention_sec,
-			repo_triggered_jobs
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			repo_triggered_jobs, repo_job_service_account
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
@@ -90,7 +90,7 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 		cfg.WebhookSecret, cfg.WorkerImage, boolToInt(cfg.Devcontainer),
 		r.AcpxConfigYAML,
 		boolToInt(cfg.Chat.Enabled), cfg.Chat.QuestionRoute, durationToSec(cfg.Chat.Retention),
-		boolToInt(cfg.RepoTriggeredJobs),
+		boolToInt(cfg.RepoTriggeredJobs), cfg.RepoJobServiceAccount,
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -144,6 +144,15 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			); err != nil {
 				return fmt.Errorf("configdb: insert jobFingerprint %q for %q: %w", name, r.Name, err)
 			}
+		}
+	}
+
+	for i, reg := range cfg.RepoJobAllowedRegistries {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_job_allowed_registry (repo_name, registry, ordinal) VALUES (?,?,?)`,
+			r.Name, reg, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert jobAllowedRegistry[%d] for %q: %w", i, r.Name, err)
 		}
 	}
 
@@ -333,6 +342,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		chatQuestionRoute                       string
 		chatRetentionSec                        int64
 		repoTriggeredJobs                       int
+		repoJobServiceAccount                   string
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
@@ -341,7 +351,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		       webhook_secret, worker_image, devcontainer,
 		       acpx_config,
 		       chat_enabled, chat_question_route, chat_retention_sec,
-		       repo_triggered_jobs
+		       repo_triggered_jobs, repo_job_service_account
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -352,7 +362,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&webhookSecret, &workerImage, &devcontainer,
 		&acpxConfig,
 		&chatEnabled, &chatQuestionRoute, &chatRetentionSec,
-		&repoTriggeredJobs,
+		&repoTriggeredJobs, &repoJobServiceAccount,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -380,7 +390,8 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 				QuestionRoute: chatQuestionRoute,
 				Retention:     secToDuration(chatRetentionSec),
 			},
-			RepoTriggeredJobs: repoTriggeredJobs != 0,
+			RepoTriggeredJobs:     repoTriggeredJobs != 0,
+			RepoJobServiceAccount: repoJobServiceAccount,
 		},
 		Builtin:        map[string]bool{},
 		AcpxConfigYAML: acpxConfig,
@@ -405,7 +416,10 @@ func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error
 	if err := s.loadSupervisorURLs(ctx, repo); err != nil {
 		return err
 	}
-	return s.loadJobFingerprints(ctx, repo)
+	if err := s.loadJobFingerprints(ctx, repo); err != nil {
+		return err
+	}
+	return s.loadJobAllowedRegistries(ctx, repo)
 }
 
 func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
@@ -496,6 +510,22 @@ func (s *Store) loadJobFingerprints(ctx context.Context, repo *config.Repo) erro
 		return fmt.Errorf("configdb: iterate job fingerprints for %q: %w", repo.Name, err)
 	}
 	repo.Config.ApprovedJobHashes = m
+	return nil
+}
+
+func (s *Store) loadJobAllowedRegistries(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT registry FROM repo_job_allowed_registry WHERE repo_name = ? ORDER BY ordinal`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load job allowed registries for %q: %w", repo.Name, err)
+	}
+	strs, err := scanStrings(rows)
+	if err != nil {
+		return fmt.Errorf("configdb: scan job allowed registries for %q: %w", repo.Name, err)
+	}
+	repo.Config.RepoJobAllowedRegistries = strs
 	return nil
 }
 
