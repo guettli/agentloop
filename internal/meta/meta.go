@@ -113,6 +113,24 @@ func (s *Store) Delete(key string) error {
 	return err
 }
 
+// runStartFromName parses a run directory name into its start time. ok is
+// false for any entry that is not a timestamped run directory — notably the
+// "run-sess-<session>" environment-snapshot dir (runissue.go's
+// sessionSnapshotKeyDir) which shares the "run-" prefix but is NOT a run.
+// Every run-dir enumerator below funnels through this, so an unrecognized
+// "run-"* sibling is skipped instead of aborting a loop tick (see #1228).
+func runStartFromName(name string) (time.Time, bool) {
+	if !strings.HasPrefix(name, runPrefix) {
+		return time.Time{}, false
+	}
+	ts := strings.TrimSuffix(strings.TrimPrefix(name, runPrefix), "Z")
+	t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 // CreateRun creates a run directory named by start and returns its path.
 func (s *Store) CreateRun(start time.Time) (string, error) {
 	name := runPrefix + start.UTC().Format(runTimeLayout) + "Z"
@@ -134,13 +152,12 @@ func (s *Store) RunStarts() ([]time.Time, error) {
 	}
 	var starts []time.Time
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), runPrefix) {
+		if !e.IsDir() {
 			continue
 		}
-		ts := strings.TrimSuffix(strings.TrimPrefix(e.Name(), runPrefix), "Z")
-		t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
-		if err != nil {
-			return nil, fmt.Errorf("invalid run directory name %q: %w", e.Name(), err)
+		t, ok := runStartFromName(e.Name())
+		if !ok {
+			continue
 		}
 		starts = append(starts, t)
 	}
@@ -162,8 +179,10 @@ func (s *Store) PruneRuns(window time.Duration, keepLatest int, now time.Time) e
 	}
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), runPrefix) {
-			names = append(names, e.Name())
+		if e.IsDir() {
+			if _, ok := runStartFromName(e.Name()); ok {
+				names = append(names, e.Name())
+			}
 		}
 	}
 	// Run names sort chronologically, so the last keepLatest names are the most
@@ -175,10 +194,9 @@ func (s *Store) PruneRuns(window time.Duration, keepLatest int, now time.Time) e
 		if i >= keepFrom {
 			continue // among the keepLatest most recent
 		}
-		ts := strings.TrimSuffix(strings.TrimPrefix(name, runPrefix), "Z")
-		t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
-		if err != nil {
-			return fmt.Errorf("invalid run directory name %q: %w", name, err)
+		t, ok := runStartFromName(name)
+		if !ok {
+			continue // not a timestamped run dir (never collected above)
 		}
 		if t.After(cutoff) {
 			continue // within the retention window
@@ -203,7 +221,10 @@ func (s *Store) LatestRunDir() (string, bool, error) {
 	}
 	latest := ""
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), runPrefix) {
+		if !e.IsDir() {
+			continue
+		}
+		if _, ok := runStartFromName(e.Name()); !ok {
 			continue
 		}
 		if e.Name() > latest {
@@ -224,10 +245,9 @@ func (s *Store) LatestRunStart() (time.Time, bool, error) {
 	if err != nil || !ok {
 		return time.Time{}, false, err
 	}
-	ts := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(dir), runPrefix), "Z")
-	t, err := time.ParseInLocation(runTimeLayout, ts, time.UTC)
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("invalid run directory name %q: %w", filepath.Base(dir), err)
+	t, ok := runStartFromName(filepath.Base(dir))
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("invalid run directory name %q", filepath.Base(dir))
 	}
 	return t, true, nil
 }
