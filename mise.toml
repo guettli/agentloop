@@ -1,0 +1,14 @@
+# Dev toolchain for reproducing the CI `task check` gate locally (issue #1216).
+# These are the tools NOT already on a plain Go box; scripts/ensure-env.sh runs
+# `mise install` here and additionally `go install`s deadcode (which has no
+# prebuilt release). Versions mirror the CI pins:
+#   - golangci-lint: .dagger/main.go golangciVersion
+#   - task/prek:     latest is fine (not a CI-gated version)
+# Prebuilt-binary backends (aqua/ubi) are used so this works without a Go
+# toolchain (e.g. inside the node-based worker image, where the Go tools are
+# skipped anyway).
+[tools]
+"aqua:go-task/task" = "latest"
+"aqua:golangci/golangci-lint" = "2.12.2"
+"aqua:j178/prek" = "latest"
+"aqua:koalaman/shellcheck" = "latest"

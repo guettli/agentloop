@@ -85,7 +85,7 @@ tasks:
   lint-shell:
     desc: Run shellcheck against the repo's shell scripts
     cmds:
-      - shellcheck ./run scripts/deadcode.sh scripts/dump-changelog.sh scripts/setup_dagger_remote.sh contrib/devcontainer-feature/src/agentloop/install.sh
+      - shellcheck ./run scripts/deadcode.sh scripts/ensure-env.sh scripts/dump-changelog.sh scripts/setup_dagger_remote.sh contrib/devcontainer-feature/src/agentloop/install.sh
 
   svelte-check:
     desc: Run svelte-check (TypeScript + Svelte type checker) against the frontend
