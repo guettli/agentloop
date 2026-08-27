@@ -24,16 +24,24 @@ const maxWebhookBody = 1 << 20
 // path. The handler:
 //
 //  1. Refuses delivery when no OnWebhook wake callback is configured (read-only
-//     `agentloop serve` returns 503).
-//  2. Looks up the loop; 404 on unknown.
-//  3. Reads the raw body (capped) and verifies the HMAC signature against the
-//     loop's webhookSecret; 401 on mismatch or when no secret is configured.
-//  4. Classifies the event from the provider's event header. A ping responds
-//     200 without waking, an irrelevant event responds 204.
-//  5. Optionally checks the payload's repository identifier against the loop's
-//     configured RepoURL (best-effort: events without a repository field still
-//     wake the loop).
-//  6. Wakes the tick loop via OnWebhook and responds 202.
+//     `agentloop serve`): HTTP 503.
+//  2. Resolves the loop from the URL path; unknown loop is 404.
+//  3. Verifies the provider's signature against the loop's (or the daemon's)
+//     secret; missing or bad signature is 401.
+//  4. Answers a ping with 200 without waking anything.
+//  5. Cross-checks the payload's repository against the loop's RepoURL; a
+//     mismatch is 400.
+//  6. Routes the event:
+//     - a push on a loop with repo-triggered jobs enabled, targeting that
+//     loop's head branch, calls OnRepoPush and responds 202. Nothing else
+//     fires: a push carries no issue, PR or CI meaning (issue #1224).
+//     - any other irrelevant event — including a push on a loop without the
+//     feature, or one targeting another branch — responds 204.
+//     - a relevant event marks mirrors dirty, records hints, may create an
+//     issue stub, then wakes the tick loop via OnWebhook and responds 202.
+//
+// Note that steps 5 and 6 interleave: the push branch runs the repo-match
+// check itself, because it returns before the shared call site below.
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.OnWebhook == nil {
 		s.cfg.Metrics.IncWebhookRejected("disabled")
@@ -128,6 +136,22 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.repoMatches(w, l, ev, body, name) {
+			return
+		}
+		// Only the head branch can change what the scan sees: it resolves the
+		// loop's HeadBranch out of the clone cache, and on.branches is matched
+		// against that same name. A push to an agent's issue branch, a tag, or
+		// a branch deletion therefore cannot produce a different result — and
+		// on a busy loop those are most pushes. Waking for them would cost a
+		// live BranchHeadSHA call and a clone-cache fetch per tick to find
+		// nothing, and would keep the tick worker busy doing it.
+		head := l.Config.HeadBranch
+		if head == "" {
+			head = config.DefaultHeadBranch
+		}
+		if branch, ok := webhook.PushBranch(body); !ok || branch != head {
+			s.cfg.Metrics.IncWebhookRejected("push_other_branch")
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		s.cfg.OnRepoPush(name)

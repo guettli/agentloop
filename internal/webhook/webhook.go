@@ -228,3 +228,37 @@ func RepoFullName(p Provider, body []byte) (string, error) {
 		return payload.Repository.FullName, nil
 	}
 }
+
+// PushBranch returns the branch a push delivery targets, or ("", false) when
+// the payload names no branch — a tag push, a non-branch ref, or a body that
+// does not parse.
+//
+// GitHub, Gitea/Forgejo and GitLab all carry the fully-qualified ref in a
+// top-level "ref", so one shape covers every supported forge.
+//
+// The caller needs this because repo-triggered jobs can only ever see one
+// branch: the scan resolves the loop's HeadBranch out of the clone cache, so a
+// push to any other ref cannot change what it finds. Waking a tick for one
+// would be pure cost — and on a loop whose agents push to their own issue
+// branches, that is most pushes.
+func PushBranch(body []byte) (string, bool) {
+	if len(body) == 0 {
+		return "", false
+	}
+	var payload struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", false
+	}
+	const prefix = "refs/heads/"
+	if !strings.HasPrefix(payload.Ref, prefix) {
+		// refs/tags/*, or an unexpected shape. Not a branch.
+		return "", false
+	}
+	name := strings.TrimPrefix(payload.Ref, prefix)
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}

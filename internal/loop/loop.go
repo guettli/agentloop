@@ -515,6 +515,7 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// quota to discover nothing — and pushes are frequent. The safety-net tick
 	// still runs everything on its own cadence.
 	if r.RepoTriggerOnly {
+		r.stats.repoTriggerOnly = true
 		if err := r.scanRepoTriggeredJobs(ctx); err != nil {
 			return fmt.Errorf("scan repo-triggered jobs: %w", err)
 		}

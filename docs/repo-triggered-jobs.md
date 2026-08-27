@@ -259,10 +259,19 @@ RepoJobAllowedRegistries:
   arrives anyway (a hand-configured hook, or a leftover after the flag is
   turned off) is answered `204` and dropped.
 
+  Only a push to the loop's **head branch** wakes anything. The scan resolves
+  that one branch out of the clone cache, and `on.branches` is matched against
+  it, so a push to an agent's issue branch, a tag, or a branch deletion cannot
+  change what the scan finds — and on a busy loop those are most pushes. They
+  are answered `204` and dropped.
+
   The resulting tick is narrowed too: it runs the repo-trigger scan and skips
   the prompts, the polls and the body sweeps. Nothing else could have changed,
   so scanning for it would spend quota to find nothing. An issue or PR event
-  arriving in the same window widens it back to a full tick.
+  arriving in the same window widens it back to a full tick, and so does the
+  periodic safety-net tick — that pass is never narrowed. A narrowed tick is
+  logged with `repo_trigger_only=true`, so its zeroed counters are not mistaken
+  for an idle loop.
 
   Turning the flag on takes effect on the loop's next tick — the hook is
   re-installed with the new event set — so there is no need to restart the

@@ -752,3 +752,51 @@ func TestWebhookPushWithNoRepoPushCallbackReturns204(t *testing.T) {
 		t.Errorf("status = %d, want 204", w.Code)
 	}
 }
+
+// Only the head branch can change what the repo-trigger scan sees, so
+// everything else must not wake a tick. On a loop whose agents push to their
+// own issue branches, this is most pushes (issue #1224).
+func TestWebhookPushOnNonHeadBranchReturns204(t *testing.T) {
+	for _, ref := range []string{
+		"refs/heads/agentloop/issue-42",
+		"refs/tags/v1.0.0",
+		"refs/heads/release",
+	} {
+		t.Run(ref, func(t *testing.T) {
+			p := newPushServer(t, true)
+			body := []byte(`{"ref":"` + ref + `","repository":{"full_name":"guettli/agentloop"}}`)
+			if w := p.deliver(t, "push", body); w.Code != http.StatusNoContent {
+				t.Errorf("status = %d, want 204", w.Code)
+			}
+			if got := p.repoPush.Load(); got != 0 {
+				t.Errorf("OnRepoPush calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// A push whose payload names no branch at all must not be taken as the head
+// branch by default.
+func TestWebhookPushWithoutRefReturns204(t *testing.T) {
+	p := newPushServer(t, true)
+	body := []byte(`{"repository":{"full_name":"guettli/agentloop"}}`)
+	if w := p.deliver(t, "push", body); w.Code != http.StatusNoContent {
+		t.Errorf("status = %d, want 204", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 0 {
+		t.Errorf("OnRepoPush calls = %d, want 0", got)
+	}
+}
+
+// The demo fixture sets no headBranch, so the head-branch comparison has to
+// fall back to the same default the loop config does — otherwise every push
+// would be filtered out on a loop that never customised it.
+func TestWebhookPushUsesDefaultHeadBranchWhenUnset(t *testing.T) {
+	p := newPushServer(t, true)
+	if w := p.deliver(t, "push", pushBody); w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 for refs/heads/main on a loop with no explicit headBranch", w.Code)
+	}
+	if got := p.repoPush.Load(); got != 1 {
+		t.Errorf("OnRepoPush calls = %d, want 1", got)
+	}
+}

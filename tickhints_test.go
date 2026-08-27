@@ -226,3 +226,57 @@ func TestMarkRepoTriggerNilAndEmptyAreNoOps(t *testing.T) {
 		t.Errorf("empty loop name recorded an entry: %v", drained)
 	}
 }
+
+// The safety-net tick is the guarantee that every loop gets a complete pass.
+// A webhook hint that happens to land while a tick is in flight is drained by
+// whichever tick runs next — so without widening, a single push could shrink
+// the periodic pass to one loop's repo-trigger scan (issue #1224).
+func TestWidenToFullTickUndoesEveryNarrowing(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a") // push-narrowed
+	h.markLoopOnly("b")    // loop-scoped, no issue hint
+	// A webhook for a specific issue: loop-scoped AND prioritised. (add alone
+	// is a UI action, which is a broad wake and already leaves LoopOnly false.)
+	h.markLoopOnly("c")
+	h.add("c", 9)
+
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Fatal("precondition: all three entries are webhook-style wakes")
+	}
+	widenToFullTick(drained)
+
+	for name, e := range drained {
+		if e.LoopOnly {
+			t.Errorf("loop %s: LoopOnly still set", name)
+		}
+		if e.RepoTriggerOnly {
+			t.Errorf("loop %s: RepoTriggerOnly still set", name)
+		}
+	}
+	// The prioritisation hints themselves are still useful on a full tick.
+	if e := drained["c"]; e == nil || !e.Issues[9] {
+		t.Errorf("widening dropped the issue hint: %v", drained["c"])
+	}
+}
+
+// After widening, a later push in the same accumulator must not re-narrow the
+// already-drained entries (they are a separate map) — and the fresh round
+// starts clean.
+func TestWidenToFullTickDoesNotAffectTheNextRound(t *testing.T) {
+	h := newTickHints()
+	h.markRepoTrigger("a")
+	drained, _ := h.drain()
+	widenToFullTick(drained)
+
+	h.markRepoTrigger("a")
+	next, _ := h.drain()
+	if e := next["a"]; e == nil || !e.RepoTriggerOnly {
+		t.Errorf("next round: RepoTriggerOnly = %v, want true", e)
+	}
+}
+
+func TestWidenToFullTickHandlesEmpty(t *testing.T) {
+	widenToFullTick(nil)                     // must not panic
+	widenToFullTick(map[string]*loopHints{}) // must not panic
+}

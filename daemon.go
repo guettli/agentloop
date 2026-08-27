@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -117,6 +118,14 @@ func newDaemonCmd() *cobra.Command {
 			// of webhooks (or a ticker collision with an in-flight tick) into
 			// at most one queued follow-up tick.
 			tickChan := make(chan struct{}, 1)
+			// periodicDue is set by the ticker and cleared by the tick worker.
+			// It is deliberately NOT the channel token: the token is shared
+			// with queueTick and gets collapsed, so the worker cannot tell a
+			// safety-net tick from a webhook one. Without this flag, a webhook
+			// hint recorded while a tick was in flight would narrow the
+			// safety-net tick that runs next -- and a push hint would narrow it
+			// all the way down to one loop's repo-trigger scan (issue #1224).
+			var periodicDue atomic.Bool
 			queueTick := func() {
 				select {
 				case tickChan <- struct{}{}:
@@ -143,11 +152,7 @@ func newDaemonCmd() *cobra.Command {
 			// full pass on every push would hand back the forge-quota saving
 			// issue #616 made — which is why push is opt-in per loop in the
 			// first place.
-			wakeRepoTrigger := func(loopName string) {
-				slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
-				hints.markRepoTrigger(loopName)
-				queueTick()
-			}
+			wakeRepoTrigger := newRepoPushWake(hints, queueTick)
 			wakeIssue := func(loopName string, issue int) {
 				slog.Info("UI action; queueing prioritised tick", "component", "daemon", "loop", loopName, "issue", issue)
 				hints.add(loopName, issue)
@@ -396,10 +401,15 @@ func newDaemonCmd() *cobra.Command {
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
+						// Record that a full pass is due BEFORE queueing, so
+						// it survives the token being collapsed into one that
+						// is already queued.
+						periodicDue.Store(true)
 						select {
 						case tickChan <- struct{}{}:
 						default:
-							// Previous tick is still running, skip this one
+							// A tick is already queued; periodicDue makes it a
+							// full pass rather than losing this round.
 						}
 					}
 				}
@@ -442,6 +452,13 @@ func newDaemonCmd() *cobra.Command {
 						slog.InfoContext(ctx, "starting agent loop tick", "component", "daemon")
 						drained, loopOnly := hints.drain()
 						opened, _ := openedHints.drain()
+						if periodicDue.Swap(false) {
+							// The safety net is what guarantees every loop gets
+							// a complete pass; a webhook hint that happened to
+							// land in the same window must not shrink it.
+							widenToFullTick(drained)
+							loopOnly = false
+						}
 						if err := tickOnce(ctx, schedOpts, factory, drained, loopOnly, opened); err != nil {
 							slog.ErrorContext(ctx, "agent loop tick failed", "component", "daemon", "err", err)
 						} else {
@@ -541,4 +558,16 @@ func openExplore(ctx context.Context, dsn, dataDir string) (*explore.Service, er
 	}
 	slog.InfoContext(ctx, "query workbench mounted", "component", "daemon", "path", webui.ExplorePrefix)
 	return svc, nil
+}
+
+// newRepoPushWake builds the OnRepoPush callback: record a push hint for the
+// loop and queue a tick. Named rather than inline so the contract — a push
+// narrows the tick it queues, and nothing else — is testable without standing
+// up the whole daemon (issue #1224).
+func newRepoPushWake(hints *tickHints, queueTick func()) func(string) {
+	return func(loopName string) {
+		slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
+		hints.markRepoTrigger(loopName)
+		queueTick()
+	}
 }

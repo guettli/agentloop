@@ -152,3 +152,29 @@ func (h *tickHints) drain() (map[string]*loopHints, bool) {
 	}
 	return out, scope
 }
+
+// widenToFullTick strips every narrowing a webhook wake applied, turning a
+// drained hint set back into a full pass over every loop.
+//
+// The periodic ticker and queueTick push the same token into a capacity-1
+// channel, so the tick worker cannot tell which one it woke on — and a hint
+// recorded while a tick was in flight is drained by whichever tick runs next.
+// Without this, a push arriving in that window would narrow the SAFETY-NET
+// tick to one loop's repo-trigger scan and skip everything else, which is
+// exactly the pass the safety net exists to guarantee (issue #1224).
+//
+// It also repairs a pre-existing hole: when the ticker's own send is dropped
+// because a webhook already queued a token, the periodic pass used to be
+// silently downgraded to that webhook's loop-scoped tick and deferred a full
+// interval. Recording "a periodic tick is due" separately from the token makes
+// the pass happen on the next tick either way.
+//
+// The drained map is owned by the caller (drain hands out a fresh map and the
+// entries are unreachable from any mutator), so mutating it here is safe.
+func widenToFullTick(drained map[string]*loopHints) {
+	for _, e := range drained {
+		e.LoopOnly = false
+		e.RepoTriggerOnly = false
+		e.fullTick = true
+	}
+}

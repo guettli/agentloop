@@ -15,6 +15,7 @@ import (
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/k8s"
+	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/ratelimits"
 )
 
@@ -333,5 +334,56 @@ func TestPodIdentityFallsBackToHostname(t *testing.T) {
 	t.Setenv("POD_NAME", "leader-7")
 	if got := podIdentity(); got != "leader-7" {
 		t.Fatalf("podIdentity() = %q, want leader-7", got)
+	}
+}
+
+// applyHints is the seam between the daemon's wake hints and the Runner. It
+// carries the decision that narrows a tick, so it is worth pinning directly —
+// a broken mapping here disables the feature while every layer's own tests
+// still pass (issue #1224).
+func TestApplyHintsNarrowsOnlyOnAPushHint(t *testing.T) {
+	tests := []struct {
+		name   string
+		hints  *loopHints
+		opened *loopHints
+		want   bool
+	}{
+		{"no hints at all", nil, nil, false},
+		{"push hint", &loopHints{RepoTriggerOnly: true}, nil, true},
+		{"issue hint", &loopHints{Issues: map[int]bool{4: true}}, nil, false},
+		{
+			// The two hint sets are drained non-atomically, so this really can
+			// happen; the ack must not be consumed by a narrowed tick.
+			name:   "push hint racing an opened-issue ack",
+			hints:  &loopHints{RepoTriggerOnly: true},
+			opened: &loopHints{Issues: map[int]bool{7: true}},
+			want:   false,
+		},
+		{
+			name:   "push hint with an empty opened set",
+			hints:  &loopHints{RepoTriggerOnly: true},
+			opened: &loopHints{Issues: map[int]bool{}},
+			want:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &loop.Runner{}
+			applyHints(r, tc.hints, tc.opened)
+			if r.RepoTriggerOnly != tc.want {
+				t.Errorf("RepoTriggerOnly = %v, want %v", r.RepoTriggerOnly, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyHintsCopiesPrioritySets(t *testing.T) {
+	r := &loop.Runner{}
+	applyHints(r,
+		&loopHints{Issues: map[int]bool{1: true}, PRs: map[int]bool{2: true}},
+		&loopHints{Issues: map[int]bool{3: true}})
+	if !r.PriorityIssues[1] || !r.PriorityPRs[2] || !r.OpenedIssues[3] {
+		t.Errorf("hint sets not copied: issues=%v prs=%v opened=%v",
+			r.PriorityIssues, r.PriorityPRs, r.OpenedIssues)
 	}
 }
