@@ -88,6 +88,15 @@ const capacityWaitNotedKey = "capacity-wait-noted"
 // See issue #298.
 const timeoutsKey = "timeouts"
 
+// oomRetriesKey is the per-issue meta key counting how many times the loop
+// runner has re-dispatched the worker after an out-of-memory kill (the worker
+// container exited 137 with reason OOMKilled). Separate from restartsKey
+// (process crashes), infraRetriesKey (worker never started) and timeoutsKey
+// (runtime-budget kills) so an OOM does not deplete any of those budgets — the
+// same inputs will just OOM again at the same memory limit, so this budget is
+// deliberately small. Reset by cleanup on terminal transitions. See issue #1175.
+const oomRetriesKey = "oom-retries"
+
 // ciFixAttemptsKey is the per-issue meta key counting how many times the
 // acpx session has been resumed to fix a CI failure on the open PR. Separate
 // from restartsKey (process crashes) so the two budgets do not interfere.

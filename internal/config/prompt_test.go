@@ -464,6 +464,56 @@ body
 	}
 }
 
+func TestLoadPromptDefaultMaxOOMRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxOOMRetries != DefaultMaxOOMRetries {
+		t.Errorf("MaxOOMRetries = %d, want %d", p.MaxOOMRetries, DefaultMaxOOMRetries)
+	}
+}
+
+func TestLoadPromptExplicitMaxOOMRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxOOMRetries: 0
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.MaxOOMRetries != 0 {
+		t.Errorf("MaxOOMRetries = %d, want 0", p.MaxOOMRetries)
+	}
+}
+
+func TestLoadPromptBadMaxOOMRetries(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+maxOOMRetries: -1
+---
+body
+`)
+	_, err := LoadPrompt(path)
+	if err == nil || !strings.Contains(err.Error(), "maxOOMRetries") {
+		t.Fatalf("expected maxOOMRetries error, got: %v", err)
+	}
+}
+
 func TestLoadPromptCIGate(t *testing.T) {
 	path := writePrompt(t, "code.md", `---
 inputLabel: loop/code

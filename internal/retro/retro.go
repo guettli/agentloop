@@ -183,7 +183,7 @@ type RunSummary struct {
 	// start-failure.json's message when it did not.
 	ErrorMessage string `json:"errorMessage,omitempty"`
 	// FailureClass is one of: rate_limit, auth, timeout, crash, infra,
-	// transient, other, no_output. See classifyFailure.
+	// capacity, oom, transient, other, no_output. See classifyFailure.
 	FailureClass string `json:"failureClass,omitempty"`
 }
 
@@ -221,6 +221,7 @@ const (
 	FailureClassCrash     = "crash"
 	FailureClassInfra     = "infra"
 	FailureClassCapacity  = "capacity"
+	FailureClassOOM       = "oom"
 	FailureClassTransient = "transient"
 	FailureClassOther     = "other"
 	FailureClassNoOutput  = "no_output"
@@ -460,8 +461,8 @@ func classifyFailure(res agent.Result) string {
 }
 
 // classifyStartFailure buckets a start-failure sidecar. The Kind field is the
-// runner's own diagnosis ("infra", "timeout", "setup", "capacity"); Reason
-// carries the specific classifier verdict.
+// runner's own diagnosis ("infra", "timeout", "setup", "capacity", "oom");
+// Reason carries the specific classifier verdict.
 func classifyStartFailure(sf startFailureOnDisk) string {
 	if sf.Timeout || strings.EqualFold(sf.Kind, "timeout") {
 		return FailureClassTimeout
@@ -472,6 +473,13 @@ func classifyStartFailure(sf startFailureOnDisk) string {
 	// (issue #1086).
 	if strings.EqualFold(sf.Kind, "capacity") {
 		return FailureClassCapacity
+	}
+	// An OOM kill gets its own class rather than folding into crash/infra: it
+	// is a memory-sizing signal (raise the limit or shrink the task), not a
+	// code fault, so a retro that buckets it as a generic crash sends the
+	// reader hunting for the wrong problem (issue #1175).
+	if strings.EqualFold(sf.Kind, "oom") {
+		return FailureClassOOM
 	}
 	if strings.EqualFold(sf.Kind, "infra") || strings.EqualFold(sf.Kind, "setup") {
 		return FailureClassInfra
