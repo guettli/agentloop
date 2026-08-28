@@ -2,11 +2,23 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
 	gogithub "github.com/google/go-github/v82/github"
 )
+
+// ErrRerunForbidden is the sentinel a 403 from the rerun-failed-jobs endpoint
+// wraps. GitHub's POST /actions/runs/{id}/rerun-failed-jobs requires the token
+// to carry the actions:write permission on the repository; when it does not,
+// the auto-rerun path (#830) that would swallow a CI flake before it reaches a
+// human returns 403. Classifying it distinctly (via errors.Is or the
+// IsRerunForbidden helper) lets the caller log the missing scope by name
+// instead of a bare "rerun failed to trigger", so the next occurrence is
+// self-explanatory (issue #1239). A non-403 refusal — e.g. a 422 because the
+// rerun window has expired — keeps the generic wrap and reads as before.
+var ErrRerunForbidden = errors.New("cannot rerun failed jobs: token lacks actions:write")
 
 // WorkflowRun is the small slice of a GitHub Actions workflow run agentloop's
 // CI-check cares about: which workflow it belongs to and how the run
@@ -112,9 +124,25 @@ func (c *Client) RerunFailedJobs(ctx context.Context, runID int64) error {
 		return nil
 	}
 	if _, err := c.gh.Actions.RerunFailedJobsByID(ctx, c.owner, c.repo, runID); err != nil {
+		// A 403 means the token lacks actions:write on this repo, so the
+		// auto-rerun (#830) silently fails and the flake escalates to a
+		// human anyway. Wrap it in a distinct sentinel so the caller can
+		// name the missing scope; keep the generic wrap for every other
+		// refusal (e.g. a 422 "rerun window expired").
+		var ghErr *gogithub.ErrorResponse
+		if errors.As(err, &ghErr) && ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w on %s/%s run %d: %w", ErrRerunForbidden, c.owner, c.repo, runID, err)
+		}
 		return fmt.Errorf("rerun failed jobs on run %d: %w", runID, err)
 	}
 	return nil
+}
+
+// IsRerunForbidden reports whether err is a 403 from the rerun-failed-jobs
+// endpoint (the token lacks actions:write). It lets the loop classify the
+// failure without importing go-github's error types, mirroring IsAuthFailure.
+func IsRerunForbidden(err error) bool {
+	return errors.Is(err, ErrRerunForbidden)
 }
 
 // isGitHub reports whether this Client is bound to github.com only. GitHub
