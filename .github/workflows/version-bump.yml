@@ -209,23 +209,55 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          # amd64-only: the target cluster is amd64 and building both
-          # arches roughly doubles wall-clock (and therefore the time until
-          # the Deployment rolls to the new digest). See KUBERNETES.md.
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.image.outputs.tags }}
-          # Links the published package to this repo (and inherits its
-          # visibility) in the GHCR Packages UI.
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          # Reuse layers across runs so back-to-back patch bumps don't
-          # rebuild the Go deps / apt / pnpm layers from scratch.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      # Export ACTIONS_RUNTIME_TOKEN / ACTIONS_CACHE_URL into the environment so
+      # the raw `docker buildx build --cache-*=type=gha` in the next step can
+      # reach the GitHub Actions cache. docker/build-push-action injects these
+      # itself; a plain `run:` step does not get them without this.
+      - uses: crazy-max/ghaction-github-runtime@v3
+
+      # build-push-action has no retry, so a transient ghcr push failure fails
+      # the whole workflow (unlike the buildkit pre-pull above). Drop to a
+      # scripted `docker buildx build --push` in the same 5x-with-backoff loop.
+      # Retrying the build is cheap: the gha cache makes the layers a hit, so
+      # each retry is effectively just the push again. See #308.
+      - name: build and push image
+        env:
+          TAGS: ${{ steps.image.outputs.tags }}
+          SOURCE_LABEL: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Turn the comma-separated tag list into repeated --tag flags.
+          IFS=',' read -ra tags <<< "$TAGS"
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(--tag "$t")
+          done
+          for attempt in 1 2 3 4 5; do
+            # amd64-only: the target cluster is amd64 and building both arches
+            # roughly doubles wall-clock (and therefore the time until the
+            # Deployment rolls to the new digest). See KUBERNETES.md.
+            #
+            # The label links the published package to this repo (and inherits
+            # its visibility) in the GHCR Packages UI. cache-from/to reuse layers
+            # across runs so back-to-back patch bumps don't rebuild Go deps / apt
+            # / pnpm from scratch.
+            if docker buildx build \
+              --file docker/Dockerfile \
+              --platform linux/amd64 \
+              --push \
+              "${tag_args[@]}" \
+              --label "$SOURCE_LABEL" \
+              --cache-from type=gha \
+              --cache-to type=gha,mode=max \
+              .; then
+              exit 0
+            fi
+            sleep_secs=$((attempt * 10))
+            echo "::warning::build/push attempt $attempt failed; sleeping ${sleep_secs}s"
+            sleep "$sleep_secs"
+          done
+          echo "::error::failed to build and push image after 5 attempts"
+          exit 1
 
   # Docs-only push: keep tags monotonic (the bump job already pushed the new
   # vX.Y.Z) but skip the rebuild. Attach the new tag to the existing :latest
@@ -298,13 +330,25 @@ jobs:
             exit 1
           fi
 
+      # imagetools create pushes a manifest to ghcr, which can flake on a
+      # transient registry blip just like the buildkit pre-pull. Retry with the
+      # same 5x linear backoff so one bad response does not fail the retag.
       - name: retag latest as new patch tag
         env:
           SRC: ${{ steps.image.outputs.src }}
           DST: ${{ steps.image.outputs.dst }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "$DST" "$SRC"
-          {
-            echo "Retagged \`$SRC\` → \`$DST\` (no rebuild; \`:latest\` digest unchanged)."
-          } >> "$GITHUB_STEP_SUMMARY"
+          for attempt in 1 2 3 4 5; do
+            if docker buildx imagetools create --tag "$DST" "$SRC"; then
+              {
+                echo "Retagged \`$SRC\` → \`$DST\` (no rebuild; \`:latest\` digest unchanged)."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep_secs=$((attempt * 10))
+            echo "::warning::retag attempt $attempt failed; sleeping ${sleep_secs}s"
+            sleep "$sleep_secs"
+          done
+          echo "::error::failed to retag $SRC → $DST after 5 attempts"
+          exit 1
