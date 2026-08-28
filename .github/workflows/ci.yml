@@ -88,7 +88,10 @@ jobs:
       - name: dagger check
         uses: dagger/dagger-for-github@v6
         with:
-          version: "0.21.8"
+          # Single source of truth for the CLI version: the DAGGER_VERSION env
+          # at the top of this file. Hardcoding the literal here let a bump edit
+          # the env var alone and silently no-op into a CLI/engine mismatch.
+          version: ${{ env.DAGGER_VERSION }}
           module: .dagger
           args: check --source=.
         env:
