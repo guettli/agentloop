@@ -32,10 +32,16 @@ const codePRClosedComment = "agentloop: owning issue closed or missing — closi
 // by pre-#432 plan PRs (now an issue-body managed block; see plan.go) and
 // the "plan-issue-<N>" branch shape would not even parse as a code branch.
 //
-// Reaping is conservative on purpose. A code PR is closed only when:
-//   - the owning issue is closed (the work is moot), or
-//   - the owning issue has been deleted from the tracker (no actionable state
-//     to fall back on).
+// Reaping is conservative on purpose. A code PR is closed only when BOTH:
+//   - the loop itself opened the PR (it carries the agentloop:issue-link
+//     managed block; see codePROpenedByLoop), and
+//   - the owning issue is closed (the work is moot) or has been deleted from
+//     the tracker (no actionable state to fall back on).
+//
+// The loop-ownership requirement is #1071: a human's follow-up PR on an
+// "issue-<N>-*" branch whose issue was just closed by the first PR of a two-PR
+// change must not be reaped just because the branch name references a closed
+// issue.
 //
 // An open issue is left alone regardless of label state: an actively-progressing
 // PR keeps moving through the loop's CI / auto-merge flows, and an issue
@@ -66,12 +72,14 @@ func (r *Runner) reconcileCodePRs(ctx context.Context) error {
 }
 
 // maybeReapCodePR closes one code PR when its owning issue is closed or has
-// been deleted. An open issue (in any label state, including NeedSupervisor)
-// is left untouched.
+// been deleted, but only when the loop itself opened the PR. An open issue (in
+// any label state, including NeedSupervisor) is left untouched, and a PR the
+// loop did not open — a human's follow-up or hand-opened PR that merely sits on
+// an "issue-<N>-*" branch — is spared regardless of the issue's state (#1071).
 func (r *Runner) maybeReapCodePR(ctx context.Context, pr tracker.PR, issueNum int) error {
 	issue, err := r.Tracker.GetIssue(ctx, issueNum)
 	if errors.Is(err, forges.ErrNotFound) {
-		return r.closeCodePR(ctx, pr)
+		return r.reapIfLoopOpened(ctx, pr)
 	}
 	if err != nil {
 		return err
@@ -79,7 +87,43 @@ func (r *Runner) maybeReapCodePR(ctx context.Context, pr tracker.PR, issueNum in
 	if issue.State != "closed" {
 		return nil
 	}
+	return r.reapIfLoopOpened(ctx, pr)
+}
+
+// reapIfLoopOpened closes pr only if the loop opened it (codePROpenedByLoop).
+// A PR the loop did not open is left alone: closing another author's PR — a
+// follow-up on an already-closed issue, or a hand-opened PR awaiting merge — is
+// exactly the #1071 regression this guards against.
+func (r *Runner) reapIfLoopOpened(ctx context.Context, pr tracker.PR) error {
+	opened, err := r.codePROpenedByLoop(ctx, pr)
+	if err != nil {
+		return err
+	}
+	if !opened {
+		slog.InfoContext(ctx, "leaving non-loop code PR on closed/missing issue alone",
+			"component", "code-pr", "pr", pr.Number, "branch", pr.Head)
+		return nil
+	}
 	return r.closeCodePR(ctx, pr)
+}
+
+// codePROpenedByLoop reports whether a code PR was opened and is being driven
+// by the loop, as opposed to a human's PR that happens to sit on an
+// "issue-<N>-*" branch. The signal is the agentloop:issue-link managed block
+// that syncCodePRIssueLink stamps on every code PR the loop takes through its
+// CI-gate flow; a hand-opened PR never carries it.
+//
+// The body marker is used deliberately rather than the PR author: in a
+// single-account deployment the loop runs under the maintainer's own login, so
+// an author check could not tell the loop's PRs apart from that same
+// maintainer's hand-opened ones — which is precisely the PR reaped in #1071.
+// The marker is robust regardless of account and works on non-GitHub forges.
+func (r *Runner) codePROpenedByLoop(ctx context.Context, pr tracker.PR) (bool, error) {
+	body, err := r.Tracker.GetPRBody(ctx, pr.Number)
+	if err != nil {
+		return false, fmt.Errorf("get PR #%d body: %w", pr.Number, err)
+	}
+	return hasManagedSection(body, issueLinkMarker), nil
 }
 
 // closeCodePR posts the orphan comment, closes the PR and deletes its head
