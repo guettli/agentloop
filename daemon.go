@@ -468,7 +468,20 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			return runWebUI(ctx, ln, s)
+			webErr := runWebUI(ctx, ln, s)
+			// SIGTERM (a daemon rollout) cancelled ctx and unblocked runWebUI.
+			// The runstore gRPC server goroutine keeps serving as long as this
+			// process lives, so before exiting we keep it up while in-flight
+			// worker runs finish saving — a rollout then no longer tears the
+			// runstore out from under an active run (#1228 root cause A). Bounded
+			// by RUNSTORE_DRAIN_TIMEOUT so a stuck run can't block the rollout;
+			// runs that outlast it fall back to the worker-side reconnect. A no-op
+			// when idle (drains on the first poll), when the env is unset, or when
+			// the backend is not grpc.
+			if backend == runstore.BackendGRPC {
+				drainInflightWorkers(ctx, client)
+			}
+			return webErr
 		},
 	}
 	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
@@ -569,5 +582,67 @@ func newRepoPushWake(hints *tickHints, queueTick func()) func(string) {
 		slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
 		hints.markRepoTrigger(loopName)
 		queueTick()
+	}
+}
+
+// workerJobSelector matches worker Job objects (see dispatcher labels), used to
+// count in-flight runs during a shutdown drain.
+const workerJobSelector = "app.kubernetes.io/name=agentloop-worker"
+
+// drainInflightWorkers keeps the process — and therefore the runstore gRPC
+// server goroutine — alive after SIGTERM until no worker Job has an active Pod,
+// so a daemon rollout lets in-flight runs finish against the runstore instead of
+// losing it mid-run (#1228 root cause A). It is bounded by RUNSTORE_DRAIN_TIMEOUT
+// (a Go duration; unset or <=0 disables draining) so a long or stuck run cannot
+// block the rollout; runs that outlast the window fall back to the worker's
+// reconnect. SIGTERM already cancelled ctx, so the poll runs on a detached
+// context. terminationGracePeriodSeconds must exceed the timeout, else the pod
+// is SIGKILLed mid-drain (which degrades gracefully to the reconnect path).
+func drainInflightWorkers(ctx context.Context, client *k8s.Client) {
+	timeout, err := time.ParseDuration(os.Getenv("RUNSTORE_DRAIN_TIMEOUT"))
+	if err != nil || timeout <= 0 {
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	countActive := func(c context.Context) (int, error) {
+		lctx, cancel := context.WithTimeout(c, 10*time.Second)
+		defer cancel()
+		jobs, err := client.ListJobs(lctx, client.Namespace, workerJobSelector)
+		if err != nil {
+			return 0, err
+		}
+		active := 0
+		for _, j := range jobs {
+			if j.Status.Active > 0 {
+				active++
+			}
+		}
+		return active, nil
+	}
+	drainLoop(base, countActive, timeout, 3*time.Second)
+}
+
+// drainLoop polls countActive until it reports zero in-flight workers or timeout
+// elapses, whichever comes first. Split from drainInflightWorkers so the poll
+// behaviour is testable without a live Kubernetes API.
+func drainLoop(ctx context.Context, countActive func(context.Context) (int, error), timeout, poll time.Duration) {
+	slog.Info("runstore drain: holding the runstore up for in-flight workers", "timeout", timeout)
+	deadline := time.Now().Add(timeout)
+	for {
+		active, err := countActive(ctx)
+		if err != nil {
+			slog.Warn("runstore drain: counting in-flight workers failed; ending drain", "err", err)
+			return
+		}
+		if active == 0 {
+			slog.Info("runstore drain: no in-flight workers; shutting down")
+			return
+		}
+		if !time.Now().Before(deadline) {
+			slog.Warn("runstore drain: timed out with workers still in-flight; shutting down (they rely on reconnect)", "active", active)
+			return
+		}
+		slog.Info("runstore drain: waiting for in-flight workers", "active", active)
+		time.Sleep(poll)
 	}
 }
