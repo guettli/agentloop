@@ -369,6 +369,7 @@
   <h2 style="margin-right:auto">{loop}</h2>
   <a href={links.repo(loop)}>Repo config →</a>
   <a href={links.loopTokens(loop)}>Token spend overview →</a>
+  <button class="success" onclick={() => navigate(links.newIssue(loop))}>New issue</button>
 </div>
 
 <WaitingForYou view={waitingForYou} repo={loop} />

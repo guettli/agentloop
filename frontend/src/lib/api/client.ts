@@ -17,6 +17,8 @@ export type LoopView = Schemas["LoopView"];
 export type IssueView = Schemas["IssueView"];
 export type IssuesPage = Schemas["IssuesPage"];
 export type IssueDetail = Schemas["IssueDetail"];
+export type CreateIssueRequest = Schemas["CreateIssueRequest"];
+export type CreatedIssueView = Schemas["CreatedIssueView"];
 export type RunView = Schemas["RunView"];
 export type RunDetail = Schemas["RunDetail"];
 export type RunResult = Schemas["RunResult"];
@@ -282,6 +284,10 @@ export const api = {
     request<void>("DELETE", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/automerge`),
   comment: (loop: string, n: number, text: string) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/comments`, { body: text }),
+  // Open a fresh issue on the loop's forge repo. The server labels it loop/plan
+  // so the loop picks it up — this never routes through the repo chat (#1061).
+  createIssue: (loop: string, req: CreateIssueRequest) =>
+    request<CreatedIssueView>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues`, req),
   abandon: (loop: string, n: number) =>
     request<void>("POST", `/api/v1/loops/${encodeURIComponent(loop)}/issues/${n}/abandon`),
   reopen: (loop: string, n: number) =>
