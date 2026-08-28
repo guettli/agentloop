@@ -142,6 +142,16 @@ The registry is process-local: counters accumulate from the first tick after
 start and reset to zero on restart. `rate()` / `increase()` handle the
 reset.
 
+Several instruments exist specifically to be alerted on:
+`agentloop_tick_last_finish_timestamp_seconds` (loop liveness),
+`agentloop_tick_idle_alerted_total` / `agentloop_tick_stuck_alerted_total`
+(the idle and credential-outage detectors), and
+`agentloop_issues_need_supervisor` (a per-loop gauge of issues carrying the
+`NeedSupervisor` label). [`docs/alerting/`](alerting/) ships ready-to-load
+Prometheus rules and an Alertmanager route example for all four — the
+metric-backed alternative to the in-process shoutrrr notifier described in
+[docs/features.md](features.md#supervisor-notifications).
+
 ### Traces
 
 See "agentloop emits its own traces" below. Spans land in `otel_traces`, and

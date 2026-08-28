@@ -34,7 +34,8 @@ form and the underlying DB rows use:
 - **Supervisor notifications** and **idle / stuck alerts** — one-line
   messages via [shoutrrr](https://containrrr.dev/shoutrrr/) URLs on
   every `NeedSupervisor` escalation, on an idle repo, or on an
-  unexplained zero-starts tick. See
+  unexplained zero-starts tick — or the same conditions as
+  Prometheus/Alertmanager alerts. See
   [Supervisor notifications](#supervisor-notifications) below.
 - **AI tools** (`tools:`) — route individual issues to different
   agents/accounts by label, on top of one repo's base acpx-config. See
@@ -166,6 +167,15 @@ syntax of each service):
 URLs are validated when the repo is saved: a malformed URL is rejected
 so the misconfiguration surfaces at edit time rather than on the first
 event.
+
+shoutrrr is the zero-infrastructure path and the only one that carries a
+specific issue's title and URL in the message body. If you already run
+Prometheus + Alertmanager, the same three conditions are also expressible
+as metric alerts — plus a *loop-not-ticking* liveness alert that a
+notifier running inside the daemon cannot raise. See
+[docs/alerting/](alerting/) for ready-to-load rules (idle, stuck,
+`NeedSupervisor` and liveness) and an Alertmanager route example. The two
+paths are complementary; use either or both.
 
 ## Repo readiness check
 
