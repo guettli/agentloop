@@ -86,6 +86,12 @@ type tickStats struct {
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
 
+	// needSupervisor is the number of issues observed carrying SupervisorLabel
+	// this tick. Unlike supervisorNotified it is a level, not a delta: it feeds
+	// the agentloop_issues_need_supervisor gauge so Alertmanager can page while
+	// any escalation is outstanding (see docs/alerting).
+	needSupervisor int
+
 	// supervisorRepliesPosted counts NeedSupervisor issues for which the
 	// one-time explanatory reply was posted this tick because an allowlisted
 	// human left a new comment on the escalation (see pollSupervisorFeedback).
@@ -277,6 +283,7 @@ func (s *tickStats) log(loopName string) {
 		"no_code_pr_timed_out", s.noCodePRTimedOut,
 		"no_code_pr_requeued", s.noCodePRRequeued,
 		"supervisor_notified", s.supervisorNotified,
+		"need_supervisor", s.needSupervisor,
 		"supervisor_replies", s.supervisorRepliesPosted,
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
@@ -328,6 +335,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CodePRClosed:              s.codePRClosed,
 		NoCodePRTimedOut:          s.noCodePRTimedOut,
 		SupervisorNotified:        s.supervisorNotified,
+		IssuesNeedSupervisor:      s.needSupervisor,
 		IssueUpdated:              s.issueUpdated,
 		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
 		CIWorkflowIssuesCreated:   s.ciWorkflowIssuesCreated,

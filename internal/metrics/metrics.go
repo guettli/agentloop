@@ -111,6 +111,13 @@ type Snapshot struct {
 	// Inputs maps each prompt's InputLabel to the number of issues that were
 	// observed carrying it during the tick.
 	Inputs map[string]int
+
+	// IssuesNeedSupervisor is the number of issues observed carrying
+	// SupervisorLabel at the end of the tick. Unlike the counters above it is a
+	// gauge (current level, not a delta): it rises when issues escalate and
+	// falls back to zero once a human clears them, so an Alertmanager rule can
+	// alert on `agentloop_issues_need_supervisor > 0`. See docs/alerting.
+	IssuesNeedSupervisor int
 }
 
 // tickCounts maps each per-tick counter's instrument suffix to its value in s.
@@ -183,6 +190,11 @@ type Registry struct {
 	tickErrors   metric.Int64Counter
 	tickDuration metric.Float64Histogram
 	tickFinish   metric.Int64Gauge
+
+	// issuesNeedSupervisor is the current count of issues carrying
+	// SupervisorLabel, recorded every tick (including zero) so an Alertmanager
+	// rule can page on `> 0` and recover automatically when it clears.
+	issuesNeedSupervisor metric.Int64Gauge
 
 	// forgemirror + webhook instruments, incremented continuously by the
 	// Reconciler / mirror / webhook receiver rather than folded in per tick.
@@ -275,6 +287,8 @@ func NewRegistry() *Registry {
 		tickErrors:   int64Counter(m, "agentloop.tick.errors", "Ticks that returned a non-nil error."),
 		tickDuration: secondsHistogram(m, "agentloop.tick.duration", "Wall-clock duration of a tick.", tickDurationBuckets),
 		tickFinish:   int64Gauge(m, "agentloop.tick.last_finish_timestamp", "Unix time of the most recent tick completion. Alert on time() - this.", "s"),
+
+		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
 
 		forgeReconcile:      int64Counter(m, "forgemirror.reconcile", "Reconciler GETs by result (ok|error)."),
 		forgeReconcileStuck: int64Counter(m, "forgemirror.reconcile_stuck", "Dirty keys crossing a repeated-failure milestone (issue #672)."),
@@ -576,4 +590,7 @@ func (r *Registry) RecordTick(loopName string, snap Snapshot, duration time.Dura
 	if !finishedAt.IsZero() {
 		r.tickFinish.Record(ctx, finishedAt.Unix(), loop)
 	}
+	// Recorded unconditionally, including zero, so the gauge falls back to 0 the
+	// tick after the last escalation clears rather than sticking at its peak.
+	r.issuesNeedSupervisor.Record(ctx, int64(snap.IssuesNeedSupervisor), loop)
 }
