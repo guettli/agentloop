@@ -1,0 +1,76 @@
+# Prometheus alerting rules for agentloop.
+#
+# These mirror the three conditions agentloop can also deliver over shoutrrr
+# (see docs/features.md "Supervisor notifications"), expressed against the
+# metrics the daemon exposes at GET /metrics on `daemon` / `serve`. Load them
+# into Prometheus and route the resulting alerts with Alertmanager when you run
+# that stack; shoutrrr remains the zero-infra path when you do not.
+#
+#   rule_files:
+#     - agentloop.rules.yml
+#
+# See docs/alerting/README.md for an Alertmanager route example.
+groups:
+  - name: agentloop
+    rules:
+      # Liveness: the daemon stamps agentloop_tick_last_finish_timestamp with the
+      # Unix time of the most recent completed tick, per loop. If the gap grows
+      # past a threshold the loop has stopped ticking (crash, wedged leader,
+      # unreachable forge). This is the metric equivalent of the idle alert's
+      # "no tick at all" failure mode and also catches a dead process, which
+      # shoutrrr — running inside that process — cannot report.
+      - alert: AgentloopLoopNotTicking
+        expr: time() - agentloop_tick_last_finish_timestamp_seconds > 900
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "agentloop loop {{ $labels.loop }} has not completed a tick in 15m"
+          description: >-
+            No tick has finished for loop {{ $labels.loop }} in over 15 minutes.
+            Check the leader Pod log and forge reachability.
+
+      # Idle: input work is visible but no agent has started for a while. The
+      # daemon raises this itself once per idle window and increments
+      # agentloop_tick_idle_alerted_total; alert on the rate so Alertmanager
+      # dedups and silences it.
+      - alert: AgentloopIdle
+        expr: increase(agentloop_tick_idle_alerted_total[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "agentloop loop {{ $labels.loop }} is idle"
+          description: >-
+            Loop {{ $labels.loop }} raised an idle alert: no agent has started
+            within its idle window. Check rate-limit, concurrency and the leader
+            Pod log.
+
+      # Stuck: labelled input is visible, no agent starts, and no counter
+      # explains the zero — the credential-outage detector. The daemon
+      # increments agentloop_tick_stuck_alerted_total once per stuck window.
+      - alert: AgentloopStuck
+        expr: increase(agentloop_tick_stuck_alerted_total[1h]) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "agentloop loop {{ $labels.loop }} is stuck"
+          description: >-
+            Loop {{ $labels.loop }} has labelled work but starts no agent and no
+            counter explains it — most often an expired forge or agent token.
+
+      # Supervisor: one or more issues carry the NeedSupervisor label and
+      # agentloop will not act on them until a human clears it. The gauge is the
+      # standing level, so the alert clears automatically once the label is
+      # removed. The metric cannot carry the per-issue title/URL a shoutrrr
+      # message does — it points you at the repo's NeedSupervisor issue list.
+      - alert: AgentloopNeedsSupervisor
+        expr: agentloop_issues_need_supervisor > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} issue(s) need a supervisor on loop {{ $labels.loop }}"
+          description: >-
+            {{ $value }} issue(s) on loop {{ $labels.loop }} carry the
+            NeedSupervisor label. agentloop will not act on them until a human
+            reviews and clears the label.

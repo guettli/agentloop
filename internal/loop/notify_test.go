@@ -167,6 +167,35 @@ func TestRunReNotifiesAfterSupervisorCleared(t *testing.T) {
 	}
 }
 
+// notifySupervisor records the current count of SupervisorLabel issues into the
+// tick stats regardless of what was newly notified, so the
+// agentloop_issues_need_supervisor gauge tracks the standing level (not just
+// this tick's fresh escalations) for Alertmanager.
+func TestRunRecordsNeedSupervisorLevel(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", SupervisorLabel)
+	f.add(2, "guettli", "open", SupervisorLabel)
+	n := &recordedNotifier{}
+	r := newRunner(t, f, "")
+	r.Notifier = n
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.stats.needSupervisor; got != 2 {
+		t.Fatalf("needSupervisor = %d, want 2", got)
+	}
+
+	// A second tick still counts both even though neither is newly notified —
+	// the gauge must stay at the standing level, not collapse to the tick delta.
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run (second): %v", err)
+	}
+	if got := r.stats.needSupervisor; got != 2 {
+		t.Fatalf("needSupervisor (second tick) = %d, want 2", got)
+	}
+}
+
 // A nil Notifier disables the feature entirely — no SupervisorLabel queries,
 // no errors, no log noise. Tests that don't care about notifications can keep
 // the field unset.
