@@ -940,10 +940,10 @@ export interface paths {
          *     and a `502 Bad Gateway` names the failing step, so the operator is
          *     never left with a half-configured repo (no silent partial setup).
          *
-         *     Built-in prompts (`plan`, `code`, `monitoring-report`, …) are seeded
-         *     from the embedded defaults and stay in sync with upstream on upgrade
-         *     unless `seedDefaultPrompts` is `false`; opting out and not supplying
-         *     at least one prompt of your own then fails `Repo.Validate` as `400`.
+         *     Built-in prompts (`plan`, `code`) are seeded from the embedded
+         *     defaults unless `seedDefaultPrompts` is `false`; opting out and not
+         *     supplying at least one prompt of your own then fails `Repo.Validate`
+         *     as `400`.
          *
          *     Returns `409 Conflict` when a repo with the same name already exists.
          *     `RepoOnboarder` is optional on the server: when unwired (`serve` on a
@@ -1378,13 +1378,10 @@ export interface components {
              */
             webhookSecret?: string;
             /**
-             * @description When true (default), the repo tracks the upstream default
-             *     prompts (`plan`, `code`, `monitoring-report`, …): they are seeded
-             *     as `builtin` rows and then kept in sync with the embedded defaults
-             *     on every daemon upgrade, so an updated binary carries new upstream
-             *     prompt text into the repo automatically. Editing a prompt detaches
-             *     it (it stops tracking upstream). When false, no prompts are seeded
-             *     and the request fails `Repo.Validate` unless followed up with a
+             * @description When true (default), the embedded `plan` and `code` prompts are
+             *     seeded as `builtin` rows so the repo is immediately ready for
+             *     the tick engine. When false, no prompts are seeded and the
+             *     request fails `Repo.Validate` unless followed up with a
              *     `PUT /api/v1/repos/{name}/prompts/{prompt}` before the row is
              *     usable — an escape hatch for callers seeding a fully custom
              *     prompt set later in the same session.

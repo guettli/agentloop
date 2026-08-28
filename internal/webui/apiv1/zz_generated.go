@@ -1315,13 +1315,10 @@ type RepoCreate struct {
 	// Must be unique — a duplicate returns `409 Conflict`.
 	Name string `json:"name"`
 
-	// SeedDefaultPrompts When true (default), the repo tracks the upstream default
-	// prompts (`plan`, `code`, `monitoring-report`, …): they are seeded
-	// as `builtin` rows and then kept in sync with the embedded defaults
-	// on every daemon upgrade, so an updated binary carries new upstream
-	// prompt text into the repo automatically. Editing a prompt detaches
-	// it (it stops tracking upstream). When false, no prompts are seeded
-	// and the request fails `Repo.Validate` unless followed up with a
+	// SeedDefaultPrompts When true (default), the embedded `plan` and `code` prompts are
+	// seeded as `builtin` rows so the repo is immediately ready for
+	// the tick engine. When false, no prompts are seeded and the
+	// request fails `Repo.Validate` unless followed up with a
 	// `PUT /api/v1/repos/{name}/prompts/{prompt}` before the row is
 	// usable — an escape hatch for callers seeding a fully custom
 	// prompt set later in the same session.
