@@ -83,6 +83,13 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	// UpdateIssueBody call is made.
 	newBody := forceTopManagedSection(issue.Body, uiLinkMarker, renderUILinkSection(r.Repo.Name, issue.Number))
 	newBody = applyWaitStateNote(newBody, segs, waitingDeps, open, hasLoopLabel, authorAllowed, cd)
+	// The coalesced run-status ledger (#1177) is upserted alongside the
+	// timeline as another bottom block (it settles adjacent to the timeline).
+	// Like the timeline it is a pure function of stored state — the ledger only
+	// changes when a real transient event is posted (postRunStatus) — so a
+	// steady-state tick still produces a byte-identical body (no #665 churn),
+	// and an empty ledger strips the block so a healthy issue shows nothing.
+	newBody = applyRunStatusSection(newBody, r.loadRunStatus(issue.Number))
 	newBody = applyTimelineSection(newBody, segs, open)
 	// Once the issue has left the plan stage, neutralise any stale "answer them
 	// in the AgentLoop UI" summary in a plan block so a code-done issue does not

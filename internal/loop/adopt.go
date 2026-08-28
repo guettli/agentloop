@@ -179,7 +179,7 @@ func (r *Runner) adoptManualRestartOne(ctx context.Context, p *config.Prompt, is
 				"Restoring `%s` so start() dispatches a fresh run on the next tick.",
 			p.InProcessLabel, p.InputLabel)
 	}
-	if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
+	if err := r.postRunStatus(issue.Number, runStatusSigOrphan, note); err != nil {
 		return err
 	}
 	slog.InfoContext(ctx, "reaped stale in-process label",

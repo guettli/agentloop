@@ -1551,6 +1551,7 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(restartsKey)
 	_ = r.store(lk.number).Delete(ciFixAttemptsKey)
 	_ = r.store(lk.number).Delete(issueUpdateAttemptsKey)
+	r.clearRunStatus(lk.number)
 	_ = deleteSnapshot(r.metaDir(lk.number))
 }
 
@@ -2298,7 +2299,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		note = note + "\n\nReason:\n" + c
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigRestart, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2435,7 +2436,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 			priorRestarts, p.MaxRestarts)
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigIssueUpdate, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2620,7 +2621,7 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 			"Retrying after %s (attempt %d/%d).",
 		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
 	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigInfra, note); err != nil {
 		return err
 	}
 	r.stats.infraRetried++
@@ -2755,7 +2756,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		p.Timeout, sf.Reason, next, p.MaxTimeouts)
 	// The timed-out run is runDir (the parameter); newRunDir is the fresh run.
 	note = r.appendRunLinks(note, filepath.Base(runDir), filepath.Base(newRunDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigTimeout, note); err != nil {
 		return err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2817,7 +2818,7 @@ func (r *Runner) handleCapacityWait(ctx context.Context, p *config.Prompt, issue
 				"not be escalated to %s. Retrying in %s.",
 			sf.Reason, sf.Message, p.InputLabel, SupervisorLabel, capacityBackoff)
 		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-		if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		if err := r.postRunStatus(n, runStatusSigCapacity, note); err != nil {
 			return err
 		}
 		if err := st.Set(capacityWaitNotedKey, r.now().UTC().Format(time.RFC3339)); err != nil {
@@ -3006,6 +3007,10 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
 	_ = r.store(n).Delete(repoCheckLinkedKey)
+	// Clear the coalesced run-status ledger (#1177) so a healthy issue's body
+	// drops the run-status block on the next wait-state sweep instead of
+	// carrying a stale "resuming (attempt N/M)" note after the run finished.
+	r.clearRunStatus(n)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
@@ -3799,7 +3804,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		"agentloop: CI failed on PR #%d; resuming acpx session to fix (attempt %d/%d).",
 		pr.Number, next, p.MaxCIFixes)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigCIFix, note); err != nil {
 		return err
 	}
 	r.stats.ciRelaunched++
@@ -4055,7 +4060,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigPRFeedback, note); err != nil {
 		return err
 	}
 	r.stats.prFeedbackRelaunched++
