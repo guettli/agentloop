@@ -850,6 +850,11 @@ type Data struct {
 	// the ones in tests) keeps working untouched. See resultcache.go.
 	results resultCache
 
+	// transcripts memoizes parsed run Transcripts by output-file identity, so
+	// the per-run detail page does not re-parse the multi-MB output.json on
+	// every request. Zero value is a usable empty cache. See transcriptcache.go.
+	transcripts transcriptCache
+
 	// GlobalLockFile is the path to the global lock file, relative to nothing
 	// (callers pass the full path so this package does not need to repeat
 	// main's globalLockFile constant).
@@ -2603,7 +2608,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 		rd.RequestedModel = requestedModelFromArgs(cfg.PromptArgs)
 		rd.Account = cfg.Account
 	}
-	tr, err := agent.ReadTranscript(runDir)
+	tr, err := d.readTranscript(runDir)
 	if err != nil {
 		return nil, err
 	}
