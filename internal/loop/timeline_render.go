@@ -20,6 +20,16 @@ const timelineMarker = "agentloop:timeline"
 // instead, recomputed from the raw segments.
 const timelineOngoingDuration = "ongoing"
 
+// timelineMaxRows caps how many segment rows the timeline table renders. A
+// stuck retry loop can accumulate hundreds of segments (issue #1177 saw a
+// 108-row table), bloating the issue body every tick. When there are more than
+// this many segments, only the most recent timelineMaxRows are rendered and a
+// single "+K earlier events" collapse row stands in for the rest. The
+// <summary> still reports the true total so nothing looks lost. The cap only
+// hides the OLDEST (completed, therefore stable) segments, so it never
+// reintroduces the per-tick churn #665 guards against.
+const timelineMaxRows = 20
+
 // renderTimelineSection returns the markdown body for the
 // "<!-- agentloop:timeline -->" block. The block is a <details> element so
 // the timeline stays collapsed by default — the issue still leads with the
@@ -47,7 +57,21 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 	sb.WriteString(")</summary>\n\n")
 	sb.WriteString("| When | Event | Duration | Waiting on |\n")
 	sb.WriteString("|------|-------|----------|------------|\n")
-	for i, s := range segs {
+	// Cap the table to the last timelineMaxRows segments. A single collapse
+	// row stands in for the older ones so a stuck retry loop cannot grow the
+	// body without bound (#1177). The hidden segments are the oldest, which
+	// are always completed and therefore stable — no #665 churn.
+	start := 0
+	if len(segs) > timelineMaxRows {
+		start = len(segs) - timelineMaxRows
+		suffix := "s"
+		if start == 1 {
+			suffix = ""
+		}
+		fmt.Fprintf(&sb, "| … | +%d earlier event%s | | |\n", start, suffix)
+	}
+	for i := start; i < len(segs); i++ {
+		s := segs[i]
 		dur := formatTimelineDuration(s.Duration())
 		if openTrailing && i == len(segs)-1 {
 			dur = timelineOngoingDuration

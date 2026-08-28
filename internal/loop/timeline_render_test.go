@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +148,102 @@ func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
 	// The now-completed first segment shows a real duration, not the placeholder.
 	if !strings.Contains(gotAfterEvent, "30m") {
 		t.Errorf("completed leading segment should show its real duration, got:\n%s", gotAfterEvent)
+	}
+}
+
+// manySegments returns n back-to-back completed segments so the cap logic can
+// be exercised. Each segment is one minute long; the FromEvent alternates so
+// the rows are not byte-identical (not that the renderer cares).
+func manySegments(n int) []Segment {
+	t0 := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	segs := make([]Segment, 0, n)
+	for i := range n {
+		from := t0.Add(time.Duration(i) * time.Minute)
+		to := from.Add(time.Minute)
+		segs = append(segs, Segment{
+			From:      from,
+			To:        to,
+			Reason:    AgentRanFailed,
+			FromEvent: Event{Kind: EventRunStart, At: from, RunName: "run"},
+			ToEvent:   Event{Kind: EventRunEnd, At: to, RunName: "run"},
+		})
+	}
+	return segs
+}
+
+// TestRenderTimelineSectionAtCapNoCollapse guards the boundary: exactly
+// timelineMaxRows segments render every row with no collapse row (#1177).
+func TestRenderTimelineSectionAtCapNoCollapse(t *testing.T) {
+	out := renderTimelineSection(manySegments(timelineMaxRows), false)
+	if strings.Contains(out, "earlier event") {
+		t.Errorf("at exactly the cap there should be no collapse row, got:\n%s", out)
+	}
+	// timelineMaxRows data rows, counted via the leading "| 06-26" stamps.
+	if got := strings.Count(out, "| 06-26 "); got != timelineMaxRows {
+		t.Errorf("expected %d data rows, got %d:\n%s", timelineMaxRows, got, out)
+	}
+	if want := fmt.Sprintf("Timeline (%d steps)", timelineMaxRows); !strings.Contains(out, want) {
+		t.Errorf("summary should report the full count %q, got:\n%s", want, out)
+	}
+}
+
+// TestRenderTimelineSectionOverCapCollapses guards the collapse row: past the
+// cap, only the last timelineMaxRows segments render and a single "+K earlier
+// events" row stands in for the rest, while the summary keeps the true total.
+func TestRenderTimelineSectionOverCapCollapses(t *testing.T) {
+	total := timelineMaxRows + 5
+	out := renderTimelineSection(manySegments(total), false)
+	wantRow := fmt.Sprintf("| … | +%d earlier events | | |", total-timelineMaxRows)
+	if !strings.Contains(out, wantRow) {
+		t.Errorf("expected collapse row %q, got:\n%s", wantRow, out)
+	}
+	// Exactly one collapse row.
+	if got := strings.Count(out, "earlier event"); got != 1 {
+		t.Errorf("expected exactly one collapse row, got %d:\n%s", got, out)
+	}
+	// Only the last timelineMaxRows data rows are rendered.
+	if got := strings.Count(out, "| 06-26 "); got != timelineMaxRows {
+		t.Errorf("expected %d rendered data rows, got %d:\n%s", timelineMaxRows, got, out)
+	}
+	if want := fmt.Sprintf("Timeline (%d steps)", total); !strings.Contains(out, want) {
+		t.Errorf("summary should report the full total %q, got:\n%s", want, out)
+	}
+	// The oldest segment (12:00) is collapsed away; the newest is kept.
+	if strings.Contains(out, "| 06-26 12:00 ") {
+		t.Errorf("oldest segment should be collapsed, got:\n%s", out)
+	}
+}
+
+// TestRenderTimelineSectionOverCapKeepsOpenTrailing guards that the "ongoing"
+// placeholder still lands on the true last segment even when older segments
+// are collapsed — the cap must not shift the openTrailing marker.
+func TestRenderTimelineSectionOverCapKeepsOpenTrailing(t *testing.T) {
+	out := renderTimelineSection(manySegments(timelineMaxRows+3), true)
+	if got := strings.Count(out, timelineOngoingDuration); got != 1 {
+		t.Errorf("expected exactly one %q cell on the trailing segment, got %d:\n%s",
+			timelineOngoingDuration, got, out)
+	}
+	// The ongoing cell belongs to the last rendered table row.
+	var lastRow string
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.HasPrefix(ln, "| 06-26 ") {
+			lastRow = ln
+		}
+	}
+	if !strings.Contains(lastRow, timelineOngoingDuration) {
+		t.Errorf("the trailing row should carry the ongoing placeholder, got last row: %q", lastRow)
+	}
+}
+
+// TestRenderTimelineSingularEarlierEvent guards the pluralization of the
+// collapse row: exactly one hidden segment reads "+1 earlier event".
+func TestRenderTimelineSingularEarlierEvent(t *testing.T) {
+	out := renderTimelineSection(manySegments(timelineMaxRows+1), false)
+	if !strings.Contains(out, "| … | +1 earlier event | | |") {
+		t.Errorf("expected singular collapse row, got:\n%s", out)
+	}
+	if strings.Contains(out, "earlier events") {
+		t.Errorf("a single hidden segment should not pluralize, got:\n%s", out)
 	}
 }
 
