@@ -642,7 +642,7 @@ and PodSpec — that `acpx` and every configured agent CLI resolve on `PATH`,
 that `git` and the agentloop binary are launchable, that the git credential
 helper actually returns a token, that `HOME` is writable, and that the basic
 CLI tools agent prompts routinely reach for (`gh`, `rg`, `fd`, `grep`, `ls`,
-`find`, `pre-commit`, ...) are on `PATH`. When any of these break silently
+`find`, `prek`/`pre-commit`, ...) are on `PATH`. When any of these break silently
 (e.g. a gitops `PATH` override that puts a mutable dir first and drops a
 symlink, or a custom `workerImage` that skips a package), the run does not
 fail loudly: it produces an empty `output.json` and agentloop simply retries
@@ -665,8 +665,9 @@ producing an empty run hours later. Adjust its `--agent` list to match the
 own binaries. The check then fails if a required binary resolves under that
 directory, which is exactly the incident-#597 shape. Use `--tool` to trim or
 extend the basic-tools list (the default carries `gh, rg, fd, grep, ls, find,
-pre-commit, jq, curl, sed, awk, tar, gzip, ssh` — every tool the shipped
-worker image installs); the same list is enforced inside the worker at
+prek|pre-commit, jq, curl, sed, awk, tar, gzip, ssh` — every tool the shipped
+worker image installs; an entry may name `|`-joined alternatives that pass when
+any one resolves, so `prek|pre-commit` is satisfied by either binary); the same list is enforced inside the worker at
 preflight so a missing tool aborts before acpx runs and the failure is posted
 to the issue with `errorKind=worker_preflight_failed`.
 

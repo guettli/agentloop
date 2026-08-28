@@ -144,6 +144,44 @@ func TestMissingBasicToolsAggregatesNames(t *testing.T) {
 	}
 }
 
+// TestMissingBasicToolsAlternativeGroup proves a "prek|pre-commit" entry counts
+// as present when either alternative is on PATH and is reported missing under
+// its pipe-joined name only when neither is. This mirrors the doctor's
+// bin.tools check so an image shipping prek instead of Python's pre-commit
+// satisfies the same contract.
+func TestMissingBasicToolsAlternativeGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		present string // stub binary to place on the isolated PATH ("" = none)
+		wantGap bool
+	}{
+		{name: "only prek", present: "prek", wantGap: false},
+		{name: "only pre-commit", present: "pre-commit", wantGap: false},
+		{name: "neither", present: "", wantGap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.present != "" {
+				if err := os.WriteFile(filepath.Join(dir, tc.present), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", dir)
+
+			got := missingBasicTools([]string{"prek|pre-commit"})
+			if tc.wantGap {
+				if strings.Join(got, ",") != "prek|pre-commit" {
+					t.Errorf("missingBasicTools = %v, want [prek|pre-commit]", got)
+				}
+				return
+			}
+			if len(got) != 0 {
+				t.Errorf("missingBasicTools = %v, want empty (one alternative present)", got)
+			}
+		})
+	}
+}
+
 // TestWorkerPreflightRejectsMissingBasicTools drives workerPreflight itself:
 // with git present but every "basic tool" the agent shells out to missing,
 // preflight fails with a single message that names every missing binary.

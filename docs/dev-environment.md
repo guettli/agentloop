@@ -2,8 +2,8 @@
 
 Every per-issue worker runs the agent against a fresh clone of the target
 repo. Anything the agent needs on `PATH` — language runtimes, private
-package installs, `pre-commit`, containers for tests, project-specific
-linters — must be present on that worker.
+package installs, `prek` (or `pre-commit`), containers for tests,
+project-specific linters — must be present on that worker.
 
 Baking every toolchain into the shared agentloop image does not scale
 across a fleet where each repo has its own stack. Instead, each repo

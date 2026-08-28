@@ -366,7 +366,7 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 	if err := exec.CommandContext(ctx, "git", "--version").Run(); err != nil {
 		return fmt.Errorf("worker preflight: git --version failed: %w", err)
 	}
-	// The agent routinely shells out to grep, rg, fd, gh, pre-commit and the
+	// The agent routinely shells out to grep, rg, fd, gh, prek/pre-commit and the
 	// other basic tools baked into the worker image. A missing one produces a
 	// silent "the agent tried something and it errored" failure that is hard
 	// to diagnose from the loop logs — so we assert them up front and name
@@ -416,24 +416,38 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 // missingBasicTools returns the subset of tools that are not resolvable as
 // executable regular files on PATH. Order preserved so the error message
 // reports names in the operator-supplied order.
+//
+// A tool entry may name "|"-joined alternatives (e.g. "prek|pre-commit"): it
+// counts as present when any one alternative resolves, and is reported missing
+// under its pipe-joined name only when none do. This mirrors the doctor's
+// bin.tools check (see doctor.checkToolBins) so the two enforce one contract.
 func missingBasicTools(tools []string) []string {
 	var missing []string
-	for _, name := range tools {
+	for _, entry := range tools {
+		if !anyToolResolves(entry) {
+			missing = append(missing, entry)
+		}
+	}
+	return missing
+}
+
+// anyToolResolves reports whether any "|"-joined alternative in entry resolves
+// as an executable regular file on PATH.
+func anyToolResolves(entry string) bool {
+	for _, name := range strings.Split(entry, "|") {
 		path, err := exec.LookPath(name)
 		if err != nil {
-			missing = append(missing, name)
 			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			missing = append(missing, name)
 			continue
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			missing = append(missing, name)
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true
 		}
 	}
-	return missing
+	return false
 }
 
 // readCredentialHelper returns the value git-config reports for
