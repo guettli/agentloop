@@ -87,6 +87,16 @@ const DefaultMaxInfraRetries = 5
 // a single mid-flight timeout escalates immediately. See issue #298.
 const DefaultMaxTimeouts = 3
 
+// DefaultMaxOOMRetries caps how many times the loop runner may re-dispatch a
+// worker after an out-of-memory kill (the worker container exited 137 with
+// reason OOMKilled). Independent from DefaultMaxRestarts so an OOM cannot burn
+// the agent-crash retry budget. Kept low (1) because the same inputs will OOM
+// again at the same memory limit — one retry guards against a genuinely
+// transient spike, after which the issue escalates with a "raise the worker
+// memory limit or reduce the task" note rather than looping at the same size.
+// Zero disables OOM retry — a single OOM escalates immediately. See issue #1175.
+const DefaultMaxOOMRetries = 1
+
 // DefaultMaxCIFixes caps how many times the loop runner may resume the same
 // acpx session to fix a CI failure on the PR before escalating to
 // NeedSupervisor. Only consulted when CIGateLabel is set. Zero disables CI-fix
@@ -223,6 +233,15 @@ type Prompt struct {
 	// failed". Zero disables resume-on-timeout — a single mid-flight
 	// timeout escalates immediately. See issue #298.
 	MaxTimeouts int
+
+	// MaxOOMRetries caps how many times the loop runner may re-dispatch a
+	// worker after an out-of-memory kill (the worker container exited 137 with
+	// reason OOMKilled). Defaults to DefaultMaxOOMRetries. Separate from
+	// MaxRestarts so an OOM does not burn the agent-crash retry budget; once
+	// exhausted the issue escalates with a "raise the worker memory limit or
+	// reduce the task" reason rather than looping at the same memory size. Zero
+	// disables OOM retry — a single OOM escalates immediately. See issue #1175.
+	MaxOOMRetries int
 
 	// CIGateLabel is the holding label set on success when the prompt's
 	// output is a PR whose CI must pass before the issue advances to
@@ -376,6 +395,7 @@ type frontMatter struct {
 	MaxRestarts                 *int              `yaml:"maxRestarts"`
 	MaxInfraRetries             *int              `yaml:"maxInfraRetries"`
 	MaxTimeouts                 *int              `yaml:"maxTimeouts"`
+	MaxOOMRetries               *int              `yaml:"maxOOMRetries"`
 	CIGateLabel                 string            `yaml:"ciGateLabel"`
 	MaxCIFixes                  *int              `yaml:"maxCIFixes"`
 	CIPendingTimeout            *string           `yaml:"ciPendingTimeout"`
@@ -425,6 +445,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		MaxRestarts:                 DefaultMaxRestarts,
 		MaxInfraRetries:             DefaultMaxInfraRetries,
 		MaxTimeouts:                 DefaultMaxTimeouts,
+		MaxOOMRetries:               DefaultMaxOOMRetries,
 		CIGateLabel:                 fm.CIGateLabel,
 		MaxCIFixes:                  DefaultMaxCIFixes,
 		CIPendingTimeout:            DefaultCIPendingTimeout,
@@ -480,6 +501,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	}
 	if fm.MaxTimeouts != nil {
 		p.MaxTimeouts = *fm.MaxTimeouts
+	}
+	if fm.MaxOOMRetries != nil {
+		p.MaxOOMRetries = *fm.MaxOOMRetries
 	}
 	if fm.MaxCIFixes != nil {
 		p.MaxCIFixes = *fm.MaxCIFixes
@@ -557,6 +581,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxTimeouts < 0 {
 		return fmt.Errorf("maxTimeouts must be >= 0, got %d", p.MaxTimeouts)
+	}
+	if p.MaxOOMRetries < 0 {
+		return fmt.Errorf("maxOOMRetries must be >= 0, got %d", p.MaxOOMRetries)
 	}
 	if p.MaxCIFixes < 0 {
 		return fmt.Errorf("maxCIFixes must be >= 0, got %d", p.MaxCIFixes)

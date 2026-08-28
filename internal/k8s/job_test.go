@@ -1108,6 +1108,42 @@ func TestJobDispatcherClassifyContainerRanIsNotInfra(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherClassifyOOMKilled: a worker container the kernel OOM-killed
+// (exit 137, reason OOMKilled) must be surfaced as a signalled failure
+// (ok=true) with Reason "OOMKilled" so the loop routes it to its own bounded
+// OOM handler instead of the agent-restart budget (issue #1175). Contrast with
+// TestJobDispatcherClassifyContainerRanIsNotInfra: a plain non-zero exit stays
+// ok=false and falls through to agent-retry.
+func TestJobDispatcherClassifyOOMKilled(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 137, Reason: "OOMKilled",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if !ok {
+		t.Errorf("Classify ok = false, want true (OOM is a signalled failure)")
+	}
+	if sf.Reason != "OOMKilled" {
+		t.Errorf("sf.Reason = %q, want OOMKilled", sf.Reason)
+	}
+	if !sf.AgentStarted {
+		t.Errorf("sf.AgentStarted = false, want true")
+	}
+}
+
 func TestJobDispatcherClassifyMissingDevcontainerConfig(t *testing.T) {
 	pods := []Pod{{
 		Status: PodStatus{

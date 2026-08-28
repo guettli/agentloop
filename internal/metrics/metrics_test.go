@@ -67,6 +67,8 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		InfraEscalated:            25,
 		CapacityWaited:            38,
 		TimedOut:                  26,
+		OOMRetried:                39,
+		OOMEscalated:              40,
 		StackRetargeted:           28,
 		ForgeRateLimited:          29,
 		CodePRsReaped:             30,
@@ -115,6 +117,8 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		"ci_workflow_flakes_recovered": 35,
 		"no_code_pr_timed_out":         36,
 		"capacity_waited":              38,
+		"oom_retried":                  39,
+		"oom_escalated":                40,
 	}
 	if got := tickCounts(snap); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tickCounts mismatch\ngot:  %v\nwant: %v", got, want)

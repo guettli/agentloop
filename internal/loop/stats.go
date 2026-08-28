@@ -222,6 +222,19 @@ type tickStats struct {
 	// genuine agent failure in the per-tick summary (issue #298).
 	timedOut int
 
+	// oomRetried counts agent runs whose worker container was OOM-killed
+	// (exit 137, reason OOMKilled) and that the loop runner re-queued for one
+	// bounded re-dispatch with backoff instead of looping on the agent-restart
+	// budget (issue #1175).
+	oomRetried int
+
+	// oomEscalated counts agent runs whose OOM-retry budget was exhausted and
+	// that the loop runner therefore escalated to NeedSupervisor with a
+	// "raise the worker memory limit or reduce the task" note. Distinct from
+	// finishedFail so an operator can tell a memory-sizing problem from an
+	// agent-side failure in the per-tick summary (issue #1175).
+	oomEscalated int
+
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
 	// the tracker (see reconcileCodePRs).
@@ -304,6 +317,8 @@ func (s *tickStats) log(loopName string) {
 		"infra_escalated", s.infraEscalated,
 		"capacity_waited", s.capacityWaited,
 		"timed_out", s.timedOut,
+		"oom_retried", s.oomRetried,
+		"oom_escalated", s.oomEscalated,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)
@@ -355,6 +370,8 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		InfraEscalated:            s.infraEscalated,
 		CapacityWaited:            s.capacityWaited,
 		TimedOut:                  s.timedOut,
+		OOMRetried:                s.oomRetried,
+		OOMEscalated:              s.oomEscalated,
 		CodePRsReaped:             s.codePRsReaped,
 		StackRetargeted:           s.stackRetargeted,
 		ForgeRateLimited:          s.forgeRateLimited,
