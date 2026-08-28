@@ -48,7 +48,13 @@ jobs:
         id: guard
         run: |
           set -euo pipefail
-          if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # Don't pipe `git tag` into `grep -q`: under `pipefail`, `grep`
+          # closing the pipe on its first match can make `git tag` die with
+          # SIGPIPE (exit 141) once the tag list is long enough to still be
+          # writing, failing the whole step (same shape as #1206). Capture the
+          # tag list with a command substitution — which runs to completion
+          # before `grep` reads — so the producer can't be SIGPIPE'd.
+          if grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$(git tag --points-at HEAD)"; then
             echo "HEAD already has a vMAJOR.MINOR.PATCH tag; nothing to do."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
