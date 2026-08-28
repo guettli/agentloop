@@ -119,8 +119,8 @@ func (f *recordingForge) Branches() forges.BranchService {
 	}
 	panic("not implemented")
 }
-func (f *recordingForge) DeployKeys() forges.DeployKeyService     { panic("not implemented") }
-func (f *recordingForge) Secrets() forges.SecretService           { panic("not implemented") }
+func (f *recordingForge) DeployKeys() forges.DeployKeyService { panic("not implemented") }
+func (f *recordingForge) Secrets() forges.SecretService       { panic("not implemented") }
 func (f *recordingForge) Notifications() forges.NotificationService {
 	panic("not implemented")
 }
