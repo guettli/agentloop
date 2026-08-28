@@ -70,6 +70,9 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.MaxTimeouts == nil {
 		p.MaxTimeouts = base.MaxTimeouts
 	}
+	if fm.MaxOOMRetries == nil {
+		p.MaxOOMRetries = base.MaxOOMRetries
+	}
 	if fm.MaxCIFixes == nil {
 		p.MaxCIFixes = base.MaxCIFixes
 	}

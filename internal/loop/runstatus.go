@@ -46,6 +46,7 @@ const (
 	runStatusSigIssueUpdate = "issue-update"
 	runStatusSigInfra       = "infra"
 	runStatusSigTimeout     = "timeout"
+	runStatusSigOOM         = "oom"
 	runStatusSigCapacity    = "capacity"
 	runStatusSigCIFix       = "ci-fix"
 	runStatusSigPRFeedback  = "pr-feedback"

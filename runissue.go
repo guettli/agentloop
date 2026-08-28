@@ -22,6 +22,7 @@ import (
 	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/envsnap"
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/meminfo"
 	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/sessionsnap"
 )
@@ -89,6 +90,16 @@ func newRunIssueCmd() *cobra.Command {
 			if issueNumber <= 0 {
 				return fmt.Errorf("--issue is required and must be > 0")
 			}
+			// Record the container's peak RSS on the way out so an OOM — or a
+			// near-miss cAdvisor's ~60s sampling never caught — is explainable
+			// after the fact, and so worker memory limits can be sized from real
+			// peaks (issue #1175). The kernel keeps memory.peak current right up
+			// to a cgroup OOM kill, so the common case where the OOM killer takes
+			// the acpx child (not this parent process) still leaves a record
+			// here. Best-effort and swallowed: a diagnostic must never flip the
+			// run outcome. os.Exit paths (preflight) skip defers by design, but
+			// nothing has run at that point so there is no peak worth logging.
+			defer logPeakRSS()
 			// Select the RunStore backend the agent routes worker-visible file
 			// I/O through. "fs" (default) keeps today's shared-volume behaviour;
 			// "grpc" dials the leader (issue #1089). Endpoint/token come from the
@@ -330,6 +341,19 @@ func newRunIssueCmd() *cobra.Command {
 	cmd.Flags().StringVar(&headBranch, "head-branch", "", "branch to check out in the fresh clone (grpc mode only): the base branch for a new issue, the PR head branch on resume")
 	cmd.Flags().StringVar(&credHelper, "git-credential-helper", "", "git credential.helper callback the worker installs for clone/push auth (grpc mode only)")
 	return cmd
+}
+
+// logPeakRSS prints the container's peak resident memory to stderr, which the
+// dispatcher captures into worker-pod.log (and the per-run Web UI surfaces).
+// Errors are swallowed to a single note — a diagnostic must never change the
+// run's outcome (issue #1175).
+func logPeakRSS() {
+	bytes, source, err := meminfo.PeakRSSBytes()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run-issue: peak RSS unavailable: %v\n", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "run-issue: peak RSS %s (source=%s)\n", meminfo.FormatMiB(bytes), source)
 }
 
 // workerPreflight verifies the environment the worker Pod needs before it

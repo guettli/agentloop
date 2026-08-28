@@ -819,6 +819,7 @@ func planPrompt() *config.Prompt {
 		MaxRestarts:     config.DefaultMaxRestarts,
 		MaxInfraRetries: config.DefaultMaxInfraRetries,
 		MaxTimeouts:     config.DefaultMaxTimeouts,
+		MaxOOMRetries:   config.DefaultMaxOOMRetries,
 		Body:            "do the plan",
 	}
 }
@@ -1404,6 +1405,7 @@ func triagePrompt() *config.Prompt {
 		MaxRestarts:     config.DefaultMaxRestarts,
 		MaxInfraRetries: config.DefaultMaxInfraRetries,
 		MaxTimeouts:     config.DefaultMaxTimeouts,
+		MaxOOMRetries:   config.DefaultMaxOOMRetries,
 		Routes: map[string]string{
 			"close-done":      config.RouteClose,
 			"close-duplicate": config.RouteClose,
@@ -6176,6 +6178,132 @@ func TestRunInfraClassifierNoSignalFallsThrough(t *testing.T) {
 	}
 	if _, ok, _ := r.store(1).Get(infraRetriesKey); ok {
 		t.Errorf("infra-retries must not be incremented when classifier reports no infra signal")
+	}
+}
+
+// TestRunOOMKillRetriesOnceWithBackoff: a worker container OOM-killed (exit
+// 137, reason OOMKilled) is re-queued back to InputLabel behind a backoff, the
+// oom-retries counter is bumped, the agent restart counter is NOT touched, and
+// the issue is NOT escalated while the (small) OOM-retry budget has room.
+func TestRunOOMKillRetriesOnceWithBackoff(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{
+		// An OOM surfaces as an AgentStarted=true terminated container.
+		sf:    agent.StartFailure{Reason: "OOMKilled", Message: "Container worker was OOM-killed", AgentStarted: true},
+		infra: true, // Classify returns ok=true
+	}
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("OOM with budget left must not escalate, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("OOM retry must move issue back to InputLabel, labels = %v", got)
+	}
+	if v, ok, _ := r.store(1).Get(oomRetriesKey); !ok || v != "1" {
+		t.Fatalf("oom-retries counter = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok, _ := r.store(1).Get(infraNextAttemptKey); !ok || v == "" {
+		t.Fatalf("infra-next-attempt timestamp not set for OOM backoff: (%q, %v)", v, ok)
+	}
+	// The agent-restart counter must be untouched: an OOM must not deplete the
+	// agent's separate crash-retry budget (the core issue-1175 bug).
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should be unset by an OOM failure")
+	}
+	if r.stats.oomRetried != 1 {
+		t.Errorf("oomRetried = %d, want 1", r.stats.oomRetried)
+	}
+	if r.stats.oomEscalated != 0 {
+		t.Errorf("oomEscalated = %d, want 0", r.stats.oomEscalated)
+	}
+	// The start-failure sidecar must classify the run as "oom" so retro and
+	// the per-run Web UI bucket it as a memory-sizing signal, not a crash.
+	runDir, ok, err := r.store(1).LatestRunDir()
+	if err != nil || !ok {
+		t.Fatalf("LatestRunDir(1): ok=%v err=%v", ok, err)
+	}
+	sfBody, err := os.ReadFile(filepath.Join(runDir, StartFailureFile))
+	if err != nil {
+		t.Fatalf("read start-failure.json: %v", err)
+	}
+	if !strings.Contains(string(sfBody), `"kind":"oom"`) {
+		t.Errorf("start-failure.json missing kind:oom: %s", sfBody)
+	}
+}
+
+// TestRunOOMKillEscalatesAfterBudget: an OOM with the retry budget exhausted
+// (counter already at MaxOOMRetries) escalates to NeedSupervisor with a note
+// that tells the operator the inputs will OOM again at this limit — raise the
+// worker memory limit or reduce the task — rather than looping at the same size.
+func TestRunOOMKillEscalatesAfterBudget(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "OOMKilled", Message: "Container worker was OOM-killed", AgentStarted: true},
+		infra: true,
+	}
+	// Default MaxOOMRetries is 1; stage the counter at the budget so this OOM
+	// escalates.
+	stageInfraFailure(t, r, 1)
+	if err := r.store(1).Set(oomRetriesKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("budget-exhausted OOM should escalate, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatalf("no escalation comment recorded")
+	}
+	c := f.comments[1][0]
+	for _, want := range []string{"out-of-memory", "exhausted", "memory limit"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("escalation comment missing %q in %q", want, c)
+		}
+	}
+	if r.stats.oomEscalated != 1 {
+		t.Errorf("oomEscalated = %d, want 1", r.stats.oomEscalated)
+	}
+	// The agent-restart budget must not have been touched even on escalation.
+	if _, ok, _ := r.store(1).Get(restartsKey); ok {
+		t.Errorf("restarts counter should be unset by an OOM escalation")
+	}
+}
+
+// TestRunOOMKillZeroBudgetEscalates: MaxOOMRetries=0 disables the OOM retry
+// path entirely — a single OOM escalates immediately.
+func TestRunOOMKillZeroBudgetEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = &infraTestDispatcher{
+		sf:    agent.StartFailure{Reason: "OOMKilled", Message: "OOM-killed", AgentStarted: true},
+		infra: true,
+	}
+	r.Repo.Prompts[0].MaxOOMRetries = 0
+	stageInfraFailure(t, r, 1)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("MaxOOMRetries=0 should escalate, labels = %v", got)
+	}
+	if r.stats.oomEscalated != 1 {
+		t.Errorf("oomEscalated = %d, want 1", r.stats.oomEscalated)
 	}
 }
 

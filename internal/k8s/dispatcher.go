@@ -563,6 +563,14 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 		// the Job may have killed it mid-run by activeDeadlineSeconds: look
 		// at the Job condition before falling through.
 		if started, sf := classifyContainerState(pod); started {
+			// An OOM-killed worker (exit 137, reason OOMKilled) is a classified
+			// failure the loop routes to its own bounded OOM handler — the same
+			// inputs will just OOM again at the same memory limit — so surface it
+			// as ok=true instead of letting it fall through to the agent-restart
+			// budget as a generic non-zero exit (issue #1175).
+			if sf.Reason == reasonOOMKilled {
+				return sf, true, nil
+			}
 			if tf, ok, err := d.deadlineAfterStart(ctx, info.Match); err != nil {
 				return agent.StartFailure{}, false, err
 			} else if ok {
@@ -840,6 +848,11 @@ func (d *JobDispatcher) deadlineAfterStart(ctx context.Context, jobName string) 
 	}
 	return agent.StartFailure{}, false, nil
 }
+
+// reasonOOMKilled is the container Terminated.Reason the kubelet stamps on a
+// worker the kernel OOM-killed (exit 137). Classify surfaces it as a signalled
+// failure so the loop routes it to its own bounded OOM handler (issue #1175).
+const reasonOOMKilled = "OOMKilled"
 
 // classifyContainerState inspects pod.Status.InitContainerStatuses and
 // pod.Status.ContainerStatuses and reports whether the worker container ever
