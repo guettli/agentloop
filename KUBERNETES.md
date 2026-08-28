@@ -488,7 +488,13 @@ ConfigMap — is often private, in which case the kubelet returns
 Pod.
 
 Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
-or the registry's equivalent read-only role:
+or the registry's equivalent read-only role. If any repo runs in devcontainer
+mode (`devcontainer: true`), the same `ghcr-pull` token is reused as
+envbuilder's push/pull credential for the devcontainer layer cache
+(`ghcr.io/guettli/agentloop-devcontainer-cache`), so extend the PAT with
+`write:packages` on that cache repo — a fresh, pull-only token would let the
+build read the cache but fail to push new layers. See **Devcontainer layer
+cache** below.
 
 ```bash
 kubectl -n agentloop create secret docker-registry ghcr-pull \
@@ -556,6 +562,25 @@ attach points as commented-out fields; uncomment the one you want.
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
 * **PVC backups.** Back up `repo-data/` as you would any stateful volume.
+
+### Devcontainer layer cache
+
+Repos in devcontainer mode (`devcontainer: true`) build their image inside the
+worker with `coder/envbuilder`. Without a cache every run rebuilds from scratch
+(~8 min observed), so the dispatcher points envbuilder at a shared registry
+cache: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
+`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The default cache repo is
+`ghcr.io/guettli/agentloop-devcontainer-cache`; the cache key is
+content-addressed over the `.devcontainer` definition, so unchanged devcontainers
+reuse layers and differing ones never collide across source repos.
+
+* **Auth.** Push/pull reuses the `ghcr-pull` credential (above), fed to
+  envbuilder via `DOCKER_CONFIG` on the writable `/data` volume rather than a
+  read-only Secret mount (which envbuilder's temp-remount of `/` breaks on,
+  issue \#1187). The token must carry `write:packages` on the cache repo.
+* **Forcing a fresh build.** Bump/change the cache-repo ref
+  (`JobDispatcher.EnvbuilderCacheRepo`, default `DefaultEnvbuilderCacheRepo` in
+  `internal/k8s/dispatcher.go`); clearing it disables the cache cluster-wide.
 
 ### Wind-down and environment-snapshot resume
 
