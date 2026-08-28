@@ -178,6 +178,18 @@ type Config struct {
 	// config whose image is not from an allowed registry is rejected by the
 	// policy clamp. Empty disables the registry check.
 	RepoJobAllowedRegistries []string
+
+	// RepoRoutingEnabled opts this loop into the repo-routing lane (issue
+	// #1047): when an allowlisted author files an issue that reads as
+	// belonging in a *different* repository configured in this AgentLoop
+	// instance, the loop asks the author to confirm and then moves the issue
+	// there. Off by default. Even when on, the lane only ever considers the
+	// OTHER repos the operator has configured (threaded in as
+	// Runner.RepoRoutingTargets) — never an arbitrary repo the forge token
+	// happens to see — and only acts after an explicit "yes" reply. Moving an
+	// issue is GitHub-only (the transferIssue mutation); on other forges the
+	// lane comments that a manual move is needed.
+	RepoRoutingEnabled bool
 }
 
 // ChatConfig configures the AgentLoop UI's private per-issue chat thread.

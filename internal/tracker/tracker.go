@@ -370,6 +370,17 @@ type Tracker interface {
 	// identity endpoint; the caller then falls through to the normal
 	// reconcile — no silent skip.
 	AuthenticatedLogin(ctx context.Context) (string, error)
+
+	// TransferIssue moves the issue identified by number out of the bound
+	// repository into targetOwner/targetRepo on the SAME forge host, and
+	// returns the transferred issue's new URL. It is implemented via GitHub's
+	// GraphQL transferIssue mutation, which preserves the issue's number-less
+	// identity, comments and history. The forge token must have write access
+	// to both repositories. Returns ErrTransferUnsupported on non-GitHub
+	// forges (GitLab/Gitea/Forgejo expose no equivalent), so the caller can
+	// fall back to asking a human to move the issue by hand. The repo-routing
+	// lane (issue #1047) is the sole caller.
+	TransferIssue(ctx context.Context, number int, targetOwner, targetRepo string) (string, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.
