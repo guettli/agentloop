@@ -28,6 +28,23 @@
       depNameTemplate: "pre-commit",
       datasourceTemplate: "pypi",
     },
+    // golangci-lint is pinned twice: GOLANGCI_VERSION in
+    // .devcontainer/versions.env and the golangciVersion const in
+    // .dagger/main.go (the copy CI installs). No built-in manager sees either,
+    // so track both here. Both matches share one depName/datasource, so
+    // renovate updates them in a single PR — the two copies never drift apart.
+    // The release tags are v-prefixed but the pins are not, hence extractVersion.
+    {
+      customType: "regex",
+      fileMatch: ["^\\.devcontainer/versions\\.env$", "^\\.dagger/main\\.go$"],
+      matchStrings: [
+        "GOLANGCI_VERSION=(?<currentValue>\\S+)",
+        "golangciVersion = \"(?<currentValue>[^\"]+)\"",
+      ],
+      depNameTemplate: "golangci/golangci-lint",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.+)$",
+    },
   ],
 
   // Group updates whenever the same version is pinned in more than

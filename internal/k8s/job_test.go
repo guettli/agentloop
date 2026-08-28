@@ -161,7 +161,7 @@ func TestOverlayDevcontainerWorker(t *testing.T) {
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
 	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest",
+		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest", "",
 		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
@@ -224,7 +224,7 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	containers, _ := out["containers"].([]any)
@@ -248,6 +248,89 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	}
 }
 
+func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
+	// When a cache repo is configured, envbuilder must push/pull built layers so
+	// warm runs skip the full rebuild (issue #1189): CACHE_REPO + PUSH_IMAGE set,
+	// auth wired via DOCKER_CONFIG + an init container that materialises the
+	// ghcr-pull dockerconfig on the writable /data volume (not a Secret mount that
+	// envbuilder's temp-remount would break on, #1187).
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "ghcr.io/guettli/agentloop-devcontainer-cache", "",
+		agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		}, nil)
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	env := map[string]string{}
+	for _, e := range c0["env"].([]any) {
+		m := e.(map[string]any)
+		if v, ok := m["value"].(string); ok {
+			env[m["name"].(string)] = v
+		}
+	}
+	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettli/agentloop-devcontainer-cache" {
+		t.Errorf("ENVBUILDER_CACHE_REPO = %q, want the cache repo", env["ENVBUILDER_CACHE_REPO"])
+	}
+	if env["ENVBUILDER_PUSH_IMAGE"] != "true" {
+		t.Errorf("ENVBUILDER_PUSH_IMAGE = %q, want true", env["ENVBUILDER_PUSH_IMAGE"])
+	}
+	if env["DOCKER_CONFIG"] != "/data/.docker" {
+		t.Errorf("DOCKER_CONFIG = %q, want /data/.docker", env["DOCKER_CONFIG"])
+	}
+	// The credential must never be an ENVBUILDER_DOCKER_CONFIG_BASE64 secretKeyRef:
+	// envbuilder base64-decodes that, but a Secret key surfaces raw JSON, which
+	// would hard-fail the build ("decode docker config").
+	for _, e := range c0["env"].([]any) {
+		if e.(map[string]any)["name"] == "ENVBUILDER_DOCKER_CONFIG_BASE64" {
+			t.Error("ENVBUILDER_DOCKER_CONFIG_BASE64 must not be set (envbuilder base64-decodes it)")
+		}
+	}
+	// The init container feeds the ghcr-pull dockerconfig via a secretKeyRef env.
+	ics, _ := out["initContainers"].([]any)
+	var dc map[string]any
+	for _, icRaw := range ics {
+		if ic := icRaw.(map[string]any); ic["name"] == "envbuilder-docker-config" {
+			dc = ic
+		}
+	}
+	if dc == nil {
+		t.Fatalf("envbuilder-docker-config init container missing: %v", ics)
+	}
+	ref := dc["env"].([]any)[0].(map[string]any)
+	skr := ref["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
+	if skr["name"] != "ghcr-pull" || skr["key"] != ".dockerconfigjson" {
+		t.Errorf("docker-config secretKeyRef = %v, want ghcr-pull/.dockerconfigjson", skr)
+	}
+}
+
+func TestOverlayDevcontainerWorkerNoLayerCache(t *testing.T) {
+	// Empty cache repo → no cache env and no docker-config init container.
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker", "image": "img"}},
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		}, nil)
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	for _, e := range c0["env"].([]any) {
+		switch e.(map[string]any)["name"] {
+		case "ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "DOCKER_CONFIG":
+			t.Errorf("%v should be absent without a cache repo", e.(map[string]any)["name"])
+		}
+	}
+	ics, _ := out["initContainers"].([]any)
+	for _, icRaw := range ics {
+		if icRaw.(map[string]any)["name"] == "envbuilder-docker-config" {
+			t.Error("envbuilder-docker-config init container should be absent without a cache repo")
+		}
+	}
+}
+
 func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/agentloop:latest"}},
@@ -260,7 +343,7 @@ func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, agent.StartSpec{
 			Session: "s", CloneDir: "/data/agentloop/sharedinbox/issues/702", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, grpc)
 	ics, _ := out["initContainers"].([]any)
@@ -298,7 +381,7 @@ func TestEnsurePrepDataDirs(t *testing.T) {
 		PromptPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/prompt.md",
 		OutputPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/output.json",
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, spec, nil)
+	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, spec, nil)
 	ics, _ := out["initContainers"].([]any)
 	ic0, _ := ics[0].(map[string]any)
 	cmd, _ := ic0["command"].([]string)
@@ -1022,6 +1105,42 @@ func TestJobDispatcherClassifyContainerRanIsNotInfra(t *testing.T) {
 	}
 	if ok {
 		t.Errorf("Classify ok = true, want false (agent ran and exited non-zero)")
+	}
+}
+
+// TestJobDispatcherClassifyOOMKilled: a worker container the kernel OOM-killed
+// (exit 137, reason OOMKilled) must be surfaced as a signalled failure
+// (ok=true) with Reason "OOMKilled" so the loop routes it to its own bounded
+// OOM handler instead of the agent-restart budget (issue #1175). Contrast with
+// TestJobDispatcherClassifyContainerRanIsNotInfra: a plain non-zero exit stays
+// ok=false and falls through to agent-retry.
+func TestJobDispatcherClassifyOOMKilled(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 137, Reason: "OOMKilled",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if !ok {
+		t.Errorf("Classify ok = false, want true (OOM is a signalled failure)")
+	}
+	if sf.Reason != "OOMKilled" {
+		t.Errorf("sf.Reason = %q, want OOMKilled", sf.Reason)
+	}
+	if !sf.AgentStarted {
+		t.Errorf("sf.AgentStarted = false, want true")
 	}
 }
 
@@ -1758,7 +1877,7 @@ func TestOverlayWorkerCommandLeavesUnsharedHomeAlone(t *testing.T) {
 // $HOME on the PVC, so it needs the same isolation.
 func TestOverlayDevcontainerWorkerIsolatesAcpxQueueDir(t *testing.T) {
 	out := overlayDevcontainerWorker(pvcWorkerTemplate(), "/agentloop-bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	if got, want := acpxHomeMountPath(t, out), "/data/home/.acpx"; got != want {

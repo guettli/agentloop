@@ -1224,15 +1224,27 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 		// see whether the failure reproduces. No issue this tick.
 		if run.RunAttempt < 2 {
 			if err := r.Tracker.RerunFailedJobs(ctx, run.RunID); err != nil {
-				// The forge refused the rerun (e.g. rerun window
-				// expired, permission missing). Fall through and
-				// file as we would have before, so a genuine
-				// breakage still reaches a human.
-				slog.Warn("ci workflow rerun failed to trigger",
-					"component", "loop",
-					"workflow", run.WorkflowName,
-					"run_id", run.RunID,
-					"err", err.Error())
+				// The forge refused the rerun. Fall through and file
+				// as we would have before, so a genuine breakage still
+				// reaches a human. A 403 is the actions:write gap
+				// (issue #1239): log it distinctly so the recurrence
+				// reads as a permission problem, not "#830 isn't
+				// working". Every other refusal (e.g. the rerun window
+				// expired) keeps the generic warning.
+				if tracker.IsRerunForbidden(err) {
+					slog.Warn("cannot rerun failed jobs: token lacks actions:write",
+						"component", "loop",
+						"loop", r.Repo.Name,
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				} else {
+					slog.Warn("ci workflow rerun failed to trigger",
+						"component", "loop",
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				}
 			} else {
 				slog.Info("ci workflow failure: triggered re-run",
 					"component", "loop",
@@ -1547,6 +1559,7 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(restartsKey)
 	_ = r.store(lk.number).Delete(ciFixAttemptsKey)
 	_ = r.store(lk.number).Delete(issueUpdateAttemptsKey)
+	r.clearRunStatus(lk.number)
 	_ = deleteSnapshot(r.metaDir(lk.number))
 }
 
@@ -1701,6 +1714,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
+			case "oom":
+				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 				// The worker produced no usable output — record a sentinel so
@@ -1772,6 +1787,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else if kind == "timeout" {
 			return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+		} else if kind == "oom" {
+			return r.handleOOM(ctx, p, issue, sf, info, runDir)
 		}
 	}
 	// No-output signature: output.json exists but contains nothing usable
@@ -1790,6 +1807,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+			case "oom":
+				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeStartFailure(runDir, agent.StartFailure{
 					Reason:  "no-output",
@@ -2294,7 +2313,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		note = note + "\n\nReason:\n" + c
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigRestart, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2431,7 +2450,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 			priorRestarts, p.MaxRestarts)
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigIssueUpdate, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2545,6 +2564,12 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 	switch {
 	case sf.Timeout:
 		return sf, "timeout", info, nil
+	case sf.Reason == reasonOOMKilled:
+		// An OOM kill surfaces as an AgentStarted=true terminated container
+		// (exit 137), so it must be recognised before the !AgentStarted infra
+		// branch and never fall through to the agent-restart budget: the same
+		// inputs will just OOM again at the same memory limit (issue #1175).
+		return sf, "oom", info, nil
 	case !sf.AgentStarted:
 		return sf, "infra", info, nil
 	default:
@@ -2616,10 +2641,87 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 			"Retrying after %s (attempt %d/%d).",
 		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
 	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigInfra, note); err != nil {
 		return err
 	}
 	r.stats.infraRetried++
+	r.refreshAndSummarize(ctx, n)
+	return nil
+}
+
+// handleOOM routes one out-of-memory run failure (the worker container was
+// OOM-killed by the kernel — exit 137, reason OOMKilled): bump the per-issue
+// OOM counter, schedule a backoff, and either move the issue back to InputLabel
+// for one bounded re-dispatch or — when the OOM-retry budget is exhausted —
+// escalate to NeedSupervisor with a clear "raise the worker memory limit or
+// reduce the task" note. The agent-restart counter is NOT touched: an OOM is
+// not an agent crash, and the same inputs will just OOM again at the same
+// memory limit, so looping on the restart budget only burns scheduling slots
+// (issue #1175). Modelled on handleInfraFailure.
+func (r *Runner) handleOOM(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, info lock.Info, runDir string) error {
+	n := issue.Number
+	st := r.store(n)
+	count, _ := readCounter(st, oomRetriesKey)
+
+	// Release the lock unconditionally: the worker Pod is gone, so the held
+	// lock would otherwise wedge eligibility on this issue.
+	_ = lock.Release(r.lockPath(n))
+
+	// The worker logs its peak RSS to worker-pod.log on exit (issue #1175), so
+	// the escalation points a human straight at the number that explains the
+	// kill rather than leaving them to guess from cAdvisor's undersampled peaks.
+	const oomPeakHint = "The worker logged its peak RSS to worker-pod.log on this run's page."
+
+	if p.MaxOOMRetries <= 0 || count >= p.MaxOOMRetries {
+		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+		writeStartFailure(runDir, sf, "oom", r.now())
+		r.stats.oomEscalated++
+		note := fmt.Sprintf(
+			"agentloop: the worker was killed by the kernel out-of-memory killer "+
+				"(exit 137, %s). The OOM-retry budget is exhausted (%d/%d), so the "+
+				"issue is being escalated.\n\n"+
+				"The same inputs will OOM again at this memory limit — raise the "+
+				"worker memory limit or reduce the task before clearing the "+
+				"supervisor label. %s",
+			sf.Reason, count, p.MaxOOMRetries, oomPeakHint)
+		// fail() appends the per-run Web UI deep-link itself (issue #703).
+		return r.fail(ctx, issue, note)
+	}
+
+	next := count + 1
+	writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+	writeStartFailure(runDir, sf, "oom", r.now())
+	delay := infraBackoff(next)
+	resumeAt := r.now().Add(delay)
+	if err := st.Set(oomRetriesKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	// Reuse the infra next-attempt gate (start() already honours it) so the
+	// re-dispatch waits out the backoff instead of firing again next tick.
+	if err := st.Set(infraNextAttemptKey, resumeAt.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	// Re-dispatch fresh: an OOM likely grew out of the accumulated session, so
+	// clear the session/prompt bookkeeping and let the next tick start clean
+	// rather than resuming the same context that blew the limit. The agent
+	// restart counter is NOT reset — its budget belongs to agent crashes only.
+	_ = st.Delete(promptKey)
+	_ = st.Delete(sessionKey)
+
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: the worker was killed by the kernel out-of-memory killer "+
+			"(exit 137, %s). Retrying once at the same memory limit after %s "+
+			"(attempt %d/%d) in case it was a transient spike; if it OOMs again "+
+			"the issue will escalate to raise the limit or reduce the task. %s",
+		sf.Reason, delay, next, p.MaxOOMRetries, oomPeakHint)
+	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
+	if err := r.postRunStatus(n, runStatusSigOOM, note); err != nil {
+		return err
+	}
+	r.stats.oomRetried++
 	r.refreshAndSummarize(ctx, n)
 	return nil
 }
@@ -2751,7 +2853,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		p.Timeout, sf.Reason, next, p.MaxTimeouts)
 	// The timed-out run is runDir (the parameter); newRunDir is the fresh run.
 	note = r.appendRunLinks(note, filepath.Base(runDir), filepath.Base(newRunDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigTimeout, note); err != nil {
 		return err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2762,6 +2864,11 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 // a Pod the scheduler could not place (PodScheduled=False). It mirrors the
 // upstream condition reason verbatim.
 const reasonUnschedulable = "Unschedulable"
+
+// reasonOOMKilled is the StartFailure.Reason the k8s dispatcher reports for a
+// worker container the kernel OOM-killed (Terminated.Reason, exit 137). It
+// mirrors the upstream container-status reason verbatim (issue #1175).
+const reasonOOMKilled = "OOMKilled"
 
 // capacityBackoff is how long an issue waits before the loop runner tries to
 // dispatch it again after finding the cluster full. Long enough that a queued
@@ -2813,7 +2920,7 @@ func (r *Runner) handleCapacityWait(ctx context.Context, p *config.Prompt, issue
 				"not be escalated to %s. Retrying in %s.",
 			sf.Reason, sf.Message, p.InputLabel, SupervisorLabel, capacityBackoff)
 		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-		if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		if err := r.postRunStatus(n, runStatusSigCapacity, note); err != nil {
 			return err
 		}
 		if err := st.Set(capacityWaitNotedKey, r.now().UTC().Format(time.RFC3339)); err != nil {
@@ -2989,6 +3096,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(capacityWaitNotedKey)
 	_ = r.store(n).Delete(timeoutsKey)
+	_ = r.store(n).Delete(oomRetriesKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(noCodePRSinceKey)
@@ -3002,6 +3110,10 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
 	_ = r.store(n).Delete(repoCheckLinkedKey)
+	// Clear the coalesced run-status ledger (#1177) so a healthy issue's body
+	// drops the run-status block on the next wait-state sweep instead of
+	// carrying a stale "resuming (attempt N/M)" note after the run finished.
+	r.clearRunStatus(n)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
@@ -3795,7 +3907,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		"agentloop: CI failed on PR #%d; resuming acpx session to fix (attempt %d/%d).",
 		pr.Number, next, p.MaxCIFixes)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigCIFix, note); err != nil {
 		return err
 	}
 	r.stats.ciRelaunched++
@@ -4051,7 +4163,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigPRFeedback, note); err != nil {
 		return err
 	}
 	r.stats.prFeedbackRelaunched++

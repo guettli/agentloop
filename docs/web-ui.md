@@ -25,7 +25,12 @@ ordered sections (issue #1037):
    label, which agentloop excludes until a human clears it. Shown first
    because a stuck loop needs attention before routine review work.
 2. **PRs ready to merge** — issues whose coding agent finished and left an
-   open code PR for a human to merge, oldest agent activity first.
+   open code PR for a human to merge, oldest agent activity first. A PR
+   whose CI is not green — a recorded `failure` or `pending` verdict — is
+   hidden here until CI passes: the human cannot merge it yet, so it is
+   waiting on CI, not on a human (issue #1064). An escalated
+   `NeedSupervisor` issue is never affected — it stays in the section
+   above regardless of CI.
 3. **Waiting for human** — the remaining issues waiting on a human
    (questions answered, plan done, code done without an open PR, …),
    oldest agent activity first.

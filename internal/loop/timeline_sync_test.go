@@ -58,6 +58,69 @@ func TestSyncTimelineSectionUpsertsBlock(t *testing.T) {
 	}
 }
 
+// TestSyncTimelineSectionRendersRunStatusLedger covers the #1177 coalescing:
+// a populated run-status ledger surfaces as a single agentloop:runstatus block
+// in the body, re-syncing is byte-identical (no #665 churn), and clearing the
+// ledger strips the block on the next sync so a healthy issue shows nothing.
+func TestSyncTimelineSectionRendersRunStatusLedger(t *testing.T) {
+	f := newFake()
+	f.add(31, "guettli", "open", "loop/code-in-process")
+	f.issues[31].Body = "Fix the bug.\n"
+
+	r := newRunner(t, f, stub(t, "true"))
+	r.Now = func() time.Time { return time.Date(2026, 6, 26, 12, 30, 0, 0, time.UTC) }
+
+	// Simulate two consecutive infra failures on the same issue: they coalesce
+	// onto one ledger entry rather than piling up as two comments.
+	if err := r.postRunStatus(31, runStatusSigInfra, "worker Pod OOMKilled, retrying (attempt 1/5)."); err != nil {
+		t.Fatalf("postRunStatus: %v", err)
+	}
+	if err := r.postRunStatus(31, runStatusSigInfra, "worker Pod OOMKilled, retrying (attempt 2/5)."); err != nil {
+		t.Fatalf("postRunStatus: %v", err)
+	}
+
+	if err := r.syncTimelineSection(context.Background(), f.issues[31]); err != nil {
+		t.Fatalf("syncTimelineSection: %v", err)
+	}
+	body := f.issues[31].Body
+	if !strings.Contains(body, "<!-- agentloop:runstatus -->") {
+		t.Fatalf("run-status marker missing from body:\n%s", body)
+	}
+	if strings.Count(body, "<!-- agentloop:runstatus -->") != 1 {
+		t.Errorf("expected exactly one run-status block, got:\n%s", body)
+	}
+	if !strings.Contains(body, "attempt 2/5") {
+		t.Errorf("run-status block should carry the latest note, got:\n%s", body)
+	}
+	if !strings.Contains(body, "occurred ×2") {
+		t.Errorf("two same-kind failures should show an occurrence count, got:\n%s", body)
+	}
+	if !strings.Contains(body, "Fix the bug.") {
+		t.Errorf("original body should survive, got:\n%s", body)
+	}
+
+	// Re-syncing with an unchanged ledger must not rewrite the body (#665).
+	before := f.issues[31].Body
+	if err := r.syncTimelineSection(context.Background(), f.issues[31]); err != nil {
+		t.Fatalf("syncTimelineSection (second): %v", err)
+	}
+	if f.issues[31].Body != before {
+		t.Errorf("steady-state re-sync churned the body:\nbefore:\n%s\nafter:\n%s", before, f.issues[31].Body)
+	}
+
+	// Clearing the ledger (a terminal transition) strips the block next sync.
+	r.clearRunStatus(31)
+	if err := r.syncTimelineSection(context.Background(), f.issues[31]); err != nil {
+		t.Fatalf("syncTimelineSection (after clear): %v", err)
+	}
+	if strings.Contains(f.issues[31].Body, "agentloop:runstatus") {
+		t.Errorf("cleared ledger should strip the run-status block, got:\n%s", f.issues[31].Body)
+	}
+	if !strings.Contains(f.issues[31].Body, "Fix the bug.") {
+		t.Errorf("original body should survive stripping, got:\n%s", f.issues[31].Body)
+	}
+}
+
 // TestSyncTimelineSectionRefreshesStaleWaitStateBlock: an open issue that
 // previously had a wait-state note but now reports no events (e.g. the loop
 // was reset) keeps the block — per the #591 contract an open issue always

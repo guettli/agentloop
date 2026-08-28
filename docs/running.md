@@ -23,9 +23,14 @@ live.
 AgentLoop authenticates to the forge the same way [`forge`][forge] does:
 a domain-specific env var (`GITHUB_TOKEN`, `GITLAB_TOKEN`, …), a
 `FORGE_TOKEN` fallback, or `~/.config/forge/config`. Coding prompts
-additionally need push scope. The agent signs in with its own
-credentials, stored under `$HOME` on shared storage so they survive
-restarts.
+additionally need push scope. On GitHub the loop token also needs the
+`actions: write` permission on every managed repo for the CI-flake
+auto-rerun (a `POST .../rerun-failed-jobs`, issue #830) to work; without
+it that call returns 403 and the flake escalates to a human instead of
+being re-run silently. AgentLoop logs the 403 distinctly (`cannot rerun
+failed jobs: token lacks actions:write`) so the gap is self-explanatory.
+The agent signs in with its own credentials, stored under `$HOME` on
+shared storage so they survive restarts.
 
 Git clone/fetch/push authenticates through the same token by default (a
 per-clone `credential.helper` that calls back into `agentloop

@@ -87,3 +87,56 @@ func TestIsMergeRuleViolation(t *testing.T) {
 		})
 	}
 }
+
+// TestIsRefAlreadyGone covers the #1236 idempotent-delete classifier: GitHub's
+// git-refs API answers a delete of an already-removed ref with 422 "Reference
+// does not exist", which DeleteBranch folds into forges.ErrNotFound. The match
+// is strict — both the 422 status and the message are required so unrelated
+// 422s (validation failures, protected-ref refusals) are not swallowed.
+func TestIsRefAlreadyGone(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{
+			"github 422 reference does not exist",
+			&gogithub.ErrorResponse{
+				Response: &http.Response{StatusCode: http.StatusUnprocessableEntity},
+				Message:  "Reference does not exist",
+			},
+			true,
+		},
+		{
+			"github 422 unrelated validation",
+			&gogithub.ErrorResponse{
+				Response: &http.Response{StatusCode: http.StatusUnprocessableEntity},
+				Message:  "Validation Failed",
+			},
+			false,
+		},
+		{
+			"forge http 422 reference does not exist",
+			&forges.HTTPError{StatusCode: http.StatusUnprocessableEntity, Body: `{"message":"Reference does not exist"}`},
+			true,
+		},
+		{
+			"forge http 422 unrelated body",
+			&forges.HTTPError{StatusCode: http.StatusUnprocessableEntity, Body: `{"message":"Protected branch"}`},
+			false,
+		},
+		{"github 404", &gogithub.ErrorResponse{Response: &http.Response{StatusCode: http.StatusNotFound}}, false},
+		{"forge http 500", &forges.HTTPError{StatusCode: http.StatusInternalServerError}, false},
+		{"plain text 422 reference", errors.New("DELETE .../git/refs: 422 Reference does not exist"), true},
+		{"plain text 422 unrelated", errors.New("DELETE .../git/refs: 422 Validation Failed"), false},
+		{"unrelated", errors.New("network unreachable"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isRefAlreadyGone(c.err); got != c.want {
+				t.Errorf("isRefAlreadyGone(%v) = %v, want %v", c.err, got, c.want)
+			}
+		})
+	}
+}

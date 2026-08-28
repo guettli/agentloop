@@ -39,20 +39,42 @@ timeout 30 ssh-keyscan -H "$DAGGER_ENGINE_HOST" >> ~/.ssh/known_hosts 2>/dev/nul
 
 # Forward local TCP 8080 straight to the engine's Unix socket on the remote
 # host; no socat bridge needed on the server side.
+#
+# Establishing the tunnel and confirming the engine accepts connections can fail
+# on a transient WireGuard/SSH blip (a dead tunnel otherwise surfaces later as an
+# opaque `dagger check` hang). A single such flake should not fail the whole CI
+# job, so retry with linear backoff, mirroring goModDownloadWithRetry in
+# .dagger/main.go. ExitOnForwardFailure makes ssh return non-zero instead of
+# lingering if it cannot bind the forward, and any half-open tunnel from a failed
+# attempt is killed before the next one so it can re-bind localhost:8080.
+establish_tunnel() {
+    timeout 30 ssh -i ~/.ssh/dagger_key -o StrictHostKeyChecking=no \
+        -o ExitOnForwardFailure=yes \
+        -f -N -L 8080:/run/dagger/engine.sock "dagger@$DAGGER_ENGINE_HOST"
+}
+
+tunnel_ready() {
+    timeout 10 bash -c 'until (exec 3<>/dev/tcp/localhost/8080) 2>/dev/null; do sleep 1; done'
+}
+
 echo "Establishing SSH tunnel to the Dagger engine..."
-timeout 30 ssh -i ~/.ssh/dagger_key -o StrictHostKeyChecking=no \
-    -f -N -L 8080:/run/dagger/engine.sock "dagger@$DAGGER_ENGINE_HOST"
+for attempt in 1 2 3 4 5; do
+    if establish_tunnel && tunnel_ready; then
+        echo "Dagger tunnel up on attempt $attempt."
+        break
+    fi
+    if [ "$attempt" -eq 5 ]; then
+        echo "::error::SSH tunnel to the Dagger engine is not accepting connections on localhost:8080."
+        echo "::error::Check dagger-engine on the remote host (gitops: ansible/tc/systemd/system/dagger-engine.service)."
+        exit 1
+    fi
+    echo "::warning::tunnel attempt $attempt failed; retrying in $((attempt * 5))s"
+    # Drop any half-open tunnel from this attempt so the next one can re-bind 8080.
+    pkill -f '8080:/run/dagger/engine.sock' 2>/dev/null || true
+    sleep $((attempt * 5))
+done
 
 echo "_EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080" >> "$GITHUB_ENV"
-
-# Fail here, with a readable message, rather than letting a dead tunnel surface
-# later as an opaque `dagger check` hang.
-if ! timeout 10 bash -c 'until (exec 3<>/dev/tcp/localhost/8080) 2>/dev/null; do sleep 1; done'; then
-    echo "::error::SSH tunnel to the Dagger engine is not accepting connections on localhost:8080."
-    echo "::error::Check dagger-engine on the remote host (gitops: ansible/tc/systemd/system/dagger-engine.service)."
-    exit 1
-fi
-
 echo "Dagger tunnel up: _EXPERIMENTAL_DAGGER_RUNNER_HOST=tcp://localhost:8080"
 
 # The CLI and engine must be the exact same version -- a mismatch makes the

@@ -22,6 +22,7 @@ import (
 	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/envsnap"
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/guettli/agentloop/internal/meminfo"
 	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/sessionsnap"
 )
@@ -89,6 +90,16 @@ func newRunIssueCmd() *cobra.Command {
 			if issueNumber <= 0 {
 				return fmt.Errorf("--issue is required and must be > 0")
 			}
+			// Record the container's peak RSS on the way out so an OOM — or a
+			// near-miss cAdvisor's ~60s sampling never caught — is explainable
+			// after the fact, and so worker memory limits can be sized from real
+			// peaks (issue #1175). The kernel keeps memory.peak current right up
+			// to a cgroup OOM kill, so the common case where the OOM killer takes
+			// the acpx child (not this parent process) still leaves a record
+			// here. Best-effort and swallowed: a diagnostic must never flip the
+			// run outcome. os.Exit paths (preflight) skip defers by design, but
+			// nothing has run at that point so there is no peak worth logging.
+			defer logPeakRSS()
 			// Select the RunStore backend the agent routes worker-visible file
 			// I/O through. "fs" (default) keeps today's shared-volume behaviour;
 			// "grpc" dials the leader (issue #1089). Endpoint/token come from the
@@ -332,6 +343,19 @@ func newRunIssueCmd() *cobra.Command {
 	return cmd
 }
 
+// logPeakRSS prints the container's peak resident memory to stderr, which the
+// dispatcher captures into worker-pod.log (and the per-run Web UI surfaces).
+// Errors are swallowed to a single note — a diagnostic must never change the
+// run's outcome (issue #1175).
+func logPeakRSS() {
+	bytes, source, err := meminfo.PeakRSSBytes()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run-issue: peak RSS unavailable: %v\n", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "run-issue: peak RSS %s (source=%s)\n", meminfo.FormatMiB(bytes), source)
+}
+
 // workerPreflight verifies the environment the worker Pod needs before it
 // starts the agent. See issue #603: a broken credential helper on the shared
 // PVC used to abort the worker during git setup, before acpx ever ran, which
@@ -366,7 +390,7 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 	if err := exec.CommandContext(ctx, "git", "--version").Run(); err != nil {
 		return fmt.Errorf("worker preflight: git --version failed: %w", err)
 	}
-	// The agent routinely shells out to grep, rg, fd, gh, pre-commit and the
+	// The agent routinely shells out to grep, rg, fd, gh, prek/pre-commit and the
 	// other basic tools baked into the worker image. A missing one produces a
 	// silent "the agent tried something and it errored" failure that is hard
 	// to diagnose from the loop logs — so we assert them up front and name
@@ -416,24 +440,38 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 // missingBasicTools returns the subset of tools that are not resolvable as
 // executable regular files on PATH. Order preserved so the error message
 // reports names in the operator-supplied order.
+//
+// A tool entry may name "|"-joined alternatives (e.g. "prek|pre-commit"): it
+// counts as present when any one alternative resolves, and is reported missing
+// under its pipe-joined name only when none do. This mirrors the doctor's
+// bin.tools check (see doctor.checkToolBins) so the two enforce one contract.
 func missingBasicTools(tools []string) []string {
 	var missing []string
-	for _, name := range tools {
+	for _, entry := range tools {
+		if !anyToolResolves(entry) {
+			missing = append(missing, entry)
+		}
+	}
+	return missing
+}
+
+// anyToolResolves reports whether any "|"-joined alternative in entry resolves
+// as an executable regular file on PATH.
+func anyToolResolves(entry string) bool {
+	for _, name := range strings.Split(entry, "|") {
 		path, err := exec.LookPath(name)
 		if err != nil {
-			missing = append(missing, name)
 			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			missing = append(missing, name)
 			continue
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			missing = append(missing, name)
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true
 		}
 	}
-	return missing
+	return false
 }
 
 // readCredentialHelper returns the value git-config reports for
