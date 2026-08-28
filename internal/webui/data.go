@@ -1848,7 +1848,11 @@ type WaitingForYouView struct {
 	// routine review work.
 	NeedSupervisor []WaitingRow
 	// PRsReady holds issues whose agent finished (WaitStateHuman) and left an
-	// open code PR for a human to merge. Oldest-activity first.
+	// open code PR for a human to merge. Oldest-activity first. Rows whose code
+	// PR is not CI-green — a recorded "failure" or "pending" verdict — are
+	// excluded: the human cannot merge them yet, so they are waiting on CI, not
+	// on a human (issue #1064). NeedSupervisor issues are never in this bucket,
+	// so the "except NeedSupervisor" carve-out is satisfied automatically.
 	PRsReady []WaitingRow
 	// WaitingHuman holds the remaining WaitStateHuman issues (plan-questions,
 	// plan-done, code-done without an open code PR, …). Newest-activity first,
@@ -1874,6 +1878,9 @@ type WaitingForYouView struct {
 // the closest stable "has waited longest" signal); WaitingHuman orders newest
 // first instead (issue #1124), matching the repo-wide "Newest at top"
 // convention. In both directions rows with no recorded run sink to the bottom.
+// A merge-ready PRsReady row whose code PR is not CI-green is excluded — it is
+// waiting on CI, not on a human (issue #1064); NeedSupervisor issues are never
+// in that bucket, so the escalation carve-out holds automatically.
 // A loop whose issues cannot be read is skipped silently so one broken loop
 // does not blank the whole view.
 func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
@@ -1919,6 +1926,9 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 			case wait == WaitStateSupervisor:
 				view.NeedSupervisor = append(view.NeedSupervisor, row)
 			case wait == WaitStateHuman && iv.CodePRNumber > 0 && iv.CodePRState == "open":
+				if !codePRCIGreen(iv) {
+					continue // waiting on CI, not on a human (issue #1064)
+				}
 				view.PRsReady = append(view.PRsReady, row)
 			case wait == WaitStateHuman:
 				view.WaitingHuman = append(view.WaitingHuman, row)
@@ -1933,6 +1943,21 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	sortWaitingOldestFirst(view.PRsReady)
 	sortWaitingNewestFirst(view.WaitingHuman)
 	return view, nil
+}
+
+// codePRCIGreen reports whether an issue's open code PR is safe to surface in
+// the "Waiting for you" PRsReady section (issue #1064). A recorded "failure" or
+// "pending" verdict means the human cannot merge yet — the issue is waiting on
+// CI, not on a human — so it is excluded. "success" and an empty (unrecorded)
+// status are treated as green: prompts without a CI gate never record a verdict,
+// so an empty status must not hide an otherwise merge-ready PR.
+func codePRCIGreen(iv IssueView) bool {
+	switch iv.CodePRCIStatus {
+	case "failure", "pending":
+		return false
+	default:
+		return true
+	}
 }
 
 // sortWaitingOldestFirst orders a "Waiting for you" section oldest agent
