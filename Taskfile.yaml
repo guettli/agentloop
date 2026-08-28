@@ -108,6 +108,11 @@ tasks:
     cmds:
       - go test ./...
 
+  test:race:
+    desc: Run tests with the race detector (mirrors the Dagger TestRace check)
+    cmds:
+      - go test -race ./...
+
   coverage:
     desc: Report per-package Go test coverage (writes coverage.out; totals at the end)
     cmds:

@@ -260,6 +260,21 @@ func (m *Agentloop) Test(ctx context.Context, source *dagger.Directory) (string,
 		Stdout(ctx)
 }
 
+// TestRace runs `go test -race ./...`. Nothing else in the pipeline exercises
+// the race detector, yet the codebase leans heavily on goroutines / errgroup /
+// mutexes / channels (runstore, workers, ci-gate), which is exactly the class
+// of concurrency bug -race catches. It runs as its own Check step so it
+// parallelises with the plain Test rather than serialising after it, and reuses
+// withSPA for the same reason Test does (the embed test needs a real bundle).
+//
+// The golang:*-bookworm base ships gcc with CGO on by default, so -race links
+// cleanly without a Dockerfile change.
+func (m *Agentloop) TestRace(ctx context.Context, source *dagger.Directory) (string, error) {
+	return m.withSPA(source).
+		WithExec([]string{"go", "test", "-race", "./..."}).
+		Stdout(ctx)
+}
+
 // EchoDummySecret runs a noisy `bash -x` block that prints the hardcoded
 // integration-test dummy secret. The daemon's OTLP receiver always rewrites
 // "super-secret-dummy-value-12345" to [REDACTED] before persisting spans /
@@ -345,17 +360,26 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 		{"codegen-drift", m.CodegenDrift},
 		{"build", m.Build},
 		{"test", m.Test},
+		{"test-race", m.TestRace},
 		{"echo-dummy-secret", m.EchoDummySecret},
 		{"doctor", m.Doctor},
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
+	// A plain errgroup (not errgroup.WithContext) on purpose: WithContext
+	// cancels the shared context the instant the first step fails, which aborts
+	// every sibling still running and leaves them with empty output. A run that
+	// had both a fmt error and a test failure would then report only one, and a
+	// re-run burns another self-hosted runner slot to surface the second. Here
+	// each step gets the original ctx and runs to completion, so joinResults
+	// reports every failure in one pass; g.Wait() still returns non-nil so the
+	// overall check stays red.
+	var g errgroup.Group
 	results := make([]checkResult, len(steps))
 	for i, step := range steps {
 		i, step := i, step
 		g.Go(func() error {
-			out, err := step.run(gctx, source)
-			results[i] = checkResult{name: step.name, out: out}
+			out, err := step.run(ctx, source)
+			results[i] = checkResult{name: step.name, out: out, err: err}
 			return err
 		})
 	}
@@ -366,6 +390,7 @@ func (m *Agentloop) Check(ctx context.Context, source *dagger.Directory) (string
 type checkResult struct {
 	name string
 	out  string
+	err  error
 }
 
 func joinResults(rs []checkResult) string {
@@ -379,6 +404,13 @@ func joinResults(rs []checkResult) string {
 		b.WriteString(" ===\n")
 		b.WriteString(r.out)
 		if !strings.HasSuffix(r.out, "\n") {
+			b.WriteString("\n")
+		}
+		// On failure the step's stdout is usually empty (the exec never
+		// produced any) and the detail lives in the error, so surface it under
+		// the same header rather than dropping it.
+		if r.err != nil {
+			b.WriteString(r.err.Error())
 			b.WriteString("\n")
 		}
 	}
