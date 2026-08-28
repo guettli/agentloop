@@ -903,6 +903,60 @@ history is an append-only JSON file at `<repo-data>/install-history.json`,
 so install history survives the Pod being replaced. Both are behind the same
 session/bearer auth as the rest of the UI (issue #864).
 
+## Rolling the daemon without losing in-flight runs
+
+keel (above) rolls the leader `Deployment` on every merge to `main` — and the
+leader also **hosts the RunStore gRPC server** that PV-free worker Pods dial for
+every save (prompt, config, output, session snapshot, credential; see "Worker
+Jobs"). Because the `agentloop-runstore` `Service` (`:8090`) selects
+`app=agentloop`, its only endpoint is the leader Pod itself, so a naive rollout
+tears the RunStore out from under any worker that is mid-run. On the single-Pod
+`daemon` setup this cannot be fixed at the Service level: the `ReadWriteOnce`
+`local-path` PVC forces `strategy: Recreate` and rules out giving the RunStore
+its own `Deployment` (an RWO volume is mountable by only one node), so the
+RunStore cannot outlive the daemon process. Three layers keep an in-flight run
+intact across a rollout anyway (issue #1228, root cause A):
+
+1. **Drain (leader side).** On `SIGTERM` the daemon stops ticking but keeps the
+   RunStore serving while in-flight worker Jobs finish, then exits — so a rollout
+   that lands on an active run lets it complete against the current RunStore
+   instead of dropping it. Bounded by `RUNSTORE_DRAIN_TIMEOUT` (a Go duration;
+   **unset or `<=0` disables draining**). Idle rollouts drain on the first poll
+   (no delay); the cost — up to the timeout of extra rollout latency, plus Web UI
+   downtime since the UI server has already stopped — is paid only when a run is
+   actually in flight.
+   - **`terminationGracePeriodSeconds` must exceed `RUNSTORE_DRAIN_TIMEOUT`**, or
+     the kubelet SIGKILLs the Pod mid-drain (which degrades to layer 2). The
+     shipped manifest uses `RUNSTORE_DRAIN_TIMEOUT: 60s` with
+     `terminationGracePeriodSeconds: 90`.
+   - With `Recreate`, the new Pod cannot start until the draining old Pod
+     releases the PVC, so the drain window is also how long the new leader waits
+     — deliberately, so runs finish before the cutover.
+2. **Reconnect (worker side).** A run that outlasts the drain window does **not**
+   fail. The worker's RunStore client waits for the channel to recover
+   (`WaitForReady` + a fast 500 ms→5 s reconnect backoff, so it re-resolves the
+   Service DNS and picks up a new ClusterIP), and its long-lived `output` /
+   `stderr` streams buffer-and-replay across the restart (the server truncates on
+   reopen, so the replay reproduces the exact bytes). A unary save carries a 60 s
+   timeout so a *permanently*-down RunStore still fails fast at worker startup
+   rather than hanging to the Job's `activeDeadlineSeconds` (issue #1237).
+3. **Observe.** Both layers log via `slog` (exported over OTLP), so a
+   rollout-during-run is auditable and countable (issue #1256):
+   - Leader, per rollout: `runstore drain: waiting for in-flight workers` /
+     `runstore drain: no in-flight workers; shutting down`.
+   - Worker, only when layer 2 fires: `runstore stream reconnected; replayed
+     buffered output` (tagged `stream=output|stderr`, `loop`, `issue`) and
+     `runstore call parked while the channel recovered`. In steady state these
+     are silent, so any occurrence is a real rollout-during-run.
+
+**Tuning.** Raise `RUNSTORE_DRAIN_TIMEOUT` toward a typical run length to let
+more runs finish cleanly (at the cost of slower rollouts and longer UI gaps), or
+lower it to prioritise deploy speed and lean on layer 2. Set it to `0` (or unset
+it) to disable the drain and rely on the worker reconnect alone. This is
+independent of worker wind-down (see "Wind-down and environment-snapshot
+resume"), which protects a worker that is itself terminated; the drain protects a
+worker whose *RunStore* is restarted under it.
+
 ## Agent authentication
 
 agentloop and the agent CLI authenticate independently and store their
