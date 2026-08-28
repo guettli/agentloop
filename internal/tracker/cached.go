@@ -612,6 +612,14 @@ func (c *CachedClient) AuthenticatedLogin(ctx context.Context) (string, error) {
 	return c.under.AuthenticatedLogin(ctx)
 }
 
+// TransferIssue is a forge write with no mirror-cacheable read result, so it
+// passes straight through to the live client. The transferred issue leaves
+// this repo entirely; the source mirror row is reconciled away on a later tick
+// when the issue no longer lists.
+func (c *CachedClient) TransferIssue(ctx context.Context, number int, target TransferTarget) (string, error) {
+	return c.under.TransferIssue(ctx, number, target)
+}
+
 // BatchPRStatus forwards to the underlying client and, on success, folds
 // every returned PRStatus into the mirror: the PR row is upserted (so an
 // incidental GetPR later in the same tick is served from the freshly

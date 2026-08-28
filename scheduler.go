@@ -428,16 +428,20 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 			continue
 		}
 		loopOpened := openedHints[src.name]
+		// The other configured repos are this loop's wrong-repo routing targets
+		// (issue #1047): the candidate set comes solely from the config DB, so
+		// agentloop never proposes a repo it does not manage.
+		siblings := siblingRefs(sources, src.name)
 		wg.Add(1)
-		go func(src repoSource, loopHint, loopOpened *loopHints) {
+		go func(src repoSource, loopHint, loopOpened *loopHints, siblings []loop.RepoRef) {
 			defer wg.Done()
-			if err := runLoopFromSource(ctx, src, opts.DataDir, workerHelperCmd(opts.WorkerBinary), factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened); err != nil {
+			if err := runLoopFromSource(ctx, src, opts.DataDir, workerHelperCmd(opts.WorkerBinary), factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened, siblings); err != nil {
 				slog.ErrorContext(ctx, "loop tick failed", "component", "loop", "loop", src.name, "err", err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
 				mu.Unlock()
 			}
-		}(src, loopHint, loopOpened)
+		}(src, loopHint, loopOpened, siblings)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -494,11 +498,38 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 	globalHelperDone[host] = true
 }
 
+// siblingRefs builds the wrong-repo routing candidate set for the loop named
+// exclude: every OTHER configured repo, parsed into a loop.RepoRef (issue
+// #1047). A repo whose URL does not parse is skipped rather than aborting the
+// tick. The candidates come solely from the config DB, which is what enforces
+// "only configured repos, never other repos the token can see".
+func siblingRefs(sources []repoSource, exclude string) []loop.RepoRef {
+	var out []loop.RepoRef
+	for _, s := range sources {
+		if s.name == exclude || s.repo == nil || s.repo.Config == nil {
+			continue
+		}
+		url := s.repo.Config.RepoURL
+		domain, owner, repo, err := forges.ParseRepoURL(url)
+		if err != nil {
+			continue
+		}
+		out = append(out, loop.RepoRef{
+			Name:    s.name,
+			RepoURL: url,
+			Domain:  domain,
+			Owner:   owner,
+			Repo:    repo,
+		})
+	}
+	return out
+}
+
 // runLoopFromSource delegates to runLoopForRepo now that every source comes
 // from the v2 config DB (src.repo is always populated). Kept as a thin shim
 // so tickOnce reads the same before/after the file loader was removed.
-func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	return runLoopForRepo(ctx, src.repo, dataDir, workerHelper, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened)
+func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints, siblings []loop.RepoRef) error {
+	return runLoopForRepo(ctx, src.repo, dataDir, workerHelper, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened, siblings)
 }
 
 // runLoopForRepo is the tick body once a *config.Repo is already in hand.
@@ -506,7 +537,7 @@ func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelpe
 // config.yaml (issue #687), so the tick parses it in-memory instead of
 // re-reading from disk. See k8s/dispatcher.Start for the "acpx-config on
 // the shared volume" pattern the worker Pod reads back.
-func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints, siblings []loop.RepoRef) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
@@ -594,6 +625,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		Tracker:         tr,
 		Notifier:        notifier,
 		IssuesDir:       filepath.Join(dataDir, repo.Name, "issues"),
+		SiblingRepos:    siblings,
 		HelperCmd:       helperCmd(),
 		WorkerHelperCmd: workerHelper,
 		Dispatcher:      dispatcher,

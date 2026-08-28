@@ -108,6 +108,15 @@ type Runner struct {
 	// IssuesDir is loops/REPO-NAME/issues.
 	IssuesDir string
 
+	// SiblingRepos are the OTHER repositories this same AgentLoop instance
+	// manages (every configured repo except this one). It is the candidate set
+	// for the wrong-repo routing lane (issue #1047): agentloop only ever
+	// proposes moving an issue to a repo it manages, never to some other repo
+	// its token happens to see. Empty (the common single-repo case) disables
+	// routing regardless of Config.RepoRouting. Populated per tick from the
+	// config DB by the scheduler.
+	SiblingRepos []RepoRef
+
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 
@@ -663,6 +672,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// and is disabled when Config.BotUsername is empty (issue #597).
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
+	}
+	// Repo-routing lane: detect an issue filed in the wrong repo, ask the
+	// author to confirm, and transfer it to the matching repo — but only among
+	// the repos this same AgentLoop instance manages. Disabled unless
+	// Config.RepoRouting is set and sibling repos are configured (issue #1047).
+	if err := r.scanRepoRouting(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo routing: %w", err))
 	}
 	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
 	// from every prompt lane and the @-mention lane skips it too, so a plain

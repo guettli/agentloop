@@ -269,6 +269,19 @@ type fakeTracker struct {
 
 	// getCIStatusCalls counts GetCIStatus invocations for the same reason.
 	getCIStatusCalls int
+
+	// transfers records every TransferIssue call, in order, so the repo-routing
+	// tests can assert the issue was moved to the right target (issue #1047).
+	transfers []transferCall
+	// transferErr, when non-nil, is the error TransferIssue returns; tests use
+	// tracker.ErrTransferUnsupported to exercise the manual-move fallback.
+	transferErr error
+}
+
+// transferCall records one TransferIssue invocation.
+type transferCall struct {
+	number int
+	target tracker.TransferTarget
 }
 
 // fakePR records the slice of a PR the loop's plan flow cares about: just
@@ -757,6 +770,16 @@ func (f *fakeTracker) BranchHeadSHA(_ context.Context, branch string) (string, e
 }
 
 func (f *fakeTracker) AuthenticatedLogin(_ context.Context) (string, error) { return "", nil }
+
+func (f *fakeTracker) TransferIssue(_ context.Context, number int, target tracker.TransferTarget) (string, error) {
+	if f.transferErr != nil {
+		return "", f.transferErr
+	}
+	f.transfers = append(f.transfers, transferCall{number: number, target: target})
+	// Model the forge: the transferred issue leaves this repo.
+	delete(f.issues, number)
+	return "https://" + target.Domain + "/" + target.Owner + "/" + target.Repo + "/issues/999", nil
+}
 
 func (f *fakeTracker) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
 	n := f.nextIssueNumber

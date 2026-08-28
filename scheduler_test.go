@@ -170,7 +170,7 @@ func TestRunLoopFromSourceSkipsOnRateLimit(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	src := repoSource{name: repo.Name, repo: repo}
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, rl, nil, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, rl, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("runLoopFromSource returned err = %v, want nil on rate-limit skip", err)
 	}
 	if factoryCalls != 0 {
@@ -228,7 +228,7 @@ func TestRunLoopFromSourceSkipsEmptyAcpxConfig(t *testing.T) {
 	defer log.SetOutput(prev)
 
 	src := repoSource{name: repo.Name, repo: repo}
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, nil, nil, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("runLoopFromSource returned err = %v, want nil on missing acpx-config", err)
 	}
 	if factoryCalls != 0 {
@@ -241,7 +241,7 @@ func TestRunLoopFromSourceSkipsEmptyAcpxConfig(t *testing.T) {
 	// A second tick for the same unchanged repo must not re-log the identical
 	// error — that is the whole point of the per-process dedup.
 	buf.Reset()
-	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, nil, nil, nil, nil, nil); err != nil {
+	if err := runLoopFromSource(context.Background(), src, t.TempDir(), "", factory, nil, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("second runLoopFromSource returned err = %v, want nil", err)
 	}
 	if strings.Contains(buf.String(), "acpx-config") {
@@ -385,5 +385,43 @@ func TestApplyHintsCopiesPrioritySets(t *testing.T) {
 	if !r.PriorityIssues[1] || !r.PriorityPRs[2] || !r.OpenedIssues[3] {
 		t.Errorf("hint sets not copied: issues=%v prs=%v opened=%v",
 			r.PriorityIssues, r.PriorityPRs, r.OpenedIssues)
+	}
+}
+
+// TestSiblingRefs verifies the wrong-repo routing candidate set is built from
+// the configured repos only: the current repo is excluded, every OTHER
+// configured repo is included with its parsed owner/repo, and a repo whose URL
+// does not parse is skipped rather than aborting the tick (issue #1047).
+func TestSiblingRefs(t *testing.T) {
+	mk := func(name, url string) repoSource {
+		return repoSource{name: name, repo: &config.Repo{Name: name, Config: &config.Config{RepoURL: url}}}
+	}
+	sources := []repoSource{
+		mk("source", "https://github.com/o/source"),
+		mk("target", "https://github.com/o/target"),
+		mk("docs", "https://github.com/other/docs"),
+		mk("broken", "::not a url::"),
+	}
+	got := siblingRefs(sources, "source")
+
+	byName := map[string]loop.RepoRef{}
+	for _, s := range got {
+		byName[s.Name] = s
+	}
+	if _, ok := byName["source"]; ok {
+		t.Error("the current repo must be excluded from its own candidate set")
+	}
+	if _, ok := byName["broken"]; ok {
+		t.Error("a repo with an unparseable URL must be skipped")
+	}
+	tgt, ok := byName["target"]
+	if !ok {
+		t.Fatalf("target sibling missing; got %v", got)
+	}
+	if tgt.Owner != "o" || tgt.Repo != "target" || tgt.Domain != "github.com" {
+		t.Errorf("target ref = %+v, want github.com o/target", tgt)
+	}
+	if _, ok := byName["docs"]; !ok {
+		t.Error("a different-owner sibling is still a candidate (owner is checked at move time)")
 	}
 }

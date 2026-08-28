@@ -370,6 +370,15 @@ type Tracker interface {
 	// identity endpoint; the caller then falls through to the normal
 	// reconcile — no silent skip.
 	AuthenticatedLogin(ctx context.Context) (string, error)
+
+	// TransferIssue moves issue number from the bound repository to target
+	// and returns the transferred issue's new HTML URL. It backs the
+	// wrong-repo routing lane (issue #1047), which only ever targets another
+	// repo this same AgentLoop instance manages. GitHub implements it via the
+	// GraphQL transferIssue mutation (same-owner only, enforced by the
+	// caller); forges without a native transfer return ErrTransferUnsupported
+	// so the lane can fall back to asking for a manual move.
+	TransferIssue(ctx context.Context, number int, target TransferTarget) (string, error)
 }
 
 // CreatePROpts is the slice of forge.CreatePROpts the plan flow needs.

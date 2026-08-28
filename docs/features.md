@@ -206,6 +206,35 @@ The `reportIssue: true` front-matter flag is what turns a prompt's final
 message into a filed-and-chained issue; it ships only on the built-in
 repo-check prompt.
 
+## Wrong-repo routing
+
+When you manage several repos with one AgentLoop instance it is easy to
+file an issue in the wrong one. With **repo routing** enabled, agentloop
+notices an issue that looks like it belongs in a *different* repo it also
+manages, asks the author to confirm, and — once they reply `yes` — moves
+it there.
+
+- **Opt-in, per repo.** Set `repoRouting` on the repo config (off by
+  default). The lane does nothing unless the toggle is on *and* the
+  instance manages at least one other repo.
+- **Configured repos only.** The candidate set is exactly the *other*
+  repos in this AgentLoop instance's config DB. agentloop never proposes
+  a repo it does not manage, even one its forge token can see.
+- **How it works.** For a freshly-opened issue from an allowlisted author
+  (the same `usernames`/`botUsernames` trust boundary the rest of the loop
+  uses) an agent decides whether the issue fits one of the sibling repos.
+  If so, agentloop comments asking the author to confirm and parks the
+  issue under `repo-routing-awaiting-move`; a `yes`/`no` reply either
+  triggers the move or drops the proposal. Either way the issue ends up
+  marked `repo-routing-checked` so it is evaluated only once. Both are
+  plain (non-`loop/`) labels so they ride alongside the plan/code
+  workflow.
+- **The move.** On GitHub a same-owner move uses the GraphQL
+  `transferIssue` mutation, which keeps the issue's history and comments.
+  A cross-owner/cross-host proposal, or a forge without a transfer
+  primitive, cannot be done automatically: agentloop then comments that a
+  manual move is needed and stops.
+
 ## Inspecting state
 
 - `agentloop status` — read-only snapshot of every repo, derived from

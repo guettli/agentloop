@@ -178,6 +178,15 @@ type Config struct {
 	// config whose image is not from an allowed registry is rejected by the
 	// policy clamp. Empty disables the registry check.
 	RepoJobAllowedRegistries []string
+
+	// RepoRouting opts this loop into the wrong-repo detection lane (issue
+	// #1047): when a freshly-opened issue looks like it belongs in a different
+	// repo that is ALSO managed by this AgentLoop instance, agentloop asks the
+	// author to confirm and then transfers the issue to the matching repo. Off
+	// by default. The candidate set is limited to the other configured repos —
+	// agentloop never proposes a repo it does not manage, even one its token
+	// can see. Only issues from an allowlisted author are considered.
+	RepoRouting bool
 }
 
 // ChatConfig configures the AgentLoop UI's private per-issue chat thread.
