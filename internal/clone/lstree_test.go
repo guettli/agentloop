@@ -61,3 +61,47 @@ func TestListTree(t *testing.T) {
 		t.Error("edited file kept the same blob SHA")
 	}
 }
+
+func TestPathExistsAtRef(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo")
+	mustGit(t, "", "init", "-b", "main", dir)
+	for _, f := range []string{".devcontainer/devcontainer.json", "src/main.go"} {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(f+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=test", "commit", "-m", "init")
+
+	present, err := PathExistsAtRef(ctx, dir, "HEAD", ".devcontainer/devcontainer.json")
+	if err != nil {
+		t.Fatalf("PathExistsAtRef(present): %v", err)
+	}
+	if !present {
+		t.Error("expected .devcontainer/devcontainer.json to be reported present")
+	}
+
+	absent, err := PathExistsAtRef(ctx, dir, "HEAD", ".devcontainer/nope.json")
+	if err != nil {
+		t.Fatalf("PathExistsAtRef(absent): %v", err)
+	}
+	if absent {
+		t.Error("expected a missing path to be reported absent")
+	}
+
+	// An unresolvable ref is a hard error, never a false "absent".
+	if _, err := PathExistsAtRef(ctx, dir, "deadbeef", ".devcontainer/devcontainer.json"); err == nil {
+		t.Error("expected an error for an unresolvable ref")
+	}
+	if _, err := PathExistsAtRef(ctx, dir, "", "x"); err == nil {
+		t.Error("expected an error for an empty sha")
+	}
+	if _, err := PathExistsAtRef(ctx, dir, "HEAD", ""); err == nil {
+		t.Error("expected an error for an empty path")
+	}
+}

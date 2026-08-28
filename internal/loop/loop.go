@@ -164,6 +164,13 @@ type Runner struct {
 	// canned trees so the tick stays hermetic.
 	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
 
+	// DevcontainerInGit reports whether the repo's git head carries
+	// .devcontainer/devcontainer.json, for the devcontainer-activation warning
+	// (issue #1078). nil means the real clone-cache-backed implementation
+	// (devcontainerInGit); tests inject a canned answer so the tick stays
+	// hermetic.
+	DevcontainerInGit func(ctx context.Context) (bool, error)
+
 	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
 	// repo-triggered job config. attempt distinguishes retry re-dispatches
 	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
@@ -610,6 +617,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// same query as manually-applied labels.
 	if err := r.notifySupervisor(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
+	}
+	// Warn the operator, once, when the repo ships .devcontainer/devcontainer.json
+	// in git but the devcontainer worker-mode toggle is still off, so a waiting
+	// opt-in is surfaced rather than the devcontainer being silently ignored
+	// (issue #1078).
+	if err := r.reconcileDevcontainerActivation(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile devcontainer activation: %w", err))
 	}
 	// File issues for any workflow whose most recent run failed. Runs after
 	// prompt processing (and supervisor notification) so a newly opened
