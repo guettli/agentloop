@@ -216,6 +216,35 @@ The `reportIssue: true` front-matter flag is what turns a prompt's final
 message into a filed-and-chained issue; it ships only on the built-in
 repo-check prompt.
 
+## Repo routing
+
+When several repos are managed by one AgentLoop instance, an issue is
+sometimes filed in the wrong one. With **repo routing** enabled
+(`repoRoutingEnabled` on the repo config, off by default), the loop looks
+at each freshly filed issue from an allowlisted author and, when it clearly
+belongs in a *different repo configured in this same instance*, asks the
+author to confirm and then moves it.
+
+The mechanism:
+
+1. A detection agent is given the issue and the list of the **other
+   configured repos** — and only those. A repo the forge token can see but
+   the operator has not configured is never a candidate, so routing can
+   never move an issue somewhere the instance does not manage. Only repos on
+   the **same forge host** are offered, because that is what GitHub's issue
+   transfer supports.
+2. If the agent finds a better home, the loop comments on the issue asking
+   the author to reply `yes` to move it or `no` to keep it, and parks the
+   issue under the plain `repo-move-proposed` label.
+3. On a `yes` the issue is transferred (GitHub's `transferIssue`, which
+   keeps the issue's history and comments) to the matching repo, where that
+   repo's own loop picks it up. On a `no` the issue stays put. On a forge
+   without issue transfer, the loop instead asks for the move to be done by
+   hand.
+
+Detection runs at most once per issue and once per tick, so the cost stays
+predictable on a busy repo.
+
 ## Inspecting state
 
 - `agentloop status` — read-only snapshot of every repo, derived from

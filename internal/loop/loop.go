@@ -292,6 +292,25 @@ type Runner struct {
 	// (issue #973). The daemon shares one tracker across every loop; tests
 	// usually leave it unset.
 	ForgeAuth ForgeAuthReporter
+
+	// RepoRoutingTargets is the set of OTHER repositories configured in this
+	// AgentLoop instance, threaded in by the scheduler (issue #1047). The
+	// repo-routing lane offers to move an issue that was filed in the wrong
+	// repo to the matching one; candidate destinations come SOLELY from this
+	// list, which is what enforces "only configured repos, never an arbitrary
+	// repo the forge token can see". nil/empty disables the lane, as does
+	// Config.RepoRoutingEnabled being false. A fresh Runner is built per tick,
+	// so this is repopulated each round.
+	RepoRoutingTargets []RepoRoutingTarget
+}
+
+// RepoRoutingTarget identifies one candidate destination repository for the
+// repo-routing lane: its loop Name (shown to the human in the confirmation
+// prompt) and RepoURL (parsed to host/owner/repo when a move is executed). It
+// is one of the OTHER repos configured in this AgentLoop instance.
+type RepoRoutingTarget struct {
+	Name    string
+	RepoURL string
 }
 
 // ForgeAuthReporter is the subset of *forgetoken.Tracker the loop runner uses
@@ -678,6 +697,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
 	}
+	// Repo-routing lane: when an issue reads as belonging in a different repo
+	// configured in this AgentLoop instance, offer to move it there after the
+	// author confirms. A no-op unless Config.RepoRoutingEnabled is set and
+	// there is at least one same-host sibling repo to move to (issue #1047).
+	if err := r.scanRepoRouting(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo-routing: %w", err))
+	}
 	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
 	// from every prompt lane and the @-mention lane skips it too, so a plain
 	// comment left by a human would otherwise fall through silently. Post a
@@ -767,6 +793,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 	// agentloop would open; otherwise the label and the check are pointless.
 	if ciInputLabelFor(repo) != "" {
 		if err := tr.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
+			return err
+		}
+	}
+	// Parked-awaiting-confirmation marker for the repo-routing lane. Registered
+	// only when the lane is opted in so a loop that never routes does not grow
+	// a stray label (issue #1047).
+	if repo.Config != nil && repo.Config.RepoRoutingEnabled {
+		if err := tr.EnsureLabel(ctx, RepoMoveProposedLabel, repoMoveProposedLabelDesc); err != nil {
 			return err
 		}
 	}
