@@ -47,8 +47,8 @@ func PeakRSSBytes() (int64, string, error) {
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
 		return 0, "", fmt.Errorf("getrusage: %w", err)
 	}
-	// On Linux ru_maxrss is reported in KiB.
-	return int64(ru.Maxrss) * 1024, SourceRUMaxRSS, nil
+	// On Linux ru_maxrss is reported in KiB (and is already int64).
+	return ru.Maxrss * 1024, SourceRUMaxRSS, nil
 }
 
 // readCgroupPeak parses a single-integer cgroup memory file (bytes).
