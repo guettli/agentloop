@@ -44,6 +44,7 @@ The default workflow is embedded in the binary:
 | plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
+| alert-report | `loop/alert-report` | `loop/alert-report-reviewed` | — | — | 1 |
 | triage | `loop/triage` | `loop/triage-done` | — | — | 3 |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
@@ -114,6 +115,19 @@ options: **Enable auto-merge** (adds the label so agentloop merges as
 soon as CI is green), **Review PR** (opens the PR in the forge) and
 **Request changes** (focuses the comment box; a comment resumes the
 coding agent).
+
+## Built-in `alert-report` prompt
+
+The `alert-report` prompt root-causes a single firing alert. An external
+adapter opens one issue per Alertmanager alert (labelled `loop/alert-report`
+plus a non-`loop/` `alert` marker), a non-AI generator writes a factual
+report into the body, and then the agent reviews that report — running live
+follow-up queries against Parca / ClickHouse / VictoriaMetrics — and posts a
+**conclusion** comment before agentloop moves the issue to
+`loop/alert-report-reviewed`. It never opens a PR; when a concrete fix is
+warranted it files a follow-up `loop/code` issue. The end-to-end pattern and
+the parts that live outside agentloop core are documented in
+[Alert → report → AI conclusion](alert-to-conclusion.md).
 
 ## Built-in `triage` prompt
 

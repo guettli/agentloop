@@ -164,6 +164,13 @@ type Runner struct {
 	// canned trees so the tick stays hermetic.
 	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
 
+	// DevcontainerInGit reports whether the repo's git head carries
+	// .devcontainer/devcontainer.json, for the devcontainer-activation warning
+	// (issue #1078). nil means the real clone-cache-backed implementation
+	// (devcontainerInGit); tests inject a canned answer so the tick stays
+	// hermetic.
+	DevcontainerInGit func(ctx context.Context) (bool, error)
+
 	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
 	// repo-triggered job config. attempt distinguishes retry re-dispatches
 	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
@@ -285,6 +292,25 @@ type Runner struct {
 	// (issue #973). The daemon shares one tracker across every loop; tests
 	// usually leave it unset.
 	ForgeAuth ForgeAuthReporter
+
+	// RepoRoutingTargets is the set of OTHER repositories configured in this
+	// AgentLoop instance, threaded in by the scheduler (issue #1047). The
+	// repo-routing lane offers to move an issue that was filed in the wrong
+	// repo to the matching one; candidate destinations come SOLELY from this
+	// list, which is what enforces "only configured repos, never an arbitrary
+	// repo the forge token can see". nil/empty disables the lane, as does
+	// Config.RepoRoutingEnabled being false. A fresh Runner is built per tick,
+	// so this is repopulated each round.
+	RepoRoutingTargets []RepoRoutingTarget
+}
+
+// RepoRoutingTarget identifies one candidate destination repository for the
+// repo-routing lane: its loop Name (shown to the human in the confirmation
+// prompt) and RepoURL (parsed to host/owner/repo when a move is executed). It
+// is one of the OTHER repos configured in this AgentLoop instance.
+type RepoRoutingTarget struct {
+	Name    string
+	RepoURL string
 }
 
 // ForgeAuthReporter is the subset of *forgetoken.Tracker the loop runner uses
@@ -611,6 +637,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.notifySupervisor(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
 	}
+	// Warn the operator, once, when the repo ships .devcontainer/devcontainer.json
+	// in git but the devcontainer worker-mode toggle is still off, so a waiting
+	// opt-in is surfaced rather than the devcontainer being silently ignored
+	// (issue #1078).
+	if err := r.reconcileDevcontainerActivation(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile devcontainer activation: %w", err))
+	}
 	// File issues for any workflow whose most recent run failed. Runs after
 	// prompt processing (and supervisor notification) so a newly opened
 	// CI-failure issue's loop/code label does not race with start() in the
@@ -663,6 +696,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// and is disabled when Config.BotUsername is empty (issue #597).
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
+	}
+	// Repo-routing lane: when an issue reads as belonging in a different repo
+	// configured in this AgentLoop instance, offer to move it there after the
+	// author confirms. A no-op unless Config.RepoRoutingEnabled is set and
+	// there is at least one same-host sibling repo to move to (issue #1047).
+	if err := r.scanRepoRouting(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo-routing: %w", err))
 	}
 	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
 	// from every prompt lane and the @-mention lane skips it too, so a plain
@@ -753,6 +793,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 	// agentloop would open; otherwise the label and the check are pointless.
 	if ciInputLabelFor(repo) != "" {
 		if err := tr.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
+			return err
+		}
+	}
+	// Parked-awaiting-confirmation marker for the repo-routing lane. Registered
+	// only when the lane is opted in so a loop that never routes does not grow
+	// a stray label (issue #1047).
+	if repo.Config != nil && repo.Config.RepoRoutingEnabled {
+		if err := tr.EnsureLabel(ctx, RepoMoveProposedLabel, repoMoveProposedLabelDesc); err != nil {
 			return err
 		}
 	}

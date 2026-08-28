@@ -61,6 +61,15 @@ form. The dispatcher then swaps the worker for
 image **inside the worker** — daemonless, no external registry writes.
 The agent then runs inside that just-built image.
 
+Shipping `.devcontainer/devcontainer.json` in git is **not** on its own
+enough: for security the worker is only built from a repo-supplied
+devcontainer once an operator opts in by turning on the `devcontainer:
+true` toggle. Until then the file is ignored and the plain worker image
+is used. So an operator does not miss a waiting opt-in, agentloop warns
+once (a log line plus a supervisor notification, if `supervisorNotifyURLs`
+is configured) when a repo's git carries `.devcontainer/devcontainer.json`
+while the toggle is still off.
+
 This page covers only the repo-side story; the deployment-side plumbing
 that wires envbuilder into the worker sits in the repository, not in
 these UI-served docs.
