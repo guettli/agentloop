@@ -1916,3 +1916,102 @@ func TestWaitingForYou_Empty(t *testing.T) {
 		t.Errorf("Total = %d, want 0", view.Total)
 	}
 }
+
+// TestWaitingForYou_ExcludesNonGreenCodePR pins the CI filter (issue #1064): a
+// merge-ready PRsReady row is dropped when its code PR recorded a "failure" or
+// "pending" CI verdict — the human cannot merge yet, so the issue is waiting on
+// CI, not on a human. A "success" or an empty (unrecorded) status stays
+// visible. A NeedSupervisor issue with a red code PR is never filtered: its
+// escalation label keeps it in the NeedSupervisor section.
+func TestWaitingForYou_ExcludesNonGreenCodePR(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeMinimalLoop(t, loopDir, "alpha")
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Each issue is code-done with an open code PR. The only difference is the
+	// recorded CI verdict, so PRsReady inclusion is decided purely by the filter.
+	type ciCase struct {
+		num      int
+		pr       int
+		ciStatus string
+	}
+	cases := []ciCase{
+		{num: 1, pr: 101, ciStatus: "failure"}, // excluded
+		{num: 2, pr: 102, ciStatus: "pending"}, // excluded
+		{num: 3, pr: 103, ciStatus: "success"}, // included
+		{num: 4, pr: 104, ciStatus: ""},        // included (unrecorded → green)
+		{num: 5, pr: 105, ciStatus: "failure"}, // NeedSupervisor: never filtered
+	}
+	prOpen := map[int]bool{}
+	for i, c := range cases {
+		writeIssue(t, dataDir, "alpha", c.num, issueFixture{
+			prompt:    "plan",
+			runStart:  now.Add(time.Duration(-i-1) * time.Hour),
+			runOutput: stopReasonResult("end_turn"),
+		})
+		meta := map[string]string{
+			"code-pr-number": strconv.Itoa(c.pr),
+			"code-pr-url":    "https://forge.example/pr/" + strconv.Itoa(c.pr),
+		}
+		if c.ciStatus != "" {
+			meta["code-pr-ci-status"] = c.ciStatus
+		}
+		setMeta(t, dataDir, "alpha", c.num, meta)
+		prOpen[c.pr] = true
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+		if n == 5 {
+			return []string{"loop/code", "NeedSupervisor"}, "", "", "open", true
+		}
+		return []string{"loop/plan-done"}, "", "", "open", true
+	}
+	d.PRState = func(_ string, prNumber int) (string, bool) {
+		if prOpen[prNumber] {
+			return "open", true
+		}
+		return "", false
+	}
+
+	view, err := d.WaitingForYou(now)
+	if err != nil {
+		t.Fatalf("WaitingForYou: %v", err)
+	}
+
+	prsReady := map[int]bool{}
+	for _, r := range view.PRsReady {
+		prsReady[r.Number] = true
+	}
+	if prsReady[1] {
+		t.Errorf("PRsReady includes issue 1 (CI failure), want excluded")
+	}
+	if prsReady[2] {
+		t.Errorf("PRsReady includes issue 2 (CI pending), want excluded")
+	}
+	if !prsReady[3] {
+		t.Errorf("PRsReady missing issue 3 (CI success), want included")
+	}
+	if !prsReady[4] {
+		t.Errorf("PRsReady missing issue 4 (CI unrecorded), want included")
+	}
+	if len(view.PRsReady) != 2 {
+		t.Errorf("PRsReady len = %d, want 2 — rows=%+v", len(view.PRsReady), view.PRsReady)
+	}
+
+	// The NeedSupervisor carve-out: #5 has a red code PR but its escalation
+	// label keeps it visible in the NeedSupervisor section, unfiltered.
+	if len(view.NeedSupervisor) != 1 || view.NeedSupervisor[0].Number != 5 {
+		t.Errorf("NeedSupervisor = %+v, want just issue 5", view.NeedSupervisor)
+	}
+
+	// Counts/Total must reflect only the appended rows: 2 PRsReady + 1
+	// NeedSupervisor = 3, with the two red PRs skipped.
+	if got := view.Counts["alpha"]; got != 3 {
+		t.Errorf("Counts[alpha] = %d, want 3", got)
+	}
+	if view.Total != 3 {
+		t.Errorf("Total = %d, want 3", view.Total)
+	}
+}
