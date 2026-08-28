@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 
@@ -144,17 +145,18 @@ func (g *grpcClient) GetOutput(runDir string) ([]byte, error) {
 }
 
 func (g *grpcClient) OutputWriter(runDir string) (io.WriteCloser, error) {
-	return g.openWriter(runDir, func(ctx context.Context) (chunkStream, error) { return g.c.PutOutput(ctx) })
+	return g.openWriter(runDir, "output", func(ctx context.Context) (chunkStream, error) { return g.c.PutOutput(ctx) })
 }
 
 func (g *grpcClient) StderrWriter(runDir string) (io.WriteCloser, error) {
-	return g.openWriter(runDir, func(ctx context.Context) (chunkStream, error) { return g.c.PutStderr(ctx) })
+	return g.openWriter(runDir, "stderr", func(ctx context.Context) (chunkStream, error) { return g.c.PutStderr(ctx) })
 }
 
 // openWriter starts a client-streaming Put and returns an io.WriteCloser. It
 // sends an opening chunk with the ref and no data so the server truncates the
-// target immediately (matching os.Create), even when nothing is written.
-func (g *grpcClient) openWriter(runDir string, open func(context.Context) (chunkStream, error)) (io.WriteCloser, error) {
+// target immediately (matching os.Create), even when nothing is written. label
+// ("output"/"stderr") tags the reconnect diagnostics.
+func (g *grpcClient) openWriter(runDir, label string, open func(context.Context) (chunkStream, error)) (io.WriteCloser, error) {
 	ref, err := pbRef(runDir)
 	if err != nil {
 		return nil, err
@@ -167,7 +169,7 @@ func (g *grpcClient) openWriter(runDir string, open func(context.Context) (chunk
 		_, _ = stream.CloseAndRecv()
 		return nil, err
 	}
-	return &streamWriter{open: open, stream: stream, ref: ref}, nil
+	return &streamWriter{open: open, stream: stream, ref: ref, label: label}, nil
 }
 
 func (g *grpcClient) PutSessionSnapshot(runDir string, r io.Reader) error {
@@ -325,8 +327,19 @@ type streamWriter struct {
 	open     func(context.Context) (chunkStream, error)
 	stream   chunkStream
 	ref      *runstorepb.RunRef
+	label    string // "output"/"stderr", for reconnect diagnostics
 	buf      []byte // everything written so far, for replay after a reconnect
 	noReplay bool   // set once buf exceeds streamReplayCap: reconnect disabled
+}
+
+// logArgs returns the correlation fields shared by this writer's reconnect logs.
+func (w *streamWriter) logArgs() []any {
+	return []any{
+		"stream", w.label,
+		"loop", w.ref.GetLoop(),
+		"issue", w.ref.GetIssue(),
+		"run_ts", w.ref.GetRunTs(),
+	}
 }
 
 func (w *streamWriter) Write(p []byte) (int, error) {
@@ -370,21 +383,38 @@ func (w *streamWriter) Close() error {
 // WaitForReady park each reopen until the replacement runstore is up.
 func (w *streamWriter) reconnect() error {
 	if w.noReplay {
+		slog.Error("runstore stream lost after exceeding the replay cap; run output truncated",
+			append(w.logArgs(), "cap_bytes", streamReplayCap)...)
 		return fmt.Errorf("runstore: output stream lost and exceeded %d-byte replay cap", streamReplayCap)
 	}
-	deadline := time.Now().Add(streamRetryBudget)
+	start := time.Now()
+	slog.Warn("runstore stream lost; reconnecting to ride out the restart",
+		append(w.logArgs(), "buffered_bytes", len(w.buf))...)
+	deadline := start.Add(streamRetryBudget)
 	var lastErr error
+	attempts := 0
 	for {
+		attempts++
 		s, err := w.open(context.Background())
 		if err == nil {
 			if err = w.replayInto(s); err == nil {
 				w.stream = s
+				slog.Warn("runstore stream reconnected; replayed buffered output",
+					append(w.logArgs(),
+						"replayed_bytes", len(w.buf),
+						"attempts", attempts,
+						"elapsed_ms", time.Since(start).Milliseconds())...)
 				return nil
 			}
 			_, _ = s.CloseAndRecv()
 		}
 		lastErr = err
 		if time.Now().After(deadline) {
+			slog.Error("runstore stream reconnect gave up after the retry budget",
+				append(w.logArgs(),
+					"attempts", attempts,
+					"elapsed_ms", time.Since(start).Milliseconds(),
+					"err", lastErr)...)
 			return lastErr
 		}
 		time.Sleep(streamRetryBackoff)
