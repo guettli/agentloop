@@ -3,7 +3,6 @@ package clone
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -27,9 +26,14 @@ func TestActivatePreCommitNoConfigIsNoop(t *testing.T) {
 }
 
 func TestActivatePreCommitInstallsHook(t *testing.T) {
-	if _, err := exec.LookPath("pre-commit"); err != nil {
-		t.Skip("pre-commit binary not on PATH")
+	if _, err := lookupHookRunner(); err != nil {
+		t.Skip("no hook runner (prek/pre-commit) on PATH")
 	}
+	// A global core.hooksPath (the dotfiles setup, which ensure-env.sh works
+	// around) makes both prek and pre-commit "cowardly refuse" to install.
+	// Isolate git config so the test exercises the code under test, not the
+	// developer's ambient git configuration.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 
 	origin := filepath.Join(t.TempDir(), "origin")
 	mustGit(t, "", "init", "-b", "main", origin)
