@@ -1,9 +1,12 @@
 package runstore_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -128,6 +131,14 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 	base := t.TempDir() // the runstore PVC — survives the rollout intact.
 	runDir := filepath.Join(base, "demo", "issues", "1.meta", "run-20260827T103812.000000000Z")
 
+	// Capture slog so we can assert the reconnect leaves an observable trace —
+	// the whole point of #1228's A-resilience being logged (workers export these
+	// via OTLP, so they are countable like the poison-pill errors were).
+	var logs bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
 	var lis atomic.Pointer[bufconn.Listener]
 	var srv atomic.Pointer[grpc.Server]
 	start := func() {
@@ -210,5 +221,12 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 	}
 	if string(got) != "part1-part2" {
 		t.Fatalf("GetOutput after restart = %q, want %q", got, "part1-part2")
+	}
+
+	// The reconnect must be observable: a "reconnected" event tagged with the
+	// stream and issue so a rollout-during-run is auditable in prod.
+	if out := logs.String(); !strings.Contains(out, "runstore stream reconnected") ||
+		!strings.Contains(out, `"stream":"output"`) {
+		t.Fatalf("expected a logged reconnect event tagged stream=output; got:\n%s", out)
 	}
 }
