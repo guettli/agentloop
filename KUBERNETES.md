@@ -627,7 +627,13 @@ Operator implications:
 * Work is **not** preserved on a hard node crash (power loss, kernel panic,
   partition) — no SIGTERM, no grace — or on a shutdown window shorter than the
   grace (e.g. aggressive spot/preemptible reclaim that SIGKILLs before ~30 s).
-  Only the last completed snapshot survives those.
+  Only the last completed snapshot survives those. A dedicated
+  preemption-notice watcher (poll the provider metadata endpoint and cancel
+  acpx early, like the wind-down timer) was considered and declined: the
+  shipped manifest schedules workers on on-demand nodes, so no reclaim notice
+  is in play. If a spot/preemptible pool is ever adopted, revisit this — the
+  provider notice window would need wiring into the same early-cancel path the
+  `timeout - 90 s` wind-down uses.
 
 ### Guarding the worker environment
 
