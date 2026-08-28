@@ -58,8 +58,19 @@ Set `devcontainer: true` on the repo via the Web UI's **Add repo**
 form. The dispatcher then swaps the worker for
 [`coder/envbuilder`](https://github.com/coder/envbuilder), which reads
 `.devcontainer/devcontainer.json` from the fresh clone and builds an OCI
-image **inside the worker** — daemonless, no external registry writes.
-The agent then runs inside that just-built image.
+image **inside the worker** — daemonless. The agent then runs inside
+that just-built image.
+
+To avoid rebuilding the whole image on every run, envbuilder pushes the
+built layers to a shared registry cache (`ENVBUILDER_CACHE_REPO`,
+`ghcr.io/guettli/agentloop-devcontainer-cache` by default) and pulls them
+back on the next run. The cache key is content-addressed over the
+`.devcontainer` definition, so a repo whose devcontainer is unchanged
+reuses layers instead of building from scratch, and differing definitions
+never collide across repos. Caching is on cluster-wide; a fresh build is
+forced by bumping the cache-repo ref. Push/pull auth reuses the operator's
+`ghcr-pull` credential (see KUBERNETES.md), so that token must carry
+`write:packages` on the cache repo.
 
 Shipping `.devcontainer/devcontainer.json` in git is **not** on its own
 enough: for security the worker is only built from a repo-supplied
