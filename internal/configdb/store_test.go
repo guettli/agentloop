@@ -123,6 +123,11 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.db.Exec(`DROP TABLE repo_job_allowed_registry`); err != nil {
 		t.Fatalf("drop repo_job_allowed_registry table: %v", err)
 	}
+	// v9's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #1047).
+	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_routing_enabled`); err != nil {
+		t.Fatalf("drop repo_routing_enabled column: %v", err)
+	}
 	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -732,6 +737,7 @@ func fullyPopulatedRepo() *config.Repo {
 			},
 			RepoJobServiceAccount:    "restricted-runner",
 			RepoJobAllowedRegistries: []string{"reg.example.com/", "ghcr.io/guettli/"},
+			RepoRoutingEnabled:       true,
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},
 		Builtin:        map[string]bool{"code": true},

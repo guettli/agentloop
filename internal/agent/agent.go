@@ -437,6 +437,11 @@ type StartSpec struct {
 const (
 	KindIssue  = "issue"
 	KindAnswer = "answer"
+	// KindRepoRoute is the repo-routing lane (issue #1047): a detection run
+	// that decides whether an issue belongs in a different configured repo.
+	// Like KindAnswer it is not the label-state-machine lane, so Adopt leaves
+	// its Jobs alone (only KindIssue Jobs are adopted into agent.lock).
+	KindRepoRoute = "repo-route"
 )
 
 // effectiveTimeoutSecs returns the per-run timeout in seconds: the prompt
