@@ -85,3 +85,36 @@ func IsMergeRuleViolation(err error) bool {
 	return strings.Contains(msg, "405") &&
 		(strings.Contains(msg, "rule violation") || strings.Contains(msg, "method not allowed"))
 }
+
+// isRefAlreadyGone reports whether err is GitHub's "422 Reference does not
+// exist" returned when deleting a branch/ref that is already gone — the delete
+// is a no-op whose post-condition ("branch is gone") already holds. GitHub's
+// git-refs API answers DELETE .../git/refs/heads/<branch> with 422 instead of
+// 404 when the ref was already removed (e.g. by delete-branch-on-merge or the
+// orphan-PR reaper), so DeleteBranch folds it into forges.ErrNotFound (#1236).
+//
+// The match is deliberately strict: it requires both the 422 status and the
+// "reference does not exist" message so unrelated 422s (validation failures,
+// protected-ref refusals) are not silently swallowed.
+func isRefAlreadyGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	const refGone = "reference does not exist"
+	var ghErr *gogithub.ErrorResponse
+	if errors.As(err, &ghErr) && ghErr.Response != nil &&
+		ghErr.Response.StatusCode == http.StatusUnprocessableEntity &&
+		strings.Contains(strings.ToLower(ghErr.Message), refGone) {
+		return true
+	}
+	// forges.HTTPError.Error() drops the response body, so match the 422 status
+	// against the message carried in Body directly.
+	var httpErr *forges.HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnprocessableEntity &&
+		strings.Contains(strings.ToLower(httpErr.Body), refGone) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, refGone) &&
+		(strings.Contains(msg, "422") || strings.Contains(msg, "unprocessable"))
+}

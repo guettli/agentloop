@@ -1238,9 +1238,16 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 // DeleteBranch removes the named branch from the bound repository. Returns
 // forges.ErrNotFound when the branch is already gone (e.g. the PR came from
 // a fork, or the merge-time delete-branch option already removed it). Callers
-// treat that case as success.
+// treat that case as success. GitHub's git-refs API answers a delete of an
+// already-removed ref with a 422 "Reference does not exist" rather than a 404;
+// that case is folded into forges.ErrNotFound too so the delete is idempotent
+// (#1236).
 func (c *Client) DeleteBranch(ctx context.Context, name string) error {
-	return c.forge.Branches().Delete(ctx, c.owner, c.repo, name)
+	err := c.forge.Branches().Delete(ctx, c.owner, c.repo, name)
+	if isRefAlreadyGone(err) {
+		return forges.ErrNotFound
+	}
+	return err
 }
 
 // SetPRLabels replaces the PR's label set. Pull requests are issues on
