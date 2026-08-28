@@ -1216,15 +1216,27 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 		// see whether the failure reproduces. No issue this tick.
 		if run.RunAttempt < 2 {
 			if err := r.Tracker.RerunFailedJobs(ctx, run.RunID); err != nil {
-				// The forge refused the rerun (e.g. rerun window
-				// expired, permission missing). Fall through and
-				// file as we would have before, so a genuine
-				// breakage still reaches a human.
-				slog.Warn("ci workflow rerun failed to trigger",
-					"component", "loop",
-					"workflow", run.WorkflowName,
-					"run_id", run.RunID,
-					"err", err.Error())
+				// The forge refused the rerun. Fall through and file
+				// as we would have before, so a genuine breakage still
+				// reaches a human. A 403 is the actions:write gap
+				// (issue #1239): log it distinctly so the recurrence
+				// reads as a permission problem, not "#830 isn't
+				// working". Every other refusal (e.g. the rerun window
+				// expired) keeps the generic warning.
+				if tracker.IsRerunForbidden(err) {
+					slog.Warn("cannot rerun failed jobs: token lacks actions:write",
+						"component", "loop",
+						"loop", r.Repo.Name,
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				} else {
+					slog.Warn("ci workflow rerun failed to trigger",
+						"component", "loop",
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				}
 			} else {
 				slog.Info("ci workflow failure: triggered re-run",
 					"component", "loop",
