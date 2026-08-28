@@ -57,7 +57,7 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 		return fmt.Errorf("configdb: UpsertRepo %q: %w", r.Name, err)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("configdb: begin UpsertRepo %q: %w", r.Name, err)
 	}
@@ -252,7 +252,7 @@ func (s *Store) CreateRepo(ctx context.Context, r *config.Repo) error {
 	// single-writer connection guarantees is impossible in practice, and
 	// keeps the acceptance-test error path (409 on duplicate) reachable.
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM repo WHERE name = ?`, r.Name).Scan(&existing)
+	err := s.read.QueryRowContext(ctx, `SELECT name FROM repo WHERE name = ?`, r.Name).Scan(&existing)
 	switch {
 	case err == nil:
 		return fmt.Errorf("%w: %q", ErrAlreadyExists, r.Name)
@@ -268,7 +268,7 @@ func (s *Store) CreateRepo(ctx context.Context, r *config.Repo) error {
 // hanging off it) in a single transaction. Deleting a name that does not
 // exist is not an error — DeleteRepo is idempotent.
 func (s *Store) DeleteRepo(ctx context.Context, name string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("configdb: begin DeleteRepo %q: %w", name, err)
 	}
@@ -309,7 +309,7 @@ func (s *Store) LoadOne(ctx context.Context, name string) (*config.Repo, error) 
 // LoadAll returns every repo in the store, sorted by name so callers get a
 // stable iteration order.
 func (s *Store) LoadAll(ctx context.Context) ([]*config.Repo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name FROM repo ORDER BY name`)
+	rows, err := s.read.QueryContext(ctx, `SELECT name FROM repo ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("configdb: list repos: %w", err)
 	}
@@ -344,7 +344,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		repoTriggeredJobs                       int
 		repoJobServiceAccount                   string
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := s.read.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
 		       rate_limit_window_sec, rate_limit_max, default_prompts,
 		       idle_alert_window_sec, stuck_alert_window_sec,
@@ -403,10 +403,10 @@ func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error
 	// which slice each row lands in. ORDER BY (is_bot, ordinal) preserves
 	// the write-time ordering per bucket.
 	//
-	// Each helper fully consumes and closes its *sql.Rows before returning
-	// so the single-connection pool (SetMaxOpenConns=1) does not deadlock
-	// on a follow-up query. Nesting an open rows iterator around another
-	// query on the same *sql.DB would hang forever.
+	// Each helper fully consumes and closes its *sql.Rows before returning so
+	// it never holds a pooled read connection open across a nested query. The
+	// read pool has spare connections, so this is no longer a deadlock guard;
+	// it just keeps each read from tying up a connection longer than needed.
 	if err := s.loadUsernames(ctx, repo); err != nil {
 		return err
 	}
@@ -423,7 +423,7 @@ func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error
 }
 
 func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT username, is_bot FROM repo_username WHERE repo_name = ? ORDER BY is_bot, ordinal`,
 		repo.Name,
 	)
@@ -452,7 +452,7 @@ func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
 }
 
 func (s *Store) loadExclusionLabels(ctx context.Context, repo *config.Repo) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT label FROM repo_exclusion_label WHERE repo_name = ? ORDER BY ordinal`,
 		repo.Name,
 	)
@@ -468,7 +468,7 @@ func (s *Store) loadExclusionLabels(ctx context.Context, repo *config.Repo) erro
 }
 
 func (s *Store) loadSupervisorURLs(ctx context.Context, repo *config.Repo) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT url FROM repo_supervisor_notify_url WHERE repo_name = ? ORDER BY ordinal`,
 		repo.Name,
 	)
@@ -487,7 +487,7 @@ func (s *Store) loadSupervisorURLs(ctx context.Context, repo *config.Repo) error
 // leaves the map nil when the loop has no pins, so a loop that never used the
 // feature round-trips identically (nil in, nil out).
 func (s *Store) loadJobFingerprints(ctx context.Context, repo *config.Repo) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT job_name, content_hash FROM repo_job_fingerprint WHERE repo_name = ? ORDER BY job_name`,
 		repo.Name,
 	)
@@ -514,7 +514,7 @@ func (s *Store) loadJobFingerprints(ctx context.Context, repo *config.Repo) erro
 }
 
 func (s *Store) loadJobAllowedRegistries(ctx context.Context, repo *config.Repo) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT registry FROM repo_job_allowed_registry WHERE repo_name = ? ORDER BY ordinal`,
 		repo.Name,
 	)
@@ -530,9 +530,9 @@ func (s *Store) loadJobAllowedRegistries(ctx context.Context, repo *config.Repo)
 }
 
 func (s *Store) loadPrompts(ctx context.Context, repo *config.Repo) error {
-	// Buffer every prompt row before loading routes for any of them: with
-	// SetMaxOpenConns=1 an open *sql.Rows holds the only connection, so a
-	// nested loadRoutes call inside the iterator would deadlock.
+	// Buffer every prompt row before loading routes for any of them so a
+	// nested loadRoutes call never runs while the prompt-row iterator still
+	// holds a pooled read connection open.
 	prompts, err := s.scanPromptRows(ctx, repo)
 	if err != nil {
 		return err
@@ -553,7 +553,7 @@ func (s *Store) loadPrompts(ctx context.Context, repo *config.Repo) error {
 }
 
 func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*config.Prompt, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.read.QueryContext(ctx, `
 		SELECT name, path,
 		       input_label, in_process_label, output_label,
 		       open_only, concurrency, timeout_sec,
@@ -613,7 +613,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 }
 
 func (s *Store) loadRoutes(ctx context.Context, repoName string, p *config.Prompt) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT token, target FROM prompt_route WHERE repo_name = ? AND prompt_name = ?`,
 		repoName, p.Name,
 	)
@@ -638,7 +638,7 @@ func (s *Store) loadRoutes(ctx context.Context, repoName string, p *config.Promp
 }
 
 func (s *Store) loadParkingLabels(ctx context.Context, repoName string, p *config.Prompt) error {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT label FROM prompt_parking_label WHERE repo_name = ? AND prompt_name = ? ORDER BY ordinal`,
 		repoName, p.Name,
 	)

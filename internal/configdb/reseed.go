@@ -105,7 +105,7 @@ func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error
 // as builtin=1, in one transaction. Used by ReseedBuiltinPrompts to backfill a
 // newly shipped default into repos created before it existed.
 func (s *Store) addBuiltinPrompt(ctx context.Context, repoName string, base *config.Prompt) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("configdb: begin add builtin %q/%q: %w", repoName, base.Name, err)
 	}
@@ -167,7 +167,7 @@ func stringsEqual(a, b []string) bool {
 // default, in one transaction so a crash mid-write leaves the row fully old or
 // fully new.
 func (s *Store) reseedPrompt(ctx context.Context, repoName string, base *config.Prompt) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("configdb: begin reseed %q/%q: %w", repoName, base.Name, err)
 	}
