@@ -1677,31 +1677,34 @@ func TestRunRestartsCrashedAgent(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
 		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
 	}
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "restart 1/") {
-		t.Fatalf("expected a restart-N/CAP comment, got %v", f.comments[1])
+	// The transient restart note is coalesced into the run-status ledger, not
+	// posted as a fresh comment per failure (issue #1177).
+	rs := latestRunStatus(t, r, 1)
+	if rs == "" || !strings.Contains(rs, "restart 1/") {
+		t.Fatalf("expected a restart-N/CAP run-status note, got %q", rs)
 	}
-	// The restart comment names the root cause under a "Reason:" heading so
+	// The restart note names the root cause under a "Reason:" heading so
 	// the operator can see why the run did not complete (issue #460). A
 	// truncated stream has no error message and no stop reason, so failNote
 	// falls back to the "no result was produced" wording.
-	if !strings.Contains(f.comments[1][0], "Reason:") ||
-		!strings.Contains(f.comments[1][0], "no result was produced") {
-		t.Fatalf("restart comment must include the failure reason, got %q", f.comments[1][0])
+	if !strings.Contains(rs, "Reason:") ||
+		!strings.Contains(rs, "no result was produced") {
+		t.Fatalf("restart note must include the failure reason, got %q", rs)
 	}
-	// The restart comment carries deep-links to both the run that crashed and
+	// The restart note carries deep-links to both the run that crashed and
 	// the fresh run agentloop launched to recover (issue #587).
 	prevRun := filepath.Base(runDir)
-	if !strings.Contains(f.comments[1][0], "[old run]") ||
-		!strings.Contains(f.comments[1][0], "/runs/"+prevRun+")") {
-		t.Fatalf("restart comment must link the crashed run %q, got %q", prevRun, f.comments[1][0])
+	if !strings.Contains(rs, "[old run]") ||
+		!strings.Contains(rs, "/runs/"+prevRun+")") {
+		t.Fatalf("restart note must link the crashed run %q, got %q", prevRun, rs)
 	}
 	newRun, ok, _ := r.store(1).LatestRunDir()
 	if !ok {
 		t.Fatal("expected a fresh run dir after restart")
 	}
-	if !strings.Contains(f.comments[1][0], "[new run]") ||
-		!strings.Contains(f.comments[1][0], "/runs/"+filepath.Base(newRun)+")") {
-		t.Fatalf("restart comment must link the fresh run %q, got %q", filepath.Base(newRun), f.comments[1][0])
+	if !strings.Contains(rs, "[new run]") ||
+		!strings.Contains(rs, "/runs/"+filepath.Base(newRun)+")") {
+		t.Fatalf("restart note must link the fresh run %q, got %q", filepath.Base(newRun), rs)
 	}
 }
 
@@ -1847,12 +1850,14 @@ func TestRunRetriesMissingOutput(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
 		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
 	}
-	// The restart comment names the root cause: a missing output.json reads
-	// as "could not read the agent output" (issue #460).
-	if len(f.comments[1]) == 0 ||
-		!strings.Contains(f.comments[1][0], "Reason:") ||
-		!strings.Contains(f.comments[1][0], "could not read the agent output") {
-		t.Fatalf("restart comment must include the missing-output reason, got %v", f.comments[1])
+	// The restart note names the root cause: a missing output.json reads
+	// as "could not read the agent output" (issue #460). Coalesced into the
+	// run-status ledger (issue #1177), not a per-failure comment.
+	rs := latestRunStatus(t, r, 1)
+	if rs == "" ||
+		!strings.Contains(rs, "Reason:") ||
+		!strings.Contains(rs, "could not read the agent output") {
+		t.Fatalf("restart note must include the missing-output reason, got %q", rs)
 	}
 }
 
@@ -1895,13 +1900,15 @@ func TestRunRetriesTransientError(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(restartsKey); !ok || v != "1" {
 		t.Fatalf("restarts counter = (%q, %v), want (\"1\", true)", v, ok)
 	}
-	// The restart comment names the root cause: the transient API error text
+	// The restart note names the root cause: the transient API error text
 	// is surfaced under "Reason:" so the operator does not have to read
 	// run-stats.json to find out why the run did not complete (issue #460).
-	if len(f.comments[1]) == 0 ||
-		!strings.Contains(f.comments[1][0], "Reason:") ||
-		!strings.Contains(f.comments[1][0], "Stream idle timeout") {
-		t.Fatalf("restart comment must include the transient-error reason, got %v", f.comments[1])
+	// Coalesced into the run-status ledger (issue #1177).
+	rs := latestRunStatus(t, r, 1)
+	if rs == "" ||
+		!strings.Contains(rs, "Reason:") ||
+		!strings.Contains(rs, "Stream idle timeout") {
+		t.Fatalf("restart note must include the transient-error reason, got %q", rs)
 	}
 }
 
@@ -3786,8 +3793,8 @@ func TestCIGateFailRelaunches(t *testing.T) {
 	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
 		t.Fatal("lock should be written for the relaunched agent")
 	}
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
-		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	if rs := latestRunStatus(t, r, 1); rs == "" || !strings.Contains(rs, "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP run-status note, got %q", rs)
 	}
 	// restartsKey (process-crash budget) must not be touched.
 	if v, ok, _ := r.store(1).Get(restartsKey); ok {
@@ -4694,9 +4701,9 @@ func TestIssueUpdateTriggersResume(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); !ok || v != "1" {
 		t.Fatalf("issueUpdateAttempts = (%q, %v), want (\"1\", true)", v, ok)
 	}
-	// A note explaining the resume was posted on the issue.
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
-		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	// A note explaining the resume was recorded in the run-status ledger.
+	if rs := latestRunStatus(t, r, 1); rs == "" || !strings.Contains(rs, "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP run-status note, got %q", rs)
 	}
 	// The agent's success text must NOT be posted: the run is not done.
 	for _, c := range f.comments[1] {
@@ -4773,12 +4780,12 @@ func TestIssueUpdateResetsRestartCount(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(issueUpdateAttemptsKey); !ok || v != "1" {
 		t.Fatalf("issueUpdateAttempts = (%q, %v), want (\"1\", true)", v, ok)
 	}
-	// The resume comment names the reset because the prior counter was
+	// The resume note names the reset because the prior counter was
 	// non-zero — operators can see the budget refresh, not just the
 	// attempt count.
-	if len(f.comments[1]) == 0 ||
-		!strings.Contains(f.comments[1][0], "process-crash restart budget has been reset") {
-		t.Fatalf("expected reset-budget mention in resume comment, got %v", f.comments[1])
+	if rs := latestRunStatus(t, r, 1); rs == "" ||
+		!strings.Contains(rs, "process-crash restart budget has been reset") {
+		t.Fatalf("expected reset-budget mention in resume run-status note, got %q", rs)
 	}
 }
 
@@ -5416,9 +5423,9 @@ func TestPRFeedbackRelaunches(t *testing.T) {
 	if v, ok, _ := r.store(1).Get(prFeedbackLastIDKey); !ok || v != "10" {
 		t.Fatalf("prFeedbackLastID = (%q, %v), want (\"10\", true)", v, ok)
 	}
-	// A note should be posted on the issue.
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "attempt 1/") {
-		t.Fatalf("expected an attempt-N/CAP comment, got %v", f.comments[1])
+	// A note should be recorded in the run-status ledger.
+	if rs := latestRunStatus(t, r, 1); rs == "" || !strings.Contains(rs, "attempt 1/") {
+		t.Fatalf("expected an attempt-N/CAP run-status note, got %q", rs)
 	}
 	// A lock should be written for the relaunched agent.
 	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
@@ -6010,15 +6017,15 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	if _, ok, _ := r.store(1).Get(restartsKey); ok {
 		t.Errorf("restarts counter should be unset by an infra failure")
 	}
-	// The diagnostic comment must name the reason so the operator (and issue
-	// #208's surface) can act on it.
-	if len(f.comments[1]) == 0 {
-		t.Fatalf("no diagnostic comment posted")
+	// The diagnostic run-status note must name the reason so the operator (and
+	// issue #208's surface) can act on it. Coalesced into the ledger (#1177).
+	c := latestRunStatus(t, r, 1)
+	if c == "" {
+		t.Fatalf("no diagnostic run-status note recorded")
 	}
-	c := f.comments[1][0]
 	for _, want := range []string{"ImagePullBackOff", "Back-off pulling image", "Retrying after"} {
 		if !strings.Contains(c, want) {
-			t.Errorf("comment missing %q in %q", want, c)
+			t.Errorf("run-status note missing %q in %q", want, c)
 		}
 	}
 	if r.stats.infraRetried != 1 {
@@ -6049,10 +6056,10 @@ func TestRunInfraFailureRetriesWithBackoff(t *testing.T) {
 	if !strings.Contains(string(eventsBody), "Failed to pull image") {
 		t.Errorf("worker-pod-events.txt missing captured pull-failure event: %s", eventsBody)
 	}
-	// The diagnostic comment must deep-link the failing run so a reader can
+	// The diagnostic note must deep-link the failing run so a reader can
 	// open the per-run Web UI page and see the sidecars we just wrote.
 	if !strings.Contains(c, "/runs/"+filepath.Base(runDir)+")") {
-		t.Errorf("infra-retry comment missing per-run UI link, got %q", c)
+		t.Errorf("infra-retry note missing per-run UI link, got %q", c)
 	}
 }
 
@@ -6392,13 +6399,13 @@ func TestRunMidFlightTimeoutResumesSession(t *testing.T) {
 	if _, ok, _ := r.store(1).Get(infraRetriesKey); ok {
 		t.Errorf("infra-retries counter should not be incremented by a mid-flight timeout")
 	}
-	if len(f.comments[1]) == 0 {
-		t.Fatalf("no diagnostic comment posted")
+	c := latestRunStatus(t, r, 1)
+	if c == "" {
+		t.Fatalf("no diagnostic run-status note recorded")
 	}
-	c := f.comments[1][0]
 	for _, want := range []string{"timeout", "resuming", "DeadlineExceeded"} {
 		if !strings.Contains(c, want) {
-			t.Errorf("comment missing %q in %q", want, c)
+			t.Errorf("run-status note missing %q in %q", want, c)
 		}
 	}
 	if r.stats.timedOut != 1 {
@@ -6721,8 +6728,8 @@ func TestRunManualRestartRoutesBackToInputLabel(t *testing.T) {
 	if _, ok, _ := r.store(1).Get(manualRestartPendingKey); ok {
 		t.Fatalf("manualRestartPendingKey must be cleared after the pass consumes it")
 	}
-	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][0], "NeedSupervisor") {
-		t.Fatalf("expected a NeedSupervisor-cleared restart comment, got %v", f.comments[1])
+	if rs := latestRunStatus(t, r, 1); rs == "" || !strings.Contains(rs, "NeedSupervisor") {
+		t.Fatalf("expected a NeedSupervisor-cleared restart run-status note, got %q", rs)
 	}
 }
 
@@ -6860,8 +6867,8 @@ func TestRunManualRestartReapsCrashBeforeDispatch(t *testing.T) {
 	if contains(got, SupervisorLabel) {
 		t.Fatalf("reaper must not escalate on crash-before-dispatch; labels = %v", got)
 	}
-	if len(f.comments[1]) == 0 {
-		t.Fatalf("reaper must post a diagnostic comment so the swap is visible")
+	if latestRunStatus(t, r, 1) == "" {
+		t.Fatalf("reaper must record a diagnostic run-status note so the swap is visible")
 	}
 }
 
@@ -7567,12 +7574,15 @@ func TestRunUnschedulableWaitsForCapacity(t *testing.T) {
 		t.Errorf("infraRetried/infraEscalated = %d/%d, want 0/0 (capacity is its own lane)",
 			r.stats.infraRetried, r.stats.infraEscalated)
 	}
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("comments = %d, want 1", len(f.comments[1]))
+	// The capacity note is coalesced into the run-status ledger (#1177), a
+	// single entry rather than a comment per wait.
+	if got := r.loadRunStatus(1); len(got) != 1 {
+		t.Fatalf("run-status entries = %d, want 1", len(got))
 	}
+	rs := latestRunStatus(t, r, 1)
 	for _, want := range []string{"Unschedulable", "Insufficient memory", "capacity backpressure"} {
-		if !strings.Contains(f.comments[1][0], want) {
-			t.Errorf("comment missing %q in %q", want, f.comments[1][0])
+		if !strings.Contains(rs, want) {
+			t.Errorf("run-status note missing %q in %q", want, rs)
 		}
 	}
 	// The sidecar must say "capacity" so the per-run UI and retro tooling can
@@ -7639,11 +7649,16 @@ func TestRunUnschedulableCommentsOncePerWait(t *testing.T) {
 		}
 	}
 
-	if len(f.comments[1]) != 1 {
-		t.Fatalf("comments after two capacity waits = %d, want 1: %v", len(f.comments[1]), f.comments[1])
+	// The "cluster is full" note is coalesced into a single run-status entry
+	// and suppressed on the second wait by capacityWaitNotedKey — not one entry
+	// per tick (#1177).
+	if got := r.loadRunStatus(1); len(got) != 1 {
+		t.Fatalf("run-status entries after two capacity waits = %d, want 1: %v", len(got), got)
+	} else if got[0].Count != 1 {
+		t.Errorf("capacity note count = %d, want 1 (suppressed on the second wait)", got[0].Count)
 	}
 	if r.stats.capacityWaited == 0 {
-		t.Errorf("capacityWaited = 0, want the wait counted on every tick even when the comment is suppressed")
+		t.Errorf("capacityWaited = 0, want the wait counted on every tick even when the note is suppressed")
 	}
 }
 
