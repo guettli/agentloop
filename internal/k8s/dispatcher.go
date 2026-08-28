@@ -44,10 +44,11 @@ const workerTerminationGraceSecs int64 = 120
 
 // kindLabel identifies which agentloop lane a worker Job belongs to
 // (agent.KindIssue for the label state machine, agent.KindAnswer for the
-// mention-answer lane). Both lanes share loop and issue labels, so Adopt
-// relies on this label to keep answer-lane Jobs out of the issue's
-// agent.lock (issue #852). Jobs created before the label existed have no
-// kind label and are treated as KindIssue for rollout compatibility.
+// mention-answer lane, agent.KindChat for the repo-scoped chat lane). The
+// lanes share loop and issue labels, so Adopt relies on this label to keep
+// the non-issue lanes' Jobs out of the issue's agent.lock (issue #852). Jobs
+// created before the label existed have no kind label and are treated as
+// KindIssue for rollout compatibility.
 const kindLabel = "agentloop.io/kind"
 
 // JobDispatcher launches each agent run as its own batch/v1.Job and reports
