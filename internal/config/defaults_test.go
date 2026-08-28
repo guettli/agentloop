@@ -149,6 +149,36 @@ func TestDefaultCodePromptEnablesAutoMerge(t *testing.T) {
 	}
 }
 
+// The built-in "alert-report" prompt (issue #1247) is a standalone loop that
+// root-causes a firing alert from a machine-generated report. Its labels drive
+// the loop/alert-report -> loop/alert-report-reviewed state machine, and the
+// body's load-bearing guidance is that this phase concludes only — it never
+// opens a PR — so guard both against silent regression the way the plan/triage
+// prompt tests do.
+func TestDefaultAlertReportPrompt(t *testing.T) {
+	alert, err := LoadDefaultPrompt("alert-report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alert.InputLabel != "loop/alert-report" {
+		t.Errorf("alert-report InputLabel = %q, want loop/alert-report", alert.InputLabel)
+	}
+	if alert.InProcessLabel != "loop/alert-report-in-process" {
+		t.Errorf("alert-report InProcessLabel = %q, want loop/alert-report-in-process", alert.InProcessLabel)
+	}
+	if alert.OutputLabel != "loop/alert-report-reviewed" {
+		t.Errorf("alert-report OutputLabel = %q, want loop/alert-report-reviewed", alert.OutputLabel)
+	}
+	if alert.Concurrency != 1 {
+		t.Errorf("alert-report Concurrency = %d, want 1", alert.Concurrency)
+	}
+	for _, phrase := range []string{"root-cause", "conclusion", "Do **not**", "loop/code"} {
+		if !strings.Contains(alert.Body, phrase) {
+			t.Errorf("alert-report body is missing %q", phrase)
+		}
+	}
+}
+
 // A user file with `default: plan` adopts the built-in's body, concurrency,
 // timeout and routes while keeping whatever the user explicitly set in
 // front-matter (here: an override of the InputLabel).

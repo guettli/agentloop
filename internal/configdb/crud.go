@@ -81,8 +81,9 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			webhook_secret, worker_image, devcontainer,
 			acpx_config,
 			chat_enabled, chat_question_route, chat_retention_sec,
-			repo_triggered_jobs, repo_job_service_account
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			repo_triggered_jobs, repo_job_service_account,
+			repo_routing_enabled
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
@@ -91,6 +92,7 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 		r.AcpxConfigYAML,
 		boolToInt(cfg.Chat.Enabled), cfg.Chat.QuestionRoute, durationToSec(cfg.Chat.Retention),
 		boolToInt(cfg.RepoTriggeredJobs), cfg.RepoJobServiceAccount,
+		boolToInt(cfg.RepoRoutingEnabled),
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -343,6 +345,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		chatRetentionSec                        int64
 		repoTriggeredJobs                       int
 		repoJobServiceAccount                   string
+		repoRoutingEnabled                      int
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
@@ -351,7 +354,8 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		       webhook_secret, worker_image, devcontainer,
 		       acpx_config,
 		       chat_enabled, chat_question_route, chat_retention_sec,
-		       repo_triggered_jobs, repo_job_service_account
+		       repo_triggered_jobs, repo_job_service_account,
+		       repo_routing_enabled
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -363,6 +367,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&acpxConfig,
 		&chatEnabled, &chatQuestionRoute, &chatRetentionSec,
 		&repoTriggeredJobs, &repoJobServiceAccount,
+		&repoRoutingEnabled,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -392,6 +397,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 			},
 			RepoTriggeredJobs:     repoTriggeredJobs != 0,
 			RepoJobServiceAccount: repoJobServiceAccount,
+			RepoRoutingEnabled:    repoRoutingEnabled != 0,
 		},
 		Builtin:        map[string]bool{},
 		AcpxConfigYAML: acpxConfig,

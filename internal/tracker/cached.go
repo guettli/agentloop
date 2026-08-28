@@ -846,6 +846,18 @@ func (c *CachedClient) ReopenIssue(ctx context.Context, number int) error {
 	return nil
 }
 
+// TransferIssue forwards to the live client and marks the source issue dirty:
+// after a successful transfer the issue no longer lives in this repo, so the
+// mirror row must be re-fetched (the forge reports it as not-found / moved).
+func (c *CachedClient) TransferIssue(ctx context.Context, number int, targetOwner, targetRepo string) (string, error) {
+	url, err := c.under.TransferIssue(ctx, number, targetOwner, targetRepo)
+	if err != nil {
+		return "", err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.IssueKey(number))
+	return url, nil
+}
+
 func (c *CachedClient) ClosePR(ctx context.Context, number int) error {
 	if err := c.under.ClosePR(ctx, number); err != nil {
 		return err

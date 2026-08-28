@@ -36,6 +36,11 @@ func (r *Runner) notifySupervisor(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list %q: %w", SupervisorLabel, err)
 	}
+	// Record the current level for the agentloop_issues_need_supervisor gauge so
+	// Alertmanager can page on outstanding escalations without shoutrrr (see
+	// docs/alerting). The scheduler always wires a notifier — a no-op one when no
+	// URLs are configured — so this runs for Alertmanager-only setups too.
+	r.stats.needSupervisor = len(issues)
 	seen := map[int]bool{}
 	var errs []error
 	for _, issue := range issues {

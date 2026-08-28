@@ -50,3 +50,23 @@ func ListTree(ctx context.Context, dir, sha string) ([]TreeEntry, error) {
 	}
 	return entries, nil
 }
+
+// PathExistsAtRef reports whether a single repo-relative path is present as a
+// blob at the given commit-ish, without reading any file contents or listing
+// the whole tree. It shells out to `git ls-tree <sha> -- <path>`, which prints
+// one record when the path exists and nothing when it does not (exit 0 either
+// way); a non-zero exit (e.g. an unresolvable ref) surfaces as an error so a
+// transient git failure is never mistaken for "absent".
+func PathExistsAtRef(ctx context.Context, dir, sha, path string) (bool, error) {
+	if sha == "" {
+		return false, fmt.Errorf("clone.PathExistsAtRef: empty sha")
+	}
+	if path == "" {
+		return false, fmt.Errorf("clone.PathExistsAtRef: empty path")
+	}
+	out, err := gitOutputCmdBytes(ctx, dir, "ls-tree", sha, "--", path)
+	if err != nil {
+		return false, err
+	}
+	return len(strings.TrimSpace(string(out))) > 0, nil
+}

@@ -152,6 +152,22 @@ func TestRecordTickAccumulates(t *testing.T) {
 	)
 }
 
+// The supervisor escalation gauge tracks the current level: it reflects the
+// latest tick's count (not an accumulation) so Alertmanager can page on `> 0`
+// and recover once a human clears the last escalation.
+func TestRecordTickIssuesNeedSupervisorGauge(t *testing.T) {
+	r := NewRegistry()
+	t0 := time.Unix(1700000000, 0)
+
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 2}, time.Second, t0, nil)
+	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 2`)
+
+	// A later tick with the escalation cleared drops the gauge back to zero
+	// rather than leaving it stuck at the peak.
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 0}, time.Second, t0.Add(time.Minute), nil)
+	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 0`)
+}
+
 func TestHandlerServesPrometheusTextWithBuildInfo(t *testing.T) {
 	r := NewRegistry()
 	r.RecordTick("alpha", Snapshot{Started: 1}, time.Second, time.Unix(1700000000, 0), nil)
