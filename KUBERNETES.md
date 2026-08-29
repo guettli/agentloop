@@ -1185,6 +1185,28 @@ forge-token examples above (`internal/k8s/dispatcher.go`,
 adding an `envFrom` to the worker template — the convention just lets you add
 repo- and issue-scoped Secrets without editing the template.
 
+**Live production observability (read-only).** The worker image bakes
+`clickhouse-client` and `grpcurl`, so agents can query the production
+observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
+(logs + traces) and Parca (CPU profiles) — the same systems the weekly
+`monitoring-report` reviews (issue #1132). Inject the endpoints and a
+**read-only** credential on `agentloop-worker-secrets`:
+
+```sh
+kubectl -n agentloop create secret generic agentloop-worker-secrets \
+  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
+  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
+  --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
+  --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
+  --from-literal=OTEL_CLICKHOUSE_DATABASE=otel
+```
+
+See [docs/worker-secrets.md](docs/worker-secrets.md) for the full key table and
+`AGENTS.md` for the query recipes. `OTEL_CLICKHOUSE_PASSWORD` is scrubbed from
+agent output by `internal/redact`; the rest are credential-free endpoints.
+
 ## Operational notes
 
 - **Replicas.** `daemon` must stay at one replica (no leader election).

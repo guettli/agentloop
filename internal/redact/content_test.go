@@ -59,6 +59,19 @@ func TestContentRedactsClickHousePassword(t *testing.T) {
 	}
 }
 
+func TestContentRedactsOtelClickHousePassword(t *testing.T) {
+	clearSecretEnv(t)
+	// The prod-scoped observability read password (issue #1132) — passed to
+	// clickhouse-client as --password — must be scrubbed from any agent output
+	// bound for an issue/PR just like the tenant-scoped CLICKHOUSE_PASSWORD is.
+	pw := "otelReadPW0123456789abcdef"
+	t.Setenv("OTEL_CLICKHOUSE_PASSWORD", pw)
+	got := Content("clickhouse-client --password " + pw + " --query 'select 1'")
+	if strings.Contains(got, pw) {
+		t.Errorf("OTEL_CLICKHOUSE_PASSWORD leaked through Content: %q", got)
+	}
+}
+
 func TestContentSkipsShortEnvValues(t *testing.T) {
 	clearSecretEnv(t)
 	t.Setenv("GITHUB_TOKEN", "short") // below minSecretLen

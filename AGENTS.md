@@ -17,6 +17,49 @@
 - All outbound issue/PR/comment text is redacted at the `internal/tracker.Client` write boundary (`CreateComment`, `UpdateIssueBody`, `CreateIssue`, `CreatePR`, `UpdatePRBody`) via `internal/redact.Content` — do not bypass. Add new secret sources to `redact.SecretEnvVars` so they are scrubbed automatically.
 - The config DB `webhook_secret` column is a per-repo *override*; empty is normal (the daemon falls back to the daemon-wide `AGENTLOOP_WEBHOOK_SECRET`). Empty does **not** mean webhooks are off — never gate behaviour or UI on it. The authoritative wired state is `mirrorRegistry.webhookStatusFor`, which trusts an observed signature-verified delivery over the auto-install outcome (a failed install on a repo whose hook is already installed is not "no webhook" — issue #964). See KUBERNETES.md "Webhooks".
 
+## Querying production observability (read-only)
+
+Workers can read the production observability stack **live** when the operator
+has provisioned the credentials into `agentloop-worker-secrets` (see
+`docs/worker-secrets.md`). All access is **read-only** and reaches the `tc`
+cluster over WireGuard. The env vars are **optional** — check they are set
+before relying on them, and skip gracefully if the loop has not been granted
+access. The query CLIs (`clickhouse-client`, `grpcurl`) are baked into the
+worker image and enforced by `agentloop doctor --profile worker`.
+
+- **Metrics — VictoriaMetrics** (`$VICTORIAMETRICS_URL`, Prometheus HTTP API,
+  no auth). Query with the already-present `curl`:
+
+  ```sh
+  curl -sG "$VICTORIAMETRICS_URL/api/v1/query" \
+    --data-urlencode 'query=min(node_memory_MemAvailable_bytes) by (instance)'
+  ```
+
+- **Logs + traces — otelhouse ClickHouse** (native protocol, port 9000, via
+  `clickhouse-client`). Credentials are the `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`
+  env vars (distinct from the daemon's own tenant-scoped `CLICKHOUSE_DSN`). Data
+  lands in `otel_logs` and `otel_traces`:
+
+  ```sh
+  clickhouse-client --host "$OTEL_CLICKHOUSE_HOST" --port "$OTEL_CLICKHOUSE_PORT" \
+    --user "$OTEL_CLICKHOUSE_USER" --password "$OTEL_CLICKHOUSE_PASSWORD" \
+    --database "$OTEL_CLICKHOUSE_DATABASE" --query \
+    "SELECT SeverityText, count() FROM otel_logs
+     WHERE Timestamp > now() - INTERVAL 1 HOUR GROUP BY SeverityText"
+  ```
+
+- **CPU profiles — Parca** (`$PARCA_ADDR`, ConnectRPC/gRPC, plaintext, no auth),
+  via `grpcurl`:
+
+  ```sh
+  grpcurl -plaintext "$PARCA_ADDR" list
+  grpcurl -plaintext -d '{}' "$PARCA_ADDR" \
+    parca.query.v1alpha1.QueryService/ProfileTypes
+  ```
+
+These are the same systems the weekly `monitoring-report` reviews, but reachable
+live rather than only through a pre-generated report.
+
 ## RunStore & run directories (don't regress #1228)
 
 - **The `run-` prefix in `NNNN.meta/` is load-bearing.** Per-run artifacts live in `NNNN.meta/run-<timestamp>/`, and the grpc RunStore parses that name back into a `runstore.RunRef` for the wire (`ParseRunDir` *requires* the `run-` prefix and a parseable timestamp), so you cannot rename a run dir out of that shape. The environment-snapshot sibling `run-sess-<session>` (`runissue.go` `sessionSnapshotKeyDir`) shares the prefix on purpose — it must stay `RunRef`-addressable too.

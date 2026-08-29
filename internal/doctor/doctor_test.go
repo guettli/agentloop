@@ -239,7 +239,7 @@ func TestDefaultToolsCoversNamedContract(t *testing.T) {
 	// The issue names these tools explicitly; the default list must carry at
 	// least each of them. The hook runner is expressed as a "prek|pre-commit"
 	// alternative group so an image shipping either binary satisfies it.
-	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "prek|pre-commit"}
+	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "prek|pre-commit", "clickhouse-client", "grpcurl"}
 	got := DefaultTools()
 	have := make(map[string]bool, len(got))
 	for _, name := range got {
