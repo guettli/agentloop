@@ -45,6 +45,27 @@
       datasourceTemplate: "github-releases",
       extractVersionTemplate: "^v(?<version>.+)$",
     },
+    // grpcurl and clickhouse-client are the prod-observability query CLIs
+    // baked into the worker image at pinned versions (docker/Dockerfile,
+    // issue #1132). No built-in manager sees these ARG pins, so track them
+    // here: grpcurl against its GitHub releases (v-prefixed tags), and
+    // clickhouse against the clickhouse-server image tags on Docker Hub,
+    // whose versions match the packages.clickhouse.com tgz filenames.
+    {
+      customType: "regex",
+      fileMatch: ["^docker/Dockerfile$"],
+      matchStrings: ["GRPCURL_VERSION=(?<currentValue>\\S+)"],
+      depNameTemplate: "fullstorydev/grpcurl",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.+)$",
+    },
+    {
+      customType: "regex",
+      fileMatch: ["^docker/Dockerfile$"],
+      matchStrings: ["CLICKHOUSE_VERSION=(?<currentValue>\\S+)"],
+      depNameTemplate: "clickhouse/clickhouse-server",
+      datasourceTemplate: "docker",
+    },
   ],
 
   // Group updates whenever the same version is pinned in more than
