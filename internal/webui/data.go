@@ -1157,7 +1157,7 @@ func (d *Data) FindRepo(name string) (*config.Repo, error) {
 // view loads only a window at a time via IssuesWindow — this method stays for
 // callers (mainly tests and Summaries) that need the full slice.
 func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
-	out, _, err := d.issues(loopName, now)
+	out, _, _, err := d.issues(loopName, now)
 	return out, err
 }
 
@@ -1609,9 +1609,30 @@ func groupRunCosts(m map[string]*RunCostGroup) []RunCostGroup {
 // filter. The zero IssueFilter matches everything and preserves the legacy
 // behaviour.
 func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, filter IssueFilter) ([]IssueView, int, error) {
-	all, _, err := d.issues(loopName, now)
+	views, total, _, err := d.issuesWindowTimed(loopName, offset, limit, now, filter)
+	return views, total, err
+}
+
+// windowTimings captures IssuesWindow's per-phase wall-clock so the loop-page
+// handler can surface it (Server-Timing header + slog) and the operator can
+// see which phase — the per-issue reads, the in-memory filter — dominates
+// rather than guessing. See issue #967.
+type windowTimings struct {
+	Issues issuesTimings // the underlying issues() read (dir + readIssue×N + sort)
+	Filter time.Duration // applyFilter over the full set
+	Total  time.Duration // whole IssuesWindow call
+}
+
+// issuesWindowTimed is IssuesWindow with the per-phase timings exposed. The
+// public IssuesWindow wraps it (dropping the timings) so its many existing
+// callers keep the smaller signature; only ListLoopIssues needs the numbers.
+func (d *Data) issuesWindowTimed(loopName string, offset, limit int, now time.Time, filter IssueFilter) ([]IssueView, int, windowTimings, error) {
+	start := time.Now()
+	var t windowTimings
+	all, _, it, err := d.issues(loopName, now)
+	t.Issues = it
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
 	if offset < 0 {
 		offset = 0
@@ -1622,16 +1643,19 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, f
 	if limit > MaxIssuePageSize {
 		limit = MaxIssuePageSize
 	}
+	filterStart := time.Now()
 	matched := applyFilter(all, filter, d.ciGatesFor(loopName), d.agentLabelsForLoop(loopName), now)
+	t.Filter = time.Since(filterStart)
 	total := len(matched)
+	t.Total = time.Since(start)
 	if offset >= total {
-		return nil, total, nil
+		return nil, total, t, nil
 	}
 	end := offset + limit
 	if end > total {
 		end = total
 	}
-	return matched[offset:end], total, nil
+	return matched[offset:end], total, t, nil
 }
 
 // ciGatesFor returns the CIGateLabel-by-prompt map for one loop. Returns nil
@@ -1672,22 +1696,47 @@ func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string,
 	return out
 }
 
+// issuesTimings captures the per-phase wall-clock of one issues() read so the
+// caller — and the /loops/:name page's Server-Timing header — can attribute
+// the loop page's latency to a phase instead of guessing which of the many
+// per-issue meta reads dominates. See issue #967 ("measure, don't guess").
+type issuesTimings struct {
+	ReadDir       time.Duration // os.ReadDir of the loop's issues directory
+	ReadIssues    time.Duration // sum of every readIssue call
+	ReadIssuesMax time.Duration // slowest single readIssue
+	Sort          time.Duration // final loop-view sort
+	Total         time.Duration // whole issues() call
+	Entries       int           // directory entries scanned
+	Loaded        int           // issues actually materialised
+	SlowestIssue  int           // issue number behind ReadIssuesMax
+}
+
 // issues is the shared read path. It materialises every IssueView for the
 // loop and applies the loop-view sort. The two callers differ only in whether
 // they take the full slice or a window of it.
-func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) {
+//
+// Every call emits a single "webui: issues() built" debug line with the
+// per-phase timings (issue #967). It is logged here — the one place every
+// loop-issue read funnels through — rather than per readIssue so the routine
+// SSE-tick cadence does not flood stdout, mirroring Summaries/RecentIssues.
+func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesTimings, error) {
+	start := time.Now()
+	var t issuesTimings
 	l, err := d.FindRepo(loopName)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
 	issuesDir := filepath.Join(d.DataDir, loopName, "issues")
+	readDirStart := time.Now()
 	entries, err := os.ReadDir(issuesDir)
+	t.ReadDir = time.Since(readDirStart)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
+		return nil, 0, t, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
+	t.Entries = len(entries)
 	out := make([]IssueView, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -1697,12 +1746,21 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		if !ok {
 			continue
 		}
+		riStart := time.Now()
 		v, err := d.readIssue(loopName, n, l, now)
+		elapsed := time.Since(riStart)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, t, err
+		}
+		t.ReadIssues += elapsed
+		if elapsed > t.ReadIssuesMax {
+			t.ReadIssuesMax = elapsed
+			t.SlowestIssue = n
 		}
 		out = append(out, v)
 	}
+	t.Loaded = len(out)
+	sortStart := time.Now()
 	sort.SliceStable(out, func(i, j int) bool {
 		// Primary: LatestRunStart desc, with no-run issues sinking to the
 		// bottom. Tiebreaker: issue number desc, so the newest issue still
@@ -1716,7 +1774,20 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		}
 		return a.Number > b.Number
 	})
-	return out, len(out), nil
+	t.Sort = time.Since(sortStart)
+	t.Total = time.Since(start)
+	slog.Debug("webui: issues() built",
+		"component", "webui",
+		"loop", loopName,
+		"entries_scanned", t.Entries,
+		"issues_loaded", t.Loaded,
+		"read_dir_ms", t.ReadDir.Milliseconds(),
+		"read_issues_ms", t.ReadIssues.Milliseconds(),
+		"read_issues_max_ms", t.ReadIssuesMax.Milliseconds(),
+		"slowest_issue", t.SlowestIssue,
+		"sort_ms", t.Sort.Milliseconds(),
+		"duration_ms", t.Total.Milliseconds())
+	return out, len(out), t, nil
 }
 
 // RecentIssueRow is one entry of the cross-loop "last issues" strip surfaced
@@ -1785,7 +1856,7 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 	// count varies wildly so this is just a hint, not a bound.
 	out := make([]RecentIssueRow, 0, len(loops)*4)
 	for _, lv := range loops {
-		issues, _, err := d.issues(lv.Name, now)
+		issues, _, _, err := d.issues(lv.Name, now)
 		if err != nil {
 			continue
 		}
@@ -1911,7 +1982,7 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	}
 	view := WaitingForYouView{Counts: make(map[string]int, len(loops))}
 	for _, lv := range loops {
-		issues, _, err := d.issues(lv.Name, now)
+		issues, _, _, err := d.issues(lv.Name, now)
 		if err != nil {
 			continue
 		}
