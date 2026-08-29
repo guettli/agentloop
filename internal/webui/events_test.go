@@ -476,6 +476,142 @@ func TestPollerLatestDashboard(t *testing.T) {
 	}
 }
 
+// TestWarmDashboardPopulatesCacheBeforeServing proves the cold-start fix
+// (issue #1017): WarmDashboard installs a Poller and runs one synchronous
+// dashboard tick, so the very first GetDashboard request is served from the
+// cache instead of paying a live scan. Without warming, latestDashboardJSON
+// returns nil until the background Poller's first tick lands.
+func TestWarmDashboardPopulatesCacheBeforeServing(t *testing.T) {
+	s, _ := newTestServer(t)
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 42, "plan",
+		time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+
+	// Before warming, no Poller is installed, so the cache is empty and a
+	// request would fall through to a live compute.
+	if got := s.latestDashboardJSON(); got != nil {
+		t.Fatalf("latestDashboardJSON before WarmDashboard = %s, want nil", got)
+	}
+
+	s.WarmDashboard()
+
+	cached := s.latestDashboardJSON()
+	if len(cached) == 0 {
+		t.Fatal("latestDashboardJSON after WarmDashboard is empty; want the cached DashboardView")
+	}
+	var dv apiv1.DashboardView
+	if err := json.Unmarshal(cached, &dv); err != nil {
+		t.Fatalf("warmed cache is not a DashboardView: %v", err)
+	}
+	if _, ok := dv.PerLoop["demo"]; !ok {
+		t.Errorf("warmed dashboard missing PerLoop[demo]: %+v", dv)
+	}
+}
+
+// TestRunEventPollerReusesWarmedPoller proves RunEventPoller does not discard
+// the snapshot WarmDashboard produced: it adopts the already-installed Poller
+// rather than constructing a fresh one, so the cache stays populated across
+// the hand-off from warm-up to the background tick loop (issue #1017).
+func TestRunEventPollerReusesWarmedPoller(t *testing.T) {
+	s, _ := newTestServer(t)
+	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 7, "plan",
+		time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+
+	s.WarmDashboard()
+	s.pollerMu.Lock()
+	warmed := s.poller
+	s.pollerMu.Unlock()
+	if warmed == nil {
+		t.Fatal("WarmDashboard did not install a Poller")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		close(started)
+		s.RunEventPoller(ctx)
+		close(done)
+	}()
+	<-started
+
+	// The running Poller must be the very instance WarmDashboard installed,
+	// otherwise the warm snapshot was thrown away.
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.pollerMu.Lock()
+		running := s.poller
+		s.pollerMu.Unlock()
+		if running == warmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("RunEventPoller installed a different Poller (%p) than the warmed one (%p)", running, warmed)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The cache remains populated the whole time.
+	if got := s.latestDashboardJSON(); len(got) == 0 {
+		t.Fatal("dashboard cache emptied after RunEventPoller adopted the warmed Poller")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunEventPoller did not exit on context cancel")
+	}
+}
+
+// TestLatestDashboardConcurrentWithTicks guards the lock-granularity property
+// from issue #1017: a cached dashboard read (latestDashboardJSON → pollerMu →
+// LatestDashboard → dashboardMu) must never block on the disk scan a tick
+// runs. tickDashboard holds dashboardMu only around the byte-swap, never
+// around Summaries/RecentIssues, so hammering the reader while the background
+// Poller ticks stays contention-free. Run under -race, this also proves the
+// two goroutines share lastDashboard safely.
+func TestLatestDashboardConcurrentWithTicks(t *testing.T) {
+	s, _ := newTestServer(t)
+	for i := 1; i <= 5; i++ {
+		writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", i, "plan",
+			time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	}
+	s.WarmDashboard()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pollerDone := make(chan struct{})
+	go func() {
+		s.pollerMu.Lock()
+		p := s.poller
+		s.pollerMu.Unlock()
+		p.Interval = time.Millisecond
+		s.RunEventPoller(ctx)
+		close(pollerDone)
+	}()
+
+	// Hammer the cached read while the Poller ticks. Every read must return a
+	// non-empty snapshot promptly; a read that blocked on the tick's scan
+	// would stall this loop well past the deadline.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	reads := 0
+	for time.Now().Before(deadline) {
+		if got := s.latestDashboardJSON(); len(got) == 0 {
+			t.Fatal("latestDashboardJSON returned empty while ticks were running")
+		}
+		reads++
+	}
+	if reads == 0 {
+		t.Fatal("no reads completed; the cached accessor blocked on the tick")
+	}
+
+	cancel()
+	select {
+	case <-pollerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunEventPoller did not exit on context cancel")
+	}
+}
+
 // TestPollerRunRespectsContextCancel proves the Poller goroutine exits when
 // its context is cancelled — the daemon relies on this for shutdown.
 func TestPollerRunRespectsContextCancel(t *testing.T) {
