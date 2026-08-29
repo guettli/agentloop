@@ -254,6 +254,27 @@ The workflow mints the trace id itself (`TRACEPARENT`), so the run's summary
 can deep-link to `/ci/<TRACE_ID>` before `dagger check` has produced a single
 span.
 
+## Agents can query the production observability stack
+
+Beyond agentloop's own telemetry, worker agents can read the **production
+observability stack** live — the same VictoriaMetrics (metrics), otelhouse
+ClickHouse (logs + traces) and Parca (CPU profiles) the weekly
+`monitoring-report` reviews — instead of only reading a pre-generated report
+(issue #1132). This is a broader read scope than the daemon's tenant-scoped
+`CLICKHOUSE_DSN` (`agentloop_ro`, row-policy-limited to agentloop's own rows),
+so it needs its own **read-only** credential.
+
+The worker image bakes the two extra query CLIs — `clickhouse-client` (native
+protocol) and `grpcurl` (Parca's ConnectRPC API); VictoriaMetrics' Prometheus
+HTTP API is reached with `curl`. All three are enforced by
+`agentloop doctor --profile worker`. The endpoints and credential are injected
+by the operator as env vars on the `agentloop-worker-secrets` convention Secret
+(`VICTORIAMETRICS_URL`, `PARCA_ADDR`,
+`OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`) — see
+[worker-secrets.md](worker-secrets.md) for the key table and `AGENTS.md` for the
+query recipes. Access is read-only and optional: absent the Secret keys, agents
+simply cannot query, and nothing else changes.
+
 ## The forge API budget dashboard
 
 The agentloop UI does not render arbitrary meters, but the daemon exposes

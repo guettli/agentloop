@@ -84,3 +84,40 @@ The agent can now `kubectl get ...` against that cluster, scoped to that repo's
 workers only. See the read-only role notes in the syself tool for what
 `read-all-except-secrets` allows (everything read except Secrets and
 exec/attach/port-forward/proxy).
+
+## Example: read-only access to the production observability stack
+
+Grant agents live **read** access to the same VictoriaMetrics / otelhouse
+ClickHouse / Parca stack the weekly `monitoring-report` reviews, so they can
+query metrics, logs, traces and CPU profiles directly instead of only reading a
+pre-generated report (issue #1132). The query CLIs — `clickhouse-client` and
+`grpcurl` — are baked into the worker image; only the endpoints and read
+credentials are injected here. `curl` (for VictoriaMetrics' Prometheus HTTP
+API) is already present.
+
+Put the endpoints and credentials on the **instance** Secret so every worker
+gets them (all access is read-only):
+
+```sh
+kubectl -n agentloop create secret generic agentloop-worker-secrets \
+  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
+  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
+  --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
+  --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
+  --from-literal=OTEL_CLICKHOUSE_DATABASE=otel
+```
+
+| Key | System | Notes |
+|---|---|---|
+| `VICTORIAMETRICS_URL` | metrics | Prometheus HTTP API, no auth. Reuses the name the daemon reads. |
+| `PARCA_ADDR` | CPU profiles | Parca ConnectRPC address (`host:port`), plaintext, no auth. |
+| `OTEL_CLICKHOUSE_HOST` / `_PORT` | logs + traces | ClickHouse native protocol (port 9000). |
+| `OTEL_CLICKHOUSE_USER` / `_PASSWORD` | logs + traces | A read-only user, **distinct** from the daemon's tenant-scoped `CLICKHOUSE_DSN`. `_PASSWORD` is scrubbed from agent output by `internal/redact`. |
+| `OTEL_CLICKHOUSE_DATABASE` | logs + traces | Usually `otel` (the `otel_logs` / `otel_traces` tables). |
+
+Endpoints above are the `tc` cluster's WireGuard-reachable host (`10.0.0.10`);
+substitute your own. AGENTS.md documents the query recipes agents use against
+these vars. Provision a **read-only** ClickHouse user — agents must never be
+handed a write- or admin-capable credential.
