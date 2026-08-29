@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
@@ -898,6 +899,13 @@ type Data struct {
 	// to fetch PR branches from the forge (issue #679). Empty means public
 	// or already-authenticated fetches.
 	HelperCmd string
+
+	// prFetchInFlight coalesces the background clone-cache refreshes that
+	// PRDiff kicks off when it serves a diff from already-present local refs
+	// (issue #1015). Keyed by clone-cache dir, it stops a burst of diff views
+	// for the same loop from spawning a pile of concurrent `git fetch`
+	// processes. Zero value is a usable empty set.
+	prFetchInFlight sync.Map
 }
 
 // ErrNoPRLookup is returned by [Data.PRDiff] when Data has no PRLookup
@@ -2140,15 +2148,27 @@ type PRDiffView struct {
 	Files        []PRDiffFile
 }
 
+// PRDiffFetchTimeout bounds the `git fetch` that [Data.PRDiff] runs against
+// the forge (issue #1015). It caps both the inline fetch taken when a PR's
+// refs are not yet in the clone-cache and the background refresh kicked off
+// when they are, so a slow, rate-limited or hung forge cannot stall the HTTP
+// handler serving the diff.
+const PRDiffFetchTimeout = 5 * time.Second
+
 // PRDiff computes the three-dot diff between a PR's base and head branches
 // using the shared clone-cache. The PR is located from per-issue meta
 // (code-pr-number, falling back to plan-pr-number) and its branch names are
 // resolved via [Data.PRLookup]. Returns [fs.ErrNotExist] when the issue has
 // no recorded PR, [ErrNoPRLookup] when PRLookup is unwired.
 //
-// The fetch step contacts the forge exactly once per call, so the diff view
-// stays useful even offline — a subsequent load of the same PR reuses the
-// cached refs when the forge is unreachable.
+// The diff is served local-first: when both refs are already present in the
+// clone-cache (the common case — the daemon's mirror keeps them fresh) the
+// diff is built straight from local objects with no inline network call, and
+// a bounded background fetch refreshes the cache for the next load. Only when
+// a required ref is missing locally does PRDiff fetch inline, and that fetch
+// is capped at [PRDiffFetchTimeout] so a slow forge cannot stall the response
+// — on timeout it falls through to whatever refs exist locally. The view thus
+// stays useful even offline.
 func (d *Data) PRDiff(loopName string, number int) (PRDiffView, error) {
 	if _, err := d.FindRepo(loopName); err != nil {
 		return PRDiffView{}, err
@@ -2186,21 +2206,44 @@ func (d *Data) PRDiff(loopName string, number int) (PRDiffView, error) {
 // clone-cache. Split out so tests can drive it with a hand-crafted PRInfo
 // without going through the per-issue meta lookup.
 func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
+	// Local resolve/diff steps touch only the object DB and are fast, so they
+	// run on a background context that a slow network fetch can never truncate.
 	ctx := context.Background()
 	cacheDir := filepath.Join(d.DataDir, loopName, "clone-cache")
 	if _, err := os.Stat(cacheDir); err != nil {
 		return PRDiffView{}, fmt.Errorf("webui: PRDiff: clone cache %s: %w", cacheDir, err)
 	}
-	// Best-effort fetch — the operator sees stale results if this fails but
-	// the page still renders.
-	_ = clone.FetchRefs(ctx, cacheDir, d.HelperCmd, info.BaseBranch, info.HeadBranch)
 
-	baseSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
-	if err != nil {
-		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve base %s: %w", info.BaseBranch, err)
+	// Local-first: resolve both refs from the clone-cache without touching the
+	// network. When both are already present the diff is served straight from
+	// local objects and the cache is refreshed in the background so the next
+	// load is fresh (issue #1015) — the HTTP handler never blocks on git fetch.
+	baseSHA, baseErr := clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
+	headSHA, headErr := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
+	if baseErr == nil && headErr == nil {
+		d.backgroundFetchRefs(cacheDir, info.BaseBranch, info.HeadBranch)
+	} else {
+		// A required ref is missing locally (first-ever view of this PR, or a
+		// branch pushed since the mirror last synced). Fetch inline, but bound
+		// the network call so a slow or rate-limited forge cannot stall the
+		// response indefinitely; on timeout we fall through to whatever refs
+		// already exist locally. Best-effort — the operator sees stale (or no)
+		// results if this fails but the page still renders.
+		fetchCtx, cancel := context.WithTimeout(ctx, PRDiffFetchTimeout)
+		_ = clone.FetchRefs(fetchCtx, cacheDir, d.HelperCmd, info.BaseBranch, info.HeadBranch)
+		cancel()
+		if baseErr != nil {
+			baseSHA, baseErr = clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
+		}
+		if headErr != nil {
+			headSHA, headErr = clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
+		}
 	}
-	headSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
-	if err != nil {
+
+	if baseErr != nil {
+		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve base %s: %w", info.BaseBranch, baseErr)
+	}
+	if headErr != nil {
 		// The head branch is gone (typical after merge + auto-delete on
 		// GitHub). Fall back to the mirror's last-known HeadSHA: the commit
 		// object is usually still present in the local pack even after the
@@ -2208,6 +2251,7 @@ func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
 		if info.HeadSHA == "" {
 			return PRDiffView{}, ErrPRRefsGone
 		}
+		var err error
 		headSHA, err = clone.ResolveRef(ctx, cacheDir, info.HeadSHA)
 		if err != nil {
 			return PRDiffView{}, ErrPRRefsGone
@@ -2276,6 +2320,28 @@ func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
 		view.Files = append(view.Files, f)
 	}
 	return view, nil
+}
+
+// backgroundFetchRefs refreshes a PR's refs in the clone-cache off the request
+// path (issue #1015). It returns immediately: the fetch runs in a detached
+// goroutine on its own [PRDiffFetchTimeout]-bounded context, so a slow forge
+// only makes the *next* diff view stale, never the current response. Fetches
+// are coalesced per clone-cache dir via prFetchInFlight so overlapping diff
+// views do not pile up concurrent `git fetch` processes. Failures are logged
+// at debug and otherwise ignored — the diff already rendered from local refs.
+func (d *Data) backgroundFetchRefs(cacheDir string, refs ...string) {
+	if _, inFlight := d.prFetchInFlight.LoadOrStore(cacheDir, struct{}{}); inFlight {
+		return // a refresh for this cache is already running
+	}
+	go func() {
+		defer d.prFetchInFlight.Delete(cacheDir)
+		ctx, cancel := context.WithTimeout(context.Background(), PRDiffFetchTimeout)
+		defer cancel()
+		if err := clone.FetchRefs(ctx, cacheDir, d.HelperCmd, refs...); err != nil {
+			slog.Debug("webui: PRDiff background ref refresh failed",
+				"cacheDir", cacheDir, "err", err)
+		}
+	}()
 }
 
 // IssueRuns returns the slice of runs starting at offset (newest-first),
