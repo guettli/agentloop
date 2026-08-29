@@ -424,19 +424,25 @@ type StartSpec struct {
 	TimedOut func() bool
 
 	// Kind names the lane this run belongs to: KindIssue for the label state
-	// machine (agent.lock) or KindAnswer for the mention-answer lane
-	// (answer.lock). The Kubernetes dispatcher stamps this on the worker Job
-	// so Adopt can filter out answer-lane Jobs — the two lanes share issue
-	// and loop labels but must never be conflated (issue #852). Empty is
-	// treated as KindIssue.
+	// machine (agent.lock), KindAnswer for the mention-answer lane
+	// (answer.lock), or KindChat for the repo-scoped chat lane (issue #1040,
+	// keyed by the chat id under the chat's own agent.lock). The Kubernetes
+	// dispatcher stamps this on the worker Job so Adopt can filter out the
+	// non-issue lanes — every lane shares issue and loop labels but must never
+	// be conflated (issue #852). Empty is treated as KindIssue.
 	Kind string
 }
 
-// KindIssue and KindAnswer are the recognised values for StartSpec.Kind. See
-// the Kind field for the invariant they preserve.
+// KindIssue, KindAnswer and KindChat are the recognised values for
+// StartSpec.Kind. See the Kind field for the invariant they preserve. Only
+// KindIssue runs are surfaced by Adopt; KindAnswer (mention-answer lane) and
+// KindChat (repo-scoped chat lane, issue #1040) each own their own lock and
+// are intentionally hidden from adoption so their Job name never overwrites
+// the issue's agent.lock.
 const (
 	KindIssue  = "issue"
 	KindAnswer = "answer"
+	KindChat   = "chat"
 	// KindRepoRoute is the repo-routing lane (issue #1047): a detection run
 	// that decides whether an issue belongs in a different configured repo.
 	// Like KindAnswer it is not the label-state-machine lane, so Adopt leaves

@@ -697,6 +697,14 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
 	}
+	// Repo-chat lane: a repo-scoped chat (issue #1023) has no forge issue and
+	// no label lane, so it rides neither the prompts nor the answer lane.
+	// scanRepoChats finalizes any completed run (appending the reply to the
+	// private thread) and dispatches a fresh read-only run for a chat with a
+	// pending human message (issue #1040). Disabled when Chat.Enabled is false.
+	if err := r.scanRepoChats(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo chats: %w", err))
+	}
 	// Repo-routing lane: when an issue reads as belonging in a different repo
 	// configured in this AgentLoop instance, offer to move it there after the
 	// author confirms. A no-op unless Config.RepoRoutingEnabled is set and
