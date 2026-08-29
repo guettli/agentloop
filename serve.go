@@ -191,6 +191,11 @@ func runWebUI(ctx context.Context, ln net.Listener, s *webui.Server) error {
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	// Populate the dashboard cache before accepting any request so the very
+	// first /api/v1/dashboard load is served from the snapshot instead of
+	// paying a cold full-disk scan in the unordered startup window (issue
+	// #1017). RunEventPoller below reuses this warmed Poller.
+	s.WarmDashboard()
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
 	// Drive the SSE /api/v1/events stream: poll the data layer and
