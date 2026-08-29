@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	forges "github.com/git-pkgs/forge"
@@ -34,6 +35,7 @@ import (
 	"github.com/guettli/agentloop/internal/gitcred"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
+	"github.com/guettli/agentloop/internal/runstore"
 )
 
 // repoChatsDirName is the per-loop directory that holds every repo-scoped
@@ -57,9 +59,12 @@ const repoChatCloneDirName = "clone"
 // optional per-issue Secret refs, so it must be a positive integer that cannot
 // collide with a real forge issue number. Basing it at two billion puts it far
 // above any real issue number a tracker will ever mint while staying well
-// inside int range. Every loop-side resource (clone, meta, lock) is keyed by
-// the chat id itself, so this number only ever identifies the worker Job.
-const repoChatKeyBase = 2_000_000_000
+// inside int range. It also routes the run's artifacts under the runstore's
+// chat-runs/ keyspace (runstore.ReservedChatKeyBase): the PV-free worker fetches
+// its prompt and writes its output through the gRPC runstore, which only accepts
+// run dirs shaped <loop>/{issues,chat-runs}/<n>.meta/run-<ts>. The clone and
+// lock stay keyed by the chat id.
+const repoChatKeyBase = runstore.ReservedChatKeyBase
 
 // repoChatFailureNote is appended to the thread as a system message when a run
 // produced no usable reply, so the human learns their message was not answered
@@ -91,10 +96,15 @@ func (r *Runner) repoChatStore(chatID string) *chatStore {
 	return newChatStoreAt(r.repoChatDir(chatID))
 }
 
-// repoChatMeta is the lane's private key-value + run-directory store, rooted at
-// the chat's agent/ subdir.
+// repoChatMeta is the lane's private key-value + run-directory store. It roots
+// at the loop's chat-runs/<key>.meta subtree — NOT under the chat dir — so the
+// run directory matches the gRPC runstore keyspace the PV-free worker speaks
+// (see repoChatKeyBase). The synthetic key routes it clear of the issues/ tree
+// and its per-issue enumerators (runstore.ReservedChatKeyBase).
 func (r *Runner) repoChatMeta(chatID string) *meta.Store {
-	return meta.New(filepath.Join(r.repoChatDir(chatID), repoChatAgentDirName))
+	dir := filepath.Join(filepath.Dir(r.IssuesDir), runstore.ChatRunsDirName,
+		strconv.Itoa(repoChatKey(chatID))+metaSuffix)
+	return meta.New(dir)
 }
 
 // repoChatCloneDir is the chat's discarded-after-run working tree.
