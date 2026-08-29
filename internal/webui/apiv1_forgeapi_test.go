@@ -247,6 +247,38 @@ func TestGetForgeAPIUsageStoreError(t *testing.T) {
 	}
 }
 
+// TestGetForgeAPIUsageTimeout: a store call that outlives the handler's
+// ClickHouse deadline surfaces as a distinct 504 + clickhouse-timeout code, not
+// the catch-all 503 that would mislabel a slow ClickHouse as "not configured"
+// (issue #1018).
+func TestGetForgeAPIUsageTimeout(t *testing.T) {
+	restore := clickHouseQueryTimeout
+	clickHouseQueryTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { clickHouseQueryTimeout = restore })
+
+	s, _ := newTestServer(t)
+	s.cfg.ForgeUsage = blockingUsageStore{}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/forge-api/usage", "")
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status %d, want 504; body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "clickhouse-timeout" {
+		t.Errorf("expected error code clickhouse-timeout, got %v", e.Code)
+	}
+}
+
+// blockingUsageStore models a ClickHouse that never answers: ForgeAPIUsage
+// blocks until the handler's context deadline fires, then returns that error.
+type blockingUsageStore struct{}
+
+func (blockingUsageStore) ForgeAPIUsage(ctx context.Context, _ time.Duration, _ forgeusage.GroupBy, _ int) ([]forgeusage.Row, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // TestGetForgeAPIUsageUnauthenticated: 401 without a session or bearer token.
 func TestGetForgeAPIUsageUnauthenticated(t *testing.T) {
 	s, _ := newTestServer(t)

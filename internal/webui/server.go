@@ -513,7 +513,8 @@ func (s *Server) routes() {
 	// it, and do not add a "just for local testing" bypass.
 	if s.cfg.Explore != nil {
 		s.mux.Handle(ExplorePrefix+"/", s.sessionGuard(
-			http.StripPrefix(ExplorePrefix, s.cfg.Explore)))
+			withContextTimeout(exploreQueryTimeout,
+				http.StripPrefix(ExplorePrefix, s.cfg.Explore))))
 		s.mux.HandleFunc("GET "+ExplorePrefix, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, ExplorePrefix+"/", http.StatusMovedPermanently)
 		})
