@@ -118,6 +118,62 @@ func TestCredentialsFingerprintDeterministic(t *testing.T) {
 	}
 }
 
+// TestClaudeCredentialHealth covers the four states the run-finish telemetry
+// snapshot must distinguish (issue #1179): no file at all, an unusable
+// expiresAt:0 token, a past expiry and a future one.
+func TestClaudeCredentialHealth(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Hour).UnixMilli()
+	past := now.Add(-time.Hour).UnixMilli()
+
+	tests := []struct {
+		name          string
+		body          []byte // nil ⇒ write no file
+		emptyHome     bool   // true ⇒ pass "" as home
+		wantConnected bool
+		wantExpired   bool
+		wantRaw       int64
+	}{
+		{name: "no file", wantConnected: false, wantExpired: true, wantRaw: 0},
+		{name: "empty home", emptyHome: true, wantConnected: false, wantExpired: true, wantRaw: 0},
+		{
+			name:          "expiresAt zero",
+			body:          []byte(`{"claudeAiOauth":{"accessToken":"abc","expiresAt":0}}`),
+			wantConnected: true, wantExpired: true, wantRaw: 0,
+		},
+		{
+			name: "past expiry",
+			body: mustJSON(t, map[string]any{
+				"claudeAiOauth": map[string]any{"accessToken": "abc", "expiresAt": past},
+			}),
+			wantConnected: true, wantExpired: true, wantRaw: past,
+		},
+		{
+			name: "future expiry",
+			body: mustJSON(t, map[string]any{
+				"claudeAiOauth": map[string]any{"accessToken": "abc", "expiresAt": future},
+			}),
+			wantConnected: true, wantExpired: false, wantRaw: future,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var home string
+			if !tc.emptyHome {
+				home = t.TempDir()
+			}
+			if tc.body != nil {
+				writeCredentials(t, home, tc.body)
+			}
+			connected, expired, raw := ClaudeCredentialHealth(home, now)
+			if connected != tc.wantConnected || expired != tc.wantExpired || raw != tc.wantRaw {
+				t.Errorf("ClaudeCredentialHealth = (connected=%v expired=%v raw=%d), want (connected=%v expired=%v raw=%d)",
+					connected, expired, raw, tc.wantConnected, tc.wantExpired, tc.wantRaw)
+			}
+		})
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

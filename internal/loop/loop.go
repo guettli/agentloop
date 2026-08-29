@@ -1802,12 +1802,62 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 }
 
 func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// Make this run's terminal decision observable in traces (issue #1179): a
+	// per-run child span carries which branch finishOne took (run.branch), how
+	// the failure was classified (run.errorKind), whether the auth-hold armed or
+	// was suppressed (auth.*), and a Claude credential-health snapshot (claude.*)
+	// — so a failed run is diagnosable from one otelhouse query instead of a
+	// code read. All attributes are gathered in the deferred closure below so
+	// they land exactly once regardless of which return path fires; the branch
+	// values are the fuller real taxonomy, not just the five headline outcomes.
+	ctx, span := tracing.Tracer().Start(ctx, "run.finish",
+		trace.WithAttributes(
+			attribute.String("agentloop.loop", r.Repo.Name),
+			attribute.Int("agentloop.issue", issue.Number)))
+	var (
+		runBranch, runErrorKind    string
+		authIsError, authHoldArmed bool
+		authHoldSkipReason         string
+	)
+	defer func() {
+		if runBranch != "" {
+			span.SetAttributes(attribute.String("run.branch", runBranch))
+		}
+		if runErrorKind != "" {
+			span.SetAttributes(attribute.String("run.errorKind", runErrorKind))
+		}
+		if authIsError {
+			span.SetAttributes(
+				attribute.Bool("auth.isAuthError", true),
+				attribute.Bool("auth.hold.armed", authHoldArmed))
+			if authHoldSkipReason != "" {
+				span.SetAttributes(attribute.String("auth.hold.skipReason", authHoldSkipReason))
+			}
+		}
+		// Snapshot credential health on EVERY run finish, not just auth
+		// failures, so the "expiresAt:0 yet not-expired" class of bug (the
+		// 2026-08-25 incident) is visible on any run's span.
+		connected, expired, expiresAtRaw := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
+		span.SetAttributes(
+			attribute.Bool("claude.connected", connected),
+			attribute.Bool("claude.expired", expired),
+			attribute.Int64("claude.expiresAtRaw", expiresAtRaw))
+		slog.InfoContext(ctx, "run outcome",
+			"component", "loop", "issue", issue.Number, "branch", runBranch,
+			"errorKind", runErrorKind, "authIsError", authIsError,
+			"authHoldArmed", authHoldArmed, "authHoldSkipReason", authHoldSkipReason,
+			"claudeConnected", connected, "claudeExpired", expired,
+			"claudeExpiresAtRaw", expiresAtRaw)
+		span.End()
+	}()
+
 	runDir, ok, err := r.store(issue.Number).LatestRunDir()
 	if err != nil {
 		return err
 	}
 	if !ok {
 		r.stats.finishedFail++
+		runBranch = "no-result"
 		return r.fail(ctx, issue, "agentloop: issue was in progress but no agent run was found.")
 	}
 	res, err := agent.ReadResult(runDir)
@@ -1834,10 +1884,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		} else {
 			switch kind {
 			case "infra":
+				runBranch, runErrorKind = "infra", "infra"
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
+				runBranch, runErrorKind = "timeout", "timeout"
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
 			case "oom":
+				runBranch, runErrorKind = "oom", "oom"
 				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
@@ -1857,11 +1910,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					Message: msg,
 				}, "unknown", r.now())
 				if reason == "MissingDevcontainerConfig" {
+					runBranch, runErrorKind = "no-result", "other"
 					note := fmt.Sprintf("agentloop: %s\n\nTo fix: add a `.devcontainer/devcontainer.json` or `Dockerfile` to the repository, or disable devcontainer mode in repo settings.", msg)
 					return r.fail(ctx, issue, note)
 				}
 			}
 		}
+		runBranch, runErrorKind = "no-result", "other"
 		var base string
 		if sf.Message != "" {
 			base = fmt.Sprintf("agentloop: %s", sf.Message) + stderrTail(runDir)
@@ -1898,6 +1953,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if sf.Message == "" {
 			sf.Message = res.ErrorMessage
 		}
+		runBranch, runErrorKind = "timeout", "timeout"
 		return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 	}
 	// Mid-flight Job timeout signature: the stream produced JSON (so the
@@ -1916,8 +1972,10 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else if kind == "timeout" {
+			runBranch, runErrorKind = "timeout", "timeout"
 			return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 		} else if kind == "oom" {
+			runBranch, runErrorKind = "oom", "oom"
 			return r.handleOOM(ctx, p, issue, sf, info, runDir)
 		}
 	}
@@ -1934,10 +1992,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		} else {
 			switch kind {
 			case "infra":
+				runBranch, runErrorKind = "infra", "infra"
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
+				runBranch, runErrorKind = "timeout", "timeout"
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 			case "oom":
+				runBranch, runErrorKind = "oom", "oom"
 				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeStartFailure(runDir, agent.StartFailure{
@@ -1949,6 +2010,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
+			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
 			// If .credentials.json was replaced AFTER this run was dispatched, the
 			// operator already reconnected mid-flight. Skip arming the fleet-wide
@@ -1957,6 +2019,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				return sErr
 			} else if haveStart {
 				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) {
+					authHoldSkipReason = "credentials-modified-after-start"
 					_ = lock.Release(r.lockPath(issue.Number))
 					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
 						return err
@@ -1966,9 +2029,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					return nil
 				}
 			}
+			authHoldArmed = true
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, ok := rateLimitWait(res, r.now()); ok {
+			runBranch, runErrorKind = "rate-limit", computeErrorKind(res, false)
 			// A pure rate-limit hit with zero cost did no billable work, so
 			// its per-run directory (acpx-config, prompt.md, output.json,
 			// run-stats.json) is pure clutter — it just gets pruned later and
@@ -2004,6 +2069,15 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
 		}
+		// An empty result (no usable stream) is a distinct outcome from a run
+		// that failed with a substantive error, so tag the branch accordingly
+		// (issue #1179) even though both share the writeRunStats/retry tail.
+		if resIsEmpty(res) {
+			runBranch = "empty"
+		} else {
+			runBranch = "result-failure"
+		}
+		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
@@ -2018,6 +2092,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir)+assistantMessagesNote(runDir))
 	}
+	runBranch = "success"
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
 	target, err := routeTarget(p, res.Route)
