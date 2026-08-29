@@ -241,6 +241,13 @@ type tickStats struct {
 	// agent-side failure in the per-tick summary (issue #1175).
 	oomEscalated int
 
+	// costCapped counts issues escalated to NeedSupervisor this tick because
+	// their cumulative estimated spend reached the per-issue cost cap
+	// (config.MaxIssueCostUSD). Distinct from finishedFail so an operator can
+	// tell a budget-exhaustion park from an agent-side failure in the per-tick
+	// summary (issue #976).
+	costCapped int
+
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
 	// the tracker (see reconcileCodePRs).
@@ -326,6 +333,7 @@ func (s *tickStats) log(loopName string) {
 		"timed_out", s.timedOut,
 		"oom_retried", s.oomRetried,
 		"oom_escalated", s.oomEscalated,
+		"cost_capped", s.costCapped,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)

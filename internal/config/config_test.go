@@ -118,6 +118,33 @@ usernames: [guettli]
 	}
 }
 
+// TestValidateMaxIssueCostUSD pins the per-issue cost cap validation: zero
+// (disabled) and any positive dollar amount are accepted, a negative cap is
+// rejected (issue #976).
+func TestValidateMaxIssueCostUSD(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			RepoURL:         "https://github.com/guettli/agentloop",
+			Usernames:       []string{"guettli"},
+			HeadBranch:      "main",
+			RateLimitWindow: DefaultRateLimitWindow,
+			RateLimitMax:    DefaultRateLimitMax,
+		}
+	}
+	for _, v := range []float64{0, 0.01, 25} {
+		c := base()
+		c.MaxIssueCostUSD = v
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate with MaxIssueCostUSD=%g: unexpected error %v", v, err)
+		}
+	}
+	c := base()
+	c.MaxIssueCostUSD = -1
+	if err := c.Validate(); err == nil {
+		t.Error("Validate with negative MaxIssueCostUSD: want error, got nil")
+	}
+}
+
 // Operators who do not set rateLimitWindow / rateLimitMax must get the
 // pre-existing 10 starts/hour ceiling, so an upgrade is behaviour-preserving.
 func TestRateLimitDefaults(t *testing.T) {
