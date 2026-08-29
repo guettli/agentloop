@@ -49,6 +49,12 @@ type tickStats struct {
 	// stale OutputLabel and that resolveMultiLoop fixed in place.
 	autoCleaned int
 
+	// queuedTransition counts multi-loop-label issues whose second label was
+	// the next stage's InputLabel added while an upstream prompt was still
+	// in-process (issue #775): resolveMultiLoop queued the handoff instead of
+	// quarantining.
+	queuedTransition int
+
 	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
 	// instead of straight to OutputLabel this tick.
 	ciHeld int
@@ -287,6 +293,7 @@ func (s *tickStats) log(loopName string) {
 		"hung", s.hung,
 		"quarantined", s.quarantined,
 		"auto_cleaned", s.autoCleaned,
+		"queued_transition", s.queuedTransition,
 		"ci_held", s.ciHeld,
 		"ci_passed", s.ciPassed,
 		"ci_failed", s.ciFailed,
@@ -342,6 +349,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		Hung:                      s.hung,
 		Quarantined:               s.quarantined,
 		AutoCleaned:               s.autoCleaned,
+		QueuedTransition:          s.queuedTransition,
 		CIHeld:                    s.ciHeld,
 		CIPassed:                  s.ciPassed,
 		CIFailed:                  s.ciFailed,

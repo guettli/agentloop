@@ -77,6 +77,7 @@ type Snapshot struct {
 	Hung                      int
 	Quarantined               int
 	AutoCleaned               int
+	QueuedTransition          int
 	CIHeld                    int
 	CIPassed                  int
 	CIFailed                  int
@@ -138,6 +139,7 @@ func tickCounts(s Snapshot) map[string]int64 {
 		"hung":                         int64(s.Hung),
 		"quarantined":                  int64(s.Quarantined),
 		"auto_cleaned":                 int64(s.AutoCleaned),
+		"queued_transition":            int64(s.QueuedTransition),
 		"ci_held":                      int64(s.CIHeld),
 		"ci_passed":                    int64(s.CIPassed),
 		"ci_failed":                    int64(s.CIFailed),
