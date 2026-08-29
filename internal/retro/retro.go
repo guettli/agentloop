@@ -51,16 +51,6 @@ const runStatsFile = "run-stats.json"
 // terminal comfortably and matches the granularity of a manual retro.
 const DefaultLimit = 10
 
-// costInputPerMillionUSD / costOutputPerMillionUSD are the assumed per-million
-// token rates used to derive a run's estimated dollar cost when the per-run
-// sidecar recorded a zero CostUSD (older acpx builds emit cost only on some
-// runs). They match webui.RunCostInputPerMillionUSD / OutputPerMillionUSD; the
-// numbers are documented in the report so a reader knows they are estimates.
-const (
-	costInputPerMillionUSD  = 3.0
-	costOutputPerMillionUSD = 15.0
-)
-
 // Options configures a retro report build.
 type Options struct {
 	// Since is the inclusive lower bound of the window. Runs whose EndTime is
@@ -556,11 +546,7 @@ func accumulateReport(rep *Report, rs RunSummary) {
 // flat-rate estimate from its token counts. Runs that recorded zero tokens
 // contribute zero — an in-flight or infra-failed run.
 func estimateCost(rs RunSummary) float64 {
-	if rs.CostUSD > 0 {
-		return rs.CostUSD
-	}
-	return float64(rs.InputTokens)*costInputPerMillionUSD/1_000_000 +
-		float64(rs.OutputTokens)*costOutputPerMillionUSD/1_000_000
+	return agent.EstimateCost(rs.CostUSD, rs.InputTokens, rs.OutputTokens)
 }
 
 // collectIssues flattens the per-issue accumulator map into a slice sorted by

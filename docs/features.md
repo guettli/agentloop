@@ -26,6 +26,15 @@ form and the underlying DB rows use:
   runs, the same session is resumed with the diff (`maxIssueUpdates`).
 - **Rate limit** — per-issue ceiling (default 10 starts/hour) via
   `rateLimitWindow` / `rateLimitMax`.
+- **Cost cap** (`maxIssueCostUSD`) — a per-issue budget in dollars.
+  Once an issue's cumulative estimated spend across all of its runs
+  (plan + code, every retry and resume) reaches the cap, the loop stops
+  starting or resuming agents on it and escalates to `NeedSupervisor`
+  instead of burning more budget; clearing the label resets the budget.
+  Off by default (`0` disables it), so an upgrade preserves today's
+  behaviour. The per-run cost is acpx's reported figure when present,
+  otherwise a flat-rate token estimate (the same number
+  `agentloop retro` reports).
 - **Dependencies** — `Depends on #N` in an issue body blocks it until
   the referenced issue closes; a managed reverse-deps block on the
   parent lists everything waiting on it.

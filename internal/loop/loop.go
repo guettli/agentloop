@@ -1870,6 +1870,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
+	// Fold this run's estimated dollar cost into the per-issue cumulative total
+	// the cost cap enforces against (issue #976). Done once here, the single
+	// point every readable agent result flows through, so the timeout / oom /
+	// route / escalation branches below all contribute exactly once — and so
+	// the resume gates (maybeRestart, relaunch*, handleTimeout) see this run's
+	// cost included when they decide whether the next run may start.
+	r.recordRunCost(issue.Number, res)
 	// Self-initiated wind-down signature (issue #1200): a PV-free worker that
 	// reached its own soft deadline stamps errorKind:"timeout" on the output
 	// stream, then exits cleanly after snapshotting the environment — so the
@@ -2359,6 +2366,16 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if !ok {
 		return false, nil
 	}
+	// Per-issue cost cap: a resume reads an ever-larger cached context, so the
+	// marginal cost of another retry grows while the odds of success do not —
+	// stop and escalate once the cumulative spend has reached the cap rather
+	// than burning the whole MaxRestarts budget on a stuck issue (issue #976).
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return false, err
+	} else if reached {
+		r.stats.costCapped++
+		return true, r.fail(ctx, issue, r.costCapNote(spent))
+	}
 
 	// Same-signature streak check: if this crash matches the previous one,
 	// further restarts are very unlikely to succeed (the agent will hit the
@@ -2633,6 +2650,78 @@ func readCounter(st *meta.Store, key string) (int, error) {
 	return n, nil
 }
 
+// readCostSpent returns the per-issue cumulative estimated spend (USD) recorded
+// in costSpentKey, defaulting to 0 when the key is missing or unparseable — a
+// corrupt value must not wedge an issue, and the next recordRunCost rewrites it.
+func readCostSpent(st *meta.Store) (float64, error) {
+	v, ok, err := st.Get(costSpentKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil {
+		return 0, nil
+	}
+	return f, nil
+}
+
+// recordRunCost folds one finished run's estimated dollar cost into the
+// per-issue cumulative total the cost cap enforces against (costSpentKey,
+// issue #976). Called once per finished run from finishOne — the single point
+// every readable agent result flows through — so success, failure, timeout and
+// route paths all contribute exactly once. A zero-cost run (infra failure,
+// pure rate-limit, a result with no tokens) is a no-op. Errors are logged, not
+// returned: a bookkeeping-write failure must not flip the run's outcome, and
+// under-counting cost only ever delays the cap, never fabricates an escalation.
+func (r *Runner) recordRunCost(n int, res agent.Result) {
+	c := agent.EstimateCostUSD(res)
+	if c <= 0 {
+		return
+	}
+	st := r.store(n)
+	prev, err := readCostSpent(st)
+	if err != nil {
+		slog.Error("read cost-spent failed", "component", "loop", "issue", n, "err", err)
+		return
+	}
+	if err := st.Set(costSpentKey, strconv.FormatFloat(prev+c, 'f', -1, 64)); err != nil {
+		slog.Error("record run cost failed", "component", "loop", "issue", n, "err", err)
+	}
+}
+
+// costCapReached reports whether the issue's cumulative estimated spend has
+// reached the configured MaxIssueCostUSD cap. It always returns the running
+// total (spent) so callers can quote it in the escalation note. The bool is
+// false whenever the cap is disabled (MaxIssueCostUSD <= 0), so callers can
+// gate on it unconditionally.
+func (r *Runner) costCapReached(n int) (reached bool, spent float64, err error) {
+	spent, err = readCostSpent(r.store(n))
+	if err != nil {
+		return false, 0, err
+	}
+	limit := r.Repo.Config.MaxIssueCostUSD
+	if limit <= 0 {
+		return false, spent, nil
+	}
+	return spent >= limit, spent, nil
+}
+
+// costCapNote is the escalation comment posted when an issue hits its per-issue
+// cost cap. It quotes the running total and the cap so the human deciding
+// whether to continue can see how much has already been spent.
+func (r *Runner) costCapNote(spent float64) string {
+	return fmt.Sprintf(
+		"agentloop: this issue has spent an estimated $%.2f across its runs, reaching the "+
+			"per-issue budget cap of $%.2f (`maxIssueCostUSD`). Automatic runs are paused so a "+
+			"human can decide whether the remaining work is worth the spend — a stuck issue can "+
+			"otherwise keep retrying at growing marginal cost. Investigate before clearing this "+
+			"label; clearing `NeedSupervisor` resets the per-issue budget and dispatches a fresh run.",
+		spent, r.Repo.Config.MaxIssueCostUSD)
+}
+
 // retryOrFail relaunches a transient run failure against the same acpx session
 // (a crashed/truncated stream, a result-less stream, a missing output.json, or
 // a transient API error such as a stream idle timeout) and escalates to
@@ -2887,6 +2976,18 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// round-trip (issue #602). All paths below finish the timed-out run; the
 	// resume-successful path additionally creates a fresh run under newRunDir.
 	writeStartFailure(runDir, sf, "timeout", r.now())
+
+	// Per-issue cost cap: escalate instead of resuming once the cumulative
+	// spend (this run's cost was folded in by finishOne before it routed here)
+	// has reached the cap (issue #976). Finish the timed-out run's stats first
+	// so the per-run sidecar still records the timeout outcome.
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		writeRunStats(runDir, res, false, false, true, r.now())
+		r.stats.costCapped++
+		return r.fail(ctx, issue, r.costCapNote(spent))
+	}
 
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
@@ -3181,6 +3282,12 @@ func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note st
 	if err := r.bumpSessionGen(issue.Number); err != nil {
 		slog.ErrorContext(ctx, "bump session generation failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
+	// Reset the per-issue cost accumulator at escalation so clearing
+	// NeedSupervisor re-authorises a fresh budget (issue #976). Unlike the
+	// per-run counters cleanup() clears on every terminal transition, the cost
+	// total is meant to span the whole issue lifetime, so it is reset only here
+	// — when the issue is handed to a human — and never on a success transition.
+	_ = r.store(issue.Number).Delete(costSpentKey)
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
@@ -3935,6 +4042,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 			"agentloop: CI failed on PR #%d; CI-fix budget exhausted (%d/%d).",
 			pr.Number, count, p.MaxCIFixes))
 	}
+	// Per-issue cost cap: stop resuming CI-fix runs once the issue's cumulative
+	// spend has reached the cap and hand it to a human (issue #976).
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		r.stats.costCapped++
+		return r.fail(ctx, issue, r.costCapNote(spent))
+	}
 	// Gate against the merge-fix lane (issue #274): a CI-fix relaunch is a
 	// post-PR healing run and shares MergeFixConcurrency with conflict-fix
 	// relaunches in pollAutoMerge. Hold the relaunch when the lane is full
@@ -4192,6 +4307,16 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 	if count >= p.MaxPRFeedback {
 		return nil // budget exhausted; human must intervene
+	}
+	// Per-issue cost cap: stop resuming to forward PR feedback once the issue's
+	// cumulative spend has reached the cap. Like the budget-exhausted case above
+	// this is a silent stop rather than a NeedSupervisor escalation — the PR is
+	// open and a human is already reviewing it, so there is nothing to hand off
+	// (issue #976).
+	if reached, _, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		return nil
 	}
 
 	// Check the per-issue start rate-limit.
@@ -5024,6 +5149,24 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// path no longer caps since #935, but the fallback still does).
 			// The chip is updated by refreshAndSummarize on the same issue's
 			// next timeline sync, so no additional write is needed here.
+			continue
+		}
+		// Per-issue cost cap: once cumulative spend reaches MaxIssueCostUSD,
+		// stop starting fresh runs and hand the issue to a human rather than
+		// burning more budget (issue #976). Checked after eligible() confirmed
+		// the issue is otherwise startable, so an issue already parked (excluded
+		// label, cooldown, live lock, rate limit) is never escalated for cost.
+		// The escalation is one-shot: fail() moves the issue to NeedSupervisor,
+		// so the next tick short-circuits at eligible()'s exclusion check.
+		if reached, spent, err := r.costCapReached(issue.Number); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: cost cap: %w", issue.Number, err))
+			continue
+		} else if reached {
+			r.stats.costCapped++
+			slog.WarnContext(ctx, "issue cost cap reached", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "spentUSD", spent, "capUSD", r.Repo.Config.MaxIssueCostUSD)
+			if err := r.fail(ctx, issue, r.costCapNote(spent)); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: escalate cost cap: %w", issue.Number, err))
+			}
 			continue
 		}
 		state, err := r.dependencyState(ctx, issue)

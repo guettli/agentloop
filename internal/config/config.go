@@ -90,6 +90,18 @@ type Config struct {
 	RateLimitWindow time.Duration
 	RateLimitMax    int
 
+	// MaxIssueCostUSD caps the cumulative estimated agent spend on a single
+	// issue across all of its runs (plan + code, every retry and resume). Once
+	// an issue's running total reaches this many dollars the loop stops
+	// starting or resuming agents on it and escalates to a human via
+	// NeedSupervisor instead of quietly burning more budget (issue #976). The
+	// per-run cost is acpx's reported CostUSD when present, otherwise a
+	// flat-rate token estimate (see agent.EstimateCostUSD). Clearing the
+	// NeedSupervisor label resets the accumulator and re-authorises a fresh
+	// budget. Zero (the default) disables the cap entirely, so existing loops
+	// keep today's behaviour until an operator opts in.
+	MaxIssueCostUSD float64
+
 	// DefaultPrompts toggles whether the built-in plan/code prompts are
 	// merged into the loop when not overridden by a user file. Defaults to
 	// true. Set to false to require all prompts to come from prompts/*.md.
@@ -277,6 +289,9 @@ func (c *Config) validate() error {
 	}
 	if c.RateLimitMax < 1 {
 		return fmt.Errorf("rateLimitMax must be >= 1, got %d", c.RateLimitMax)
+	}
+	if c.MaxIssueCostUSD < 0 {
+		return fmt.Errorf("maxIssueCostUSD must be >= 0, got %g", c.MaxIssueCostUSD)
 	}
 	if c.IdleAlertWindow < 0 {
 		return fmt.Errorf("idleAlertWindow must be >= 0, got %s", c.IdleAlertWindow)

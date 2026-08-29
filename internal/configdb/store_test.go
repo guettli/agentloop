@@ -130,6 +130,11 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN repo_routing_enabled`); err != nil {
 		t.Fatalf("drop repo_routing_enabled column: %v", err)
 	}
+	// v10's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #976).
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN max_issue_cost_usd`); err != nil {
+		t.Fatalf("drop max_issue_cost_usd column: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -780,6 +785,7 @@ func fullyPopulatedRepo() *config.Repo {
 			HeadBranch:           "main",
 			RateLimitWindow:      2 * time.Hour,
 			RateLimitMax:         42,
+			MaxIssueCostUSD:      12.5,
 			DefaultPrompts:       false,
 			SupervisorNotifyURLs: []string{"smtp://user:pass@smtp.example.com:587/?from=a@example.com&to=b@example.com"},
 			IdleAlertWindow:      3 * time.Hour,

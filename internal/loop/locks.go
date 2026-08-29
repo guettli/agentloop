@@ -56,6 +56,16 @@ const sessionGenKey = "session-generation"
 // cleanup on terminal transitions.
 const restartsKey = "restarts"
 
+// costSpentKey is the per-issue meta key accumulating the estimated dollar
+// spend of every finished agent run on the issue (see recordRunCost). It backs
+// the per-issue cost cap (config.MaxIssueCostUSD, issue #976): the cap compares
+// this running total against the limit and escalates to NeedSupervisor once it
+// is reached. Intentionally NOT reset by cleanup so the total spans the whole
+// issue lifetime (plan + code, every retry and resume) rather than a single
+// run; it is instead reset by failWithLabels at escalation time so clearing
+// NeedSupervisor re-authorises a fresh budget.
+const costSpentKey = "cost-spent-usd"
+
 // infraRetriesKey is the per-issue meta key counting how many times the loop
 // runner has re-dispatched the worker after an infrastructure-side failure
 // (the Pod never reached the agent — ImagePullBackOff, FailedMount, Job
