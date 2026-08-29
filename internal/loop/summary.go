@@ -124,18 +124,28 @@ func writeRunStats(runDir string, res agent.Result, success, rateLimited, timeou
 		RateLimited:       rateLimited,
 	}
 	if !success {
-		switch {
-		case timeout:
-			stats.ErrorKind = "timeout"
-		case res.ErrorKind != "":
-			stats.ErrorKind = res.ErrorKind
-		default:
-			stats.ErrorKind = "other"
-		}
+		stats.ErrorKind = computeErrorKind(res, timeout)
 	}
 	path := filepath.Join(runDir, "run-stats.json")
 	if data, err := json.Marshal(stats); err == nil {
 		_ = os.WriteFile(path, data, 0o644)
+	}
+}
+
+// computeErrorKind classifies a failed run the same way writeRunStats records
+// it: "timeout" for a runtime-budget kill, the ACP-reported res.ErrorKind (e.g.
+// "rate_limit", "authentication_failed") when the agent supplied one, and the
+// catch-all "other" otherwise. finishOne reuses it for the run.errorKind span
+// attribute (issue #1179) so the trace and the persisted run-stats.json never
+// disagree on how a given run was classified.
+func computeErrorKind(res agent.Result, timeout bool) string {
+	switch {
+	case timeout:
+		return "timeout"
+	case res.ErrorKind != "":
+		return res.ErrorKind
+	default:
+		return "other"
 	}
 }
 
