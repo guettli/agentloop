@@ -1,6 +1,8 @@
 package webui
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -44,8 +46,18 @@ func (h *apiHandler) GetForgeAPIUsage(w http.ResponseWriter, r *http.Request, pa
 		limit = int(*params.Limit)
 	}
 
-	rows, err := usageStore.ForgeAPIUsage(r.Context(), window, groupBy, limit)
+	ctx, cancel := context.WithTimeout(r.Context(), clickHouseQueryTimeout)
+	defer cancel()
+	rows, err := usageStore.ForgeAPIUsage(ctx, window, groupBy, limit)
 	if err != nil {
+		// A slow/unreachable ClickHouse trips the deadline; surface that as a
+		// distinct 504 so the SPA does not mislabel a timeout as "not
+		// configured" (issue #1018).
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONErrorCode(w, http.StatusGatewayTimeout,
+				"forge API usage query timed out against ClickHouse", "clickhouse-timeout")
+			return
+		}
 		// The query layer distinguishes "not configured yet" (no metrics
 		// received) from a genuine error via the error string; either shape
 		// still 503s so the SPA branches on the response code, not the
