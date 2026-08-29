@@ -666,13 +666,6 @@ const workerPodLogTailBytes = 64 * 1024
 // exec, then workerPodLogTailBytes trims the rest.
 const workerPodLogTailLines = 4000
 
-// virtualNodePodLogNote is written into worker-pod.log in place of the
-// container log when the worker ran on a Liqo virtual node, whose kubelet the
-// API server cannot proxy container logs from (issue #1120).
-const virtualNodePodLogNote = "worker ran on a Liqo virtual node; the container log is unavailable there " +
-	"(the API server cannot proxy to the virtual-kubelet log endpoint). " +
-	"See the run's output.json / stderr for the primary record."
-
 // Diagnostics captures the worker Pod's container log and any Pod-/Job-level
 // Events for a finished run that produced no usable output. Both are best-
 // effort: a missing Pod, a container still stuck in Waiting, or a Pod that has
@@ -702,28 +695,23 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 		// container name is available; treat 400/404 as "no log to fetch"
 		// and fall through to Events.
 		summary := summarizePodContainers(pod)
-		if out.PodName != "" && d.GRPC != nil {
-			// PV-free workers (issue #1089) land on Liqo virtual nodes whose
-			// "kubelet" is the virtual-kubelet Pod. The API server cannot proxy
-			// the container-log endpoint to it, so GetPodLog always 502s — an
-			// inherent property of the virtual-node topology, not a transient
-			// error. Skip the known-unreachable fetch and note it instead; the
-			// RunStore output.json/stderr are the primary record. Events are
-			// fetched from the k8s API (not the kubelet) and still work below.
-			note := virtualNodePodLogNote
-			if summary != "" {
-				note += "\n\n" + summary
-			}
-			out.PodLogUnavailable = note
-			slog.DebugContext(ctx, "skipping worker pod-log fetch on virtual node",
-				"component", "worker-diagnostics", "pod", out.PodName)
-		} else if out.PodName != "" {
+		if out.PodName != "" {
 			logBytes, logErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, out.ContainerName, workerPodLogTailLines, workerPodLogTailBytes)
 			if logErr == nil {
 				out.PodLog = logBytes
 				out.PodLogTruncated = int64(len(logBytes)) >= workerPodLogTailBytes
 			} else if !isBenignLogError(logErr) {
-				return out, logErr
+				// A genuine fetch failure (e.g. a 502 from the log proxy).
+				// Record why the log is missing but keep going so Pod/Job
+				// Events are still collected below; the RunStore
+				// output.json/stderr remain the primary record.
+				note := "worker container log could not be fetched: " + logErr.Error()
+				if summary != "" {
+					note += "\n\n" + summary
+				}
+				out.PodLogUnavailable = note
+				slog.DebugContext(ctx, "worker pod-log fetch failed",
+					"component", "worker-diagnostics", "pod", out.PodName, "err", logErr)
 			}
 			// If the main worker container yielded no log (e.g. failed during
 			// init), try fetching init-container logs.
