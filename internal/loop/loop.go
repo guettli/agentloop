@@ -1026,6 +1026,15 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		}
 		keep = append(keep, l)
 	}
+	if up, queued, ok := r.matchQueueShape(keep); ok {
+		// "Answer & advance" (issue #775): the surviving pair is one prompt's
+		// InProcessLabel plus another prompt's InputLabel — the user added the
+		// next stage's label while the current run was still going. Treat it as
+		// a queued handoff instead of a conflict: let the run finish, then move
+		// straight to the queued label (see finishOne / applyQueuedTransition).
+		r.stats.queuedTransition++
+		return r.queueNextTransition(ctx, issue, up, queued)
+	}
 	if len(keep) > 1 {
 		r.stats.quarantined++
 		return r.quarantineOne(ctx, issue)
@@ -1140,6 +1149,120 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 			"Resolve by leaving exactly one (or none) before removing %s.",
 		strings.Join(loopLabels(issue), ", "), SupervisorLabel)
 	return r.fail(ctx, issue, note)
+}
+
+// matchQueueShape recognises the "answer & advance" label pair (issue #775):
+// one surviving loop/* label is the InProcessLabel of a running prompt and the
+// other is the InputLabel of a DIFFERENT prompt — the user's signal to hand off
+// to the next stage once the current run finishes. Returns the running
+// (upstream) prompt and the queued InputLabel. Any other pair — two InputLabels
+// (the user has not started anything), two in-process labels, a re-queued own
+// InputLabel, or an OutputLabel/QuestionsLabel alongside the in-process label —
+// is not a queue and the caller quarantines as before.
+func (r *Runner) matchQueueShape(keep []string) (*config.Prompt, string, bool) {
+	if len(keep) != 2 {
+		return nil, "", false
+	}
+	for i := 0; i < 2; i++ {
+		up := r.promptByInProcessLabel(keep[i])
+		if up == nil {
+			continue
+		}
+		other := keep[1-i]
+		next := r.promptByInputLabel(other)
+		if next == nil || next.Name == up.Name {
+			continue
+		}
+		return up, other, true
+	}
+	return nil, "", false
+}
+
+// promptByInProcessLabel returns the prompt whose InProcessLabel is label, or
+// nil when none matches.
+func (r *Runner) promptByInProcessLabel(label string) *config.Prompt {
+	for _, p := range r.Repo.Prompts {
+		if p.InProcessLabel == label {
+			return p
+		}
+	}
+	return nil
+}
+
+// promptByInputLabel returns the prompt whose InputLabel is label, or nil when
+// none matches.
+func (r *Runner) promptByInputLabel(label string) *config.Prompt {
+	for _, p := range r.Repo.Prompts {
+		if p.InputLabel == label {
+			return p
+		}
+	}
+	return nil
+}
+
+// queueNextTransition parks an "answer & advance" handoff (issue #775): it
+// persists the queued InputLabel in per-issue meta, rewrites the issue's labels
+// to drop the queued label (leaving only the upstream InProcessLabel so the run
+// is the unambiguous active state), and posts a short note explaining the
+// deferred transition. finishOne applies the queued label when the upstream run
+// finishes cleanly.
+func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, upstream *config.Prompt, queued string) error {
+	if err := r.store(issue.Number).Set(queuedNextLabelKey, queued); err != nil {
+		return err
+	}
+	var next []string
+	for _, l := range labelNames(issue) {
+		if l == queued {
+			continue
+		}
+		next = append(next, l)
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: queued transition to %s — the current %q run will finish first, then the issue "+
+			"moves straight to %s (no need to remove %s by hand).",
+		queued, upstream.Name, queued, upstream.OutputLabel)
+	return r.Tracker.CreateComment(ctx, issue.Number, note)
+}
+
+// applyQueuedTransition consumes a queued "answer & advance" label (issue #775)
+// for issue n. When queuedNextLabelKey names the InputLabel of a
+// currently-configured prompt, it posts a note recording the honoured handoff
+// and returns that label so finishOne transitions there instead of the upstream
+// OutputLabel. Returns "" when no valid queue is pending — the key is unset,
+// unreadable, or names a prompt that no longer exists (the config changed
+// between queuing and finish). The key is always cleared when set, so a stale or
+// invalid queue never fires on a later run.
+func (r *Runner) applyQueuedTransition(ctx context.Context, upstream *config.Prompt, issue forges.Issue) string {
+	n := issue.Number
+	st := r.store(n)
+	label, ok, err := st.Get(queuedNextLabelKey)
+	if err != nil {
+		slog.ErrorContext(ctx, "read queued transition failed", "component", "loop", "issue", n, "err", err)
+		return ""
+	}
+	if !ok {
+		return ""
+	}
+	label = strings.TrimSpace(label)
+	// Clear regardless of validity so a stale/invalid queue never fires again.
+	if err := st.Delete(queuedNextLabelKey); err != nil {
+		slog.ErrorContext(ctx, "clear queued transition failed", "component", "loop", "issue", n, "err", err)
+	}
+	if label == "" || r.promptByInputLabel(label) == nil {
+		return ""
+	}
+	note := fmt.Sprintf(
+		"agentloop: applying the queued transition to %s now that the %q run has finished.",
+		label, upstream.Name)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		// The label move below is what matters; a dropped note is not worth
+		// aborting the finished run for.
+		slog.ErrorContext(ctx, "post queued transition note failed", "component", "loop", "issue", n, "err", err)
+	}
+	return label
 }
 
 // checkCIWorkflows polls the latest run of every configured CI workflow and
@@ -1999,6 +2122,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedOK++
 		r.refreshAndSummarize(ctx, issue.Number)
 		return nil
+	}
+
+	// Queued "answer & advance" handoff (issue #775): the user added the next
+	// stage's InputLabel while this run was in-process, so resolveMultiLoop
+	// parked the intent instead of quarantining. Now that the run finished
+	// cleanly and would otherwise land on this prompt's default success terminus
+	// (OutputLabel, or QuestionsLabel for a plan still holding questions), hand
+	// off directly to the queued label instead. An explicit agent route (close,
+	// NeedSupervisor, chat-park) set a different target above and is left
+	// untouched. applyQueuedTransition revalidates the queued label against the
+	// live config and clears the meta key either way.
+	if target == p.OutputLabel || (p.QuestionsLabel != "" && target == p.QuestionsLabel) {
+		if queued := r.applyQueuedTransition(ctx, p, issue); queued != "" {
+			target = queued
+		}
 	}
 
 	next := withLoopLabel(issue, target)
@@ -3106,6 +3244,11 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
+	// A queued "answer & advance" handoff (issue #775) is consumed by
+	// finishOne's success path before cleanup runs; clearing it here covers the
+	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
+	// never fires after a human clears NeedSupervisor or the run restarts.
+	_ = r.store(n).Delete(queuedNextLabelKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
@@ -3966,6 +4109,18 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// comment is never desired (issue #436): if the user wants more work, they
 	// reopen the issue and the next poll picks it up naturally.
 	if issue.State == "closed" {
+		return nil
+	}
+
+	// A queued "answer & advance" handoff (issue #775) means the user has
+	// already committed to advancing to the next stage: the current run will
+	// hand off to the queued label when it finishes (see applyQueuedTransition).
+	// Resuming the session for a further comment now would spawn another
+	// upstream re-run behind the queued transition, so leave the queue to
+	// settle instead.
+	if queued, ok, err := r.store(n).Get(queuedNextLabelKey); err != nil {
+		return err
+	} else if ok && strings.TrimSpace(queued) != "" {
 		return nil
 	}
 

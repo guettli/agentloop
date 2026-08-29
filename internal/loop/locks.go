@@ -229,6 +229,16 @@ const pendingPlanFeedbackKey = "pending-plan-feedback"
 // publishPlanPR after the comment is posted (or skipped). Issue #516.
 const pendingPlanPrevKey = "pending-plan-prev"
 
+// queuedNextLabelKey is the per-issue meta key carrying an "answer & advance"
+// handoff (issue #775): when the user adds the next stage's InputLabel while
+// an upstream prompt is still in-process, resolveMultiLoop parks that intent
+// here instead of quarantining the issue on the two-loop-label conflict. The
+// value is the exact queued InputLabel string. finishOne consults it when the
+// upstream run finishes cleanly and hands off directly to the queued label
+// instead of the upstream's OutputLabel, then clears the key. Cleared on every
+// terminal transition by cleanup so a fresh run never inherits a stale value.
+const queuedNextLabelKey = "queued-next-label"
+
 // planPrevBodyKey is the per-issue meta key holding the plan-block text
 // from the revision immediately before the current one, so the Web UI's
 // plan-diff page can render a before/after view long after the transient
