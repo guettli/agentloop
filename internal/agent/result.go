@@ -818,6 +818,27 @@ func AuthCredentialsValid(home string, now time.Time) bool {
 	return time.UnixMilli(creds.ExpiresAt).After(now)
 }
 
+// ClaudeCredentialHealth reports the Claude subscription OAuth token's state at
+// $HOME/.claude/.credentials.json for telemetry at the run's decision points
+// (issue #1179): connected is true when a credentials block is present on disk,
+// expired follows the same rule as the Web UI reconnect banner (an expiry at or
+// before now, OR a non-positive expiresAt — the unusable "expiresAt:0" state
+// that the 2026-08-25 incident hid, see claudeAuth.Status and #1178), and
+// expiresAtRaw is the raw expiresAt as stored so an operator can see the exact
+// value from a trace without exec-ing into the daemon. It never fails: a
+// missing / unreadable / malformed file is reported as connected=false,
+// expired=true, expiresAtRaw=0.
+func ClaudeCredentialHealth(home string, now time.Time) (connected, expired bool, expiresAtRaw int64) {
+	creds := readCredentials(home)
+	if creds == nil {
+		return false, true, 0
+	}
+	if creds.ExpiresAt <= 0 {
+		return true, true, creds.ExpiresAt
+	}
+	return true, !now.Before(time.UnixMilli(creds.ExpiresAt)), creds.ExpiresAt
+}
+
 // CredentialsFingerprint returns a short, stable digest of the Claude OAuth
 // token currently on disk, or "" when there is none.
 //
