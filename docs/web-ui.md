@@ -97,13 +97,22 @@ Two banner states surface at the top of the SPA:
 Every repo detail page (`/repos/<loop>`) carries a **Chat →** link that
 opens a private, repo-scoped chat (`/repos/<loop>/chat`). Unlike the
 per-issue chat thread, a repo chat is attached to the repository rather
-than to a forge issue: it **isn't tied to a forge issue**, though the
-agent can create one on request. Give the chat an optional title, and each
+than to a forge issue: it **isn't tied to a forge issue**. Give the chat
+an optional title, and each
 message is appended to a private, append-only log stored on the daemon's
 data volume under
 `<dataDir>/<loop>/chats/<chatId>/` — it never leaves the server. Existing
 repo chats are listed on the start page so a conversation can be resumed
 after a reload.
+
+The agent answers repo chats itself: once you send a message the loop
+dispatches a **read-only** run against a fresh checkout of the repository's
+head branch, and its reply is appended to the thread within a tick. The run
+is told not to push a branch, open a pull request, or touch the tracker — a
+repo chat is for exploring and asking questions about the code, not for
+kicking off work. One run is in flight per chat at a time; a message sent
+while the agent is still replying is folded into its next turn. Repo chats
+require the `chat` feature to be enabled for the loop.
 
 Access is gated by the same trust boundary as the issue actions: the
 signed-in user must have a connected forge identity whose login is in the

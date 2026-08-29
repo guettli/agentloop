@@ -1,0 +1,271 @@
+package loop
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/lock"
+)
+
+// writeRepoChatRunOutput writes an acpx-shaped output.json into runDir that
+// agent.ReadResult parses as a successful run whose final message is text.
+func writeRepoChatRunOutput(t *testing.T, runDir, text string) {
+	t.Helper()
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + text + `"}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRepoChatKey proves the synthetic issue number a repo-chat run is
+// dispatched under is stable, positive and sits far above the real (small,
+// positive) issue-number space so it can never collide with a forge issue.
+func TestRepoChatKey(t *testing.T) {
+	t.Parallel()
+	k := repoChatKey("4b963316ca04")
+	if k < repoChatKeyBase {
+		t.Fatalf("key %d below base %d", k, repoChatKeyBase)
+	}
+	if k != repoChatKey("4b963316ca04") {
+		t.Fatalf("key not stable for the same chat id")
+	}
+	if repoChatKey("a") == repoChatKey("b") {
+		t.Fatalf("distinct chat ids produced the same key")
+	}
+	// Every real tracker issue number is a small positive int; the synthetic
+	// key must sit far above that space.
+	if k <= 1_000_000 {
+		t.Fatalf("synthetic key %d must sit far above real issue numbers", k)
+	}
+}
+
+// TestRepoChatDispatch proves scanRepoChats starts a read-only agent run for a
+// chat that carries an unanswered human message: a lock is taken, the delivered
+// mark advances so the message folds in rather than re-dispatching, the prompt
+// carries the read-only instructions plus the human's text, and no forge issue
+// is ever created.
+func TestRepoChatDispatch(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+	r.Repo.Config.Chat.Enabled = true
+	// scanRepoChats is exercised directly here rather than through Run, so the
+	// per-tick stats counter it bumps on dispatch must be initialised.
+	r.stats = newTickStats()
+
+	chatID := "abc123"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Where is the main entrypoint?", now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.scanRepoChats(context.Background()); err != nil {
+		t.Fatalf("scanRepoChats: %v", err)
+	}
+
+	// A lock was written for the dispatched run.
+	if _, ok, err := lock.Read(r.repoChatLockPath(chatID)); err != nil || !ok {
+		t.Fatalf("expected repo-chat lock after dispatch; ok=%v err=%v", ok, err)
+	}
+	// The delivered mark advanced to the tip so a mid-run message folds into the
+	// next turn instead of re-dispatching (issue #851 crash-safety contract).
+	th, _, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.DeliveredSeq != 1 {
+		t.Fatalf("deliveredSeq = %d; want 1 after dispatch", th.DeliveredSeq)
+	}
+	// The prompt carries the read-only instructions and the human's message.
+	runDir, ok, err := r.repoChatMeta(chatID).LatestRunDir()
+	if !ok || err != nil {
+		t.Fatalf("LatestRunDir = (%s, %v, %v)", runDir, ok, err)
+	}
+	promptBytes, err := os.ReadFile(filepath.Join(runDir, "prompt.md"))
+	if err != nil {
+		t.Fatalf("read prompt.md: %v", err)
+	}
+	prompt := string(promptBytes)
+	if !strings.Contains(prompt, "READ-ONLY") {
+		t.Fatalf("prompt missing read-only instruction:\n%s", prompt[:min(400, len(prompt))])
+	}
+	if !strings.Contains(prompt, "Where is the main entrypoint?") {
+		t.Fatalf("prompt missing user message:\n%s", prompt[:min(400, len(prompt))])
+	}
+	// A repo chat has no forge issue: dispatching one must not create any.
+	if len(f.issues) != 0 {
+		t.Fatalf("repo chat must not create forge issues; got %d", len(f.issues))
+	}
+}
+
+// TestRepoChatFinalizeAppendsReply proves that once a run's owner has exited,
+// finalizeRepoChatRun reads the successful result, appends it to the thread as
+// an agent message and releases the lock.
+func TestRepoChatFinalizeAppendsReply(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+
+	chatID := "chat1"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Explain the loop package.", now()); err != nil {
+		t.Fatal(err)
+	}
+	// The dispatch that started this run already advanced the delivered mark.
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	// A finished run: a dead lock (PID 4000000 does not exist) plus a
+	// successful output.
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoChatRunOutput(t, runDir, "The loop package drives the per-tick reconciliation.")
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.finalizeRepoChatRun(context.Background(), chatID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleAgent {
+		t.Fatalf("messages = %+v; want a trailing agent reply", msgs)
+	}
+	if !strings.Contains(msgs[1].Text, "The loop package drives the per-tick reconciliation.") {
+		t.Fatalf("agent reply text = %q", msgs[1].Text)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); ok {
+		t.Fatalf("lock must be released after finalize")
+	}
+}
+
+// TestRepoChatFinalizeFailureNote proves that a run which produced no usable
+// reply records a system note (so the human learns the turn failed) rather than
+// silently dropping their message.
+func TestRepoChatFinalizeFailureNote(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+
+	chatID := "chat-fail"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Anything?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	// A finished-but-empty run: the output file exists but carries no terminal
+	// result, so ReadResult reports Success=false.
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.finalizeRepoChatRun(context.Background(), chatID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleSystem {
+		t.Fatalf("messages = %+v; want a trailing system note", msgs)
+	}
+	if msgs[1].Text != repoChatFailureNote {
+		t.Fatalf("system note = %q; want the failure note", msgs[1].Text)
+	}
+}
+
+// TestRepoChatNoDispatchWithoutUserMessage proves an agent- or system-only tail
+// (a reply just appended, with nothing new from the human) does not start a run.
+func TestRepoChatNoDispatchWithoutUserMessage(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, stub(t, "true"))
+	r.Repo.Config.Chat.Enabled = true
+
+	chatID := "chat2"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleAgent, "", "How can I help?", now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.dispatchRepoChat(context.Background(), chatID); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); ok {
+		t.Fatalf("no run should be dispatched for an agent-only tail")
+	}
+}
+
+// TestRepoChatDefersOnLiveLock proves that while a run is in flight a fresh user
+// message does not start a second run: the delivered mark stays put so the
+// message folds into the running turn (issue #1040 one-run-per-chat contract).
+func TestRepoChatDefersOnLiveLock(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, stub(t, "true"))
+	r.Repo.Config.Chat.Enabled = true
+
+	chatID := "chat3"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Question?", now()); err != nil {
+		t.Fatal(err)
+	}
+	// A run is already in flight (a real live process owns the lock).
+	if err := lock.Write(r.repoChatLockPath(chatID), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.dispatchRepoChat(context.Background(), chatID); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	th, _, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.DeliveredSeq != 0 {
+		t.Fatalf("deliveredSeq = %d; want 0 (message folds into the running turn)", th.DeliveredSeq)
+	}
+	if _, ok, _ := r.repoChatMeta(chatID).LatestRunDir(); ok {
+		t.Fatalf("no new run should be created while a run is live")
+	}
+}
+
+// TestRepoChatScanDisabled proves the lane is inert when Chat.Enabled is false,
+// even with a pending human message.
+func TestRepoChatScanDisabled(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, stub(t, "true"))
+	// Chat feature left disabled (the newRunner default).
+
+	chatID := "chat4"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Hi?", now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.scanRepoChats(context.Background()); err != nil {
+		t.Fatalf("scanRepoChats: %v", err)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); ok {
+		t.Fatalf("disabled chat lane must not dispatch")
+	}
+}
