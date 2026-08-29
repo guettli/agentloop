@@ -1163,7 +1163,7 @@ func (r *Runner) matchQueueShape(keep []string) (*config.Prompt, string, bool) {
 	if len(keep) != 2 {
 		return nil, "", false
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		up := r.promptByInProcessLabel(keep[i])
 		if up == nil {
 			continue
