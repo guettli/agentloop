@@ -45,6 +45,22 @@
       datasourceTemplate: "github-releases",
       extractVersionTemplate: "^v(?<version>.+)$",
     },
+    // go-task is pinned twice: TASK_VERSION in .devcontainer/versions.env and
+    // the matching ARG default in .devcontainer/Dockerfile (the copy the image
+    // build actually installs). No built-in manager sees either, so track both
+    // here in one PR so they never drift. Release tags are v-prefixed but the
+    // pins are not, hence extractVersion.
+    {
+      customType: "regex",
+      fileMatch: ["^\\.devcontainer/versions\\.env$", "^\\.devcontainer/Dockerfile$"],
+      matchStrings: [
+        "TASK_VERSION=(?<currentValue>\\S+)",
+        "ARG TASK_VERSION=(?<currentValue>\\S+)",
+      ],
+      depNameTemplate: "go-task/task",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.+)$",
+    },
     // grpcurl and clickhouse-client are the prod-observability query CLIs
     // baked into the worker image at pinned versions (docker/Dockerfile,
     // issue #1132). No built-in manager sees these ARG pins, so track them
