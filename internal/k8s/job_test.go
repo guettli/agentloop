@@ -538,6 +538,142 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherStartInjectsSecretVolume asserts the dispatcher actually
+// wires injectSecretVolume into the Start path: a bare (non-devcontainer)
+// worker Pod built through Start must carry the three /run/agentloop/secrets/*
+// mounts. injectSecretVolume is unit-tested in isolation (secrets_test.go); this
+// guards that Start keeps calling it.
+func TestJobDispatcherStartInjectsSecretVolume(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		PollInterval: time.Second,
+		liveCache:    newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	got := secretVolumeMounts(t, lastJob.Spec.Template.Spec)
+	want := []secVol{
+		{"/run/agentloop/secrets/instance", "agentloop-worker-secrets", true, true},
+		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-secrets", true, true},
+		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-secrets", true, true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("secret volume mounts = %v, want %d (instance→repo→issue)", got, len(want))
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Errorf("mount[%d] = %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
+// TestJobDispatcherStartDevcontainerSkipsSecretVolume asserts the #1188 carve-out
+// holds through the Start path: a devcontainer worker gets NO secret volume mounts
+// (envbuilder crash-loops on read-only Secret mounts) but still receives the same
+// Secrets as env vars (envFrom), so only the volume — not all secrets — is skipped.
+func TestJobDispatcherStartDevcontainerSkipsSecretVolume(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		Devcontainer:    true,
+		WorkerImage:     "ghcr.io/guettli/sharedinbox-dev:latest",
+		EnvbuilderImage: "ghcr.io/coder/envbuilder:1.3.0",
+		PollInterval:    time.Second,
+		liveCache:       newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if got := secretVolumeMounts(t, lastJob.Spec.Template.Spec); len(got) != 0 {
+		t.Errorf("devcontainer worker must get no secret volume mounts, got %v", got)
+	}
+	// The Secrets must still reach the worker as env vars.
+	got := envFromNames(t, lastJob.Spec.Template.Spec)
+	want := []string{
+		"agentloop-worker-secrets",
+		"agentloop-repo-acme-secrets",
+		"agentloop-repo-acme-issue-42-secrets",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("envFrom = %v, want %d entries (instance→repo→issue)", got, len(want))
+	}
+	for i, w := range want {
+		if got[i].name != w {
+			t.Errorf("envFrom[%d].name = %q, want %q", i, got[i].name, w)
+		}
+	}
+}
+
 // TestJobDispatcherStartUsesSpecTimeoutSecs: when a per-prompt budget is set
 // (StartSpec.TimeoutSecs), the Job's activeDeadlineSeconds must match it
 // rather than the loop-wide acpx-config default. Otherwise raising a single
