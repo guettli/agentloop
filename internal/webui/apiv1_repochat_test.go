@@ -91,6 +91,25 @@ func TestRepoChatRoundTrip(t *testing.T) {
 	}
 }
 
+// TestRepoChatPostWakesLoop proves a posted chat message wakes the loop
+// (OnWebhook) so scanRepoChats dispatches the run promptly instead of on the
+// next periodic tick (issue #1287).
+func TestRepoChatPostWakesLoop(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	var woke []string
+	s.cfg.OnWebhook = func(loop string) { woke = append(woke, loop) }
+
+	id := createOneRepoChat(t, s, "demo", "")
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/chats/"+id+"/messages", `{"text":"hi"}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("post message status %d — body=%s", w.Code, w.Body.String())
+	}
+	if len(woke) != 1 || woke[0] != "demo" {
+		t.Fatalf("OnWebhook wakes = %v, want exactly [demo]", woke)
+	}
+}
+
 func TestRepoChatCreateWithoutBody(t *testing.T) {
 	s, _, _ := newActionTestServer(t)
 	connectForge(t, s, "alice", "alice")

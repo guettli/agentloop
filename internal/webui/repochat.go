@@ -318,6 +318,13 @@ func (h *apiHandler) PostRepoChatMessage(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	// Wake the loop so scanRepoChats dispatches this message's agent run
+	// promptly instead of waiting for the next periodic safety-net tick
+	// (issue #1287). Loop-only, exactly like a verified forge webhook — the
+	// standalone `serve` posture leaves OnWebhook nil and falls back to the tick.
+	if h.s.cfg.OnWebhook != nil {
+		h.s.cfg.OnWebhook(loopName)
+	}
 	writeJSON(w, http.StatusAccepted, toChatMessageView(msg))
 }
 
