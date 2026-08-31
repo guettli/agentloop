@@ -291,6 +291,7 @@ func TestRepoChatFailureText(t *testing.T) {
 			"[acpx] session x · authentication_failed · OAuth session expired and could not be refreshed",
 			repoChatAuthNote},
 		{"crash", chunk, "", repoChatCrashNote},
+		{"rate limit", `{"jsonrpc":"2.0","id":"1","error":{"message":"429 quota exceeded","data":{"errorKind":"rate_limit"}}}`, "", repoChatRateLimitNote},
 		{"transient", `{"jsonrpc":"2.0","id":"1","error":{"message":"stream idle timeout"}}`, "", repoChatTransientNote},
 		{"clean error", `{"jsonrpc":"2.0","id":"1","error":{"message":"tool failed: boom\nsecond line"}}`, "",
 			repoChatErrorNotePrefix + "tool failed: boom"},

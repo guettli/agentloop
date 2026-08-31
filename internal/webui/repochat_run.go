@@ -50,7 +50,20 @@ const repoChatStepTitleMax = 140
 func (d *Data) repoChatRunView(loopName, chatID string) *apiv1.RepoChatRunView {
 	lockPath := filepath.Join(repoChatDir(d.DataDir, loopName, chatID), repoChatAgentDirName, repoChatLockFile)
 	info, ok, err := lock.Read(lockPath)
-	if err != nil || !ok || !lock.Live(info) {
+	if err != nil || !ok {
+		return nil
+	}
+	// A present lock means the loop's chat lane has a run in flight for this
+	// chat; its finalize sweep (scanRepoChats) is the authority that removes the
+	// lock once the run is done, every tick. We deliberately do NOT gate on
+	// lock.Live in general: in the Kubernetes topology the worker runs in a
+	// separate pod and the lock carries no PID (the dispatcher writes
+	// lock.Info{Match: jobName}), so a /proc-based liveness probe here would
+	// report every real run as dead and blank the strip — the exact case this
+	// feature exists for. Only in local mode does the lock carry a PID, and a
+	// dead PID there is a stale lock the sweep has not yet reaped, so treat that
+	// (and only that) as idle.
+	if info.PID > 0 && !lock.Live(info) {
 		return nil
 	}
 	// The lock is live, so a run is in flight. Resolve its run dir via the same
@@ -150,8 +163,8 @@ func repoChatSteps(tr agent.Transcript) []apiv1.RepoChatActivityStep {
 // firstNonEmpty returns the first argument whose trimmed value is non-empty.
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+		if t := strings.TrimSpace(v); t != "" {
+			return t
 		}
 	}
 	return ""

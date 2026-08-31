@@ -79,6 +79,7 @@ const repoChatFailureNote = "The agent run did not produce a reply. Please send 
 const (
 	repoChatAuthNote      = "The agent could not authenticate — the Claude credentials look expired or revoked. Every run is blocked until an operator re-authenticates, so resending now will not help. Ask an operator to refresh the credentials, then resend your message."
 	repoChatCrashNote     = "The agent run was interrupted before it finished (the worker was killed or restarted). Please send your message again to retry."
+	repoChatRateLimitNote = "The agent hit a rate or quota limit. Please wait a little, then send your message again to retry."
 	repoChatTransientNote = "The agent run hit a transient error (a timeout or a temporary upstream hiccup). Please send your message again to retry."
 	// repoChatErrorNotePrefix leads a note that quotes the first line of a
 	// clean agent error (a tool error, a refused prompt): the cause is not one
@@ -108,6 +109,13 @@ func repoChatFailureText(runDir string, hasRun bool) string {
 	}
 	if res.Crashed {
 		return repoChatCrashNote
+	}
+	// Rate/quota limits are neither auth nor transient (TransientError does not
+	// match the 429/quota wording), but a resend after the reset does help — so
+	// they get their own retry-able note rather than falling through to the raw
+	// error quote below.
+	if agent.IsRateLimit(res) {
+		return repoChatRateLimitNote
 	}
 	if agent.TransientError(res.ErrorMessage) {
 		return repoChatTransientNote

@@ -143,12 +143,15 @@ func TestRepoChatRunViewLive(t *testing.T) {
 	id := createOneRepoChat(t, s, "demo", "")
 
 	dataDir := s.cfg.Data.DataDir
-	// A live lock under the chat's agent/ subdir, mirroring the loop lane.
+	// A Kubernetes-topology lock under the chat's agent/ subdir: the worker runs
+	// in another pod, so the dispatcher writes lock.Info{Match: jobName} with no
+	// PID (internal/k8s/dispatcher.go). The run view must still activate — a
+	// /proc liveness probe would report this real run as dead (issue #1288).
 	lockPath := filepath.Join(repoChatDir(dataDir, "demo", id), repoChatAgentDirName, repoChatLockFile)
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Write(lockPath, *liveLockInfo(t)); err != nil {
+	if err := lock.Write(lockPath, lock.Info{Match: "agentloop-demo-repochat-job"}); err != nil {
 		t.Fatal(err)
 	}
 	// A run dir under the chat-runs keyspace with an in-flight tool call.
@@ -176,5 +179,27 @@ func TestRepoChatRunViewLive(t *testing.T) {
 	}
 	if rv.StartedAt == nil {
 		t.Fatalf("startedAt = nil, want the run dir timestamp")
+	}
+}
+
+// TestRepoChatRunViewStaleLocalLock proves that in local mode a lock whose PID
+// is dead (a stale lock the loop's sweep has not yet reaped) reports idle rather
+// than a phantom in-flight run — the one case the PID>0 guard still rejects.
+func TestRepoChatRunViewStaleLocalLock(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	id := createOneRepoChat(t, s, "demo", "")
+
+	lockPath := filepath.Join(repoChatDir(s.cfg.Data.DataDir, "demo", id), repoChatAgentDirName, repoChatLockFile)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A high PID that is not running, with a command line that cannot match —
+	// lock.Live returns false, and PID>0 means we trust that verdict.
+	if err := lock.Write(lockPath, lock.Info{PID: 4000000, Match: "no-such-process"}); err != nil {
+		t.Fatal(err)
+	}
+	if rv := s.cfg.Data.repoChatRunView("demo", id); rv != nil {
+		t.Fatalf("stale local lock run view = %+v, want nil", rv)
 	}
 }
