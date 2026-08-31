@@ -459,6 +459,37 @@ func TestClassifyFailureFallsBackToStartFailure(t *testing.T) {
 	}
 }
 
+// TestClassifyOOMFromSidecar covers issue #1175: a worker OOM-killed leaves a
+// start-failure.json with Kind:"oom", and the retro must bucket it in its own
+// FailureClassOOM rather than folding it into crash/infra — an OOM is a
+// memory-sizing signal, not a code fault.
+func TestClassifyOOMFromSidecar(t *testing.T) {
+	dataDir := t.TempDir()
+	store := seedStore(t, "demo")
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	writeRun(t, dataDir, runFixture{
+		loopName: "demo", issue: 1095,
+		start:   now.Add(-2 * time.Hour),
+		end:     now.Add(-1 * time.Hour),
+		success: false,
+		startFail: &startFailureOnDisk{
+			Reason:  "OOMKilled",
+			Message: "Container worker was OOM-killed (exit 137)",
+			Kind:    "oom",
+		},
+	})
+	rep, err := Build(context.Background(), store, dataDir, Options{Since: now.Add(-24 * time.Hour), Until: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.FailedRuns) != 1 {
+		t.Fatalf("FailedRuns = %+v", rep.FailedRuns)
+	}
+	if rep.FailedRuns[0].FailureClass != FailureClassOOM {
+		t.Errorf("class = %q, want oom", rep.FailedRuns[0].FailureClass)
+	}
+}
+
 // TestClassifyTimeoutFromSidecar covers issue #974: a worker killed at the Job
 // deadline leaves a crashed, result-less output.json that classifyFailure would
 // otherwise bucket as a generic crash. The run watchdog's errorKind:"timeout"

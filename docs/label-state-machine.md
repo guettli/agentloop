@@ -44,6 +44,7 @@ The default workflow is embedded in the binary:
 | plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
+| alert-report | `loop/alert-report` | `loop/alert-report-reviewed` | — | — | 1 |
 | triage | `loop/triage` | `loop/triage-done` | — | — | 3 |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
@@ -56,7 +57,43 @@ the plan agent revises its plan and flips the label back to
 `loop/plan-done` as soon as no numbered items remain. The human then
 adds `loop/code`; the code agent opens a PR; the CI gate holds the issue
 in `loop/code-ci-pending` until CI on that PR is green, resuming the
-agent to fix failures along the way.
+agent to fix failures along the way. See [Answer &
+advance](#answer--advance) for the shortcut that lets you post your
+answers **and** add `loop/code` in one go without tripping the
+multi-label guard.
+
+### Answer & advance
+
+You often want to do two things at once on a `loop/plan-done` issue:
+**answer** the plan's open questions and **advance** to coding. The
+natural GitHub UX is to post your answers as a comment and then add
+`loop/code`.
+
+The catch is timing. A comment on a plan issue re-triggers the plan
+agent — the issue flips back to `loop/plan-in-process` while the agent
+folds your answers into the plan. If you then add `loop/code`, the issue
+briefly carries **two** `loop/*` labels (`loop/plan-in-process` +
+`loop/code`), which normally means "ambiguous state → escalate to
+`NeedSupervisor`".
+
+AgentLoop recognises this specific pair — one prompt's `InProcessLabel`
+plus a **different** prompt's `InputLabel` — as a *queued transition*
+rather than a conflict. It drops the queued label, records the intent,
+posts a note, and lets the running plan revision finish. When that run
+completes, the issue moves **straight to your queued label**
+(`loop/code`) instead of `loop/plan-done` — no need to remove
+`loop/plan-done` by hand.
+
+So the recommended flow is simply:
+
+1. Post your answers as a comment.
+2. Add the next-step `InputLabel` (`loop/code`).
+
+You can add the label before, after, or while the answer-triggered
+re-plan is running — agentloop queues the handoff either way. (Two
+`InputLabel`s with no run in progress, or an in-process label paired with
+its **own** `InputLabel`, are still treated as genuine conflicts and
+escalated.)
 
 `ciPendingTimeout` (default 30m) bounds two waits inside the CI gate:
 the ordinary "CI has been reporting pending on the PR for too long" case
@@ -114,6 +151,19 @@ options: **Enable auto-merge** (adds the label so agentloop merges as
 soon as CI is green), **Review PR** (opens the PR in the forge) and
 **Request changes** (focuses the comment box; a comment resumes the
 coding agent).
+
+## Built-in `alert-report` prompt
+
+The `alert-report` prompt root-causes a single firing alert. An external
+adapter opens one issue per Alertmanager alert (labelled `loop/alert-report`
+plus a non-`loop/` `alert` marker), a non-AI generator writes a factual
+report into the body, and then the agent reviews that report — running live
+follow-up queries against Parca / ClickHouse / VictoriaMetrics — and posts a
+**conclusion** comment before agentloop moves the issue to
+`loop/alert-report-reviewed`. It never opens a PR; when a concrete fix is
+warranted it files a follow-up `loop/code` issue. The end-to-end pattern and
+the parts that live outside agentloop core are documented in
+[Alert → report → AI conclusion](alert-to-conclusion.md).
 
 ## Built-in `triage` prompt
 

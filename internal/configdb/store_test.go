@@ -3,9 +3,11 @@ package configdb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,7 +34,7 @@ func TestOpenMigratesToCurrent(t *testing.T) {
 		t.Fatalf("schema version = %d, want %d", v, currentSchemaVersion)
 	}
 	var uv int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
+	if err := s.read.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
 		t.Fatalf("PRAGMA user_version: %v", err)
 	}
 	if uv != currentSchemaVersion {
@@ -71,10 +73,10 @@ func TestMigrateRejectsNewerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := s.db.Exec(`UPDATE schema_migration SET version = ?`, currentSchemaVersion+1); err != nil {
+	if _, err := s.write.Exec(`UPDATE schema_migration SET version = ?`, currentSchemaVersion+1); err != nil {
 		t.Fatalf("bump version: %v", err)
 	}
-	if err := migrate(s.db); err == nil {
+	if err := migrate(s.write); err == nil {
 		t.Fatal("migrate accepted a newer-than-supported schema; want error")
 	}
 	_ = s.Close()
@@ -102,35 +104,45 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	// re-creates the table and backfills it from prompt_route). Rewinding to 4
 	// also re-runs every later migration, so revert v6's column too (its
 	// ADD COLUMN is not idempotent) — the re-migration re-adds it.
-	if _, err := s.db.Exec(`DROP TABLE prompt_parking_label`); err != nil {
+	if _, err := s.write.Exec(`DROP TABLE prompt_parking_label`); err != nil {
 		t.Fatalf("drop parking table: %v", err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE prompt DROP COLUMN report_issue`); err != nil {
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN report_issue`); err != nil {
 		t.Fatalf("drop report_issue column: %v", err)
 	}
 	// v7's additions are likewise not idempotent; revert them so the
 	// re-migration re-adds them cleanly (issue #1209).
-	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_triggered_jobs`); err != nil {
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN repo_triggered_jobs`); err != nil {
 		t.Fatalf("drop repo_triggered_jobs column: %v", err)
 	}
-	if _, err := s.db.Exec(`DROP TABLE repo_job_fingerprint`); err != nil {
+	if _, err := s.write.Exec(`DROP TABLE repo_job_fingerprint`); err != nil {
 		t.Fatalf("drop repo_job_fingerprint table: %v", err)
 	}
 	// v8 additions (issue #1213), likewise not idempotent.
-	if _, err := s.db.Exec(`ALTER TABLE repo DROP COLUMN repo_job_service_account`); err != nil {
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN repo_job_service_account`); err != nil {
 		t.Fatalf("drop repo_job_service_account column: %v", err)
 	}
-	if _, err := s.db.Exec(`DROP TABLE repo_job_allowed_registry`); err != nil {
+	if _, err := s.write.Exec(`DROP TABLE repo_job_allowed_registry`); err != nil {
 		t.Fatalf("drop repo_job_allowed_registry table: %v", err)
 	}
-	if _, err := s.db.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
+	// v9's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #1047).
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN repo_routing_enabled`); err != nil {
+		t.Fatalf("drop repo_routing_enabled column: %v", err)
+	}
+	// v10's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #976).
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN max_issue_cost_usd`); err != nil {
+		t.Fatalf("drop max_issue_cost_usd column: %v", err)
+	}
+	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
-	if err := migrate(s.db); err != nil {
+	if err := migrate(s.write); err != nil {
 		t.Fatalf("migrate to v5: %v", err)
 	}
 
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.read.QueryContext(ctx,
 		`SELECT label FROM prompt_parking_label WHERE repo_name = ? AND prompt_name = ? ORDER BY ordinal`,
 		repo.Name, "plan",
 	)
@@ -174,7 +186,7 @@ func TestExpectedTablesExist(t *testing.T) {
 	}
 	for _, tbl := range want {
 		var name string
-		err := s.db.QueryRow(
+		err := s.read.QueryRow(
 			`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl,
 		).Scan(&name)
 		if err != nil {
@@ -339,7 +351,7 @@ func TestDeleteRepoCascades(t *testing.T) {
 	}
 	for _, tbl := range tables {
 		var n int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&n); err != nil {
+		if err := s.read.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&n); err != nil {
 			t.Fatalf("count %s: %v", tbl, err)
 		}
 		if n != 0 {
@@ -393,7 +405,7 @@ func TestUpsertRejectsInvalidRepo(t *testing.T) {
 	// The pre-flight validation runs BEFORE the transaction is opened, so
 	// the store must still be empty.
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+	if err := s.read.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
 		t.Fatalf("count repo: %v", err)
 	}
 	if n != 0 {
@@ -567,7 +579,7 @@ func TestCreateRepoRejectsInvalid(t *testing.T) {
 		t.Fatal("CreateRepo accepted an invalid repo; want validation error")
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+	if err := s.read.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
 		t.Fatalf("count repo: %v", err)
 	}
 	if n != 0 {
@@ -589,11 +601,71 @@ func TestUpsertRejectsInvalidPrompt(t *testing.T) {
 		t.Fatal("UpsertRepo accepted an invalid prompt; want validation error")
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
+	if err := s.read.QueryRow(`SELECT COUNT(*) FROM repo`).Scan(&n); err != nil {
 		t.Fatalf("count repo: %v", err)
 	}
 	if n != 0 {
 		t.Errorf("repo table = %d rows after failed UpsertRepo, want 0", n)
+	}
+}
+
+// TestConcurrentReadersAndWriter exercises the read/write split: many
+// goroutines read concurrently through the read pool while writers funnel
+// through the single-connection write handle. It must run clean under -race
+// and, in particular, must never surface "database is locked" — the read pool
+// gives readers real concurrency and the single writer keeps writes serialised
+// by construction (issue #1016).
+//
+// Readers only ever touch an immutable "stable-*" set so a read never races a
+// delete into a spurious ErrNotFound; writers churn "churn-<w>" repos that no
+// reader looks at, so the only thing being probed is contention on the pool,
+// not LoadOne's (deliberately non-snapshot) multi-statement reads.
+func TestConcurrentReadersAndWriter(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+
+	const stable = 5
+	stableNames := make([]string, stable)
+	for i := range stableNames {
+		stableNames[i] = fmt.Sprintf("stable-%d", i)
+		if err := s.UpsertRepo(ctx, minimalRepo(stableNames[i])); err != nil {
+			t.Fatalf("seed UpsertRepo: %v", err)
+		}
+	}
+
+	const workers = 12
+	const iterations = 40
+	errs := make(chan error, workers*iterations)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for it := range iterations {
+				if w%3 == 0 {
+					// Writer: churn a repo owned by this goroutine so its
+					// upsert/delete never collides with another writer's name
+					// and never appears in a reader's LoadOne.
+					name := fmt.Sprintf("churn-%d", w)
+					if err := s.UpsertRepo(ctx, minimalRepo(name)); err != nil {
+						errs <- fmt.Errorf("UpsertRepo: %w", err)
+					}
+					if err := s.DeleteRepo(ctx, name); err != nil {
+						errs <- fmt.Errorf("DeleteRepo: %w", err)
+					}
+					continue
+				}
+				// Reader: load one of the immutable stable repos.
+				if _, err := s.LoadOne(ctx, stableNames[it%stable]); err != nil {
+					errs <- fmt.Errorf("LoadOne: %w", err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent op failed: %v", err)
 	}
 }
 
@@ -713,6 +785,7 @@ func fullyPopulatedRepo() *config.Repo {
 			HeadBranch:           "main",
 			RateLimitWindow:      2 * time.Hour,
 			RateLimitMax:         42,
+			MaxIssueCostUSD:      12.5,
 			DefaultPrompts:       false,
 			SupervisorNotifyURLs: []string{"smtp://user:pass@smtp.example.com:587/?from=a@example.com&to=b@example.com"},
 			IdleAlertWindow:      3 * time.Hour,
@@ -732,6 +805,7 @@ func fullyPopulatedRepo() *config.Repo {
 			},
 			RepoJobServiceAccount:    "restricted-runner",
 			RepoJobAllowedRegistries: []string{"reg.example.com/", "ghcr.io/guettli/"},
+			RepoRoutingEnabled:       true,
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},
 		Builtin:        map[string]bool{"code": true},

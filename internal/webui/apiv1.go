@@ -247,6 +247,13 @@ func (h *apiHandler) ListLoops(w http.ResponseWriter, _ *http.Request) {
 // totalIssues reports the matching count (not the unbounded loop size) and
 // the SPA's "load more" maths continues to work under a filter (issue #541).
 func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop apiv1.LoopName, params apiv1.ListLoopIssuesParams) {
+	// Wall-clock instrumentation for issue #967. This endpoint reads *every*
+	// issue in the loop (not just the requested window) before paginating, so
+	// it is the suspect behind the slow /loops/:name page. The per-phase
+	// numbers land both in a Server-Timing response header — visible in the
+	// browser's DevTools → Network without daemon access — and in a Debug log
+	// line for operators watching stdout. "measure, don't guess".
+	start := time.Now()
 	offset := 0
 	limit := DefaultIssuePageSize
 	if params.Offset != nil {
@@ -261,7 +268,7 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 		return
 	}
 	now := h.s.now()
-	issues, total, err := h.s.cfg.Data.IssuesWindow(loop, offset, limit, now, filter)
+	issues, total, wt, err := h.s.cfg.Data.issuesWindowTimed(loop, offset, limit, now, filter)
 	if errors.Is(err, fs.ErrNotExist) {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("loop %q not found", loop))
 		return
@@ -270,16 +277,74 @@ func (h *apiHandler) ListLoopIssues(w http.ResponseWriter, _ *http.Request, loop
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	enrichStart := time.Now()
 	ciGates := h.s.cfg.Data.ciGatesFor(loop)
 	agentLabels := h.s.cfg.Data.agentLabelsForLoop(loop)
 	out := make([]apiv1.IssueView, 0, len(issues))
 	for _, iv := range issues {
 		out = append(out, toAPIIssueView(iv, ciGates[iv.Prompt], agentLabels))
 	}
-	writeJSON(w, http.StatusOK, apiv1.IssuesPage{
+	enrich := time.Since(enrichStart)
+
+	// Marshal explicitly (rather than via writeJSON) so the encode cost is a
+	// timed phase too and so the Server-Timing header can be set before the
+	// body is written.
+	marshalStart := time.Now()
+	body, err := json.Marshal(apiv1.IssuesPage{
 		Issues:      out,
 		TotalIssues: int32(total),
 	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	marshal := time.Since(marshalStart)
+	elapsed := time.Since(start)
+
+	w.Header().Set("Server-Timing", serverTiming(
+		timing{"total", elapsed},
+		timing{"issues_read", wt.Issues.Total},
+		timing{"filter", wt.Filter},
+		timing{"enrich", enrich},
+		timing{"marshal", marshal},
+	))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+
+	slog.Debug("webui: ListLoopIssues served",
+		"component", "webui",
+		"loop", loop,
+		"offset", offset,
+		"limit", limit,
+		"filter_set", !filter.IsZero(),
+		"total_matched", total,
+		"returned", len(out),
+		"issues_read_ms", wt.Issues.Total.Milliseconds(),
+		"read_issues_max_ms", wt.Issues.ReadIssuesMax.Milliseconds(),
+		"slowest_issue", wt.Issues.SlowestIssue,
+		"filter_ms", wt.Filter.Milliseconds(),
+		"enrich_ms", enrich.Milliseconds(),
+		"marshal_ms", marshal.Milliseconds(),
+		"bytes", len(body),
+		"duration_ms", elapsed.Milliseconds())
+}
+
+// timing is one Server-Timing metric: a name and the duration it took.
+type timing struct {
+	name string
+	d    time.Duration
+}
+
+// serverTiming renders the Server-Timing response-header value from a list of
+// name/duration metrics, e.g. "total;dur=12.3, issues_read;dur=8.1". Durations
+// are millisecond-with-tenths, the unit browsers show in DevTools. See #967.
+func serverTiming(metrics ...timing) string {
+	parts := make([]string, 0, len(metrics))
+	for _, m := range metrics {
+		parts = append(parts, fmt.Sprintf("%s;dur=%.1f", m.name, float64(m.d.Microseconds())/1000))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // issueFilterFromParams maps the parsed query parameters onto an IssueFilter,

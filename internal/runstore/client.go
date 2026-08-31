@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -15,6 +18,35 @@ import (
 
 // chunkBytes is the payload size the client streams snapshots in.
 const chunkBytes = 1 << 20
+
+// unaryCallTimeout bounds a single unary runstore RPC. The channel's
+// WaitForReady (see backend.New) parks a call landing in a runstore-restart
+// window on the recovering channel; this timeout ensures a *permanently*
+// unreachable runstore — notably one that is hard-down at worker startup —
+// still fails within a preflight-sized window, preserving the worker's fast
+// preflight exit instead of parking until the Job's activeDeadlineSeconds. It
+// is sized to comfortably ride a daemon rollout (seconds) yet fail fast on a
+// real outage. Streaming RPCs are excluded: the long-lived output/stderr
+// writers get in-band reconnect instead (see streamWriter), and the one-shot
+// snapshot/credential reads run only after a unary call has already proven the
+// runstore reachable.
+const unaryCallTimeout = 60 * time.Second
+
+func unaryCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), unaryCallTimeout)
+}
+
+// streamReplayCap bounds the per-stream replay buffer (see streamWriter) so a
+// runaway agent's output can't exhaust worker memory. Beyond it, reconnect is
+// disabled and a mid-run runstore restart fails the run as before.
+const streamReplayCap = 32 << 20
+
+// streamRetryBudget bounds how long a streamWriter re-establishes a torn-down
+// output/stderr stream across a runstore restart before giving up.
+const streamRetryBudget = 3 * time.Minute
+
+// streamRetryBackoff paces streamWriter reconnect attempts.
+const streamRetryBackoff = 500 * time.Millisecond
 
 // grpcClient implements RunStore by forwarding each call to the leader-hosted
 // RunStore server. The runDir the interface is called with is parsed into a
@@ -47,7 +79,9 @@ func (g *grpcClient) PutPrompt(runDir, content string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rep, err := g.c.PutPrompt(context.Background(), &runstorepb.PutBytesRequest{Ref: ref, Data: []byte(content)})
+	ctx, cancel := unaryCtx()
+	defer cancel()
+	rep, err := g.c.PutPrompt(ctx, &runstorepb.PutBytesRequest{Ref: ref, Data: []byte(content)})
 	if err != nil {
 		return "", err
 	}
@@ -59,7 +93,9 @@ func (g *grpcClient) PutConfig(runDir string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rep, err := g.c.PutConfig(context.Background(), &runstorepb.PutBytesRequest{Ref: ref, Data: data})
+	ctx, cancel := unaryCtx()
+	defer cancel()
+	rep, err := g.c.PutConfig(ctx, &runstorepb.PutBytesRequest{Ref: ref, Data: data})
 	if err != nil {
 		return "", err
 	}
@@ -71,7 +107,9 @@ func (g *grpcClient) GetPrompt(runDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep, err := g.c.GetPrompt(context.Background(), ref)
+	ctx, cancel := unaryCtx()
+	defer cancel()
+	rep, err := g.c.GetPrompt(ctx, ref)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -83,7 +121,9 @@ func (g *grpcClient) GetConfig(runDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep, err := g.c.GetConfig(context.Background(), ref)
+	ctx, cancel := unaryCtx()
+	defer cancel()
+	rep, err := g.c.GetConfig(ctx, ref)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -95,7 +135,9 @@ func (g *grpcClient) GetOutput(runDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep, err := g.c.GetOutput(context.Background(), ref)
+	ctx, cancel := unaryCtx()
+	defer cancel()
+	rep, err := g.c.GetOutput(ctx, ref)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -103,17 +145,18 @@ func (g *grpcClient) GetOutput(runDir string) ([]byte, error) {
 }
 
 func (g *grpcClient) OutputWriter(runDir string) (io.WriteCloser, error) {
-	return g.openWriter(runDir, func(ctx context.Context) (chunkStream, error) { return g.c.PutOutput(ctx) })
+	return g.openWriter(runDir, "output", func(ctx context.Context) (chunkStream, error) { return g.c.PutOutput(ctx) })
 }
 
 func (g *grpcClient) StderrWriter(runDir string) (io.WriteCloser, error) {
-	return g.openWriter(runDir, func(ctx context.Context) (chunkStream, error) { return g.c.PutStderr(ctx) })
+	return g.openWriter(runDir, "stderr", func(ctx context.Context) (chunkStream, error) { return g.c.PutStderr(ctx) })
 }
 
 // openWriter starts a client-streaming Put and returns an io.WriteCloser. It
 // sends an opening chunk with the ref and no data so the server truncates the
-// target immediately (matching os.Create), even when nothing is written.
-func (g *grpcClient) openWriter(runDir string, open func(context.Context) (chunkStream, error)) (io.WriteCloser, error) {
+// target immediately (matching os.Create), even when nothing is written. label
+// ("output"/"stderr") tags the reconnect diagnostics.
+func (g *grpcClient) openWriter(runDir, label string, open func(context.Context) (chunkStream, error)) (io.WriteCloser, error) {
 	ref, err := pbRef(runDir)
 	if err != nil {
 		return nil, err
@@ -126,7 +169,7 @@ func (g *grpcClient) openWriter(runDir string, open func(context.Context) (chunk
 		_, _ = stream.CloseAndRecv()
 		return nil, err
 	}
-	return &streamWriter{stream: stream, ref: ref}, nil
+	return &streamWriter{open: open, stream: stream, ref: ref, label: label}, nil
 }
 
 func (g *grpcClient) PutSessionSnapshot(runDir string, r io.Reader) error {
@@ -268,25 +311,132 @@ type chunkStream interface {
 	CloseAndRecv() (*runstorepb.Ack, error)
 }
 
-// streamWriter adapts a client-streaming Put into an io.WriteCloser.
+// streamWriter adapts a client-streaming Put into an io.WriteCloser that
+// survives a runstore restart. The worker wires this to the agent's live
+// stdout/stderr for the whole run (agent.Run), so unlike a unary call it cannot
+// rely on WaitForReady: WaitForReady re-establishes a *new* call on a recovering
+// channel but does nothing for a stream whose transport was already torn down by
+// a daemon rollout (#1228 root cause A). So the writer buffers everything written
+// and, on a Send/CloseAndRecv transport error, reopens the stream and replays the
+// buffer — the server truncates on the opening ref chunk (os.Create), so the
+// replay reproduces the exact byte stream. Write therefore absorbs a transient
+// restart in-band and never surfaces the error to exec's stdout copier (which
+// would kill the run). Buffering is capped (streamReplayCap); past the cap
+// reconnect is disabled and a mid-run restart fails as it did before.
 type streamWriter struct {
-	stream chunkStream
-	ref    *runstorepb.RunRef
+	open     func(context.Context) (chunkStream, error)
+	stream   chunkStream
+	ref      *runstorepb.RunRef
+	label    string // "output"/"stderr", for reconnect diagnostics
+	buf      []byte // everything written so far, for replay after a reconnect
+	noReplay bool   // set once buf exceeds streamReplayCap: reconnect disabled
+}
+
+// logArgs returns the correlation fields shared by this writer's reconnect logs.
+func (w *streamWriter) logArgs() []any {
+	return []any{
+		"stream", w.label,
+		"loop", w.ref.GetLoop(),
+		"issue", w.ref.GetIssue(),
+		"run_ts", w.ref.GetRunTs(),
+	}
 }
 
 func (w *streamWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	// Record for replay before sending, so a Send that fails is still covered by
+	// the reconnect below (which replays the whole buffer, p included).
+	if !w.noReplay {
+		if len(w.buf)+len(p) > streamReplayCap {
+			w.noReplay = true // too large to hold; keep streaming, lose resilience
+			w.buf = nil
+		} else {
+			w.buf = append(w.buf, p...)
+		}
+	}
 	if err := w.stream.Send(&runstorepb.WriteChunk{Ref: w.ref, Data: p}); err != nil {
-		return 0, err
+		if rerr := w.reconnect(); rerr != nil {
+			return 0, err // original send error; reconnect couldn't recover
+		}
+		return len(p), nil // replayed as part of the buffer
 	}
 	return len(p), nil
 }
 
 func (w *streamWriter) Close() error {
 	_, err := w.stream.CloseAndRecv()
+	if err == nil {
+		return nil
+	}
+	if rerr := w.reconnect(); rerr != nil {
+		return err
+	}
+	_, err = w.stream.CloseAndRecv()
 	return err
+}
+
+// reconnect re-establishes a torn-down stream and replays the buffer so the
+// server's file (truncated on the opening ref chunk) again holds every byte
+// written so far. It retries within streamRetryBudget, letting the channel's
+// WaitForReady park each reopen until the replacement runstore is up.
+func (w *streamWriter) reconnect() error {
+	if w.noReplay {
+		slog.Error("runstore stream lost after exceeding the replay cap; run output truncated",
+			append(w.logArgs(), "cap_bytes", streamReplayCap)...)
+		return fmt.Errorf("runstore: output stream lost and exceeded %d-byte replay cap", streamReplayCap)
+	}
+	start := time.Now()
+	slog.Warn("runstore stream lost; reconnecting to ride out the restart",
+		append(w.logArgs(), "buffered_bytes", len(w.buf))...)
+	deadline := start.Add(streamRetryBudget)
+	var lastErr error
+	attempts := 0
+	for {
+		attempts++
+		s, err := w.open(context.Background())
+		if err == nil {
+			if err = w.replayInto(s); err == nil {
+				w.stream = s
+				slog.Warn("runstore stream reconnected; replayed buffered output",
+					append(w.logArgs(),
+						"replayed_bytes", len(w.buf),
+						"attempts", attempts,
+						"elapsed_ms", time.Since(start).Milliseconds())...)
+				return nil
+			}
+			_, _ = s.CloseAndRecv()
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			slog.Error("runstore stream reconnect gave up after the retry budget",
+				append(w.logArgs(),
+					"attempts", attempts,
+					"elapsed_ms", time.Since(start).Milliseconds(),
+					"err", lastErr)...)
+			return lastErr
+		}
+		time.Sleep(streamRetryBackoff)
+	}
+}
+
+// replayInto opens a fresh stream with the ref chunk (truncating the server
+// file) and re-sends the whole buffer in chunkBytes-sized writes.
+func (w *streamWriter) replayInto(s chunkStream) error {
+	if err := s.Send(&runstorepb.WriteChunk{Ref: w.ref}); err != nil {
+		return err
+	}
+	for off := 0; off < len(w.buf); off += chunkBytes {
+		end := off + chunkBytes
+		if end > len(w.buf) {
+			end = len(w.buf)
+		}
+		if err := s.Send(&runstorepb.WriteChunk{Ref: w.ref, Data: w.buf[off:end]}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // snapshotReader adapts a server-streaming snapshot into an io.ReadCloser.

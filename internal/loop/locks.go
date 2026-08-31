@@ -56,6 +56,16 @@ const sessionGenKey = "session-generation"
 // cleanup on terminal transitions.
 const restartsKey = "restarts"
 
+// costSpentKey is the per-issue meta key accumulating the estimated dollar
+// spend of every finished agent run on the issue (see recordRunCost). It backs
+// the per-issue cost cap (config.MaxIssueCostUSD, issue #976): the cap compares
+// this running total against the limit and escalates to NeedSupervisor once it
+// is reached. Intentionally NOT reset by cleanup so the total spans the whole
+// issue lifetime (plan + code, every retry and resume) rather than a single
+// run; it is instead reset by failWithLabels at escalation time so clearing
+// NeedSupervisor re-authorises a fresh budget.
+const costSpentKey = "cost-spent-usd"
+
 // infraRetriesKey is the per-issue meta key counting how many times the loop
 // runner has re-dispatched the worker after an infrastructure-side failure
 // (the Pod never reached the agent — ImagePullBackOff, FailedMount, Job
@@ -87,6 +97,15 @@ const capacityWaitNotedKey = "capacity-wait-noted"
 // should not deplete this one. Reset by cleanup on terminal transitions.
 // See issue #298.
 const timeoutsKey = "timeouts"
+
+// oomRetriesKey is the per-issue meta key counting how many times the loop
+// runner has re-dispatched the worker after an out-of-memory kill (the worker
+// container exited 137 with reason OOMKilled). Separate from restartsKey
+// (process crashes), infraRetriesKey (worker never started) and timeoutsKey
+// (runtime-budget kills) so an OOM does not deplete any of those budgets — the
+// same inputs will just OOM again at the same memory limit, so this budget is
+// deliberately small. Reset by cleanup on terminal transitions. See issue #1175.
+const oomRetriesKey = "oom-retries"
 
 // ciFixAttemptsKey is the per-issue meta key counting how many times the
 // acpx session has been resumed to fix a CI failure on the open PR. Separate
@@ -219,6 +238,16 @@ const pendingPlanFeedbackKey = "pending-plan-feedback"
 // Written by pollPRFeedbackOne for plan prompts only; deleted by
 // publishPlanPR after the comment is posted (or skipped). Issue #516.
 const pendingPlanPrevKey = "pending-plan-prev"
+
+// queuedNextLabelKey is the per-issue meta key carrying an "answer & advance"
+// handoff (issue #775): when the user adds the next stage's InputLabel while
+// an upstream prompt is still in-process, resolveMultiLoop parks that intent
+// here instead of quarantining the issue on the two-loop-label conflict. The
+// value is the exact queued InputLabel string. finishOne consults it when the
+// upstream run finishes cleanly and hands off directly to the queued label
+// instead of the upstream's OutputLabel, then clears the key. Cleared on every
+// terminal transition by cleanup so a fresh run never inherits a stale value.
+const queuedNextLabelKey = "queued-next-label"
 
 // planPrevBodyKey is the per-issue meta key holding the plan-block text
 // from the revision immediately before the current one, so the Web UI's

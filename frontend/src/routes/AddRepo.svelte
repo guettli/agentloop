@@ -472,7 +472,9 @@
     <label class="field row" style="align-items:center;gap:0.5rem">
       <input type="checkbox" style="width:auto" bind:checked={seedDefaultPrompts} />
       <span style="display:inline;margin:0">
-        Seed default prompts <span class="muted">(embedded <code>plan</code> and <code>code</code>)</span>
+        Use upstream default prompts
+        <span class="muted">(<code>plan</code>, <code>code</code>, <code>monitoring-report</code>,
+          … — kept in sync with upstream on upgrade unless you edit them)</span>
       </span>
     </label>
 

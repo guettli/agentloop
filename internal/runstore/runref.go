@@ -2,6 +2,7 @@ package runstore
 
 import (
 	"fmt"
+	"hash/fnv"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -29,11 +30,52 @@ type RunRef struct {
 // clone at <issues>/<N>.
 const metaSuffix = ".meta"
 
-// Path returns the RunRef's relative run-directory path,
-// <loop>/issues/<N>.meta/run-<ts>, using forward slashes. The gRPC server joins
-// it onto its PVC base to recover the on-disk run directory.
+// ReservedChatKeyBase is the lowest synthetic issue number the repo-scoped chat
+// lane (internal/loop, issue #1040) dispatches a run under. Real forge issue
+// numbers are always far below it, so a RunRef whose Issue is >= this value is a
+// repo-chat run and is keyed under ChatRunsDirName instead of issues/. That
+// keeps the synthetic key clear of the per-issue directory enumerators in
+// internal/loop (resumeParkedChats, listLiveLocks, the orphan-meta sweep) that
+// scan issues/ and would otherwise treat it as a real, since-closed issue.
+// internal/loop.repoChatKeyBase references this so the two never drift.
+const ReservedChatKeyBase = 2_000_000_000
+
+// ChatRunsDirName is the keyspace segment for repo-chat runs — a sibling of the
+// issues segment. A chat run directory is <loop>/chat-runs/<key>.meta/run-<ts>.
+const ChatRunsDirName = "chat-runs"
+
+// chatRunKeySpan bounds the synthetic key's offset above ReservedChatKeyBase so
+// the derived issue number stays well inside int range while giving the hash a
+// hundred-million-value spread — ample for a per-loop, human-scale set of chats.
+const chatRunKeySpan = 100_000_000
+
+// ChatRunKey derives the stable, positive synthetic issue number a repo-chat's
+// runs are keyed under (see ReservedChatKeyBase and ChatRunsDirName). The loop
+// lane (internal/loop.repoChatKey) dispatches under it and the web UI resolves a
+// chat's live run dir with it, so the derivation lives here — the one place both
+// sides import — rather than being copied into each and silently drifting.
+func ChatRunKey(chatID string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(chatID))
+	return ReservedChatKeyBase + int(h.Sum32()%chatRunKeySpan)
+}
+
+// keyspaceDir is the path segment a run's Issue keys under: issues/ for a real
+// forge issue, ChatRunsDirName for a synthetic repo-chat key.
+func keyspaceDir(issue int) string {
+	if issue >= ReservedChatKeyBase {
+		return ChatRunsDirName
+	}
+	return "issues"
+}
+
+// Path returns the RunRef's relative run-directory path, using forward slashes:
+// <loop>/issues/<N>.meta/run-<ts> for a real issue, or
+// <loop>/chat-runs/<N>.meta/run-<ts> for a synthetic repo-chat key (issue
+// #1040). The gRPC server joins it onto its PVC base to recover the on-disk run
+// directory.
 func (r RunRef) Path() string {
-	return path.Join(r.Loop, "issues", strconv.Itoa(r.Issue)+metaSuffix, "run-"+r.RunTS)
+	return path.Join(r.Loop, keyspaceDir(r.Issue), strconv.Itoa(r.Issue)+metaSuffix, "run-"+r.RunTS)
 }
 
 // ParseRunDir recovers a RunRef from an absolute run directory by reading its
@@ -42,10 +84,10 @@ func (r RunRef) Path() string {
 // interface is called with into a RunRef for the wire.
 func ParseRunDir(runDir string) (RunRef, error) {
 	parts := strings.Split(filepath.ToSlash(filepath.Clean(runDir)), "/")
-	// Find the "issues" segment from the right; loop precedes it, the issue
-	// number and run-<ts> directory follow.
+	// Find the keyspace segment ("issues" or chat-runs) from the right; loop
+	// precedes it, the issue/key number and run-<ts> directory follow.
 	for i := len(parts) - 1; i >= 1; i-- {
-		if parts[i] != "issues" {
+		if parts[i] != "issues" && parts[i] != ChatRunsDirName {
 			continue
 		}
 		if i+2 >= len(parts) {
@@ -69,5 +111,5 @@ func ParseRunDir(runDir string) (RunRef, error) {
 		}
 		return RunRef{Loop: loop, Issue: issue, RunTS: strings.TrimPrefix(runSeg, "run-")}, nil
 	}
-	return RunRef{}, fmt.Errorf("runstore: run dir %q does not match <loop>/issues/<n>/run-<ts>", runDir)
+	return RunRef{}, fmt.Errorf("runstore: run dir %q does not match <loop>/issues/<n>/run-<ts> or <loop>/chat-runs/<n>/run-<ts>", runDir)
 }

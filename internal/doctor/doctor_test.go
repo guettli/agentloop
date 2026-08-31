@@ -236,9 +236,10 @@ func TestCheckToolBinsEmptyList(t *testing.T) {
 }
 
 func TestDefaultToolsCoversNamedContract(t *testing.T) {
-	// The issue names these seven tools explicitly; the default list must
-	// carry at least each of them.
-	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "pre-commit"}
+	// The issue names these tools explicitly; the default list must carry at
+	// least each of them. The hook runner is expressed as a "prek|pre-commit"
+	// alternative group so an image shipping either binary satisfies it.
+	want := []string{"gh", "rg", "fd", "grep", "ls", "find", "prek|pre-commit", "clickhouse-client", "grpcurl"}
 	got := DefaultTools()
 	have := make(map[string]bool, len(got))
 	for _, name := range got {
@@ -248,6 +249,49 @@ func TestDefaultToolsCoversNamedContract(t *testing.T) {
 		if !have[name] {
 			t.Errorf("DefaultTools missing %q; got %v", name, got)
 		}
+	}
+}
+
+func TestCheckToolBinsAlternativeGroup(t *testing.T) {
+	// A "prek|pre-commit" entry passes when either alternative is on PATH and
+	// fails only when neither is. This proves an image that ships prek instead
+	// of Python's pre-commit still satisfies the contract.
+	cases := []struct {
+		name    string
+		present []string // stub binaries to place on the isolated PATH
+		wantOK  bool
+	}{
+		{name: "only prek", present: []string{"prek"}, wantOK: true},
+		{name: "only pre-commit", present: []string{"pre-commit"}, wantOK: true},
+		{name: "both", present: []string{"prek", "pre-commit"}, wantOK: true},
+		{name: "neither", present: nil, wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range tc.present {
+				makeStubBin(t, dir, name, name)
+			}
+			isolatedPATH(t, dir)
+			detail, err := checkToolBins(context.Background(), ProfileWorker, Options{
+				Tools: []string{"prek|pre-commit"},
+			})
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("expected pass, got error: %v", err)
+				}
+				if !strings.Contains(detail, "prek|pre-commit=") {
+					t.Errorf("detail should report the resolved group, got %q", detail)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected failure when neither alternative resolves, got detail %q", detail)
+			}
+			if !strings.Contains(err.Error(), "prek|pre-commit") {
+				t.Errorf("error should name the pipe-joined group, got %q", err)
+			}
+		})
 	}
 }
 

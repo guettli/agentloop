@@ -201,6 +201,18 @@ type IssueFilter struct {
 	AgeMax time.Duration
 }
 
+// IsZero reports whether no predicate is set, i.e. the filter matches every
+// (open) issue. Used only for instrumentation — the "filter_set" field of the
+// ListLoopIssues debug/Server-Timing telemetry (issue #967).
+func (f IssueFilter) IsZero() bool {
+	return f.Query == "" &&
+		len(f.Waits) == 0 &&
+		len(f.Labels) == 0 &&
+		f.HasPR == nil &&
+		f.AgeMin == 0 &&
+		f.AgeMax == 0
+}
+
 // matches reports whether iv passes every set predicate. ciGateLabel is the
 // prompt's CIGateLabel for iv and agentLabels is the loop's InputLabel ∪
 // InProcessLabel set — both needed to wait-classify in the same way the

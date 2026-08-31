@@ -58,6 +58,20 @@ main {
   padding: 1.25rem;
 }
 
+/* On phones the fixed 1.25rem (20px) gutter wastes screen width, so shrink the
+   horizontal padding of the page and top bar to 0.5rem (issue #1054). Matches
+   the 640px breakpoint already used by the chat components. */
+@media (max-width: 640px) {
+  header.topbar {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+  main {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+}
+
 .crumbs {
   color: var(--muted);
   margin-bottom: 1rem;

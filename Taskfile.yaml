@@ -9,9 +9,12 @@ tasks:
         msg: "pre-commit hook not installed. Run: task setup"
 
   setup:
-    desc: Install the git pre-commit hook
+    desc: Provision the local dev toolchain and install the git commit hook
+    # Single source of truth: ensure-env.sh provisions the mise toolchain and
+    # activates the commit hook via prek (fallback: pre-commit), and applies the
+    # core.hooksPath workaround. AGENTS.md points newcomers at the same script.
     cmds:
-      - pre-commit install
+      - ./scripts/ensure-env.sh
 
   install-acpx:
     desc: Install acpx (and its deps) from pnpm-lock.yaml into ./node_modules
@@ -58,9 +61,12 @@ tasks:
       - pnpm run build:spa
 
   pre-commit:
-    desc: Run all pre-commit hooks against all files
+    desc: Run all commit hooks against all files
+    # Prefer prek (prebuilt, no Python); fall back to pre-commit. Note prek
+    # spells the stage flag `--stage` (not `--hook-stage`), so adding one here
+    # is not a pure rename.
     cmds:
-      - pre-commit run --all-files
+      - command -v prek >/dev/null 2>&1 && prek run --all-files || pre-commit run --all-files
 
   tidy:
     desc: Tidy go.mod / go.sum
@@ -107,6 +113,11 @@ tasks:
     desc: Run tests
     cmds:
       - go test ./...
+
+  test:race:
+    desc: Run tests with the race detector (mirrors the Dagger TestRace check)
+    cmds:
+      - go test -race ./...
 
   coverage:
     desc: Report per-package Go test coverage (writes coverage.out; totals at the end)

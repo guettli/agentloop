@@ -161,7 +161,7 @@ func TestOverlayDevcontainerWorker(t *testing.T) {
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
 	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest",
+		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest", "",
 		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
@@ -224,7 +224,7 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	containers, _ := out["containers"].([]any)
@@ -248,6 +248,89 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	}
 }
 
+func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
+	// When a cache repo is configured, envbuilder must push/pull built layers so
+	// warm runs skip the full rebuild (issue #1189): CACHE_REPO + PUSH_IMAGE set,
+	// auth wired via DOCKER_CONFIG + an init container that materialises the
+	// ghcr-pull dockerconfig on the writable /data volume (not a Secret mount that
+	// envbuilder's temp-remount would break on, #1187).
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "ghcr.io/guettli/agentloop-devcontainer-cache", "",
+		agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		}, nil)
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	env := map[string]string{}
+	for _, e := range c0["env"].([]any) {
+		m := e.(map[string]any)
+		if v, ok := m["value"].(string); ok {
+			env[m["name"].(string)] = v
+		}
+	}
+	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettli/agentloop-devcontainer-cache" {
+		t.Errorf("ENVBUILDER_CACHE_REPO = %q, want the cache repo", env["ENVBUILDER_CACHE_REPO"])
+	}
+	if env["ENVBUILDER_PUSH_IMAGE"] != "true" {
+		t.Errorf("ENVBUILDER_PUSH_IMAGE = %q, want true", env["ENVBUILDER_PUSH_IMAGE"])
+	}
+	if env["DOCKER_CONFIG"] != "/data/.docker" {
+		t.Errorf("DOCKER_CONFIG = %q, want /data/.docker", env["DOCKER_CONFIG"])
+	}
+	// The credential must never be an ENVBUILDER_DOCKER_CONFIG_BASE64 secretKeyRef:
+	// envbuilder base64-decodes that, but a Secret key surfaces raw JSON, which
+	// would hard-fail the build ("decode docker config").
+	for _, e := range c0["env"].([]any) {
+		if e.(map[string]any)["name"] == "ENVBUILDER_DOCKER_CONFIG_BASE64" {
+			t.Error("ENVBUILDER_DOCKER_CONFIG_BASE64 must not be set (envbuilder base64-decodes it)")
+		}
+	}
+	// The init container feeds the ghcr-pull dockerconfig via a secretKeyRef env.
+	ics, _ := out["initContainers"].([]any)
+	var dc map[string]any
+	for _, icRaw := range ics {
+		if ic := icRaw.(map[string]any); ic["name"] == "envbuilder-docker-config" {
+			dc = ic
+		}
+	}
+	if dc == nil {
+		t.Fatalf("envbuilder-docker-config init container missing: %v", ics)
+	}
+	ref := dc["env"].([]any)[0].(map[string]any)
+	skr := ref["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
+	if skr["name"] != "ghcr-pull" || skr["key"] != ".dockerconfigjson" {
+		t.Errorf("docker-config secretKeyRef = %v, want ghcr-pull/.dockerconfigjson", skr)
+	}
+}
+
+func TestOverlayDevcontainerWorkerNoLayerCache(t *testing.T) {
+	// Empty cache repo → no cache env and no docker-config init container.
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker", "image": "img"}},
+	}
+	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
+		}, nil)
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	for _, e := range c0["env"].([]any) {
+		switch e.(map[string]any)["name"] {
+		case "ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "DOCKER_CONFIG":
+			t.Errorf("%v should be absent without a cache repo", e.(map[string]any)["name"])
+		}
+	}
+	ics, _ := out["initContainers"].([]any)
+	for _, icRaw := range ics {
+		if icRaw.(map[string]any)["name"] == "envbuilder-docker-config" {
+			t.Error("envbuilder-docker-config init container should be absent without a cache repo")
+		}
+	}
+}
+
 func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/agentloop:latest"}},
@@ -260,7 +343,7 @@ func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, agent.StartSpec{
 			Session: "s", CloneDir: "/data/agentloop/sharedinbox/issues/702", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, grpc)
 	ics, _ := out["initContainers"].([]any)
@@ -298,7 +381,7 @@ func TestEnsurePrepDataDirs(t *testing.T) {
 		PromptPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/prompt.md",
 		OutputPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/output.json",
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 702}, spec, nil)
+	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, spec, nil)
 	ics, _ := out["initContainers"].([]any)
 	ic0, _ := ics[0].(map[string]any)
 	cmd, _ := ic0["command"].([]string)
@@ -451,6 +534,142 @@ func TestJobDispatcherStartCreatesJob(t *testing.T) {
 	} {
 		if !strings.Contains(logged, want) {
 			t.Errorf("dispatch log missing %q in %q", want, logged)
+		}
+	}
+}
+
+// TestJobDispatcherStartInjectsSecretVolume asserts the dispatcher actually
+// wires injectSecretVolume into the Start path: a bare (non-devcontainer)
+// worker Pod built through Start must carry the three /run/agentloop/secrets/*
+// mounts. injectSecretVolume is unit-tested in isolation (secrets_test.go); this
+// guards that Start keeps calling it.
+func TestJobDispatcherStartInjectsSecretVolume(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		PollInterval: time.Second,
+		liveCache:    newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	got := secretVolumeMounts(t, lastJob.Spec.Template.Spec)
+	want := []secVol{
+		{"/run/agentloop/secrets/instance", "agentloop-worker-secrets", true, true},
+		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-secrets", true, true},
+		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-secrets", true, true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("secret volume mounts = %v, want %d (instance→repo→issue)", got, len(want))
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Errorf("mount[%d] = %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
+// TestJobDispatcherStartDevcontainerSkipsSecretVolume asserts the #1188 carve-out
+// holds through the Start path: a devcontainer worker gets NO secret volume mounts
+// (envbuilder crash-loops on read-only Secret mounts) but still receives the same
+// Secrets as env vars (envFrom), so only the volume — not all secrets — is skipped.
+func TestJobDispatcherStartDevcontainerSkipsSecretVolume(t *testing.T) {
+	var lastJob Job
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+			return
+		}
+		var j Job
+		if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lastJob = j
+		_ = json.NewEncoder(w).Encode(j)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	d := &JobDispatcher{
+		Client:          newTestClient(t, ts.URL),
+		Namespace:       "agentloop",
+		LoopName:        "acme",
+		AgentloopBinary: "/usr/local/bin/agentloop",
+		Template: PodSpec{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+		},
+		Devcontainer:    true,
+		WorkerImage:     "ghcr.io/guettli/sharedinbox-dev:latest",
+		EnvbuilderImage: "ghcr.io/coder/envbuilder:1.3.0",
+		PollInterval:    time.Second,
+		liveCache:       newLiveCache(),
+	}
+	runDir := t.TempDir()
+	spec := agent.StartSpec{
+		Config:     &agent.Config{Agent: "claude", Timeout: 1800},
+		Session:    "agentloop-acme-issue-42",
+		CloneDir:   "/data/agentloop/acme/issues/42",
+		PromptPath: filepath.Join(runDir, "prompt.md"),
+		OutputPath: filepath.Join(runDir, "output.json"),
+		StderrPath: filepath.Join(runDir, "stderr"),
+	}
+	if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if got := secretVolumeMounts(t, lastJob.Spec.Template.Spec); len(got) != 0 {
+		t.Errorf("devcontainer worker must get no secret volume mounts, got %v", got)
+	}
+	// The Secrets must still reach the worker as env vars.
+	got := envFromNames(t, lastJob.Spec.Template.Spec)
+	want := []string{
+		"agentloop-worker-secrets",
+		"agentloop-repo-acme-secrets",
+		"agentloop-repo-acme-issue-42-secrets",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("envFrom = %v, want %d entries (instance→repo→issue)", got, len(want))
+	}
+	for i, w := range want {
+		if got[i].name != w {
+			t.Errorf("envFrom[%d].name = %q, want %q", i, got[i].name, w)
 		}
 	}
 }
@@ -1025,6 +1244,42 @@ func TestJobDispatcherClassifyContainerRanIsNotInfra(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherClassifyOOMKilled: a worker container the kernel OOM-killed
+// (exit 137, reason OOMKilled) must be surfaced as a signalled failure
+// (ok=true) with Reason "OOMKilled" so the loop routes it to its own bounded
+// OOM handler instead of the agent-restart budget (issue #1175). Contrast with
+// TestJobDispatcherClassifyContainerRanIsNotInfra: a plain non-zero exit stays
+// ok=false and falls through to agent-retry.
+func TestJobDispatcherClassifyOOMKilled(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 137, Reason: "OOMKilled",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err: %v", err)
+	}
+	if !ok {
+		t.Errorf("Classify ok = false, want true (OOM is a signalled failure)")
+	}
+	if sf.Reason != "OOMKilled" {
+		t.Errorf("sf.Reason = %q, want OOMKilled", sf.Reason)
+	}
+	if !sf.AgentStarted {
+		t.Errorf("sf.AgentStarted = false, want true")
+	}
+}
+
 func TestJobDispatcherClassifyMissingDevcontainerConfig(t *testing.T) {
 	pods := []Pod{{
 		Status: PodStatus{
@@ -1417,11 +1672,11 @@ func TestJobDispatcherDiagnosticsSkipsLogWhenContainerWaiting(t *testing.T) {
 	}
 }
 
-// TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode verifies that a grpc-mode
-// (PV-free) dispatcher never hits the kubelet container-log endpoint — which
-// 502s on a Liqo virtual node — but still collects Events and records that the
-// pod log is unavailable there (issue #1120).
-func TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode(t *testing.T) {
+// TestJobDispatcherDiagnosticsFetchesLogInGRPCMode verifies that a grpc-mode
+// (PV-free) dispatcher fetches the container log like any other worker — the
+// old virtual-node skip has been removed now that the API server can proxy
+// those logs (issue #1176).
+func TestJobDispatcherDiagnosticsFetchesLogInGRPCMode(t *testing.T) {
 	pods := []Pod{{
 		Metadata: ObjectMeta{Name: "worker-pod-1"},
 		Status: PodStatus{
@@ -1438,42 +1693,65 @@ func TestJobDispatcherDiagnosticsSkipsLogOnVirtualNode(t *testing.T) {
 		Type: "Warning", Reason: "BackOff",
 		Message: "Back-off restarting failed container",
 	}}
-	// Serve 502 on the log endpoint (as the API server does for a virtual-node
-	// worker) and fail the test if it is ever reached: grpc mode must skip it.
-	logFetched := false
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.Path, "/log"):
-			logFetched = true
-			writeAPIError(w, http.StatusBadGateway, "BadGateway", "502 Bad Gateway")
-		case strings.Contains(r.URL.Path, "/events"):
-			_ = json.NewEncoder(w).Encode(eventList{Items: events})
-		case strings.Contains(r.URL.Path, "/pods"):
-			_ = json.NewEncoder(w).Encode(podList{Items: pods})
-		default:
-			writeAPIError(w, http.StatusNotFound, "NotFound", r.URL.Path)
-		}
-	})
-	ts := httptest.NewServer(mux)
+	ts := httptest.NewServer(diagnosticsHandler(t, pods, "hello\nworld\n", http.StatusOK, events, nil))
 	defer ts.Close()
 
 	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop", GRPC: &GRPCWorkerConfig{}}
 	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
 	if err != nil {
-		t.Fatalf("Diagnostics on a virtual node should not surface an error, got %v", err)
+		t.Fatalf("Diagnostics: %v", err)
 	}
-	if logFetched {
-		t.Error("grpc-mode Diagnostics must not hit the kubelet container-log endpoint")
+	if string(diag.PodLog) != "hello\nworld\n" {
+		t.Errorf("PodLog = %q, want %q — grpc mode should fetch the container log", diag.PodLog, "hello\nworld\n")
+	}
+	if diag.PodLogUnavailable != "" {
+		t.Errorf("PodLogUnavailable should be empty when the log was fetched, got %q", diag.PodLogUnavailable)
+	}
+	if len(diag.Events) == 0 {
+		t.Fatal("Events should still be collected")
+	}
+	if !strings.Contains(diag.Events[0], "Back-off restarting") {
+		t.Errorf("event line missing BackOff: %q", diag.Events[0])
+	}
+}
+
+// TestJobDispatcherDiagnosticsRecordsLogFetchFailure verifies that a genuine
+// log-endpoint failure (e.g. a 502 from the log proxy) is recorded in
+// PodLogUnavailable without surfacing a hard error, and that Events are still
+// collected (issue #1176).
+func TestJobDispatcherDiagnosticsRecordsLogFetchFailure(t *testing.T) {
+	pods := []Pod{{
+		Metadata: ObjectMeta{Name: "worker-pod-1"},
+		Status: PodStatus{
+			Phase: "Failed",
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Terminated: &ContainerStateTerminated{
+					ExitCode: 1, Reason: "Error",
+				}},
+			}},
+		},
+	}}
+	events := []Event{{
+		Type: "Warning", Reason: "BackOff",
+		Message: "Back-off restarting failed container",
+	}}
+	ts := httptest.NewServer(diagnosticsHandler(t, pods, "", http.StatusBadGateway, events, nil))
+	defer ts.Close()
+
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	diag, err := d.Diagnostics(context.Background(), lock.Info{Match: "worker-job"})
+	if err != nil {
+		t.Fatalf("Diagnostics should not surface a hard error on a log-fetch failure, got %v", err)
 	}
 	if len(diag.PodLog) != 0 {
-		t.Errorf("PodLog should be empty on a virtual node, got %q", diag.PodLog)
+		t.Errorf("PodLog should be empty after a fetch failure, got %q", diag.PodLog)
 	}
 	if diag.PodLogUnavailable == "" {
 		t.Error("PodLogUnavailable should explain why the container log is missing")
 	}
 	if len(diag.Events) == 0 {
-		t.Fatal("Events should still be collected for a virtual-node worker")
+		t.Fatal("Events should still be collected despite the log-fetch failure")
 	}
 	if !strings.Contains(diag.Events[0], "Back-off restarting") {
 		t.Errorf("event line missing BackOff: %q", diag.Events[0])
@@ -1758,7 +2036,7 @@ func TestOverlayWorkerCommandLeavesUnsharedHomeAlone(t *testing.T) {
 // $HOME on the PVC, so it needs the same isolation.
 func TestOverlayDevcontainerWorkerIsolatesAcpxQueueDir(t *testing.T) {
 	out := overlayDevcontainerWorker(pvcWorkerTemplate(), "/agentloop-bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	if got, want := acpxHomeMountPath(t, out), "/data/home/.acpx"; got != want {

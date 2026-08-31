@@ -101,8 +101,9 @@ func TestClientWritesRunRedaction(t *testing.T) {
 // Methods unused by these tests panic to flag any accidental dependency on
 // services the fake does not cover.
 type recordingForge struct {
-	issues *recordingIssueService
-	prs    *recordingPRService
+	issues   *recordingIssueService
+	prs      *recordingPRService
+	branches forges.BranchService
 }
 
 func (f *recordingForge) Issues() forges.IssueService             { return f.issues }
@@ -112,9 +113,14 @@ func (f *recordingForge) Labels() forges.LabelService             { panic("not i
 func (f *recordingForge) Milestones() forges.MilestoneService     { panic("not implemented") }
 func (f *recordingForge) Releases() forges.ReleaseService         { panic("not implemented") }
 func (f *recordingForge) CI() forges.CIService                    { panic("not implemented") }
-func (f *recordingForge) Branches() forges.BranchService          { panic("not implemented") }
-func (f *recordingForge) DeployKeys() forges.DeployKeyService     { panic("not implemented") }
-func (f *recordingForge) Secrets() forges.SecretService           { panic("not implemented") }
+func (f *recordingForge) Branches() forges.BranchService {
+	if f.branches != nil {
+		return f.branches
+	}
+	panic("not implemented")
+}
+func (f *recordingForge) DeployKeys() forges.DeployKeyService { panic("not implemented") }
+func (f *recordingForge) Secrets() forges.SecretService       { panic("not implemented") }
 func (f *recordingForge) Notifications() forges.NotificationService {
 	panic("not implemented")
 }

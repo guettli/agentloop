@@ -124,18 +124,28 @@ func writeRunStats(runDir string, res agent.Result, success, rateLimited, timeou
 		RateLimited:       rateLimited,
 	}
 	if !success {
-		switch {
-		case timeout:
-			stats.ErrorKind = "timeout"
-		case res.ErrorKind != "":
-			stats.ErrorKind = res.ErrorKind
-		default:
-			stats.ErrorKind = "other"
-		}
+		stats.ErrorKind = computeErrorKind(res, timeout)
 	}
 	path := filepath.Join(runDir, "run-stats.json")
 	if data, err := json.Marshal(stats); err == nil {
 		_ = os.WriteFile(path, data, 0o644)
+	}
+}
+
+// computeErrorKind classifies a failed run the same way writeRunStats records
+// it: "timeout" for a runtime-budget kill, the ACP-reported res.ErrorKind (e.g.
+// "rate_limit", "authentication_failed") when the agent supplied one, and the
+// catch-all "other" otherwise. finishOne reuses it for the run.errorKind span
+// attribute (issue #1179) so the trace and the persisted run-stats.json never
+// disagree on how a given run was classified.
+func computeErrorKind(res agent.Result, timeout bool) string {
+	switch {
+	case timeout:
+		return "timeout"
+	case res.ErrorKind != "":
+		return res.ErrorKind
+	default:
+		return "other"
 	}
 }
 
@@ -153,12 +163,13 @@ type startFailure struct {
 	Message      string    `json:"message"`
 	AgentStarted bool      `json:"agentStarted"`
 	Timeout      bool      `json:"timeout"`
-	// Kind is "infra", "timeout", "setup" or "capacity" — see
+	// Kind is "infra", "timeout", "setup", "capacity" or "oom" — see
 	// classifyRunFailure and startOne. "setup" covers leader-side
 	// git/credential-helper failures that abort the run before the worker Pod
 	// is dispatched. "capacity" means the Pod was dispatched but the scheduler
 	// had nowhere to put it, so the run was re-queued rather than failed
-	// (issue #1086).
+	// (issue #1086). "oom" means the worker container was OOM-killed
+	// (exit 137), re-queued once then escalated (issue #1175).
 	Kind string `json:"kind,omitempty"`
 }
 
@@ -192,9 +203,8 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 		}
 		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), body, 0o644)
 	} else if diag.PodLogUnavailable != "" {
-		// No container log could be fetched (e.g. a virtual-node worker whose
-		// kubelet the API server cannot proxy). Record why, so the UI shows a
-		// reason rather than an empty file (issue #1120).
+		// No container log could be fetched (the log endpoint returned a genuine
+		// error). Record why, so the UI shows a reason rather than an empty file.
 		_ = os.WriteFile(filepath.Join(runDir, WorkerPodLogFile), []byte(diag.PodLogUnavailable+"\n"), 0o644)
 	}
 	if len(diag.Events) > 0 {

@@ -36,8 +36,12 @@ else
 fi
 
 # --- deadcode: no prebuilt release, needs a Go toolchain ----------------------
+# `grep -m1` stops after the first match without the early pipe close that a
+# trailing `| head -1` would cause -- under `pipefail` that close can SIGPIPE
+# the producing `grep` (exit 141); harmless here (no `set -e`, value capture),
+# but kept consistent with the version-bump fix.
 deadcode_ver="$(grep -oE 'DEADCODE_VERSION="v[0-9.]+"' scripts/deadcode.sh 2>/dev/null \
-                 | grep -oE 'v[0-9.]+' | head -1)"
+                 | grep -m1 -oE 'v[0-9.]+')"
 deadcode_ver="${deadcode_ver:-v0.48.0}"
 if have go; then
   if ! have deadcode; then

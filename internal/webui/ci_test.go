@@ -227,6 +227,55 @@ func TestCIIndexDropsRunsOutsideTheWindow(t *testing.T) {
 	}
 }
 
+// blockingOTelStore models a ClickHouse that never answers: every read blocks
+// until the caller's context deadline fires, then returns that error. It lets
+// the timeout tests below assert the handler fails fast rather than hanging.
+type blockingOTelStore struct{}
+
+func (blockingOTelStore) GetTrace(ctx context.Context, _ string) (otelstore.Trace, error) {
+	<-ctx.Done()
+	return otelstore.Trace{}, ctx.Err()
+}
+
+func (blockingOTelStore) ListTraces(ctx context.Context, _ int) ([]otelstore.TraceSummary, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (blockingOTelStore) ListTracesFiltered(ctx context.Context, _ otelstore.ListOptions) ([]otelstore.TraceSummary, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (blockingOTelStore) Close() error { return nil }
+
+// TestCIHandlersTimeOut pins issue #1018: a slow/unreachable ClickHouse trips
+// the per-request deadline and the /ci/... handlers return 504 promptly instead
+// of stalling the response thread on a store call that never returns.
+func TestCIHandlersTimeOut(t *testing.T) {
+	restore := clickHouseQueryTimeout
+	clickHouseQueryTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { clickHouseQueryTimeout = restore })
+
+	s, _ := newOTelTestServer(t)
+	s.cfg.OTelStore = blockingOTelStore{}
+
+	idx := httptest.NewRequest(http.MethodGet, "/ci/", nil)
+	iw := httptest.NewRecorder()
+	s.handleCIIndex(iw, idx)
+	if iw.Code != http.StatusGatewayTimeout {
+		t.Errorf("handleCIIndex on a hung store = %d, want 504", iw.Code)
+	}
+
+	tr := httptest.NewRequest(http.MethodGet, "/ci/abc", nil)
+	tr.SetPathValue("traceID", "abc")
+	tw := httptest.NewRecorder()
+	s.handleCITrace(tw, tr)
+	if tw.Code != http.StatusGatewayTimeout {
+		t.Errorf("handleCITrace on a hung store = %d, want 504", tw.Code)
+	}
+}
+
 func TestCITracePage(t *testing.T) {
 	s, mem := newOTelTestServer(t)
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
