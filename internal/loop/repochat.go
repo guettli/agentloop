@@ -244,42 +244,132 @@ func (r *Runner) finalizeRepoChatRun(ctx context.Context, chatID string) error {
 	if !ok {
 		return nil // no run has ever been dispatched here
 	}
-	if r.live(info) {
-		return nil // agent still running
-	}
-	// The owner is gone. Whatever the outcome, tear the run down: release the
-	// lock, discard the working tree, delete the dispatcher-side Job.
-	release := func() {
-		_ = lock.Release(r.repoChatLockPath(chatID))
-		if rerr := clone.Remove(r.repoChatCloneDir(chatID)); rerr != nil {
-			slog.ErrorContext(ctx, "remove repo-chat clone failed",
-				"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", rerr)
-		}
-		if info.Match != "" {
-			if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
-				slog.ErrorContext(ctx, "cleanup repo-chat worker failed",
-					"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", cerr)
-			}
-		}
-	}
-	defer release()
-
 	runDir, hasRun, err := r.repoChatMeta(chatID).LatestRunDir()
 	if err != nil {
 		return err
 	}
-	text := ""
+	jobLive := r.live(info)
+
+	// Post the reply as early as it is safe to. A run whose output.json carries
+	// an unambiguous terminal result — a stopReason (Success) or a clean error —
+	// is done producing text, so the reply can be appended now even while the
+	// worker Job still reads live because it is uploading its acpx session
+	// snapshot (issue #1295). Appending only writes the private chat thread; it
+	// touches neither the run dir, the Job nor the snapshot, so it is safe
+	// before teardown. When the Job is already gone the outcome is final
+	// regardless of terminal-ness (a crash leaves no stopReason), so post then
+	// too. appendRepoChatReplyIfReady is idempotent, so the teardown pass below
+	// (and any redundant finalize wake) never double-posts.
 	if hasRun {
-		if res, rerr := agent.ReadResult(runDir); rerr == nil && res.Success {
-			text = strings.TrimSpace(res.Text)
+		if err := r.appendRepoChatReplyIfReady(ctx, chatID, runDir, jobLive); err != nil {
+			return err
 		}
+	}
+	if jobLive {
+		return nil // reply may be posted; defer teardown until the worker exits
+	}
+
+	// A lock with no run directory is not a state dispatchRepoChat can produce
+	// (it CreateRun()s before writing the lock, and teardown never deletes run
+	// dirs), so this branch is defensive: tear down, but still tell the human
+	// their turn produced nothing rather than dropping it silently. The reply
+	// path above handles every reachable case.
+	if !hasRun {
+		if _, aerr := r.repoChatStore(chatID).Append(chatRoleSystem, "", repoChatFailureNote, r.now()); aerr != nil {
+			return fmt.Errorf("append repo-chat reply: %w", aerr)
+		}
+	}
+
+	// The owner is gone: tear the run down — release the lock, discard the
+	// working tree, delete the dispatcher-side Job — and clear the replied
+	// marker so the chat's next run starts fresh.
+	_ = lock.Release(r.repoChatLockPath(chatID))
+	if rerr := clone.Remove(r.repoChatCloneDir(chatID)); rerr != nil {
+		slog.ErrorContext(ctx, "remove repo-chat clone failed",
+			"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", rerr)
+	}
+	if info.Match != "" {
+		if cerr := r.dispatcher().Cleanup(ctx, info); cerr != nil {
+			slog.ErrorContext(ctx, "cleanup repo-chat worker failed",
+				"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", cerr)
+		}
+	}
+	_ = r.repoChatMeta(chatID).Delete(repoChatRepliedKey)
+	return nil
+}
+
+// repoChatRepliedKey is the per-chat meta key recording the run directory whose
+// reply has already been appended, so appendRepoChatReplyIfReady stays
+// idempotent across the early (terminal-output) post and the later teardown
+// pass. Cleared on teardown so the chat's next run is not mistaken for posted.
+const repoChatRepliedKey = "chat-replied-run"
+
+// appendRepoChatReplyIfReady posts the run's reply — or a classified failure
+// note — to the chat thread when it is safe: either the output carries an
+// unambiguous terminal result, or the worker Job is already gone (jobLive
+// false) so the outcome is final. It is idempotent via repoChatRepliedKey: a
+// second call for the same run (the teardown pass, or a redundant finalize
+// wake) is a no-op, so the reply is posted exactly once (issue #1295).
+func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir string, jobLive bool) error {
+	res, rerr := agent.ReadResult(runDir)
+	terminal := rerr == nil && (res.Success || res.ErrorMessage != "")
+	if jobLive && !terminal {
+		return nil // still streaming (or crashed but the Job has not exited) — wait
+	}
+	runKey := filepath.Base(runDir)
+	st := r.repoChatMeta(chatID)
+
+	if !jobLive {
+		// Teardown pass: the caller releases the lock immediately after, so this
+		// runs exactly once per run regardless of the marker. Post unless the
+		// early pass already did — a Get error here treats the run as
+		// not-yet-posted and posts, which is the safe bias at teardown (a
+		// missing reply is worse than a rare duplicate).
+		if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr == nil && ok && prev == runKey {
+			return nil // already posted by the early pass
+		}
+		return r.appendRepoChatReply(ctx, chatID, runDir, res, rerr)
+	}
+
+	// Early pass: the Job is still uploading its snapshot, so this can run on
+	// every tick until the Job exits and MUST be idempotent — the marker is the
+	// only dedup state. Reserve the marker BEFORE posting; if it cannot be read
+	// or written, do not risk a per-tick repost — leave the reply for the
+	// teardown pass, which posts exactly once (issue #1295).
+	if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr != nil {
+		return nil // marker unreadable: defer to the once-only teardown pass
+	} else if ok && prev == runKey {
+		return nil // already posted for this run
+	}
+	if serr := st.Set(repoChatRepliedKey, runKey); serr != nil {
+		slog.ErrorContext(ctx, "reserve repo-chat reply marker failed",
+			"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", serr)
+		return nil // cannot reserve the idempotency slot: defer to teardown
+	}
+	if err := r.appendRepoChatReply(ctx, chatID, runDir, res, rerr); err != nil {
+		// Release the reserved slot so the next tick (or teardown) retries
+		// cleanly instead of skipping on a marker that guards no message.
+		_ = st.Delete(repoChatRepliedKey)
+		return err
+	}
+	return nil
+}
+
+// appendRepoChatReply posts one reply (or classified failure note) to the chat
+// thread from a parsed run result. It carries no idempotency of its own — the
+// caller (appendRepoChatReplyIfReady) owns the replied marker — so the two
+// call sites (early pass, teardown pass) share one body.
+func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string, res agent.Result, rerr error) error {
+	text := ""
+	if rerr == nil && res.Success {
+		text = strings.TrimSpace(res.Text)
 	}
 	role, body := chatRoleAgent, text
 	if text == "" {
 		// The run failed or produced nothing usable. Record a system note so
 		// the message is not silently dropped; the note names the cause when we
 		// recognise it so the human knows whether a resend can help (#1290).
-		role, body = chatRoleSystem, repoChatFailureText(runDir, hasRun)
+		role, body = chatRoleSystem, repoChatFailureText(runDir, true)
 	}
 	if _, aerr := r.repoChatStore(chatID).Append(role, "", body, r.now()); aerr != nil {
 		return fmt.Errorf("append repo-chat reply: %w", aerr)
