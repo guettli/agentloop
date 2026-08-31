@@ -318,3 +318,116 @@ func TestRepoChatFailureText(t *testing.T) {
 		t.Fatalf("no-run text = %q, want the generic note", got)
 	}
 }
+
+// TestRepoChatFinalizeEarlyReply proves the append-on-terminal path (#1295):
+// once a run's output carries a terminal result the reply is posted even while
+// the worker Job is still live (uploading its snapshot); teardown waits for the
+// Job to exit; and neither a redundant finalize nor the teardown pass
+// double-posts.
+func TestRepoChatFinalizeEarlyReply(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	ctx := context.Background()
+
+	chatID := "chat-early"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Explain the loop.", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoChatRunOutput(t, runDir, "The loop reconciles each tick.")
+	// A live lock stands in for a worker Job still uploading its snapshot.
+	if err := lock.Write(r.repoChatLockPath(chatID), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Job still live: the reply is posted now, teardown is deferred.
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize (live): %v", err)
+	}
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleAgent || !strings.Contains(msgs[1].Text, "reconciles") {
+		t.Fatalf("want an early agent reply, got %+v", msgs)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); !ok {
+		t.Fatalf("lock must NOT be released while the Job is live")
+	}
+
+	// A redundant finalize while still live must not double-post.
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize (redundant): %v", err)
+	}
+	if _, msgs, _ = cs.Load(); len(msgs) != 2 {
+		t.Fatalf("double-post while live: want 2 messages, got %d", len(msgs))
+	}
+
+	// Worker exits (Job gone): teardown runs, the reply is not re-posted, and
+	// the lock is released.
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "no-such-proc"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize (teardown): %v", err)
+	}
+	if _, msgs, _ = cs.Load(); len(msgs) != 2 {
+		t.Fatalf("teardown re-posted: want 2 messages, got %d", len(msgs))
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); ok {
+		t.Fatalf("lock must be released after the Job is gone")
+	}
+}
+
+// TestRepoChatFinalizeWaitsWhileStreaming proves a live run whose output has no
+// terminal result yet (still streaming) is left untouched: no reply, no
+// teardown — the finalize wake simply waits for the run to finish.
+func TestRepoChatFinalizeWaitsWhileStreaming(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	ctx := context.Background()
+
+	chatID := "chat-streaming"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Working?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A partial stream: a message chunk but no terminal result line.
+	partial := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still working"}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(partial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.repoChatLockPath(chatID), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("mid-stream must not post a reply, got %+v", msgs)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); !ok {
+		t.Fatalf("lock must remain while the run is still streaming")
+	}
+}

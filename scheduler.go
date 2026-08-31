@@ -651,6 +651,7 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 		r.PriorityIssues = hints.Issues
 		r.PriorityPRs = hints.PRs
 		r.RepoTriggerOnly = hints.RepoTriggerOnly
+		r.ChatFinalizeOnly = hints.ChatFinalizeOnly
 	}
 	if opened == nil {
 		return
@@ -663,5 +664,6 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 	// Cheap to avoid: an ack means there is issue work to do.
 	if len(opened.Issues) > 0 {
 		r.RepoTriggerOnly = false
+		r.ChatFinalizeOnly = false
 	}
 }

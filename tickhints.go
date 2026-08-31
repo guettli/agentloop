@@ -26,6 +26,11 @@ import "sync"
 //     which is the only wake that carries no issue/PR/CI meaning at all. Any
 //     other wake for the same loop before the tick drains clears it — a push
 //     and an issue event arriving together must still run the full tick.
+//   - ChatFinalizeOnly: when true, the loop's tick runs only the repo-chat
+//     sweep to append a finished run's reply. Set by a worker-completion wake
+//     (issue #1295); like RepoTriggerOnly it is cleared by any other wake, and
+//     the two narrow flags are mutually exclusive (a coincidence widens to a
+//     full tick).
 //
 // It is safe for concurrent use: webhook receipt, UI actions and the tick
 // worker all touch it from different goroutines.
@@ -44,8 +49,16 @@ type loopHints struct {
 	// mutator clears it, which maintains the "a push arrived AND nothing else
 	// did" invariant regardless of arrival order.
 	RepoTriggerOnly bool
-	// fullTick records that some wake other than a push touched this loop, so
-	// a later push cannot narrow the tick back down.
+	// ChatFinalizeOnly narrows this loop's tick to the repo-chat sweep
+	// (scanRepoChats). Set by a worker-completion wake (issue #1295) so a
+	// finished chat run's reply is appended within seconds without paying for a
+	// full reconcile of a one-line append. Derived exactly like RepoTriggerOnly:
+	// any other wake — including a push — clears it, and the two narrow flags
+	// are mutually exclusive (two different narrow wakes promote to a full
+	// tick), so a coincidence never leaves both set.
+	ChatFinalizeOnly bool
+	// fullTick records that some wake other than a single narrow one touched
+	// this loop, so a later narrow wake cannot shrink the tick back down.
 	fullTick bool
 }
 
@@ -76,6 +89,7 @@ func (h *tickHints) add(loop string, number int) {
 	e.Issues[number] = true
 	e.fullTick = true
 	e.RepoTriggerOnly = false
+	e.ChatFinalizeOnly = false
 }
 
 // addPR records that PR number in loop should be the only PR the runner
@@ -90,6 +104,7 @@ func (h *tickHints) addPR(loop string, number int) {
 	e.PRs[number] = true
 	e.fullTick = true
 	e.RepoTriggerOnly = false
+	e.ChatFinalizeOnly = false
 }
 
 // markLoopOnly records that the next tick should only run loops that have a
@@ -109,6 +124,7 @@ func (h *tickHints) markLoopOnly(loop string) {
 	e.LoopOnly = true
 	e.fullTick = true
 	e.RepoTriggerOnly = false
+	e.ChatFinalizeOnly = false
 }
 
 // markRepoTrigger records a push wake: run this loop's repo-triggered-job scan
@@ -122,8 +138,39 @@ func (h *tickHints) markRepoTrigger(loop string) {
 	defer h.mu.Unlock()
 	e := h.loopEntry(loop)
 	e.LoopOnly = true
+	if e.ChatFinalizeOnly {
+		// A chat-finalize wake already narrowed this loop to a different lane;
+		// two different narrow wakes cannot both win, so run the full tick.
+		e.ChatFinalizeOnly = false
+		e.fullTick = true
+		return
+	}
 	if !e.fullTick {
 		e.RepoTriggerOnly = true
+	}
+}
+
+// markChatFinalize records a worker-completion wake: run this loop's repo-chat
+// sweep (scanRepoChats) on the next tick to append a finished run's reply, and
+// — unless some other wake also touched the loop — skip the rest of the pass
+// (issue #1295). Loop-scoped like every event wake. Mirrors markRepoTrigger,
+// including the mutual-exclusion promotion to a full tick when a repo-trigger
+// wake already narrowed the same loop to its lane.
+func (h *tickHints) markChatFinalize(loop string) {
+	if h == nil || loop == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.loopEntry(loop)
+	e.LoopOnly = true
+	if e.RepoTriggerOnly {
+		e.RepoTriggerOnly = false
+		e.fullTick = true
+		return
+	}
+	if !e.fullTick {
+		e.ChatFinalizeOnly = true
 	}
 }
 
@@ -175,6 +222,7 @@ func widenToFullTick(drained map[string]*loopHints) {
 	for _, e := range drained {
 		e.LoopOnly = false
 		e.RepoTriggerOnly = false
+		e.ChatFinalizeOnly = false
 		e.fullTick = true
 	}
 }

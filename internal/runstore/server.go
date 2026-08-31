@@ -32,13 +32,35 @@ type Server struct {
 	// credMu serialises credential reads/writes so a worker's PutCredential
 	// cannot interleave with another worker's read of the same files.
 	credMu sync.Mutex
+	// onOutputClosed, when set, is invoked once a worker's output stream is
+	// fully received (PutOutput reaches EOF) — i.e. the agent has finished
+	// writing its output.json. It carries the run's RunRef so the leader can
+	// wake the owning loop to finalize promptly instead of on the next periodic
+	// tick (issue #1295). It runs on the gRPC handler goroutine, so it MUST NOT
+	// block; the daemon's callback only records a hint and does a non-blocking
+	// tick enqueue.
+	onOutputClosed func(RunRef)
 }
 
 // NewServer returns a RunStore server whose per-run files live under
 // base/<RunRef.Path> and whose global Claude credential lives under
-// credentialHome (empty disables the credential RPCs).
-func NewServer(base, credentialHome string) *Server {
-	return &Server{base: base, credentialHome: credentialHome}
+// credentialHome (empty disables the credential RPCs). Options tune optional
+// behaviour such as the output-close callback.
+func NewServer(base, credentialHome string, opts ...ServerOption) *Server {
+	s := &Server{base: base, credentialHome: credentialHome}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// ServerOption configures an optional Server behaviour.
+type ServerOption func(*Server)
+
+// WithOutputClosed sets the callback invoked when a worker's output stream is
+// fully received (see Server.onOutputClosed). A nil fn is a no-op.
+func WithOutputClosed(fn func(RunRef)) ServerOption {
+	return func(s *Server) { s.onOutputClosed = fn }
 }
 
 func (s *Server) runDir(ref *runstorepb.RunRef) string {
@@ -107,49 +129,62 @@ func (s *Server) GetOutput(_ context.Context, ref *runstorepb.RunRef) (*runstore
 }
 
 func (s *Server) PutOutput(stream grpc.ClientStreamingServer[runstorepb.WriteChunk, runstorepb.Ack]) error {
-	return s.recvWrite(stream, func(dir string) (io.WriteCloser, error) { return s.fs.OutputWriter(dir) })
+	ref, err := s.recvWrite(stream, func(dir string) (io.WriteCloser, error) { return s.fs.OutputWriter(dir) })
+	if err != nil {
+		return err
+	}
+	// The output stream closed cleanly: the agent has finished writing
+	// output.json. Wake the owning loop so it can finalize now (issue #1295).
+	if s.onOutputClosed != nil && ref != nil {
+		s.onOutputClosed(RunRef{Loop: ref.GetLoop(), Issue: int(ref.GetIssue()), RunTS: ref.GetRunTs()})
+	}
+	return nil
 }
 
 func (s *Server) PutStderr(stream grpc.ClientStreamingServer[runstorepb.WriteChunk, runstorepb.Ack]) error {
-	return s.recvWrite(stream, func(dir string) (io.WriteCloser, error) { return s.fs.StderrWriter(dir) })
+	_, err := s.recvWrite(stream, func(dir string) (io.WriteCloser, error) { return s.fs.StderrWriter(dir) })
+	return err
 }
 
 // recvWrite drains a WriteChunk client-stream into the file the opener returns.
 // The first message carries the ref and (per the client) no data; the writer is
-// opened then — os.Create truncates — so an empty stream still truncates.
+// opened then — os.Create truncates — so an empty stream still truncates. It
+// returns the run's ref (from the first message) on a clean close so the caller
+// can act on completion.
 func (s *Server) recvWrite(stream grpc.ClientStreamingServer[runstorepb.WriteChunk, runstorepb.Ack],
-	open func(dir string) (io.WriteCloser, error)) error {
+	open func(dir string) (io.WriteCloser, error)) (*runstorepb.RunRef, error) {
 	first, err := stream.Recv()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	dir := s.runDir(first.GetRef())
+	ref := first.GetRef()
+	dir := s.runDir(ref)
 	if err := ensureDir(dir); err != nil {
-		return err
+		return nil, err
 	}
 	w, err := open(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(first.GetData()); err != nil {
 		_ = w.Close()
-		return err
+		return nil, err
 	}
 	for {
 		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			if err := w.Close(); err != nil {
-				return err
+				return nil, err
 			}
-			return stream.SendAndClose(&runstorepb.Ack{})
+			return ref, stream.SendAndClose(&runstorepb.Ack{})
 		}
 		if err != nil {
 			_ = w.Close()
-			return err
+			return nil, err
 		}
 		if _, err := w.Write(msg.GetData()); err != nil {
 			_ = w.Close()
-			return err
+			return nil, err
 		}
 	}
 }
@@ -301,14 +336,14 @@ func (r *snapshotRecvReader) Read(p []byte) (int, error) {
 // listener errors or the server stops. token, when non-empty, is required as a
 // bearer credential on every RPC. It is the leader daemon's entry point for the
 // grpc backend.
-func Serve(lis net.Listener, base, credentialHome, token string) error {
+func Serve(lis net.Listener, base, credentialHome, token string, opts ...ServerOption) error {
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgBytes),
 		grpc.MaxSendMsgSize(maxMsgBytes),
 		grpc.UnaryInterceptor(authUnary(token)),
 		grpc.StreamInterceptor(authStream(token)),
 	)
-	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome))
+	runstorepb.RegisterRunStoreServer(srv, NewServer(base, credentialHome, opts...))
 	return srv.Serve(lis)
 }
 
