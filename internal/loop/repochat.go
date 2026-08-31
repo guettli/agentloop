@@ -269,6 +269,17 @@ func (r *Runner) finalizeRepoChatRun(ctx context.Context, chatID string) error {
 		return nil // reply may be posted; defer teardown until the worker exits
 	}
 
+	// A lock with no run directory is not a state dispatchRepoChat can produce
+	// (it CreateRun()s before writing the lock, and teardown never deletes run
+	// dirs), so this branch is defensive: tear down, but still tell the human
+	// their turn produced nothing rather than dropping it silently. The reply
+	// path above handles every reachable case.
+	if !hasRun {
+		if _, aerr := r.repoChatStore(chatID).Append(chatRoleSystem, "", repoChatFailureNote, r.now()); aerr != nil {
+			return fmt.Errorf("append repo-chat reply: %w", aerr)
+		}
+	}
+
 	// The owner is gone: tear the run down — release the lock, discard the
 	// working tree, delete the dispatcher-side Job — and clear the replied
 	// marker so the chat's next run starts fresh.
@@ -307,9 +318,48 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 	}
 	runKey := filepath.Base(runDir)
 	st := r.repoChatMeta(chatID)
-	if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr == nil && ok && prev == runKey {
+
+	if !jobLive {
+		// Teardown pass: the caller releases the lock immediately after, so this
+		// runs exactly once per run regardless of the marker. Post unless the
+		// early pass already did — a Get error here treats the run as
+		// not-yet-posted and posts, which is the safe bias at teardown (a
+		// missing reply is worse than a rare duplicate).
+		if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr == nil && ok && prev == runKey {
+			return nil // already posted by the early pass
+		}
+		return r.appendRepoChatReply(ctx, chatID, runDir, res, rerr)
+	}
+
+	// Early pass: the Job is still uploading its snapshot, so this can run on
+	// every tick until the Job exits and MUST be idempotent — the marker is the
+	// only dedup state. Reserve the marker BEFORE posting; if it cannot be read
+	// or written, do not risk a per-tick repost — leave the reply for the
+	// teardown pass, which posts exactly once (issue #1295).
+	if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr != nil {
+		return nil // marker unreadable: defer to the once-only teardown pass
+	} else if ok && prev == runKey {
 		return nil // already posted for this run
 	}
+	if serr := st.Set(repoChatRepliedKey, runKey); serr != nil {
+		slog.ErrorContext(ctx, "reserve repo-chat reply marker failed",
+			"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", serr)
+		return nil // cannot reserve the idempotency slot: defer to teardown
+	}
+	if err := r.appendRepoChatReply(ctx, chatID, runDir, res, rerr); err != nil {
+		// Release the reserved slot so the next tick (or teardown) retries
+		// cleanly instead of skipping on a marker that guards no message.
+		_ = st.Delete(repoChatRepliedKey)
+		return err
+	}
+	return nil
+}
+
+// appendRepoChatReply posts one reply (or classified failure note) to the chat
+// thread from a parsed run result. It carries no idempotency of its own — the
+// caller (appendRepoChatReplyIfReady) owns the replied marker — so the two
+// call sites (early pass, teardown pass) share one body.
+func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string, res agent.Result, rerr error) error {
 	text := ""
 	if rerr == nil && res.Success {
 		text = strings.TrimSpace(res.Text)
@@ -323,14 +373,6 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 	}
 	if _, aerr := r.repoChatStore(chatID).Append(role, "", body, r.now()); aerr != nil {
 		return fmt.Errorf("append repo-chat reply: %w", aerr)
-	}
-	// Mark the reply posted so the teardown pass does not repeat it. Best-effort:
-	// a marker write failure only risks a duplicate on a later finalize (the
-	// reply is already safely appended), so log rather than error — returning an
-	// error here would strand the run mid-finalize and re-post on retry.
-	if serr := st.Set(repoChatRepliedKey, runKey); serr != nil {
-		slog.ErrorContext(ctx, "mark repo-chat reply posted failed",
-			"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", serr)
 	}
 	slog.InfoContext(ctx, "repo chat: appended agent reply",
 		"component", "loop", "loop", r.Repo.Name, "chat", chatID, "role", role)

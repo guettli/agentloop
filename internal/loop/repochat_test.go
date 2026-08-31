@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
@@ -429,5 +430,117 @@ func TestRepoChatFinalizeWaitsWhileStreaming(t *testing.T) {
 	}
 	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); !ok {
 		t.Fatalf("lock must remain while the run is still streaming")
+	}
+}
+
+// TestRepoChatFinalizeCrashWaitsThenPosts proves a crashed run (a partial
+// output.json with no terminal result) is not posted while the Job still reads
+// live — a crash is indistinguishable from mid-stream until the Job exits — and
+// that once the Job is gone the classified crash note is posted exactly once
+// and the run is torn down (issue #1295).
+func TestRepoChatFinalizeCrashWaitsThenPosts(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	ctx := context.Background()
+
+	chatID := "chat-crash"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Anything?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash signature: a message chunk parsed, but no terminal result line.
+	partial := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half a thought"}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(partial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Job still live: a crash is indistinguishable from streaming, so wait.
+	if err := lock.Write(r.repoChatLockPath(chatID), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize (live crash): %v", err)
+	}
+	if _, msgs, _ := cs.Load(); len(msgs) != 1 {
+		t.Fatalf("crash-while-live must not post, got %d messages", len(msgs))
+	}
+
+	// Job gone: the crash note is posted once and the lock released.
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "no-such-proc"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatalf("finalize (job gone): %v", err)
+	}
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleSystem || msgs[1].Text != repoChatCrashNote {
+		t.Fatalf("want a single trailing crash note, got %+v", msgs)
+	}
+	if _, ok, _ := lock.Read(r.repoChatLockPath(chatID)); ok {
+		t.Fatalf("lock must be released after teardown")
+	}
+}
+
+// TestRepoChatFinalizeResendAfterTeardown proves the per-run replied marker is
+// cleared on teardown so a chat's next run (a resend) posts its own reply
+// rather than being mistaken for already-posted (issue #1295).
+func TestRepoChatFinalizeResendAfterTeardown(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	ctx := context.Background()
+
+	chatID := "chat-resend"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "First?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	// Run 1: finished, Job gone → reply posted, torn down, marker cleared.
+	run1, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoChatRunOutput(t, run1, "First answer.")
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2 (a resend): a fresh run dir + a live lock, terminal output.
+	run2, err := r.repoChatMeta(chatID).CreateRun(now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoChatRunOutput(t, run2, "Second answer.")
+	if err := lock.Write(r.repoChatLockPath(chatID), liveProc(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(ctx, chatID); err != nil {
+		t.Fatal(err)
+	}
+
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// user + first answer + second answer.
+	if len(msgs) != 3 || !strings.Contains(msgs[2].Text, "Second answer.") {
+		t.Fatalf("resend not posted; messages = %+v", msgs)
 	}
 }
