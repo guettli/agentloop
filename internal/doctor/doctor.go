@@ -96,8 +96,9 @@ type Options struct {
 
 	// Tools lists the basic CLI executables (by base name) that must resolve
 	// on PATH under the worker profile — the tools agent prompts routinely
-	// reach for (grep, rg, fd, gh, pre-commit, ...). DefaultTools returns the
-	// baseline. Empty list disables the bin.tools check.
+	// reach for (grep, rg, fd, gh, prek|pre-commit, ...). An entry may name
+	// alternatives joined by "|" and passes if any one resolves. DefaultTools
+	// returns the baseline. Empty list disables the bin.tools check.
 	Tools []string
 
 	// ShadowRoots lists directory prefixes that MUST NOT precede the resolved
@@ -129,18 +130,25 @@ type Options struct {
 // mode that is much harder to diagnose than a loud preflight failure. Both
 // the doctor's bin.tools check and workerPreflight consume this list so the
 // contract stays in one place.
+//
+// An entry may name alternatives joined by "|" (e.g. "prek|pre-commit"): the
+// check passes when any one of them resolves, so an image that ships prek
+// instead of Python's pre-commit still satisfies the contract. Both
+// checkToolBins and missingBasicTools understand this syntax.
 func DefaultTools() []string {
 	return []string{
 		"awk",
+		"clickhouse-client",
 		"curl",
 		"fd",
 		"find",
 		"gh",
 		"grep",
+		"grpcurl",
 		"gzip",
 		"jq",
 		"ls",
-		"pre-commit",
+		"prek|pre-commit",
 		"rg",
 		"sed",
 		"ssh",

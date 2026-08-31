@@ -81,6 +81,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --break-system-packages --no-cache-dir pre-commit==4.5.1 \
     && rm -rf /var/lib/apt/lists/*
 
+# clickhouse-client and grpcurl are the query CLIs the agent uses to read the
+# production observability stack live (issue #1132): clickhouse-client speaks
+# the native protocol to otelhouse's ClickHouse (logs + traces), and grpcurl
+# drives Parca's ConnectRPC profile API. VictoriaMetrics needs no extra client
+# — its Prometheus-compatible HTTP API is reached with the curl installed above.
+# Both are single static binaries fetched at a pinned version (tracked by the
+# Renovate customManagers in renovate.json5). ClickHouse ships one multi-call
+# binary that dispatches on argv[0], so `clickhouse-client` is a symlink to it.
+# Like rg/fd/gh above, both are enforced by `agentloop doctor --profile worker`
+# so a missing one is a loud preflight failure, not a silent ENOENT mid-run.
+ARG GRPCURL_VERSION=1.9.3
+ARG CLICKHOUSE_VERSION=24.8.14.39
+RUN set -eux; \
+    deb_arch="$(dpkg --print-architecture)"; \
+    case "$deb_arch" in \
+        amd64) grpc_arch=x86_64 ;; \
+        arm64) grpc_arch=arm64 ;; \
+        *) echo "unsupported arch: $deb_arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_linux_${grpc_arch}.tar.gz" \
+        | tar -xz -C /usr/local/bin grpcurl; \
+    curl -fsSL "https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-${CLICKHOUSE_VERSION}-${deb_arch}.tgz" \
+        | tar -xz -C /tmp "clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse"; \
+    mv "/tmp/clickhouse-common-static-${CLICKHOUSE_VERSION}/usr/bin/clickhouse" /usr/local/bin/clickhouse; \
+    rm -rf "/tmp/clickhouse-common-static-${CLICKHOUSE_VERSION}"; \
+    ln -s /usr/local/bin/clickhouse /usr/local/bin/clickhouse-client; \
+    chmod +x /usr/local/bin/grpcurl /usr/local/bin/clickhouse; \
+    grpcurl --version; \
+    clickhouse-client --version
+
 RUN mkdir -m 0755 /agentloop && chown node:node /agentloop
 
 # Enable corepack as root first

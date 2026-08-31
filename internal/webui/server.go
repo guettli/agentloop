@@ -329,11 +329,12 @@ func New(cfg Config) (*Server, error) {
 // publish events or to start a Poller that emits change events on a tick.
 func (s *Server) Broker() *Broker { return s.broker }
 
-// RunEventPoller starts the interval-tick fallback Poller and blocks until
-// ctx is cancelled. The daemon calls this in a goroutine so the SSE stream
-// has change events to emit without requiring per-state hooks in the data
-// layer (the "first cut" described in #259).
-func (s *Server) RunEventPoller(ctx context.Context) {
+// newPoller builds the interval-tick fallback Poller wired to this server's
+// Data, broker and clock. Shared by WarmDashboard (which runs one synchronous
+// dashboard tick before the listener accepts traffic) and RunEventPoller
+// (which drives it on an interval) so both paths produce an identically-wired
+// Poller.
+func (s *Server) newPoller() *Poller {
 	p := &Poller{
 		Data:   s.cfg.Data,
 		Broker: s.broker,
@@ -342,15 +343,51 @@ func (s *Server) RunEventPoller(ctx context.Context) {
 	if s.cfg.RateLimits != nil {
 		p.RateLimits = rateLimitsAdapter{tracker: s.cfg.RateLimits, mapper: s.rateLimitsView}
 	}
+	return p
+}
+
+// WarmDashboard installs the event Poller (unless one is already running) and
+// runs a single synchronous dashboard tick so LatestDashboard is populated
+// before the HTTP listener starts accepting requests. Without this, the
+// listener and the poller start in unordered goroutines, so the first
+// /api/v1/dashboard request lands in the cold window before any tick has
+// fired and pays a full live directory scan (issue #1017). Calling it once at
+// startup closes that window; RunEventPoller reuses the installed Poller so
+// the warm snapshot is not discarded.
+func (s *Server) WarmDashboard() {
+	s.pollerMu.Lock()
+	if s.poller == nil {
+		s.poller = s.newPoller()
+	}
+	p := s.poller
+	s.pollerMu.Unlock()
+	// tickDashboard does its own disk scan outside pollerMu/dashboardMu, so
+	// this blocks only the caller (startup), never a request handler.
+	p.tickDashboard(s.now())
+}
+
+// RunEventPoller starts the interval-tick fallback Poller and blocks until
+// ctx is cancelled. The daemon calls this in a goroutine so the SSE stream
+// has change events to emit without requiring per-state hooks in the data
+// layer (the "first cut" described in #259). It reuses the Poller installed
+// by a prior WarmDashboard call so the warmed dashboard snapshot survives the
+// hand-off, constructing a fresh one only when startup skipped warming.
+func (s *Server) RunEventPoller(ctx context.Context) {
 	// Expose the Poller so GetDashboard can short-circuit to its cached
 	// JSON snapshot instead of re-walking every loop's issues on every
 	// page open (issue #908).
 	s.pollerMu.Lock()
-	s.poller = p
+	p := s.poller
+	if p == nil {
+		p = s.newPoller()
+		s.poller = p
+	}
 	s.pollerMu.Unlock()
 	p.Run(ctx)
 	s.pollerMu.Lock()
-	s.poller = nil
+	if s.poller == p {
+		s.poller = nil
+	}
 	s.pollerMu.Unlock()
 }
 
@@ -513,7 +550,8 @@ func (s *Server) routes() {
 	// it, and do not add a "just for local testing" bypass.
 	if s.cfg.Explore != nil {
 		s.mux.Handle(ExplorePrefix+"/", s.sessionGuard(
-			http.StripPrefix(ExplorePrefix, s.cfg.Explore)))
+			withContextTimeout(exploreQueryTimeout,
+				http.StripPrefix(ExplorePrefix, s.cfg.Explore))))
 		s.mux.HandleFunc("GET "+ExplorePrefix, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, ExplorePrefix+"/", http.StatusMovedPermanently)
 		})

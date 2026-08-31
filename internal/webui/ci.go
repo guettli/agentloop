@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -41,12 +42,18 @@ func (s *Server) handleCIIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CI trace viewer is unavailable (ClickHouse is disconnected)", http.StatusServiceUnavailable)
 		return
 	}
-	summaries, err := s.cfg.OTelStore.ListTracesFiltered(r.Context(), otelstore.ListOptions{
+	ctx, cancel := context.WithTimeout(r.Context(), clickHouseQueryTimeout)
+	defer cancel()
+	summaries, err := s.cfg.OTelStore.ListTracesFiltered(ctx, otelstore.ListOptions{
 		Limit:            ciIndexLimit,
 		ResourceAttrKeys: ciAttrKeys,
 		Since:            time.Now().Add(-ciIndexWindow),
 	})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			http.Error(w, "list traces: ClickHouse query timed out", http.StatusGatewayTimeout)
+			return
+		}
 		http.Error(w, "list traces: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -71,10 +78,16 @@ func (s *Server) handleCITrace(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	trace, err := s.cfg.OTelStore.GetTrace(r.Context(), traceID)
+	ctx, cancel := context.WithTimeout(r.Context(), clickHouseQueryTimeout)
+	defer cancel()
+	trace, err := s.cfg.OTelStore.GetTrace(ctx, traceID)
 	if err != nil {
 		if errors.Is(err, otelstore.ErrNotFound) {
 			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			http.Error(w, "get trace: ClickHouse query timed out", http.StatusGatewayTimeout)
 			return
 		}
 		http.Error(w, "get trace: "+err.Error(), http.StatusInternalServerError)

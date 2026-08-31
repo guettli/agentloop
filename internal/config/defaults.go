@@ -11,10 +11,12 @@ var defaultFS embed.FS
 
 // DefaultNames is the closed set of built-in prompt names. plan and code are
 // the default plan -> code workflow; monitoring-report is a standalone loop that
-// reviews the weekly infra report (gitops#181) and only fires on issues carrying
-// its inputLabel. Iteration order here is the order built-ins are appended to a
-// loop's prompt set when not overridden.
-var DefaultNames = []string{"plan", "code", "monitoring-report", "triage", "repo-check"}
+// reviews the weekly infra report (gitops#181) and alert-report is a standalone
+// loop that root-causes a firing alert from a machine-generated report
+// (issue #1247) — both only fire on issues carrying their inputLabel. Iteration
+// order here is the order built-ins are appended to a loop's prompt set when not
+// overridden.
+var DefaultNames = []string{"plan", "code", "monitoring-report", "alert-report", "triage", "repo-check"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.
@@ -67,6 +69,9 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	}
 	if fm.MaxTimeouts == nil {
 		p.MaxTimeouts = base.MaxTimeouts
+	}
+	if fm.MaxOOMRetries == nil {
+		p.MaxOOMRetries = base.MaxOOMRetries
 	}
 	if fm.MaxCIFixes == nil {
 		p.MaxCIFixes = base.MaxCIFixes

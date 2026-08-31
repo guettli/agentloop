@@ -14,17 +14,22 @@ import (
 )
 
 // seedCodePR registers an open code PR on the fake at an "issue-<N>-<slug>"
-// branch with the given labels, mirroring the agent's naming convention.
-// Returns the PR's assigned number for assertion.
+// branch with the given labels, mirroring the agent's naming convention. The
+// body carries the agentloop:issue-link managed block that syncCodePRIssueLink
+// stamps on every loop-opened code PR, so the reaper's codePROpenedByLoop gate
+// recognises it as the loop's own PR. Returns the PR's assigned number.
 func seedCodePR(f *fakeTracker, issueNum int, slug string, labels ...string) int {
 	num := f.nextPRNumber
 	f.nextPRNumber++
 	branch := "issue-" + strconv.Itoa(issueNum) + "-" + slug
+	body := "<!-- " + issueLinkMarker + " -->\nCloses #" + strconv.Itoa(issueNum) +
+		"\n<!-- /" + issueLinkMarker + " -->\n\nPR body"
 	pr := &fakePR{
 		Number:  num,
 		Head:    branch,
 		Base:    "main",
 		Title:   "feat: ...",
+		Body:    body,
 		Labels:  append([]string(nil), labels...),
 		HTMLURL: "http://pr/" + branch,
 	}
@@ -100,6 +105,52 @@ func TestReconcileCodePRsClosesWhenIssueMissing(t *testing.T) {
 	}
 	if len(f.deletedBranches) != 1 || f.deletedBranches[0] != "issue-42-fix-things" {
 		t.Errorf("deletedBranches = %v, want [%q]", f.deletedBranches, "issue-42-fix-things")
+	}
+}
+
+// TestReconcileCodePRsLeavesNonLoopPRAlone reproduces #1071: a human's
+// follow-up PR sits on an "issue-<N>-<slug>" branch whose issue was closed
+// minutes earlier by the first PR of a two-PR change. The branch name parses
+// as a code branch and the issue is closed, so the pre-#1071 reaper would
+// close the PR and delete the branch three seconds after it opened. Because
+// this PR was not opened by the loop it carries no agentloop:issue-link block,
+// so the reaper must now leave it entirely alone.
+func TestReconcileCodePRsLeavesNonLoopPRAlone(t *testing.T) {
+	f := newFake()
+	f.add(1062, "guettli", "closed", "loop/code-done")
+	// A hand-opened PR: same branch shape, but no managed issue-link block.
+	num := f.nextPRNumber
+	f.nextPRNumber++
+	branch := "issue-1062-ci-viewer"
+	f.prsByNumber[num] = &fakePR{
+		Number:  num,
+		Head:    branch,
+		Base:    "main",
+		Title:   "follow-up: ci viewer",
+		Body:    "A human-authored follow-up PR that passed CI and is awaiting merge.",
+		HTMLURL: "http://pr/" + branch,
+	}
+	f.prsByPrefix[branch] = &tracker.PR{
+		Number:  num,
+		Head:    branch,
+		HTMLURL: f.prsByNumber[num].HTMLURL,
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codePromptForReconcile()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(f.closedPRs) != 0 {
+		t.Errorf("non-loop code PR must not be closed, closedPRs=%v", f.closedPRs)
+	}
+	if len(f.comments[num]) != 0 {
+		t.Errorf("non-loop code PR must not be commented on, comments=%v", f.comments[num])
+	}
+	if len(f.deletedBranches) != 0 {
+		t.Errorf("non-loop code PR's branch must not be deleted, deletedBranches=%v", f.deletedBranches)
 	}
 }
 

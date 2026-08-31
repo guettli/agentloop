@@ -488,7 +488,13 @@ ConfigMap — is often private, in which case the kubelet returns
 Pod.
 
 Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
-or the registry's equivalent read-only role:
+or the registry's equivalent read-only role. If any repo runs in devcontainer
+mode (`devcontainer: true`), the same `ghcr-pull` token is reused as
+envbuilder's push/pull credential for the devcontainer layer cache
+(`ghcr.io/guettli/agentloop-devcontainer-cache`), so extend the PAT with
+`write:packages` on that cache repo — a fresh, pull-only token would let the
+build read the cache but fail to push new layers. See **Devcontainer layer
+cache** below.
 
 ```bash
 kubectl -n agentloop create secret docker-registry ghcr-pull \
@@ -557,6 +563,25 @@ attach points as commented-out fields; uncomment the one you want.
   whose issue no longer carries the matching InProcessLabel as an orphan.
 * **PVC backups.** Back up `repo-data/` as you would any stateful volume.
 
+### Devcontainer layer cache
+
+Repos in devcontainer mode (`devcontainer: true`) build their image inside the
+worker with `coder/envbuilder`. Without a cache every run rebuilds from scratch
+(~8 min observed), so the dispatcher points envbuilder at a shared registry
+cache: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
+`ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The default cache repo is
+`ghcr.io/guettli/agentloop-devcontainer-cache`; the cache key is
+content-addressed over the `.devcontainer` definition, so unchanged devcontainers
+reuse layers and differing ones never collide across source repos.
+
+* **Auth.** Push/pull reuses the `ghcr-pull` credential (above), fed to
+  envbuilder via `DOCKER_CONFIG` on the writable `/data` volume rather than a
+  read-only Secret mount (which envbuilder's temp-remount of `/` breaks on,
+  issue \#1187). The token must carry `write:packages` on the cache repo.
+* **Forcing a fresh build.** Bump/change the cache-repo ref
+  (`JobDispatcher.EnvbuilderCacheRepo`, default `DefaultEnvbuilderCacheRepo` in
+  `internal/k8s/dispatcher.go`); clearing it disables the cache cluster-wide.
+
 ### Wind-down and environment-snapshot resume
 
 PV-free (grpc-backend) workers carry no shared volume: the clone is created
@@ -602,7 +627,13 @@ Operator implications:
 * Work is **not** preserved on a hard node crash (power loss, kernel panic,
   partition) — no SIGTERM, no grace — or on a shutdown window shorter than the
   grace (e.g. aggressive spot/preemptible reclaim that SIGKILLs before ~30 s).
-  Only the last completed snapshot survives those.
+  Only the last completed snapshot survives those. A dedicated
+  preemption-notice watcher (poll the provider metadata endpoint and cancel
+  acpx early, like the wind-down timer) was considered and declined: the
+  shipped manifest schedules workers on on-demand nodes, so no reclaim notice
+  is in play. If a spot/preemptible pool is ever adopted, revisit this — the
+  provider notice window would need wiring into the same early-cancel path the
+  `timeout - 90 s` wind-down uses.
 
 ### Guarding the worker environment
 
@@ -611,7 +642,7 @@ and PodSpec — that `acpx` and every configured agent CLI resolve on `PATH`,
 that `git` and the agentloop binary are launchable, that the git credential
 helper actually returns a token, that `HOME` is writable, and that the basic
 CLI tools agent prompts routinely reach for (`gh`, `rg`, `fd`, `grep`, `ls`,
-`find`, `pre-commit`, ...) are on `PATH`. When any of these break silently
+`find`, `prek`/`pre-commit`, ...) are on `PATH`. When any of these break silently
 (e.g. a gitops `PATH` override that puts a mutable dir first and drops a
 symlink, or a custom `workerImage` that skips a package), the run does not
 fail loudly: it produces an empty `output.json` and agentloop simply retries
@@ -634,8 +665,9 @@ producing an empty run hours later. Adjust its `--agent` list to match the
 own binaries. The check then fails if a required binary resolves under that
 directory, which is exactly the incident-#597 shape. Use `--tool` to trim or
 extend the basic-tools list (the default carries `gh, rg, fd, grep, ls, find,
-pre-commit, jq, curl, sed, awk, tar, gzip, ssh` — every tool the shipped
-worker image installs); the same list is enforced inside the worker at
+prek|pre-commit, jq, curl, sed, awk, tar, gzip, ssh` — every tool the shipped
+worker image installs; an entry may name `|`-joined alternatives that pass when
+any one resolves, so `prek|pre-commit` is satisfied by either binary); the same list is enforced inside the worker at
 preflight so a missing tool aborts before acpx runs and the failure is posted
 to the issue with `errorKind=worker_preflight_failed`.
 
@@ -903,6 +935,60 @@ history is an append-only JSON file at `<repo-data>/install-history.json`,
 so install history survives the Pod being replaced. Both are behind the same
 session/bearer auth as the rest of the UI (issue #864).
 
+## Rolling the daemon without losing in-flight runs
+
+keel (above) rolls the leader `Deployment` on every merge to `main` — and the
+leader also **hosts the RunStore gRPC server** that PV-free worker Pods dial for
+every save (prompt, config, output, session snapshot, credential; see "Worker
+Jobs"). Because the `agentloop-runstore` `Service` (`:8090`) selects
+`app=agentloop`, its only endpoint is the leader Pod itself, so a naive rollout
+tears the RunStore out from under any worker that is mid-run. On the single-Pod
+`daemon` setup this cannot be fixed at the Service level: the `ReadWriteOnce`
+`local-path` PVC forces `strategy: Recreate` and rules out giving the RunStore
+its own `Deployment` (an RWO volume is mountable by only one node), so the
+RunStore cannot outlive the daemon process. Three layers keep an in-flight run
+intact across a rollout anyway (issue #1228, root cause A):
+
+1. **Drain (leader side).** On `SIGTERM` the daemon stops ticking but keeps the
+   RunStore serving while in-flight worker Jobs finish, then exits — so a rollout
+   that lands on an active run lets it complete against the current RunStore
+   instead of dropping it. Bounded by `RUNSTORE_DRAIN_TIMEOUT` (a Go duration;
+   **unset or `<=0` disables draining**). Idle rollouts drain on the first poll
+   (no delay); the cost — up to the timeout of extra rollout latency, plus Web UI
+   downtime since the UI server has already stopped — is paid only when a run is
+   actually in flight.
+   - **`terminationGracePeriodSeconds` must exceed `RUNSTORE_DRAIN_TIMEOUT`**, or
+     the kubelet SIGKILLs the Pod mid-drain (which degrades to layer 2). The
+     shipped manifest uses `RUNSTORE_DRAIN_TIMEOUT: 60s` with
+     `terminationGracePeriodSeconds: 90`.
+   - With `Recreate`, the new Pod cannot start until the draining old Pod
+     releases the PVC, so the drain window is also how long the new leader waits
+     — deliberately, so runs finish before the cutover.
+2. **Reconnect (worker side).** A run that outlasts the drain window does **not**
+   fail. The worker's RunStore client waits for the channel to recover
+   (`WaitForReady` + a fast 500 ms→5 s reconnect backoff, so it re-resolves the
+   Service DNS and picks up a new ClusterIP), and its long-lived `output` /
+   `stderr` streams buffer-and-replay across the restart (the server truncates on
+   reopen, so the replay reproduces the exact bytes). A unary save carries a 60 s
+   timeout so a *permanently*-down RunStore still fails fast at worker startup
+   rather than hanging to the Job's `activeDeadlineSeconds` (issue #1237).
+3. **Observe.** Both layers log via `slog` (exported over OTLP), so a
+   rollout-during-run is auditable and countable (issue #1256):
+   - Leader, per rollout: `runstore drain: waiting for in-flight workers` /
+     `runstore drain: no in-flight workers; shutting down`.
+   - Worker, only when layer 2 fires: `runstore stream reconnected; replayed
+     buffered output` (tagged `stream=output|stderr`, `loop`, `issue`) and
+     `runstore call parked while the channel recovered`. In steady state these
+     are silent, so any occurrence is a real rollout-during-run.
+
+**Tuning.** Raise `RUNSTORE_DRAIN_TIMEOUT` toward a typical run length to let
+more runs finish cleanly (at the cost of slower rollouts and longer UI gaps), or
+lower it to prioritise deploy speed and lean on layer 2. Set it to `0` (or unset
+it) to disable the drain and rely on the worker reconnect alone. This is
+independent of worker wind-down (see "Wind-down and environment-snapshot
+resume"), which protects a worker that is itself terminated; the drain protects a
+worker whose *RunStore* is restarted under it.
+
 ## Agent authentication
 
 agentloop and the agent CLI authenticate independently and store their
@@ -1098,6 +1184,28 @@ forge-token examples above (`internal/k8s/dispatcher.go`,
 `internal/k8s/secrets.go`); the instance level in particular overlaps with
 adding an `envFrom` to the worker template — the convention just lets you add
 repo- and issue-scoped Secrets without editing the template.
+
+**Live production observability (read-only).** The worker image bakes
+`clickhouse-client` and `grpcurl`, so agents can query the production
+observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
+(logs + traces) and Parca (CPU profiles) — the same systems the weekly
+`monitoring-report` reviews (issue #1132). Inject the endpoints and a
+**read-only** credential on `agentloop-worker-secrets`:
+
+```sh
+kubectl -n agentloop create secret generic agentloop-worker-secrets \
+  --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
+  --from-literal=PARCA_ADDR=10.0.0.10:7070 \
+  --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \
+  --from-literal=OTEL_CLICKHOUSE_PORT=9000 \
+  --from-literal=OTEL_CLICKHOUSE_USER=otel_ro \
+  --from-literal=OTEL_CLICKHOUSE_PASSWORD=... \
+  --from-literal=OTEL_CLICKHOUSE_DATABASE=otel
+```
+
+See [docs/worker-secrets.md](docs/worker-secrets.md) for the full key table and
+`AGENTS.md` for the query recipes. `OTEL_CLICKHOUSE_PASSWORD` is scrubbed from
+agent output by `internal/redact`; the rest are credential-free endpoints.
 
 ## Operational notes
 

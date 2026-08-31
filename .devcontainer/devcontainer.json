@@ -5,6 +5,18 @@
     "context": "."
   },
   "remoteUser": "root",
+  // The agentloop Feature puts the agent runner (acpx) and pre-commit on PATH
+  // so an envbuilder-built worker is a valid agentloop worker, not just a dev
+  // image. node/npm come from the Dockerfile (NodeSource), which the Feature
+  // reuses. The agentloop binary itself is injected into the worker Pod by
+  // agentloop, not by the Feature — see docs/dev-environment.md. Features are
+  // applied by devcontainer builders (envbuilder); the Dagger CI build only
+  // reads the Dockerfile, so this does not affect the CI toolchain image.
+  "features": {
+    "ghcr.io/guettli/agentloop/agentloop:0": {
+      "installPreCommit": true
+    }
+  },
   "mounts": [
     "source=agentloop-go-build,target=/root/.cache/go-build,type=volume",
     "source=agentloop-go-mod,target=/root/go/pkg/mod,type=volume",

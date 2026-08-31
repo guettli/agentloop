@@ -65,6 +65,14 @@ func newChatStore(metaDir string) *chatStore {
 	return &chatStore{dir: filepath.Join(metaDir, chatDirName)}
 }
 
+// newChatStoreAt returns a chatStore whose thread.json + messages.jsonl live
+// directly under dir, with no chat/ subdir. The repo-scoped chat (issue #1040)
+// uses this so it reads/writes the very files the webui side already persists
+// under <dataDir>/<loop>/chats/<chatId>/ (see internal/webui/repochat.go).
+func newChatStoreAt(dir string) *chatStore {
+	return &chatStore{dir: dir}
+}
+
 // Load returns the thread state and all messages. A store with no on-disk
 // state returns a zero thread and an empty slice — the "no chat activity
 // yet" shape.

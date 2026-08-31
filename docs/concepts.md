@@ -62,7 +62,18 @@ repo-data/                             # runtime state — not tracked
       NNNN/                            # per-issue clone (agent works here)
       NNNN.meta/                       # lock, counters, snapshots
         run-XXXX/                      # one directory per agent run
+    chats/
+      <chatId>/                        # repo-scoped chat: info + thread + messages
+    chat-runs/
+      <key>.meta/                      # repo-chat agent runs, keyed by synthetic
+        run-XXXX/                      #   issue key so they never land in issues/
 ```
+
+Repo-scoped chats (a private conversation about the repo, not tied to a forge
+issue) keep their thread under `chats/<chatId>/`; the agent runs that answer
+them live under `chat-runs/<key>.meta/` — a sibling of `issues/`, keyed by the
+lane's synthetic issue key so the runs stay clear of the per-issue sweeps while
+still matching the RunStore keyspace.
 
 `repo-data/` defaults to
 `${XDG_CACHE_HOME:-$HOME/.cache}/agentloop/<name>`; override with

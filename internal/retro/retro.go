@@ -51,16 +51,6 @@ const runStatsFile = "run-stats.json"
 // terminal comfortably and matches the granularity of a manual retro.
 const DefaultLimit = 10
 
-// costInputPerMillionUSD / costOutputPerMillionUSD are the assumed per-million
-// token rates used to derive a run's estimated dollar cost when the per-run
-// sidecar recorded a zero CostUSD (older acpx builds emit cost only on some
-// runs). They match webui.RunCostInputPerMillionUSD / OutputPerMillionUSD; the
-// numbers are documented in the report so a reader knows they are estimates.
-const (
-	costInputPerMillionUSD  = 3.0
-	costOutputPerMillionUSD = 15.0
-)
-
 // Options configures a retro report build.
 type Options struct {
 	// Since is the inclusive lower bound of the window. Runs whose EndTime is
@@ -183,7 +173,7 @@ type RunSummary struct {
 	// start-failure.json's message when it did not.
 	ErrorMessage string `json:"errorMessage,omitempty"`
 	// FailureClass is one of: rate_limit, auth, timeout, crash, infra,
-	// transient, other, no_output. See classifyFailure.
+	// capacity, oom, transient, other, no_output. See classifyFailure.
 	FailureClass string `json:"failureClass,omitempty"`
 }
 
@@ -221,6 +211,7 @@ const (
 	FailureClassCrash     = "crash"
 	FailureClassInfra     = "infra"
 	FailureClassCapacity  = "capacity"
+	FailureClassOOM       = "oom"
 	FailureClassTransient = "transient"
 	FailureClassOther     = "other"
 	FailureClassNoOutput  = "no_output"
@@ -460,8 +451,8 @@ func classifyFailure(res agent.Result) string {
 }
 
 // classifyStartFailure buckets a start-failure sidecar. The Kind field is the
-// runner's own diagnosis ("infra", "timeout", "setup", "capacity"); Reason
-// carries the specific classifier verdict.
+// runner's own diagnosis ("infra", "timeout", "setup", "capacity", "oom");
+// Reason carries the specific classifier verdict.
 func classifyStartFailure(sf startFailureOnDisk) string {
 	if sf.Timeout || strings.EqualFold(sf.Kind, "timeout") {
 		return FailureClassTimeout
@@ -472,6 +463,13 @@ func classifyStartFailure(sf startFailureOnDisk) string {
 	// (issue #1086).
 	if strings.EqualFold(sf.Kind, "capacity") {
 		return FailureClassCapacity
+	}
+	// An OOM kill gets its own class rather than folding into crash/infra: it
+	// is a memory-sizing signal (raise the limit or shrink the task), not a
+	// code fault, so a retro that buckets it as a generic crash sends the
+	// reader hunting for the wrong problem (issue #1175).
+	if strings.EqualFold(sf.Kind, "oom") {
+		return FailureClassOOM
 	}
 	if strings.EqualFold(sf.Kind, "infra") || strings.EqualFold(sf.Kind, "setup") {
 		return FailureClassInfra
@@ -548,11 +546,7 @@ func accumulateReport(rep *Report, rs RunSummary) {
 // flat-rate estimate from its token counts. Runs that recorded zero tokens
 // contribute zero — an in-flight or infra-failed run.
 func estimateCost(rs RunSummary) float64 {
-	if rs.CostUSD > 0 {
-		return rs.CostUSD
-	}
-	return float64(rs.InputTokens)*costInputPerMillionUSD/1_000_000 +
-		float64(rs.OutputTokens)*costOutputPerMillionUSD/1_000_000
+	return agent.EstimateCost(rs.CostUSD, rs.InputTokens, rs.OutputTokens)
 }
 
 // collectIssues flattens the per-issue accumulator map into a slice sorted by

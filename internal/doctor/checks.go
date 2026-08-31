@@ -188,32 +188,49 @@ func checkAgentBins(_ context.Context, _ Profile, opts Options) (string, error) 
 // list (see runissue.workerPreflight) so the contract stays in one place.
 // Missing tools are aggregated into one error so operators fix them in a
 // single pass rather than one restart per binary.
+//
+// An entry may name alternatives joined by "|" (e.g. "prek|pre-commit"): the
+// entry is satisfied when any one alternative resolves as an executable
+// regular file, and only reported missing (under its pipe-joined name) when
+// none do.
 func checkToolBins(_ context.Context, _ Profile, opts Options) (string, error) {
 	if len(opts.Tools) == 0 {
 		return "no tools to check (pass --tool to enable)", nil
 	}
 	var resolved, missing []string
 	for _, name := range opts.Tools {
-		path, err := exec.LookPath(name)
-		if err != nil {
-			missing = append(missing, name)
+		if path, ok := resolveToolAlternative(name); ok {
+			resolved = append(resolved, name+"="+path)
 			continue
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			missing = append(missing, name)
-			continue
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			missing = append(missing, name)
-			continue
-		}
-		resolved = append(resolved, name+"="+path)
+		missing = append(missing, name)
 	}
 	if len(missing) > 0 {
 		return "", fmt.Errorf("basic tools not found on PATH: %s", strings.Join(missing, ", "))
 	}
 	return strings.Join(resolved, " "), nil
+}
+
+// resolveToolAlternative resolves a tool entry, which may name "|"-joined
+// alternatives, to the path of the first alternative that is on PATH as an
+// executable regular file. It returns ("", false) when no alternative resolves.
+// missingBasicTools in the worker preflight mirrors this logic.
+func resolveToolAlternative(entry string) (string, bool) {
+	for _, name := range strings.Split(entry, "|") {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		return path, true
+	}
+	return "", false
 }
 
 // checkCredentialHelper is the single most important assertion: it proves the

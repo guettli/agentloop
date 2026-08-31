@@ -5125,6 +5125,63 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ChatMessageView"
+        run:
+          $ref: "#/components/schemas/RepoChatRunView"
+          description: |
+            Live status of the agent run answering the latest message, present
+            only while a run is in flight. Absent (null) when the chat is idle.
+
+    RepoChatRunView:
+      type: object
+      additionalProperties: false
+      description: |
+        Coarse live status of the agent run answering a repo chat's latest
+        message — present on `RepoChatView.run` only while a run owns the chat
+        lock. The UI renders it as an in-progress activity strip so a chat never
+        looks stuck while the agent works for a few minutes (issue #1288). It is
+        a projection of the run's acpx output stream refreshed on the same
+        `GET .../chats/{chatId}?since=` poll that tails messages, not a
+        token-by-token stream.
+      required: [phase]
+      properties:
+        phase:
+          type: string
+          enum: [starting, thinking, tool, writing]
+          description: |
+            What the agent is doing right now: `starting` (worker up, no output
+            yet), `tool` (a tool call is in flight), `writing` (emitting the
+            reply text), or `thinking` (running, none of the above).
+        startedAt:
+          type: string
+          format: date-time
+          description: When the current run started, derived from the run dir.
+        steps:
+          type: array
+          description: |
+            The last few activity steps, oldest-first, capped server-side so the
+            strip stays small on a long run.
+          items:
+            $ref: "#/components/schemas/RepoChatActivityStep"
+
+    RepoChatActivityStep:
+      type: object
+      additionalProperties: false
+      description: One step on the chat run's activity strip — a tool call or an assistant message.
+      required: [kind, title]
+      properties:
+        kind:
+          type: string
+          enum: [tool, message]
+        title:
+          type: string
+          description: |
+            Tool title (for a `tool` step) or a short assistant-message snippet
+            (for a `message` step).
+        status:
+          type: string
+          description: |
+            Tool-call status (`pending`, `in_progress`, `completed`, `failed`)
+            for a `tool` step; empty for a `message` step.
 
     SSEEvent:
       type: object
