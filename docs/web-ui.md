@@ -114,6 +114,20 @@ kicking off work. One run is in flight per chat at a time; a message sent
 while the agent is still replying is folded into its next turn. Repo chats
 require the `chat` feature to be enabled for the loop.
 
+While the agent works (a run takes a couple of minutes), the open thread
+shows a live **activity strip** instead of sitting silently on your
+message: a spinner with the current phase — *starting*, *thinking*,
+*running a tool*, or *writing the reply* — and the last few steps the agent
+took (the tool calls it ran, a snippet of the reply as it forms). It is a
+coarse projection of the run's output stream, refreshed on the same poll
+that tails new messages, so the chat never looks stuck.
+
+If a run finishes without a usable reply, the thread records a **system
+note that names the cause** rather than a blanket "try again": an expired
+credential (an operator must re-authenticate — a resend won't help until
+they do), an interrupted worker, a transient timeout, or a clean agent
+error (quoted). Only the last three are worth resending.
+
 Access is gated by the same trust boundary as the issue actions: the
 signed-in user must have a connected forge identity whose login is in the
 repo's `usernames` allowlist.

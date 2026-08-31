@@ -2,6 +2,7 @@ package runstore
 
 import (
 	"fmt"
+	"hash/fnv"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -42,6 +43,22 @@ const ReservedChatKeyBase = 2_000_000_000
 // ChatRunsDirName is the keyspace segment for repo-chat runs — a sibling of the
 // issues segment. A chat run directory is <loop>/chat-runs/<key>.meta/run-<ts>.
 const ChatRunsDirName = "chat-runs"
+
+// chatRunKeySpan bounds the synthetic key's offset above ReservedChatKeyBase so
+// the derived issue number stays well inside int range while giving the hash a
+// hundred-million-value spread — ample for a per-loop, human-scale set of chats.
+const chatRunKeySpan = 100_000_000
+
+// ChatRunKey derives the stable, positive synthetic issue number a repo-chat's
+// runs are keyed under (see ReservedChatKeyBase and ChatRunsDirName). The loop
+// lane (internal/loop.repoChatKey) dispatches under it and the web UI resolves a
+// chat's live run dir with it, so the derivation lives here — the one place both
+// sides import — rather than being copied into each and silently drifting.
+func ChatRunKey(chatID string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(chatID))
+	return ReservedChatKeyBase + int(h.Sum32()%chatRunKeySpan)
+}
 
 // keyspaceDir is the path segment a run's Issue keys under: issues/ for a real
 // forge issue, ChatRunsDirName for a synthetic repo-chat key.

@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"hash/fnv"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -58,5 +59,32 @@ func TestParseRunDirChatRuns(t *testing.T) {
 func TestParseRunDirRejectsNonMeta(t *testing.T) {
 	if _, err := ParseRunDir("/base/loop/issues/7/run-x"); err == nil {
 		t.Fatal("ParseRunDir accepted a non-.meta issue segment, want error")
+	}
+}
+
+// TestChatRunKey proves the synthetic issue number a repo chat's runs are keyed
+// under is stable, sits in the reserved chat keyspace, and matches the exact
+// derivation the loop lane historically used (ReservedChatKeyBase + a bounded
+// fnv32a of the id). The web UI resolves a chat's live run dir with this key
+// while the loop dispatches under it, so a drift here would split the two onto
+// different chat-runs/<key>.meta dirs (issue #1040 / #1288).
+func TestChatRunKey(t *testing.T) {
+	const id = "bff86b7574ca"
+	k := ChatRunKey(id)
+	if k != ChatRunKey(id) {
+		t.Fatalf("ChatRunKey not stable for the same id")
+	}
+	if k < ReservedChatKeyBase || k >= ReservedChatKeyBase+chatRunKeySpan {
+		t.Fatalf("key %d outside the reserved chat keyspace [%d, %d)",
+			k, ReservedChatKeyBase, ReservedChatKeyBase+chatRunKeySpan)
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	want := ReservedChatKeyBase + int(h.Sum32()%chatRunKeySpan)
+	if k != want {
+		t.Fatalf("ChatRunKey(%q) = %d, want the historical %d", id, k, want)
+	}
+	if ChatRunKey("a") == ChatRunKey("b") {
+		t.Fatalf("distinct ids produced the same key")
 	}
 }

@@ -18,6 +18,7 @@
     ApiError,
     type RepoChatView,
     type RepoChatSummary,
+    type RepoChatActivityStep,
     type ChatMessageView,
   } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
@@ -46,6 +47,38 @@
       ? thread.messages[thread.messages.length - 1].role === "user"
       : false,
   );
+
+  // The live run status (issue #1288). Present only while a run owns the chat
+  // lock; the server attaches it to every poll so the strip below reflects what
+  // the agent is doing right now. Null in the brief window between a run
+  // finishing and its reply being appended — the awaitingReply fallback covers
+  // it so the indicator never blinks out mid-turn.
+  const run = $derived(thread?.run ?? null);
+
+  // phaseText turns the coarse run.phase into a human line for the strip.
+  function phaseText(phase: string | undefined): string {
+    switch (phase) {
+      case "starting":
+        return "Starting the agent…";
+      case "tool":
+        return "Running a tool…";
+      case "writing":
+        return "Writing the reply…";
+      case "thinking":
+        return "Thinking…";
+      default:
+        return "The agent is reading the repository…";
+    }
+  }
+
+  // stepText renders one activity step: a tool call (with its status) or a
+  // short assistant-message snippet.
+  function stepText(s: RepoChatActivityStep): string {
+    if (s.kind === "tool") {
+      return s.status ? `🔧 ${s.title} · ${s.status}` : `🔧 ${s.title}`;
+    }
+    return `✏️ ${s.title}`;
+  }
 
   function scrollToBottom() {
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -219,7 +252,19 @@
         <p class="muted empty">No messages yet. Say something to get started.</p>
       {/if}
       {#if awaitingReply}
-        <p class="muted thinking">The agent is reading the repository…</p>
+        <div class="activity" aria-live="polite">
+          <p class="muted thinking">
+            <span class="spinner" aria-hidden="true"></span>
+            {phaseText(run?.phase)}
+          </p>
+          {#if run?.steps && run.steps.length > 0}
+            <ul class="steps">
+              {#each run.steps as s, i (i)}
+                <li class="muted">{stepText(s)}</li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
       {/if}
       <div class="composer">
         <textarea
@@ -310,9 +355,53 @@
     padding: 1rem;
     text-align: center;
   }
+  .activity {
+    padding: 0.1rem 0.75rem 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
   .thinking {
-    padding: 0.25rem 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0;
+    padding: 0.15rem 0;
     font-style: italic;
+  }
+  .spinner {
+    width: 0.7rem;
+    height: 0.7rem;
+    border: 2px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    display: inline-block;
+    animation: spin 0.8s linear infinite;
+    opacity: 0.7;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation: none;
+    }
+  }
+  .steps {
+    margin: 0;
+    padding: 0 0 0 0.25rem;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    font-size: 0.82rem;
+  }
+  .steps li {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .msg {
     padding: 0.55rem 0.75rem;
