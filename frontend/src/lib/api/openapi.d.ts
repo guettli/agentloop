@@ -3096,6 +3096,54 @@ export interface components {
             title: string;
             thread: components["schemas"]["ChatThreadView"];
             messages: components["schemas"]["ChatMessageView"][];
+            /**
+             * @description Live status of the agent run answering the latest message, present
+             *     only while a run is in flight. Absent (null) when the chat is idle.
+             */
+            run?: components["schemas"]["RepoChatRunView"];
+        };
+        /**
+         * @description Coarse live status of the agent run answering a repo chat's latest
+         *     message — present on `RepoChatView.run` only while a run owns the chat
+         *     lock. The UI renders it as an in-progress activity strip so a chat never
+         *     looks stuck while the agent works for a few minutes (issue #1288). It is
+         *     a projection of the run's acpx output stream refreshed on the same
+         *     `GET .../chats/{chatId}?since=` poll that tails messages, not a
+         *     token-by-token stream.
+         */
+        RepoChatRunView: {
+            /**
+             * @description What the agent is doing right now: `starting` (worker up, no output
+             *     yet), `tool` (a tool call is in flight), `writing` (emitting the
+             *     reply text), or `thinking` (running, none of the above).
+             * @enum {string}
+             */
+            phase: "starting" | "thinking" | "tool" | "writing";
+            /**
+             * Format: date-time
+             * @description When the current run started, derived from the run dir.
+             */
+            startedAt?: string;
+            /**
+             * @description The last few activity steps, oldest-first, capped server-side so the
+             *     strip stays small on a long run.
+             */
+            steps?: components["schemas"]["RepoChatActivityStep"][];
+        };
+        /** @description One step on the chat run's activity strip — a tool call or an assistant message. */
+        RepoChatActivityStep: {
+            /** @enum {string} */
+            kind: "tool" | "message";
+            /**
+             * @description Tool title (for a `tool` step) or a short assistant-message snippet
+             *     (for a `message` step).
+             */
+            title: string;
+            /**
+             * @description Tool-call status (`pending`, `in_progress`, `completed`, `failed`)
+             *     for a `tool` step; empty for a `message` step.
+             */
+            status?: string;
         };
         /**
          * @description Envelope for one server-sent event on the `GET /api/v1/events`

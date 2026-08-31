@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -66,17 +65,77 @@ const repoChatCloneDirName = "clone"
 // lock stay keyed by the chat id.
 const repoChatKeyBase = runstore.ReservedChatKeyBase
 
-// repoChatFailureNote is appended to the thread as a system message when a run
-// produced no usable reply, so the human learns their message was not answered
-// instead of watching it vanish silently.
+// repoChatFailureNote is the generic fallback appended to the thread as a
+// system message when a run produced no usable reply and we cannot recognise
+// the cause, so the human learns their message was not answered instead of
+// watching it vanish silently.
 const repoChatFailureNote = "The agent run did not produce a reply. Please send your message again to retry."
 
+// The cause-specific notes below are appended in repoChatFailureNote's place
+// when a failed run matches a class we recognise (issue #1290). The point of
+// naming the cause is that "resend to retry" is wrong advice for an expired
+// credential — a resend hits the same wall until an operator re-authenticates —
+// so the auth note steers the human to the one action that helps.
+const (
+	repoChatAuthNote      = "The agent could not authenticate — the Claude credentials look expired or revoked. Every run is blocked until an operator re-authenticates, so resending now will not help. Ask an operator to refresh the credentials, then resend your message."
+	repoChatCrashNote     = "The agent run was interrupted before it finished (the worker was killed or restarted). Please send your message again to retry."
+	repoChatTransientNote = "The agent run hit a transient error (a timeout or a temporary upstream hiccup). Please send your message again to retry."
+	// repoChatErrorNotePrefix leads a note that quotes the first line of a
+	// clean agent error (a tool error, a refused prompt): the cause is not one
+	// of the retry-able classes above, so the human sees what went wrong rather
+	// than a blanket "resend".
+	repoChatErrorNotePrefix = "The agent run failed before producing a reply: "
+)
+
+// repoChatFailureText classifies a repo-chat run that produced no usable reply
+// and returns the system note to append. hasRun is false when the chat has no
+// run directory yet (nothing dispatched). The classifiers are the same ones the
+// per-issue lane routes on (authFailure / Result.Crashed / agent.TransientError)
+// so both surfaces agree on what a given failure means. Auth is checked first:
+// an auth failure that killed the agent before it wrote a terminal result also
+// looks like a crash (Result.Crashed), and the auth advice is the one that
+// matters, so it must win the tie (issue #733, #1290).
+func repoChatFailureText(runDir string, hasRun bool) string {
+	if !hasRun {
+		return repoChatFailureNote
+	}
+	res, err := agent.ReadResult(runDir)
+	if err != nil {
+		return repoChatFailureNote
+	}
+	if _, isAuth := authFailure(res, runDir); isAuth {
+		return repoChatAuthNote
+	}
+	if res.Crashed {
+		return repoChatCrashNote
+	}
+	if agent.TransientError(res.ErrorMessage) {
+		return repoChatTransientNote
+	}
+	if msg := firstLine(res.ErrorMessage); msg != "" {
+		return repoChatErrorNotePrefix + msg
+	}
+	return repoChatFailureNote
+}
+
+// firstLine returns the first non-blank line of s, trimmed, or "" when s is
+// blank. It keeps a multi-line agent error from spilling a wall of text into
+// the chat thread — the leading line carries the cause.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 // repoChatKey derives a stable, positive synthetic issue number from a chat id
-// (see repoChatKeyBase). It is used only as agent.Issue.Number.
+// (see repoChatKeyBase). It is used only as agent.Issue.Number. The derivation
+// lives in runstore.ChatRunKey so the web UI resolves the identical
+// chat-runs/<key>.meta dir the loop dispatches under (issue #1040).
 func repoChatKey(chatID string) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(chatID))
-	return repoChatKeyBase + int(h.Sum32()%100_000_000)
+	return runstore.ChatRunKey(chatID)
 }
 
 // repoChatsRoot is <dataDir>/<loop>/chats. r.IssuesDir is
@@ -210,8 +269,9 @@ func (r *Runner) finalizeRepoChatRun(ctx context.Context, chatID string) error {
 	role, body := chatRoleAgent, text
 	if text == "" {
 		// The run failed or produced nothing usable. Record a system note so
-		// the message is not silently dropped; the human can resend to retry.
-		role, body = chatRoleSystem, repoChatFailureNote
+		// the message is not silently dropped; the note names the cause when we
+		// recognise it so the human knows whether a resend can help (#1290).
+		role, body = chatRoleSystem, repoChatFailureText(runDir, hasRun)
 	}
 	if _, aerr := r.repoChatStore(chatID).Append(role, "", body, r.now()); aerr != nil {
 		return fmt.Errorf("append repo-chat reply: %w", aerr)

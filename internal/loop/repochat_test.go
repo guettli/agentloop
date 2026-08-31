@@ -269,3 +269,51 @@ func TestRepoChatScanDisabled(t *testing.T) {
 		t.Fatalf("disabled chat lane must not dispatch")
 	}
 }
+
+// TestRepoChatFailureText proves a failed run's system note names the cause
+// when we recognise it, so the human knows whether a resend can help (#1290).
+// Auth is asserted both via acpx's classified errorKind and via a stderr tail
+// on a run that crashed before writing a terminal result — the real incident
+// that motivated the issue (OAuth expired, no error line in output.json).
+func TestRepoChatFailureText(t *testing.T) {
+	t.Parallel()
+	const chunk = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half a thought"}}}}`
+	cases := []struct {
+		name   string
+		output string
+		stderr string
+		want   string
+	}{
+		{"auth via errorKind",
+			`{"jsonrpc":"2.0","id":"1","error":{"message":"Failed to authenticate","data":{"errorKind":"authentication_failed"}}}`,
+			"", repoChatAuthNote},
+		{"auth via stderr on a crash", chunk,
+			"[acpx] session x · authentication_failed · OAuth session expired and could not be refreshed",
+			repoChatAuthNote},
+		{"crash", chunk, "", repoChatCrashNote},
+		{"transient", `{"jsonrpc":"2.0","id":"1","error":{"message":"stream idle timeout"}}`, "", repoChatTransientNote},
+		{"clean error", `{"jsonrpc":"2.0","id":"1","error":{"message":"tool failed: boom\nsecond line"}}`, "",
+			repoChatErrorNotePrefix + "tool failed: boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, agent.OutputFile), []byte(c.output+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if c.stderr != "" {
+				if err := os.WriteFile(filepath.Join(dir, agent.StderrFile), []byte(c.stderr+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := repoChatFailureText(dir, true); got != c.want {
+				t.Fatalf("failure text = %q, want %q", got, c.want)
+			}
+		})
+	}
+	// A chat that never dispatched a run falls back to the generic note.
+	if got := repoChatFailureText(t.TempDir(), false); got != repoChatFailureNote {
+		t.Fatalf("no-run text = %q, want the generic note", got)
+	}
+}
