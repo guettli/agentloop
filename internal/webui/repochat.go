@@ -287,6 +287,9 @@ func (h *apiHandler) GetRepoChat(w http.ResponseWriter, r *http.Request, loopNam
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Attach the live run status so an open thread shows what the agent is
+	// doing while it works, refreshed on this same poll (issue #1288).
+	view.Run = h.s.cfg.Data.repoChatRunView(loopName, chatID)
 	h.markIdentityUsed(fc.identity)
 	writeJSON(w, http.StatusOK, view)
 }
