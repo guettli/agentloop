@@ -22,6 +22,12 @@ type tickStats struct {
 	// line says so rather than leaving the two indistinguishable.
 	repoTriggerOnly bool
 
+	// chatFinalizeOnly marks a tick that ran only the repo-chat sweep to append
+	// a finished run's reply (a worker-completion wake, issue #1295). Like
+	// repoTriggerOnly, every other counter is 0 because the lanes were skipped,
+	// not because they were empty.
+	chatFinalizeOnly bool
+
 	// started counts agents successfully launched this tick (acpx.Start
 	// returned without error). watchStartup-detected early crashes therefore
 	// appear as both started and finished_fail.
@@ -281,6 +287,9 @@ func (s *tickStats) log(loopName string) {
 	// indistinguishable from an empty queue on a full one.
 	if s.repoTriggerOnly {
 		attrs = append(attrs, "repo_trigger_only", true)
+	}
+	if s.chatFinalizeOnly {
+		attrs = append(attrs, "chat_finalize_only", true)
 	}
 
 	keys := make([]string, 0, len(s.inputs))

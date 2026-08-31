@@ -107,8 +107,12 @@ after a reload.
 
 The agent answers repo chats itself: once you send a message the loop
 dispatches a **read-only** run against a fresh checkout of the repository's
-head branch, and its reply is appended to the thread within a tick. The run
-is told not to push a branch, open a pull request, or touch the tracker — a
+head branch. Both ends are near-instant: sending a message wakes the loop to
+dispatch the run right away, and when the worker finishes writing its answer
+the loop is woken again — running only the chat sweep, not a full reconcile —
+so the reply appears within seconds rather than waiting for the next periodic
+tick. The run is told not to push a branch, open a pull request, or touch the
+tracker — a
 repo chat is for exploring and asking questions about the code, not for
 kicking off work. One run is in flight per chat at a time; a message sent
 while the agent is still replying is folded into its next turn. Repo chats
