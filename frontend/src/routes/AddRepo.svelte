@@ -40,7 +40,8 @@
   // run; a repo without one is rejected on every tick (issue #969). Prefill the
   // built-in default (mirrors config.DefaultAcpxConfigYAML) so the common case
   // is one click; the operator can edit or replace it before creating.
-  const DEFAULT_ACPX_CONFIG = "agent: claude\nglobalArgs:\n  - --approve-all\n";
+  const DEFAULT_ACPX_CONFIG =
+    "agent: claude\nglobalArgs:\n  - --approve-all\n  - --model\n  - opus[1m]\n";
   let acpxConfig = $state(DEFAULT_ACPX_CONFIG);
 
   let error = $state<string | null>(null);
