@@ -228,6 +228,47 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+    post:
+      operationId: createLoopIssue
+      tags: [actions]
+      summary: Open a new issue on the loop's forge repository.
+      description: |
+        Files a fresh issue on the forge as the caller's forge user and labels
+        it `loop/plan` so the loop picks it up and runs the planning step. This
+        is the direct issue-creation path behind the Web UI's "New issue"
+        buttons — it never routes through the repo chat (issue #1061).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateIssueRequest"
+      responses:
+        "201":
+          description: The created issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedIssueView"
+        "400":
+          description: Empty or invalid issue title.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
 
   /api/v1/loops/{loop}/issues/{number}:
     get:
@@ -985,6 +1026,54 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+
+  /api/v1/me/forge-repos:
+    get:
+      operationId: listMyForgeRepos
+      tags: [me]
+      summary: List the connected forge login's repositories ("Browse my repos").
+      description: |
+        Lists the repositories owned by the forge login the caller's connected
+        Personal Access Token resolved to, most-recently-updated first. Powers
+        the "Browse my repos" picker in the Add-repo modal: the operator picks
+        a row and the Repo URL field is filled from `repoURL`, so a manual
+        copy-paste (and its typos) is no longer required (issue #1095).
+
+        Requires a connected forge identity. When none is connected the body
+        carries `code: forge-not-connected` (HTTP 409); the SPA then hides the
+        button and shows a hint pointing at the connect-token panel while the
+        manual add flow keeps working. A forge that rejects the stored token
+        (expired PAT) surfaces as HTTP 502.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: The connected login's repositories.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeReposView"
+        "400":
+          description: |
+            Forge-identity support is not configured on this server
+            (AGENTLOOP_TOKEN_ENC_KEY unset), so no token can be stored or read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+        "502":
+          description: |
+            The forge could not be reached or rejected the stored token (for
+            example an expired PAT). The verbatim forge error is returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/loops/{loop}/issues/{number}/transition:
     post:
@@ -4900,6 +4989,73 @@ components:
           minLength: 1
           description: The Personal Access Token. Verified, then stored encrypted.
 
+    ForgeReposView:
+      type: object
+      description: |
+        The repositories owned by the caller's connected forge login, returned
+        by `GET /api/v1/me/forge-repos`. Powers the "Browse my repos" picker in
+        the Add-repo modal (issue #1095).
+      additionalProperties: false
+      required: [forgeBase, repos]
+      properties:
+        forgeBase:
+          type: string
+          description: |
+            The forge host the listed repositories live on (the connected
+            identity's domain, e.g. `github.com`). Echoed so the SPA can label
+            the picker without re-deriving it.
+        repos:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForgeRepoSummary"
+          description: |
+            The login's repositories, most-recently-updated first. Empty when
+            the account owns no repositories.
+
+    ForgeRepoSummary:
+      type: object
+      description: |
+        One repository in the "Browse my repos" picker. A trimmed projection of
+        the forge's repository record — just what the Add-repo form needs to
+        fill the URL and let the operator recognise the repo.
+      additionalProperties: false
+      required: [owner, name, fullName, repoURL, htmlURL, private, fork, archived]
+      properties:
+        owner:
+          type: string
+          description: The repository owner (user or org) login.
+        name:
+          type: string
+          description: The repository name (last path segment).
+        fullName:
+          type: string
+          description: "`owner/name`, shown as the picker's primary label."
+        repoURL:
+          type: string
+          description: |
+            The web URL used to fill the Add-repo form's Repo URL field — the
+            same shape the operator would paste (e.g.
+            `https://github.com/owner/repo`).
+        htmlURL:
+          type: string
+          description: The repository's forge web page.
+        private:
+          type: boolean
+          description: Whether the repository is private.
+        fork:
+          type: boolean
+          description: Whether the repository is a fork.
+        archived:
+          type: boolean
+          description: Whether the repository is archived (read-only on the forge).
+        description:
+          type: string
+          description: The repository description, if any.
+        updatedAt:
+          type: string
+          format: date-time
+          description: Last update time reported by the forge. Omitted if unknown.
+
     IssueTransitionRequest:
       type: object
       description: Body for `POST .../transition`.
@@ -4923,6 +5079,35 @@ components:
           type: string
           minLength: 1
           description: Comment markdown, posted as the caller's forge user.
+
+    CreateIssueRequest:
+      type: object
+      description: Body for `POST /api/v1/loops/{loop}/issues`.
+      additionalProperties: false
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          description: Issue title (required).
+        body:
+          type: string
+          description: |
+            Issue body markdown. Optional; redacted before it reaches the forge.
+
+    CreatedIssueView:
+      type: object
+      description: The issue opened by `POST /api/v1/loops/{loop}/issues`.
+      additionalProperties: false
+      required: [number, url]
+      properties:
+        number:
+          type: integer
+          format: int32
+          description: The new issue's number on the forge.
+        url:
+          type: string
+          description: Web URL of the created issue on the forge.
 
     ChatMessageRequest:
       type: object
@@ -5055,6 +5240,63 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ChatMessageView"
+        run:
+          $ref: "#/components/schemas/RepoChatRunView"
+          description: |
+            Live status of the agent run answering the latest message, present
+            only while a run is in flight. Absent (null) when the chat is idle.
+
+    RepoChatRunView:
+      type: object
+      additionalProperties: false
+      description: |
+        Coarse live status of the agent run answering a repo chat's latest
+        message — present on `RepoChatView.run` only while a run owns the chat
+        lock. The UI renders it as an in-progress activity strip so a chat never
+        looks stuck while the agent works for a few minutes (issue #1288). It is
+        a projection of the run's acpx output stream refreshed on the same
+        `GET .../chats/{chatId}?since=` poll that tails messages, not a
+        token-by-token stream.
+      required: [phase]
+      properties:
+        phase:
+          type: string
+          enum: [starting, thinking, tool, writing]
+          description: |
+            What the agent is doing right now: `starting` (worker up, no output
+            yet), `tool` (a tool call is in flight), `writing` (emitting the
+            reply text), or `thinking` (running, none of the above).
+        startedAt:
+          type: string
+          format: date-time
+          description: When the current run started, derived from the run dir.
+        steps:
+          type: array
+          description: |
+            The last few activity steps, oldest-first, capped server-side so the
+            strip stays small on a long run.
+          items:
+            $ref: "#/components/schemas/RepoChatActivityStep"
+
+    RepoChatActivityStep:
+      type: object
+      additionalProperties: false
+      description: One step on the chat run's activity strip — a tool call or an assistant message.
+      required: [kind, title]
+      properties:
+        kind:
+          type: string
+          enum: [tool, message]
+        title:
+          type: string
+          description: |
+            Tool title (for a `tool` step) or a short assistant-message snippet
+            (for a `message` step).
+        status:
+          type: string
+          description: |
+            Tool-call status (`pending`, `in_progress`, `completed`, `failed`)
+            for a `tool` step; empty for a `message` step.
 
     SSEEvent:
       type: object

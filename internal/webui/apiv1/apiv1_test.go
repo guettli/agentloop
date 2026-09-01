@@ -38,6 +38,8 @@ func (stubServer) GetDashboard(http.ResponseWriter, *http.Request) {}
 func (stubServer) ListLoops(http.ResponseWriter, *http.Request)    {}
 func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string, apiv1.ListLoopIssuesParams) {
 }
+func (stubServer) CreateLoopIssue(http.ResponseWriter, *http.Request, string) {
+}
 func (stubServer) GetLoopTokenStats(http.ResponseWriter, *http.Request, string, apiv1.GetLoopTokenStatsParams) {
 }
 func (stubServer) GetRunCostStats(http.ResponseWriter, *http.Request, apiv1.GetRunCostStatsParams) {
@@ -71,8 +73,9 @@ func (stubServer) ListTokens(http.ResponseWriter, *http.Request)  {}
 func (stubServer) CreateToken(http.ResponseWriter, *http.Request) {}
 func (stubServer) RevokeToken(http.ResponseWriter, *http.Request, string) {
 }
-func (stubServer) GetMe(http.ResponseWriter, *http.Request)        {}
-func (stubServer) ConnectForge(http.ResponseWriter, *http.Request) {}
+func (stubServer) GetMe(http.ResponseWriter, *http.Request)            {}
+func (stubServer) ConnectForge(http.ResponseWriter, *http.Request)     {}
+func (stubServer) ListMyForgeRepos(http.ResponseWriter, *http.Request) {}
 func (stubServer) DisconnectForge(http.ResponseWriter, *http.Request) {
 }
 func (stubServer) TransitionIssue(http.ResponseWriter, *http.Request, string, int32) {

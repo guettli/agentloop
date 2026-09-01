@@ -46,6 +46,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		Hung:                      5,
 		Quarantined:               6,
 		AutoCleaned:               7,
+		QueuedTransition:          41,
 		CIHeld:                    8,
 		CIPassed:                  9,
 		CIFailed:                  10,
@@ -67,6 +68,8 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		InfraEscalated:            25,
 		CapacityWaited:            38,
 		TimedOut:                  26,
+		OOMRetried:                39,
+		OOMEscalated:              40,
 		StackRetargeted:           28,
 		ForgeRateLimited:          29,
 		CodePRsReaped:             30,
@@ -85,6 +88,7 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		"hung":                         5,
 		"quarantined":                  6,
 		"auto_cleaned":                 7,
+		"queued_transition":            41,
 		"ci_held":                      8,
 		"ci_passed":                    9,
 		"ci_failed":                    10,
@@ -115,6 +119,8 @@ func TestTickCountsMapsEveryField(t *testing.T) {
 		"ci_workflow_flakes_recovered": 35,
 		"no_code_pr_timed_out":         36,
 		"capacity_waited":              38,
+		"oom_retried":                  39,
+		"oom_escalated":                40,
 	}
 	if got := tickCounts(snap); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tickCounts mismatch\ngot:  %v\nwant: %v", got, want)
@@ -150,6 +156,22 @@ func TestRecordTickAccumulates(t *testing.T) {
 		`agentloop_tick_duration_seconds_count{loop="alpha"} 2`,
 		`agentloop_tick_last_finish_timestamp_seconds{loop="alpha"} 1.70000006e+09`,
 	)
+}
+
+// The supervisor escalation gauge tracks the current level: it reflects the
+// latest tick's count (not an accumulation) so Alertmanager can page on `> 0`
+// and recover once a human clears the last escalation.
+func TestRecordTickIssuesNeedSupervisorGauge(t *testing.T) {
+	r := NewRegistry()
+	t0 := time.Unix(1700000000, 0)
+
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 2}, time.Second, t0, nil)
+	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 2`)
+
+	// A later tick with the escalation cleared drops the gauge back to zero
+	// rather than leaving it stuck at the peak.
+	r.RecordTick("alpha", Snapshot{IssuesNeedSupervisor: 0}, time.Second, t0.Add(time.Minute), nil)
+	mustContain(t, scrape(t, r), `agentloop_issues_need_supervisor{loop="alpha"} 0`)
 }
 
 func TestHandlerServesPrometheusTextWithBuildInfo(t *testing.T) {

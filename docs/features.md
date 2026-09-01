@@ -26,6 +26,15 @@ form and the underlying DB rows use:
   runs, the same session is resumed with the diff (`maxIssueUpdates`).
 - **Rate limit** — per-issue ceiling (default 10 starts/hour) via
   `rateLimitWindow` / `rateLimitMax`.
+- **Cost cap** (`maxIssueCostUSD`) — a per-issue budget in dollars.
+  Once an issue's cumulative estimated spend across all of its runs
+  (plan + code, every retry and resume) reaches the cap, the loop stops
+  starting or resuming agents on it and escalates to `NeedSupervisor`
+  instead of burning more budget; clearing the label resets the budget.
+  Off by default (`0` disables it), so an upgrade preserves today's
+  behaviour. The per-run cost is acpx's reported figure when present,
+  otherwise a flat-rate token estimate (the same number
+  `agentloop retro` reports).
 - **Dependencies** — `Depends on #N` in an issue body blocks it until
   the referenced issue closes; a managed reverse-deps block on the
   parent lists everything waiting on it.
@@ -34,7 +43,8 @@ form and the underlying DB rows use:
 - **Supervisor notifications** and **idle / stuck alerts** — one-line
   messages via [shoutrrr](https://containrrr.dev/shoutrrr/) URLs on
   every `NeedSupervisor` escalation, on an idle repo, or on an
-  unexplained zero-starts tick. See
+  unexplained zero-starts tick — or the same conditions as
+  Prometheus/Alertmanager alerts. See
   [Supervisor notifications](#supervisor-notifications) below.
 - **AI tools** (`tools:`) — route individual issues to different
   agents/accounts by label, on top of one repo's base acpx-config. See
@@ -167,6 +177,15 @@ URLs are validated when the repo is saved: a malformed URL is rejected
 so the misconfiguration surfaces at edit time rather than on the first
 event.
 
+shoutrrr is the zero-infrastructure path and the only one that carries a
+specific issue's title and URL in the message body. If you already run
+Prometheus + Alertmanager, the same three conditions are also expressible
+as metric alerts — plus a *loop-not-ticking* liveness alert that a
+notifier running inside the daemon cannot raise. See
+[docs/alerting/](alerting/) for ready-to-load rules (idle, stuck,
+`NeedSupervisor` and liveness) and an Alertmanager route example. The two
+paths are complementary; use either or both.
+
 ## Repo readiness check
 
 The most expensive failure mode agentloop has is a worker that *looks*
@@ -205,6 +224,35 @@ files.
 The `reportIssue: true` front-matter flag is what turns a prompt's final
 message into a filed-and-chained issue; it ships only on the built-in
 repo-check prompt.
+
+## Repo routing
+
+When several repos are managed by one AgentLoop instance, an issue is
+sometimes filed in the wrong one. With **repo routing** enabled
+(`repoRoutingEnabled` on the repo config, off by default), the loop looks
+at each freshly filed issue from an allowlisted author and, when it clearly
+belongs in a *different repo configured in this same instance*, asks the
+author to confirm and then moves it.
+
+The mechanism:
+
+1. A detection agent is given the issue and the list of the **other
+   configured repos** — and only those. A repo the forge token can see but
+   the operator has not configured is never a candidate, so routing can
+   never move an issue somewhere the instance does not manage. Only repos on
+   the **same forge host** are offered, because that is what GitHub's issue
+   transfer supports.
+2. If the agent finds a better home, the loop comments on the issue asking
+   the author to reply `yes` to move it or `no` to keep it, and parks the
+   issue under the plain `repo-move-proposed` label.
+3. On a `yes` the issue is transferred (GitHub's `transferIssue`, which
+   keeps the issue's history and comments) to the matching repo, where that
+   repo's own loop picks it up. On a `no` the issue stays put. On a forge
+   without issue transfer, the loop instead asks for the move to be done by
+   hand.
+
+Detection runs at most once per issue and once per tick, so the cost stays
+predictable on a busy repo.
 
 ## Inspecting state
 

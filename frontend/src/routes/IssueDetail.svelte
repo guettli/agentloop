@@ -236,11 +236,14 @@
   // Short, human-friendly label for a run link. The run's directory name
   // (e.g. run-20260815T151330.740674732Z) is precise to the nanosecond, but
   // sub-second and even second precision is noise here — no two runs share a
-  // minute. We derive the label from run.start at minute precision instead.
+  // minute. We derive the label from run.start at month/day + hour/minute
+  // precision instead, intentionally dropping the year and seconds.
   function runLabel(start: string): string {
     return new Date(start).toLocaleString(undefined, {
-      dateStyle: "short",
-      timeStyle: "short",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
     });
   }
 
@@ -335,11 +338,10 @@
     flash("Issue closed");
     await load();
   });
-  // Start a fresh issue for this repo (issue #1050). Creating an issue in the
-  // UI happens through the repo chat, which can open one on request, so the
-  // green "New" button just navigates there.
+  // Start a fresh issue for this repo (issue #1050). The green "New" button
+  // opens the direct issue-creation form — not the repo chat (issue #1061).
   function doNew() {
-    navigate(links.repoChat(loop));
+    navigate(links.newIssue(loop));
   }
   const doEnableAutomerge = guarded(async () => {
     await api.markAutomerge(loop, number);
@@ -467,7 +469,7 @@
           Close
         </button>
       {/if}
-      <button class="success" onclick={doNew} disabled={busy} title="Create a new issue via repo chat">
+      <button class="success" onclick={doNew} disabled={busy} title="Open a new issue via a direct form">
         New
       </button>
     </div>

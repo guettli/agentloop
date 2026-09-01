@@ -84,21 +84,17 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The runstore gRPC server is started further down, once the tick
+			// wake machinery (hints + queueTick) exists: its output-close
+			// callback wakes the owning loop to finalize a finished chat run
+			// promptly (issue #1295). Bind the listener here so a port clash
+			// still fails fast, before the rest of daemon setup.
+			var runstoreListener net.Listener
 			if backend == runstore.BackendGRPC {
-				lis, err := net.Listen("tcp", runstoreAddr)
+				runstoreListener, err = net.Listen("tcp", runstoreAddr)
 				if err != nil {
 					return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
 				}
-				// credentialHome is the leader's $HOME, under which its durable
-				// Claude credential lives; the server packs/unpacks it for PV-free
-				// workers that pull it before a run and push the refreshed copy back.
-				credentialHome := os.Getenv("HOME")
-				go func() {
-					if serveErr := runstore.Serve(lis, resolvedData, credentialHome, os.Getenv("RUNSTORE_TOKEN")); serveErr != nil {
-						slog.Error("runstore gRPC server stopped", "err", serveErr)
-					}
-				}()
-				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
 
 			originList := splitOrigins(origins)
@@ -174,6 +170,34 @@ func newDaemonCmd() *cobra.Command {
 				openedHints.add(loopName, issue)
 				hints.add(loopName, issue)
 				queueTick()
+			}
+
+			// Start the runstore gRPC server now that the wake machinery exists.
+			// Its output-close callback fires when a PV-free worker finishes
+			// writing output.json; for a repo-chat run (a synthetic key at or
+			// above ReservedChatKeyBase) it wakes the owning loop with a
+			// finalize-only hint so the reply is appended within seconds instead
+			// of on the next periodic tick (issue #1295). The callback runs on
+			// the gRPC handler goroutine, so it only records a hint and does a
+			// non-blocking tick enqueue — never blocking the worker's RPC.
+			if runstoreListener != nil {
+				credentialHome := os.Getenv("HOME")
+				onOutputClosed := func(ref runstore.RunRef) {
+					if ref.Issue < runstore.ReservedChatKeyBase {
+						return // a per-issue run; its lane is reaped on the tick as before
+					}
+					slog.Info("chat run output closed; queueing finalize tick",
+						"component", "daemon", "loop", ref.Loop)
+					hints.markChatFinalize(ref.Loop)
+					queueTick()
+				}
+				go func() {
+					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
+						os.Getenv("RUNSTORE_TOKEN"), runstore.WithOutputClosed(onOutputClosed)); serveErr != nil {
+						slog.Error("runstore gRPC server stopped", "err", serveErr)
+					}
+				}()
+				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
 
 			// One registry per process is shared between the tick worker and
@@ -468,7 +492,20 @@ func newDaemonCmd() *cobra.Command {
 				}
 			}()
 
-			return runWebUI(ctx, ln, s)
+			webErr := runWebUI(ctx, ln, s)
+			// SIGTERM (a daemon rollout) cancelled ctx and unblocked runWebUI.
+			// The runstore gRPC server goroutine keeps serving as long as this
+			// process lives, so before exiting we keep it up while in-flight
+			// worker runs finish saving — a rollout then no longer tears the
+			// runstore out from under an active run (#1228 root cause A). Bounded
+			// by RUNSTORE_DRAIN_TIMEOUT so a stuck run can't block the rollout;
+			// runs that outlast it fall back to the worker-side reconnect. A no-op
+			// when idle (drains on the first poll), when the env is unset, or when
+			// the backend is not grpc.
+			if backend == runstore.BackendGRPC {
+				drainInflightWorkers(ctx, client)
+			}
+			return webErr
 		},
 	}
 	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
@@ -569,5 +606,67 @@ func newRepoPushWake(hints *tickHints, queueTick func()) func(string) {
 		slog.Info("push webhook received; queueing repo-trigger scan", "component", "daemon", "loop", loopName)
 		hints.markRepoTrigger(loopName)
 		queueTick()
+	}
+}
+
+// workerJobSelector matches worker Job objects (see dispatcher labels), used to
+// count in-flight runs during a shutdown drain.
+const workerJobSelector = "app.kubernetes.io/name=agentloop-worker"
+
+// drainInflightWorkers keeps the process — and therefore the runstore gRPC
+// server goroutine — alive after SIGTERM until no worker Job has an active Pod,
+// so a daemon rollout lets in-flight runs finish against the runstore instead of
+// losing it mid-run (#1228 root cause A). It is bounded by RUNSTORE_DRAIN_TIMEOUT
+// (a Go duration; unset or <=0 disables draining) so a long or stuck run cannot
+// block the rollout; runs that outlast the window fall back to the worker's
+// reconnect. SIGTERM already cancelled ctx, so the poll runs on a detached
+// context. terminationGracePeriodSeconds must exceed the timeout, else the pod
+// is SIGKILLed mid-drain (which degrades gracefully to the reconnect path).
+func drainInflightWorkers(ctx context.Context, client *k8s.Client) {
+	timeout, err := time.ParseDuration(os.Getenv("RUNSTORE_DRAIN_TIMEOUT"))
+	if err != nil || timeout <= 0 {
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	countActive := func(c context.Context) (int, error) {
+		lctx, cancel := context.WithTimeout(c, 10*time.Second)
+		defer cancel()
+		jobs, err := client.ListJobs(lctx, client.Namespace, workerJobSelector)
+		if err != nil {
+			return 0, err
+		}
+		active := 0
+		for _, j := range jobs {
+			if j.Status.Active > 0 {
+				active++
+			}
+		}
+		return active, nil
+	}
+	drainLoop(base, countActive, timeout, 3*time.Second)
+}
+
+// drainLoop polls countActive until it reports zero in-flight workers or timeout
+// elapses, whichever comes first. Split from drainInflightWorkers so the poll
+// behaviour is testable without a live Kubernetes API.
+func drainLoop(ctx context.Context, countActive func(context.Context) (int, error), timeout, poll time.Duration) {
+	slog.Info("runstore drain: holding the runstore up for in-flight workers", "timeout", timeout)
+	deadline := time.Now().Add(timeout)
+	for {
+		active, err := countActive(ctx)
+		if err != nil {
+			slog.Warn("runstore drain: counting in-flight workers failed; ending drain", "err", err)
+			return
+		}
+		if active == 0 {
+			slog.Info("runstore drain: no in-flight workers; shutting down")
+			return
+		}
+		if !time.Now().Before(deadline) {
+			slog.Warn("runstore drain: timed out with workers still in-flight; shutting down (they rely on reconnect)", "active", active)
+			return
+		}
+		slog.Info("runstore drain: waiting for in-flight workers", "active", active)
+		time.Sleep(poll)
 	}
 }

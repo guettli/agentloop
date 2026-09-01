@@ -121,6 +121,11 @@
 
   async function loadFirstPage() {
     loading = true;
+    // Client-side half of the loop-page latency measurement (issue #967). The
+    // server's per-phase breakdown rides in the response's Server-Timing header
+    // (visible in DevTools → Network); this logs the round-trip the user
+    // actually waits on so a slow network is not mistaken for a slow handler.
+    const t0 = performance.now();
     try {
       const page = await api.listIssues(loop, {
         offset: 0,
@@ -130,6 +135,12 @@
       issues = page.issues;
       total = page.totalIssues;
       error = null;
+      console.debug("LoopIssues: initial fetch", {
+        loop,
+        ms: Math.round(performance.now() - t0),
+        returned: page.issues.length,
+        total: page.totalIssues,
+      });
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -369,6 +380,7 @@
   <h2 style="margin-right:auto">{loop}</h2>
   <a href={links.repo(loop)}>Repo config →</a>
   <a href={links.loopTokens(loop)}>Token spend overview →</a>
+  <button class="success" onclick={() => navigate(links.newIssue(loop))}>New issue</button>
 </div>
 
 <WaitingForYou view={waitingForYou} repo={loop} />

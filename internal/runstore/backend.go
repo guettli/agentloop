@@ -1,7 +1,9 @@
 package runstore
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"google.golang.org/grpc"
@@ -10,6 +12,29 @@ import (
 
 	"github.com/guettli/agentloop/internal/runstore/runstorepb"
 )
+
+// unaryParkThreshold flags a runstore unary call that blocked far longer than a
+// healthy in-cluster RPC. That is the visible symptom of WaitForReady parking a
+// call on a channel recovering from a runstore restart (#1228 root cause A):
+// steady-state calls are sub-millisecond, so a multi-second one means the call
+// rode out a disruption instead of fast-failing. Logged (not fatal) so the
+// otherwise-invisible resilience is observable — count these in the OTLP logs
+// the same way #1228's poison-pill errors were counted.
+const unaryParkThreshold = 2 * time.Second
+
+// logParkedUnaryCall times each unary runstore RPC and logs the ones that parked
+// past unaryParkThreshold, so a rollout landing on an in-flight worker leaves a
+// trace. Stateless: no goroutine, negligible overhead on the fast path.
+func logParkedUnaryCall(ctx context.Context, method string, req, reply any,
+	cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	start := time.Now()
+	err := invoker(ctx, method, req, reply, cc, opts...)
+	if elapsed := time.Since(start); elapsed >= unaryParkThreshold {
+		slog.WarnContext(ctx, "runstore call parked while the channel recovered",
+			"method", method, "elapsed_ms", elapsed.Milliseconds(), "err", err)
+	}
+	return err
+}
 
 // maxMsgBytes bounds a single unary gRPC message (prompt / acpx-config /
 // output.json read whole). Snapshots stream in chunks and are not bounded by
@@ -66,6 +91,9 @@ func New(b Backend, cfg Config) (RunStore, error) {
 		conn, err := grpc.NewClient(cfg.Endpoint,
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithPerRPCCredentials(bearerToken(cfg.Token)),
+			// Surface a parked unary call (WaitForReady riding out a runstore
+			// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
+			grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
 			// A daemon rollout restarts the runstore server (its only endpoint
 			// is the daemon Pod itself) and can hand the runstore Service a new
 			// ClusterIP. Reconnect aggressively so the channel re-resolves DNS

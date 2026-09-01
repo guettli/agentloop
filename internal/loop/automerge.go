@@ -581,6 +581,15 @@ func (r *Runner) relaunchSession(ctx context.Context, p *config.Prompt, issue fo
 			"agentloop: %s on PR #%d; %s budget exhausted (%d/%d).",
 			spec.budgetLabel, pr.Number, spec.budgetLabel, count, spec.budget))
 	}
+	// Per-issue cost cap: stop resuming post-PR healing runs (conflict-fix /
+	// issue-update / CI-fix) once the issue's cumulative spend has reached the
+	// cap and hand it to a human instead (issue #976).
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		r.stats.costCapped++
+		return r.fail(ctx, issue, r.costCapNote(spent))
+	}
 	// Gate against the merge-fix lane: too many concurrent rebase/CI-fix
 	// agents would all touch the same base branch at once, so hold the
 	// relaunch when the lane is full and try again on the next tick.

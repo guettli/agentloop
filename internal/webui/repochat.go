@@ -236,6 +236,9 @@ func (h *apiHandler) ListRepoChats(w http.ResponseWriter, r *http.Request, loopN
 	if !ok {
 		return
 	}
+	if !h.repoChatEnabled(w, loopName) {
+		return
+	}
 	chats, err := listRepoChatSummaries(h.s.cfg.Data.DataDir, loopName)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -252,6 +255,9 @@ func (h *apiHandler) ListRepoChats(w http.ResponseWriter, r *http.Request, loopN
 func (h *apiHandler) CreateRepoChat(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
+		return
+	}
+	if !h.repoChatEnabled(w, loopName) {
 		return
 	}
 	info, err := createRepoChat(h.s.cfg.Data.DataDir, loopName, h.s.now())
@@ -275,6 +281,9 @@ func (h *apiHandler) GetRepoChat(w http.ResponseWriter, r *http.Request, loopNam
 	if !ok {
 		return
 	}
+	if !h.repoChatEnabled(w, loopName) {
+		return
+	}
 	if !h.repoChatExists(w, loopName, chatID) {
 		return
 	}
@@ -287,6 +296,9 @@ func (h *apiHandler) GetRepoChat(w http.ResponseWriter, r *http.Request, loopNam
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Attach the live run status so an open thread shows what the agent is
+	// doing while it works, refreshed on this same poll (issue #1288).
+	view.Run = h.s.cfg.Data.repoChatRunView(loopName, chatID)
 	h.markIdentityUsed(fc.identity)
 	writeJSON(w, http.StatusOK, view)
 }
@@ -308,6 +320,9 @@ func (h *apiHandler) PostRepoChatMessage(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return
 	}
+	if !h.repoChatEnabled(w, loopName) {
+		return
+	}
 	if !h.repoChatExists(w, loopName, chatID) {
 		return
 	}
@@ -318,7 +333,41 @@ func (h *apiHandler) PostRepoChatMessage(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	h.markIdentityUsed(fc.identity)
+	// Wake the loop so scanRepoChats dispatches this message's agent run
+	// promptly instead of waiting for the next periodic safety-net tick
+	// (issue #1287). Loop-only, exactly like a verified forge webhook — the
+	// standalone `serve` posture leaves OnWebhook nil and falls back to the tick.
+	if h.s.cfg.OnWebhook != nil {
+		h.s.cfg.OnWebhook(loopName)
+	}
 	writeJSON(w, http.StatusAccepted, toChatMessageView(msg))
+}
+
+// repoChatEnabled reports whether repo chat is turned on for the loop, writing
+// a 404 (or 500) and returning false when it is not. The loop lane that
+// answers chats (scanRepoChats) no-ops unless Chat.Enabled, so without this
+// gate a user could open a chat and post messages against a chat-disabled repo
+// and never get a reply — the message just accumulates unanswered (issue
+// #1283). Gating the HTTP surface on the same flag the lane uses keeps the two
+// in lockstep, matching the "the REST endpoints return 404" contract in
+// config.ChatConfig.
+func (h *apiHandler) repoChatEnabled(w http.ResponseWriter, loopName string) bool {
+	repo, err := h.s.cfg.Data.FindRepo(loopName)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound,
+				fmt.Sprintf("loop %q not found", loopName))
+		} else {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+		return false
+	}
+	if repo.Config == nil || !repo.Config.Chat.Enabled {
+		writeJSONError(w, http.StatusNotFound,
+			fmt.Sprintf("repo chat is disabled for loop %q", loopName))
+		return false
+	}
+	return true
 }
 
 // repoChatExists writes a 404 (or 500) and returns false when the chat dir is

@@ -10,6 +10,7 @@ export type Route =
   | { name: "forge-api" }
   | { name: "reconnect" }
   | { name: "loop"; loop: string }
+  | { name: "loop-new-issue"; loop: string }
   | { name: "loop-tokens"; loop: string }
   | { name: "loop-health"; loop: string }
   | { name: "stats-runs" }
@@ -46,6 +47,9 @@ function parse(pathname: string): Route {
   }
   if (parts[0] === "repos" && parts[1]) {
     return { name: "repo", repo: parts[1] };
+  }
+  if (parts[0] === "loops" && parts[1] && parts[2] === "new") {
+    return { name: "loop-new-issue", loop: parts[1] };
   }
   if (parts[0] === "loops" && parts[1] && parts[2] === "tokens") {
     return { name: "loop-tokens", loop: parts[1] };
@@ -93,11 +97,31 @@ export const route = writable<Route>(parse(location.pathname));
 // in-page anchor case we now leave to the browser.
 window.addEventListener("popstate", () => route.set(parse(location.pathname)));
 
+// pushState updates the address bar but, unlike a real navigation or an
+// `<a href="#foo">` click, never scrolls to the target anchor. Nudge it
+// manually. Target pages often render after an async fetch (e.g. IssueDetail),
+// so the element may not exist yet — retry on requestAnimationFrame for a
+// bounded window, then give up silently and stay at the top.
+function scrollToHash(id: string) {
+  let frames = 40;
+  const tick = () => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ block: "start" });
+      return;
+    }
+    if (frames-- > 0) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
 // navigate pushes a new history entry and updates the store. pushState does not
 // fire popstate, so the store is updated manually.
 export function navigate(to: string) {
   history.pushState({}, "", to);
   route.set(parse(location.pathname));
+  const id = to.slice(to.indexOf("#") + 1);
+  if (to.includes("#") && id) scrollToHash(id);
 }
 
 export const links = {
@@ -110,6 +134,7 @@ export const links = {
   reconnect: (returnTo?: string) =>
     returnTo ? `/reconnect?return=${encodeURIComponent(returnTo)}` : "/reconnect",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
+  newIssue: (loop: string) => `/loops/${encodeURIComponent(loop)}/new`,
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   loopHealth: (loop: string) => `/loops/${encodeURIComponent(loop)}/health`,
   statsRuns: () => "/stats/runs",

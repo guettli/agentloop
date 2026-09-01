@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -134,6 +135,35 @@ func TestCheckCIWorkflowsFilesWhenRerunTriggerFails(t *testing.T) {
 	// re-run happened. This keeps the "reproduced" signal honest.
 	if strings.Contains(got.Body, "reproduced on a re-run") {
 		t.Fatalf("body should not claim reproduction when the rerun was refused, got %q", got.Body)
+	}
+}
+
+// TestCheckCIWorkflowsFilesWhenRerunForbidden verifies the actions:write gap
+// (issue #1239): when the rerun-failed-jobs call returns a 403 (the token
+// lacks actions:write), checkCIWorkflows still falls through to filing the
+// tracking issue AND logs the distinct "token lacks actions:write" line, so the
+// recurrence reads as a permission problem rather than "#830 isn't working".
+func TestCheckCIWorkflowsFilesWhenRerunForbidden(t *testing.T) {
+	logs := captureLog(t)
+	f := newFake()
+	f.rerunFailedErr = fmt.Errorf("%w on o/r run 1", tracker.ErrRerunForbidden)
+	f.workflowRuns = []tracker.WorkflowRun{
+		{WorkflowName: "build", RunID: 1, RunAttempt: 1, Conclusion: "failure", HTMLURL: "https://example.test/runs/1"},
+	}
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{planPrompt(), codePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.stats.ciWorkflowIssuesCreated != 1 {
+		t.Fatalf("ciWorkflowIssuesCreated = %d, want 1 (a forbidden rerun must fall back to filing)", r.stats.ciWorkflowIssuesCreated)
+	}
+	if r.stats.ciWorkflowRerunsTriggered != 0 {
+		t.Fatalf("ciWorkflowRerunsTriggered = %d, want 0 (the rerun was refused)", r.stats.ciWorkflowRerunsTriggered)
+	}
+	if !strings.Contains(logs.String(), "token lacks actions:write") {
+		t.Fatalf("expected the distinct actions:write diagnostic in the log, got %q", logs.String())
 	}
 }
 

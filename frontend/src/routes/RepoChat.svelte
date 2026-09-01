@@ -1,18 +1,24 @@
 <script lang="ts">
   // Repo-scoped chat (issue #1023): a private conversation attached to the
-  // repository rather than to a forge issue. A chat isn't tied to a forge
-  // issue, but the agent can create one on request.
+  // repository rather than to a forge issue. The agent answers read-only
+  // questions about the code (issue #1040); it never pushes a branch, opens a
+  // PR or touches the tracker.
   //
   // With no chatId the page shows a "new chat" composer plus the list of
   // existing repo chats to resume. With a chatId it shows that thread and a
   // message composer. Bodies are rendered through renderMarkdown so a message
   // is never emitted as raw HTML.
+  //
+  // The agent's reply lands on the server a tick after the message is sent, so
+  // the open thread polls from a since=<lastSeq> cursor and appends whatever is
+  // new — that is what makes the agent's answer appear without a manual reload.
   import { tick } from "svelte";
   import {
     api,
     ApiError,
     type RepoChatView,
     type RepoChatSummary,
+    type RepoChatActivityStep,
     type ChatMessageView,
   } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
@@ -33,6 +39,46 @@
       ? `Message the agent as @${meState.me.forge.login}…`
       : "Message the agent…",
   );
+
+  // The agent owes a reply whenever the tail of the thread is a human message:
+  // the run is either queued or in flight. Drives the "thinking" indicator.
+  const awaitingReply = $derived(
+    thread && thread.messages.length > 0
+      ? thread.messages[thread.messages.length - 1].role === "user"
+      : false,
+  );
+
+  // The live run status (issue #1288). Present only while a run owns the chat
+  // lock; the server attaches it to every poll so the strip below reflects what
+  // the agent is doing right now. Null in the brief window between a run
+  // finishing and its reply being appended — the awaitingReply fallback covers
+  // it so the indicator never blinks out mid-turn.
+  const run = $derived(thread?.run ?? null);
+
+  // phaseText turns the coarse run.phase into a human line for the strip.
+  function phaseText(phase: string | undefined): string {
+    switch (phase) {
+      case "starting":
+        return "Starting the agent…";
+      case "tool":
+        return "Running a tool…";
+      case "writing":
+        return "Writing the reply…";
+      case "thinking":
+        return "Thinking…";
+      default:
+        return "The agent is reading the repository…";
+    }
+  }
+
+  // stepText renders one activity step: a tool call (with its status) or a
+  // short assistant-message snippet.
+  function stepText(s: RepoChatActivityStep): string {
+    if (s.kind === "tool") {
+      return s.status ? `🔧 ${s.title} · ${s.status}` : `🔧 ${s.title}`;
+    }
+    return `✏️ ${s.title}`;
+  }
 
   function scrollToBottom() {
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -58,16 +104,45 @@
     }
   }
 
+  // pollThread tails the thread from the last seq we hold and appends whatever
+  // is new — the agent's reply arrives a tick after the message is sent, so
+  // this is what surfaces it without a manual reload. A since=<lastSeq> cursor
+  // keeps the payload to just the new messages; the returned view still carries
+  // the (possibly freshly agent-generated) title, so it is always adopted.
+  async function pollThread(id: string) {
+    if (!thread || id !== chatId) return;
+    const msgs = thread.messages;
+    const since = msgs.length > 0 ? msgs[msgs.length - 1].seq : 0;
+    try {
+      const tail = await api.getRepoChat(repo, id, { since });
+      if (id !== chatId || !thread) return; // route changed mid-request
+      // Merge against the current thread (a send() may have reloaded it while
+      // this request was in flight) and drop any seq we already hold.
+      const known = new Set(thread.messages.map((m) => m.seq));
+      const fresh = tail.messages.filter((m) => !known.has(m.seq));
+      thread = { ...tail, messages: [...thread.messages, ...fresh] };
+      error = null;
+      if (fresh.length > 0) {
+        await tick();
+        scrollToBottom();
+      }
+    } catch {
+      // A transient poll failure keeps the thread we already have on screen.
+    }
+  }
+
   // Re-run whenever the route (repo / chatId) changes.
   $effect(() => {
     void repo;
     if (chatId) {
       thread = null;
-      loadThread(chatId);
-    } else {
-      thread = null;
-      loadList();
+      const id = chatId;
+      loadThread(id);
+      const timer = setInterval(() => pollThread(id), 3000);
+      return () => clearInterval(timer);
     }
+    thread = null;
+    loadList();
   });
 
   async function startChat() {
@@ -148,8 +223,9 @@
     <a class="back" href={links.repo(repo)}>← Back to {repo}</a>
     <h2>Repo chat</h2>
     <p class="muted">
-      A private conversation about <code>{repo}</code>. It isn't tied to a
-      forge issue, but you can ask the agent to create one.
+      A private conversation about <code>{repo}</code>. Ask the agent
+      questions about the code — it reads the repository to answer, and never
+      pushes a branch, opens a PR or touches the tracker.
     </p>
   </header>
 
@@ -174,6 +250,21 @@
         </div>
       {:else}
         <p class="muted empty">No messages yet. Say something to get started.</p>
+      {/if}
+      {#if awaitingReply}
+        <div class="activity" aria-live="polite">
+          <p class="muted thinking">
+            <span class="spinner" aria-hidden="true"></span>
+            {phaseText(run?.phase)}
+          </p>
+          {#if run?.steps && run.steps.length > 0}
+            <ul class="steps">
+              {#each run.steps as s, i (i)}
+                <li class="muted">{stepText(s)}</li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
       {/if}
       <div class="composer">
         <textarea
@@ -263,6 +354,54 @@
   .empty {
     padding: 1rem;
     text-align: center;
+  }
+  .activity {
+    padding: 0.1rem 0.75rem 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .thinking {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0;
+    padding: 0.15rem 0;
+    font-style: italic;
+  }
+  .spinner {
+    width: 0.7rem;
+    height: 0.7rem;
+    border: 2px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    display: inline-block;
+    animation: spin 0.8s linear infinite;
+    opacity: 0.7;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation: none;
+    }
+  }
+  .steps {
+    margin: 0;
+    padding: 0 0 0 0.25rem;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    font-size: 0.82rem;
+  }
+  .steps li {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .msg {
     padding: 0.55rem 0.75rem;

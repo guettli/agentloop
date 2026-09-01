@@ -428,16 +428,22 @@ func tickOnce(ctx context.Context, opts schedulerOpts, factory dispatcherFactory
 			continue
 		}
 		loopOpened := openedHints[src.name]
+		// The repo-routing lane (issue #1047) may offer to move an issue filed
+		// in the wrong repo to the matching one. Its candidate destinations are
+		// exactly the OTHER configured repos in this instance — computed here,
+		// where the full set is in hand — so a move can never target a repo the
+		// operator has not configured.
+		siblings := siblingRoutingTargets(sources, src.name)
 		wg.Add(1)
-		go func(src repoSource, loopHint, loopOpened *loopHints) {
+		go func(src repoSource, loopHint, loopOpened *loopHints, siblings []loop.RepoRoutingTarget) {
 			defer wg.Done()
-			if err := runLoopFromSource(ctx, src, opts.DataDir, workerHelperCmd(opts.WorkerBinary), factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened); err != nil {
+			if err := runLoopFromSource(ctx, src, opts.DataDir, workerHelperCmd(opts.WorkerBinary), factory, opts.Metrics, opts.RateLimits, opts.ForgeAuth, opts.Mirrors, loopHint, loopOpened, siblings); err != nil {
 				slog.ErrorContext(ctx, "loop tick failed", "component", "loop", "loop", src.name, "err", err)
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("loop %s: %w", src.name, err))
 				mu.Unlock()
 			}
-		}(src, loopHint, loopOpened)
+		}(src, loopHint, loopOpened, siblings)
 	}
 	wg.Wait()
 	return errors.Join(errs...)
@@ -497,8 +503,24 @@ func ensureGlobalHelperOnce(ctx context.Context, loopName, host string) {
 // runLoopFromSource delegates to runLoopForRepo now that every source comes
 // from the v2 config DB (src.repo is always populated). Kept as a thin shim
 // so tickOnce reads the same before/after the file loader was removed.
-func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
-	return runLoopForRepo(ctx, src.repo, dataDir, workerHelper, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened)
+func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints, routingTargets []loop.RepoRoutingTarget) error {
+	return runLoopForRepo(ctx, src.repo, dataDir, workerHelper, factory, reg, rateLimits, forgeAuth, mirrors, hints, opened, routingTargets)
+}
+
+// siblingRoutingTargets returns the repo-routing candidate destinations for
+// the loop named self: every OTHER configured repo in sources. This is the
+// single point that bounds the repo-routing lane to configured repos — a repo
+// the forge token can see but the operator has not configured never appears
+// here (issue #1047).
+func siblingRoutingTargets(sources []repoSource, self string) []loop.RepoRoutingTarget {
+	var out []loop.RepoRoutingTarget
+	for _, s := range sources {
+		if s.name == self || s.repo == nil || s.repo.Config == nil {
+			continue
+		}
+		out = append(out, loop.RepoRoutingTarget{Name: s.name, RepoURL: s.repo.Config.RepoURL})
+	}
+	return out
 }
 
 // runLoopForRepo is the tick body once a *config.Repo is already in hand.
@@ -506,7 +528,7 @@ func runLoopFromSource(ctx context.Context, src repoSource, dataDir, workerHelpe
 // config.yaml (issue #687), so the tick parses it in-memory instead of
 // re-reading from disk. See k8s/dispatcher.Start for the "acpx-config on
 // the shared volume" pattern the worker Pod reads back.
-func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints) error {
+func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelper string, factory dispatcherFactory, reg *metrics.Registry, rateLimits *ratelimits.Tracker, forgeAuth *forgetoken.Tracker, mirrors *mirrorRegistry, hints, opened *loopHints, routingTargets []loop.RepoRoutingTarget) error {
 	// Repair the global git credential helper for this loop's forge host so any
 	// git invocation that bypasses clone.CredArgs — an ambient fetch on the
 	// shared clone cache, or a command the agent runs itself inside the worker
@@ -602,6 +624,8 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		ForgeAuth:       forgeAuth,
 		WebhookOK:       webhookOK,
 		WebhookReason:   webhookReason,
+
+		RepoRoutingTargets: routingTargets,
 	}
 	// Repo-triggered jobs (issue #1209) need cluster-Job creation, so wire the
 	// hook only for the Kubernetes JobDispatcher; a non-k8s dispatcher leaves
@@ -627,6 +651,7 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 		r.PriorityIssues = hints.Issues
 		r.PriorityPRs = hints.PRs
 		r.RepoTriggerOnly = hints.RepoTriggerOnly
+		r.ChatFinalizeOnly = hints.ChatFinalizeOnly
 	}
 	if opened == nil {
 		return
@@ -639,5 +664,6 @@ func applyHints(r *loop.Runner, hints, opened *loopHints) {
 	// Cheap to avoid: an ack means there is issue work to do.
 	if len(opened.Issues) > 0 {
 		r.RepoTriggerOnly = false
+		r.ChatFinalizeOnly = false
 	}
 }

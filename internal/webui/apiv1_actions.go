@@ -37,6 +37,7 @@ type ForgeActor interface {
 	GetIssue(ctx context.Context, number int) (forges.Issue, error)
 	SetLabels(ctx context.Context, number int, labels []string) error
 	CreateComment(ctx context.Context, number int, body string) error
+	CreateIssue(ctx context.Context, title, body string, labels []string) (forges.Issue, error)
 	MergePR(ctx context.Context, number int, method string) error
 	CloseIssue(ctx context.Context, number int) error
 	ClosePR(ctx context.Context, number int) error
@@ -278,6 +279,47 @@ func (h *apiHandler) toggleAutomerge(w http.ResponseWriter, r *http.Request, loo
 	h.markIdentityUsed(fc.identity)
 	h.notifyActivity(loopName, int(number))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// planInputLabel is the loop/* label a freshly-created issue starts with so the
+// loop picks it up and runs the planning step — the same InputLabel the default
+// plan prompt selects on. Human-filed issues normally enter here too.
+const planInputLabel = "loop/plan"
+
+// CreateLoopIssue opens a new issue on the loop's forge repository as the
+// caller's forge user and labels it loop/plan so the loop runs the planning
+// step. This is the direct issue-creation path behind the Web UI's "New issue"
+// buttons — it never routes through the repo chat (issue #1061).
+func (h *apiHandler) CreateLoopIssue(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName) {
+	var body apiv1.CreateIssueRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	title := strings.TrimSpace(body.Title)
+	if title == "" {
+		writeJSONError(w, http.StatusBadRequest, "issue title is required")
+		return
+	}
+	issueBody := ""
+	if body.Body != nil {
+		issueBody = *body.Body
+	}
+	fc, ok := h.forgeClientFor(w, r, loopName)
+	if !ok {
+		return
+	}
+	issue, err := fc.client.CreateIssue(r.Context(), title, issueBody, []string{planInputLabel})
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "create issue on forge: "+err.Error())
+		return
+	}
+	h.markIdentityUsed(fc.identity)
+	h.notifyActivity(loopName, issue.Number)
+	writeJSON(w, http.StatusCreated, apiv1.CreatedIssueView{
+		Number: int32(issue.Number),
+		Url:    issue.HTMLURL,
+	})
 }
 
 // CommentOnIssue posts a comment as the caller's forge user and broadcasts a

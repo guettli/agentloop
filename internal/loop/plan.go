@@ -84,6 +84,21 @@ func extractManagedSection(body, marker string) string {
 	return strings.Trim(inner, "\n")
 }
 
+// hasManagedSection reports whether body carries a well-formed
+// "<!-- <marker> -->" / "<!-- /<marker> -->" managed block. A lone open tag
+// without its matching close (malformed, e.g. truncated by a hand edit) does
+// not count. Used to tell whether the loop stamped one of its managed blocks
+// on a PR body without caring about the block's contents.
+func hasManagedSection(body, marker string) bool {
+	openTag := "<!-- " + marker + " -->"
+	closeTag := "<!-- /" + marker + " -->"
+	start := strings.Index(body, openTag)
+	if start < 0 {
+		return false
+	}
+	return strings.Contains(body[start+len(openTag):], closeTag)
+}
+
 // publishPlanPR is the plan-prompt path for postResult: it upserts the plan
 // markdown into a managed block inside the issue body itself. Re-running the
 // plan prompt replaces the block in place, so the issue description always

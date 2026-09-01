@@ -363,6 +363,19 @@ func TestAPIv1ListLoopIssues(t *testing.T) {
 	if page.Issues[0].IssueURL != "https://example.com/x/y/issues/7" {
 		t.Errorf("IssueURL=%q", page.Issues[0].IssueURL)
 	}
+	// The latency instrumentation (issue #967) rides in a Server-Timing header
+	// so the browser attributes the loop page's slowness without daemon access.
+	// Assert it is present and parseable — the exact durations are timing- and
+	// machine-dependent, so we only pin the metric names.
+	st := w.Header().Get("Server-Timing")
+	if st == "" {
+		t.Fatal("Server-Timing header missing")
+	}
+	for _, want := range []string{"total", "issues_read", "filter", "enrich", "marshal"} {
+		if !strings.Contains(st, want+";dur=") {
+			t.Errorf("Server-Timing %q missing metric %q", st, want)
+		}
+	}
 }
 
 // TestToAPIIssueViewOpenQuestions asserts the stage-aware OpenQuestions flag

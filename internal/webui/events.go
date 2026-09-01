@@ -225,6 +225,18 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// select picks a ready case at random, so when ctx is
+			// cancelled while a tick is also pending this branch can win
+			// repeatedly and keep running full disk-scanning ticks instead
+			// of shutting down — the smaller the interval, the more likely a
+			// tick is always pending. Re-check ctx here so cancellation wins
+			// deterministically and Run exits after at most one in-flight
+			// tick.
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			p.tick()
 		}
 	}

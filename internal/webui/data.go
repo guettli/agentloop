@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
@@ -862,6 +863,11 @@ type Data struct {
 	// the ones in tests) keeps working untouched. See resultcache.go.
 	results resultCache
 
+	// transcripts memoizes parsed run Transcripts by output-file identity, so
+	// the per-run detail page does not re-parse the multi-MB output.json on
+	// every request. Zero value is a usable empty cache. See transcriptcache.go.
+	transcripts transcriptCache
+
 	// GlobalLockFile is the path to the global lock file, relative to nothing
 	// (callers pass the full path so this package does not need to repeat
 	// main's globalLockFile constant).
@@ -905,6 +911,13 @@ type Data struct {
 	// to fetch PR branches from the forge (issue #679). Empty means public
 	// or already-authenticated fetches.
 	HelperCmd string
+
+	// prFetchInFlight coalesces the background clone-cache refreshes that
+	// PRDiff kicks off when it serves a diff from already-present local refs
+	// (issue #1015). Keyed by clone-cache dir, it stops a burst of diff views
+	// for the same loop from spawning a pile of concurrent `git fetch`
+	// processes. Zero value is a usable empty set.
+	prFetchInFlight sync.Map
 }
 
 // ErrNoPRLookup is returned by [Data.PRDiff] when Data has no PRLookup
@@ -1164,7 +1177,7 @@ func (d *Data) FindRepo(name string) (*config.Repo, error) {
 // view loads only a window at a time via IssuesWindow — this method stays for
 // callers (mainly tests and Summaries) that need the full slice.
 func (d *Data) Issues(loopName string, now time.Time) ([]IssueView, error) {
-	out, _, err := d.issues(loopName, now)
+	out, _, _, err := d.issues(loopName, now)
 	return out, err
 }
 
@@ -1616,9 +1629,30 @@ func groupRunCosts(m map[string]*RunCostGroup) []RunCostGroup {
 // filter. The zero IssueFilter matches everything and preserves the legacy
 // behaviour.
 func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, filter IssueFilter) ([]IssueView, int, error) {
-	all, _, err := d.issues(loopName, now)
+	views, total, _, err := d.issuesWindowTimed(loopName, offset, limit, now, filter)
+	return views, total, err
+}
+
+// windowTimings captures IssuesWindow's per-phase wall-clock so the loop-page
+// handler can surface it (Server-Timing header + slog) and the operator can
+// see which phase — the per-issue reads, the in-memory filter — dominates
+// rather than guessing. See issue #967.
+type windowTimings struct {
+	Issues issuesTimings // the underlying issues() read (dir + readIssue×N + sort)
+	Filter time.Duration // applyFilter over the full set
+	Total  time.Duration // whole IssuesWindow call
+}
+
+// issuesWindowTimed is IssuesWindow with the per-phase timings exposed. The
+// public IssuesWindow wraps it (dropping the timings) so its many existing
+// callers keep the smaller signature; only ListLoopIssues needs the numbers.
+func (d *Data) issuesWindowTimed(loopName string, offset, limit int, now time.Time, filter IssueFilter) ([]IssueView, int, windowTimings, error) {
+	start := time.Now()
+	var t windowTimings
+	all, _, it, err := d.issues(loopName, now)
+	t.Issues = it
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
 	if offset < 0 {
 		offset = 0
@@ -1629,16 +1663,19 @@ func (d *Data) IssuesWindow(loopName string, offset, limit int, now time.Time, f
 	if limit > MaxIssuePageSize {
 		limit = MaxIssuePageSize
 	}
+	filterStart := time.Now()
 	matched := applyFilter(all, filter, d.ciGatesFor(loopName), d.agentLabelsForLoop(loopName), now)
+	t.Filter = time.Since(filterStart)
 	total := len(matched)
+	t.Total = time.Since(start)
 	if offset >= total {
-		return nil, total, nil
+		return nil, total, t, nil
 	}
 	end := offset + limit
 	if end > total {
 		end = total
 	}
-	return matched[offset:end], total, nil
+	return matched[offset:end], total, t, nil
 }
 
 // ciGatesFor returns the CIGateLabel-by-prompt map for one loop. Returns nil
@@ -1679,22 +1716,47 @@ func applyFilter(all []IssueView, filter IssueFilter, ciGates map[string]string,
 	return out
 }
 
+// issuesTimings captures the per-phase wall-clock of one issues() read so the
+// caller — and the /loops/:name page's Server-Timing header — can attribute
+// the loop page's latency to a phase instead of guessing which of the many
+// per-issue meta reads dominates. See issue #967 ("measure, don't guess").
+type issuesTimings struct {
+	ReadDir       time.Duration // os.ReadDir of the loop's issues directory
+	ReadIssues    time.Duration // sum of every readIssue call
+	ReadIssuesMax time.Duration // slowest single readIssue
+	Sort          time.Duration // final loop-view sort
+	Total         time.Duration // whole issues() call
+	Entries       int           // directory entries scanned
+	Loaded        int           // issues actually materialised
+	SlowestIssue  int           // issue number behind ReadIssuesMax
+}
+
 // issues is the shared read path. It materialises every IssueView for the
 // loop and applies the loop-view sort. The two callers differ only in whether
 // they take the full slice or a window of it.
-func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) {
+//
+// Every call emits a single "webui: issues() built" debug line with the
+// per-phase timings (issue #967). It is logged here — the one place every
+// loop-issue read funnels through — rather than per readIssue so the routine
+// SSE-tick cadence does not flood stdout, mirroring Summaries/RecentIssues.
+func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, issuesTimings, error) {
+	start := time.Now()
+	var t issuesTimings
 	l, err := d.FindRepo(loopName)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
 	issuesDir := filepath.Join(d.DataDir, loopName, "issues")
+	readDirStart := time.Now()
 	entries, err := os.ReadDir(issuesDir)
+	t.ReadDir = time.Since(readDirStart)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
+		return nil, 0, t, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, t, err
 	}
+	t.Entries = len(entries)
 	out := make([]IssueView, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -1704,12 +1766,21 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		if !ok {
 			continue
 		}
+		riStart := time.Now()
 		v, err := d.readIssue(loopName, n, l, now)
+		elapsed := time.Since(riStart)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, t, err
+		}
+		t.ReadIssues += elapsed
+		if elapsed > t.ReadIssuesMax {
+			t.ReadIssuesMax = elapsed
+			t.SlowestIssue = n
 		}
 		out = append(out, v)
 	}
+	t.Loaded = len(out)
+	sortStart := time.Now()
 	sort.SliceStable(out, func(i, j int) bool {
 		// Primary: LatestRunStart desc, with no-run issues sinking to the
 		// bottom. Tiebreaker: issue number desc, so the newest issue still
@@ -1723,7 +1794,20 @@ func (d *Data) issues(loopName string, now time.Time) ([]IssueView, int, error) 
 		}
 		return a.Number > b.Number
 	})
-	return out, len(out), nil
+	t.Sort = time.Since(sortStart)
+	t.Total = time.Since(start)
+	slog.Debug("webui: issues() built",
+		"component", "webui",
+		"loop", loopName,
+		"entries_scanned", t.Entries,
+		"issues_loaded", t.Loaded,
+		"read_dir_ms", t.ReadDir.Milliseconds(),
+		"read_issues_ms", t.ReadIssues.Milliseconds(),
+		"read_issues_max_ms", t.ReadIssuesMax.Milliseconds(),
+		"slowest_issue", t.SlowestIssue,
+		"sort_ms", t.Sort.Milliseconds(),
+		"duration_ms", t.Total.Milliseconds())
+	return out, len(out), t, nil
 }
 
 // RecentIssueRow is one entry of the cross-loop "last issues" strip surfaced
@@ -1792,7 +1876,7 @@ func (d *Data) RecentIssues(now time.Time, limit int) ([]RecentIssueRow, error) 
 	// count varies wildly so this is just a hint, not a bound.
 	out := make([]RecentIssueRow, 0, len(loops)*4)
 	for _, lv := range loops {
-		issues, _, err := d.issues(lv.Name, now)
+		issues, _, _, err := d.issues(lv.Name, now)
 		if err != nil {
 			continue
 		}
@@ -1868,7 +1952,11 @@ type WaitingForYouView struct {
 	// routine review work.
 	NeedSupervisor []WaitingRow
 	// PRsReady holds issues whose agent finished (WaitStateHuman) and left an
-	// open code PR for a human to merge. Oldest-activity first.
+	// open code PR for a human to merge. Oldest-activity first. Rows whose code
+	// PR is not CI-green — a recorded "failure" or "pending" verdict — are
+	// excluded: the human cannot merge them yet, so they are waiting on CI, not
+	// on a human (issue #1064). NeedSupervisor issues are never in this bucket,
+	// so the "except NeedSupervisor" carve-out is satisfied automatically.
 	PRsReady []WaitingRow
 	// WaitingHuman holds the remaining WaitStateHuman issues (plan-questions,
 	// plan-done, code-done without an open code PR, …). Newest-activity first,
@@ -1894,6 +1982,9 @@ type WaitingForYouView struct {
 // the closest stable "has waited longest" signal); WaitingHuman orders newest
 // first instead (issue #1124), matching the repo-wide "Newest at top"
 // convention. In both directions rows with no recorded run sink to the bottom.
+// A merge-ready PRsReady row whose code PR is not CI-green is excluded — it is
+// waiting on CI, not on a human (issue #1064); NeedSupervisor issues are never
+// in that bucket, so the escalation carve-out holds automatically.
 // A loop whose issues cannot be read is skipped silently so one broken loop
 // does not blank the whole view.
 func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
@@ -1911,7 +2002,7 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	}
 	view := WaitingForYouView{Counts: make(map[string]int, len(loops))}
 	for _, lv := range loops {
-		issues, _, err := d.issues(lv.Name, now)
+		issues, _, _, err := d.issues(lv.Name, now)
 		if err != nil {
 			continue
 		}
@@ -1939,6 +2030,9 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 			case wait == WaitStateSupervisor:
 				view.NeedSupervisor = append(view.NeedSupervisor, row)
 			case wait == WaitStateHuman && iv.CodePRNumber > 0 && iv.CodePRState == "open":
+				if !codePRCIGreen(iv) {
+					continue // waiting on CI, not on a human (issue #1064)
+				}
 				view.PRsReady = append(view.PRsReady, row)
 			case wait == WaitStateHuman:
 				view.WaitingHuman = append(view.WaitingHuman, row)
@@ -1953,6 +2047,21 @@ func (d *Data) WaitingForYou(now time.Time) (WaitingForYouView, error) {
 	sortWaitingOldestFirst(view.PRsReady)
 	sortWaitingNewestFirst(view.WaitingHuman)
 	return view, nil
+}
+
+// codePRCIGreen reports whether an issue's open code PR is safe to surface in
+// the "Waiting for you" PRsReady section (issue #1064). A recorded "failure" or
+// "pending" verdict means the human cannot merge yet — the issue is waiting on
+// CI, not on a human — so it is excluded. "success" and an empty (unrecorded)
+// status are treated as green: prompts without a CI gate never record a verdict,
+// so an empty status must not hide an otherwise merge-ready PR.
+func codePRCIGreen(iv IssueView) bool {
+	switch iv.CodePRCIStatus {
+	case "failure", "pending":
+		return false
+	default:
+		return true
+	}
 }
 
 // sortWaitingOldestFirst orders a "Waiting for you" section oldest agent
@@ -2130,15 +2239,27 @@ type PRDiffView struct {
 	Files        []PRDiffFile
 }
 
+// PRDiffFetchTimeout bounds the `git fetch` that [Data.PRDiff] runs against
+// the forge (issue #1015). It caps both the inline fetch taken when a PR's
+// refs are not yet in the clone-cache and the background refresh kicked off
+// when they are, so a slow, rate-limited or hung forge cannot stall the HTTP
+// handler serving the diff.
+const PRDiffFetchTimeout = 5 * time.Second
+
 // PRDiff computes the three-dot diff between a PR's base and head branches
 // using the shared clone-cache. The PR is located from per-issue meta
 // (code-pr-number, falling back to plan-pr-number) and its branch names are
 // resolved via [Data.PRLookup]. Returns [fs.ErrNotExist] when the issue has
 // no recorded PR, [ErrNoPRLookup] when PRLookup is unwired.
 //
-// The fetch step contacts the forge exactly once per call, so the diff view
-// stays useful even offline — a subsequent load of the same PR reuses the
-// cached refs when the forge is unreachable.
+// The diff is served local-first: when both refs are already present in the
+// clone-cache (the common case — the daemon's mirror keeps them fresh) the
+// diff is built straight from local objects with no inline network call, and
+// a bounded background fetch refreshes the cache for the next load. Only when
+// a required ref is missing locally does PRDiff fetch inline, and that fetch
+// is capped at [PRDiffFetchTimeout] so a slow forge cannot stall the response
+// — on timeout it falls through to whatever refs exist locally. The view thus
+// stays useful even offline.
 func (d *Data) PRDiff(loopName string, number int) (PRDiffView, error) {
 	if _, err := d.FindRepo(loopName); err != nil {
 		return PRDiffView{}, err
@@ -2176,21 +2297,44 @@ func (d *Data) PRDiff(loopName string, number int) (PRDiffView, error) {
 // clone-cache. Split out so tests can drive it with a hand-crafted PRInfo
 // without going through the per-issue meta lookup.
 func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
+	// Local resolve/diff steps touch only the object DB and are fast, so they
+	// run on a background context that a slow network fetch can never truncate.
 	ctx := context.Background()
 	cacheDir := filepath.Join(d.DataDir, loopName, "clone-cache")
 	if _, err := os.Stat(cacheDir); err != nil {
 		return PRDiffView{}, fmt.Errorf("webui: PRDiff: clone cache %s: %w", cacheDir, err)
 	}
-	// Best-effort fetch — the operator sees stale results if this fails but
-	// the page still renders.
-	_ = clone.FetchRefs(ctx, cacheDir, d.HelperCmd, info.BaseBranch, info.HeadBranch)
 
-	baseSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
-	if err != nil {
-		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve base %s: %w", info.BaseBranch, err)
+	// Local-first: resolve both refs from the clone-cache without touching the
+	// network. When both are already present the diff is served straight from
+	// local objects and the cache is refreshed in the background so the next
+	// load is fresh (issue #1015) — the HTTP handler never blocks on git fetch.
+	baseSHA, baseErr := clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
+	headSHA, headErr := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
+	if baseErr == nil && headErr == nil {
+		d.backgroundFetchRefs(cacheDir, info.BaseBranch, info.HeadBranch)
+	} else {
+		// A required ref is missing locally (first-ever view of this PR, or a
+		// branch pushed since the mirror last synced). Fetch inline, but bound
+		// the network call so a slow or rate-limited forge cannot stall the
+		// response indefinitely; on timeout we fall through to whatever refs
+		// already exist locally. Best-effort — the operator sees stale (or no)
+		// results if this fails but the page still renders.
+		fetchCtx, cancel := context.WithTimeout(ctx, PRDiffFetchTimeout)
+		_ = clone.FetchRefs(fetchCtx, cacheDir, d.HelperCmd, info.BaseBranch, info.HeadBranch)
+		cancel()
+		if baseErr != nil {
+			baseSHA, baseErr = clone.ResolveRef(ctx, cacheDir, "origin/"+info.BaseBranch)
+		}
+		if headErr != nil {
+			headSHA, headErr = clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
+		}
 	}
-	headSHA, err := clone.ResolveRef(ctx, cacheDir, "origin/"+info.HeadBranch)
-	if err != nil {
+
+	if baseErr != nil {
+		return PRDiffView{}, fmt.Errorf("webui: PRDiff: resolve base %s: %w", info.BaseBranch, baseErr)
+	}
+	if headErr != nil {
 		// The head branch is gone (typical after merge + auto-delete on
 		// GitHub). Fall back to the mirror's last-known HeadSHA: the commit
 		// object is usually still present in the local pack even after the
@@ -2198,6 +2342,7 @@ func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
 		if info.HeadSHA == "" {
 			return PRDiffView{}, ErrPRRefsGone
 		}
+		var err error
 		headSHA, err = clone.ResolveRef(ctx, cacheDir, info.HeadSHA)
 		if err != nil {
 			return PRDiffView{}, ErrPRRefsGone
@@ -2266,6 +2411,28 @@ func (d *Data) computePRDiff(loopName string, info PRInfo) (PRDiffView, error) {
 		view.Files = append(view.Files, f)
 	}
 	return view, nil
+}
+
+// backgroundFetchRefs refreshes a PR's refs in the clone-cache off the request
+// path (issue #1015). It returns immediately: the fetch runs in a detached
+// goroutine on its own [PRDiffFetchTimeout]-bounded context, so a slow forge
+// only makes the *next* diff view stale, never the current response. Fetches
+// are coalesced per clone-cache dir via prFetchInFlight so overlapping diff
+// views do not pile up concurrent `git fetch` processes. Failures are logged
+// at debug and otherwise ignored — the diff already rendered from local refs.
+func (d *Data) backgroundFetchRefs(cacheDir string, refs ...string) {
+	if _, inFlight := d.prFetchInFlight.LoadOrStore(cacheDir, struct{}{}); inFlight {
+		return // a refresh for this cache is already running
+	}
+	go func() {
+		defer d.prFetchInFlight.Delete(cacheDir)
+		ctx, cancel := context.WithTimeout(context.Background(), PRDiffFetchTimeout)
+		defer cancel()
+		if err := clone.FetchRefs(ctx, cacheDir, d.HelperCmd, refs...); err != nil {
+			slog.Debug("webui: PRDiff background ref refresh failed",
+				"cacheDir", cacheDir, "err", err)
+		}
+	}()
 }
 
 // IssueRuns returns the slice of runs starting at offset (newest-first),
@@ -2623,7 +2790,7 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 		rd.RequestedModel = requestedModelFromArgs(cfg.PromptArgs)
 		rd.Account = cfg.Account
 	}
-	tr, err := agent.ReadTranscript(runDir)
+	tr, err := d.readTranscript(runDir)
 	if err != nil {
 		return nil, err
 	}

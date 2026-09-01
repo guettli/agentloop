@@ -277,15 +277,15 @@ func TestWriteWorkerDiagnosticsPersistsLogAndEvents(t *testing.T) {
 }
 
 // TestWriteWorkerDiagnosticsWritesUnavailableNote verifies that when the
-// dispatcher could not fetch a container log but explained why (a virtual-node
-// worker), the helper records the note in worker-pod.log rather than leaving no
-// file, and still writes the Events sidecar (issue #1120).
+// dispatcher could not fetch a container log but explained why (a genuine
+// log-endpoint failure), the helper records the note in worker-pod.log rather
+// than leaving no file, and still writes the Events sidecar.
 func TestWriteWorkerDiagnosticsWritesUnavailableNote(t *testing.T) {
 	dir := t.TempDir()
 	d := stubDispatcher{diag: agent.WorkerDiagnostics{
 		PodName:           "worker-1",
 		ContainerName:     "worker",
-		PodLogUnavailable: "worker ran on a Liqo virtual node; the container log is unavailable there.",
+		PodLogUnavailable: "worker container log could not be fetched: 502 Bad Gateway",
 		Events:            []string{"2026-01-02T03:04:05Z  Warning  BackOff  Back-off restarting"},
 	}}
 
@@ -295,11 +295,11 @@ func TestWriteWorkerDiagnosticsWritesUnavailableNote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read worker-pod.log: %v", err)
 	}
-	if !strings.Contains(string(logBody), "virtual node") {
+	if !strings.Contains(string(logBody), "could not be fetched") {
 		t.Errorf("worker-pod.log should record the unavailable note: %s", logBody)
 	}
 	if _, err := os.Stat(filepath.Join(dir, WorkerPodEventsFile)); err != nil {
-		t.Errorf("worker-pod-events.txt should still be written for a virtual-node worker: %v", err)
+		t.Errorf("worker-pod-events.txt should still be written: %v", err)
 	}
 }
 

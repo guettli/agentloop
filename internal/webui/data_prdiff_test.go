@@ -99,6 +99,81 @@ func TestPRDiffThreeDot(t *testing.T) {
 	}
 }
 
+// TestPRDiffServesLocalRefsWithoutFetch proves the local-first path (issue
+// #1015): once both refs are present in the clone-cache the diff renders even
+// when the forge is unreachable, because computePRDiff resolves and diffs from
+// local objects and only refreshes in the background. The remote is pointed at
+// a non-existent path, so any *inline* fetch would fail — yet the diff still
+// succeeds.
+func TestPRDiffServesLocalRefsWithoutFetch(t *testing.T) {
+	loopName := "demo"
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(loopDir, loopName, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "config.yaml"),
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\ndefaultPrompts: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loopDir, loopName, "prompts", "code.md"),
+		[]byte("---\ninputLabel: loop/code\ninProcessLabel: loop/code-in-process\noutputLabel: loop/code-done\n---\ncode body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origin := filepath.Join(t.TempDir(), "origin")
+	mustGit(t, "", "init", "-b", "main", origin)
+	writeFileTest(t, origin, "README.md", "hello\n")
+	mustGit(t, origin, "add", ".")
+	mustGit(t, origin, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "init")
+	mustGit(t, origin, "checkout", "-b", "feature")
+	writeFileTest(t, origin, "README.md", "hello\nworld\n")
+	writeFileTest(t, origin, "new.txt", "brand new\n")
+	mustGit(t, origin, "add", ".")
+	mustGit(t, origin, "-c", "user.email=t@e.com", "-c", "user.name=t", "commit", "-m", "feat")
+	mustGit(t, origin, "checkout", "main")
+
+	// Clone (brings origin/main + origin/feature into the cache), then repoint
+	// the remote at a path that does not exist so *any* fetch — inline or
+	// background — is guaranteed to fail. Local refs remain intact.
+	cache := filepath.Join(dataDir, loopName, "clone-cache")
+	mustGit(t, "", "clone", "--", origin, cache)
+	mustGit(t, cache, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "gone"))
+
+	metaDir := filepath.Join(dataDir, loopName, "issues", "42"+MetaSuffix)
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.New(metaDir).Set("code-pr-number", strconv.Itoa(7)); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.PRLookup = func(loop string, n int) (PRInfo, bool) {
+		if loop != loopName || n != 7 {
+			return PRInfo{}, false
+		}
+		return PRInfo{
+			Number:     7,
+			BaseBranch: "main",
+			HeadBranch: "feature",
+			HTMLURL:    "https://example.com/pr/7",
+		}, true
+	}
+
+	view, err := d.PRDiff(loopName, 42)
+	if err != nil {
+		t.Fatalf("PRDiff: %v", err)
+	}
+	if view.BaseSHA == "" || view.HeadSHA == "" || view.MergeBaseSHA == "" {
+		t.Errorf("expected non-empty SHAs from local refs, got %+v", view)
+	}
+	if len(view.Files) != 2 {
+		t.Fatalf("want 2 files from local refs, got %d: %+v", len(view.Files), view.Files)
+	}
+}
+
 // TestPRDiffHeadBranchDeleted_FallsBackToHeadSHA simulates the common
 // after-merge state (GitHub auto-deletes the branch) — origin no longer
 // exposes refs/heads/<head>, so origin/<head> does not resolve — and asserts

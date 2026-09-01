@@ -22,6 +22,12 @@ type tickStats struct {
 	// line says so rather than leaving the two indistinguishable.
 	repoTriggerOnly bool
 
+	// chatFinalizeOnly marks a tick that ran only the repo-chat sweep to append
+	// a finished run's reply (a worker-completion wake, issue #1295). Like
+	// repoTriggerOnly, every other counter is 0 because the lanes were skipped,
+	// not because they were empty.
+	chatFinalizeOnly bool
+
 	// started counts agents successfully launched this tick (acpx.Start
 	// returned without error). watchStartup-detected early crashes therefore
 	// appear as both started and finished_fail.
@@ -48,6 +54,12 @@ type tickStats struct {
 	// autoCleaned counts multi-loop-label issues whose only ambiguity was a
 	// stale OutputLabel and that resolveMultiLoop fixed in place.
 	autoCleaned int
+
+	// queuedTransition counts multi-loop-label issues whose second label was
+	// the next stage's InputLabel added while an upstream prompt was still
+	// in-process (issue #775): resolveMultiLoop queued the handoff instead of
+	// quarantining.
+	queuedTransition int
 
 	// ciHeld counts successful agent runs moved to a prompt's CIGateLabel
 	// instead of straight to OutputLabel this tick.
@@ -85,6 +97,12 @@ type tickStats struct {
 	// supervisorNotified counts NeedSupervisor issues for which a notification
 	// was sent this tick (deduped against supervisorNotifiedKey).
 	supervisorNotified int
+
+	// needSupervisor is the number of issues observed carrying SupervisorLabel
+	// this tick. Unlike supervisorNotified it is a level, not a delta: it feeds
+	// the agentloop_issues_need_supervisor gauge so Alertmanager can page while
+	// any escalation is outstanding (see docs/alerting).
+	needSupervisor int
 
 	// supervisorRepliesPosted counts NeedSupervisor issues for which the
 	// one-time explanatory reply was posted this tick because an allowlisted
@@ -216,6 +234,26 @@ type tickStats struct {
 	// genuine agent failure in the per-tick summary (issue #298).
 	timedOut int
 
+	// oomRetried counts agent runs whose worker container was OOM-killed
+	// (exit 137, reason OOMKilled) and that the loop runner re-queued for one
+	// bounded re-dispatch with backoff instead of looping on the agent-restart
+	// budget (issue #1175).
+	oomRetried int
+
+	// oomEscalated counts agent runs whose OOM-retry budget was exhausted and
+	// that the loop runner therefore escalated to NeedSupervisor with a
+	// "raise the worker memory limit or reduce the task" note. Distinct from
+	// finishedFail so an operator can tell a memory-sizing problem from an
+	// agent-side failure in the per-tick summary (issue #1175).
+	oomEscalated int
+
+	// costCapped counts issues escalated to NeedSupervisor this tick because
+	// their cumulative estimated spend reached the per-issue cost cap
+	// (config.MaxIssueCostUSD). Distinct from finishedFail so an operator can
+	// tell a budget-exhaustion park from an agent-side failure in the per-tick
+	// summary (issue #976).
+	costCapped int
+
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
 	// the tracker (see reconcileCodePRs).
@@ -250,6 +288,9 @@ func (s *tickStats) log(loopName string) {
 	if s.repoTriggerOnly {
 		attrs = append(attrs, "repo_trigger_only", true)
 	}
+	if s.chatFinalizeOnly {
+		attrs = append(attrs, "chat_finalize_only", true)
+	}
 
 	keys := make([]string, 0, len(s.inputs))
 	for k := range s.inputs {
@@ -268,6 +309,7 @@ func (s *tickStats) log(loopName string) {
 		"hung", s.hung,
 		"quarantined", s.quarantined,
 		"auto_cleaned", s.autoCleaned,
+		"queued_transition", s.queuedTransition,
 		"ci_held", s.ciHeld,
 		"ci_passed", s.ciPassed,
 		"ci_failed", s.ciFailed,
@@ -277,6 +319,7 @@ func (s *tickStats) log(loopName string) {
 		"no_code_pr_timed_out", s.noCodePRTimedOut,
 		"no_code_pr_requeued", s.noCodePRRequeued,
 		"supervisor_notified", s.supervisorNotified,
+		"need_supervisor", s.needSupervisor,
 		"supervisor_replies", s.supervisorRepliesPosted,
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
@@ -297,6 +340,9 @@ func (s *tickStats) log(loopName string) {
 		"infra_escalated", s.infraEscalated,
 		"capacity_waited", s.capacityWaited,
 		"timed_out", s.timedOut,
+		"oom_retried", s.oomRetried,
+		"oom_escalated", s.oomEscalated,
+		"cost_capped", s.costCapped,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)
@@ -320,6 +366,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		Hung:                      s.hung,
 		Quarantined:               s.quarantined,
 		AutoCleaned:               s.autoCleaned,
+		QueuedTransition:          s.queuedTransition,
 		CIHeld:                    s.ciHeld,
 		CIPassed:                  s.ciPassed,
 		CIFailed:                  s.ciFailed,
@@ -328,6 +375,7 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		CodePRClosed:              s.codePRClosed,
 		NoCodePRTimedOut:          s.noCodePRTimedOut,
 		SupervisorNotified:        s.supervisorNotified,
+		IssuesNeedSupervisor:      s.needSupervisor,
 		IssueUpdated:              s.issueUpdated,
 		PRFeedbackRelaunched:      s.prFeedbackRelaunched,
 		CIWorkflowIssuesCreated:   s.ciWorkflowIssuesCreated,
@@ -347,6 +395,8 @@ func (s *tickStats) snapshot() metrics.Snapshot {
 		InfraEscalated:            s.infraEscalated,
 		CapacityWaited:            s.capacityWaited,
 		TimedOut:                  s.timedOut,
+		OOMRetried:                s.oomRetried,
+		OOMEscalated:              s.oomEscalated,
 		CodePRsReaped:             s.codePRsReaped,
 		StackRetargeted:           s.stackRetargeted,
 		ForgeRateLimited:          s.forgeRateLimited,

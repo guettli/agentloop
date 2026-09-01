@@ -164,6 +164,13 @@ type Runner struct {
 	// canned trees so the tick stays hermetic.
 	RepoTriggerScan func(ctx context.Context, dir, headBranch string) ([]repotrigger.Blob, string, error)
 
+	// DevcontainerInGit reports whether the repo's git head carries
+	// .devcontainer/devcontainer.json, for the devcontainer-activation warning
+	// (issue #1078). nil means the real clone-cache-backed implementation
+	// (devcontainerInGit); tests inject a canned answer so the tick stays
+	// hermetic.
+	DevcontainerInGit func(ctx context.Context) (bool, error)
+
 	// DispatchRepoJob creates a policy-clamped, TTL-less Job for a
 	// repo-triggered job config. attempt distinguishes retry re-dispatches
 	// (issue #1212). The scheduler wires it to the k8s JobDispatcher; nil
@@ -221,6 +228,18 @@ type Runner struct {
 	// still runs the whole tick. Periodic safety-net ticks leave it false.
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	RepoTriggerOnly bool
+
+	// ChatFinalizeOnly narrows this tick to the repo-chat sweep (scanRepoChats)
+	// and skips everything else — the forge preflight, the label sweep, the
+	// prompts, the polls, the body sweeps. Set by a worker-completion wake
+	// (issue #1295): when a chat run's worker finishes, appending its reply to
+	// the thread is a tiny local write that needs none of the rest of the
+	// reconcile, so paying for a full pass just to surface one reply is pure
+	// cost. The daemon clears it if any other wake for the same loop lands
+	// before the tick drains, so a finalize event arriving alongside a webhook
+	// still runs the whole tick. Periodic safety-net ticks leave it false.
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	ChatFinalizeOnly bool
 
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
@@ -285,6 +304,25 @@ type Runner struct {
 	// (issue #973). The daemon shares one tracker across every loop; tests
 	// usually leave it unset.
 	ForgeAuth ForgeAuthReporter
+
+	// RepoRoutingTargets is the set of OTHER repositories configured in this
+	// AgentLoop instance, threaded in by the scheduler (issue #1047). The
+	// repo-routing lane offers to move an issue that was filed in the wrong
+	// repo to the matching one; candidate destinations come SOLELY from this
+	// list, which is what enforces "only configured repos, never an arbitrary
+	// repo the forge token can see". nil/empty disables the lane, as does
+	// Config.RepoRoutingEnabled being false. A fresh Runner is built per tick,
+	// so this is repopulated each round.
+	RepoRoutingTargets []RepoRoutingTarget
+}
+
+// RepoRoutingTarget identifies one candidate destination repository for the
+// repo-routing lane: its loop Name (shown to the human in the confirmation
+// prompt) and RepoURL (parsed to host/owner/repo when a move is executed). It
+// is one of the OTHER repos configured in this AgentLoop instance.
+type RepoRoutingTarget struct {
+	Name    string
+	RepoURL string
 }
 
 // ForgeAuthReporter is the subset of *forgetoken.Tracker the loop runner uses
@@ -473,6 +511,22 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		end := r.now()
 		r.Metrics.RecordTick(r.Repo.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
+	// Worker-completion wake (issue #1295): append a finished chat run's reply
+	// and nothing else. Placed before the forge preflight because the repo-chat
+	// lane has no forge issue and finalize touches only local files (read the
+	// run's output, append one line to the private thread) — it needs neither
+	// write access nor labels, so a full pass would be pure cost for a one-line
+	// append. Idempotent, so a redundant finalize wake (or the safety-net tick)
+	// is a harmless no-op. The dispatch half of scanRepoChats still runs here,
+	// but it only acts on a chat with a pending human message and is a no-op
+	// otherwise, so a pure finalize wake does just the append.
+	if r.ChatFinalizeOnly {
+		r.stats.chatFinalizeOnly = true
+		if err := r.scanRepoChats(ctx); err != nil {
+			return fmt.Errorf("scan repo chats: %w", err)
+		}
+		return nil
+	}
 	// Preflight: a loop whose forge identity lacks push access to its repo
 	// cannot make progress, and every write deeper down comes back as a
 	// misleading 404 "not found" from GitHub (issue #468). Detect the missing
@@ -611,6 +665,13 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.notifySupervisor(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("notify supervisor: %w", err))
 	}
+	// Warn the operator, once, when the repo ships .devcontainer/devcontainer.json
+	// in git but the devcontainer worker-mode toggle is still off, so a waiting
+	// opt-in is surfaced rather than the devcontainer being silently ignored
+	// (issue #1078).
+	if err := r.reconcileDevcontainerActivation(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile devcontainer activation: %w", err))
+	}
 	// File issues for any workflow whose most recent run failed. Runs after
 	// prompt processing (and supervisor notification) so a newly opened
 	// CI-failure issue's loop/code label does not race with start() in the
@@ -663,6 +724,21 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	// and is disabled when Config.BotUsername is empty (issue #597).
 	if err := r.scanMentions(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("scan mentions: %w", err))
+	}
+	// Repo-chat lane: a repo-scoped chat (issue #1023) has no forge issue and
+	// no label lane, so it rides neither the prompts nor the answer lane.
+	// scanRepoChats finalizes any completed run (appending the reply to the
+	// private thread) and dispatches a fresh read-only run for a chat with a
+	// pending human message (issue #1040). Disabled when Chat.Enabled is false.
+	if err := r.scanRepoChats(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo chats: %w", err))
+	}
+	// Repo-routing lane: when an issue reads as belonging in a different repo
+	// configured in this AgentLoop instance, offer to move it there after the
+	// author confirms. A no-op unless Config.RepoRoutingEnabled is set and
+	// there is at least one same-host sibling repo to move to (issue #1047).
+	if err := r.scanRepoRouting(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("scan repo-routing: %w", err))
 	}
 	// Supervisor-feedback lane: an escalated (NeedSupervisor) issue is excluded
 	// from every prompt lane and the @-mention lane skips it too, so a plain
@@ -753,6 +829,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 	// agentloop would open; otherwise the label and the check are pointless.
 	if ciInputLabelFor(repo) != "" {
 		if err := tr.EnsureLabel(ctx, config.CIFailureLabel, ciFailureLabelDescription()); err != nil {
+			return err
+		}
+	}
+	// Parked-awaiting-confirmation marker for the repo-routing lane. Registered
+	// only when the lane is opted in so a loop that never routes does not grow
+	// a stray label (issue #1047).
+	if repo.Config != nil && repo.Config.RepoRoutingEnabled {
+		if err := tr.EnsureLabel(ctx, RepoMoveProposedLabel, repoMoveProposedLabelDesc); err != nil {
 			return err
 		}
 	}
@@ -970,6 +1054,15 @@ func (r *Runner) resolveMultiLoopOne(ctx context.Context, issue forges.Issue, ou
 		}
 		keep = append(keep, l)
 	}
+	if up, queued, ok := r.matchQueueShape(keep); ok {
+		// "Answer & advance" (issue #775): the surviving pair is one prompt's
+		// InProcessLabel plus another prompt's InputLabel — the user added the
+		// next stage's label while the current run was still going. Treat it as
+		// a queued handoff instead of a conflict: let the run finish, then move
+		// straight to the queued label (see finishOne / applyQueuedTransition).
+		r.stats.queuedTransition++
+		return r.queueNextTransition(ctx, issue, up, queued)
+	}
 	if len(keep) > 1 {
 		r.stats.quarantined++
 		return r.quarantineOne(ctx, issue)
@@ -1086,6 +1179,120 @@ func (r *Runner) quarantineOne(ctx context.Context, issue forges.Issue) error {
 	return r.fail(ctx, issue, note)
 }
 
+// matchQueueShape recognises the "answer & advance" label pair (issue #775):
+// one surviving loop/* label is the InProcessLabel of a running prompt and the
+// other is the InputLabel of a DIFFERENT prompt — the user's signal to hand off
+// to the next stage once the current run finishes. Returns the running
+// (upstream) prompt and the queued InputLabel. Any other pair — two InputLabels
+// (the user has not started anything), two in-process labels, a re-queued own
+// InputLabel, or an OutputLabel/QuestionsLabel alongside the in-process label —
+// is not a queue and the caller quarantines as before.
+func (r *Runner) matchQueueShape(keep []string) (*config.Prompt, string, bool) {
+	if len(keep) != 2 {
+		return nil, "", false
+	}
+	for i := range 2 {
+		up := r.promptByInProcessLabel(keep[i])
+		if up == nil {
+			continue
+		}
+		other := keep[1-i]
+		next := r.promptByInputLabel(other)
+		if next == nil || next.Name == up.Name {
+			continue
+		}
+		return up, other, true
+	}
+	return nil, "", false
+}
+
+// promptByInProcessLabel returns the prompt whose InProcessLabel is label, or
+// nil when none matches.
+func (r *Runner) promptByInProcessLabel(label string) *config.Prompt {
+	for _, p := range r.Repo.Prompts {
+		if p.InProcessLabel == label {
+			return p
+		}
+	}
+	return nil
+}
+
+// promptByInputLabel returns the prompt whose InputLabel is label, or nil when
+// none matches.
+func (r *Runner) promptByInputLabel(label string) *config.Prompt {
+	for _, p := range r.Repo.Prompts {
+		if p.InputLabel == label {
+			return p
+		}
+	}
+	return nil
+}
+
+// queueNextTransition parks an "answer & advance" handoff (issue #775): it
+// persists the queued InputLabel in per-issue meta, rewrites the issue's labels
+// to drop the queued label (leaving only the upstream InProcessLabel so the run
+// is the unambiguous active state), and posts a short note explaining the
+// deferred transition. finishOne applies the queued label when the upstream run
+// finishes cleanly.
+func (r *Runner) queueNextTransition(ctx context.Context, issue forges.Issue, upstream *config.Prompt, queued string) error {
+	if err := r.store(issue.Number).Set(queuedNextLabelKey, queued); err != nil {
+		return err
+	}
+	var next []string
+	for _, l := range labelNames(issue) {
+		if l == queued {
+			continue
+		}
+		next = append(next, l)
+	}
+	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: queued transition to %s — the current %q run will finish first, then the issue "+
+			"moves straight to %s (no need to remove %s by hand).",
+		queued, upstream.Name, queued, upstream.OutputLabel)
+	return r.Tracker.CreateComment(ctx, issue.Number, note)
+}
+
+// applyQueuedTransition consumes a queued "answer & advance" label (issue #775)
+// for issue n. When queuedNextLabelKey names the InputLabel of a
+// currently-configured prompt, it posts a note recording the honoured handoff
+// and returns that label so finishOne transitions there instead of the upstream
+// OutputLabel. Returns "" when no valid queue is pending — the key is unset,
+// unreadable, or names a prompt that no longer exists (the config changed
+// between queuing and finish). The key is always cleared when set, so a stale or
+// invalid queue never fires on a later run.
+func (r *Runner) applyQueuedTransition(ctx context.Context, upstream *config.Prompt, issue forges.Issue) string {
+	n := issue.Number
+	st := r.store(n)
+	label, ok, err := st.Get(queuedNextLabelKey)
+	if err != nil {
+		slog.ErrorContext(ctx, "read queued transition failed", "component", "loop", "issue", n, "err", err)
+		return ""
+	}
+	if !ok {
+		return ""
+	}
+	label = strings.TrimSpace(label)
+	// Clear regardless of validity so a stale/invalid queue never fires again.
+	if err := st.Delete(queuedNextLabelKey); err != nil {
+		slog.ErrorContext(ctx, "clear queued transition failed", "component", "loop", "issue", n, "err", err)
+	}
+	if label == "" || r.promptByInputLabel(label) == nil {
+		return ""
+	}
+	note := fmt.Sprintf(
+		"agentloop: applying the queued transition to %s now that the %q run has finished.",
+		label, upstream.Name)
+	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		// The label move below is what matters; a dropped note is not worth
+		// aborting the finished run for.
+		slog.ErrorContext(ctx, "post queued transition note failed", "component", "loop", "issue", n, "err", err)
+	}
+	return label
+}
+
 // checkCIWorkflows polls the latest run of every configured CI workflow and
 // decides, per failing run, whether to trigger a "re-run failed jobs" or open
 // a tracking issue.
@@ -1168,15 +1375,27 @@ func (r *Runner) checkCIWorkflows(ctx context.Context) error {
 		// see whether the failure reproduces. No issue this tick.
 		if run.RunAttempt < 2 {
 			if err := r.Tracker.RerunFailedJobs(ctx, run.RunID); err != nil {
-				// The forge refused the rerun (e.g. rerun window
-				// expired, permission missing). Fall through and
-				// file as we would have before, so a genuine
-				// breakage still reaches a human.
-				slog.Warn("ci workflow rerun failed to trigger",
-					"component", "loop",
-					"workflow", run.WorkflowName,
-					"run_id", run.RunID,
-					"err", err.Error())
+				// The forge refused the rerun. Fall through and file
+				// as we would have before, so a genuine breakage still
+				// reaches a human. A 403 is the actions:write gap
+				// (issue #1239): log it distinctly so the recurrence
+				// reads as a permission problem, not "#830 isn't
+				// working". Every other refusal (e.g. the rerun window
+				// expired) keeps the generic warning.
+				if tracker.IsRerunForbidden(err) {
+					slog.Warn("cannot rerun failed jobs: token lacks actions:write",
+						"component", "loop",
+						"loop", r.Repo.Name,
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				} else {
+					slog.Warn("ci workflow rerun failed to trigger",
+						"component", "loop",
+						"workflow", run.WorkflowName,
+						"run_id", run.RunID,
+						"err", err.Error())
+				}
 			} else {
 				slog.Info("ci workflow failure: triggered re-run",
 					"component", "loop",
@@ -1491,6 +1710,7 @@ func (r *Runner) dropOrphan(lk liveLock) {
 	_ = r.store(lk.number).Delete(restartsKey)
 	_ = r.store(lk.number).Delete(ciFixAttemptsKey)
 	_ = r.store(lk.number).Delete(issueUpdateAttemptsKey)
+	r.clearRunStatus(lk.number)
 	_ = deleteSnapshot(r.metaDir(lk.number))
 }
 
@@ -1610,12 +1830,62 @@ func (r *Runner) finish(ctx context.Context, p *config.Prompt) error {
 }
 
 func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	// Make this run's terminal decision observable in traces (issue #1179): a
+	// per-run child span carries which branch finishOne took (run.branch), how
+	// the failure was classified (run.errorKind), whether the auth-hold armed or
+	// was suppressed (auth.*), and a Claude credential-health snapshot (claude.*)
+	// — so a failed run is diagnosable from one otelhouse query instead of a
+	// code read. All attributes are gathered in the deferred closure below so
+	// they land exactly once regardless of which return path fires; the branch
+	// values are the fuller real taxonomy, not just the five headline outcomes.
+	ctx, span := tracing.Tracer().Start(ctx, "run.finish",
+		trace.WithAttributes(
+			attribute.String("agentloop.loop", r.Repo.Name),
+			attribute.Int("agentloop.issue", issue.Number)))
+	var (
+		runBranch, runErrorKind    string
+		authIsError, authHoldArmed bool
+		authHoldSkipReason         string
+	)
+	defer func() {
+		if runBranch != "" {
+			span.SetAttributes(attribute.String("run.branch", runBranch))
+		}
+		if runErrorKind != "" {
+			span.SetAttributes(attribute.String("run.errorKind", runErrorKind))
+		}
+		if authIsError {
+			span.SetAttributes(
+				attribute.Bool("auth.isAuthError", true),
+				attribute.Bool("auth.hold.armed", authHoldArmed))
+			if authHoldSkipReason != "" {
+				span.SetAttributes(attribute.String("auth.hold.skipReason", authHoldSkipReason))
+			}
+		}
+		// Snapshot credential health on EVERY run finish, not just auth
+		// failures, so the "expiresAt:0 yet not-expired" class of bug (the
+		// 2026-08-25 incident) is visible on any run's span.
+		connected, expired, expiresAtRaw := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
+		span.SetAttributes(
+			attribute.Bool("claude.connected", connected),
+			attribute.Bool("claude.expired", expired),
+			attribute.Int64("claude.expiresAtRaw", expiresAtRaw))
+		slog.InfoContext(ctx, "run outcome",
+			"component", "loop", "issue", issue.Number, "branch", runBranch,
+			"errorKind", runErrorKind, "authIsError", authIsError,
+			"authHoldArmed", authHoldArmed, "authHoldSkipReason", authHoldSkipReason,
+			"claudeConnected", connected, "claudeExpired", expired,
+			"claudeExpiresAtRaw", expiresAtRaw)
+		span.End()
+	}()
+
 	runDir, ok, err := r.store(issue.Number).LatestRunDir()
 	if err != nil {
 		return err
 	}
 	if !ok {
 		r.stats.finishedFail++
+		runBranch = "no-result"
 		return r.fail(ctx, issue, "agentloop: issue was in progress but no agent run was found.")
 	}
 	res, err := agent.ReadResult(runDir)
@@ -1642,9 +1912,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		} else {
 			switch kind {
 			case "infra":
+				runBranch, runErrorKind = "infra", "infra"
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
+				runBranch, runErrorKind = "timeout", "timeout"
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, agent.Result{})
+			case "oom":
+				runBranch, runErrorKind = "oom", "oom"
+				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
 				// The worker produced no usable output — record a sentinel so
@@ -1663,11 +1938,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					Message: msg,
 				}, "unknown", r.now())
 				if reason == "MissingDevcontainerConfig" {
+					runBranch, runErrorKind = "no-result", "other"
 					note := fmt.Sprintf("agentloop: %s\n\nTo fix: add a `.devcontainer/devcontainer.json` or `Dockerfile` to the repository, or disable devcontainer mode in repo settings.", msg)
 					return r.fail(ctx, issue, note)
 				}
 			}
 		}
+		runBranch, runErrorKind = "no-result", "other"
 		var base string
 		if sf.Message != "" {
 			base = fmt.Sprintf("agentloop: %s", sf.Message) + stderrTail(runDir)
@@ -1676,6 +1953,13 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
+	// Fold this run's estimated dollar cost into the per-issue cumulative total
+	// the cost cap enforces against (issue #976). Done once here, the single
+	// point every readable agent result flows through, so the timeout / oom /
+	// route / escalation branches below all contribute exactly once — and so
+	// the resume gates (maybeRestart, relaunch*, handleTimeout) see this run's
+	// cost included when they decide whether the next run may start.
+	r.recordRunCost(issue.Number, res)
 	// Self-initiated wind-down signature (issue #1200): a PV-free worker that
 	// reached its own soft deadline stamps errorKind:"timeout" on the output
 	// stream, then exits cleanly after snapshotting the environment — so the
@@ -1697,6 +1981,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if sf.Message == "" {
 			sf.Message = res.ErrorMessage
 		}
+		runBranch, runErrorKind = "timeout", "timeout"
 		return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
 	}
 	// Mid-flight Job timeout signature: the stream produced JSON (so the
@@ -1715,7 +2000,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
 			slog.ErrorContext(ctx, "classify run failure failed", "component", "loop", "issue", issue.Number, "err", classifyErr)
 		} else if kind == "timeout" {
+			runBranch, runErrorKind = "timeout", "timeout"
 			return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+		} else if kind == "oom" {
+			runBranch, runErrorKind = "oom", "oom"
+			return r.handleOOM(ctx, p, issue, sf, info, runDir)
 		}
 	}
 	// No-output signature: output.json exists but contains nothing usable
@@ -1731,9 +2020,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		} else {
 			switch kind {
 			case "infra":
+				runBranch, runErrorKind = "infra", "infra"
 				return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
 			case "timeout":
+				runBranch, runErrorKind = "timeout", "timeout"
 				return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+			case "oom":
+				runBranch, runErrorKind = "oom", "oom"
+				return r.handleOOM(ctx, p, issue, sf, info, runDir)
 			default:
 				writeStartFailure(runDir, agent.StartFailure{
 					Reason:  "no-output",
@@ -1744,14 +2038,27 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 	if !res.Success {
 		if errMsg, ok := authFailure(res, runDir); ok {
+			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
-			// If .credentials.json was replaced AFTER this run was dispatched, the
-			// operator already reconnected mid-flight. Skip arming the fleet-wide
-			// auth hold and redispatch against the fresh token (issue #1162).
+			// If .credentials.json was replaced AFTER this run was dispatched with
+			// a token that is actually usable, the operator already reconnected
+			// mid-flight. Skip arming the fleet-wide auth hold and redispatch
+			// against the fresh token (issue #1162).
+			//
+			// The mtime alone is not proof of a reconnect: the worker rewrites
+			// .credentials.json at run end (saveCredential in runissue.go), so the
+			// mtime moves after start on *every* run — including one whose token is
+			// expired and unrefreshable. Relying on mtime alone meant an expired
+			// fleet credential never armed the hold and the fleet kept burning runs
+			// that all failed auth (issue #1281). So also require the on-disk
+			// credential to be currently valid (present + unexpired); an expired
+			// credential means the file merely moved while the fleet is still dead,
+			// and the hold must arm.
 			if start, haveStart, sErr := r.store(issue.Number).LatestRunStart(); sErr != nil {
 				return sErr
 			} else if haveStart {
-				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) {
+				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) && agent.AuthCredentialsValid(os.Getenv("HOME"), r.now()) {
+					authHoldSkipReason = "credentials-modified-after-start"
 					_ = lock.Release(r.lockPath(issue.Number))
 					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
 						return err
@@ -1761,9 +2068,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 					return nil
 				}
 			}
+			authHoldArmed = true
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
 		if until, scope, ok := rateLimitWait(res, r.now()); ok {
+			runBranch, runErrorKind = "rate-limit", computeErrorKind(res, false)
 			// A pure rate-limit hit with zero cost did no billable work, so
 			// its per-run directory (acpx-config, prompt.md, output.json,
 			// run-stats.json) is pure clutter — it just gets pruned later and
@@ -1799,6 +2108,15 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			r.refreshAndSummarize(ctx, issue.Number)
 			return nil
 		}
+		// An empty result (no usable stream) is a distinct outcome from a run
+		// that failed with a substantive error, so tag the branch accordingly
+		// (issue #1179) even though both share the writeRunStats/retry tail.
+		if resIsEmpty(res) {
+			runBranch = "empty"
+		} else {
+			runBranch = "result-failure"
+		}
+		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
@@ -1813,6 +2131,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedFail++
 		return r.fail(ctx, issue, failNote(res)+stderrTail(runDir)+runningCommandNote(runDir)+assistantMessagesNote(runDir))
 	}
+	runBranch = "success"
 	writeRunStats(runDir, res, res.Success, false, false, r.now())
 
 	target, err := routeTarget(p, res.Route)
@@ -1924,6 +2243,21 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		r.stats.finishedOK++
 		r.refreshAndSummarize(ctx, issue.Number)
 		return nil
+	}
+
+	// Queued "answer & advance" handoff (issue #775): the user added the next
+	// stage's InputLabel while this run was in-process, so resolveMultiLoop
+	// parked the intent instead of quarantining. Now that the run finished
+	// cleanly and would otherwise land on this prompt's default success terminus
+	// (OutputLabel, or QuestionsLabel for a plan still holding questions), hand
+	// off directly to the queued label instead. An explicit agent route (close,
+	// NeedSupervisor, chat-park) set a different target above and is left
+	// untouched. applyQueuedTransition revalidates the queued label against the
+	// live config and clears the meta key either way.
+	if target == p.OutputLabel || (p.QuestionsLabel != "" && target == p.QuestionsLabel) {
+		if queued := r.applyQueuedTransition(ctx, p, issue); queued != "" {
+			target = queued
+		}
 	}
 
 	next := withLoopLabel(issue, target)
@@ -2146,6 +2480,16 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 	if !ok {
 		return false, nil
 	}
+	// Per-issue cost cap: a resume reads an ever-larger cached context, so the
+	// marginal cost of another retry grows while the odds of success do not —
+	// stop and escalate once the cumulative spend has reached the cap rather
+	// than burning the whole MaxRestarts budget on a stuck issue (issue #976).
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return false, err
+	} else if reached {
+		r.stats.costCapped++
+		return true, r.fail(ctx, issue, r.costCapNote(spent))
+	}
 
 	// Same-signature streak check: if this crash matches the previous one,
 	// further restarts are very unlikely to succeed (the agent will hit the
@@ -2238,7 +2582,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 		note = note + "\n\nReason:\n" + c
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigRestart, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2375,7 +2719,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 			priorRestarts, p.MaxRestarts)
 	}
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigIssueUpdate, note); err != nil {
 		return false, err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2418,6 +2762,78 @@ func readCounter(st *meta.Store, key string) (int, error) {
 		return 0, nil // treat a corrupt counter as zero; cleanup will rewrite it
 	}
 	return n, nil
+}
+
+// readCostSpent returns the per-issue cumulative estimated spend (USD) recorded
+// in costSpentKey, defaulting to 0 when the key is missing or unparseable — a
+// corrupt value must not wedge an issue, and the next recordRunCost rewrites it.
+func readCostSpent(st *meta.Store) (float64, error) {
+	v, ok, err := st.Get(costSpentKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || v == "" {
+		return 0, nil
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil {
+		return 0, nil
+	}
+	return f, nil
+}
+
+// recordRunCost folds one finished run's estimated dollar cost into the
+// per-issue cumulative total the cost cap enforces against (costSpentKey,
+// issue #976). Called once per finished run from finishOne — the single point
+// every readable agent result flows through — so success, failure, timeout and
+// route paths all contribute exactly once. A zero-cost run (infra failure,
+// pure rate-limit, a result with no tokens) is a no-op. Errors are logged, not
+// returned: a bookkeeping-write failure must not flip the run's outcome, and
+// under-counting cost only ever delays the cap, never fabricates an escalation.
+func (r *Runner) recordRunCost(n int, res agent.Result) {
+	c := agent.EstimateCostUSD(res)
+	if c <= 0 {
+		return
+	}
+	st := r.store(n)
+	prev, err := readCostSpent(st)
+	if err != nil {
+		slog.Error("read cost-spent failed", "component", "loop", "issue", n, "err", err)
+		return
+	}
+	if err := st.Set(costSpentKey, strconv.FormatFloat(prev+c, 'f', -1, 64)); err != nil {
+		slog.Error("record run cost failed", "component", "loop", "issue", n, "err", err)
+	}
+}
+
+// costCapReached reports whether the issue's cumulative estimated spend has
+// reached the configured MaxIssueCostUSD cap. It always returns the running
+// total (spent) so callers can quote it in the escalation note. The bool is
+// false whenever the cap is disabled (MaxIssueCostUSD <= 0), so callers can
+// gate on it unconditionally.
+func (r *Runner) costCapReached(n int) (reached bool, spent float64, err error) {
+	spent, err = readCostSpent(r.store(n))
+	if err != nil {
+		return false, 0, err
+	}
+	limit := r.Repo.Config.MaxIssueCostUSD
+	if limit <= 0 {
+		return false, spent, nil
+	}
+	return spent >= limit, spent, nil
+}
+
+// costCapNote is the escalation comment posted when an issue hits its per-issue
+// cost cap. It quotes the running total and the cap so the human deciding
+// whether to continue can see how much has already been spent.
+func (r *Runner) costCapNote(spent float64) string {
+	return fmt.Sprintf(
+		"agentloop: this issue has spent an estimated $%.2f across its runs, reaching the "+
+			"per-issue budget cap of $%.2f (`maxIssueCostUSD`). Automatic runs are paused so a "+
+			"human can decide whether the remaining work is worth the spend — a stuck issue can "+
+			"otherwise keep retrying at growing marginal cost. Investigate before clearing this "+
+			"label; clearing `NeedSupervisor` resets the per-issue budget and dispatches a fresh run.",
+		spent, r.Repo.Config.MaxIssueCostUSD)
 }
 
 // retryOrFail relaunches a transient run failure against the same acpx session
@@ -2489,6 +2905,12 @@ func (r *Runner) classifyRunFailure(ctx context.Context, issue forges.Issue) (ag
 	switch {
 	case sf.Timeout:
 		return sf, "timeout", info, nil
+	case sf.Reason == reasonOOMKilled:
+		// An OOM kill surfaces as an AgentStarted=true terminated container
+		// (exit 137), so it must be recognised before the !AgentStarted infra
+		// branch and never fall through to the agent-restart budget: the same
+		// inputs will just OOM again at the same memory limit (issue #1175).
+		return sf, "oom", info, nil
 	case !sf.AgentStarted:
 		return sf, "infra", info, nil
 	default:
@@ -2560,10 +2982,87 @@ func (r *Runner) handleInfraFailure(ctx context.Context, p *config.Prompt, issue
 			"Retrying after %s (attempt %d/%d).",
 		sf.Reason, sf.Message, delay, next, p.MaxInfraRetries)
 	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigInfra, note); err != nil {
 		return err
 	}
 	r.stats.infraRetried++
+	r.refreshAndSummarize(ctx, n)
+	return nil
+}
+
+// handleOOM routes one out-of-memory run failure (the worker container was
+// OOM-killed by the kernel — exit 137, reason OOMKilled): bump the per-issue
+// OOM counter, schedule a backoff, and either move the issue back to InputLabel
+// for one bounded re-dispatch or — when the OOM-retry budget is exhausted —
+// escalate to NeedSupervisor with a clear "raise the worker memory limit or
+// reduce the task" note. The agent-restart counter is NOT touched: an OOM is
+// not an agent crash, and the same inputs will just OOM again at the same
+// memory limit, so looping on the restart budget only burns scheduling slots
+// (issue #1175). Modelled on handleInfraFailure.
+func (r *Runner) handleOOM(ctx context.Context, p *config.Prompt, issue forges.Issue, sf agent.StartFailure, info lock.Info, runDir string) error {
+	n := issue.Number
+	st := r.store(n)
+	count, _ := readCounter(st, oomRetriesKey)
+
+	// Release the lock unconditionally: the worker Pod is gone, so the held
+	// lock would otherwise wedge eligibility on this issue.
+	_ = lock.Release(r.lockPath(n))
+
+	// The worker logs its peak RSS to worker-pod.log on exit (issue #1175), so
+	// the escalation points a human straight at the number that explains the
+	// kill rather than leaving them to guess from cAdvisor's undersampled peaks.
+	const oomPeakHint = "The worker logged its peak RSS to worker-pod.log on this run's page."
+
+	if p.MaxOOMRetries <= 0 || count >= p.MaxOOMRetries {
+		writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+		writeStartFailure(runDir, sf, "oom", r.now())
+		r.stats.oomEscalated++
+		note := fmt.Sprintf(
+			"agentloop: the worker was killed by the kernel out-of-memory killer "+
+				"(exit 137, %s). The OOM-retry budget is exhausted (%d/%d), so the "+
+				"issue is being escalated.\n\n"+
+				"The same inputs will OOM again at this memory limit — raise the "+
+				"worker memory limit or reduce the task before clearing the "+
+				"supervisor label. %s",
+			sf.Reason, count, p.MaxOOMRetries, oomPeakHint)
+		// fail() appends the per-run Web UI deep-link itself (issue #703).
+		return r.fail(ctx, issue, note)
+	}
+
+	next := count + 1
+	writeRunStats(runDir, agent.Result{}, false, false, false, r.now())
+	writeStartFailure(runDir, sf, "oom", r.now())
+	delay := infraBackoff(next)
+	resumeAt := r.now().Add(delay)
+	if err := st.Set(oomRetriesKey, strconv.Itoa(next)); err != nil {
+		return err
+	}
+	// Reuse the infra next-attempt gate (start() already honours it) so the
+	// re-dispatch waits out the backoff instead of firing again next tick.
+	if err := st.Set(infraNextAttemptKey, resumeAt.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	// Re-dispatch fresh: an OOM likely grew out of the accumulated session, so
+	// clear the session/prompt bookkeeping and let the next tick start clean
+	// rather than resuming the same context that blew the limit. The agent
+	// restart counter is NOT reset — its budget belongs to agent crashes only.
+	_ = st.Delete(promptKey)
+	_ = st.Delete(sessionKey)
+
+	if err := r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, p.InputLabel)); err != nil {
+		return err
+	}
+	note := fmt.Sprintf(
+		"agentloop: the worker was killed by the kernel out-of-memory killer "+
+			"(exit 137, %s). Retrying once at the same memory limit after %s "+
+			"(attempt %d/%d) in case it was a transient spike; if it OOMs again "+
+			"the issue will escalate to raise the limit or reduce the task. %s",
+		sf.Reason, delay, next, p.MaxOOMRetries, oomPeakHint)
+	note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
+	if err := r.postRunStatus(n, runStatusSigOOM, note); err != nil {
+		return err
+	}
+	r.stats.oomRetried++
 	r.refreshAndSummarize(ctx, n)
 	return nil
 }
@@ -2591,6 +3090,18 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 	// round-trip (issue #602). All paths below finish the timed-out run; the
 	// resume-successful path additionally creates a fresh run under newRunDir.
 	writeStartFailure(runDir, sf, "timeout", r.now())
+
+	// Per-issue cost cap: escalate instead of resuming once the cumulative
+	// spend (this run's cost was folded in by finishOne before it routed here)
+	// has reached the cap (issue #976). Finish the timed-out run's stats first
+	// so the per-run sidecar still records the timeout outcome.
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		writeRunStats(runDir, res, false, false, true, r.now())
+		r.stats.costCapped++
+		return r.fail(ctx, issue, r.costCapNote(spent))
+	}
 
 	// Budget exhausted (or disabled): escalate with the timeout reason
 	// rather than a misleading "agent failed".
@@ -2695,7 +3206,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 		p.Timeout, sf.Reason, next, p.MaxTimeouts)
 	// The timed-out run is runDir (the parameter); newRunDir is the fresh run.
 	note = r.appendRunLinks(note, filepath.Base(runDir), filepath.Base(newRunDir), n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigTimeout, note); err != nil {
 		return err
 	}
 	r.refreshAndSummarize(ctx, n)
@@ -2706,6 +3217,11 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 // a Pod the scheduler could not place (PodScheduled=False). It mirrors the
 // upstream condition reason verbatim.
 const reasonUnschedulable = "Unschedulable"
+
+// reasonOOMKilled is the StartFailure.Reason the k8s dispatcher reports for a
+// worker container the kernel OOM-killed (Terminated.Reason, exit 137). It
+// mirrors the upstream container-status reason verbatim (issue #1175).
+const reasonOOMKilled = "OOMKilled"
 
 // capacityBackoff is how long an issue waits before the loop runner tries to
 // dispatch it again after finding the cluster full. Long enough that a queued
@@ -2757,7 +3273,7 @@ func (r *Runner) handleCapacityWait(ctx context.Context, p *config.Prompt, issue
 				"not be escalated to %s. Retrying in %s.",
 			sf.Reason, sf.Message, p.InputLabel, SupervisorLabel, capacityBackoff)
 		note = r.appendRunLinks(note, "", filepath.Base(runDir), n)
-		if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+		if err := r.postRunStatus(n, runStatusSigCapacity, note); err != nil {
 			return err
 		}
 		if err := st.Set(capacityWaitNotedKey, r.now().UTC().Format(time.RFC3339)); err != nil {
@@ -2880,6 +3396,12 @@ func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note st
 	if err := r.bumpSessionGen(issue.Number); err != nil {
 		slog.ErrorContext(ctx, "bump session generation failed", "component", "loop", "issue", issue.Number, "err", err)
 	}
+	// Reset the per-issue cost accumulator at escalation so clearing
+	// NeedSupervisor re-authorises a fresh budget (issue #976). Unlike the
+	// per-run counters cleanup() clears on every terminal transition, the cost
+	// total is meant to span the whole issue lifetime, so it is reset only here
+	// — when the issue is handed to a human — and never on a success transition.
+	_ = r.store(issue.Number).Delete(costSpentKey)
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
@@ -2933,6 +3455,7 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(infraNextAttemptKey)
 	_ = r.store(n).Delete(capacityWaitNotedKey)
 	_ = r.store(n).Delete(timeoutsKey)
+	_ = r.store(n).Delete(oomRetriesKey)
 	_ = r.store(n).Delete(ciFixAttemptsKey)
 	_ = r.store(n).Delete(ciPendingSinceKey)
 	_ = r.store(n).Delete(noCodePRSinceKey)
@@ -2942,10 +3465,19 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(mergeFixActiveKey)
 	_ = r.store(n).Delete(unknownMergeabilityCountKey)
 	_ = r.store(n).Delete(mergeBlockedSHAKey)
+	// A queued "answer & advance" handoff (issue #775) is consumed by
+	// finishOne's success path before cleanup runs; clearing it here covers the
+	// escalation/park paths (fail, watchdog, rate-limit revert) so a stale queue
+	// never fires after a human clears NeedSupervisor or the run restarts.
+	_ = r.store(n).Delete(queuedNextLabelKey)
 	_ = r.store(n).Delete(crashSignatureKey)
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
 	_ = r.store(n).Delete(repoCheckLinkedKey)
+	// Clear the coalesced run-status ledger (#1177) so a healthy issue's body
+	// drops the run-status block on the next wait-state sweep instead of
+	// carrying a stale "resuming (attempt N/M)" note after the run finished.
+	r.clearRunStatus(n)
 	_ = deleteSnapshot(r.metaDir(n))
 	if err := clone.Remove(r.cloneDir(n)); err != nil {
 		slog.Error("remove clone failed", "component", "loop", "issue", n, "err", err)
@@ -3624,6 +4156,14 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 			"agentloop: CI failed on PR #%d; CI-fix budget exhausted (%d/%d).",
 			pr.Number, count, p.MaxCIFixes))
 	}
+	// Per-issue cost cap: stop resuming CI-fix runs once the issue's cumulative
+	// spend has reached the cap and hand it to a human (issue #976).
+	if reached, spent, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		r.stats.costCapped++
+		return r.fail(ctx, issue, r.costCapNote(spent))
+	}
 	// Gate against the merge-fix lane (issue #274): a CI-fix relaunch is a
 	// post-PR healing run and shares MergeFixConcurrency with conflict-fix
 	// relaunches in pollAutoMerge. Hold the relaunch when the lane is full
@@ -3739,7 +4279,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 		"agentloop: CI failed on PR #%d; resuming acpx session to fix (attempt %d/%d).",
 		pr.Number, next, p.MaxCIFixes)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigCIFix, note); err != nil {
 		return err
 	}
 	r.stats.ciRelaunched++
@@ -3798,6 +4338,18 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	// comment is never desired (issue #436): if the user wants more work, they
 	// reopen the issue and the next poll picks it up naturally.
 	if issue.State == "closed" {
+		return nil
+	}
+
+	// A queued "answer & advance" handoff (issue #775) means the user has
+	// already committed to advancing to the next stage: the current run will
+	// hand off to the queued label when it finishes (see applyQueuedTransition).
+	// Resuming the session for a further comment now would spawn another
+	// upstream re-run behind the queued transition, so leave the queue to
+	// settle instead.
+	if queued, ok, err := r.store(n).Get(queuedNextLabelKey); err != nil {
+		return err
+	} else if ok && strings.TrimSpace(queued) != "" {
 		return nil
 	}
 
@@ -3869,6 +4421,16 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	}
 	if count >= p.MaxPRFeedback {
 		return nil // budget exhausted; human must intervene
+	}
+	// Per-issue cost cap: stop resuming to forward PR feedback once the issue's
+	// cumulative spend has reached the cap. Like the budget-exhausted case above
+	// this is a silent stop rather than a NeedSupervisor escalation — the PR is
+	// open and a human is already reviewing it, so there is nothing to hand off
+	// (issue #976).
+	if reached, _, err := r.costCapReached(n); err != nil {
+		return err
+	} else if reached {
+		return nil
 	}
 
 	// Check the per-issue start rate-limit.
@@ -3995,7 +4557,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 		"agentloop: new feedback on #%d; resuming acpx session to address it (attempt %d/%d).",
 		n, next, p.MaxPRFeedback)
 	note = r.appendRunLinks(note, prevRun, currRun, n)
-	if err := r.Tracker.CreateComment(ctx, n, note); err != nil {
+	if err := r.postRunStatus(n, runStatusSigPRFeedback, note); err != nil {
 		return err
 	}
 	r.stats.prFeedbackRelaunched++
@@ -4701,6 +5263,24 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// path no longer caps since #935, but the fallback still does).
 			// The chip is updated by refreshAndSummarize on the same issue's
 			// next timeline sync, so no additional write is needed here.
+			continue
+		}
+		// Per-issue cost cap: once cumulative spend reaches MaxIssueCostUSD,
+		// stop starting fresh runs and hand the issue to a human rather than
+		// burning more budget (issue #976). Checked after eligible() confirmed
+		// the issue is otherwise startable, so an issue already parked (excluded
+		// label, cooldown, live lock, rate limit) is never escalated for cost.
+		// The escalation is one-shot: fail() moves the issue to NeedSupervisor,
+		// so the next tick short-circuits at eligible()'s exclusion check.
+		if reached, spent, err := r.costCapReached(issue.Number); err != nil {
+			errs = append(errs, fmt.Errorf("issue %d: cost cap: %w", issue.Number, err))
+			continue
+		} else if reached {
+			r.stats.costCapped++
+			slog.WarnContext(ctx, "issue cost cap reached", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "spentUSD", spent, "capUSD", r.Repo.Config.MaxIssueCostUSD)
+			if err := r.fail(ctx, issue, r.costCapNote(spent)); err != nil {
+				errs = append(errs, fmt.Errorf("issue %d: escalate cost cap: %w", issue.Number, err))
+			}
 			continue
 		}
 		state, err := r.dependencyState(ctx, issue)

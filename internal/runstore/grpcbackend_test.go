@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -111,5 +112,55 @@ func mustWrite(t *testing.T, path, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestGRPCOutputCloseFiresCallback proves the leader's output-close hook fires
+// once a worker finishes streaming output.json, carrying the run's RunRef so
+// the daemon can wake the owning loop to finalize promptly (issue #1295).
+func TestGRPCOutputCloseFiresCallback(t *testing.T) {
+	base := t.TempDir()
+	got := make(chan runstore.RunRef, 1)
+	lis := bufconn.Listen(1 << 20)
+	go func() {
+		_ = runstore.Serve(lis, base, base, "", runstore.WithOutputClosed(func(ref runstore.RunRef) {
+			got <- ref
+		}))
+	}()
+	t.Cleanup(func() { _ = lis.Close() })
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := runstore.NewGRPCClient(conn)
+
+	// A chat-run path: <base>/<loop>/chat-runs/<key>.meta/run-<ts>. The key is a
+	// synthetic chat key (>= ReservedChatKeyBase) so the daemon's callback treats
+	// it as a chat run.
+	key := runstore.ChatRunKey("bff86b7574ca")
+	runDir := filepath.Join(base, "demo", runstore.ChatRunsDirName, strconv.Itoa(key)+".meta", "run-20260831T000000.000000000Z")
+	w, err := client.OutputWriter(runDir)
+	if err != nil {
+		t.Fatalf("OutputWriter: %v", err)
+	}
+	if _, err := w.Write([]byte(`{"jsonrpc":"2.0"}` + "\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	select {
+	case ref := <-got:
+		if ref.Loop != "demo" || ref.Issue != key {
+			t.Fatalf("callback ref = %+v, want loop=demo issue=%d", ref, key)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("output-close callback did not fire within 2s")
 	}
 }

@@ -142,6 +142,16 @@ The registry is process-local: counters accumulate from the first tick after
 start and reset to zero on restart. `rate()` / `increase()` handle the
 reset.
 
+Several instruments exist specifically to be alerted on:
+`agentloop_tick_last_finish_timestamp_seconds` (loop liveness),
+`agentloop_tick_idle_alerted_total` / `agentloop_tick_stuck_alerted_total`
+(the idle and credential-outage detectors), and
+`agentloop_issues_need_supervisor` (a per-loop gauge of issues carrying the
+`NeedSupervisor` label). [`docs/alerting/`](alerting/) ships ready-to-load
+Prometheus rules and an Alertmanager route example for all four — the
+metric-backed alternative to the in-process shoutrrr notifier described in
+[docs/features.md](features.md#supervisor-notifications).
+
 ### Traces
 
 See "agentloop emits its own traces" below. Spans land in `otel_traces`, and
@@ -243,6 +253,27 @@ must say `ci.branch = 'main'`.
 The workflow mints the trace id itself (`TRACEPARENT`), so the run's summary
 can deep-link to `/ci/<TRACE_ID>` before `dagger check` has produced a single
 span.
+
+## Agents can query the production observability stack
+
+Beyond agentloop's own telemetry, worker agents can read the **production
+observability stack** live — the same VictoriaMetrics (metrics), otelhouse
+ClickHouse (logs + traces) and Parca (CPU profiles) the weekly
+`monitoring-report` reviews — instead of only reading a pre-generated report
+(issue #1132). This is a broader read scope than the daemon's tenant-scoped
+`CLICKHOUSE_DSN` (`agentloop_ro`, row-policy-limited to agentloop's own rows),
+so it needs its own **read-only** credential.
+
+The worker image bakes the two extra query CLIs — `clickhouse-client` (native
+protocol) and `grpcurl` (Parca's ConnectRPC API); VictoriaMetrics' Prometheus
+HTTP API is reached with `curl`. All three are enforced by
+`agentloop doctor --profile worker`. The endpoints and credential are injected
+by the operator as env vars on the `agentloop-worker-secrets` convention Secret
+(`VICTORIAMETRICS_URL`, `PARCA_ADDR`,
+`OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`) — see
+[worker-secrets.md](worker-secrets.md) for the key table and `AGENTS.md` for the
+query recipes. Access is read-only and optional: absent the Secret keys, agents
+simply cannot query, and nothing else changes.
 
 ## The forge API budget dashboard
 

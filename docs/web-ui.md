@@ -25,7 +25,12 @@ ordered sections (issue #1037):
    label, which agentloop excludes until a human clears it. Shown first
    because a stuck loop needs attention before routine review work.
 2. **PRs ready to merge** — issues whose coding agent finished and left an
-   open code PR for a human to merge, oldest agent activity first.
+   open code PR for a human to merge, oldest agent activity first. A PR
+   whose CI is not green — a recorded `failure` or `pending` verdict — is
+   hidden here until CI passes: the human cannot merge it yet, so it is
+   waiting on CI, not on a human (issue #1064). An escalated
+   `NeedSupervisor` issue is never affected — it stays in the section
+   above regardless of CI.
 3. **Waiting for human** — the remaining issues waiting on a human
    (questions answered, plan done, code done without an open PR, …),
    oldest agent activity first.
@@ -60,6 +65,13 @@ it is unset or not a base64-encoded 32-byte value.
 Rotating the key invalidates every stored PAT — users need to
 reconnect.
 
+A connected forge token also unlocks **Browse my repos** in the Add-repo
+modal: instead of pasting a URL, the operator picks one of their own
+repositories from a list and the Repo URL field is filled in (name and
+the known-usernames checklist auto-derive as usual). When no token is
+connected the button is replaced by a hint pointing at the connect-token
+panel — adding a repo by pasting its URL keeps working regardless.
+
 ## Reconnecting Claude
 
 The Claude Max subscription login is an OAuth session Claude Code
@@ -92,13 +104,40 @@ Two banner states surface at the top of the SPA:
 Every repo detail page (`/repos/<loop>`) carries a **Chat →** link that
 opens a private, repo-scoped chat (`/repos/<loop>/chat`). Unlike the
 per-issue chat thread, a repo chat is attached to the repository rather
-than to a forge issue: it **isn't tied to a forge issue**, though the
-agent can create one on request. Give the chat an optional title, and each
+than to a forge issue: it **isn't tied to a forge issue**. Give the chat
+an optional title, and each
 message is appended to a private, append-only log stored on the daemon's
 data volume under
 `<dataDir>/<loop>/chats/<chatId>/` — it never leaves the server. Existing
 repo chats are listed on the start page so a conversation can be resumed
 after a reload.
+
+The agent answers repo chats itself: once you send a message the loop
+dispatches a **read-only** run against a fresh checkout of the repository's
+head branch. Both ends are near-instant: sending a message wakes the loop to
+dispatch the run right away, and when the worker finishes writing its answer
+the loop is woken again — running only the chat sweep, not a full reconcile —
+so the reply appears within seconds rather than waiting for the next periodic
+tick. The run is told not to push a branch, open a pull request, or touch the
+tracker — a
+repo chat is for exploring and asking questions about the code, not for
+kicking off work. One run is in flight per chat at a time; a message sent
+while the agent is still replying is folded into its next turn. Repo chats
+require the `chat` feature to be enabled for the loop.
+
+While the agent works (a run takes a couple of minutes), the open thread
+shows a live **activity strip** instead of sitting silently on your
+message: a spinner with the current phase — *starting*, *thinking*,
+*running a tool*, or *writing the reply* — and the last few steps the agent
+took (the tool calls it ran, a snippet of the reply as it forms). It is a
+coarse projection of the run's output stream, refreshed on the same poll
+that tails new messages, so the chat never looks stuck.
+
+If a run finishes without a usable reply, the thread records a **system
+note that names the cause** rather than a blanket "try again": an expired
+credential (an operator must re-authenticate — a resend won't help until
+they do), an interrupted worker, a transient timeout, or a clean agent
+error (quoted). Only the last three are worth resending.
 
 Access is gated by the same trust boundary as the issue actions: the
 signed-in user must have a connected forge identity whose login is in the

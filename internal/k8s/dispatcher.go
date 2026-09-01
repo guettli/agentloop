@@ -21,6 +21,29 @@ import (
 // devcontainer worker mode when the dispatcher's EnvbuilderImage is empty.
 const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 
+// DefaultEnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
+// devcontainer layers to when the dispatcher's EnvbuilderCacheRepo is empty.
+// Envbuilder's cache keys are content-addressed over the .devcontainer
+// definition, so a single shared repo is safe across source repos: identical
+// layers dedupe and differing definitions never collide. Caching is on
+// cluster-wide out of the box; bump the ref to force a fresh build. See issue
+// #1189.
+const DefaultEnvbuilderCacheRepo = "ghcr.io/guettli/agentloop-devcontainer-cache"
+
+// ghcrPullSecretName is the kubernetes.io/dockerconfigjson Secret the operator
+// creates for private-registry pulls (imagePullSecrets). Its .dockerconfigjson
+// key is reused as envbuilder's push/pull credential for the layer cache, so no
+// second credential exists to rotate — the token must carry write:packages on
+// the cache repo. See issue #1189.
+const ghcrPullSecretName = "ghcr-pull"
+
+// envbuilderDockerConfigDir is the directory on the writable /data volume where
+// the envbuilder-docker-config init container writes the ghcr-pull dockerconfig,
+// and which the worker points DOCKER_CONFIG at so envbuilder authenticates its
+// layer-cache push/pull. It lives on /data (not a Secret mount) so envbuilder's
+// temp-remount of "/" does not choke on a read-only Secret volume (#1187).
+const envbuilderDockerConfigDir = "/data/.docker"
+
 // UnschedulableGrace is how long a worker Pod may sit unschedulable before
 // Live stops reporting its run as live. A Pod that cannot be placed is not
 // running the agent, but the Job's activeDeadlineSeconds is already counting
@@ -44,10 +67,11 @@ const workerTerminationGraceSecs int64 = 120
 
 // kindLabel identifies which agentloop lane a worker Job belongs to
 // (agent.KindIssue for the label state machine, agent.KindAnswer for the
-// mention-answer lane). Both lanes share loop and issue labels, so Adopt
-// relies on this label to keep answer-lane Jobs out of the issue's
-// agent.lock (issue #852). Jobs created before the label existed have no
-// kind label and are treated as KindIssue for rollout compatibility.
+// mention-answer lane, agent.KindChat for the repo-scoped chat lane). The
+// lanes share loop and issue labels, so Adopt relies on this label to keep
+// the non-issue lanes' Jobs out of the issue's agent.lock (issue #852). Jobs
+// created before the label existed have no kind label and are treated as
+// KindIssue for rollout compatibility.
 const kindLabel = "agentloop.io/kind"
 
 // JobDispatcher launches each agent run as its own batch/v1.Job and reports
@@ -121,6 +145,13 @@ type JobDispatcher struct {
 	// EnvbuilderImage is the coder/envbuilder image used in devcontainer mode.
 	// Empty falls back to DefaultEnvbuilderImage.
 	EnvbuilderImage string
+
+	// EnvbuilderCacheRepo is the registry repo envbuilder pushes/pulls built
+	// devcontainer layers to, so warm runs reuse layers instead of rebuilding
+	// from scratch (issue #1189). Empty falls back to DefaultEnvbuilderCacheRepo,
+	// so the layer cache is on cluster-wide out of the box. Bump the ref to force
+	// a fresh build.
+	EnvbuilderCacheRepo string
 
 	// GRPC, when non-nil, makes this loop's worker Pods PV-free (issue #1089):
 	// the dispatcher tells each worker to route its file I/O over gRPC to the
@@ -224,7 +255,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 
 	var podSpec PodSpec
 	if d.Devcontainer {
-		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, acpxConfigPath, issue, spec, d.GRPC)
+		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
 	} else {
 		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec, d.GRPC)
 	}
@@ -533,6 +564,14 @@ func (d *JobDispatcher) Classify(ctx context.Context, info lock.Info) (agent.Sta
 		// the Job may have killed it mid-run by activeDeadlineSeconds: look
 		// at the Job condition before falling through.
 		if started, sf := classifyContainerState(pod); started {
+			// An OOM-killed worker (exit 137, reason OOMKilled) is a classified
+			// failure the loop routes to its own bounded OOM handler — the same
+			// inputs will just OOM again at the same memory limit — so surface it
+			// as ok=true instead of letting it fall through to the agent-restart
+			// budget as a generic non-zero exit (issue #1175).
+			if sf.Reason == reasonOOMKilled {
+				return sf, true, nil
+			}
 			if tf, ok, err := d.deadlineAfterStart(ctx, info.Match); err != nil {
 				return agent.StartFailure{}, false, err
 			} else if ok {
@@ -627,13 +666,6 @@ const workerPodLogTailBytes = 64 * 1024
 // exec, then workerPodLogTailBytes trims the rest.
 const workerPodLogTailLines = 4000
 
-// virtualNodePodLogNote is written into worker-pod.log in place of the
-// container log when the worker ran on a Liqo virtual node, whose kubelet the
-// API server cannot proxy container logs from (issue #1120).
-const virtualNodePodLogNote = "worker ran on a Liqo virtual node; the container log is unavailable there " +
-	"(the API server cannot proxy to the virtual-kubelet log endpoint). " +
-	"See the run's output.json / stderr for the primary record."
-
 // Diagnostics captures the worker Pod's container log and any Pod-/Job-level
 // Events for a finished run that produced no usable output. Both are best-
 // effort: a missing Pod, a container still stuck in Waiting, or a Pod that has
@@ -663,28 +695,23 @@ func (d *JobDispatcher) Diagnostics(ctx context.Context, info lock.Info) (agent.
 		// container name is available; treat 400/404 as "no log to fetch"
 		// and fall through to Events.
 		summary := summarizePodContainers(pod)
-		if out.PodName != "" && d.GRPC != nil {
-			// PV-free workers (issue #1089) land on Liqo virtual nodes whose
-			// "kubelet" is the virtual-kubelet Pod. The API server cannot proxy
-			// the container-log endpoint to it, so GetPodLog always 502s — an
-			// inherent property of the virtual-node topology, not a transient
-			// error. Skip the known-unreachable fetch and note it instead; the
-			// RunStore output.json/stderr are the primary record. Events are
-			// fetched from the k8s API (not the kubelet) and still work below.
-			note := virtualNodePodLogNote
-			if summary != "" {
-				note += "\n\n" + summary
-			}
-			out.PodLogUnavailable = note
-			slog.DebugContext(ctx, "skipping worker pod-log fetch on virtual node",
-				"component", "worker-diagnostics", "pod", out.PodName)
-		} else if out.PodName != "" {
+		if out.PodName != "" {
 			logBytes, logErr := d.Client.GetPodLog(ctx, d.Namespace, out.PodName, out.ContainerName, workerPodLogTailLines, workerPodLogTailBytes)
 			if logErr == nil {
 				out.PodLog = logBytes
 				out.PodLogTruncated = int64(len(logBytes)) >= workerPodLogTailBytes
 			} else if !isBenignLogError(logErr) {
-				return out, logErr
+				// A genuine fetch failure (e.g. a 502 from the log proxy).
+				// Record why the log is missing but keep going so Pod/Job
+				// Events are still collected below; the RunStore
+				// output.json/stderr remain the primary record.
+				note := "worker container log could not be fetched: " + logErr.Error()
+				if summary != "" {
+					note += "\n\n" + summary
+				}
+				out.PodLogUnavailable = note
+				slog.DebugContext(ctx, "worker pod-log fetch failed",
+					"component", "worker-diagnostics", "pod", out.PodName, "err", logErr)
 			}
 			// If the main worker container yielded no log (e.g. failed during
 			// init), try fetching init-container logs.
@@ -810,6 +837,11 @@ func (d *JobDispatcher) deadlineAfterStart(ctx context.Context, jobName string) 
 	}
 	return agent.StartFailure{}, false, nil
 }
+
+// reasonOOMKilled is the container Terminated.Reason the kubelet stamps on a
+// worker the kernel OOM-killed (exit 137). Classify surfaces it as a signalled
+// failure so the loop routes it to its own bounded OOM handler (issue #1175).
+const reasonOOMKilled = "OOMKilled"
 
 // classifyContainerState inspects pod.Status.InitContainerStatuses and
 // pod.Status.ContainerStatuses and reports whether the worker container ever
@@ -1179,7 +1211,15 @@ func mountCarrying(mounts []any, target string) (mountRef, bool) {
 //
 // fallbackImage, when set, becomes ENVBUILDER_FALLBACK_IMAGE so a repo with no
 // .devcontainer/ still produces a usable worker.
-func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+//
+// cacheRepo, when set, enables the envbuilder layer cache (issue #1189): built
+// layers are pushed to the repo (ENVBUILDER_CACHE_REPO + ENVBUILDER_PUSH_IMAGE)
+// so the next run with a content-identical .devcontainer pulls cached layers
+// instead of rebuilding from scratch. Push/pull auth reuses the ghcr-pull
+// Secret, wired via DOCKER_CONFIG on the writable /data volume (see the
+// envbuilder-docker-config init container below) rather than a Secret file
+// mount, which envbuilder's temp-remount of "/" breaks on (#1187).
+func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -1223,6 +1263,27 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 	if fallbackImage != "" {
 		envs = append(envs, envVar("ENVBUILDER_FALLBACK_IMAGE", fallbackImage))
 	}
+	if cacheRepo != "" {
+		// CACHE_REPO + PUSH_IMAGE is the layer-reuse pattern for our single-pod
+		// "envbuilder is the entrypoint" model: envbuilder pulls warm layers from
+		// the repo and pushes freshly-built ones back for the next run. (The
+		// GET_CACHED_IMAGE probe pattern is for an outer runner and does not fit.)
+		// CACHE_TTL_DAYS is left unset (envbuilder default) for the first cut.
+		//
+		// Push/pull auth reuses the ghcr-pull dockerconfig. It reaches envbuilder
+		// via DOCKER_CONFIG pointing at a dir on the writable /data volume that the
+		// envbuilder-docker-config init container materialises from the Secret —
+		// NOT ENVBUILDER_DOCKER_CONFIG_BASE64 (envbuilder base64-decodes that, but
+		// a Secret key surfaces already-decoded, so it would fail "decode docker
+		// config") and NOT a Secret file mount on this container (envbuilder
+		// temp-remounts "/" and dies on read-only Secret volumes, #1187). See
+		// issue #1189.
+		envs = append(envs,
+			envVar("ENVBUILDER_CACHE_REPO", cacheRepo),
+			envVar("ENVBUILDER_PUSH_IMAGE", "true"),
+			envVar("DOCKER_CONFIG", envbuilderDockerConfigDir),
+		)
+	}
 	c0["env"] = envs
 	if _, set := c0["terminationMessagePolicy"]; !set {
 		c0["terminationMessagePolicy"] = "FallbackToLogsOnError"
@@ -1265,6 +1326,37 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		}
 		initContainers, _ := clone["initContainers"].([]any)
 		initContainers = append(initContainers, cloneInit)
+		clone["initContainers"] = initContainers
+	}
+	if cacheRepo != "" {
+		// Materialise the ghcr-pull dockerconfig onto the writable /data volume so
+		// the worker's DOCKER_CONFIG (set above) authenticates envbuilder's cache
+		// push/pull. The Secret reaches only this init container — as an env var,
+		// never a file mount on the envbuilder container — so #1187's temp-remount
+		// of a read-only Secret volume can't happen.
+		dockerConfigImage := templateImage
+		if dockerConfigImage == "" {
+			dockerConfigImage = "ghcr.io/guettli/agentloop:latest"
+		}
+		dockerConfigInit := map[string]any{
+			"name":  "envbuilder-docker-config",
+			"image": dockerConfigImage,
+			"command": []string{
+				"sh",
+				"-c",
+				fmt.Sprintf("mkdir -p %s && printf '%%s' \"$DOCKERCONFIGJSON\" > %s/config.json",
+					shellQuote(envbuilderDockerConfigDir), shellQuote(envbuilderDockerConfigDir)),
+			},
+			"env": []any{
+				envVarSecretKeyRef("DOCKERCONFIGJSON", ghcrPullSecretName, ".dockerconfigjson"),
+			},
+			"volumeMounts": []any{
+				map[string]any{"name": "data", "mountPath": "/data"},
+			},
+			"terminationMessagePolicy": "FallbackToLogsOnError",
+		}
+		initContainers, _ := clone["initContainers"].([]any)
+		initContainers = append(initContainers, dockerConfigInit)
 		clone["initContainers"] = initContainers
 	}
 	if initContainers, ok := clone["initContainers"].([]any); ok {
@@ -1330,6 +1422,15 @@ func (d *JobDispatcher) envbuilderImage() string {
 	return DefaultEnvbuilderImage
 }
 
+// envbuilderCacheRepo returns the configured envbuilder layer-cache repo or the
+// shared default. Non-empty enables the layer cache in overlayDevcontainerWorker.
+func (d *JobDispatcher) envbuilderCacheRepo() string {
+	if d.EnvbuilderCacheRepo != "" {
+		return d.EnvbuilderCacheRepo
+	}
+	return DefaultEnvbuilderCacheRepo
+}
+
 // runIssueArgs is the shared "run-issue" argument vector for both worker modes.
 // When acpxConfigPath is non-empty it appends --acpx-config so the worker can
 // load the loop's acpx-config staged on the shared volume (issue #687 removed
@@ -1380,6 +1481,18 @@ func issueEnv(issue agent.Issue) []any {
 
 func envVar(name, value string) map[string]any {
 	return map[string]any{"name": name, "value": value}
+}
+
+// envVarSecretKeyRef builds a PodSpec env entry sourced from a Secret key via
+// valueFrom.secretKeyRef, so the value never passes through the config DB or the
+// leader (mirrors the envFrom Secret wiring in secrets.go).
+func envVarSecretKeyRef(name, secretName, key string) map[string]any {
+	return map[string]any{
+		"name": name,
+		"valueFrom": map[string]any{
+			"secretKeyRef": map[string]any{"name": secretName, "key": key},
+		},
+	}
 }
 
 // envValue returns the value of the named entry in a PodSpec env list ([]any of
