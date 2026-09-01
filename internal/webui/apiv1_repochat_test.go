@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -181,6 +182,50 @@ func TestRepoChatForbiddenForNonAllowlistedUser(t *testing.T) {
 		w := authedAPI(t, s, tc.method, tc.target, tc.body)
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("%s %s status %d, want 403 — body=%s", tc.method, tc.target, w.Code, w.Body.String())
+		}
+	}
+}
+
+// disableRepoChat flips the loop's Chat.Enabled off in the config store so a
+// subsequent request exercises the disabled-repo gate. FindRepo re-reads the
+// store on every call, so the toggle takes effect immediately.
+func disableRepoChat(t *testing.T, s *Server, loop string) {
+	t.Helper()
+	repo, err := s.cfg.Data.FindRepo(loop)
+	if err != nil {
+		t.Fatalf("FindRepo(%q): %v", loop, err)
+	}
+	repo.Config.Chat.Enabled = false
+	if err := s.cfg.Data.ConfigStore.UpsertRepo(context.Background(), repo); err != nil {
+		t.Fatalf("UpsertRepo(%q): %v", loop, err)
+	}
+}
+
+// TestRepoChatDisabledReturnsNotFound proves the repo-chat HTTP surface is
+// gated on the same Chat.Enabled flag the answering lane (scanRepoChats) uses:
+// with chat disabled, list/create/get/post all 404 instead of silently
+// accepting messages the agent will never answer (issue #1283).
+func TestRepoChatDisabledReturnsNotFound(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	// Create a chat while chat is still enabled, then disable it: even an
+	// existing chat's read/post endpoints must close once the repo is
+	// chat-disabled.
+	id := createOneRepoChat(t, s, "demo", "")
+	disableRepoChat(t, s, "demo")
+
+	for _, tc := range []struct {
+		name, method, target, body string
+	}{
+		{"list", http.MethodGet, "/api/v1/loops/demo/chats", ""},
+		{"create", http.MethodPost, "/api/v1/loops/demo/chats", ""},
+		{"get", http.MethodGet, "/api/v1/loops/demo/chats/" + id, ""},
+		{"post", http.MethodPost, "/api/v1/loops/demo/chats/" + id + "/messages", `{"text":"hi"}`},
+	} {
+		w := authedAPI(t, s, tc.method, tc.target, tc.body)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s %s status %d, want 404 — body=%s", tc.name, tc.target, w.Code, w.Body.String())
 		}
 	}
 }
