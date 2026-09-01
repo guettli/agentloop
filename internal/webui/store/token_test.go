@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,76 @@ func TestDeleteTokenRevokes(t *testing.T) {
 	// Double-revoke is a 404.
 	if err := s.DeleteToken(tok.ID); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("DeleteToken(missing): want fs.ErrNotExist, got %v", err)
+	}
+}
+
+func TestLookupTokenThrottlesLastUsedWrites(t *testing.T) {
+	s := New(t.TempDir())
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tok, plain, err := s.NewToken("alice", "ci", []string{TokenScopeRead}, time.Time{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtime := func() time.Time {
+		info, err := os.Stat(s.tokenPath(tok.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ModTime()
+	}
+
+	// First lookup persists LastUsedAt.
+	if _, ok, err := s.LookupToken(plain, now); err != nil || !ok {
+		t.Fatalf("LookupToken: ok=%v err=%v", ok, err)
+	}
+	first := mtime()
+
+	// A second lookup a few seconds later must NOT rewrite the file: the write
+	// is throttled and the value is served from the in-memory cache.
+	time.Sleep(10 * time.Millisecond)
+	if _, ok, err := s.LookupToken(plain, now.Add(5*time.Second)); err != nil || !ok {
+		t.Fatalf("LookupToken (throttled): ok=%v err=%v", ok, err)
+	}
+	if got := mtime(); !got.Equal(first) {
+		t.Errorf("LastUsedAt file rewritten within throttle window: %v != %v", got, first)
+	}
+
+	// Once now advances past the throttle window the write goes through again.
+	time.Sleep(10 * time.Millisecond)
+	if _, ok, err := s.LookupToken(plain, now.Add(2*lastUsedThrottle)); err != nil || !ok {
+		t.Fatalf("LookupToken (post-throttle): ok=%v err=%v", ok, err)
+	}
+	if got := mtime(); !got.After(first) {
+		t.Errorf("LastUsedAt file not rewritten after throttle window: %v <= %v", got, first)
+	}
+
+	// The persisted record reflects the most recent flushed timestamp.
+	stored, ok, err := s.GetToken(tok.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetToken: ok=%v err=%v", ok, err)
+	}
+	if !stored.LastUsedAt.Equal(now.Add(2 * lastUsedThrottle)) {
+		t.Errorf("LastUsedAt=%v, want %v", stored.LastUsedAt, now.Add(2*lastUsedThrottle))
+	}
+}
+
+func TestDeleteTokenEvictsCache(t *testing.T) {
+	s := New(t.TempDir())
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tok, plain, err := s.NewToken("alice", "ci", []string{TokenScopeRead}, time.Time{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime the cache with a successful lookup.
+	if _, ok, err := s.LookupToken(plain, now); err != nil || !ok {
+		t.Fatalf("LookupToken: ok=%v err=%v", ok, err)
+	}
+	if err := s.DeleteToken(tok.ID); err != nil {
+		t.Fatalf("DeleteToken: %v", err)
+	}
+	// The revocation must take effect immediately, not after the cache TTL.
+	if _, ok, err := s.LookupToken(plain, now.Add(time.Second)); err != nil || ok {
+		t.Errorf("LookupToken after revoke served from cache: ok=%v err=%v", ok, err)
 	}
 }
 
