@@ -224,11 +224,10 @@ func TestResolveSelectsToolByLabel(t *testing.T) {
 	if len(got.Agents) != 1 || got.Agents[0] != "codex" {
 		t.Errorf("Agents not reset to [codex]: %+v", got.Agents)
 	}
-	// base has no model of its own, so ParseConfig pinned the default into its
-	// GlobalArgs (issue #982); the tool inherits that whole list.
-	if len(got.GlobalArgs) != 3 || got.GlobalArgs[0] != "--approve-all" ||
-		got.GlobalArgs[1] != "--model" || got.GlobalArgs[2] != DefaultAgentModel {
-		t.Errorf("base GlobalArgs (approve-all + pinned model) should be inherited: %+v", got.GlobalArgs)
+	// The selected tool runs codex, so Resolve does NOT pin the Claude default
+	// model (issue #982); the base --approve-all is still inherited, alone.
+	if len(got.GlobalArgs) != 1 || got.GlobalArgs[0] != "--approve-all" {
+		t.Errorf("base GlobalArgs should be inherited without a Claude model pin: %+v", got.GlobalArgs)
 	}
 	if got.Timeout != base.Timeout {
 		t.Errorf("Timeout should inherit base: got %d want %d", got.Timeout, base.Timeout)
@@ -864,32 +863,36 @@ func TestAllAgents(t *testing.T) {
 	}
 }
 
-// TestParseConfigPinsDefaultModel asserts a config that names no model gets the
-// default model pinned into GlobalArgs, so it reaches BOTH the `sessions ensure`
-// pre-step and the prompt dispatch (issue #982).
-func TestParseConfigPinsDefaultModel(t *testing.T) {
+// TestResolvePinsDefaultModel asserts a resolved Claude-only config that names
+// no model gets the default pinned into GlobalArgs, reaching BOTH the prompt
+// dispatch and the `sessions ensure` pre-step where the model binds (#982).
+func TestResolvePinsDefaultModel(t *testing.T) {
 	c, err := ParseConfig([]byte("agent: claude\nglobalArgs:\n  - --approve-all\n"))
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
-	if !hasModelFlag(c.GlobalArgs) {
-		t.Fatalf("GlobalArgs = %v, want a pinned --model", c.GlobalArgs)
+	got := c.Resolve(nil)
+	if !hasModelFlag(got.GlobalArgs) {
+		t.Fatalf("resolved GlobalArgs = %v, want a pinned --model", got.GlobalArgs)
 	}
-	spec := StartSpec{Config: c, Session: "s", PromptPath: "/p.md"}
-	prompt := strings.Join(spec.args(), " ")
-	ensure := strings.Join(spec.ensureSessionArgs(), " ")
+	spec := StartSpec{Config: got, Session: "s", PromptPath: "/p.md"}
 	want := "--model " + DefaultAgentModel
-	if !strings.Contains(prompt, want) {
+	if prompt := strings.Join(spec.args(), " "); !strings.Contains(prompt, want) {
 		t.Errorf("prompt args %q missing %q", prompt, want)
 	}
-	if !strings.Contains(ensure, want) {
+	if ensure := strings.Join(spec.ensureSessionArgs(), " "); !strings.Contains(ensure, want) {
 		t.Errorf("ensure args %q missing %q — the model must be set at session creation too", ensure, want)
+	}
+	// Resolve must not mutate the receiver's GlobalArgs (shared backing slice).
+	if hasModelFlag(c.GlobalArgs) {
+		t.Errorf("Resolve mutated the base config's GlobalArgs: %v", c.GlobalArgs)
 	}
 }
 
-// TestParseConfigRespectsExplicitModel asserts an operator's own model choice —
-// in either globalArgs or promptArgs — is left untouched (no duplicate pin).
-func TestParseConfigRespectsExplicitModel(t *testing.T) {
+// TestResolveRespectsExplicitModel asserts an operator's own model choice — in
+// globalArgs or promptArgs, incl. the `default` opt-out and the `=` form — is
+// left untouched by the default pin.
+func TestResolveRespectsExplicitModel(t *testing.T) {
 	for _, tc := range []struct{ name, yaml string }{
 		{"promptArgs", "agent: claude\npromptArgs: [--model, sonnet]\n"},
 		{"globalArgs", "agent: claude\nglobalArgs: [--model, sonnet]\n"},
@@ -901,27 +904,53 @@ func TestParseConfigRespectsExplicitModel(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseConfig: %v", err)
 			}
-			joined := strings.Join(append(append([]string{}, c.GlobalArgs...), c.PromptArgs...), " ")
+			got := c.Resolve(nil)
+			joined := strings.Join(append(append([]string{}, got.GlobalArgs...), got.PromptArgs...), " ")
 			if n := strings.Count(joined, "--model"); n != 1 {
-				t.Fatalf("args %q have %d --model tokens, want exactly 1 (no default pin over an explicit choice)", joined, n)
+				t.Fatalf("args %q have %d --model tokens, want exactly 1", joined, n)
 			}
 			if strings.Contains(joined, DefaultAgentModel) {
-				t.Errorf("args %q were overridden with the default model despite an explicit choice", joined)
+				t.Errorf("args %q overridden with default model despite an explicit choice", joined)
+			}
+		})
+	}
+}
+
+// TestResolveDoesNotPinModelForNonClaude asserts the Claude default model is not
+// pinned when the resolved agent is not Claude — a non-Claude base, a mixed
+// fallback chain, or a tool that switches to codex — since that id would reach
+// codex/gemini and be rejected (#982).
+func TestResolveDoesNotPinModelForNonClaude(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		labels     []string
+	}{
+		{"codex-only", "agent: codex\n", nil},
+		{"claude-then-codex", "agents: [claude, codex]\n", nil},
+		{"codex-tool-selected", "agent: claude\nglobalArgs: [--approve-all]\ntools:\n  - {name: or, label: ai/or, agent: codex}\n", []string{"ai/or"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := ParseConfig([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			got := c.Resolve(tc.labels)
+			if hasModelFlag(got.GlobalArgs) || hasModelFlag(got.PromptArgs) {
+				t.Errorf("non-Claude resolve must not pin the Claude model: global=%v prompt=%v", got.GlobalArgs, got.PromptArgs)
 			}
 		})
 	}
 }
 
 // TestDefaultAcpxConfigYAMLPinsModel keeps the seeded config.DefaultAcpxConfigYAML
-// in sync with the pinned default: the prefilled config a new repo gets must
-// already carry the model, not rely solely on the parse-time fallback.
+// in sync with the pinned default: the prefilled config a new repo gets already
+// carries the model, so an operator sees it rather than relying on the fallback.
 func TestDefaultAcpxConfigYAMLPinsModel(t *testing.T) {
 	c, err := ParseConfig([]byte(config.DefaultAcpxConfigYAML))
 	if err != nil {
 		t.Fatalf("ParseConfig(DefaultAcpxConfigYAML): %v", err)
 	}
-	joined := strings.Join(c.GlobalArgs, " ")
-	if !strings.Contains(joined, "--model "+DefaultAgentModel) {
+	if joined := strings.Join(c.GlobalArgs, " "); !strings.Contains(joined, "--model "+DefaultAgentModel) {
 		t.Errorf("DefaultAcpxConfigYAML globalArgs = %q, want it to pin %q", joined, DefaultAgentModel)
 	}
 }

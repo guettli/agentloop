@@ -218,18 +218,26 @@ func ParseConfig(data []byte) (*Config, error) {
 	if c.Timeout == 0 {
 		c.Timeout = defaultTimeout
 	}
-	// Pin the model unless the operator already chose one. --model is a
-	// top-level acpx flag, so placing it in GlobalArgs makes it apply at BOTH
-	// the `sessions ensure` pre-step and the prompt dispatch — the ensure step
-	// does not accept agent-scoped PromptArgs, and the model binds at session
-	// creation, so a pin only in PromptArgs would arrive too late (issue #982).
-	if !hasModelFlag(c.GlobalArgs) && !hasModelFlag(c.PromptArgs) {
-		c.GlobalArgs = append(c.GlobalArgs, "--model", DefaultAgentModel)
-	}
 	if err := validateTools(c.Tools); err != nil {
 		return nil, err
 	}
 	return &c, nil
+}
+
+// allClaude reports whether every agent in the (already-defaulted, non-empty)
+// list is "claude" — the precondition for pinning the Claude DefaultAgentModel
+// fleet-wide without breaking a codex/gemini fallback. An empty list is treated
+// as not-all-claude so the caller pins nothing on a malformed config.
+func allClaude(agents []string) bool {
+	if len(agents) == 0 {
+		return false
+	}
+	for _, a := range agents {
+		if a != "claude" {
+			return false
+		}
+	}
+	return true
 }
 
 // hasModelFlag reports whether args already selects an agent model, i.e. it
@@ -285,6 +293,7 @@ func (c *Config) Resolve(labels []string) *Config {
 	if c == nil {
 		return nil
 	}
+	var out *Config
 	if len(c.Tools) > 0 {
 		present := make(map[string]bool, len(labels))
 		for _, l := range labels {
@@ -292,7 +301,9 @@ func (c *Config) Resolve(labels []string) *Config {
 		}
 		for i := range c.Tools {
 			if present[c.Tools[i].Label] {
-				return c.applyTool(&c.Tools[i])
+				out = c.applyTool(&c.Tools[i])
+				out.pinDefaultModel()
+				return out
 			}
 		}
 	}
@@ -305,7 +316,29 @@ func (c *Config) Resolve(labels []string) *Config {
 		base.Env = copied
 	}
 	base.Tools = nil
-	return &base
+	out = &base
+	out.pinDefaultModel()
+	return out
+}
+
+// pinDefaultModel adds the fleet default model to GlobalArgs when this resolved
+// config runs Claude-only and names no model of its own (issue #982).
+//
+// --model is a top-level acpx flag, so placing it in GlobalArgs makes it apply
+// at BOTH the `sessions ensure` pre-step (which does not accept agent-scoped
+// PromptArgs, and is where the model binds at session creation) and the prompt
+// dispatch — a pin only in PromptArgs would arrive too late.
+//
+// Done on the resolved config, not at parse time: DefaultAgentModel is a Claude
+// model id, and a tool override or fallback that switches to codex/gemini would
+// otherwise inherit it via shared GlobalArgs and hand that agent an id it
+// rejects. GlobalArgs is copied before the append so a config that shares its
+// backing slice (Resolve's *c copy, or a tool inheriting the base) is not
+// mutated. A mixed-agent config must pin its own model.
+func (c *Config) pinDefaultModel() {
+	if allClaude(c.Agents) && !hasModelFlag(c.GlobalArgs) && !hasModelFlag(c.PromptArgs) {
+		c.GlobalArgs = append(append([]string(nil), c.GlobalArgs...), "--model", DefaultAgentModel)
+	}
 }
 
 // ResolvedTool returns the name of the tool Resolve would select for the given
