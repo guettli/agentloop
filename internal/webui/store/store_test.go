@@ -155,6 +155,26 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeleteSessionEvictsCache(t *testing.T) {
+	s := New(t.TempDir())
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sess, err := s.NewSession("frank", time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime the cache.
+	if _, ok, err := s.GetSession(sess.Token, now); err != nil || !ok {
+		t.Fatalf("GetSession: ok=%v err=%v", ok, err)
+	}
+	if err := s.DeleteSession(sess.Token); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	// Logout must take effect immediately, not after the cache TTL.
+	if _, ok, _ := s.GetSession(sess.Token, now); ok {
+		t.Fatal("deleted session served from cache")
+	}
+}
+
 func TestTransientPopAndExpiry(t *testing.T) {
 	s := New(t.TempDir())
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)

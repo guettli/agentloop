@@ -387,3 +387,38 @@ func TestApplyHintsCopiesPrioritySets(t *testing.T) {
 			r.PriorityIssues, r.PriorityPRs, r.OpenedIssues)
 	}
 }
+
+// TestApplyHintsMapsChatFinalizeOnly pins the chat-finalize narrowing through
+// the same daemon→Runner seam, including the opened-ack race guard (issue #1295).
+func TestApplyHintsMapsChatFinalizeOnly(t *testing.T) {
+	tests := []struct {
+		name   string
+		hints  *loopHints
+		opened *loopHints
+		want   bool
+	}{
+		{"finalize hint", &loopHints{ChatFinalizeOnly: true}, nil, true},
+		{"no hint", &loopHints{}, nil, false},
+		{
+			name:   "finalize hint racing an opened-issue ack",
+			hints:  &loopHints{ChatFinalizeOnly: true},
+			opened: &loopHints{Issues: map[int]bool{7: true}},
+			want:   false,
+		},
+		{
+			name:   "finalize hint with an empty opened set",
+			hints:  &loopHints{ChatFinalizeOnly: true},
+			opened: &loopHints{Issues: map[int]bool{}},
+			want:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &loop.Runner{}
+			applyHints(r, tc.hints, tc.opened)
+			if r.ChatFinalizeOnly != tc.want {
+				t.Errorf("ChatFinalizeOnly = %v, want %v", r.ChatFinalizeOnly, tc.want)
+			}
+		})
+	}
+}

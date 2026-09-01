@@ -280,3 +280,61 @@ func TestWidenToFullTickHandlesEmpty(t *testing.T) {
 	widenToFullTick(nil)                     // must not panic
 	widenToFullTick(map[string]*loopHints{}) // must not panic
 }
+
+// TestMarkChatFinalizeAloneNarrowsTheTick proves a lone worker-completion wake
+// narrows the loop's tick to the repo-chat sweep (issue #1295).
+func TestMarkChatFinalizeAloneNarrowsTheTick(t *testing.T) {
+	h := newTickHints()
+	h.markChatFinalize("demo")
+	drained, loopOnly := h.drain()
+	if !loopOnly {
+		t.Error("a chat-finalize wake is loop-scoped like every other event wake")
+	}
+	e := drained["demo"]
+	if e == nil {
+		t.Fatal("no hint entry for demo")
+	}
+	if !e.ChatFinalizeOnly {
+		t.Error("ChatFinalizeOnly = false, want true")
+	}
+	if e.RepoTriggerOnly {
+		t.Error("RepoTriggerOnly = true, want false")
+	}
+}
+
+// TestMarkChatFinalizeYieldsToAnyOtherWake proves a chat-finalize wake never
+// narrows a tick that another wake also needs — including a push, since the two
+// narrow flags are mutually exclusive and must promote to a full tick. Both
+// orderings, because deliveries race.
+func TestMarkChatFinalizeYieldsToAnyOtherWake(t *testing.T) {
+	tests := []struct {
+		name string
+		mark func(h *tickHints)
+	}{
+		{"issue hint then finalize", func(h *tickHints) { h.add("demo", 7); h.markChatFinalize("demo") }},
+		{"finalize then issue hint", func(h *tickHints) { h.markChatFinalize("demo"); h.add("demo", 7) }},
+		{"PR hint then finalize", func(h *tickHints) { h.addPR("demo", 7); h.markChatFinalize("demo") }},
+		{"finalize then PR hint", func(h *tickHints) { h.markChatFinalize("demo"); h.addPR("demo", 7) }},
+		{"loop wake then finalize", func(h *tickHints) { h.markLoopOnly("demo"); h.markChatFinalize("demo") }},
+		{"finalize then loop wake", func(h *tickHints) { h.markChatFinalize("demo"); h.markLoopOnly("demo") }},
+		{"push then finalize", func(h *tickHints) { h.markRepoTrigger("demo"); h.markChatFinalize("demo") }},
+		{"finalize then push", func(h *tickHints) { h.markChatFinalize("demo"); h.markRepoTrigger("demo") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTickHints()
+			tc.mark(h)
+			drained, _ := h.drain()
+			e := drained["demo"]
+			if e == nil {
+				t.Fatal("no hint entry for demo")
+			}
+			if e.ChatFinalizeOnly {
+				t.Error("ChatFinalizeOnly = true; a second wake must widen to a full tick")
+			}
+			if e.RepoTriggerOnly {
+				t.Error("RepoTriggerOnly = true; a coincident finalize+push must widen to a full tick")
+			}
+		})
+	}
+}

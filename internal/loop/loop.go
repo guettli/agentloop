@@ -229,6 +229,18 @@ type Runner struct {
 	// A fresh Runner is built per tick, so this naturally resets each round.
 	RepoTriggerOnly bool
 
+	// ChatFinalizeOnly narrows this tick to the repo-chat sweep (scanRepoChats)
+	// and skips everything else — the forge preflight, the label sweep, the
+	// prompts, the polls, the body sweeps. Set by a worker-completion wake
+	// (issue #1295): when a chat run's worker finishes, appending its reply to
+	// the thread is a tiny local write that needs none of the rest of the
+	// reconcile, so paying for a full pass just to surface one reply is pure
+	// cost. The daemon clears it if any other wake for the same loop lands
+	// before the tick drains, so a finalize event arriving alongside a webhook
+	// still runs the whole tick. Periodic safety-net ticks leave it false.
+	// A fresh Runner is built per tick, so this naturally resets each round.
+	ChatFinalizeOnly bool
+
 	// OpenedIssues is the per-tick "freshly opened" hint set: issue numbers
 	// the webhook layer reported as issues/opened since the previous tick.
 	// syncWaitStateForOpenIssues visits these issues first when it sweeps the
@@ -499,6 +511,22 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		end := r.now()
 		r.Metrics.RecordTick(r.Repo.Name, r.stats.snapshot(), end.Sub(tickStart), end, runErr)
 	}()
+	// Worker-completion wake (issue #1295): append a finished chat run's reply
+	// and nothing else. Placed before the forge preflight because the repo-chat
+	// lane has no forge issue and finalize touches only local files (read the
+	// run's output, append one line to the private thread) — it needs neither
+	// write access nor labels, so a full pass would be pure cost for a one-line
+	// append. Idempotent, so a redundant finalize wake (or the safety-net tick)
+	// is a harmless no-op. The dispatch half of scanRepoChats still runs here,
+	// but it only acts on a chat with a pending human message and is a no-op
+	// otherwise, so a pure finalize wake does just the append.
+	if r.ChatFinalizeOnly {
+		r.stats.chatFinalizeOnly = true
+		if err := r.scanRepoChats(ctx); err != nil {
+			return fmt.Errorf("scan repo chats: %w", err)
+		}
+		return nil
+	}
 	// Preflight: a loop whose forge identity lacks push access to its repo
 	// cannot make progress, and every write deeper down comes back as a
 	// misleading 404 "not found" from GitHub (issue #468). Detect the missing

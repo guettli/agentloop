@@ -221,7 +221,7 @@ func newActionTestServer(t *testing.T) (*Server, *fakeForge, *fakeVerifier) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(loopDir, "demo", "config.yaml"),
-		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\n"), 0o644); err != nil {
+		[]byte("repoURL: https://example.com/x/y\nusernames: [alice]\nchat:\n  enabled: true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(loopDir, "demo", "prompts", "plan.md"),

@@ -84,21 +84,17 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The runstore gRPC server is started further down, once the tick
+			// wake machinery (hints + queueTick) exists: its output-close
+			// callback wakes the owning loop to finalize a finished chat run
+			// promptly (issue #1295). Bind the listener here so a port clash
+			// still fails fast, before the rest of daemon setup.
+			var runstoreListener net.Listener
 			if backend == runstore.BackendGRPC {
-				lis, err := net.Listen("tcp", runstoreAddr)
+				runstoreListener, err = net.Listen("tcp", runstoreAddr)
 				if err != nil {
 					return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
 				}
-				// credentialHome is the leader's $HOME, under which its durable
-				// Claude credential lives; the server packs/unpacks it for PV-free
-				// workers that pull it before a run and push the refreshed copy back.
-				credentialHome := os.Getenv("HOME")
-				go func() {
-					if serveErr := runstore.Serve(lis, resolvedData, credentialHome, os.Getenv("RUNSTORE_TOKEN")); serveErr != nil {
-						slog.Error("runstore gRPC server stopped", "err", serveErr)
-					}
-				}()
-				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
 
 			originList := splitOrigins(origins)
@@ -174,6 +170,34 @@ func newDaemonCmd() *cobra.Command {
 				openedHints.add(loopName, issue)
 				hints.add(loopName, issue)
 				queueTick()
+			}
+
+			// Start the runstore gRPC server now that the wake machinery exists.
+			// Its output-close callback fires when a PV-free worker finishes
+			// writing output.json; for a repo-chat run (a synthetic key at or
+			// above ReservedChatKeyBase) it wakes the owning loop with a
+			// finalize-only hint so the reply is appended within seconds instead
+			// of on the next periodic tick (issue #1295). The callback runs on
+			// the gRPC handler goroutine, so it only records a hint and does a
+			// non-blocking tick enqueue — never blocking the worker's RPC.
+			if runstoreListener != nil {
+				credentialHome := os.Getenv("HOME")
+				onOutputClosed := func(ref runstore.RunRef) {
+					if ref.Issue < runstore.ReservedChatKeyBase {
+						return // a per-issue run; its lane is reaped on the tick as before
+					}
+					slog.Info("chat run output closed; queueing finalize tick",
+						"component", "daemon", "loop", ref.Loop)
+					hints.markChatFinalize(ref.Loop)
+					queueTick()
+				}
+				go func() {
+					if serveErr := runstore.Serve(runstoreListener, resolvedData, credentialHome,
+						os.Getenv("RUNSTORE_TOKEN"), runstore.WithOutputClosed(onOutputClosed)); serveErr != nil {
+						slog.Error("runstore gRPC server stopped", "err", serveErr)
+					}
+				}()
+				slog.Info("runstore gRPC server listening", "addr", runstoreAddr, "base", resolvedData, "credential_home", credentialHome)
 			}
 
 			// One registry per process is shared between the tick worker and

@@ -193,6 +193,12 @@ type Config struct {
 	// wrapper; tests inject a fake so no network is touched.
 	NewForgeClient ForgeClientFactory
 
+	// ListForgeRepos lists the repositories owned by the caller's connected
+	// forge login, for the Add-repo "Browse my repos" picker (issue #1095). nil
+	// installs a tracker.ListReposForOwner wrapper; tests inject a fake so no
+	// network is touched.
+	ListForgeRepos ForgeRepoLister
+
 	// SPA, when non-nil, is the built single-page app served from `/` and
 	// `/assets/*` (issue #448). The daemon sets it from internal/webui/spa.FS
 	// whenever a bundle is embedded; nil leaves `/` unrouted (404),
@@ -319,6 +325,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.NewForgeClient == nil {
 		cfg.NewForgeClient = defaultForgeClientFactory
+	}
+	if cfg.ListForgeRepos == nil {
+		cfg.ListForgeRepos = defaultForgeRepoLister
 	}
 	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth()}
 	s.routes()
