@@ -60,7 +60,14 @@ export interface paths {
          */
         get: operations["listLoopIssues"];
         put?: never;
-        post?: never;
+        /**
+         * Open a new issue on the loop's forge repository.
+         * @description Files a fresh issue on the forge as the caller's forge user and labels
+         *     it `loop/plan` so the loop picks it up and runs the planning step. This
+         *     is the direct issue-creation path behind the Web UI's "New issue"
+         *     buttons — it never routes through the repo chat (issue #1061).
+         */
+        post: operations["createLoopIssue"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3099,6 +3106,23 @@ export interface components {
             /** @description Comment markdown, posted as the caller's forge user. */
             body: string;
         };
+        /** @description Body for `POST /api/v1/loops/{loop}/issues`. */
+        CreateIssueRequest: {
+            /** @description Issue title (required). */
+            title: string;
+            /** @description Issue body markdown. Optional; redacted before it reaches the forge. */
+            body?: string;
+        };
+        /** @description The issue opened by `POST /api/v1/loops/{loop}/issues`. */
+        CreatedIssueView: {
+            /**
+             * Format: int32
+             * @description The new issue's number on the forge.
+             */
+            number: number;
+            /** @description Web URL of the created issue on the forge. */
+            url: string;
+        };
         /** @description Body for `POST .../chat/messages`. */
         ChatMessageRequest: {
             /** @description Markdown-formatted message text. Never leaves the PVC. */
@@ -3482,6 +3506,46 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    createLoopIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Loop name (matches the `repo.name` column in the config DB). */
+                loop: components["parameters"]["LoopName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIssueRequest"];
+            };
+        };
+        responses: {
+            /** @description The created issue. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedIssueView"];
+                };
+            };
+            /** @description Empty or invalid issue title. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["ForgeNotConnected"];
         };
     };
     getIssue: {

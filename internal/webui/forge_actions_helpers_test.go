@@ -46,6 +46,7 @@ type fakeForge struct {
 	closeErr   error
 	closePRErr error
 	reopenErr  error
+	createErr  error
 
 	setLabels [][]string
 	comments  []string
@@ -53,7 +54,14 @@ type fakeForge struct {
 	closes    []int
 	closePRs  []int
 	reopens   []int
+	creates   []createIssueCall
 	gotToken  string
+}
+
+type createIssueCall struct {
+	title  string
+	body   string
+	labels []string
 }
 
 type mergePRCall struct {
@@ -79,6 +87,14 @@ func (f *fakeForge) CreateComment(_ context.Context, _ int, body string) error {
 	}
 	f.comments = append(f.comments, body)
 	return nil
+}
+
+func (f *fakeForge) CreateIssue(_ context.Context, title, body string, labels []string) (forges.Issue, error) {
+	if f.createErr != nil {
+		return forges.Issue{}, f.createErr
+	}
+	f.creates = append(f.creates, createIssueCall{title: title, body: body, labels: append([]string(nil), labels...)})
+	return f.issue, nil
 }
 
 func (f *fakeForge) MergePR(_ context.Context, number int, method string) error {

@@ -228,6 +228,47 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+    post:
+      operationId: createLoopIssue
+      tags: [actions]
+      summary: Open a new issue on the loop's forge repository.
+      description: |
+        Files a fresh issue on the forge as the caller's forge user and labels
+        it `loop/plan` so the loop picks it up and runs the planning step. This
+        is the direct issue-creation path behind the Web UI's "New issue"
+        buttons — it never routes through the repo chat (issue #1061).
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/LoopName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateIssueRequest"
+      responses:
+        "201":
+          description: The created issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedIssueView"
+        "400":
+          description: Empty or invalid issue title.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
 
   /api/v1/loops/{loop}/issues/{number}:
     get:
@@ -5038,6 +5079,35 @@ components:
           type: string
           minLength: 1
           description: Comment markdown, posted as the caller's forge user.
+
+    CreateIssueRequest:
+      type: object
+      description: Body for `POST /api/v1/loops/{loop}/issues`.
+      additionalProperties: false
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          description: Issue title (required).
+        body:
+          type: string
+          description: |
+            Issue body markdown. Optional; redacted before it reaches the forge.
+
+    CreatedIssueView:
+      type: object
+      description: The issue opened by `POST /api/v1/loops/{loop}/issues`.
+      additionalProperties: false
+      required: [number, url]
+      properties:
+        number:
+          type: integer
+          format: int32
+          description: The new issue's number on the forge.
+        url:
+          type: string
+          description: Web URL of the created issue on the forge.
 
     ChatMessageRequest:
       type: object
