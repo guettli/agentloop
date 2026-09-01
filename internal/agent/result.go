@@ -562,35 +562,114 @@ func overwriteUsageBreakdown(res *Result, u usageBreakdown) {
 	res.TotalTokens = u.TotalTokens
 }
 
-// rateLimitResetRE matches the "resets <H>(:MM)? (am|pm) (UTC)" tail of an
-// Anthropic quota error like "Internal error: You've hit your limit · resets
-// 9am (UTC)" / "resets 10:30pm (UTC)". The "(UTC)" suffix is required: Claude
-// renders the reset time in the caller's local zone by default and only marks
-// it (UTC) when acpx asks for UTC, so without it we cannot trust the value.
-var rateLimitResetRE = regexp.MustCompile(`(?i)resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)`)
+// rateLimitResetRE matches the "resets [<Mon> <D>, ] <H>(:MM)? (am|pm) (<zone>)"
+// tail of an Anthropic quota error. It covers both shapes Claude emits:
+//   - the hourly / extra-usage limit: "You've hit your limit · resets 9am (UTC)"
+//     / "resets 10:30pm (UTC)" — a bare clock time.
+//   - the weekly limit: "You've hit your weekly limit · resets Aug 24, 3pm
+//     (Europe/Berlin)" — a full calendar date that can be days out (issue #1145).
+//
+// The parenthesised zone is required and must resolve (UTC, or an IANA name
+// like Europe/Berlin): Claude renders the reset time in the caller's local zone
+// and only names the zone we can trust it against when acpx asks for it, so
+// without a loadable zone we cannot anchor the clock time to a real instant.
+// Groups: 1=month (opt), 2=day (opt), 3=hour, 4=minute (opt), 5=am/pm, 6=zone.
+var rateLimitResetRE = regexp.MustCompile(`(?i)resets\s+(?:([a-z]{3,9})\.?\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)`)
 
-// RateLimitReset returns the next UTC time named by an Anthropic quota error
-// like "You've hit your limit · resets 9am (UTC)" / "resets 10:30pm (UTC)".
-// ok=false when msg does not match. When the named clock time is at or before
-// now (in UTC), it rolls forward by 24h so the caller never schedules a wait
-// in the past.
+// weeklyLimitRE matches the "weekly limit" phrasing Anthropic uses for the
+// multi-day quota, distinct from the hourly / extra-usage limit. The Web UI
+// keys the banner heading off this so an operator can tell a short hourly
+// cooldown apart from a week-long park (issue #1145).
+var weeklyLimitRE = regexp.MustCompile(`(?i)weekly limit`)
+
+// RateLimitScope classifies which Anthropic quota an error message reports.
+// RateLimitScopeWeekly is the multi-day weekly cap; the empty string is the
+// default (hourly / extra-usage) limit. The value is persisted in cooldown.json
+// and surfaced through the agent-quota API so the banner can render a distinct
+// heading (issue #1145).
+const (
+	RateLimitScopeWeekly  = "weekly"
+	RateLimitScopeDefault = ""
+)
+
+// RateLimitScope reports the quota scope named by an Anthropic error message:
+// RateLimitScopeWeekly when it is a weekly-limit hit, RateLimitScopeDefault
+// otherwise (including non-quota messages — callers gate on RateLimitReset /
+// ErrorKind for whether it is a quota error at all).
+func RateLimitScope(msg string) string {
+	if weeklyLimitRE.MatchString(msg) {
+		return RateLimitScopeWeekly
+	}
+	return RateLimitScopeDefault
+}
+
+// monthByName maps the abbreviated and full English month names Claude uses in
+// a weekly-limit reset date ("Aug 24" / "August 24") to a time.Month. Lookup is
+// lower-cased and trailing-dot-stripped by parseResetMonth.
+var monthByName = map[string]time.Month{
+	"jan": time.January, "january": time.January,
+	"feb": time.February, "february": time.February,
+	"mar": time.March, "march": time.March,
+	"apr": time.April, "april": time.April,
+	"may": time.May,
+	"jun": time.June, "june": time.June,
+	"jul": time.July, "july": time.July,
+	"aug": time.August, "august": time.August,
+	"sep": time.September, "sept": time.September, "september": time.September,
+	"oct": time.October, "october": time.October,
+	"nov": time.November, "november": time.November,
+	"dec": time.December, "december": time.December,
+}
+
+func parseResetMonth(s string) (time.Month, bool) {
+	m, ok := monthByName[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")]
+	return m, ok
+}
+
+// loadResetZone resolves the parenthesised zone in a reset message to a
+// *time.Location. "UTC" is honoured directly; any other value must be a
+// loadable IANA name (e.g. Europe/Berlin). A bare abbreviation like "PST" that
+// LoadLocation cannot resolve returns ok=false, so the caller refuses to guess
+// at an instant it cannot anchor.
+func loadResetZone(tz string) (*time.Location, bool) {
+	tz = strings.TrimSpace(tz)
+	if strings.EqualFold(tz, "UTC") {
+		return time.UTC, true
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, false
+	}
+	return loc, true
+}
+
+// RateLimitReset returns the next UTC time named by an Anthropic quota error.
+// It handles both the bare-clock hourly limit ("resets 9am (UTC)") and the
+// dated weekly limit ("resets Aug 24, 3pm (Europe/Berlin)", issue #1145).
+// ok=false when msg does not match or its zone cannot be resolved.
+//
+// A bare clock time with no date is anchored to today in the named zone and
+// rolled forward 24h when already at or past now — the hourly limit always
+// resets within the day. A dated reset is scheduled on the exact calendar day
+// named (weekly resets are genuinely days out) and only rolls forward a year
+// when the named date has already passed, guarding the Dec→Jan boundary.
 func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 	m := rateLimitResetRE.FindStringSubmatch(msg)
 	if m == nil {
 		return time.Time{}, false
 	}
-	hour, err := strconv.Atoi(m[1])
+	hour, err := strconv.Atoi(m[3])
 	if err != nil || hour < 1 || hour > 12 {
 		return time.Time{}, false
 	}
 	minute := 0
-	if m[2] != "" {
-		minute, err = strconv.Atoi(m[2])
+	if m[4] != "" {
+		minute, err = strconv.Atoi(m[4])
 		if err != nil || minute < 0 || minute > 59 {
 			return time.Time{}, false
 		}
 	}
-	switch strings.ToLower(m[3]) {
+	switch strings.ToLower(m[5]) {
 	case "am":
 		if hour == 12 {
 			hour = 0
@@ -602,12 +681,31 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 	default:
 		return time.Time{}, false
 	}
-	nowUTC := now.UTC()
-	reset := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), hour, minute, 0, 0, time.UTC)
-	if !reset.After(nowUTC) {
+	loc, ok := loadResetZone(m[6])
+	if !ok {
+		return time.Time{}, false
+	}
+	nowLoc := now.In(loc)
+	if m[1] != "" && m[2] != "" {
+		month, ok := parseResetMonth(m[1])
+		if !ok {
+			return time.Time{}, false
+		}
+		day, err := strconv.Atoi(m[2])
+		if err != nil || day < 1 || day > 31 {
+			return time.Time{}, false
+		}
+		reset := time.Date(nowLoc.Year(), month, day, hour, minute, 0, 0, loc)
+		if reset.Before(nowLoc) {
+			reset = time.Date(nowLoc.Year()+1, month, day, hour, minute, 0, 0, loc)
+		}
+		return reset.UTC(), true
+	}
+	reset := time.Date(nowLoc.Year(), nowLoc.Month(), nowLoc.Day(), hour, minute, 0, 0, loc)
+	if !reset.After(nowLoc) {
 		reset = reset.Add(24 * time.Hour)
 	}
-	return reset, true
+	return reset.UTC(), true
 }
 
 // transientErrorRE matches agent error messages that signal a transient
