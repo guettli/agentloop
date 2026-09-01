@@ -53,6 +53,17 @@
     if (!pr) return subject;
     return subject.replace(/\s*\(#\d+\)\s*$/, "");
   }
+
+  // commitTitles maps a full commit SHA to its subject (first line) from the
+  // embedded changelog, so the install-history table can show a title next to
+  // each SHA. Commits older than the embedded window (~100 entries) are absent.
+  const commitTitles = $derived(
+    new Map((view?.commits ?? []).map((c) => [c.sha, c.subject])),
+  );
+
+  function commitTitle(sha: string): string {
+    return commitTitles.get(sha) ?? "—";
+  }
 </script>
 
 <div class="crumbs"><a href={links.dashboard()}>Dashboard</a> / changelog</div>
@@ -86,6 +97,7 @@
         <thead>
           <tr>
             <th>Installed at</th>
+            <th>Commit title</th>
             <th>Version</th>
             <th>Commit</th>
             <th>Host</th>
@@ -95,6 +107,7 @@
           {#each view.installs as e (e.firstSeenAt + "-" + e.commit)}
             <tr>
               <td>{fmtInstalledAt(e.firstSeenAt)}</td>
+              <td class="title">{commitTitle(e.commit)}</td>
               <td>{e.version || "—"}</td>
               <td>
                 {#if e.commit}
