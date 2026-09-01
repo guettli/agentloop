@@ -236,6 +236,9 @@ func (h *apiHandler) ListRepoChats(w http.ResponseWriter, r *http.Request, loopN
 	if !ok {
 		return
 	}
+	if !h.repoChatEnabled(w, loopName) {
+		return
+	}
 	chats, err := listRepoChatSummaries(h.s.cfg.Data.DataDir, loopName)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -252,6 +255,9 @@ func (h *apiHandler) ListRepoChats(w http.ResponseWriter, r *http.Request, loopN
 func (h *apiHandler) CreateRepoChat(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
+		return
+	}
+	if !h.repoChatEnabled(w, loopName) {
 		return
 	}
 	info, err := createRepoChat(h.s.cfg.Data.DataDir, loopName, h.s.now())
@@ -273,6 +279,9 @@ func (h *apiHandler) CreateRepoChat(w http.ResponseWriter, r *http.Request, loop
 func (h *apiHandler) GetRepoChat(w http.ResponseWriter, r *http.Request, loopName apiv1.LoopName, chatID apiv1.ChatID, params apiv1.GetRepoChatParams) {
 	fc, ok := h.forgeClientFor(w, r, loopName)
 	if !ok {
+		return
+	}
+	if !h.repoChatEnabled(w, loopName) {
 		return
 	}
 	if !h.repoChatExists(w, loopName, chatID) {
@@ -311,6 +320,9 @@ func (h *apiHandler) PostRepoChatMessage(w http.ResponseWriter, r *http.Request,
 	if !ok {
 		return
 	}
+	if !h.repoChatEnabled(w, loopName) {
+		return
+	}
 	if !h.repoChatExists(w, loopName, chatID) {
 		return
 	}
@@ -329,6 +341,33 @@ func (h *apiHandler) PostRepoChatMessage(w http.ResponseWriter, r *http.Request,
 		h.s.cfg.OnWebhook(loopName)
 	}
 	writeJSON(w, http.StatusAccepted, toChatMessageView(msg))
+}
+
+// repoChatEnabled reports whether repo chat is turned on for the loop, writing
+// a 404 (or 500) and returning false when it is not. The loop lane that
+// answers chats (scanRepoChats) no-ops unless Chat.Enabled, so without this
+// gate a user could open a chat and post messages against a chat-disabled repo
+// and never get a reply — the message just accumulates unanswered (issue
+// #1283). Gating the HTTP surface on the same flag the lane uses keeps the two
+// in lockstep, matching the "the REST endpoints return 404" contract in
+// config.ChatConfig.
+func (h *apiHandler) repoChatEnabled(w http.ResponseWriter, loopName string) bool {
+	repo, err := h.s.cfg.Data.FindRepo(loopName)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound,
+				fmt.Sprintf("loop %q not found", loopName))
+		} else {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+		return false
+	}
+	if repo.Config == nil || !repo.Config.Chat.Enabled {
+		writeJSONError(w, http.StatusNotFound,
+			fmt.Sprintf("repo chat is disabled for loop %q", loopName))
+		return false
+	}
+	return true
 }
 
 // repoChatExists writes a 404 (or 500) and returns false when the chat dir is
