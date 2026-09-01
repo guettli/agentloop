@@ -37,6 +37,17 @@
   const soonest = $derived(status?.soonestLimitedUntil ?? "");
   const loops = $derived(status?.loops ?? []);
 
+  // The weekly cap resets days out, not hours — give it its own heading so an
+  // operator does not read a week-long park as a routine hourly cooldown
+  // (issue #1145).
+  const weekly = $derived(status?.scope === "weekly");
+  const heading = $derived(
+    weekly ? "Claude weekly limit reached" : "Claude API rate-limited",
+  );
+  // Claude's own message, echoed verbatim so the operator sees exactly what was
+  // reported rather than only our derived countdown (issue #1145).
+  const message = $derived(status?.message ?? "");
+
   // A cooldown that has already elapsed on the browser clock: the daemon
   // will clear it on its next tick, so hide the banner immediately rather
   // than showing "resumes in 0s" for up to 30s while we wait to refresh.
@@ -51,12 +62,15 @@
 
 {#if show}
   <div class="agentquota-banner" role="status" aria-live="polite">
-    <strong>Claude API rate-limited</strong> — the agent hit the Anthropic
-    quota; runs resume in
+    <strong>{heading}</strong> — the agent hit the Anthropic quota; runs resume
+    in
     <span class="countdown">{formatCountdown(soonest, now)}</span>
     <span class="muted">
       ({loops.length} loop{loops.length === 1 ? "" : "s"} paused{#if loops.length > 0}: {loops.map((l) => l.name).join(", ")}{/if})
     </span>
+    {#if message}
+      <div class="original">{message}</div>
+    {/if}
   </div>
 {/if}
 
@@ -75,5 +89,10 @@
   .muted {
     opacity: 0.75;
     margin-left: 0.5rem;
+  }
+  .original {
+    margin-top: 0.25rem;
+    font-style: italic;
+    opacity: 0.85;
   }
 </style>

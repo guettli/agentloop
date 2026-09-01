@@ -2071,7 +2071,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			authHoldArmed = true
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
-		if until, ok := rateLimitWait(res, r.now()); ok {
+		if until, scope, ok := rateLimitWait(res, r.now()); ok {
 			runBranch, runErrorKind = "rate-limit", computeErrorKind(res, false)
 			// A pure rate-limit hit with zero cost did no billable work, so
 			// its per-run directory (acpx-config, prompt.md, output.json,
@@ -2088,7 +2088,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			} else {
 				writeRunStats(runDir, res, res.Success, true, false, r.now())
 			}
-			if err := r.setCooldown(until); err != nil {
+			if err := r.setRateLimitCooldown(until, scope, rateLimitMessage(res)); err != nil {
 				return err
 			}
 			_ = lock.Release(r.lockPath(issue.Number))
@@ -5782,6 +5782,15 @@ func conflictFixBody(pr *tracker.PR, base string) string {
 // AgentLoop UI for the operator-visible details instead. See issue #574.
 var rateLimitAccountRE = regexp.MustCompile(`\s*\(account: [^)]+\)`)
 
+// rateLimitMessage returns the Anthropic quota error text with the private
+// "(account: <email>)" suffix stripped, ready to persist in cooldown.json and
+// surface verbatim in the Web UI banner (issue #1145). The account email is an
+// operator secret (see rateLimitAccountRE) and must not travel with the
+// message.
+func rateLimitMessage(res agent.Result) string {
+	return strings.TrimSpace(rateLimitAccountRE.ReplaceAllString(res.ErrorMessage, ""))
+}
+
 // rateLimitMaxWait guards against a malformed or poisoned reset time in a
 // parsed Anthropic quota error: the parser rolls forward by 24h when the
 // named clock time is at or before now (see agent.RateLimitReset), so a
@@ -5790,6 +5799,14 @@ var rateLimitAccountRE = regexp.MustCompile(`\s*\(account: [^)]+\)`)
 // (typical resets are minutes to a few hours out) and still short enough
 // that a malformed value cannot silently strand the fleet.
 const rateLimitMaxWait = 6 * time.Hour
+
+// weeklyRateLimitMaxWait is the guard-rail for a parsed weekly-limit reset
+// (issue #1145). Anthropic's weekly cap resets on a named calendar date that
+// is legitimately days out, so the 6h hourly cap would clamp it and burn a
+// worker slot retrying against a still-closed window for days. A weekly window
+// is at most seven days; eight days bounds a malformed date without truncating
+// a genuine week-out reset.
+const weeklyRateLimitMaxWait = 8 * 24 * time.Hour
 
 // rateLimitWait classifies a failed agent result as an Anthropic quota error
 // and returns when the quota is expected to reset. It accepts both signals
@@ -5807,20 +5824,30 @@ const rateLimitMaxWait = 6 * time.Hour
 // passed the true reset: 36 of 81 runs in the 2026-07-15..19 window were
 // wasted retries against Anthropic quotas whose real reset was hours away.
 // See issue #935.
-func rateLimitWait(res agent.Result, now time.Time) (time.Time, bool) {
+// The returned scope classifies the quota (agent.RateLimitScopeWeekly for the
+// multi-day weekly cap, empty for the hourly / extra-usage limit) so the
+// cooldown record — and the banner it feeds — can name which limit was hit
+// (issue #1145). A weekly reset uses a wider guard-rail (weeklyRateLimitMaxWait)
+// since its named date is legitimately days out.
+func rateLimitWait(res agent.Result, now time.Time) (time.Time, string, bool) {
+	scope := agent.RateLimitScope(res.ErrorMessage)
 	if t, ok := agent.RateLimitReset(res.ErrorMessage, now); ok {
-		if maxUntil := now.Add(rateLimitMaxWait); t.After(maxUntil) {
+		maxWait := rateLimitMaxWait
+		if scope == agent.RateLimitScopeWeekly {
+			maxWait = weeklyRateLimitMaxWait
+		}
+		if maxUntil := now.Add(maxWait); t.After(maxUntil) {
 			t = maxUntil
 		}
-		return t, true
+		return t, scope, true
 	}
 	if res.ErrorKind == "rate_limit" {
 		// Explicit classification but no parseable reset time: fall back to
 		// a conservative 30-minute wait so the loop still pauses instead of
 		// escalating.
-		return now.Add(30 * time.Minute), true
+		return now.Add(30 * time.Minute), scope, true
 	}
-	return time.Time{}, false
+	return time.Time{}, "", false
 }
 
 // isPureRateLimit reports whether a rate-limit-classified result carries no
@@ -5853,6 +5880,20 @@ type cooldownFile struct {
 	// someone re-authenticated. Empty on rate-limit cooldowns and on legacy
 	// auth files written before issue #794.
 	Creds string `json:"creds,omitempty"`
+
+	// Scope classifies a rate-limit cooldown's Anthropic quota:
+	// agent.RateLimitScopeWeekly for the multi-day weekly cap, empty for the
+	// hourly / extra-usage limit (and for auth / legacy cooldowns). Surfaced
+	// through the agent-quota API so the banner heading can distinguish a
+	// week-long park from a short hourly one (issue #1145).
+	Scope string `json:"scope,omitempty"`
+
+	// Message is the original Anthropic quota error text (account suffix
+	// stripped), e.g. "You've hit your weekly limit · resets Aug 24, 3pm
+	// (Europe/Berlin)". Shown verbatim in the banner so an operator sees
+	// exactly what Claude reported rather than only our derived countdown
+	// (issue #1145). Empty on auth / legacy cooldowns.
+	Message string `json:"message,omitempty"`
 
 	// Detail is the sanitized error the failing run reported when the auth
 	// hold was armed (see setAuthCooldown). The Web UI surfaces it verbatim
@@ -5953,8 +5994,11 @@ func authEpisodeOf(cd cooldownFile) string {
 	return cd.Creds
 }
 
-func (r *Runner) setCooldown(until time.Time) error {
-	return r.writeCooldown(cooldownFile{Until: until})
+// setRateLimitCooldown records an Anthropic-quota cooldown, carrying the quota
+// scope and the original error text so the Web UI banner can name which limit
+// was hit and echo Claude's own message (issue #1145).
+func (r *Runner) setRateLimitCooldown(until time.Time, scope, message string) error {
+	return r.writeCooldown(cooldownFile{Until: until, Scope: scope, Message: message})
 }
 
 // setAuthCooldown records a fleet-wide auth-hold cooldown (issue #733),
