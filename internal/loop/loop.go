@@ -2040,13 +2040,24 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		if errMsg, ok := authFailure(res, runDir); ok {
 			runBranch, runErrorKind, authIsError = "auth", computeErrorKind(res, false), true
 			writeRunStats(runDir, res, res.Success, false, false, r.now())
-			// If .credentials.json was replaced AFTER this run was dispatched, the
-			// operator already reconnected mid-flight. Skip arming the fleet-wide
-			// auth hold and redispatch against the fresh token (issue #1162).
+			// If .credentials.json was replaced AFTER this run was dispatched with
+			// a token that is actually usable, the operator already reconnected
+			// mid-flight. Skip arming the fleet-wide auth hold and redispatch
+			// against the fresh token (issue #1162).
+			//
+			// The mtime alone is not proof of a reconnect: the worker rewrites
+			// .credentials.json at run end (saveCredential in runissue.go), so the
+			// mtime moves after start on *every* run — including one whose token is
+			// expired and unrefreshable. Relying on mtime alone meant an expired
+			// fleet credential never armed the hold and the fleet kept burning runs
+			// that all failed auth (issue #1281). So also require the on-disk
+			// credential to be currently valid (present + unexpired); an expired
+			// credential means the file merely moved while the fleet is still dead,
+			// and the hold must arm.
 			if start, haveStart, sErr := r.store(issue.Number).LatestRunStart(); sErr != nil {
 				return sErr
 			} else if haveStart {
-				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) {
+				if mod, haveMod := agent.CredentialsModTime(os.Getenv("HOME")); haveMod && mod.After(start) && agent.AuthCredentialsValid(os.Getenv("HOME"), r.now()) {
 					authHoldSkipReason = "credentials-modified-after-start"
 					_ = lock.Release(r.lockPath(issue.Number))
 					if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
