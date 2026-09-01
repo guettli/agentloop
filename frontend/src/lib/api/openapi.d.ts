@@ -592,6 +592,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/forge-repos": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the connected forge login's repositories ("Browse my repos").
+         * @description Lists the repositories owned by the forge login the caller's connected
+         *     Personal Access Token resolved to, most-recently-updated first. Powers
+         *     the "Browse my repos" picker in the Add-repo modal: the operator picks
+         *     a row and the Repo URL field is filled from `repoURL`, so a manual
+         *     copy-paste (and its typos) is no longer required (issue #1095).
+         *
+         *     Requires a connected forge identity. When none is connected the body
+         *     carries `code: forge-not-connected` (HTTP 409); the SPA then hides the
+         *     button and shows a hint pointing at the connect-token panel while the
+         *     manual add flow keeps working. A forge that rejects the stored token
+         *     (expired PAT) surfaces as HTTP 502.
+         */
+        get: operations["listMyForgeRepos"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loops/{loop}/issues/{number}/transition": {
         parameters: {
             query?: never;
@@ -3004,6 +3034,58 @@ export interface components {
             /** @description The Personal Access Token. Verified, then stored encrypted. */
             token: string;
         };
+        /**
+         * @description The repositories owned by the caller's connected forge login, returned
+         *     by `GET /api/v1/me/forge-repos`. Powers the "Browse my repos" picker in
+         *     the Add-repo modal (issue #1095).
+         */
+        ForgeReposView: {
+            /**
+             * @description The forge host the listed repositories live on (the connected
+             *     identity's domain, e.g. `github.com`). Echoed so the SPA can label
+             *     the picker without re-deriving it.
+             */
+            forgeBase: string;
+            /**
+             * @description The login's repositories, most-recently-updated first. Empty when
+             *     the account owns no repositories.
+             */
+            repos: components["schemas"]["ForgeRepoSummary"][];
+        };
+        /**
+         * @description One repository in the "Browse my repos" picker. A trimmed projection of
+         *     the forge's repository record — just what the Add-repo form needs to
+         *     fill the URL and let the operator recognise the repo.
+         */
+        ForgeRepoSummary: {
+            /** @description The repository owner (user or org) login. */
+            owner: string;
+            /** @description The repository name (last path segment). */
+            name: string;
+            /** @description `owner/name`, shown as the picker's primary label. */
+            fullName: string;
+            /**
+             * @description The web URL used to fill the Add-repo form's Repo URL field — the
+             *     same shape the operator would paste (e.g.
+             *     `https://github.com/owner/repo`).
+             */
+            repoURL: string;
+            /** @description The repository's forge web page. */
+            htmlURL: string;
+            /** @description Whether the repository is private. */
+            private: boolean;
+            /** @description Whether the repository is a fork. */
+            fork: boolean;
+            /** @description Whether the repository is archived (read-only on the forge). */
+            archived: boolean;
+            /** @description The repository description, if any. */
+            description?: string;
+            /**
+             * Format: date-time
+             * @description Last update time reported by the forge. Omitted if unknown.
+             */
+            updatedAt?: string;
+        };
         /** @description Body for `POST .../transition`. */
         IssueTransitionRequest: {
             /**
@@ -4049,6 +4131,52 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    listMyForgeRepos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The connected login's repositories. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForgeReposView"];
+                };
+            };
+            /**
+             * @description Forge-identity support is not configured on this server
+             *     (AGENTLOOP_TOKEN_ENC_KEY unset), so no token can be stored or read.
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["ForgeNotConnected"];
+            /**
+             * @description The forge could not be reached or rejected the stored token (for
+             *     example an expired PAT). The verbatim forge error is returned.
+             */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     transitionIssue: {

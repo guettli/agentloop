@@ -986,6 +986,54 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /api/v1/me/forge-repos:
+    get:
+      operationId: listMyForgeRepos
+      tags: [me]
+      summary: List the connected forge login's repositories ("Browse my repos").
+      description: |
+        Lists the repositories owned by the forge login the caller's connected
+        Personal Access Token resolved to, most-recently-updated first. Powers
+        the "Browse my repos" picker in the Add-repo modal: the operator picks
+        a row and the Repo URL field is filled from `repoURL`, so a manual
+        copy-paste (and its typos) is no longer required (issue #1095).
+
+        Requires a connected forge identity. When none is connected the body
+        carries `code: forge-not-connected` (HTTP 409); the SPA then hides the
+        button and shows a hint pointing at the connect-token panel while the
+        manual add flow keeps working. A forge that rejects the stored token
+        (expired PAT) surfaces as HTTP 502.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [read]
+      responses:
+        "200":
+          description: The connected login's repositories.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeReposView"
+        "400":
+          description: |
+            Forge-identity support is not configured on this server
+            (AGENTLOOP_TOKEN_ENC_KEY unset), so no token can be stored or read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/ForgeNotConnected"
+        "502":
+          description: |
+            The forge could not be reached or rejected the stored token (for
+            example an expired PAT). The verbatim forge error is returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /api/v1/loops/{loop}/issues/{number}/transition:
     post:
       operationId: transitionIssue
@@ -4899,6 +4947,73 @@ components:
           type: string
           minLength: 1
           description: The Personal Access Token. Verified, then stored encrypted.
+
+    ForgeReposView:
+      type: object
+      description: |
+        The repositories owned by the caller's connected forge login, returned
+        by `GET /api/v1/me/forge-repos`. Powers the "Browse my repos" picker in
+        the Add-repo modal (issue #1095).
+      additionalProperties: false
+      required: [forgeBase, repos]
+      properties:
+        forgeBase:
+          type: string
+          description: |
+            The forge host the listed repositories live on (the connected
+            identity's domain, e.g. `github.com`). Echoed so the SPA can label
+            the picker without re-deriving it.
+        repos:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForgeRepoSummary"
+          description: |
+            The login's repositories, most-recently-updated first. Empty when
+            the account owns no repositories.
+
+    ForgeRepoSummary:
+      type: object
+      description: |
+        One repository in the "Browse my repos" picker. A trimmed projection of
+        the forge's repository record — just what the Add-repo form needs to
+        fill the URL and let the operator recognise the repo.
+      additionalProperties: false
+      required: [owner, name, fullName, repoURL, htmlURL, private, fork, archived]
+      properties:
+        owner:
+          type: string
+          description: The repository owner (user or org) login.
+        name:
+          type: string
+          description: The repository name (last path segment).
+        fullName:
+          type: string
+          description: "`owner/name`, shown as the picker's primary label."
+        repoURL:
+          type: string
+          description: |
+            The web URL used to fill the Add-repo form's Repo URL field — the
+            same shape the operator would paste (e.g.
+            `https://github.com/owner/repo`).
+        htmlURL:
+          type: string
+          description: The repository's forge web page.
+        private:
+          type: boolean
+          description: Whether the repository is private.
+        fork:
+          type: boolean
+          description: Whether the repository is a fork.
+        archived:
+          type: boolean
+          description: Whether the repository is archived (read-only on the forge).
+        description:
+          type: string
+          description: The repository description, if any.
+        updatedAt:
+          type: string
+          format: date-time
+          description: Last update time reported by the forge. Omitted if unknown.
 
     IssueTransitionRequest:
       type: object

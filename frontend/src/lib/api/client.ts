@@ -9,6 +9,8 @@ type Schemas = components["schemas"];
 export type MeView = Schemas["MeView"];
 export type ForgeIdentityView = Schemas["ForgeIdentityView"];
 export type ForgeConnectRequest = Schemas["ForgeConnectRequest"];
+export type ForgeReposView = Schemas["ForgeReposView"];
+export type ForgeRepoSummary = Schemas["ForgeRepoSummary"];
 export type DashboardView = Schemas["DashboardView"];
 export type RecentIssueRow = Schemas["RecentIssueRow"];
 export type WaitingForYouView = Schemas["WaitingForYouView"];
@@ -172,6 +174,11 @@ export const api = {
   connectForge: (req: ForgeConnectRequest) =>
     request<ForgeIdentityView>("PUT", "/api/v1/me/forge", req),
   disconnectForge: () => request<void>("DELETE", "/api/v1/me/forge"),
+  // listMyForgeRepos returns the repositories owned by the connected forge
+  // login, for the Add-repo "Browse my repos" picker (issue #1095). Returns
+  // 409 (code forge-not-connected) when no token is connected.
+  listMyForgeRepos: () =>
+    request<ForgeReposView>("GET", "/api/v1/me/forge-repos"),
 
   getDashboard: () => request<DashboardView>("GET", "/api/v1/dashboard"),
   listLoops: () => request<LoopView[]>("GET", "/api/v1/loops"),
