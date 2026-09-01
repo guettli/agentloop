@@ -10,6 +10,7 @@ export type Route =
   | { name: "forge-api" }
   | { name: "reconnect" }
   | { name: "loop"; loop: string }
+  | { name: "loop-new-issue"; loop: string }
   | { name: "loop-tokens"; loop: string }
   | { name: "loop-health"; loop: string }
   | { name: "stats-runs" }
@@ -46,6 +47,9 @@ function parse(pathname: string): Route {
   }
   if (parts[0] === "repos" && parts[1]) {
     return { name: "repo", repo: parts[1] };
+  }
+  if (parts[0] === "loops" && parts[1] && parts[2] === "new") {
+    return { name: "loop-new-issue", loop: parts[1] };
   }
   if (parts[0] === "loops" && parts[1] && parts[2] === "tokens") {
     return { name: "loop-tokens", loop: parts[1] };
@@ -130,6 +134,7 @@ export const links = {
   reconnect: (returnTo?: string) =>
     returnTo ? `/reconnect?return=${encodeURIComponent(returnTo)}` : "/reconnect",
   loop: (loop: string) => `/loops/${encodeURIComponent(loop)}`,
+  newIssue: (loop: string) => `/loops/${encodeURIComponent(loop)}/new`,
   loopTokens: (loop: string) => `/loops/${encodeURIComponent(loop)}/tokens`,
   loopHealth: (loop: string) => `/loops/${encodeURIComponent(loop)}/health`,
   statsRuns: () => "/stats/runs",

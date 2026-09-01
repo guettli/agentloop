@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	forges "github.com/git-pkgs/forge"
+
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
@@ -248,6 +250,64 @@ func TestCommentEmptyBodyRejected(t *testing.T) {
 	}
 	if len(ff.comments) != 0 {
 		t.Error("comment should not be posted for empty body")
+	}
+}
+
+func TestCreateLoopIssueHappyPath(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+	ff.issue = forges.Issue{Number: 42, HTMLURL: "https://forge.example/demo/issues/42"}
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues",
+		`{"title":"add a knob","body":"please add a knob"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d, want 201 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.creates) != 1 {
+		t.Fatalf("CreateIssue called %d times, want 1", len(ff.creates))
+	}
+	got := ff.creates[0]
+	if got.title != "add a knob" || got.body != "please add a knob" {
+		t.Errorf("create = %+v, want title/body from request", got)
+	}
+	if !sameSet(got.labels, []string{"loop/plan"}) {
+		t.Errorf("labels = %v, want [loop/plan]", got.labels)
+	}
+	var view apiv1.CreatedIssueView
+	decode(t, w, &view)
+	if view.Number != 42 || view.Url != "https://forge.example/demo/issues/42" {
+		t.Errorf("view = %+v, want number 42 + forge URL", view)
+	}
+	// The per-user PAT, not the bot token, built the client.
+	if ff.gotToken != "agl_user_pat" {
+		t.Errorf("forge client built with token %q, want agl_user_pat", ff.gotToken)
+	}
+}
+
+func TestCreateLoopIssueEmptyTitleRejected(t *testing.T) {
+	s, ff, _ := newActionTestServer(t)
+	connectForge(t, s, "alice", "alice")
+
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues", `{"title":"   "}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400 — body=%s", w.Code, w.Body.String())
+	}
+	if len(ff.creates) != 0 {
+		t.Error("issue should not be created for empty title")
+	}
+}
+
+func TestCreateLoopIssueNoForgeConnected(t *testing.T) {
+	s, _, _ := newActionTestServer(t)
+	// No connectForge — alice has no identity.
+	w := authedAPI(t, s, http.MethodPost, "/api/v1/loops/demo/issues", `{"title":"x"}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
+	}
+	var e apiv1.Error
+	decode(t, w, &e)
+	if e.Code == nil || *e.Code != "forge-not-connected" {
+		t.Errorf("code = %v, want forge-not-connected", e.Code)
 	}
 }
 

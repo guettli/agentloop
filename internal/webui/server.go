@@ -581,6 +581,7 @@ func (s *Server) routes() {
 		s.mux.HandleFunc("GET /forge-api", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /reconnect", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}", s.handleSPAIndex)
+		s.mux.HandleFunc("GET /loops/{loop}/new", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}/tokens", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /loops/{loop}/health", s.handleSPAIndex)
 		s.mux.HandleFunc("GET /stats/runs", s.handleSPAIndex)

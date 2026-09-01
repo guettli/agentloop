@@ -38,6 +38,8 @@ func (stubServer) GetDashboard(http.ResponseWriter, *http.Request) {}
 func (stubServer) ListLoops(http.ResponseWriter, *http.Request)    {}
 func (stubServer) ListLoopIssues(http.ResponseWriter, *http.Request, string, apiv1.ListLoopIssuesParams) {
 }
+func (stubServer) CreateLoopIssue(http.ResponseWriter, *http.Request, string) {
+}
 func (stubServer) GetLoopTokenStats(http.ResponseWriter, *http.Request, string, apiv1.GetLoopTokenStatsParams) {
 }
 func (stubServer) GetRunCostStats(http.ResponseWriter, *http.Request, apiv1.GetRunCostStatsParams) {

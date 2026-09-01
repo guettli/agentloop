@@ -338,11 +338,10 @@
     flash("Issue closed");
     await load();
   });
-  // Start a fresh issue for this repo (issue #1050). Creating an issue in the
-  // UI happens through the repo chat, which can open one on request, so the
-  // green "New" button just navigates there.
+  // Start a fresh issue for this repo (issue #1050). The green "New" button
+  // opens the direct issue-creation form — not the repo chat (issue #1061).
   function doNew() {
-    navigate(links.repoChat(loop));
+    navigate(links.newIssue(loop));
   }
   const doEnableAutomerge = guarded(async () => {
     await api.markAutomerge(loop, number);
@@ -470,7 +469,7 @@
           Close
         </button>
       {/if}
-      <button class="success" onclick={doNew} disabled={busy} title="Create a new issue via repo chat">
+      <button class="success" onclick={doNew} disabled={busy} title="Open a new issue via a direct form">
         New
       </button>
     </div>
