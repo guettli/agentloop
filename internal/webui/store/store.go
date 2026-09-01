@@ -95,14 +95,58 @@ type Transient struct {
 	ExpiresAt time.Time            `json:"expiresAt"`
 }
 
+// authCacheTTL bounds how long a positive session or token lookup is served
+// from memory before it is re-read from disk. Kept short so an out-of-band edit
+// to the on-disk state (rare — the Web UI is a single binary) is picked up
+// quickly; in-process revocations evict the cache immediately regardless.
+const authCacheTTL = 30 * time.Second
+
+// lastUsedThrottle bounds how often a token's LastUsedAt is flushed to disk. On
+// a busy API path the same token authenticates many times per second; without
+// throttling every request would rewrite the token file. LastUsedAt is only an
+// operator convenience, so a few minutes of staleness is acceptable.
+const lastUsedThrottle = 5 * time.Minute
+
+// sessionCacheEntry is a positive GetSession result held in memory until
+// cachedAt+authCacheTTL. Expiry is always re-checked against the caller's now,
+// so a cached-but-since-expired session is still rejected.
+type sessionCacheEntry struct {
+	sess     Session
+	cachedAt time.Time
+}
+
+// tokenCacheEntry is a positive LookupToken result, keyed by the token hash.
+type tokenCacheEntry struct {
+	token    Token
+	cachedAt time.Time
+}
+
 // Store is the on-disk state for the Web UI.
 type Store struct {
 	dir string
 	mu  sync.Mutex
+
+	// sessionCache maps a session token to its last positive lookup; tokenCache
+	// maps a token hash to its last positive lookup. Both avoid a disk read on
+	// the hot /api/v1 auth path. Guarded by mu.
+	sessionCache map[string]sessionCacheEntry
+	tokenCache   map[string]tokenCacheEntry
+
+	// lastUsedWrite maps a token ID to the wall-clock time its LastUsedAt was
+	// last flushed to disk, so writes can be throttled to lastUsedThrottle.
+	// Guarded by mu.
+	lastUsedWrite map[string]time.Time
 }
 
 // New returns a Store rooted at dir. Sub-directories are created on demand.
-func New(dir string) *Store { return &Store{dir: dir} }
+func New(dir string) *Store {
+	return &Store{
+		dir:           dir,
+		sessionCache:  make(map[string]sessionCacheEntry),
+		tokenCache:    make(map[string]tokenCacheEntry),
+		lastUsedWrite: make(map[string]time.Time),
+	}
+}
 
 // Dir returns the directory the store writes to.
 func (s *Store) Dir() string { return s.dir }
@@ -361,15 +405,26 @@ func (s *Store) GetSession(token string, now time.Time) (*Session, bool, error) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if e, ok := s.sessionCache[token]; ok && now.Sub(e.cachedAt) < authCacheTTL {
+		if now.After(e.sess.ExpiresAt) {
+			delete(s.sessionCache, token)
+			_ = os.Remove(s.sessionPath(token))
+			return nil, false, nil
+		}
+		sess := e.sess
+		return &sess, true, nil
+	}
 	var sess Session
 	ok, err := readJSON(s.sessionPath(token), &sess)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	if now.After(sess.ExpiresAt) {
+		delete(s.sessionCache, token)
 		_ = os.Remove(s.sessionPath(token))
 		return nil, false, nil
 	}
+	s.sessionCache[token] = sessionCacheEntry{sess: sess, cachedAt: now}
 	return &sess, true, nil
 }
 
@@ -381,6 +436,7 @@ func (s *Store) DeleteSession(token string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.sessionCache, token)
 	err := os.Remove(s.sessionPath(token))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
