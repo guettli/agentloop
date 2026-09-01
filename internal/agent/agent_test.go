@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/config"
 )
 
 func writeTemp(t *testing.T, name, content string) string {
@@ -222,8 +224,11 @@ func TestResolveSelectsToolByLabel(t *testing.T) {
 	if len(got.Agents) != 1 || got.Agents[0] != "codex" {
 		t.Errorf("Agents not reset to [codex]: %+v", got.Agents)
 	}
-	if len(got.GlobalArgs) != 1 || got.GlobalArgs[0] != "--approve-all" {
-		t.Errorf("base GlobalArgs should be inherited: %+v", got.GlobalArgs)
+	// base has no model of its own, so ParseConfig pinned the default into its
+	// GlobalArgs (issue #982); the tool inherits that whole list.
+	if len(got.GlobalArgs) != 3 || got.GlobalArgs[0] != "--approve-all" ||
+		got.GlobalArgs[1] != "--model" || got.GlobalArgs[2] != DefaultAgentModel {
+		t.Errorf("base GlobalArgs (approve-all + pinned model) should be inherited: %+v", got.GlobalArgs)
 	}
 	if got.Timeout != base.Timeout {
 		t.Errorf("Timeout should inherit base: got %d want %d", got.Timeout, base.Timeout)
@@ -856,5 +861,67 @@ func TestAllAgents(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestParseConfigPinsDefaultModel asserts a config that names no model gets the
+// default model pinned into GlobalArgs, so it reaches BOTH the `sessions ensure`
+// pre-step and the prompt dispatch (issue #982).
+func TestParseConfigPinsDefaultModel(t *testing.T) {
+	c, err := ParseConfig([]byte("agent: claude\nglobalArgs:\n  - --approve-all\n"))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if !hasModelFlag(c.GlobalArgs) {
+		t.Fatalf("GlobalArgs = %v, want a pinned --model", c.GlobalArgs)
+	}
+	spec := StartSpec{Config: c, Session: "s", PromptPath: "/p.md"}
+	prompt := strings.Join(spec.args(), " ")
+	ensure := strings.Join(spec.ensureSessionArgs(), " ")
+	want := "--model " + DefaultAgentModel
+	if !strings.Contains(prompt, want) {
+		t.Errorf("prompt args %q missing %q", prompt, want)
+	}
+	if !strings.Contains(ensure, want) {
+		t.Errorf("ensure args %q missing %q — the model must be set at session creation too", ensure, want)
+	}
+}
+
+// TestParseConfigRespectsExplicitModel asserts an operator's own model choice —
+// in either globalArgs or promptArgs — is left untouched (no duplicate pin).
+func TestParseConfigRespectsExplicitModel(t *testing.T) {
+	for _, tc := range []struct{ name, yaml string }{
+		{"promptArgs", "agent: claude\npromptArgs: [--model, sonnet]\n"},
+		{"globalArgs", "agent: claude\nglobalArgs: [--model, sonnet]\n"},
+		{"opt-out-default", "agent: claude\nglobalArgs: [--model, default]\n"},
+		{"equals-form", "agent: claude\npromptArgs: [--model=haiku]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := ParseConfig([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			joined := strings.Join(append(append([]string{}, c.GlobalArgs...), c.PromptArgs...), " ")
+			if n := strings.Count(joined, "--model"); n != 1 {
+				t.Fatalf("args %q have %d --model tokens, want exactly 1 (no default pin over an explicit choice)", joined, n)
+			}
+			if strings.Contains(joined, DefaultAgentModel) {
+				t.Errorf("args %q were overridden with the default model despite an explicit choice", joined)
+			}
+		})
+	}
+}
+
+// TestDefaultAcpxConfigYAMLPinsModel keeps the seeded config.DefaultAcpxConfigYAML
+// in sync with the pinned default: the prefilled config a new repo gets must
+// already carry the model, not rely solely on the parse-time fallback.
+func TestDefaultAcpxConfigYAMLPinsModel(t *testing.T) {
+	c, err := ParseConfig([]byte(config.DefaultAcpxConfigYAML))
+	if err != nil {
+		t.Fatalf("ParseConfig(DefaultAcpxConfigYAML): %v", err)
+	}
+	joined := strings.Join(c.GlobalArgs, " ")
+	if !strings.Contains(joined, "--model "+DefaultAgentModel) {
+		t.Errorf("DefaultAcpxConfigYAML globalArgs = %q, want it to pin %q", joined, DefaultAgentModel)
 	}
 }

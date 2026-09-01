@@ -72,6 +72,22 @@ const (
 // override it with a timeout field in their acpx-config.
 const defaultTimeout = 1800
 
+// DefaultAgentModel is the acpx model id pinned onto every dispatched session
+// when the operator's acpx-config names no model of its own (issue #982).
+//
+// Without a pin, acpx runs on its "default" selector, which lands the session
+// on a lottery of context-window sizes — two production runs were killed after
+// landing on a 200k window. Pinning `opus[1m]` guarantees the 1M window so a
+// large-context run never dies on that lottery.
+//
+// COST LEVER: this is the priciest of the advertised ids
+// (opus[1m] / claude-fable-5[1m] / sonnet / haiku). It is applied fleet-wide,
+// so changing this constant changes the default model for every repo that has
+// not pinned its own. A repo overrides it by putting `--model <id>` in its
+// acpx-config globalArgs (or promptArgs); a repo that deliberately wants acpx's
+// original size-lottery back sets `--model default` explicitly.
+const DefaultAgentModel = "opus[1m]"
+
 // shutdownGrace bounds how long a child process has to handle SIGTERM and exit
 // cleanly after the parent context is cancelled, before Go escalates to
 // SIGKILL via Cmd.WaitDelay. Must stay comfortably under the worker Pod's
@@ -202,10 +218,31 @@ func ParseConfig(data []byte) (*Config, error) {
 	if c.Timeout == 0 {
 		c.Timeout = defaultTimeout
 	}
+	// Pin the model unless the operator already chose one. --model is a
+	// top-level acpx flag, so placing it in GlobalArgs makes it apply at BOTH
+	// the `sessions ensure` pre-step and the prompt dispatch — the ensure step
+	// does not accept agent-scoped PromptArgs, and the model binds at session
+	// creation, so a pin only in PromptArgs would arrive too late (issue #982).
+	if !hasModelFlag(c.GlobalArgs) && !hasModelFlag(c.PromptArgs) {
+		c.GlobalArgs = append(c.GlobalArgs, "--model", DefaultAgentModel)
+	}
 	if err := validateTools(c.Tools); err != nil {
 		return nil, err
 	}
 	return &c, nil
+}
+
+// hasModelFlag reports whether args already selects an agent model, i.e. it
+// contains a `--model` token (two-arg form) or a `--model=<id>` token. Used to
+// leave an operator's explicit model choice untouched when pinning the default
+// (issue #982).
+func hasModelFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--model" || strings.HasPrefix(a, "--model=") {
+			return true
+		}
+	}
+	return false
 }
 
 // validateTools enforces that every AI tool has a non-empty name and label and
