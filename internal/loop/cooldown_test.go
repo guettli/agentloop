@@ -997,3 +997,63 @@ func TestAuthHoldArmedWhenCredentialsUnchanged(t *testing.T) {
 		t.Error("cooldown must record credentials fingerprint")
 	}
 }
+
+// TestAuthHoldArmedWhenExpiredCredentialsRewrittenMidRun is the issue #1281
+// regression: the worker rewrites .credentials.json at run end (saveCredential),
+// so an auth-failed run leaves the credential file with an mtime AFTER runStart
+// even though the token on disk is the same expired, unrefreshable one. The
+// mtime-only guard (#1162) mistook that for an operator reconnect and skipped
+// arming the hold, so the fleet kept burning failing runs. With the token
+// expired, the hold must arm.
+func TestAuthHoldArmedWhenExpiredCredentialsRewrittenMidRun(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	tmp := t.TempDir()
+	_ = os.Setenv("HOME", tmp)
+
+	claudeDir := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credFile := filepath.Join(claudeDir, ".credentials.json")
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runStart := now().Add(-5 * time.Minute)
+	runDir, err := r.store(1).CreateRun(runStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The worker's post-run save-back rewrites the credential (mtime AFTER
+	// runStart), but the token is the same EXPIRED one — expiresAt in the past.
+	expiredCreds := `{"claudeAiOauth":{"accessToken":"expired-token-rewritten-by-worker","expiresAt":` + strconv.FormatInt(now().Add(-1*time.Hour).UnixMilli(), 10) + `}}`
+	if err := os.WriteFile(credFile, []byte(expiredCreds), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newMtime := runStart.Add(2 * time.Minute)
+	if err := os.Chtimes(credFile, newMtime, newMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Reason != cooldownReasonAuth {
+		t.Errorf("cooldown reason = %q, want %q — an expired credential rewritten mid-run must still arm the auth hold", cd.Reason, cooldownReasonAuth)
+	}
+}
