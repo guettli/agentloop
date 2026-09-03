@@ -345,6 +345,10 @@ func TestRunInvokesStub(t *testing.T) {
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir)
 
 	stub := filepath.Join(dir, "fakeacpx")
 	// The stub distinguishes the synchronous `sessions ensure` call (exit 0
@@ -401,6 +405,10 @@ func TestRunInvokesWorkspaceSetupScript(t *testing.T) {
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir)
 
 	// Create setup script that writes a sentinel file
 	sentinel := filepath.Join(cloneDir, "sentinel.txt")
@@ -463,6 +471,10 @@ func TestRunForwardsSIGTERMOnContextCancel(t *testing.T) {
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir)
 
 	// Stub acpx: silently exits on `sessions ensure`; otherwise drops a
 	// marker on SIGTERM and exits 0 cleanly. The marker is the "I got a
@@ -542,6 +554,10 @@ func TestRunEscalatesToSIGKILLAfterGrace(t *testing.T) {
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir)
 
 	started := filepath.Join(dir, "started")
 	stub := filepath.Join(dir, "fakeacpx")
@@ -732,6 +748,11 @@ func TestRunFallback(t *testing.T) {
 	if err := os.Mkdir(cloneDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and the claude attempt reaches acpx, which
+	// returns the rate_limit that drives the fallback to codex.
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir)
 
 	stub := filepath.Join(dir, "fakeacpx")
 	script := `#!/bin/sh

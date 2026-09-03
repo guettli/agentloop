@@ -524,6 +524,10 @@ func TestRunPreflightFailsFastOnUnchmodableQueueDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and Run reaches the queue-dir preflight this
+	// test exercises.
+	writeValidClaudeCredentials(t, home)
 
 	// A stub that would succeed if it were ever invoked. The whole point is
 	// that it is NOT — the preflight short-circuits before acpx starts.
