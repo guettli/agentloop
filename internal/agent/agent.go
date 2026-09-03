@@ -632,6 +632,33 @@ func Run(ctx context.Context, spec StartSpec) error {
 			slog.InfoContext(ctx, "trying agent", "agent", ag, "attempt", i+1, "total", len(agents))
 		}
 
+		// Fail fast when the Claude subscription OAuth token is dead on disk,
+		// before ensureSession spawns acpx. acpx given an expired/missing token
+		// does not error promptly — it spins with zero tokens until the run's
+		// runtime budget stops it ~30 min later, and the operator sees only a
+		// "budget exceeded" comment with no cause (issue #746).
+		//
+		// The guard applies only to a "claude" agent that actually authenticates
+		// with the subscription OAuth token in .credentials.json. The same claude
+		// CLI pointed at an API key / OpenRouter (ANTHROPIC_BASE_URL et al., see
+		// claudeUsesSubscriptionOAuth and docs/features.md) has no such token —
+		// firing there would falsely park an API-key-only fleet on a reconnect
+		// that cannot help. On failure we break rather than fall through to a
+		// fallback agent, matching how a runtime claude auth failure is handled
+		// (only a rate-limit continues; see the post-run branch below): the
+		// break preserves the authentication_failed signal that arms the fleet
+		// auth hold and prompts an operator reconnect.
+		if ag == "claude" && claudeUsesSubscriptionOAuth(runSpec.Config) {
+			if err := claudeAuthPreflight(os.Getenv("HOME"), time.Now()); err != nil {
+				lastErr = err
+				slog.ErrorContext(ctx, "claude subscription credentials unusable; failing run fast instead of hanging until the runtime budget", "err", err)
+				if wErr := writeClaudeAuthPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
+					slog.ErrorContext(ctx, "writing claude auth preflight failure failed", "component", "agent", "err", wErr)
+				}
+				break
+			}
+		}
+
 		if err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
 			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
@@ -1125,6 +1152,105 @@ const startupDiagnosticHeader = "--- agentloop startup diagnostic ---"
 // dir permission" separate from "worker environment broken", and so a
 // leader-side dashboard can key metrics off the specific class.
 const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
+
+// claudeAuthPreflightErrorKind tags the run failure staged when the Claude
+// subscription OAuth token is missing or expired before a "claude" agent run.
+// It is deliberately acpx's own "authentication_failed" classification, not a
+// bespoke kind: the leader's authFailure()/IsAuthError route on exactly that
+// errorKind, so a token that is dead on disk arms the fleet-wide auth hold and
+// posts the reconnect prompt (handleAuthHold) within seconds — instead of
+// dispatching acpx against a token it can neither use nor refresh, which spins
+// with zero tokens until the run's runtime budget stops it ~30 min later and
+// the operator sees only a misleading "exceeded its 30m0s runtime budget"
+// comment with no cause (issue #746).
+const claudeAuthPreflightErrorKind = "authentication_failed"
+
+// claudeSubscriptionOAuthOverrideEnv names the environment variables that point
+// the claude CLI away from its subscription OAuth token in
+// $HOME/.claude/.credentials.json: an alternate base URL (the OpenRouter recipe,
+// docs/features.md), a raw API key, or a setup-token. When any of these is set,
+// authentication no longer comes from the credentials file, so the credential
+// preflight must not apply.
+var claudeSubscriptionOAuthOverrideEnv = []string{
+	"ANTHROPIC_BASE_URL",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+}
+
+// claudeUsesSubscriptionOAuth reports whether a "claude" agent run authenticates
+// with the subscription OAuth token on disk (true), rather than an API key /
+// OpenRouter backend / setup-token (false). It checks both the run's config env
+// and the worker process env, because either can carry the override — a
+// per-tool `env:` block (docs/features.md's OpenRouter tool) or a secret
+// exported onto the whole worker. It is the guard that keeps the credential
+// preflight from falsely parking an API-key-only fleet that has no
+// .credentials.json at all (issue #746 review).
+func claudeUsesSubscriptionOAuth(cfg *Config) bool {
+	for _, k := range claudeSubscriptionOAuthOverrideEnv {
+		if cfg != nil && cfg.Env[k] != "" {
+			return false
+		}
+		if os.Getenv(k) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// claudeAuthPreflight returns a descriptive error when the Claude subscription
+// OAuth token at $HOME/.claude/.credentials.json is unusable (absent, malformed,
+// or with an expiresAt that is not strictly in the future), and nil when it is
+// usable. The usable/unusable decision delegates to AuthCredentialsValid so this
+// guard can never disagree with the auth-hold-release predicate that governs
+// when the fleet resumes; it only adds a human-readable reason naming which of
+// those states it found, so the staged run error, the worker log and the
+// leader's reconnect comment all quote the real cause.
+//
+// It cannot catch a token that is unexpired on disk but revoked server-side —
+// disk looks healthy — so that case still surfaces the normal way, as acpx's
+// own authentication_failed once the run reaches the API. This guard is for the
+// state that HANGS instead of failing fast: no token, or an expired one Claude
+// Code could not refresh, which is what stalled the fleet on 2026-09-03 and
+// burned a full 30-minute budget per plan run with zero tokens (issue #746).
+func claudeAuthPreflight(home string, now time.Time) error {
+	if home == "" {
+		return errors.New("claude auth preflight: HOME is not set; cannot locate $HOME/.claude/.credentials.json for the subscription OAuth token")
+	}
+	if AuthCredentialsValid(home, now) {
+		return nil
+	}
+	path := filepath.Join(home, ".claude", ".credentials.json")
+	var state string
+	switch creds := readCredentials(home); {
+	case creds == nil:
+		state = "no readable claudeAiOauth token on disk (file missing or malformed)"
+	case creds.ExpiresAt <= 0:
+		state = "the token has no valid expiry (expiresAt<=0), so Claude Code holds no usable session — this is the state a failed silent refresh leaves behind"
+	default:
+		state = fmt.Sprintf("the token expired at %s", time.UnixMilli(creds.ExpiresAt).UTC().Format(time.RFC3339))
+	}
+	return fmt.Errorf(
+		"claude auth preflight: %s (%s). The Claude subscription is not signed in, so this "+
+			"run cannot reach the API. Reconnect via the Web UI's \"Reconnect Claude\" flow "+
+			"(or run `claude auth login --claudeai` in the worker's HOME=%s), then clear the "+
+			"NeedSupervisor label to retry. Failing fast here instead of letting acpx hang "+
+			"until the runtime budget expires (issue #746)",
+		state, path, home)
+}
+
+// writeClaudeAuthPreflightFailure stages the Claude-auth preflight cause into
+// the run's output.json (as the authentication_failed JSON-RPC error line
+// ParseResult expects) and stderr, mirroring writeStartupPreflightFailure so
+// the leader classifies it as an auth failure and the operator reading the raw
+// worker log sees the same cause. Missing paths are a no-op; a write failure is
+// returned so the caller can log it (the outer run error still propagates).
+func writeClaudeAuthPreflightFailure(outputPath, stderrPath string, cause error) error {
+	if cause == nil || outputPath == "" {
+		return nil
+	}
+	return WritePreflightFailure(filepath.Dir(outputPath), claudeAuthPreflightErrorKind, cause)
+}
 
 // writeStartupPreflightFailure stages the queue-dir preflight cause into
 // spec.OutputPath (as the JSON-RPC error line ParseResult expects) and
