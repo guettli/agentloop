@@ -111,6 +111,22 @@ const DefaultMaxCIFixes = 3
 // watchdog (today's "wait forever" behaviour).
 const DefaultCIPendingTimeout = 30 * time.Minute
 
+// DefaultPendingInfraTimeout bounds how long the watchdog waits before a worker
+// Pod that is wedged BEFORE the agent ever started — a missing pull secret
+// (CreateContainerConfigError), a bad image (ImagePullBackOff / InvalidImageName),
+// a failed init container — is failed fast instead of being left to run out the
+// Job's activeDeadlineSeconds (~the full runtime budget). Such a Pod never trips
+// Kubernetes' DeadlineExceeded on its own, so without this the issue shows "agent
+// running" for the whole budget with no cause surfaced (issue #746 follow-up).
+//
+// The grace exists so a slow-but-legitimate startup (image pull, init-container
+// devcontainer build) is not mistaken for a stuck one: only a Pod still reporting
+// a fatal Waiting/terminated reason after this long is failed. Once failed it
+// routes through the normal infra-retry budget (MaxInfraRetries), so a genuinely
+// transient pull hiccup is simply re-dispatched. Zero disables the fast path —
+// the loop then waits for the runtime budget as before.
+const DefaultPendingInfraTimeout = 3 * time.Minute
+
 // DefaultMaxIssueUpdates caps how many times the loop runner may resume the
 // same acpx session to react to an issue update (title/body/allowlisted
 // comment changed between the agent's start and its finish). Zero disables
@@ -268,6 +284,16 @@ type Prompt struct {
 	// waits indefinitely for CI to report.
 	CIPendingTimeout time.Duration
 
+	// PendingInfraTimeout bounds how long the watchdog waits before failing a
+	// worker Pod that is wedged before the agent started (missing pull secret,
+	// bad image, failed init container) instead of leaving it to run out the
+	// runtime budget. Defaults to DefaultPendingInfraTimeout. Zero disables the
+	// fast path — the loop then waits for Timeout as before (issue #746
+	// follow-up). Only meaningful when strictly less than Timeout: at or above
+	// it the fast-fail window (PendingInfraTimeout, Timeout] is empty and the
+	// feature silently never fires.
+	PendingInfraTimeout time.Duration
+
 	// MaxIssueUpdates caps how many times the loop runner may resume the
 	// same acpx session to react to a user updating the issue
 	// (title/body/allowlisted comment changed between the agent's start
@@ -399,6 +425,7 @@ type frontMatter struct {
 	CIGateLabel                 string            `yaml:"ciGateLabel"`
 	MaxCIFixes                  *int              `yaml:"maxCIFixes"`
 	CIPendingTimeout            *string           `yaml:"ciPendingTimeout"`
+	PendingInfraTimeout         *string           `yaml:"pendingInfraTimeout"`
 	MaxIssueUpdates             *int              `yaml:"maxIssueUpdates"`
 	MaxPRFeedback               *int              `yaml:"maxPRFeedback"`
 	CIPassLabel                 string            `yaml:"ciPassLabel"`
@@ -449,6 +476,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		CIGateLabel:                 fm.CIGateLabel,
 		MaxCIFixes:                  DefaultMaxCIFixes,
 		CIPendingTimeout:            DefaultCIPendingTimeout,
+		PendingInfraTimeout:         DefaultPendingInfraTimeout,
 		MaxIssueUpdates:             DefaultMaxIssueUpdates,
 		MaxPRFeedback:               DefaultMaxPRFeedback,
 		CIPassLabel:                 fm.CIPassLabel,
@@ -517,6 +545,16 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 			return nil, fmt.Errorf("invalid %s: ciPendingTimeout %s requires ciGateLabel to be set", pathLabel, d)
 		}
 		p.CIPendingTimeout = d
+	}
+	if fm.PendingInfraTimeout != nil {
+		d, err := time.ParseDuration(*fm.PendingInfraTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s pendingInfraTimeout: %w", pathLabel, err)
+		}
+		if d < 0 {
+			return nil, fmt.Errorf("invalid %s: pendingInfraTimeout %s must not be negative", pathLabel, d)
+		}
+		p.PendingInfraTimeout = d
 	}
 	if fm.MaxIssueUpdates != nil {
 		p.MaxIssueUpdates = *fm.MaxIssueUpdates

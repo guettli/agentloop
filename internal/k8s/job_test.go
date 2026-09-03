@@ -1538,6 +1538,73 @@ func TestJobDispatcherClassifyInitContainerWaiting(t *testing.T) {
 	}
 }
 
+// TestJobDispatcherClassifyInitContainerCreatingNotInfra: an init container
+// that is still pulling its image / building (Waiting reason
+// "ContainerCreating") is a normal in-progress state, NOT an infra failure —
+// Classify must return ok=false so the watchdog's fast-fail (issue #746
+// follow-up) does not kill a healthy run whose init pull is merely slow.
+func TestJobDispatcherClassifyInitContainerCreatingNotInfra(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			InitContainerStatuses: []ContainerStatus{{
+				Name: "clone-repo",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "ContainerCreating",
+					Message: "",
+				}},
+			}},
+			ContainerStatuses: []ContainerStatus{{
+				Name: "worker",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason: "PodInitializing",
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil {
+		t.Fatalf("Classify err = %v", err)
+	}
+	if ok {
+		t.Errorf("Classify ok = true (sf=%+v), want false: ContainerCreating is transient, not an infra failure", sf)
+	}
+}
+
+// TestJobDispatcherClassifyInitContainerConfigError: the real #746 scenario —
+// an init container wedged on a missing pull secret (CreateContainerConfigError)
+// IS an infra failure, and the reason/message are surfaced.
+func TestJobDispatcherClassifyInitContainerConfigError(t *testing.T) {
+	pods := []Pod{{
+		Status: PodStatus{
+			Phase: "Pending",
+			InitContainerStatuses: []ContainerStatus{{
+				Name: "envbuilder-docker-config",
+				State: ContainerState{Waiting: &ContainerStateWaiting{
+					Reason:  "CreateContainerConfigError",
+					Message: `secret "ghcr-pull" not found`,
+				}},
+			}},
+		},
+	}}
+	ts := httptest.NewServer(classifyHandler(t, pods, nil))
+	defer ts.Close()
+	d := &JobDispatcher{Client: newTestClient(t, ts.URL), Namespace: "agentloop"}
+	sf, ok, err := d.Classify(context.Background(), lock.Info{Match: "j"})
+	if err != nil || !ok {
+		t.Fatalf("Classify = (_, %v, %v), want infra=true", ok, err)
+	}
+	if sf.Reason != "CreateContainerConfigError" {
+		t.Errorf("Reason = %q, want CreateContainerConfigError", sf.Reason)
+	}
+	if !strings.Contains(sf.Message, "ghcr-pull") {
+		t.Errorf("Message = %q, expected the missing-secret detail", sf.Message)
+	}
+}
+
 // diagnosticsHandler serves the three endpoints Diagnostics touches: the
 // namespace's pod list (job-name selector), the individual pod-log endpoint,
 // and the events list (field selector). The optional podLog and events

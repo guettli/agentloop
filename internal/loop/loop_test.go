@@ -2553,6 +2553,172 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	}
 }
 
+// TestWatchdogFastFailsWedgedPod: a still-live worker whose Pod is wedged
+// before the agent started (CreateContainerConfigError — a missing pull secret)
+// is failed as soon as it passes PendingInfraTimeout, WITHOUT waiting out the
+// much longer runtime budget. It routes through the infra path: the issue is
+// re-queued to InputLabel with the real reason surfaced, the infra-retry counter
+// bumps, the stuck Job is cleaned up, and it is NOT counted as a runtime-budget
+// hang (issue #746 follow-up).
+func TestWatchdogFastFailsWedgedPod(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 30 * time.Minute
+	r.Repo.Prompts[0].PendingInfraTimeout = 3 * time.Minute
+	d := &infraTestDispatcher{
+		live:  true, // the worker Pod is still pending (never exited), so finish() skips it
+		infra: true,
+		sf: agent.StartFailure{
+			Reason:  "CreateContainerConfigError",
+			Message: `Init container "envbuilder-docker-config" waiting: secret "ghcr-pull" not found`,
+		},
+		diag: agent.WorkerDiagnostics{PodName: "worker-1", ContainerName: "worker"},
+	}
+	r.Dispatcher = d
+
+	// Run started 5 min ago: past PendingInfraTimeout (3m), far under Timeout (30m).
+	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A live lock carrying the worker's Job name (info.Match) so Cleanup fires.
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job-1"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1)) // past listLiveLocks' 30s freshness grace
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("infra fast-fail with budget left must not escalate, labels = %v", got)
+	}
+	if !contains(got, "loop/plan") || contains(got, "loop/plan-in-process") {
+		t.Fatalf("infra fast-fail must re-queue to InputLabel, labels = %v", got)
+	}
+	if r.stats.infraRetried != 1 {
+		t.Errorf("infraRetried = %d, want 1", r.stats.infraRetried)
+	}
+	// It must NOT be classified as a runtime-budget hang — that is the whole
+	// point: we caught it early, not at Timeout.
+	if r.stats.hung != 0 {
+		t.Errorf("hung = %d, want 0 (must not be treated as a runtime-budget timeout)", r.stats.hung)
+	}
+	// The diagnostic note must name the real cause so the operator can act.
+	c := latestRunStatus(t, r, 1)
+	for _, want := range []string{"CreateContainerConfigError", "ghcr-pull", "failed to start"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("run-status note missing %q in %q", want, c)
+		}
+	}
+	// The wedged Job must be deleted, not left to run out its deadline.
+	if len(d.cleaned) == 0 {
+		t.Error("stuck worker Job was not cleaned up")
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); ok {
+		t.Error("wedged worker's lock should be released")
+	}
+}
+
+// TestWatchdogLeavesWedgedPodWithinGrace: the same wedged Pod, but still inside
+// PendingInfraTimeout, is left alone — a slow-but-legitimate image pull / init
+// build must not be mistaken for a stuck one.
+func TestWatchdogLeavesWedgedPodWithinGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 30 * time.Minute
+	r.Repo.Prompts[0].PendingInfraTimeout = 3 * time.Minute
+	d := &infraTestDispatcher{
+		live:  true,
+		infra: true,
+		sf:    agent.StartFailure{Reason: "CreateContainerConfigError", Message: "still settling"},
+	}
+	r.Dispatcher = d
+
+	// Run started 1 min ago: within the 3m grace, so the fast-fail must not fire.
+	if _, err := r.store(1).CreateRun(now().Add(-1 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job-1"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("within-grace wedged Pod should still be in process, labels = %v", got)
+	}
+	if r.stats.infraRetried != 0 {
+		t.Errorf("infraRetried = %d, want 0 (still within grace)", r.stats.infraRetried)
+	}
+	if len(d.cleaned) != 0 {
+		t.Errorf("Job must not be cleaned up within the grace, cleaned = %v", d.cleaned)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Error("within-grace worker's lock should still be held")
+	}
+}
+
+// TestWatchdogLeavesStartedAgentPastGrace: a live worker whose AGENT HAS
+// STARTED (classifier reports no infra signal) must NOT be fast-failed even once
+// it is past PendingInfraTimeout — the fast path is only for Pods wedged before
+// the agent ran. This is the guardrail against killing a genuinely-running
+// agent early (issue #746 follow-up).
+func TestWatchdogLeavesStartedAgentPastGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 30 * time.Minute
+	r.Repo.Prompts[0].PendingInfraTimeout = 3 * time.Minute
+	d := &infraTestDispatcher{
+		live:  true,  // worker still alive
+		infra: false, // Classify ok=false: the agent started, no infra failure
+	}
+	r.Dispatcher = d
+
+	// Started 5 min ago: past the grace, but well within the runtime budget.
+	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job-1"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("a started agent within budget must stay in process, labels = %v", got)
+	}
+	if r.stats.infraRetried != 0 {
+		t.Errorf("infraRetried = %d, want 0 (agent started — not an infra failure)", r.stats.infraRetried)
+	}
+	if len(d.cleaned) != 0 {
+		t.Errorf("a running agent's Job must not be cleaned up, cleaned = %v", d.cleaned)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Error("a running agent's lock should still be held")
+	}
+}
+
 // TestWatchdogLeavesRecentAgent: a live agent lock whose run started within the
 // prompt's Timeout is left running.
 func TestWatchdogLeavesRecentAgent(t *testing.T) {
@@ -5927,6 +6093,7 @@ func TestFinishOneBaselinesIssueFeedbackLastID(t *testing.T) {
 type infraTestDispatcher struct {
 	sf      agent.StartFailure
 	infra   bool
+	live    bool // Live() result: false = worker exited (finish path); true = still pending (watchdog path)
 	diag    agent.WorkerDiagnostics
 	cleaned []lock.Info // captured Cleanup calls (for issue #430 assertions)
 }
@@ -5935,7 +6102,7 @@ func (*infraTestDispatcher) Start(context.Context, agent.Issue, agent.StartSpec)
 	return lock.Info{}, fmt.Errorf("infraTestDispatcher.Start should not be called")
 }
 
-func (*infraTestDispatcher) Live(lock.Info) bool { return false }
+func (d *infraTestDispatcher) Live(lock.Info) bool { return d.live }
 
 func (d *infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
 	return d.sf, d.infra, nil
