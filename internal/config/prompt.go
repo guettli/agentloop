@@ -289,7 +289,9 @@ type Prompt struct {
 	// bad image, failed init container) instead of leaving it to run out the
 	// runtime budget. Defaults to DefaultPendingInfraTimeout. Zero disables the
 	// fast path — the loop then waits for Timeout as before (issue #746
-	// follow-up).
+	// follow-up). Only meaningful when strictly less than Timeout: at or above
+	// it the fast-fail window (PendingInfraTimeout, Timeout] is empty and the
+	// feature silently never fires.
 	PendingInfraTimeout time.Duration
 
 	// MaxIssueUpdates caps how many times the loop runner may resume the

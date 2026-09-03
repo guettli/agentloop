@@ -2673,6 +2673,52 @@ func TestWatchdogLeavesWedgedPodWithinGrace(t *testing.T) {
 	}
 }
 
+// TestWatchdogLeavesStartedAgentPastGrace: a live worker whose AGENT HAS
+// STARTED (classifier reports no infra signal) must NOT be fast-failed even once
+// it is past PendingInfraTimeout — the fast path is only for Pods wedged before
+// the agent ran. This is the guardrail against killing a genuinely-running
+// agent early (issue #746 follow-up).
+func TestWatchdogLeavesStartedAgentPastGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 30 * time.Minute
+	r.Repo.Prompts[0].PendingInfraTimeout = 3 * time.Minute
+	d := &infraTestDispatcher{
+		live:  true,  // worker still alive
+		infra: false, // Classify ok=false: the agent started, no infra failure
+	}
+	r.Dispatcher = d
+
+	// Started 5 min ago: past the grace, but well within the runtime budget.
+	if _, err := r.store(1).CreateRun(now().Add(-5 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job-1"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, "loop/plan-in-process") {
+		t.Fatalf("a started agent within budget must stay in process, labels = %v", got)
+	}
+	if r.stats.infraRetried != 0 {
+		t.Errorf("infraRetried = %d, want 0 (agent started — not an infra failure)", r.stats.infraRetried)
+	}
+	if len(d.cleaned) != 0 {
+		t.Errorf("a running agent's Job must not be cleaned up, cleaned = %v", d.cleaned)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Error("a running agent's lock should still be held")
+	}
+}
+
 // TestWatchdogLeavesRecentAgent: a live agent lock whose run started within the
 // prompt's Timeout is left running.
 func TestWatchdogLeavesRecentAgent(t *testing.T) {

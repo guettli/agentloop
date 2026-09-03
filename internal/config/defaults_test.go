@@ -129,6 +129,10 @@ func TestDefaultCodePromptGatesOnCI(t *testing.T) {
 		t.Errorf("code CIPendingTimeout = %s, want %s so a stuck CI workflow eventually escalates",
 			code.CIPendingTimeout, DefaultCIPendingTimeout)
 	}
+	if code.PendingInfraTimeout != DefaultPendingInfraTimeout {
+		t.Errorf("code PendingInfraTimeout = %s, want %s so a worker Pod wedged before the agent starts fails fast",
+			code.PendingInfraTimeout, DefaultPendingInfraTimeout)
+	}
 }
 
 // The built-in "code" prompt opts in to the auto-merge flow so an issue

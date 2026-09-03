@@ -843,6 +843,25 @@ func (d *JobDispatcher) deadlineAfterStart(ctx context.Context, jobName string) 
 // failure so the loop routes it to its own bounded OOM handler (issue #1175).
 const reasonOOMKilled = "OOMKilled"
 
+// transientWaitingReason reports whether a container Waiting.Reason is a normal
+// in-progress state rather than a fatal one. An init container pulling a large
+// image or building a devcontainer sits in "ContainerCreating" (and, before it
+// is picked up, "PodInitializing") for as long as that takes — neither is a
+// failure. Excluding them matters because classifyContainerState is now called
+// against a still-live Pod by the watchdog's fast-fail (issue #746 follow-up),
+// not only against a terminal Pod: without this, a slow-but-legitimate init
+// pull that outlasts PendingInfraTimeout would be misread as an infra failure
+// and a healthy run killed. It is a no-op for the terminal finish() path — a
+// finished Pod is never in either state.
+func transientWaitingReason(reason string) bool {
+	switch reason {
+	case "PodInitializing", "ContainerCreating":
+		return true
+	default:
+		return false
+	}
+}
+
 // classifyContainerState inspects pod.Status.InitContainerStatuses and
 // pod.Status.ContainerStatuses and reports whether the worker container ever
 // reached Running/Terminated (agentStarted) and, when it has not, what
@@ -867,7 +886,7 @@ func classifyContainerState(pod *Pod) (agentStarted bool, sf agent.StartFailure)
 				Message: msg,
 			}
 		}
-		if ic.State.Waiting != nil && ic.State.Waiting.Reason != "" && ic.State.Waiting.Reason != "PodInitializing" {
+		if ic.State.Waiting != nil && ic.State.Waiting.Reason != "" && !transientWaitingReason(ic.State.Waiting.Reason) {
 			name := firstNonEmpty(ic.Name, "init")
 			return false, agent.StartFailure{
 				Reason:  ic.State.Waiting.Reason,
