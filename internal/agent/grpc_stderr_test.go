@@ -77,6 +77,9 @@ exit 1
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	writeValidClaudeCredentials(t, dir)
 
 	spec := StartSpec{
 		Bin:        stub,
