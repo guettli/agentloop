@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,147 @@ func writeValidClaudeCredentials(t *testing.T, home string) {
 			"expiresAt":   time.Now().Add(time.Hour).UnixMilli(),
 		},
 	}))
+}
+
+// TestClaudeUsesSubscriptionOAuth covers the guard that scopes the preflight to
+// runs actually backed by the subscription OAuth token: a plain claude config
+// uses it (true); a config env or process env carrying an API-key / OpenRouter
+// override does not (false), so an API-key-only fleet with no .credentials.json
+// is never falsely parked (issue #746 review).
+func TestClaudeUsesSubscriptionOAuth(t *testing.T) {
+	// Ensure a clean process env for the keys under test.
+	for _, k := range claudeSubscriptionOAuthOverrideEnv {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	if !claudeUsesSubscriptionOAuth(nil) {
+		t.Error("nil config with no override env should use subscription OAuth")
+	}
+	if !claudeUsesSubscriptionOAuth(&Config{Agent: "claude"}) {
+		t.Error("plain claude config should use subscription OAuth")
+	}
+
+	// Override via the run's config env (the per-tool OpenRouter recipe).
+	if claudeUsesSubscriptionOAuth(&Config{Agent: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}}) {
+		t.Error("ANTHROPIC_BASE_URL in config env should disable the subscription-OAuth guard")
+	}
+	if claudeUsesSubscriptionOAuth(&Config{Agent: "claude", Env: map[string]string{"ANTHROPIC_API_KEY": "sk-test"}}) {
+		t.Error("ANTHROPIC_API_KEY in config env should disable the subscription-OAuth guard")
+	}
+
+	// Override via the worker process env (a secret exported onto the worker).
+	t.Setenv("ANTHROPIC_BASE_URL", "https://openrouter.ai/api")
+	if claudeUsesSubscriptionOAuth(&Config{Agent: "claude"}) {
+		t.Error("ANTHROPIC_BASE_URL in process env should disable the subscription-OAuth guard")
+	}
+}
+
+// TestRunSkipsAuthPreflightForApiKeyBackend is the end-to-end guard for the
+// #746 review BLOCKER: a "claude" run pointed at an API-key/OpenRouter backend
+// has no .credentials.json, and must NOT be failed by the credential preflight —
+// it must proceed to the acpx path. The stub bin stands in for a run that
+// authenticates fine against the alternate backend.
+func TestRunSkipsAuthPreflightForApiKeyBackend(t *testing.T) {
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The stub drops a marker on the main (non-ensure) invocation: its presence
+	// proves the run reached acpx, i.e. the preflight did NOT short-circuit.
+	marker := filepath.Join(dir, "acpx-ran")
+	stub := filepath.Join(dir, "fakeacpx")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do if [ \"$a\" = \"ensure\" ]; then exit 0; fi; done\n" +
+		"touch " + marker + "\n" +
+		"exit 0\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// HOME has NO .credentials.json — the subscription token is absent.
+	t.Setenv("HOME", dir)
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-r-issue-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+	// Run may return non-nil (the stub does not emit a real result), but the
+	// point is that acpx RAN — the preflight must not have blocked it.
+	_ = Run(t.Context(), spec)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("acpx did not run — the auth preflight wrongly blocked an API-key backend: %v", err)
+	}
+	// And the staged result must not be our auth-preflight failure.
+	if res, err := ReadResult(runDir); err == nil && IsAuthError(res) {
+		t.Errorf("API-key backend run must not be staged as an auth failure, got errorKind=%q", res.ErrorKind)
+	}
+}
+
+// TestRunFailsFastForDeadSubscriptionToken is the positive end-to-end case: a
+// plain "claude" run (subscription OAuth, no override env) with a missing token
+// is stopped by the preflight before acpx runs, and the staged result is an
+// auth failure — so the leader arms the auth hold instead of hanging (issue #746).
+func TestRunFailsFastForDeadSubscriptionToken(t *testing.T) {
+	for _, k := range claudeSubscriptionOAuthOverrideEnv {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	dir := t.TempDir()
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "run")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// This stub must never run: the preflight should stop the run before acpx.
+	stub := filepath.Join(dir, "fakeacpx")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\necho 'acpx should not run' >&2\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir) // no .credentials.json written
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude"},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-r-issue-1",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+	if err := Run(t.Context(), spec); err == nil {
+		t.Fatal("Run with a dead subscription token should return an error")
+	}
+	res, err := ReadResult(runDir)
+	if err != nil {
+		t.Fatalf("reading result: %v", err)
+	}
+	if res.Success {
+		t.Error("a dead-token run must not be a success")
+	}
+	if !IsAuthError(res) {
+		t.Errorf("staged result must classify as an auth error, got errorKind=%q msg=%q", res.ErrorKind, res.ErrorMessage)
+	}
 }
 
 // TestClaudeAuthPreflightValid: a usable (unexpired) token passes the guard.

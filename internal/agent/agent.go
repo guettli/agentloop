@@ -555,19 +555,22 @@ func Run(ctx context.Context, spec StartSpec) error {
 		// before ensureSession spawns acpx. acpx given an expired/missing token
 		// does not error promptly — it spins with zero tokens until the run's
 		// runtime budget stops it ~30 min later, and the operator sees only a
-		// "budget exceeded" comment with no cause (issue #746). Only the
-		// subscription-OAuth "claude" agent authenticates via .credentials.json;
-		// other agents (codex/gemini/…) use their own credentials, so the guard
-		// is scoped to "claude" and, in a fallback list, only stops the run when
-		// claude is the last agent left to try.
-		if ag == "claude" {
+		// "budget exceeded" comment with no cause (issue #746).
+		//
+		// The guard applies only to a "claude" agent that actually authenticates
+		// with the subscription OAuth token in .credentials.json. The same claude
+		// CLI pointed at an API key / OpenRouter (ANTHROPIC_BASE_URL et al., see
+		// claudeUsesSubscriptionOAuth and docs/features.md) has no such token —
+		// firing there would falsely park an API-key-only fleet on a reconnect
+		// that cannot help. On failure we break rather than fall through to a
+		// fallback agent, matching how a runtime claude auth failure is handled
+		// (only a rate-limit continues; see the post-run branch below): the
+		// break preserves the authentication_failed signal that arms the fleet
+		// auth hold and prompts an operator reconnect.
+		if ag == "claude" && claudeUsesSubscriptionOAuth(runSpec.Config) {
 			if err := claudeAuthPreflight(os.Getenv("HOME"), time.Now()); err != nil {
 				lastErr = err
-				if i < len(agents)-1 {
-					slog.WarnContext(ctx, "claude credentials unusable; falling back to next agent", "agent", ag, "err", err)
-					continue
-				}
-				slog.ErrorContext(ctx, "claude credentials unusable; failing run fast instead of hanging until the runtime budget", "err", err)
+				slog.ErrorContext(ctx, "claude subscription credentials unusable; failing run fast instead of hanging until the runtime budget", "err", err)
 				if wErr := writeClaudeAuthPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
 					slog.ErrorContext(ctx, "writing claude auth preflight failure failed", "component", "agent", "err", wErr)
 				}
@@ -1080,6 +1083,39 @@ const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 // the operator sees only a misleading "exceeded its 30m0s runtime budget"
 // comment with no cause (issue #746).
 const claudeAuthPreflightErrorKind = "authentication_failed"
+
+// claudeSubscriptionOAuthOverrideEnv names the environment variables that point
+// the claude CLI away from its subscription OAuth token in
+// $HOME/.claude/.credentials.json: an alternate base URL (the OpenRouter recipe,
+// docs/features.md), a raw API key, or a setup-token. When any of these is set,
+// authentication no longer comes from the credentials file, so the credential
+// preflight must not apply.
+var claudeSubscriptionOAuthOverrideEnv = []string{
+	"ANTHROPIC_BASE_URL",
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_AUTH_TOKEN",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+}
+
+// claudeUsesSubscriptionOAuth reports whether a "claude" agent run authenticates
+// with the subscription OAuth token on disk (true), rather than an API key /
+// OpenRouter backend / setup-token (false). It checks both the run's config env
+// and the worker process env, because either can carry the override — a
+// per-tool `env:` block (docs/features.md's OpenRouter tool) or a secret
+// exported onto the whole worker. It is the guard that keeps the credential
+// preflight from falsely parking an API-key-only fleet that has no
+// .credentials.json at all (issue #746 review).
+func claudeUsesSubscriptionOAuth(cfg *Config) bool {
+	for _, k := range claudeSubscriptionOAuthOverrideEnv {
+		if cfg != nil && cfg.Env[k] != "" {
+			return false
+		}
+		if os.Getenv(k) != "" {
+			return false
+		}
+	}
+	return true
+}
 
 // claudeAuthPreflight returns a descriptive error when the Claude subscription
 // OAuth token at $HOME/.claude/.credentials.json is unusable (absent, malformed,
