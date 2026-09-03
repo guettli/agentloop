@@ -103,6 +103,21 @@ failed to push the branch). Both are disabled by setting
 `ciPendingTimeout: 0` (preserving the pre-watchdog "wait forever"
 behaviour).
 
+`pendingInfraTimeout` (default 3m) bounds how long the watchdog waits
+before failing a worker Pod that is wedged **before the agent ever
+started** — a missing image-pull secret (`CreateContainerConfigError`), a
+bad image (`ImagePullBackOff` / `InvalidImageName`), a failed init
+container. Such a Pod never trips Kubernetes' `DeadlineExceeded` on its
+own, so without this it sits in `Init`/`Pending` until the Job's
+`activeDeadlineSeconds` (≈ the full runtime budget) elapses while the
+issue shows "agent running". Once the grace passes, a confirmed infra
+start-failure is routed through the normal infra-retry budget
+(`maxInfraRetries`) with the real reason surfaced, exactly as if the Job
+had already failed. The grace exists so a slow-but-legitimate image pull
+or devcontainer build is not mistaken for a stuck Pod. Set
+`pendingInfraTimeout: 0` to disable the fast path and wait for the
+runtime budget as before.
+
 The two watchdogs resolve their timeout differently. The CI-pending
 watchdog escalates to `NeedSupervisor` straight away (a PR exists, so a
 human needs to look). The no-PR watchdog instead **re-queues the code
