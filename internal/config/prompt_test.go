@@ -556,6 +556,73 @@ body
 	}
 }
 
+func TestLoadPromptPendingInfraTimeoutDefault(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.PendingInfraTimeout != DefaultPendingInfraTimeout {
+		t.Errorf("PendingInfraTimeout = %s, want %s", p.PendingInfraTimeout, DefaultPendingInfraTimeout)
+	}
+}
+
+func TestLoadPromptPendingInfraTimeoutExplicit(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+pendingInfraTimeout: 90s
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.PendingInfraTimeout != 90*time.Second {
+		t.Errorf("PendingInfraTimeout = %s, want 90s", p.PendingInfraTimeout)
+	}
+}
+
+func TestLoadPromptPendingInfraTimeoutDisabled(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+pendingInfraTimeout: 0s
+---
+body
+`)
+	p, err := LoadPrompt(path)
+	if err != nil {
+		t.Fatalf("LoadPrompt: %v", err)
+	}
+	if p.PendingInfraTimeout != 0 {
+		t.Errorf("PendingInfraTimeout = %s, want 0 (disabled)", p.PendingInfraTimeout)
+	}
+}
+
+func TestLoadPromptPendingInfraTimeoutNegativeRejected(t *testing.T) {
+	path := writePrompt(t, "plan.md", `---
+inputLabel: loop/plan
+inProcessLabel: loop/plan-in-process
+outputLabel: loop/plan-done
+pendingInfraTimeout: -5s
+---
+body
+`)
+	if _, err := LoadPrompt(path); err == nil || !strings.Contains(err.Error(), "pendingInfraTimeout") {
+		t.Fatalf("expected a negative-duration error naming pendingInfraTimeout, got %v", err)
+	}
+}
+
 func TestLoadPromptCIPendingTimeoutDefault(t *testing.T) {
 	path := writePrompt(t, "code.md", `---
 inputLabel: loop/code

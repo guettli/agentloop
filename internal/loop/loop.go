@@ -1753,7 +1753,24 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	if !ok {
 		return nil // a live lock with no run dir is itself anomalous; reconcile owns it
 	}
-	if now.Sub(started) <= p.Timeout {
+	elapsed := now.Sub(started)
+	// Fast-fail a worker Pod wedged BEFORE the agent ever started — a missing
+	// pull secret (CreateContainerConfigError), a bad image (ImagePullBackOff /
+	// InvalidImageName), a failed init container. Such a Pod never trips
+	// Kubernetes' DeadlineExceeded on its own, so without this it sits in
+	// Init/Pending until the Job's activeDeadlineSeconds (≈ the full runtime
+	// budget) elapses while the issue shows "agent running" the whole time with
+	// no cause surfaced (issue #746 follow-up). After a short grace (so a slow
+	// image pull / init-container build is not mistaken for a stuck one), route a
+	// confirmed infra start-failure through the same handler an exited worker
+	// takes — the "worker Pod failed to start (<reason>)" message and the
+	// infra-retry budget — instead of waiting out the deadline.
+	if p.PendingInfraTimeout > 0 && elapsed > p.PendingInfraTimeout && elapsed <= p.Timeout {
+		if handled, err := r.watchdogInfraFastFail(ctx, p, lk); handled || err != nil {
+			return err
+		}
+	}
+	if elapsed <= p.Timeout {
 		return nil // within budget
 	}
 	issue, err := r.Tracker.GetIssue(ctx, lk.number)
@@ -1780,6 +1797,48 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		writeRunStats(runDir, agent.Result{}, false, false, true, r.now())
 	}
 	return r.fail(ctx, issue, note)
+}
+
+// watchdogInfraFastFail checks whether a still-live worker is a Pod wedged
+// before the agent ever started (a fatal Waiting/terminated container state:
+// CreateContainerConfigError, ImagePullBackOff, InvalidImageName, a failed init
+// container, an unschedulable Pod). When it is, the run is failed now — routed
+// through the same finishOneAndCleanup path an exited worker takes, so it gets
+// the "worker Pod failed to start (<reason>)" message, the infra-retry budget
+// (handleInfraFailure), and the stuck Job deleted — instead of sitting until the
+// Job's activeDeadlineSeconds elapses (issue #746 follow-up).
+//
+// It returns handled=true when it acted (or tried to) on this run, so the caller
+// skips the runtime-budget path. classifyRunFailure only reads the cluster (Pod
+// container states via the dispatcher), so the common "not stuck" case costs no
+// forge API call; the issue is fetched only once a genuine infra start-failure
+// is confirmed. A transient cluster-API error is swallowed (handled=false): the
+// run is left to the runtime-budget path and re-checked next tick rather than
+// failing the whole watchdog sweep.
+func (r *Runner) watchdogInfraFastFail(ctx context.Context, p *config.Prompt, lk liveLock) (bool, error) {
+	_, kind, info, err := r.classifyRunFailure(ctx, forges.Issue{Number: lk.number})
+	if err != nil {
+		slog.WarnContext(ctx, "watchdog infra pre-check failed; leaving to the runtime-budget path",
+			"component", "loop", "issue", lk.number, "err", err)
+		return false, nil
+	}
+	if kind != "infra" {
+		// Agent started, a mid-flight timeout, or no classifier signal — not a
+		// wedged-before-start Pod. Leave it to the runtime-budget path.
+		return false, nil
+	}
+	issue, err := r.Tracker.GetIssue(ctx, lk.number)
+	if errors.Is(err, forges.ErrNotFound) {
+		// Issue deleted while the Pod was wedged: clean up the lock best-effort.
+		r.dropOrphan(lk)
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	slog.InfoContext(ctx, "worker Pod wedged before the agent started; failing fast instead of waiting for the runtime budget",
+		"component", "loop", "issue", lk.number)
+	return true, r.finishOneAndCleanup(ctx, p, issue, info)
 }
 
 // finish handles issues in the prompt's InProcessLabel whose agent has exited
