@@ -135,6 +135,11 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN max_issue_cost_usd`); err != nil {
 		t.Fatalf("drop max_issue_cost_usd column: %v", err)
 	}
+	// v11's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #746 follow-up).
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN pending_infra_timeout_sec`); err != nil {
+		t.Fatalf("drop pending_infra_timeout_sec column: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -242,6 +247,7 @@ func TestRoundTripDurationEdges(t *testing.T) {
 	// Sub-second component is intentionally lossy.
 	repo.Prompts[0].Timeout = 45*time.Minute + 500*time.Millisecond
 	repo.Prompts[0].CIPendingTimeout = 10 * time.Minute
+	repo.Prompts[0].PendingInfraTimeout = 2 * time.Minute
 
 	if err := s.UpsertRepo(ctx, repo); err != nil {
 		t.Fatalf("UpsertRepo: %v", err)
@@ -265,6 +271,9 @@ func TestRoundTripDurationEdges(t *testing.T) {
 	}
 	if got.Prompts[0].CIPendingTimeout != 10*time.Minute {
 		t.Errorf("CIPendingTimeout = %s, want 10m", got.Prompts[0].CIPendingTimeout)
+	}
+	if got.Prompts[0].PendingInfraTimeout != 2*time.Minute {
+		t.Errorf("PendingInfraTimeout = %s, want 2m", got.Prompts[0].PendingInfraTimeout)
 	}
 }
 
