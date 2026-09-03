@@ -181,17 +181,19 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 			open_only, concurrency, timeout_sec,
 			max_restarts, max_infra_retries, max_timeouts,
 			ci_gate_label, max_ci_fixes, ci_pending_timeout_sec,
+			pending_infra_timeout_sec,
 			max_issue_updates, max_pr_feedback,
 			ci_pass_label, auto_merge_label, waiting_for_review_label,
 			merge_method, max_conflict_fixes, merge_fix_concurrency,
 			max_unknown_mergeability_polls, update_issue_body,
 			builtin, body, questions_label, report_issue
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		repoName, p.Name, p.Path,
 		p.InputLabel, p.InProcessLabel, p.OutputLabel,
 		boolToInt(p.OpenOnly), p.Concurrency, durationToSec(p.Timeout),
 		p.MaxRestarts, p.MaxInfraRetries, p.MaxTimeouts,
 		p.CIGateLabel, p.MaxCIFixes, durationToSec(p.CIPendingTimeout),
+		durationToSec(p.PendingInfraTimeout),
 		p.MaxIssueUpdates, p.MaxPRFeedback,
 		p.CIPassLabel, p.AutoMergeLabel, p.WaitingForReviewLabel,
 		p.MergeMethod, p.MaxConflictFixes, p.MergeFixConcurrency,
@@ -567,6 +569,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 		       open_only, concurrency, timeout_sec,
 		       max_restarts, max_infra_retries, max_timeouts,
 		       ci_gate_label, max_ci_fixes, ci_pending_timeout_sec,
+		       pending_infra_timeout_sec,
 		       max_issue_updates, max_pr_feedback,
 		       ci_pass_label, auto_merge_label, waiting_for_review_label,
 		       merge_method, max_conflict_fixes, merge_fix_concurrency,
@@ -588,6 +591,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 			p                                               config.Prompt
 			openOnly, updateIssueBody, builtin, reportIssue int
 			timeoutSec, ciPendingTimeoutSec                 int64
+			pendingInfraTimeoutSec                          int64
 		)
 		if err := rows.Scan(
 			&p.Name, &p.Path,
@@ -595,6 +599,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 			&openOnly, &p.Concurrency, &timeoutSec,
 			&p.MaxRestarts, &p.MaxInfraRetries, &p.MaxTimeouts,
 			&p.CIGateLabel, &p.MaxCIFixes, &ciPendingTimeoutSec,
+			&pendingInfraTimeoutSec,
 			&p.MaxIssueUpdates, &p.MaxPRFeedback,
 			&p.CIPassLabel, &p.AutoMergeLabel, &p.WaitingForReviewLabel,
 			&p.MergeMethod, &p.MaxConflictFixes, &p.MergeFixConcurrency,
@@ -608,6 +613,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 		p.ReportIssue = reportIssue != 0
 		p.Timeout = secToDuration(timeoutSec)
 		p.CIPendingTimeout = secToDuration(ciPendingTimeoutSec)
+		p.PendingInfraTimeout = secToDuration(pendingInfraTimeoutSec)
 		if builtin != 0 {
 			repo.Builtin[p.Name] = true
 		}
