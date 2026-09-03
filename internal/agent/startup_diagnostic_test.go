@@ -301,6 +301,9 @@ exit 1
 	// Point HOME at a fresh temp dir so the diagnostic writes into a place
 	// the test controls, not the developer's real ~/.acpx.
 	t.Setenv("HOME", dir)
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	writeValidClaudeCredentials(t, dir)
 
 	promptPath, err := WritePrompt(runDir, "PROMPT")
 	if err != nil {
@@ -723,6 +726,9 @@ exit 1
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	writeValidClaudeCredentials(t, dir)
 
 	promptPath, err := WritePrompt(runDir, "PROMPT")
 	if err != nil {
@@ -799,6 +805,9 @@ exit 0
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", dir)
+	// A valid Claude credential so the pre-ensureSession auth preflight
+	// (issue #746) is a no-op and this test reaches the acpx path it exercises.
+	writeValidClaudeCredentials(t, dir)
 
 	promptPath, err := WritePrompt(runDir, "PROMPT")
 	if err != nil {
