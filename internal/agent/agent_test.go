@@ -337,6 +337,9 @@ func TestRenderPrompt(t *testing.T) {
 // through the foreground Run path used by the worker Pod.
 func TestRunInvokesStub(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight; this test exercises the acpx path
+
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -393,6 +396,9 @@ printf '{"args":"%s","pwd":"%s"}' "$*" "$PWD"
 
 func TestRunInvokesWorkspaceSetupScript(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight; this test exercises the acpx path
+
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -455,6 +461,9 @@ func TestRunForwardsSIGTERMOnContextCancel(t *testing.T) {
 		t.Skip("SIGTERM semantics differ on Windows")
 	}
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight; this test exercises the acpx path
+
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -534,6 +543,9 @@ func TestRunEscalatesToSIGKILLAfterGrace(t *testing.T) {
 	SetShutdownGrace(t, 300*time.Millisecond)
 
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight; this test exercises the acpx path
+
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -724,6 +736,9 @@ func TestLoadConfigFallback(t *testing.T) {
 
 func TestRunFallback(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight so claude runs (and rate-limit-falls-back to codex)
+
 	runDir := filepath.Join(dir, "run")
 	cloneDir := filepath.Join(dir, "clone")
 	if err := os.Mkdir(runDir, 0o755); err != nil {
