@@ -19,6 +19,9 @@ form and the underlying DB rows use:
   worker environment to verify it has the tools, docs and tokens to plan
   and develop, and file the findings as a fresh, chained issue. See
   [Repo readiness check](#repo-readiness-check) below.
+- **Retro** (`reportIssue`) — look back at recent acpx runs for harness
+  gaps (missing tools, permission denials, timeouts, unreachable
+  resources) and file them for the planner. See [Retro](#retro) below.
 - **Crash recovery** — a mid-run agent crash is transparently resumed
   against the same session (`maxRestarts`, `maxInfraRetries`,
   `maxTimeouts` — each budget independent).
@@ -222,8 +225,37 @@ the check again; it accumulates a one-line pointer to each report it
 files.
 
 The `reportIssue: true` front-matter flag is what turns a prompt's final
-message into a filed-and-chained issue; it ships only on the built-in
-repo-check prompt.
+message into a filed-and-chained issue; it ships on the built-in
+repo-check and retro prompts.
+
+## Retro
+
+Where repo-check probes the *current* environment, the **retro** built-in
+prompt looks back at how agentloop's own agents have actually been running
+and hunts for **harness gaps** — the times the worker environment, not the
+agent, was at fault: a missing binary (`command not found`), a permission
+denial, a run killed by its timeout, a tool the agent retried in a loop, or
+a registry/API it could not reach. These are the strongest signal that the
+harness needs fixing, and they are easy to miss one run at a time.
+
+Start it like any other prompt: add `loop/retro` to an issue. The retro
+agent reads the recent run history through the same read-only observability
+stacks the weekly monitoring report uses (otelhouse logs/traces — where the
+acpx transcript and worker stderr land — plus VictoriaMetrics and Parca),
+which are wired into the worker as optional credentials; a loop that has not
+been granted them reports that it cannot run a retro and stops rather than
+guessing.
+
+Like repo-check, a retro run does **not** comment on the trigger issue: its
+findings — a verdict, a per-gap **Findings** list with the quoted evidence,
+and an actionable **Fixes** list — are filed as a **new issue** each run,
+labelled `retro-report` (a plain, non-`loop/` marker) plus `loop/plan`, so
+the planner turns each gap straight into work. Successive retros chain to one
+another, and the trigger moves to `loop/retro-done` and can be re-armed.
+
+(This is distinct from the `agentloop retro` CLI command, which prints a
+read-only run-cost summary across loops. The retro *prompt* is the
+LLM-driven harness-gap analysis described here.)
 
 ## Repo routing
 

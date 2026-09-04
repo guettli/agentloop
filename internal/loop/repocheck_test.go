@@ -69,7 +69,7 @@ func TestFileRepoCheckReport_First(t *testing.T) {
 	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
-	if err := r.fileRepoCheckReport(context.Background(), 1, "## Verdict\nready\n", "", runID); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "## Verdict\nready\n", "", runID); err != nil {
 		t.Fatalf("fileRepoCheckReport: %v", err)
 	}
 
@@ -86,7 +86,7 @@ func TestFileRepoCheckReport_First(t *testing.T) {
 	}
 	// Body carries the idempotency marker and the report, and — since this is
 	// the first report — no back-link.
-	if !strings.Contains(rep.Body, repoCheckRunMarker(runID)) {
+	if !strings.Contains(rep.Body, reportRunMarker(repoCheckReportSpec, runID)) {
 		t.Errorf("report body missing run marker:\n%s", rep.Body)
 	}
 	if !strings.Contains(rep.Body, "## Verdict") {
@@ -114,12 +114,12 @@ func TestFileRepoCheckReport_ChainsToPrevious(t *testing.T) {
 	f.add(1, "guettli", "open", "loop/repo-check-in-process")
 	r := repoCheckRunner(t, f)
 
-	if err := r.fileRepoCheckReport(context.Background(), 1, "first report", "", "run-20260822T193015.000000000Z"); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "first report", "", "run-20260822T193015.000000000Z"); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	first := latestReportNumber(reportList(f))
 
-	if err := r.fileRepoCheckReport(context.Background(), 1, "second report", "", "run-20260822T194500.000000000Z"); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "second report", "", "run-20260822T194500.000000000Z"); err != nil {
 		t.Fatalf("second: %v", err)
 	}
 
@@ -150,7 +150,7 @@ func TestFileRepoCheckReport_Idempotent(t *testing.T) {
 
 	const runID = "run-20260822T193015.123456789Z"
 	for i := range 3 {
-		if err := r.fileRepoCheckReport(context.Background(), 1, "same run", "", runID); err != nil {
+		if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "same run", "", runID); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
 	}
@@ -174,7 +174,7 @@ func TestFileRepoCheckReport_DurableAcrossBodyRewrite(t *testing.T) {
 	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
-	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "report", "", runID); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	reports := reportIssues(f)
@@ -184,7 +184,7 @@ func TestFileRepoCheckReport_DurableAcrossBodyRewrite(t *testing.T) {
 	// The planner rewrites the report body and the run marker is gone.
 	f.issues[reports[0]].Body = "# Plan\n\nrewritten by the planner; marker dropped"
 
-	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "report", "", runID); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	if got := reportIssues(f); len(got) != 1 {
@@ -205,13 +205,13 @@ func TestFileRepoCheckReport_AdoptsOnMetaWipe(t *testing.T) {
 	r := repoCheckRunner(t, f)
 
 	const runID = "run-20260822T193015.123456789Z"
-	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "report", "", runID); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	if err := os.RemoveAll(r.metaDir(1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.fileRepoCheckReport(context.Background(), 1, "report", "", runID); err != nil {
+	if err := r.fileReport(context.Background(), repoCheckReportSpec, 1, "report", "", runID); err != nil {
 		t.Fatalf("retry after meta wipe: %v", err)
 	}
 	if got := reportIssues(f); len(got) != 1 {
@@ -220,7 +220,7 @@ func TestFileRepoCheckReport_AdoptsOnMetaWipe(t *testing.T) {
 }
 
 func TestRepoCheckTitle_FallbackOnBadID(t *testing.T) {
-	if got := repoCheckTitle("run-not-a-timestamp"); got != "Repo readiness check — not-a-timestamp" {
+	if got := reportTitle(repoCheckReportSpec, "run-not-a-timestamp"); got != "Repo readiness check — not-a-timestamp" {
 		t.Errorf("fallback title = %q", got)
 	}
 }

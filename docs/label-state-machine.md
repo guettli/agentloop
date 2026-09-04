@@ -46,6 +46,8 @@ The default workflow is embedded in the binary:
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
 | alert-report | `loop/alert-report` | `loop/alert-report-reviewed` | — | — | 1 |
 | triage | `loop/triage` | `loop/triage-done` | — | — | 3 |
+| repo-check | `loop/repo-check` | `loop/repo-check-done` | — | — | 1 |
+| retro | `loop/retro` | `loop/retro-done` | — | — | 1 |
 
 A human adds `loop/plan` to an issue. The plan agent writes an
 implementation plan into a managed block at the top of the issue body,
@@ -179,6 +181,27 @@ follow-up queries against Parca / ClickHouse / VictoriaMetrics — and posts a
 warranted it files a follow-up `loop/code` issue. The end-to-end pattern and
 the parts that live outside agentloop core are documented in
 [Alert → report → AI conclusion](alert-to-conclusion.md).
+
+## Built-in `retro` prompt
+
+The `retro` prompt is a retrospective on agentloop's *own* runs: it mines
+recent acpx run history for **harness gaps** — the times the worker
+environment, not the agent, was at fault (a missing binary, a permission
+denial, a timeout, a repeatedly-retried tool, an unreachable resource) — so
+they can be fixed before they cost another run. Add `loop/retro` to any issue
+and, like `repo-check`, the run's deliverable is not a comment on the trigger
+but a **fresh issue** filed via `reportIssue`: labelled `retro-report` (a plain,
+non-`loop/` marker so it survives the plan workflow) plus `loop/plan`, so the
+planner turns each gap into work. Successive retros chain to one another, and
+the trigger moves to `loop/retro-done` and can be re-armed. The retro agent
+reads the run history through the same read-only observability stacks the
+[weekly monitoring report](../AGENTS.md) uses (otelhouse logs/traces, where the
+acpx transcript lands; VictoriaMetrics; Parca), so a loop without those
+credentials provisioned reports that it cannot run and stops.
+
+(Not to be confused with the `agentloop retro` CLI command, which prints a
+read-only run-cost summary across loops; the retro *prompt* is the LLM-driven
+harness-gap analysis described here.)
 
 ## Built-in `triage` prompt
 
