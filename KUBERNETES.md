@@ -789,6 +789,25 @@ not deliver check events). So a longer interval is safe for reactive work but
 adds up to one interval of latency to those time-based items — most visibly the
 stuck-loop alert, whose window is often shorter than an hour.
 
+The daemon has **three** on-demand wake sources that make the interval a
+backstop rather than the clock everything runs on:
+
+1. **Forge webhooks** — a labelled issue, a comment or a CI status wakes the
+   affected loop (above).
+2. **Web UI activity** — an action in the SPA (including sending a repo-chat
+   message) wakes its loop so the dispatch happens in seconds, not on the next
+   tick.
+3. **Worker Job completion** — a k8s watch over the daemon's worker Jobs
+   (`app.kubernetes.io/name=agentloop-worker`) wakes the owning loop the moment
+   a Job reaches a terminal state — including a crash, timeout, OOM or
+   unschedulable Pod, not just a clean completion — so a finished run is
+   finalized (its reply / result appended) within seconds instead of on the next
+   tick (issue #1287). The watch reconnects with backoff after each stream end
+   (the API server closes idle watches after a few minutes) and dedups the
+   several `MODIFIED` frames a Job emits so each completion wakes at most once.
+   This is what takes repo-chat latency from ~10 min of scheduler lag down to
+   seconds plus the agent's own runtime.
+
 ### The webhook secret, end to end
 
 There are **two** places a webhook secret can be configured, and they are easy
