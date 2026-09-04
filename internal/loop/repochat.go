@@ -77,8 +77,14 @@ const repoChatFailureNote = "The agent run did not produce a reply. Please send 
 // credential — a resend hits the same wall until an operator re-authenticates —
 // so the auth note steers the human to the one action that helps.
 const (
-	repoChatAuthNote      = "The agent could not authenticate — the Claude credentials look expired or revoked. Every run is blocked until an operator re-authenticates, so resending now will not help. Ask an operator to refresh the credentials, then resend your message."
-	repoChatCrashNote     = "The agent run was interrupted before it finished (the worker was killed or restarted). Please send your message again to retry."
+	repoChatAuthNote  = "The agent could not authenticate — the Claude credentials look expired or revoked. Every run is blocked until an operator re-authenticates, so resending now will not help. Ask an operator to refresh the credentials, then resend your message."
+	repoChatCrashNote = "The agent run was interrupted before it finished (the worker was killed or restarted). Please send your message again to retry."
+	// repoChatInfraNote is used when the dispatcher classifies the failure as an
+	// infra start failure — the worker never reached the agent (a Pod that would
+	// not pull, mount or schedule). There is no agent-side result to read in that
+	// case, so repoChatFailureText cannot name it; this note tells the human the
+	// fault was infrastructure, not their message, and a resend usually clears it.
+	repoChatInfraNote     = "The agent run could not start due to a temporary infrastructure problem (the worker never began). Please send your message again to retry."
 	repoChatRateLimitNote = "The agent hit a rate or quota limit. Please wait a little, then send your message again to retry."
 	repoChatTransientNote = "The agent run hit a transient error (a timeout or a temporary upstream hiccup). Please send your message again to retry."
 	// repoChatErrorNotePrefix leads a note that quotes the first line of a
@@ -261,7 +267,7 @@ func (r *Runner) finalizeRepoChatRun(ctx context.Context, chatID string) error {
 	// too. appendRepoChatReplyIfReady is idempotent, so the teardown pass below
 	// (and any redundant finalize wake) never double-posts.
 	if hasRun {
-		if err := r.appendRepoChatReplyIfReady(ctx, chatID, runDir, jobLive); err != nil {
+		if err := r.appendRepoChatReplyIfReady(ctx, chatID, runDir, info, jobLive); err != nil {
 			return err
 		}
 	}
@@ -310,7 +316,7 @@ const repoChatRepliedKey = "chat-replied-run"
 // false) so the outcome is final. It is idempotent via repoChatRepliedKey: a
 // second call for the same run (the teardown pass, or a redundant finalize
 // wake) is a no-op, so the reply is posted exactly once (issue #1295).
-func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir string, jobLive bool) error {
+func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir string, info lock.Info, jobLive bool) error {
 	res, rerr := agent.ReadResult(runDir)
 	terminal := rerr == nil && (res.Success || res.ErrorMessage != "")
 	if jobLive && !terminal {
@@ -328,7 +334,7 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 		if prev, ok, gerr := st.Get(repoChatRepliedKey); gerr == nil && ok && prev == runKey {
 			return nil // already posted by the early pass
 		}
-		return r.appendRepoChatReply(ctx, chatID, runDir, res, rerr)
+		return r.appendRepoChatReply(ctx, chatID, runDir, res, rerr, info, jobLive)
 	}
 
 	// Early pass: the Job is still uploading its snapshot, so this can run on
@@ -346,7 +352,7 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 			"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", serr)
 		return nil // cannot reserve the idempotency slot: defer to teardown
 	}
-	if err := r.appendRepoChatReply(ctx, chatID, runDir, res, rerr); err != nil {
+	if err := r.appendRepoChatReply(ctx, chatID, runDir, res, rerr, info, jobLive); err != nil {
 		// Release the reserved slot so the next tick (or teardown) retries
 		// cleanly instead of skipping on a marker that guards no message.
 		_ = st.Delete(repoChatRepliedKey)
@@ -359,17 +365,18 @@ func (r *Runner) appendRepoChatReplyIfReady(ctx context.Context, chatID, runDir 
 // thread from a parsed run result. It carries no idempotency of its own — the
 // caller (appendRepoChatReplyIfReady) owns the replied marker — so the two
 // call sites (early pass, teardown pass) share one body.
-func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string, res agent.Result, rerr error) error {
+func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string, res agent.Result, rerr error, info lock.Info, jobLive bool) error {
 	text := ""
 	if rerr == nil && res.Success {
 		text = strings.TrimSpace(res.Text)
 	}
 	role, body := chatRoleAgent, text
 	if text == "" {
-		// The run failed or produced nothing usable. Record a system note so
-		// the message is not silently dropped; the note names the cause when we
-		// recognise it so the human knows whether a resend can help (#1290).
-		role, body = chatRoleSystem, repoChatFailureText(runDir, true)
+		// The run failed or produced nothing usable. Log the cause and record a
+		// system note so the message is not silently dropped; the note names the
+		// cause when we recognise it so the human knows whether a resend can help
+		// (#1290, #1280).
+		role, body = chatRoleSystem, r.repoChatFailureBody(ctx, chatID, runDir, res, rerr, info, jobLive)
 	}
 	if _, aerr := r.repoChatStore(chatID).Append(role, "", body, r.now()); aerr != nil {
 		return fmt.Errorf("append repo-chat reply: %w", aerr)
@@ -377,6 +384,103 @@ func (r *Runner) appendRepoChatReply(ctx context.Context, chatID, runDir string,
 	slog.InfoContext(ctx, "repo chat: appended agent reply",
 		"component", "loop", "loop", r.Repo.Name, "chat", chatID, "role", role)
 	return nil
+}
+
+// repoChatFailureBody classifies a repo-chat run that produced no usable reply,
+// logs the cause the way the per-issue lane does (a structured "repo chat: run
+// failed" line carrying the classified reason and a stderr/err tail), persists
+// the same on-disk diagnostics the issue lane writes, and returns the system
+// note to append. Before #1280 every failed run logged nothing and appended a
+// fixed note, so three different underlying failures — a runstore keyspace
+// rejection, a mid-run credential roll and a fleet-wide auth expiry — all looked
+// identical and each cost a long diagnosis (exec-ing the ephemeral worker Pod or
+// reading stderr on the PVC).
+//
+// info/jobLive gate the Pod-level work: the dispatcher's Classify and
+// Diagnostics only have a terminal Pod state to read once the worker Job is gone
+// (jobLive false) and only when the run reached a real worker (info.Match set),
+// so on the early terminal-output pass — a clean agent error while the Job is
+// still uploading its snapshot — the log carries the agent-side result alone.
+func (r *Runner) repoChatFailureBody(ctx context.Context, chatID, runDir string, res agent.Result, rerr error, info lock.Info, jobLive bool) string {
+	// A run that succeeded but produced an empty reply is a benign "no answer",
+	// not a failure: keep the neutral note and do not raise an error-level log.
+	if rerr == nil && res.Success {
+		return repoChatFailureNote
+	}
+
+	// Ask the dispatcher how the worker died — the same Pod-level diagnosis the
+	// per-issue lane runs (classifyRunFailure), which surfaces an infra start
+	// failure the agent-side Result cannot show. Best effort: a classify error
+	// must not change the outcome, only the richness of the log.
+	var sf agent.StartFailure
+	classified := false
+	if !jobLive && info.Match != "" {
+		s, ok, cerr := r.dispatcher().Classify(ctx, info)
+		if cerr != nil {
+			slog.ErrorContext(ctx, "repo chat: classify run failed",
+				"component", "loop", "loop", r.Repo.Name, "chat", chatID, "err", cerr)
+		} else {
+			sf, classified = s, ok
+		}
+	}
+
+	stderr, _ := stderrTailText(runDir)
+	authMsg, isAuth := authFailure(res, runDir)
+
+	// The daemon-log line #1280 asks for: the classified cause plus a stderr/err
+	// tail, so an operator sees why a chat turn failed without exec-ing the
+	// ephemeral worker Pod or reading the run's stderr on the PVC.
+	slog.ErrorContext(ctx, "repo chat: run failed",
+		"component", "loop", "loop", r.Repo.Name, "chat", chatID,
+		"classified", classified, "reason", firstNonEmpty(sf.Reason, res.ErrorKind),
+		"agentStarted", sf.AgentStarted, "timeout", sf.Timeout, "auth", isAuth,
+		"err", firstNonEmpty(authMsg, res.ErrorMessage, sf.Message, stderrLastLine(stderr)))
+
+	// Persist the same on-disk diagnostics the issue lane writes (issue #671) so
+	// the AgentLoop per-run view shows the cause without exec-ing the PVC.
+	if !jobLive && info.Match != "" {
+		writeWorkerDiagnostics(ctx, runDir, r.dispatcher(), info)
+		writeStartFailure(runDir, sf, agent.KindChat, r.now())
+	}
+
+	// Auth wins any tie (an expired credential that killed the agent also looks
+	// like a crash, and the auth advice is the one that helps — #733, #1290).
+	// An infra start failure leaves no agent-side result for repoChatFailureText
+	// to name, so surface it from the classifier here.
+	switch {
+	case isAuth:
+		return repoChatAuthNote
+	case classified && !sf.AgentStarted:
+		return repoChatInfraNote
+	default:
+		return repoChatFailureText(runDir, true)
+	}
+}
+
+// firstNonEmpty returns the first argument that is not the empty string, or ""
+// when every argument is empty. It picks the most specific failure detail
+// available for a log field without a nested chain of if-guards.
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// stderrLastLine returns the last non-blank line of s, trimmed, or "" when s is
+// blank. The tail's final line is where a preflight rejection or an EOF from a
+// mid-run daemon roll lands, so it is the single most useful line to carry in
+// the "repo chat: run failed" log when there is no cleaner result to quote.
+func stderrLastLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // dispatchRepoChat starts a read-only agent run for a chat that has an
