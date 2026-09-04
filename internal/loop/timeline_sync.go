@@ -6,6 +6,8 @@ import (
 	"time"
 
 	forges "github.com/git-pkgs/forge"
+
+	"github.com/guettli/agentloop/internal/config"
 )
 
 // syncTimelineSection upserts (or removes) the agentloop:timeline block on
@@ -31,7 +33,7 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	if err != nil {
 		return fmt.Errorf("collect timeline events: %w", err)
 	}
-	segs := BuildTimeline(events, r.timelineNow(*issue))
+	segs := BuildTimeline(events, r.timelineNow(*issue), config.NewLabelSets(r.Repo.Prompts))
 	if err := writeTimelineCache(r.metaDir(issue.Number), segs); err != nil {
 		return fmt.Errorf("write timeline cache: %w", err)
 	}
