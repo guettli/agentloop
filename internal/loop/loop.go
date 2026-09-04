@@ -2210,11 +2210,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	}
 
 	// A report prompt's whole deliverable is the report it files as a new
-	// issue (see fileRepoCheckReport). An empty final message means there is
-	// nothing to file, so escalate rather than open a blank report issue.
+	// issue (see fileReport). An empty final message means there is nothing to
+	// file, so escalate rather than open a blank report issue.
 	if res.Text == "" && p.ReportIssue {
 		r.stats.finishedFail++
-		return r.fail(ctx, issue, "agentloop: repo-check run produced no report; every readiness check must state what it found. Not filed.")
+		return r.fail(ctx, issue, "agentloop: report run produced no report; every report must state what it found. Not filed.")
 	}
 
 	// Chat-park route: the agent emitted the configured question-route
@@ -2264,10 +2264,11 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// provenance footer is loaded from the run's acpx config the same
 		// way postResult does, so the report names the agent/account that
 		// produced it.
-		footer := runFooter(repoCheckAcpxConfig(runDir, r.Acpx))
-		if err := r.fileRepoCheckReport(ctx, issue.Number, res.Text, footer, filepath.Base(runDir)); err != nil {
+		spec := reportSpecFor(p)
+		footer := runFooter(reportAcpxConfig(runDir, r.Acpx))
+		if err := r.fileReport(ctx, spec, issue.Number, res.Text, footer, filepath.Base(runDir)); err != nil {
 			r.stats.finishedFail++
-			return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not file the repo-check report: %v", err))
+			return r.fail(ctx, issue, fmt.Sprintf("agentloop: could not file the %s report: %v", spec.logNoun, err))
 		}
 	case res.Text != "":
 		override, err := r.postResult(ctx, p, issue, res.Text)
@@ -3533,6 +3534,8 @@ func (r *Runner) cleanup(n int) {
 	_ = r.store(n).Delete(sameCrashStreakKey)
 	_ = r.store(n).Delete(repoCheckReportKey)
 	_ = r.store(n).Delete(repoCheckLinkedKey)
+	_ = r.store(n).Delete(retroReportKey)
+	_ = r.store(n).Delete(retroLinkedKey)
 	// Clear the coalesced run-status ledger (#1177) so a healthy issue's body
 	// drops the run-status block on the next wait-state sweep instead of
 	// carrying a stale "resuming (attempt N/M)" note after the run finished.
