@@ -443,6 +443,25 @@ func newDaemonCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("daemon: %w", err)
 			}
+
+			// Job-completion wake (issue #1287): a k8s watch streams worker Job
+			// events and wakes the owning loop the moment a Job reaches a
+			// terminal state, so a finished run is finalized within seconds
+			// instead of on the next ≤--interval tick. It reuses the same
+			// loop-scoped wake webhooks use (markLoopOnly), so only the
+			// completed Job's loop is scanned. Unlike the runstore
+			// output-closed callback above (which fires only when a PV-free
+			// worker actually wrote output.json), the watch also fires on a
+			// crash / timeout / OOM / unschedulable Pod and regardless of the
+			// storage backend, which is exactly when the "run did not produce a
+			// reply" note matters most.
+			wakeJobDone := func(loopName string) {
+				slog.Info("worker job completed; queueing tick", "component", "daemon", "loop", loopName)
+				hints.markLoopOnly(loopName)
+				queueTick()
+			}
+			go watchJobCompletions(ctx, client, wakeJobDone)
+
 			schedOpts := schedulerOpts{
 				DataDir:      resolvedData,
 				ConfigDB:     repoStore,
@@ -610,8 +629,105 @@ func newRepoPushWake(hints *tickHints, queueTick func()) func(string) {
 }
 
 // workerJobSelector matches worker Job objects (see dispatcher labels), used to
-// count in-flight runs during a shutdown drain.
+// count in-flight runs during a shutdown drain and to scope the Job-completion
+// watch to agentloop's own workers.
 const workerJobSelector = "app.kubernetes.io/name=agentloop-worker"
+
+// watchBaseBackoff / watchMaxBackoff bound the Job-completion watch's reconnect
+// delay. The watch reconnects after every stream end — the API server closes an
+// idle watch after a few minutes, so reconnects are routine — so a small base
+// keeps latency low while an exponential climb to the cap keeps a persistently
+// failing API server from being hammered (the main correctness concern with a
+// long-lived watch, issue #1287).
+const (
+	watchBaseBackoff = 1 * time.Second
+	watchMaxBackoff  = 30 * time.Second
+)
+
+// watchJobCompletions streams worker Job events for the daemon's lifetime and
+// wakes the owning loop when a Job reaches a terminal state, so a finished run
+// is finalized within seconds instead of on the next periodic tick (issue
+// #1287). It reconnects after every stream end with an exponential backoff that
+// resets on a clean end (an idle-watch close) and climbs on an error, and stops
+// when ctx is cancelled. The dedup set lives across reconnects so each
+// completed Job wakes its loop at most once despite the several MODIFIED frames
+// Kubernetes emits as a Job winds down (and the re-ADDED frames a reconnect
+// replays); DELETED frames drop the entry once the TTL controller GCs the Job,
+// keeping the set bounded.
+func watchJobCompletions(ctx context.Context, client *k8s.Client, wake func(string)) {
+	woken := make(map[string]bool)
+	backoff := watchBaseBackoff
+	for ctx.Err() == nil {
+		err := streamJobCompletions(ctx, client, woken, wake)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "worker job watch ended; reconnecting", "component", "daemon", "backoff", backoff, "err", err)
+		} else {
+			backoff = watchBaseBackoff // clean end (idle-watch close): reconnect promptly
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if err != nil {
+			if backoff *= 2; backoff > watchMaxBackoff {
+				backoff = watchMaxBackoff
+			}
+		}
+	}
+}
+
+// streamJobCompletions runs one WatchJobs stream, forwarding each event to
+// handleJobCompletionEvent, and returns when the stream ends (nil / error) or
+// ctx is cancelled. Split out so the reconnect/backoff policy stays in
+// watchJobCompletions and this stays a thin pump. WatchJobs sends every event
+// on ch before returning its result on errc, so no completion is lost when the
+// stream ends, and its ctx-aware send means the goroutine cannot leak.
+func streamJobCompletions(ctx context.Context, client *k8s.Client, woken map[string]bool, wake func(string)) error {
+	ch := make(chan k8s.JobEvent)
+	errc := make(chan error, 1)
+	go func() { errc <- client.WatchJobs(ctx, client.Namespace, workerJobSelector, ch) }()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev := <-ch:
+			handleJobCompletionEvent(ev, woken, wake)
+		case err := <-errc:
+			return err
+		}
+	}
+}
+
+// handleJobCompletionEvent wakes a Job's loop the first time the Job is seen in
+// a terminal state. A DELETED event drops the Job's dedup entry (the TTL
+// controller GC'd it), keeping woken bounded. A Job that is still running, has
+// no name, or carries no agentloop.io/loop label is ignored. Gating on
+// Done() || Failed>0 means a crashed / timed-out / OOM'd worker wakes finalize
+// too, not just a cleanly-completed one — which is when the "run did not
+// produce a reply" note matters most (issue #1287).
+func handleJobCompletionEvent(ev k8s.JobEvent, woken map[string]bool, wake func(string)) {
+	name := ev.Job.Metadata.Name
+	if ev.Type == "DELETED" {
+		delete(woken, name)
+		return
+	}
+	if name == "" || woken[name] {
+		return
+	}
+	if !ev.Job.Status.Done() && ev.Job.Status.Failed == 0 {
+		return
+	}
+	loop := ev.Job.Metadata.Labels["agentloop.io/loop"]
+	if loop == "" {
+		return
+	}
+	woken[name] = true
+	wake(loop)
+}
 
 // drainInflightWorkers keeps the process — and therefore the runstore gRPC
 // server goroutine — alive after SIGTERM until no worker Job has an active Pod,
