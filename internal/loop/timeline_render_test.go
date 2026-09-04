@@ -119,8 +119,8 @@ func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
 	t0 := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	events := []Event{{Kind: EventLabelAdded, At: t0, Label: "loop/plan"}}
 
-	early := BuildTimeline(events, t0.Add(3*time.Minute))
-	late := BuildTimeline(events, t0.Add(90*time.Minute))
+	early := BuildTimeline(events, t0.Add(3*time.Minute), tlSets())
+	late := BuildTimeline(events, t0.Add(90*time.Minute), tlSets())
 
 	// Sanity: the raw trailing durations really do differ across the two
 	// "now"s, so a stable render is a genuine no-op guard, not a coincidence.
@@ -141,7 +141,7 @@ func TestRenderTimelineOpenTrailingIsStableAcrossNow(t *testing.T) {
 	// the fix must not freeze legitimate progress.
 	withRun := append(append([]Event{}, events...),
 		Event{Kind: EventRunStart, At: t0.Add(30 * time.Minute), RunName: "run-1"})
-	gotAfterEvent := renderTimelineSection(BuildTimeline(withRun, t0.Add(90*time.Minute)), true)
+	gotAfterEvent := renderTimelineSection(BuildTimeline(withRun, t0.Add(90*time.Minute), tlSets()), true)
 	if gotAfterEvent == gotLate {
 		t.Errorf("a new event should change the timeline body, but it was identical:\n%s", gotAfterEvent)
 	}

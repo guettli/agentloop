@@ -149,8 +149,13 @@ func (s Segment) Duration() time.Duration { return s.To.Sub(s.From) }
 // the last event. Pass a zero time to suppress the trailing segment when the
 // caller only wants the closed history (e.g. a closed issue snapshot).
 //
+// `sets` is the loop's label vocabulary (see config.NewLabelSets): the
+// classifier consults it to decide what each loop/* label means — which are
+// terminal output labels the next move is a human's, and which are CI gates —
+// instead of guessing from the label spelling (#1180).
+//
 // The function does not mutate its input slice.
-func BuildTimeline(events []Event, now time.Time) []Segment {
+func BuildTimeline(events []Event, now time.Time, sets config.LabelSets) []Segment {
 	if len(events) == 0 {
 		return nil
 	}
@@ -190,7 +195,7 @@ func BuildTimeline(events []Event, now time.Time) []Segment {
 		}
 		fromEvent := headlineEvent(prev)
 		toEvent := headlineEvent(next)
-		reason := classifySegment(fromEvent, toEvent, active)
+		reason := classifySegment(fromEvent, toEvent, active, sets)
 		segs = append(segs, Segment{
 			From:      fromEvent.At,
 			To:        toEvent.At,
@@ -312,11 +317,18 @@ func applyLabelEvent(active map[string]bool, e Event) {
 }
 
 // classifySegment is the deterministic mapping from (prev, next, active
-// labels) to a WaitReason. The classifier consults the *active label set at
-// the moment of prev*, never the labels at prev's own moment of addition — so
-// "loop/code-ci-pending is currently set" is a sufficient condition without
-// having to look back through the event history.
-func classifySegment(prev, next Event, active map[string]bool) WaitReason {
+// labels, label vocabulary) to a WaitReason. The classifier consults the
+// *active label set at the moment of prev*, never the labels at prev's own
+// moment of addition — so "loop/code-ci-pending is currently set" is a
+// sufficient condition without having to look back through the event history.
+//
+// `sets` supplies the loop's configured label meanings (#1180). Terminal
+// output labels and CI gates used to be recognised by their "plan"/"code" +
+// "-done" / "-ci-pending" spelling, which silently missed any custom step
+// (loop/repo-check-done) or renamed label (loop/code-finished); ClassifyWait
+// in internal/webui always read the configured labels, so the two views
+// disagreed. Both now derive their verdict from LabelSets.
+func classifySegment(prev, next Event, active map[string]bool, sets config.LabelSets) WaitReason {
 	// A completed run (start → matching end) reports its outcome instead of
 	// the live "running" chip: the chip on a closed historical row used to
 	// read identically to an in-flight one, which misled readers into
@@ -349,32 +361,28 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 		return WaitForDecision
 	}
 
-	// CI gate: a successful code run is held in CIGateLabel until CI lands.
-	// We do not require knowing the exact CIGateLabel — any "ci-pending"
-	// label currently active alongside a fresh run-end is enough.
-	if prev.Kind == EventRunEnd && prev.Success && hasCIPendingLabel(active) {
+	// CI gate: a successful code run is held in a CIGateLabel until CI lands.
+	if prev.Kind == EventRunEnd && prev.Success && sets.HasCIGate(active) {
 		return WaitForCI
 	}
 
-	// A successful run whose transition has already applied a "-done" output
+	// A successful run whose transition has already applied a terminal output
 	// label parks the issue on that label — the next move is the operator's,
 	// not the agent's. classifySegment sees this shape when the run-end event
 	// is timestamped after the label move (the common real-world ordering;
-	// the EventLabelAdded branches below only fire when the -done label
+	// the EventLabelAdded branch below only fires when the output label
 	// happens to be the later of the two events, e.g. issue #644).
-	if prev.Kind == EventRunEnd && prev.Success && hasDoneLabel(active) {
+	if prev.Kind == EventRunEnd && prev.Success && sets.HasTerminal(active) {
 		return WaitForDecision
 	}
 
-	// plan-done → code: the operator approves the plan and flips the label.
-	// Captured by checking the "-done" suffix the loop config recommends.
-	if prev.Kind == EventLabelAdded && isPlanDoneLabel(prev.Label) {
-		return WaitForDecision
-	}
-
-	// code-done → closed: a finished code run is waiting for a human to
-	// merge / close the issue.
-	if prev.Kind == EventLabelAdded && isCodeDoneLabel(prev.Label) {
+	// A terminal output label was the event that opened this segment (the
+	// label move is the later of the two events): the next move is a human's,
+	// whatever the step. Before #1180 this only recognised plan-done and
+	// code-done by spelling, so a custom step (loop/repo-check-done) or a
+	// renamed output label (loop/code-finished) fell through to the
+	// waiting-for-agent default and mislabelled the top-of-issue chip.
+	if prev.Kind == EventLabelAdded && sets.IsTerminal(prev.Label) {
 		return WaitForDecision
 	}
 
@@ -382,74 +390,4 @@ func classifySegment(prev, next Event, active map[string]bool) WaitReason {
 	// run-end → next run-start backoff after a failure, or the time between
 	// a fresh InputLabel and the dispatcher picking the issue up.
 	return WaitForAgent
-}
-
-// hasCIPendingLabel reports whether any currently-active label looks like a
-// CI gate. We match on the "ci-pending" suffix (the convention the bundled
-// configs use: loop/code-ci-pending) instead of plumbing the full
-// CIGateLabel down here so the classifier stays decoupled from per-prompt
-// config — every prompt that wires a CI gate names it with this suffix.
-func hasCIPendingLabel(active map[string]bool) bool {
-	for name := range active {
-		if isCIPendingLabel(name) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasDoneLabel reports whether any currently-active label is a prompt's
-// "-done" output label (plan-done or code-done). Used so the classifier can
-// treat the trailing gap after a successful run-end as "waiting for human"
-// when the run-end was recorded slightly after the -done label move.
-func hasDoneLabel(active map[string]bool) bool {
-	for name := range active {
-		if isPlanDoneLabel(name) || isCodeDoneLabel(name) {
-			return true
-		}
-	}
-	return false
-}
-
-// isPlanDoneLabel matches the recommended plan-done convention
-// ("loop/<base>-done" where <base> starts with "plan"). It is used as a
-// heuristic for the plan→code transition; non-matching plan-done labels just
-// fall through to the default waiting-for-agent classification, which is the
-// safe default.
-func isPlanDoneLabel(name string) bool {
-	return labelMatches(name, "plan", "-done") && !isCIPendingLabel(name)
-}
-
-// isCodeDoneLabel matches the recommended code-done convention. The same
-// reasoning as isPlanDoneLabel applies: a non-matching label is safe; it
-// falls through to waiting-for-agent.
-func isCodeDoneLabel(name string) bool {
-	return labelMatches(name, "code", "-done") && !isCIPendingLabel(name)
-}
-
-// isCIPendingLabel matches the recommended CI gate convention ("loop/<base>-
-// ci-pending"). Used both directly (the prev event is the gate transition)
-// and by hasCIPendingLabel (the gate is currently active).
-func isCIPendingLabel(name string) bool {
-	return labelMatches(name, "", "-ci-pending")
-}
-
-// labelMatches checks that `name` lives in the loop/ namespace, starts with
-// `basePrefix` after the namespace, and ends with `suffix`. An empty
-// basePrefix is "any base".
-func labelMatches(name, basePrefix, suffix string) bool {
-	ns := config.LabelNamespace
-	if len(name) <= len(ns) || name[:len(ns)] != ns {
-		return false
-	}
-	rest := name[len(ns):]
-	if basePrefix != "" {
-		if len(rest) < len(basePrefix) || rest[:len(basePrefix)] != basePrefix {
-			return false
-		}
-	}
-	if len(rest) < len(suffix) || rest[len(rest)-len(suffix):] != suffix {
-		return false
-	}
-	return true
 }
