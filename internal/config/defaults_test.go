@@ -183,6 +183,40 @@ func TestDefaultAlertReportPrompt(t *testing.T) {
 	}
 }
 
+// The built-in "retro" prompt (issue #772) is a standalone loop that mines
+// recent acpx run history for harness gaps. Its labels drive the loop/retro ->
+// loop/retro-done state machine, and reportIssue: true routes its final message
+// into a fresh loop/plan issue rather than a comment on the trigger. The
+// load-bearing guidance — that it is read-only and hunts harness (not task)
+// failures — is guarded against silent regression the way the other prompt
+// tests are.
+func TestDefaultRetroPrompt(t *testing.T) {
+	retro, err := LoadDefaultPrompt("retro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retro.InputLabel != "loop/retro" {
+		t.Errorf("retro InputLabel = %q, want loop/retro", retro.InputLabel)
+	}
+	if retro.InProcessLabel != "loop/retro-in-process" {
+		t.Errorf("retro InProcessLabel = %q, want loop/retro-in-process", retro.InProcessLabel)
+	}
+	if retro.OutputLabel != "loop/retro-done" {
+		t.Errorf("retro OutputLabel = %q, want loop/retro-done", retro.OutputLabel)
+	}
+	if retro.Concurrency != 1 {
+		t.Errorf("retro Concurrency = %d, want 1", retro.Concurrency)
+	}
+	if !retro.ReportIssue {
+		t.Error("retro ReportIssue = false, want true so its findings are filed as a fresh issue")
+	}
+	for _, phrase := range []string{"harness gap", "read-only", "command not found", "loop/plan"} {
+		if !strings.Contains(retro.Body, phrase) {
+			t.Errorf("retro body is missing %q", phrase)
+		}
+	}
+}
+
 // A user file with `default: plan` adopts the built-in's body, concurrency,
 // timeout and routes while keeping whatever the user explicitly set in
 // front-matter (here: an override of the InputLabel).
