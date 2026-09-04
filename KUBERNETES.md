@@ -1159,18 +1159,29 @@ every run and never writes credential state to disk.
 A worker (and therefore the agent running inside it) inherits its Pod's
 environment, so any env var on the worker Pod is available to the agent. On
 top of the template-level `env`/`envFrom` described above, the dispatcher
-mounts up to three **optional** Secrets on every worker container by naming
-convention, giving you secret injection at three levels:
+injects up to three **optional** Secrets on every worker container by naming
+convention, giving you secret injection at three levels. Each level comes in
+**two families**, one per delivery path: an `-env` Secret delivered as env vars,
+and a `-files` Secret mounted as read-only files. A Secret has exactly one
+delivery path, so a file-shaped credential never also leaks as an env var
+(issue #1185).
 
-| Level        | Secret name                                    | Scope                                  |
-| ------------ | ---------------------------------------------- | -------------------------------------- |
-| Instance     | `agentloop-worker-secrets`                     | every worker in the namespace          |
-| Per repo     | `agentloop-repo-<loop>-secrets`                | every issue of one loop (repo)         |
-| Per issue    | `agentloop-repo-<loop>-issue-<number>-secrets` | one issue                              |
+| Level        | `-env` (env vars)                            | `-files` (files)                              | Scope                          |
+| ------------ | -------------------------------------------- | --------------------------------------------- | ------------------------------ |
+| Instance     | `agentloop-worker-env`                       | `agentloop-worker-files`                      | every worker in the namespace  |
+| Per repo     | `agentloop-repo-<loop>-env`                  | `agentloop-repo-<loop>-files`                 | every issue of one loop (repo) |
+| Per issue    | `agentloop-repo-<loop>-issue-<number>-env`   | `agentloop-repo-<loop>-issue-<number>-files`  | one issue                      |
 
 `<loop>` is the loop name (`loop/REPO-NAME` → `REPO-NAME`) lowercased to a
-valid Secret name (any character outside `[a-z0-9-]` becomes `-`). Each
-Secret's data keys become environment variables on the worker verbatim.
+valid Secret name (any character outside `[a-z0-9-]` becomes `-`). An `-env`
+Secret's data keys become environment variables on the worker verbatim; a
+`-files` Secret's keys become files under `/run/agentloop/secrets/<level>/`. See
+[docs/worker-secrets.md](docs/worker-secrets.md) for which to use.
+
+> **Breaking change.** The old single `agentloop-*-secrets` name (which injected
+> the same Secret both as env vars and as files) is retired: dispatch now fails
+> with a clear error if such a Secret still exists. Split each one into `-env`
+> (its env-var keys) and/or `-files` (its file keys).
 
 **No secret value is ever stored by AgentLoop** — not in the config DB, not
 in the leader process. You create and own the Secrets out-of-band
@@ -1179,17 +1190,21 @@ is `optional`, so a Secret that does not exist is a plain no-op — you only
 create the levels you need.
 
 ```sh
-# Instance-wide: available to every worker.
-kubectl -n agentloop create secret generic agentloop-worker-secrets \
+# Instance-wide: available to every worker (env vars).
+kubectl -n agentloop create secret generic agentloop-worker-env \
   --from-literal=MY_SHARED_TOKEN=...
 
-# Per repo: only workers of loop "acme".
-kubectl -n agentloop create secret generic agentloop-repo-acme-secrets \
+# Per repo: only workers of loop "acme" (env vars).
+kubectl -n agentloop create secret generic agentloop-repo-acme-env \
   --from-literal=ACME_DEPLOY_KEY=...
 
-# Per issue: only the worker for issue 42 of loop "acme".
-kubectl -n agentloop create secret generic agentloop-repo-acme-issue-42-secrets \
+# Per issue: only the worker for issue 42 of loop "acme" (env vars).
+kubectl -n agentloop create secret generic agentloop-repo-acme-issue-42-env \
   --from-literal=ONE_OFF_TOKEN=...
+
+# File-shaped credential for loop "acme": mounted read-only, never in the env.
+kubectl -n agentloop create secret generic agentloop-repo-acme-files \
+  --from-file=config=./kubeconfig   # lands at /run/agentloop/secrets/repo/config
 ```
 
 **Precedence:** the refs are mounted instance → repo → issue, and Kubernetes
@@ -1209,10 +1224,10 @@ repo- and issue-scoped Secrets without editing the template.
 observability stack directly — VictoriaMetrics (metrics), otelhouse ClickHouse
 (logs + traces) and Parca (CPU profiles) — the same systems the weekly
 `monitoring-report` reviews (issue #1132). Inject the endpoints and a
-**read-only** credential on `agentloop-worker-secrets`:
+**read-only** credential on `agentloop-worker-env`:
 
 ```sh
-kubectl -n agentloop create secret generic agentloop-worker-secrets \
+kubectl -n agentloop create secret generic agentloop-worker-env \
   --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
   --from-literal=PARCA_ADDR=10.0.0.10:7070 \
   --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \

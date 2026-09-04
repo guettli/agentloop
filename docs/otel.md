@@ -268,7 +268,7 @@ The worker image bakes the two extra query CLIs — `clickhouse-client` (native
 protocol) and `grpcurl` (Parca's ConnectRPC API); VictoriaMetrics' Prometheus
 HTTP API is reached with `curl`. All three are enforced by
 `agentloop doctor --profile worker`. The endpoints and credential are injected
-by the operator as env vars on the `agentloop-worker-secrets` convention Secret
+by the operator as env vars on the `agentloop-worker-env` convention Secret
 (`VICTORIAMETRICS_URL`, `PARCA_ADDR`,
 `OTEL_CLICKHOUSE_{HOST,PORT,USER,PASSWORD,DATABASE}`) — see
 [worker-secrets.md](worker-secrets.md) for the key table and `AGENTS.md` for the

@@ -64,6 +64,14 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch"]
+  # Before dispatch the leader checks whether a retired agentloop-*-secrets
+  # Secret still exists (issue #1185) so it can reject the run with a rename
+  # hint. This is a metadata-only existence probe on specific names (get, not
+  # list/watch) — the Secret's data is never read, so no secret value reaches
+  # the leader.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
