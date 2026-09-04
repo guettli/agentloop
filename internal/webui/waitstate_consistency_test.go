@@ -10,10 +10,10 @@ import (
 )
 
 // TestWaitStateClassifiersAgree is the standing invariant behind the #1180
-// fix: the loop-view column (webui.ClassifyWait, which drives the "waiting for
-// human" / "waiting for agent" kanban bucket) and the issue-body chip
-// (internal/loop's timeline classifier, via renderWaitStateNote) must reach
-// the same verdict for a parked issue's *current* state.
+// fix: for the "who makes the next move" partition — agent vs. human — the
+// loop-view column (webui.ClassifyWait) and the issue-body chip (internal/loop's
+// timeline classifier, via renderWaitStateNote) must reach the same verdict for
+// a parked issue.
 //
 // Before the fix the two disagreed for any step the loop's timeline classifier
 // did not recognise by spelling: a custom step (loop/repo-check-done) or a
@@ -22,6 +22,21 @@ import (
 // from config.LabelSets, so this test sweeps a config that deliberately
 // includes those shapes and asserts the two classifiers land on the same
 // bucket for every prompt's terminal output label and for a live input label.
+//
+// Scope: this reconciles only the human/agent next-move partition, which is the
+// #1180 bug class. It deliberately does NOT assert parity for two column buckets
+// that have no live-wait equivalent in the timeline's WaitReason vocabulary and
+// are surfaced by ClassifyWait purely to draw operator attention:
+//   - WaitStateFailed: after a failed run the loop will retry, so the timeline's
+//     trailing gap is legitimately WaitForAgent while the column flags "failed".
+//   - WaitStateSupervisor: the timeline collapses it into WaitForDecision (both
+//     agree a human must act); the column keeps a distinct "needs supervisor"
+//     badge.
+//
+// The CI-gate path (WaitForCI / WaitStateCI) is covered at the timeline level by
+// TestBuildTimelineCIGateLabelAddedAfterRunEnd; it is not cross-checked here
+// because ClassifyWait keys WaitStateCI on live-session state that the timeline
+// event stream does not carry.
 func TestWaitStateClassifiersAgree(t *testing.T) {
 	prompts := []*config.Prompt{
 		{Name: "plan", InputLabel: "loop/plan", InProcessLabel: "loop/plan-in-process", OutputLabel: "loop/plan-done"},

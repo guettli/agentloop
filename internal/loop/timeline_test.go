@@ -187,6 +187,36 @@ func TestBuildTimelineCIPending(t *testing.T) {
 	}
 }
 
+// TestBuildTimelineCIGateLabelAddedAfterRunEnd guards the CI-gate twin of the
+// #644 ordering fix: in production the gate label is applied via the forge API
+// after the run finishes, so its timestamp is a moment later than the run-end
+// (the two come from independent clocks). The trailing segment then opens on
+// the gate-label add, not the run-end, and must still classify as WaitForCI —
+// otherwise a gate-parked issue reads "waiting for agent" in the body chip
+// while the web-ui column shows it waiting on CI. TestBuildTimelineCIPending
+// above only exercises the same-timestamp grouping, which masks this path.
+func TestBuildTimelineCIGateLabelAddedAfterRunEnd(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: true},
+		// Gate label recorded 2s later, on the forge's clock — its own transition.
+		{Kind: EventLabelAdded, At: at(3).Add(2 * time.Second), Label: "loop/code-ci-pending"},
+		{Kind: EventLabelRemoved, At: at(3).Add(2 * time.Second), Label: "loop/code"},
+	}
+	segs := BuildTimeline(events, at(20), tlSets())
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.FromEvent.Kind != EventLabelAdded || last.FromEvent.Label != "loop/code-ci-pending" {
+		t.Fatalf("trailing FromEvent = %s/%q, want label-added loop/code-ci-pending (test would not exercise the bug)", last.FromEvent.Kind, last.FromEvent.Label)
+	}
+	if last.Reason != WaitForCI {
+		t.Errorf("trailing reason on a gate-parked issue = %q, want %q", last.Reason, WaitForCI)
+	}
+}
+
 func TestBuildTimelineCodeDoneToClosed(t *testing.T) {
 	events := []Event{
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code-done"},

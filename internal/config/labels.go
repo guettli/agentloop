@@ -60,10 +60,14 @@ func (s LabelSets) IsAgentOwned(label string) bool {
 }
 
 // IsTerminal reports whether label is a post-run OutputLabel or QuestionsLabel
-// on which the next move is a human's, UNLESS the same label is also
-// agent-owned (a chained step that feeds one prompt's output straight into
-// another's input), in which case the agent still owes the next move and the
-// label is not treated as terminal.
+// on which the next move is a human's.
+//
+// The `&& !s.IsAgentOwned` guard is defensive: Repo.validate() rejects a config
+// in which one label string fills two roles (e.g. one prompt's OutputLabel that
+// is also another's InputLabel), so a validated loop never reaches here with a
+// dual-role label. NewLabelSets is a pure helper that does not assume
+// validation ran, so if a label somehow is both, the agent still owes the next
+// move and the label is not treated as terminal.
 func (s LabelSets) IsTerminal(label string) bool {
 	return s.terminal[label] && !s.IsAgentOwned(label)
 }
@@ -94,9 +98,10 @@ func (s LabelSets) HasCIGate(active map[string]bool) bool {
 }
 
 // AgentOwnedSet returns the union of every InputLabel and InProcessLabel as a
-// fresh map. internal/webui.ClassifyWait consumes it as the "loop still owes
-// the next move" set, so this method is the single definition of "agent-owned"
-// shared with the timeline classifier's IsAgentOwned.
+// fresh map. internal/webui.agentLabelsFor returns it and passes it into
+// ClassifyWait as the "loop still owes the next move" set, so this method is the
+// single definition of "agent-owned" shared with the timeline classifier's
+// IsAgentOwned.
 func (s LabelSets) AgentOwnedSet() map[string]bool {
 	m := make(map[string]bool, len(s.input)+len(s.inProcess))
 	for label := range s.input {

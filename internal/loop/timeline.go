@@ -362,7 +362,19 @@ func classifySegment(prev, next Event, active map[string]bool, sets config.Label
 	}
 
 	// CI gate: a successful code run is held in a CIGateLabel until CI lands.
+	// The gate label is applied via the forge API after the run finishes, so
+	// the two events carry timestamps from independent clocks and rarely group
+	// into the same transition. That yields two shapes for the trailing CI
+	// wait, mirroring the terminal-label branches below: the run-end is the
+	// later event (this branch), or the gate-label add is the later event (the
+	// EventLabelAdded branch). Both must classify as WaitForCI, otherwise a
+	// gate-parked issue whose gate label was recorded after the run-end falls
+	// through to the WaitForAgent default and the chip disagrees with the
+	// web-ui column (#1180 follow-up).
 	if prev.Kind == EventRunEnd && prev.Success && sets.HasCIGate(active) {
+		return WaitForCI
+	}
+	if prev.Kind == EventLabelAdded && sets.IsCIGate(prev.Label) {
 		return WaitForCI
 	}
 

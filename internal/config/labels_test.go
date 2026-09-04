@@ -72,10 +72,14 @@ func TestLabelSetsClassification(t *testing.T) {
 	}
 }
 
-// TestLabelSetsChainedLabelIsAgentOwned pins the precedence rule: a label that
-// is both one prompt's OutputLabel and another prompt's InputLabel (a chained
-// step) is agent-owned, so IsTerminal must report false — the agent, not a
-// human, makes the next move.
+// TestLabelSetsChainedLabelIsAgentOwned pins the defensive precedence rule: if
+// one label string is both an OutputLabel and an InputLabel, agent-owned wins
+// and IsTerminal reports false — the agent, not a human, makes the next move.
+//
+// Repo.validate() rejects this dual-role shape, so a validated loop never
+// produces it; the fixture below would not pass config loading. The rule exists
+// only because NewLabelSets is a pure helper that does not assume validation
+// ran, and this test documents which way the tie breaks if it ever does.
 func TestLabelSetsChainedLabelIsAgentOwned(t *testing.T) {
 	s := NewLabelSets([]*Prompt{
 		{Name: "a", InputLabel: "loop/a", OutputLabel: "loop/handoff"},
