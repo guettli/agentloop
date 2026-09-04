@@ -3,12 +3,25 @@ package loop
 import (
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/config"
 )
 
 // at builds a UTC time at the given offset from the test epoch. Centralising
 // the fixture clock keeps the table-driven cases below readable.
 func at(minute int) time.Time {
 	return time.Date(2026, 6, 26, 12, minute, 0, 0, time.UTC)
+}
+
+// tlSets is the default label vocabulary the BuildTimeline cases below run
+// against: the standard plan/code steps, with a CI gate on code. The
+// classifier reads terminal/CI meaning from here rather than the label
+// spelling (#1180).
+func tlSets() config.LabelSets {
+	return config.NewLabelSets([]*config.Prompt{
+		{InputLabel: "loop/plan", InProcessLabel: "loop/plan-in-process", OutputLabel: "loop/plan-done"},
+		{InputLabel: "loop/code", InProcessLabel: "loop/code-in-process", OutputLabel: "loop/code-done", CIGateLabel: "loop/code-ci-pending"},
+	})
 }
 
 func TestBuildTimelinePlanDoneToCode(t *testing.T) {
@@ -22,7 +35,7 @@ func TestBuildTimelinePlanDoneToCode(t *testing.T) {
 		{Kind: EventLabelAdded, At: at(33), Label: "loop/code"},
 		{Kind: EventLabelRemoved, At: at(33), Label: "loop/plan-done"},
 	}
-	segs := BuildTimeline(events, at(34))
+	segs := BuildTimeline(events, at(34), tlSets())
 
 	// Find the segment that starts at the plan-done label addition.
 	var planDoneSeg *Segment
@@ -52,7 +65,7 @@ func TestBuildTimelineRunOutcomesAndRetry(t *testing.T) {
 		{Kind: EventRunStart, At: at(10), RunName: "run-2"},
 		{Kind: EventRunEnd, At: at(12), RunName: "run-2", Success: true},
 	}
-	segs := BuildTimeline(events, time.Time{})
+	segs := BuildTimeline(events, time.Time{}, tlSets())
 
 	var sawFailedRun, sawOkRun, sawRetryBackoff, sawDispatchWait bool
 	for _, s := range segs {
@@ -103,7 +116,7 @@ func TestBuildTimelineRateLimitedRunHasDistinctReason(t *testing.T) {
 		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
 		{Kind: EventRunEnd, At: at(2), RunName: "run-1", Success: false, RateLimited: true},
 	}
-	segs := BuildTimeline(events, time.Time{})
+	segs := BuildTimeline(events, time.Time{}, tlSets())
 
 	var runSeg *Segment
 	for i := range segs {
@@ -129,7 +142,7 @@ func TestBuildTimelineRunStartWithoutEndIsAgentRunning(t *testing.T) {
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
 		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
 	}
-	segs := BuildTimeline(events, at(8))
+	segs := BuildTimeline(events, at(8), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -154,7 +167,7 @@ func TestBuildTimelineCIPending(t *testing.T) {
 		{Kind: EventLabelAdded, At: at(20), Label: "loop/code-done"},
 		{Kind: EventLabelRemoved, At: at(20), Label: "loop/code-ci-pending"},
 	}
-	segs := BuildTimeline(events, at(25))
+	segs := BuildTimeline(events, at(25), tlSets())
 
 	var ciSeg *Segment
 	for i := range segs {
@@ -174,12 +187,42 @@ func TestBuildTimelineCIPending(t *testing.T) {
 	}
 }
 
+// TestBuildTimelineCIGateLabelAddedAfterRunEnd guards the CI-gate twin of the
+// #644 ordering fix: in production the gate label is applied via the forge API
+// after the run finishes, so its timestamp is a moment later than the run-end
+// (the two come from independent clocks). The trailing segment then opens on
+// the gate-label add, not the run-end, and must still classify as WaitForCI —
+// otherwise a gate-parked issue reads "waiting for agent" in the body chip
+// while the web-ui column shows it waiting on CI. TestBuildTimelineCIPending
+// above only exercises the same-timestamp grouping, which masks this path.
+func TestBuildTimelineCIGateLabelAddedAfterRunEnd(t *testing.T) {
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
+		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: true},
+		// Gate label recorded 2s later, on the forge's clock — its own transition.
+		{Kind: EventLabelAdded, At: at(3).Add(2 * time.Second), Label: "loop/code-ci-pending"},
+		{Kind: EventLabelRemoved, At: at(3).Add(2 * time.Second), Label: "loop/code"},
+	}
+	segs := BuildTimeline(events, at(20), tlSets())
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.FromEvent.Kind != EventLabelAdded || last.FromEvent.Label != "loop/code-ci-pending" {
+		t.Fatalf("trailing FromEvent = %s/%q, want label-added loop/code-ci-pending (test would not exercise the bug)", last.FromEvent.Kind, last.FromEvent.Label)
+	}
+	if last.Reason != WaitForCI {
+		t.Errorf("trailing reason on a gate-parked issue = %q, want %q", last.Reason, WaitForCI)
+	}
+}
+
 func TestBuildTimelineCodeDoneToClosed(t *testing.T) {
 	events := []Event{
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code-done"},
 		{Kind: EventIssueClosed, At: at(10)},
 	}
-	segs := BuildTimeline(events, time.Time{})
+	segs := BuildTimeline(events, time.Time{}, tlSets())
 	if len(segs) != 1 {
 		t.Fatalf("expected 1 segment, got %d: %#v", len(segs), segs)
 	}
@@ -196,7 +239,7 @@ func TestBuildTimelineOpenIssueTrailingSegment(t *testing.T) {
 	}
 	// now = at(8) creates a 5-minute trailing segment from the failed run
 	// to the (synthetic) issue-closed terminator.
-	segs := BuildTimeline(events, at(8))
+	segs := BuildTimeline(events, at(8), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -214,7 +257,7 @@ func TestBuildTimelineTrailingSegmentSuppressedWithZeroNow(t *testing.T) {
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
 		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
 	}
-	segs := BuildTimeline(events, time.Time{})
+	segs := BuildTimeline(events, time.Time{}, tlSets())
 	if len(segs) != 1 {
 		t.Fatalf("expected exactly the inter-event segment, got %d: %#v", len(segs), segs)
 	}
@@ -225,7 +268,7 @@ func TestBuildTimelineTrailingSegmentSuppressedWithZeroNow(t *testing.T) {
 }
 
 func TestBuildTimelineEmpty(t *testing.T) {
-	if got := BuildTimeline(nil, at(0)); got != nil {
+	if got := BuildTimeline(nil, at(0), tlSets()); got != nil {
 		t.Errorf("empty events should produce nil segments, got %#v", got)
 	}
 }
@@ -238,7 +281,7 @@ func TestBuildTimelineCollapsesSameTimestampGroup(t *testing.T) {
 		{Kind: EventRunStart, At: at(0), RunName: "run-1"},
 		{Kind: EventLabelAdded, At: at(0), Label: "loop/code"},
 	}
-	segs := BuildTimeline(events, at(5))
+	segs := BuildTimeline(events, at(5), tlSets())
 	if len(segs) != 1 {
 		t.Fatalf("expected 1 segment, got %d: %#v", len(segs), segs)
 	}
@@ -262,7 +305,7 @@ func TestBuildTimelineTrailingSegmentAfterPlanDoneRunEnd(t *testing.T) {
 		{Kind: EventLabelRemoved, At: at(3), Label: "loop/plan-in-process"},
 		{Kind: EventRunEnd, At: at(3).Add(time.Millisecond), RunName: "run-1", Success: true},
 	}
-	segs := BuildTimeline(events, at(10))
+	segs := BuildTimeline(events, at(10), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -287,7 +330,7 @@ func TestBuildTimelineTrailingSegmentAfterCodeDoneRunEnd(t *testing.T) {
 		{Kind: EventLabelRemoved, At: at(3), Label: "loop/code-in-process"},
 		{Kind: EventRunEnd, At: at(3).Add(time.Millisecond), RunName: "run-1", Success: true},
 	}
-	segs := BuildTimeline(events, at(10))
+	segs := BuildTimeline(events, at(10), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -310,7 +353,7 @@ func TestBuildTimelineTrailingSegmentAfterFailedRunStillAgent(t *testing.T) {
 		{Kind: EventRunStart, At: at(1), RunName: "run-1"},
 		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: false},
 	}
-	segs := BuildTimeline(events, at(8))
+	segs := BuildTimeline(events, at(8), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -332,7 +375,7 @@ func TestBuildTimelineNeedSupervisorIsHumanWait(t *testing.T) {
 		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: false},
 		{Kind: EventLabelAdded, At: at(4), Label: SupervisorLabel},
 	}
-	segs := BuildTimeline(events, at(9))
+	segs := BuildTimeline(events, at(9), tlSets())
 	if len(segs) == 0 {
 		t.Fatalf("expected segments, got none")
 	}
@@ -353,37 +396,56 @@ func TestBuildTimelineNeedSupervisorDominatesCIGate(t *testing.T) {
 		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: true},
 		{Kind: EventLabelAdded, At: at(4), Label: SupervisorLabel},
 	}
-	segs := BuildTimeline(events, at(9))
+	segs := BuildTimeline(events, at(9), tlSets())
 	last := segs[len(segs)-1]
 	if last.Reason != WaitForDecision {
 		t.Errorf("trailing reason with NeedSupervisor + ci-pending = %q, want %q", last.Reason, WaitForDecision)
 	}
 }
 
-func TestClassifyLabelHelpers(t *testing.T) {
-	cases := []struct {
-		name   string
-		plan   bool
-		code   bool
-		ci     bool
-		labels string
-	}{
-		{"loop/plan-done", true, false, false, "plan-done"},
-		{"loop/code-done", false, true, false, "code-done"},
-		{"loop/code-ci-pending", false, false, true, "ci-pending"},
-		{"loop/code", false, false, false, "no suffix"},
-		{"not-a-loop-label", false, false, false, "outside namespace"},
-		{"loop/", false, false, false, "namespace only"},
+// TestBuildTimelineCustomStepOutputLabelIsHumanWait is the #1180 regression
+// guard: a custom step whose output label follows neither the "plan" nor the
+// "code" naming (loop/repo-check-done) must still classify its trailing
+// segment as WaitForDecision, matching the "waiting for human" column the
+// web-ui's ClassifyWait already reports. Before the fix the spelling-based
+// heuristic missed it and the top-of-issue chip read "waiting for agent".
+func TestBuildTimelineCustomStepOutputLabelIsHumanWait(t *testing.T) {
+	sets := config.NewLabelSets([]*config.Prompt{
+		{InputLabel: "loop/repo-check", InProcessLabel: "loop/repo-check-in-process", OutputLabel: "loop/repo-check-done"},
+	})
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/repo-check"},
+		{Kind: EventLabelRemoved, At: at(1), Label: "loop/repo-check"},
+		{Kind: EventLabelAdded, At: at(1), Label: "loop/repo-check-in-process"},
+		{Kind: EventRunStart, At: at(1).Add(time.Second), RunName: "run-1"},
+		{Kind: EventRunEnd, At: at(3), RunName: "run-1", Success: true},
+		{Kind: EventLabelAdded, At: at(4), Label: "loop/repo-check-done"},
+		{Kind: EventLabelRemoved, At: at(4), Label: "loop/repo-check-in-process"},
 	}
-	for _, c := range cases {
-		if got := isPlanDoneLabel(c.name); got != c.plan {
-			t.Errorf("isPlanDoneLabel(%q) = %v, want %v (%s)", c.name, got, c.plan, c.labels)
-		}
-		if got := isCodeDoneLabel(c.name); got != c.code {
-			t.Errorf("isCodeDoneLabel(%q) = %v, want %v (%s)", c.name, got, c.code, c.labels)
-		}
-		if got := isCIPendingLabel(c.name); got != c.ci {
-			t.Errorf("isCIPendingLabel(%q) = %v, want %v (%s)", c.name, got, c.ci, c.labels)
-		}
+	segs := BuildTimeline(events, at(20), sets)
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	last := segs[len(segs)-1]
+	if last.Reason != WaitForDecision {
+		t.Errorf("trailing reason on loop/repo-check-done = %q, want %q", last.Reason, WaitForDecision)
+	}
+}
+
+// TestBuildTimelineUnknownDoneLabelWithoutConfigIsAgentWait pins the other
+// half of the config-driven contract: a "-done"-looking label the loop does
+// NOT declare as an output label is not treated as terminal — the classifier
+// trusts the configured vocabulary, not the spelling.
+func TestBuildTimelineUnknownDoneLabelWithoutConfigIsAgentWait(t *testing.T) {
+	// tlSets() knows only plan/code; loop/mystery-done is not configured.
+	events := []Event{
+		{Kind: EventLabelAdded, At: at(0), Label: "loop/mystery-done"},
+	}
+	segs := BuildTimeline(events, at(9), tlSets())
+	if len(segs) == 0 {
+		t.Fatalf("expected segments, got none")
+	}
+	if last := segs[len(segs)-1]; last.Reason != WaitForAgent {
+		t.Errorf("trailing reason on an unconfigured -done label = %q, want %q", last.Reason, WaitForAgent)
 	}
 }

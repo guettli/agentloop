@@ -833,16 +833,11 @@ func ciGateByPrompt(prompts []*config.Prompt) map[string]string {
 // human" (issue #910). Empty label strings are skipped so an unconfigured
 // prompt does not spuriously match every label.
 func agentLabelsFor(prompts []*config.Prompt) map[string]bool {
-	m := make(map[string]bool, 2*len(prompts))
-	for _, p := range prompts {
-		if p.InputLabel != "" {
-			m[p.InputLabel] = true
-		}
-		if p.InProcessLabel != "" {
-			m[p.InProcessLabel] = true
-		}
-	}
-	return m
+	// Delegate to config.LabelSets so "agent-owned" has exactly one definition,
+	// shared with internal/loop's timeline classifier (config.LabelSets.
+	// IsAgentOwned). Keeping the two in lock-step is what stops the loop-view
+	// column and the issue-body chip from disagreeing (#1180).
+	return config.NewLabelSets(prompts).AgentOwnedSet()
 }
 
 // Data is the read-only view of a running agentloop installation.
