@@ -14,6 +14,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/guettli/agentloop/internal/alert"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/forgeauth"
@@ -141,6 +142,17 @@ type Config struct {
 	// the secret auto-installed hooks are registered with. Empty leaves loops
 	// without their own secret unable to receive webhooks (HTTP 401).
 	DefaultWebhookSecret string
+
+	// OnAlert, when set, ingests an authenticated Prometheus Alertmanager
+	// delivery for the named loop (issue #1166): it deduplicates the firing
+	// group onto a single loop/sre issue — creating it via the traditional
+	// summarizer when new — and wakes the loop. Nil disables the SRE alert
+	// receiver: POST /alerts/<loop> then returns HTTP 503. Unlike OnWebhook this
+	// runs synchronously and may block on forge calls (it mirrors RepoOnboarder),
+	// so the handler responds 202 only after it returns. The per-loop opt-in is
+	// Config.SREAlertsEnabled; the delivery is authenticated with the loop's
+	// WebhookSecret (falling back to DefaultWebhookSecret).
+	OnAlert func(ctx context.Context, loopName string, n *alert.Notification) error
 
 	// Metrics is the shared in-memory metrics registry the daemon's tick
 	// worker feeds. nil disables /metrics (the endpoint returns 503).
@@ -464,6 +476,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /auth/login/finish", s.handleLoginFinish)
 
 	s.mux.HandleFunc("POST /webhooks/{loop}", s.handleWebhook)
+
+	// POST /alerts/{loop} is the SRE alert receiver (issue #1166), public like
+	// /webhooks the same way: it authenticates itself via the loop's shared
+	// secret rather than a session cookie.
+	s.mux.HandleFunc("POST /alerts/{loop}", s.handleAlert)
 
 	// /metrics is intentionally unauthenticated: Prometheus scrapers do not
 	// carry session cookies. The operator binds the listener to localhost or

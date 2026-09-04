@@ -210,6 +210,8 @@ type Registry struct {
 	forgeResync         metric.Int64Counter
 	webhookReceived     metric.Int64Counter
 	webhookRejected     metric.Int64Counter
+	alertReceived       metric.Int64Counter
+	alertRejected       metric.Int64Counter
 
 	// forge HTTP instruments (issue #512), fed by forgeapi.Transport.
 	forgeAPIRequests  metric.Int64Counter
@@ -302,6 +304,8 @@ func NewRegistry() *Registry {
 		forgeResync:         int64Counter(m, "forgemirror.resync", "ResyncLists runs by trigger (startup|periodic)."),
 		webhookReceived:     int64Counter(m, "agentloop.webhook.received", "Signature-verified forge webhook deliveries. A flat series is a silent delivery outage."),
 		webhookRejected:     int64Counter(m, "agentloop.webhook.rejected", "Forge webhook deliveries dropped by the receiver, by reason."),
+		alertReceived:       int64Counter(m, "agentloop.alert.received", "Authenticated Alertmanager alert deliveries accepted by the SRE receiver, by loop and status."),
+		alertRejected:       int64Counter(m, "agentloop.alert.rejected", "Alertmanager alert deliveries dropped by the SRE receiver, by reason."),
 
 		forgeAPIRequests:  int64Counter(m, "agentloop.forge_api.requests", "Forge HTTP requests by loop, op, repo, method, route and status (issues #512, #620)."),
 		forgeAPICache:     int64Counter(m, "agentloop.forge_api.cache", "Forge cache lookups by cache name and result (hit|miss)."),
@@ -484,6 +488,28 @@ func (r *Registry) IncWebhookRejected(reason string) {
 		return
 	}
 	r.webhookRejected.Add(context.Background(), 1, metric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// IncAlertReceived counts one authenticated Alertmanager delivery the SRE
+// receiver accepted for loop, labelled by status (firing, resolved).
+func (r *Registry) IncAlertReceived(loop, status string) {
+	if r == nil {
+		return
+	}
+	r.alertReceived.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("loop", loop), attribute.String("status", status)))
+}
+
+// IncAlertRejected counts one Alertmanager delivery the SRE receiver dropped,
+// labelled by reason (disabled, unknown_loop, not_enabled, no_secret,
+// bad_token, bad_body, too_large, bad_payload, ingest_error). A non-zero rate
+// flags a misconfigured Alertmanager webhook, a token mismatch, or a spoofed
+// caller.
+func (r *Registry) IncAlertRejected(reason string) {
+	if r == nil {
+		return
+	}
+	r.alertRejected.Add(context.Background(), 1, metric.WithAttributes(attribute.String("reason", reason)))
 }
 
 // ---- forge API instrumentation (issue #512) --------------------------------
