@@ -13,10 +13,11 @@ var defaultFS embed.FS
 // the default plan -> code workflow; monitoring-report is a standalone loop that
 // reviews the weekly infra report (gitops#181) and alert-report is a standalone
 // loop that root-causes a firing alert from a machine-generated report
-// (issue #1247) — both only fire on issues carrying their inputLabel. Iteration
-// order here is the order built-ins are appended to a loop's prompt set when not
-// overridden.
-var DefaultNames = []string{"plan", "code", "monitoring-report", "alert-report", "triage", "repo-check"}
+// (issue #1247) and retro is a standalone loop that mines recent acpx run
+// history for harness gaps and files them for the planner (issue #772) — all
+// only fire on issues carrying their inputLabel. Iteration order here is the
+// order built-ins are appended to a loop's prompt set when not overridden.
+var DefaultNames = []string{"plan", "code", "monitoring-report", "alert-report", "triage", "repo-check", "retro"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.
