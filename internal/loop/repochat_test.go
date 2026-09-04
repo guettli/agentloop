@@ -320,6 +320,212 @@ func TestRepoChatFailureText(t *testing.T) {
 	}
 }
 
+// classifyingDispatcher returns canned Classify and Diagnostics verdicts while
+// delegating liveness/teardown to the detached-subprocess model, so the
+// repo-chat failure path can be exercised against a known Pod-level diagnosis
+// (issue #1280). localTestDispatcher supplies the untouched methods.
+type classifyingDispatcher struct {
+	localTestDispatcher
+	sf   agent.StartFailure
+	ok   bool
+	diag agent.WorkerDiagnostics
+}
+
+func (d classifyingDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
+	return d.sf, d.ok, nil
+}
+
+func (d classifyingDispatcher) Diagnostics(context.Context, lock.Info) (agent.WorkerDiagnostics, error) {
+	return d.diag, nil
+}
+
+// finalizeFailedRepoChat drives a chat through finalizeRepoChatRun with a dead
+// worker lock and the given run output/stderr, returning the trailing system
+// note and the run directory so a test can assert on the note plus any on-disk
+// diagnostics. It captures the shared setup the failure-path tests need.
+func finalizeFailedRepoChat(t *testing.T, r *Runner, chatID, output, stderr string) (string, string) {
+	t.Helper()
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Anything?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.repoChatMeta(chatID).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(output), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if stderr != "" {
+		if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A dead PID with Match set: the worker Job is gone (teardown pass) but the
+	// run reached a real worker, so Classify/Diagnostics run.
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "worker"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(context.Background(), chatID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleSystem {
+		t.Fatalf("messages = %+v; want a trailing system note", msgs)
+	}
+	return msgs[1].Text, runDir
+}
+
+// TestRepoChatFailureLogsAuth proves an auth failure surfaces the auth note and
+// the daemon log carries the "repo chat: run failed" line with auth=true — the
+// #1280 ask that a fleet-wide credential expiry no longer hides behind a generic
+// note with nothing in the log.
+func TestRepoChatFailureLogsAuth(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	logs := captureLog(t)
+
+	// A crash (a chunk, no terminal line) whose stderr carries the acpx auth
+	// line: auth must win the tie over crash.
+	chunk := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half"}}}}` + "\n"
+	note, _ := finalizeFailedRepoChat(t, r, "chat-auth", chunk,
+		"[acpx] session x · authentication_failed · OAuth session expired and could not be refreshed\n")
+
+	if note != repoChatAuthNote {
+		t.Fatalf("note = %q; want the auth note", note)
+	}
+	if s := logs.String(); !strings.Contains(s, "repo chat: run failed") || !strings.Contains(s, "auth=true") {
+		t.Fatalf("expected a run-failed log with auth=true, got %q", s)
+	}
+}
+
+// TestRepoChatFailureInfra proves a worker that never reached the agent is
+// classified as infra: the note steers the human to "temporary infrastructure
+// problem", the log records classified=true, and the same start-failure.json /
+// worker-pod.log the issue lane writes (issue #671) land next to the run so the
+// AgentLoop per-run view shows the cause without exec-ing the PVC.
+func TestRepoChatFailureInfra(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	r.Dispatcher = classifyingDispatcher{
+		sf:   agent.StartFailure{Reason: "ImagePullBackOff", Message: "back-off pulling image", AgentStarted: false},
+		ok:   true,
+		diag: agent.WorkerDiagnostics{PodLog: []byte("could not pull image\n")},
+	}
+	logs := captureLog(t)
+
+	// No output at all: an infra start failure leaves no agent-side result.
+	note, runDir := finalizeFailedRepoChat(t, r, "chat-infra", "", "")
+
+	if note != repoChatInfraNote {
+		t.Fatalf("note = %q; want the infra note", note)
+	}
+	if s := logs.String(); !strings.Contains(s, "repo chat: run failed") || !strings.Contains(s, "classified=true") {
+		t.Fatalf("expected a run-failed log with classified=true, got %q", s)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, StartFailureFile)); err != nil {
+		t.Fatalf("start-failure.json not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, WorkerPodLogFile)); err != nil {
+		t.Fatalf("worker-pod.log not written: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, StartFailureFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "ImagePullBackOff") || !strings.Contains(string(data), agent.KindChat) {
+		t.Fatalf("start-failure.json = %s; want the infra reason and the chat kind", data)
+	}
+}
+
+// TestRepoChatFailureUnclassifiedLogsStderr proves an agent-side preflight
+// rejection (the runstore keyspace / save-credential-EOF class the issue calls
+// out) keeps the generic note — a resend can help — but the daemon log still
+// carries the stderr tail so an operator sees the real cause without reading the
+// PVC.
+func TestRepoChatFailureUnclassifiedLogsStderr(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	logs := captureLog(t)
+
+	// Empty output.json (no terminal result) plus a preflight-rejection stderr
+	// line. localTestDispatcher.Classify reports no infra signal, so this stays
+	// unclassified and agent-side.
+	note, _ := finalizeFailedRepoChat(t, r, "chat-preflight", "",
+		"write preflight failure: run-1 does not match r/issues/2/run-ts\n")
+
+	if note != repoChatFailureNote {
+		t.Fatalf("note = %q; want the generic note", note)
+	}
+	if s := logs.String(); !strings.Contains(s, "repo chat: run failed") || !strings.Contains(s, "write preflight failure") {
+		t.Fatalf("expected a run-failed log carrying the stderr tail, got %q", s)
+	}
+}
+
+// TestRepoChatFailureEmptySuccessIsBenign proves a run that succeeded but
+// produced an empty reply keeps the neutral note and does NOT raise an
+// error-level failure log — a benign "no answer" must not read as a failure
+// (regression guard for the #1280 restructure).
+func TestRepoChatFailureEmptySuccessIsBenign(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+	logs := captureLog(t)
+
+	// A terminal result that consumed output tokens but produced no assistant
+	// message: ReadResult reports Success=true, yet the trimmed reply is empty.
+	empty := `{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn","usage":{"outputTokens":5}}}` + "\n"
+	note, _ := finalizeFailedRepoChat(t, r, "chat-empty", empty, "")
+
+	if note != repoChatFailureNote {
+		t.Fatalf("note = %q; want the generic note", note)
+	}
+	if s := logs.String(); strings.Contains(s, "repo chat: run failed") {
+		t.Fatalf("empty-but-successful reply must not log a failure, got %q", s)
+	}
+}
+
+// TestRepoChatFailureNoRunNoPanic proves a lock with no run directory tears down
+// with the generic note and no panic — the defensive branch in
+// finalizeRepoChatRun never reaches repoChatFailureBody.
+func TestRepoChatFailureNoRunNoPanic(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	r.Repo.Config.Chat.Enabled = true
+
+	chatID := "chat-norun"
+	cs := r.repoChatStore(chatID)
+	if _, err := cs.Append(chatRoleUser, "guettli", "Anything?", now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.AdvanceDelivered(1); err != nil {
+		t.Fatal(err)
+	}
+	// A dead lock but no run directory ever created.
+	if err := lock.Write(r.repoChatLockPath(chatID), lock.Info{PID: 4000000, Match: "worker"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.finalizeRepoChatRun(context.Background(), chatID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	_, msgs, err := cs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[1].Role != chatRoleSystem || msgs[1].Text != repoChatFailureNote {
+		t.Fatalf("want a trailing generic note, got %+v", msgs)
+	}
+}
+
 // TestRepoChatFinalizeEarlyReply proves the append-on-terminal path (#1295):
 // once a run's output carries a terminal result the reply is posted even while
 // the worker Job is still live (uploading its snapshot); teardown waits for the
