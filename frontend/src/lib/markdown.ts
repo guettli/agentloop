@@ -21,25 +21,40 @@ export function escapeHtml(s: string): string {
 // references are linkified to repoBase/issues/NNN — GitHub redirects
 // /issues/NNN to /pull/NNN for PRs, so one target covers both.
 export function inline(s: string, repoBase?: string): string {
+  // Stash-and-restore: inline code spans and link anchors are pulled out into
+  // NUL-delimited placeholders before the `#NNN` rule runs, so a `#123` inside
+  // `<code>` or inside a link href can never be linkified. The placeholders use
+  // U+0000, which escapeHtml leaves untouched and which never appears in a real
+  // forge body, so it cannot collide with user content.
+  const stash: string[] = [];
+  const keep = (html: string): string => {
+    stash.push(html);
+    return `\u0000${stash.length - 1}\u0000`;
+  };
+
   // Inline code first so its contents are not further transformed.
-  s = s.replace(/`([^`]+)`/g, (_m, code) => `<code>${code}</code>`);
+  s = s.replace(/`([^`]+)`/g, (_m, code) => keep(`<code>${code}</code>`));
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
   // Links: only http(s) targets survive (already escaped, so quotes are safe).
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, text, href) => {
-    return `<a href="${href}" target="_blank" rel="noreferrer">${text}</a>`;
-  });
-  // Bare `#NNN` references. The leading (^|[\s(]) boundary keeps it from firing
-  // inside <code>#123</code> (preceded by ">"), inside a heading's "##123", or
-  // inside a URL fragment emitted above (preceded by a non-space char). Runs
-  // last so it never touches the anchors produced by the link rule.
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, text, href) =>
+    keep(`<a href="${href}" target="_blank" rel="noreferrer">${text}</a>`),
+  );
+  // Bare `#NNN` references. Code spans and link anchors are already stashed, so
+  // the only remaining risk is a word char immediately before the `#` (e.g.
+  // `foo#985`, or a stray `##123`); the (^|[^\w]) boundary excludes those while
+  // still firing after inline markup such as `<strong>#985</strong>` where the
+  // `#` follows ">". The `\d+\b` core leaves `#985b` unlinked, matching the
+  // forge's own autolink behavior.
   if (repoBase) {
     s = s.replace(
-      /(^|[\s(])#(\d+)\b/g,
+      /(^|[^\w])#(\d+)\b/g,
       (_m, pre, n) =>
         `${pre}<a href="${repoBase}/issues/${n}" target="_blank" rel="noreferrer">#${n}</a>`,
     );
   }
+  // Restore stashed code/anchor HTML.
+  s = s.replace(/\u0000(\d+)\u0000/g, (_m, i) => stash[Number(i)]);
   return s;
 }
 
