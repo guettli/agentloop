@@ -118,6 +118,18 @@ func TestRateLimited(t *testing.T) {
 			stderr: "make: *** [check] Error 2\n",
 			want:   false,
 		},
+		// The gate that keeps the stderr scan honest: an agent that hit a
+		// per-request 429, printed the quota line, retried past it and failed
+		// twenty minutes later on something substantive still has that stale
+		// line in the tail. Reading it would fall back to a backup agent — and,
+		// on the loop side, park the whole fleet — over a wall that is no
+		// longer there.
+		{
+			name:   "a stale quota line behind a substantive error is ignored",
+			res:    Result{ErrorMessage: "tool 'bash' exited with status 2"},
+			stderr: "You've hit your limit · resets 9am (UTC)\nretrying...\nmake: *** [check] Error 2\n",
+			want:   false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -157,5 +169,31 @@ func TestTailBufferKeepsTrailingBytes(t *testing.T) {
 	}
 	if strings.Contains(got, "head") {
 		t.Error("tail buffer kept the head of an over-long stream instead of the tail")
+	}
+}
+
+// TestCauseOnlyOnStderr pins the gate every stderr-consulting classifier runs
+// first: only a result that admits it knows nothing — acpx's queue-owner
+// startup wrapper, or no message at all — may have its cause looked up on
+// stderr. Anything with a substantive message keeps its own diagnosis.
+func TestCauseOnlyOnStderr(t *testing.T) {
+	cases := []struct {
+		name string
+		res  Result
+		want bool
+	}{
+		{"no error message at all", Result{}, true},
+		{"result-less crash", Result{Crashed: true}, true},
+		{"the queue-owner startup wrapper", Result{ErrorMessage: "Session queue owner failed to start for session b3b30f91"}, true},
+		{"a substantive tool failure", Result{ErrorMessage: "tool 'bash' exited with status 2"}, false},
+		{"a quota error of its own", Result{ErrorMessage: "You've hit your limit · resets 9am (UTC)"}, false},
+		{"a 401", Result{ErrorMessage: "Failed to authenticate. API Error: 401"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CauseOnlyOnStderr(tc.res); got != tc.want {
+				t.Errorf("CauseOnlyOnStderr() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

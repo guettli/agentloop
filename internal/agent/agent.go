@@ -679,6 +679,17 @@ func Run(ctx context.Context, spec StartSpec) error {
 		// can read it. The worker cannot read its own stderr back: in grpc mode
 		// fsStore streams it to the leader and no file exists on this Pod at all
 		// (issues #1089, #1117), so the text has to be teed off in memory.
+		//
+		// Two consequences worth knowing before changing this. In fs mode errf
+		// is an *os.File, so teeing costs acpx's stderr its direct fd: os/exec
+		// now opens a pipe and a copier goroutine, and cmd.WaitDelay (set by
+		// setGracefulCancel) applies to it. Nothing lingering holds the write
+		// end today — acpx spawns its queue owner detached with stdio:"ignore"
+		// — but a future grandchild that inherits stderr would turn a clean run
+		// into exec.ErrWaitDelay. And the failure-path diagnostics below write
+		// to errf directly, deliberately outside the tee: they only echo
+		// material already in res, which IsRateLimit reads first, so feeding
+		// them back to the classifier would be circular.
 		stderrTail := &tailBuffer{}
 
 		var res Result

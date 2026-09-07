@@ -483,6 +483,17 @@ func TestRateLimitFailureFromStderr(t *testing.T) {
 			res:    agent.Result{ErrorMessage: "tool 'bash' exited with status 2"},
 			stderr: "make: *** [check] Error 2\n",
 		},
+		// The gate (agent.CauseOnlyOnStderr) at work: an agent that hit a
+		// per-request 429, printed the quota line, retried past it and failed
+		// much later on something substantive still has that stale line in the
+		// 16 KiB tail. Parking the whole loop on it — for up to six hours,
+		// against a wall that is no longer there — is exactly the false-park
+		// class of #801/#815. The substantive error must escalate.
+		{
+			name:   "a stale quota line behind a substantive error does not park",
+			res:    agent.Result{ErrorMessage: "tool 'bash' exited with status 2"},
+			stderr: "You're out of extra usage · resets 9am (UTC)\nretrying...\nmake: *** [check] Error 2\n",
+		},
 		{
 			name:   "no stderr at all",
 			res:    agent.Result{ErrorMessage: wrapper},

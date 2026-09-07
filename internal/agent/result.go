@@ -1046,19 +1046,41 @@ func readCredentials(home string) *credentials {
 	return wrapper.ClaudeAiOauth
 }
 
+// CauseOnlyOnStderr reports whether a failed result carries no cause of its
+// own, so the real one can only be on the agent's stderr: either acpx's opaque
+// queue-owner startup wrapper, or no error message at all (a stream that died
+// before writing a terminal record).
+//
+// It is the gate every stderr-consulting classifier must pass first. Scanning
+// stderr unconditionally is not safe: an agent that hit a per-request 429,
+// printed the quota line, retried past it and failed twenty minutes later on a
+// genuine tool error would have that stale line still sitting in the 16 KiB
+// tail — and a classifier reading it would park the whole loop for hours on a
+// failure that must escalate. A false park is the expensive mistake here
+// (issues #801, #815); restricting the fallback to results that admit they know
+// nothing keeps it to the blind spot it exists for (issue #792).
+func CauseOnlyOnStderr(res Result) bool {
+	if res.ErrorMessage == "" {
+		return true
+	}
+	return strings.Contains(res.ErrorMessage, queueOwnerStartupSignature)
+}
+
 // rateLimited reports whether a failed run hit an Anthropic quota limit,
-// testing the parsed result first and the agent's stderr tail second.
+// testing the parsed result first and — only for a result whose cause can
+// only be on stderr — the agent's stderr tail second.
 //
 // It is the agent-package sibling of loop.rateLimitFailure. Both exist because
 // IsRateLimit reads Result.ErrorMessage / Result.ErrorKind alone, and acpx
 // reports a session that failed to *start* as the generic "Session queue owner
 // failed to start" wrapper — the quota error itself only ever reaches stderr
-// (issue #792). The precedence rule is the one #790 wrote down for auth: when
-// the result and the stderr tail disagree, prefer the classification that is
-// recoverable without a human.
+// (issue #792).
 func rateLimited(res Result, stderr string, now time.Time) bool {
 	if IsRateLimit(res) {
 		return true
+	}
+	if !CauseOnlyOnStderr(res) {
+		return false
 	}
 	return RateLimitLine(stderr, now) != ""
 }

@@ -439,11 +439,17 @@ func enrichFailure(rs *RunSummary, runDir, sidecarErrorKind string) {
 // counted as transient here, and the retro is what we measure the classifiers
 // with (issue #792).
 func classifyFailure(res agent.Result, runDir string) string {
-	if agent.IsRateLimit(res) || agent.RateLimitLine(readStderr(runDir), time.Now()) != "" {
+	if agent.IsRateLimit(res) {
 		return FailureClassRateLimit
 	}
 	if agent.IsAuthError(res) {
 		return FailureClassAuth
+	}
+	// Only now the stderr fallback, and only for a result that carries no cause
+	// of its own — the same gate and the same order as the loop runner, so a run
+	// the loop parked as an auth hold is not counted here as a quota hit.
+	if agent.CauseOnlyOnStderr(res) && agent.RateLimitLine(readStderr(runDir), time.Now()) != "" {
+		return FailureClassRateLimit
 	}
 	if res.Crashed {
 		return FailureClassCrash
@@ -778,8 +784,11 @@ func ParseSince(s string, fallback time.Duration) (time.Duration, error) {
 }
 
 // stderrReadMax bounds how much of a run's stderr is read back for
-// classification. Matches the loop runner's stderrTailMax so both classifiers
-// see the same window.
+// classification. Same byte budget as the loop runner's stderrTailMax so both
+// classifiers see the same window. Unlike loop.stderrTailText this does not
+// strip acpx's cosmetic session banner or drop a partial first line: neither
+// carries a quota reset, so RateLimitLine reaches the same verdict either way,
+// and the text is never quoted to a human from here.
 const stderrReadMax = 16 * 1024
 
 // readStderr returns the trailing stderrReadMax bytes of runDir's agent stderr,

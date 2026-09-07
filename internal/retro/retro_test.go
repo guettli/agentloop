@@ -619,3 +619,68 @@ func TestBuildByModel(t *testing.T) {
 		t.Errorf("ByModel[0] = %q, want claude-sonnet-4-5 (most runs)", rep.ByModel[0].Model)
 	}
 }
+
+// TestClassifyFailureStderrOnlyRateLimit pins the #792 half of the retro
+// classifier. A run whose output.json carries only acpx's startup wrapper and
+// whose stderr names an Anthropic quota reset is parked as a rate-limit hit by
+// the loop runner; the retro must count it in the same bucket, or the one class
+// it exists to measure is under-reported as "transient" (the wrapper matches
+// agent.TransientError).
+//
+// It also pins the two limits on that fallback, which must stay in step with
+// loop.rateLimitFailure: a substantive error keeps its own class even when a
+// stale quota line is still in the tail, and auth still wins the tie.
+func TestClassifyFailureStderrOnlyRateLimit(t *testing.T) {
+	const wrapper = "Session queue owner failed to start for session b3b30f91"
+	const quota = "You've hit your limit · resets 9am (UTC)\n"
+
+	cases := []struct {
+		name   string
+		res    agent.Result
+		stderr string
+		want   string
+	}{
+		{
+			name:   "startup wrapper with the quota on stderr",
+			res:    agent.Result{ErrorMessage: wrapper},
+			stderr: "[acpx] starting session\n" + quota,
+			want:   FailureClassRateLimit,
+		},
+		{
+			name:   "result-less crash with the quota on stderr",
+			res:    agent.Result{Crashed: true},
+			stderr: quota,
+			want:   FailureClassRateLimit,
+		},
+		{
+			name:   "startup wrapper with a non-quota cause stays transient",
+			res:    agent.Result{ErrorMessage: wrapper},
+			stderr: "EACCES: permission denied, mkdir '/home/agent/.acpx/queues'\n",
+			want:   FailureClassTransient,
+		},
+		{
+			name:   "a substantive error is not reclassified by a stale quota line",
+			res:    agent.Result{ErrorMessage: "tool 'bash' exited with status 2"},
+			stderr: quota,
+			want:   FailureClassOther,
+		},
+		{
+			name:   "auth wins over a quota line on stderr",
+			res:    agent.Result{ErrorMessage: "Failed to authenticate. API Error: 401"},
+			stderr: quota,
+			want:   FailureClassAuth,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(tc.stderr), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := classifyFailure(tc.res, runDir); got != tc.want {
+				t.Errorf("classifyFailure = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
