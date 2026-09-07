@@ -292,6 +292,20 @@ func TestRepoChatFailureText(t *testing.T) {
 			"[acpx] session x · authentication_failed · OAuth session expired and could not be refreshed",
 			repoChatAuthNote},
 		{"crash", chunk, "", repoChatCrashNote},
+		// #792: acpx's startup wrapper hides the quota error on stderr. The
+		// chat must be told to wait for the reset, not to resend immediately
+		// into a closed window — and the quota must beat the crash tie, since
+		// the same failure leaves no terminal result.
+		{"rate limit via stderr behind the startup wrapper",
+			`{"jsonrpc":"2.0","id":"1","error":{"message":"Session queue owner failed to start for session b3b30f91"}}`,
+			"You've hit your limit · resets 9am (UTC)", repoChatRateLimitNote},
+		{"rate limit via stderr on a crash", chunk,
+			"You've hit your limit · resets 9am (UTC)", repoChatRateLimitNote},
+		// But a substantive error keeps its own diagnosis: a stale quota line
+		// the agent already retried past must not reclassify it.
+		{"stale quota line does not hijack a clean error",
+			`{"jsonrpc":"2.0","id":"1","error":{"message":"tool failed: boom"}}`,
+			"You've hit your limit · resets 9am (UTC)", repoChatErrorNotePrefix + "tool failed: boom"},
 		{"rate limit", `{"jsonrpc":"2.0","id":"1","error":{"message":"429 quota exceeded","data":{"errorKind":"rate_limit"}}}`, "", repoChatRateLimitNote},
 		{"transient", `{"jsonrpc":"2.0","id":"1","error":{"message":"stream idle timeout"}}`, "", repoChatTransientNote},
 		{"clean error", `{"jsonrpc":"2.0","id":"1","error":{"message":"tool failed: boom\nsecond line"}}`, "",

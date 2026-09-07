@@ -427,6 +427,184 @@ func TestRateLimitFinishWithTokensKeepsRunDir(t *testing.T) {
 	}
 }
 
+// TestRateLimitFailureFromStderr covers the classifier added for issue #792:
+// rateLimitFailure must find a quota error that only reached the run's stderr,
+// and must stay silent when there is none. Before this, such a run fell through
+// to the transient branch (acpx's startup wrapper matches
+// agent.transientErrorRE) and retried against a quota that had not reset.
+func TestRateLimitFailureFromStderr(t *testing.T) {
+	nowT := time.Date(2026, 6, 7, 5, 0, 0, 0, time.UTC)
+	const wrapper = "Session queue owner failed to start for session b3b30f91"
+
+	cases := []struct {
+		name       string
+		res        agent.Result
+		stderr     string
+		wantOK     bool
+		wantStderr bool
+		wantUntil  time.Time
+		wantScope  string
+		wantMsg    string
+	}{
+		{
+			name:      "result carries the quota error",
+			res:       agent.Result{ErrorMessage: "You're out of extra usage · resets 9am (UTC)"},
+			stderr:    "[acpx] starting session\n",
+			wantOK:    true,
+			wantUntil: time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC),
+			wantMsg:   "You're out of extra usage · resets 9am (UTC)",
+		},
+		{
+			name:       "startup wrapper hides the quota error on stderr",
+			res:        agent.Result{ErrorMessage: wrapper},
+			stderr:     "[acpx] starting session\nYou're out of extra usage · resets 9am (UTC)\n",
+			wantOK:     true,
+			wantStderr: true,
+			wantUntil:  time.Date(2026, 6, 7, 9, 0, 0, 0, time.UTC),
+			wantMsg:    "You're out of extra usage · resets 9am (UTC)",
+		},
+		{
+			name:       "weekly scope is read off the stderr line too",
+			res:        agent.Result{ErrorMessage: wrapper},
+			stderr:     "Claude AI usage limit reached · weekly limit · resets Jun 10, 3pm (UTC)\n",
+			wantOK:     true,
+			wantStderr: true,
+			wantUntil:  time.Date(2026, 6, 10, 15, 0, 0, 0, time.UTC),
+			wantScope:  agent.RateLimitScopeWeekly,
+			wantMsg:    "Claude AI usage limit reached · weekly limit · resets Jun 10, 3pm (UTC)",
+		},
+		{
+			name:   "startup wrapper with a non-quota cause stays unclassified",
+			res:    agent.Result{ErrorMessage: wrapper},
+			stderr: "EACCES: permission denied, mkdir '/home/agent/.acpx/queues'\n",
+		},
+		{
+			name:   "a genuine tool failure is not a quota hit",
+			res:    agent.Result{ErrorMessage: "tool 'bash' exited with status 2"},
+			stderr: "make: *** [check] Error 2\n",
+		},
+		// The gate (agent.CauseOnlyOnStderr) at work: an agent that hit a
+		// per-request 429, printed the quota line, retried past it and failed
+		// much later on something substantive still has that stale line in the
+		// 16 KiB tail. Parking the whole loop on it — for up to six hours,
+		// against a wall that is no longer there — is exactly the false-park
+		// class of #801/#815. The substantive error must escalate.
+		{
+			name:   "a stale quota line behind a substantive error does not park",
+			res:    agent.Result{ErrorMessage: "tool 'bash' exited with status 2"},
+			stderr: "You're out of extra usage · resets 9am (UTC)\nretrying...\nmake: *** [check] Error 2\n",
+		},
+		{
+			name:   "no stderr at all",
+			res:    agent.Result{ErrorMessage: wrapper},
+			stderr: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			if tc.stderr != "" {
+				if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(tc.stderr), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, ok := rateLimitFailure(tc.res, runDir, nowT)
+			if ok != tc.wantOK {
+				t.Fatalf("rateLimitFailure ok = %v, want %v (verdict %+v)", ok, tc.wantOK, got)
+			}
+			if !ok {
+				return
+			}
+			if !got.Until.Equal(tc.wantUntil) {
+				t.Errorf("Until = %v, want %v", got.Until, tc.wantUntil)
+			}
+			if got.Scope != tc.wantScope {
+				t.Errorf("Scope = %q, want %q", got.Scope, tc.wantScope)
+			}
+			if got.Message != tc.wantMsg {
+				t.Errorf("Message = %q, want %q", got.Message, tc.wantMsg)
+			}
+			if got.FromStderr != tc.wantStderr {
+				t.Errorf("FromStderr = %v, want %v", got.FromStderr, tc.wantStderr)
+			}
+		})
+	}
+}
+
+// TestStderrOnlyRateLimitParksInsteadOfRetrying is the end-to-end #792
+// regression: a run whose output.json carries only acpx's startup wrapper but
+// whose stderr names an Anthropic quota reset must park the loop in a
+// rate-limit cooldown — not burn a restart against a wall that will not move
+// until the quota resets. Compare TestQueueOwnerStartFailureRetriesInsteadOfAuthHold,
+// which pins that the SAME wrapper with a non-quota stderr still retries.
+func TestStderrOnlyRateLimitParksInsteadOfRetrying(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.5\ntrue"))
+
+	if err := os.MkdirAll(r.cloneDir(1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store(1).Set(sessionKey, "agentloop-r-issue-1"); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stderr := "[acpx] session agentloop-issue-1 (b3b30f91) · /data · agent starting\n" +
+		"You're out of extra usage · resets 9am (UTC)\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.StderrFile), []byte(stderr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	cd, err := r.readCooldown()
+	if err != nil {
+		t.Fatalf("readCooldown: %v", err)
+	}
+	if cd.Until.IsZero() {
+		t.Fatal("a quota error on stderr must park the loop in a rate-limit cooldown (#792)")
+	}
+	if cd.Reason == cooldownReasonAuth {
+		t.Errorf("a quota error must not arm an AUTH hold; cooldown = %+v", cd)
+	}
+
+	// Parked, not retried: the issue goes back to its input label with the
+	// restart budget untouched, and no human is summoned.
+	labels := labelsOf(f, 1)
+	if contains(labels, SupervisorLabel) {
+		t.Errorf("a self-clearing quota hit must not escalate to %s, got %v", SupervisorLabel, labels)
+	}
+	if v, ok, _ := r.store(1).Get(restartsKey); ok && v != "0" {
+		t.Errorf("restart counter = %q, want unset/0 — a quota park must not burn a restart", v)
+	}
+
+	// The run dir is the only place the quota message survives, so it must not
+	// be pruned as a "pure" zero-cost rate-limit hit would be (#940).
+	if _, err := os.Stat(filepath.Join(runDir, agent.StderrFile)); err != nil {
+		t.Errorf("stderr-classified rate-limit park must keep the run dir: %v", err)
+	}
+}
+
 // TestAuthHoldParksLoop is the issue #733 regression test: a genuine Claude 401
 // must park the loop in cooldown, return the issue to its InputLabel and post a
 // single "reauth needed" comment — not escalate the issue to NeedSupervisor and

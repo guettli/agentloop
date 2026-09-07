@@ -2130,8 +2130,16 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			authHoldArmed = true
 			return r.handleAuthHold(ctx, p, issue, errMsg)
 		}
-		if until, scope, ok := rateLimitWait(res, r.now()); ok {
+		if verdict, ok := rateLimitFailure(res, runDir, r.now()); ok {
 			runBranch, runErrorKind = "rate-limit", computeErrorKind(res, false)
+			if verdict.FromStderr {
+				// The result reports no kind of its own (that is what made the
+				// stderr scan necessary), so computeErrorKind would record
+				// "other" against a branch of "rate-limit". Record the kind the
+				// loop actually classified, so run-stats.json, the run span and
+				// the retro agree with each other.
+				runErrorKind = "rate_limit"
+			}
 			// A pure rate-limit hit with zero cost did no billable work, so
 			// its per-run directory (acpx-config, prompt.md, output.json,
 			// run-stats.json) is pure clutter — it just gets pruned later and
@@ -2142,12 +2150,17 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			// and the sidecar is flagged RateLimited so the per-issue
 			// timeline can render "agent run rate-limited" instead of the
 			// generic "agent run failed" (issue #938).
-			if isPureRateLimit(res) {
+			// A stderr-classified hit keeps its dir regardless. cooldown.json
+			// carries the matched line, but it is per-loop and the next park
+			// overwrites it, so the run dir holds the only durable per-run copy
+			// — and the only one with the surrounding stderr context, which is
+			// what a reader needs when the result itself is the opaque wrapper.
+			if isPureRateLimit(res) && !verdict.FromStderr {
 				_ = os.RemoveAll(runDir)
 			} else {
 				writeRunStats(runDir, res, res.Success, true, false, r.now())
 			}
-			if err := r.setRateLimitCooldown(until, scope, rateLimitMessage(res)); err != nil {
+			if err := r.setRateLimitCooldown(verdict.Until, verdict.Scope, verdict.Message); err != nil {
 				return err
 			}
 			_ = lock.Release(r.lockPath(issue.Number))
@@ -5910,6 +5923,66 @@ func rateLimitWait(res agent.Result, now time.Time) (time.Time, string, bool) {
 		return now.Add(30 * time.Minute), scope, true
 	}
 	return time.Time{}, "", false
+}
+
+// rateLimitVerdict is the outcome of classifying a failed run as an Anthropic
+// quota event: when the quota is expected to reset, which quota it was, and the
+// message to record on the cooldown (and render in the banner).
+type rateLimitVerdict struct {
+	Until   time.Time
+	Scope   string
+	Message string
+
+	// FromStderr reports that the quota error was found on the run's stderr
+	// tail rather than in the parsed result. The run dir then holds the only
+	// copy of that evidence, so finishOne must not prune it.
+	FromStderr bool
+}
+
+// rateLimitFailure classifies a failed run as an Anthropic quota event, testing
+// the parsed result first and — only for a result whose cause can only be on
+// stderr (agent.CauseOnlyOnStderr) — the run's stderr tail second.
+//
+// The stderr fallback mirrors authFailure, for the same reason: acpx reports a
+// session that failed to *start* as the generic "Session queue owner failed to
+// start" wrapper, and the quota error itself reaches only the agent's stderr.
+// rateLimitWait sees just the wrapper, so before this the run fell through to
+// the transient branch — which matches that wrapper (see agent.transientErrorRE)
+// and retries against a wall that will not move until the quota resets, burning
+// the issue's whole restart budget and then escalating to NeedSupervisor for a
+// condition that clears itself (issue #792).
+//
+// Order of classification in finishOne, which this must not disturb: authFailure
+// first, then this, then the transient retry. Auth wins the tie deliberately —
+// a dead fleet credential blocks every loop and is the diagnosis an operator can
+// act on, whereas a quota park would hide it behind a timer. Do NOT restate this
+// as "prefer whichever classification self-clears": #801 recorded that reasoning
+// as inverted by the facts, and the code does not implement it.
+func rateLimitFailure(res agent.Result, runDir string, now time.Time) (rateLimitVerdict, bool) {
+	if until, scope, ok := rateLimitWait(res, now); ok {
+		return rateLimitVerdict{Until: until, Scope: scope, Message: rateLimitMessage(res)}, true
+	}
+	if !agent.CauseOnlyOnStderr(res) {
+		return rateLimitVerdict{}, false
+	}
+	stderr, _ := stderrTailText(runDir)
+	line := agent.RateLimitLine(stderr, now)
+	if line == "" {
+		return rateLimitVerdict{}, false
+	}
+	// Re-run the same classifier over the one stderr line that matched, so the
+	// reset time and the max-wait guard-rail are derived by the same code as a
+	// result-carried quota error. The scope is read off that line alone rather
+	// than the whole tail: scoping wide is what lengthens the park (weekly
+	// allows an 8-day wait vs. the hourly 6h), so a stray "weekly limit" string
+	// elsewhere in 16 KiB of stderr must not be able to extend it. Every quota
+	// message Anthropic emits carries the wording and the reset on one line.
+	quoted := agent.Result{ErrorMessage: line}
+	until, scope, ok := rateLimitWait(quoted, now)
+	if !ok {
+		return rateLimitVerdict{}, false
+	}
+	return rateLimitVerdict{Until: until, Scope: scope, Message: rateLimitMessage(quoted), FromStderr: true}, true
 }
 
 // isPureRateLimit reports whether a rate-limit-classified result carries no
