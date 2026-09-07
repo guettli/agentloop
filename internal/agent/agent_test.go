@@ -828,6 +828,95 @@ exit 2
 	}
 }
 
+// TestRunFallbackOnStderrOnlyRateLimit is the issue #792 regression test for
+// the agent-fallback classifier. acpx that fails while *starting* a session
+// reports only the generic "Session queue owner failed to start" wrapper in
+// output.json and writes the real quota error to stderr. A fallback decision
+// that reads the result alone therefore never falls back, and a configured
+// backup agent silently goes unused on exactly the failure it exists for.
+func TestRunFallbackOnStderrOnlyRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	writeValidClaudeCredentials(t, dir) // clear the #746 auth preflight so claude runs at all
+
+	runDir := filepath.Join(dir, "run")
+	cloneDir := filepath.Join(dir, "clone")
+	if err := os.Mkdir(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(dir, "fakeacpx")
+	// claude fails with the opaque startup wrapper on stdout and the quota
+	// error on stderr only; codex then answers.
+	script := `#!/bin/sh
+is_claude=0
+is_codex=0
+is_sessions=0
+for arg in "$@"; do
+  if [ "$arg" = "claude" ]; then
+    is_claude=1
+  fi
+  if [ "$arg" = "codex" ]; then
+    is_codex=1
+  fi
+  if [ "$arg" = "sessions" ]; then
+    is_sessions=1
+  fi
+done
+
+if [ $is_sessions -eq 1 ]; then
+  exit 0
+fi
+
+if [ $is_claude -eq 1 ]; then
+  echo '{"jsonrpc":"2.0","error":{"message":"Session queue owner failed to start for session b3b30f91-7cb3-4133-be3e-c2e4269addcd"}}'
+  echo "You'\''ve hit your limit · resets 9am (UTC)" >&2
+  exit 1
+fi
+
+if [ $is_codex -eq 1 ]; then
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from codex"}}}}'
+  echo '{"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}'
+  exit 0
+fi
+
+exit 2
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	promptPath, err := WritePrompt(runDir, "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec := StartSpec{
+		Bin:        stub,
+		Config:     &Config{Agent: "claude", Agents: []string{"claude", "codex"}},
+		CloneDir:   cloneDir,
+		Session:    "agentloop-test-fallback-stderr",
+		PromptPath: promptPath,
+		OutputPath: filepath.Join(runDir, OutputFile),
+		StderrPath: filepath.Join(runDir, StderrFile),
+	}
+
+	if err := Run(context.Background(), spec); err != nil {
+		t.Fatalf("expected fallback to codex, got error: %v", err)
+	}
+
+	res, err := ReadResult(runDir)
+	if err != nil {
+		t.Fatalf("failed to read result: %v", err)
+	}
+	if res.Text != "hello from codex" {
+		t.Errorf("result text = %q, want %q — the run did not fall back to the second agent", res.Text, "hello from codex")
+	}
+}
+
 func TestAllAgents(t *testing.T) {
 	cases := []struct {
 		name string
