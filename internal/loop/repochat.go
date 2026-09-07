@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -97,11 +98,12 @@ const (
 // repoChatFailureText classifies a repo-chat run that produced no usable reply
 // and returns the system note to append. hasRun is false when the chat has no
 // run directory yet (nothing dispatched). The classifiers are the same ones the
-// per-issue lane routes on (authFailure / Result.Crashed / agent.TransientError)
-// so both surfaces agree on what a given failure means. Auth is checked first:
-// an auth failure that killed the agent before it wrote a terminal result also
-// looks like a crash (Result.Crashed), and the auth advice is the one that
-// matters, so it must win the tie (issue #733, #1290).
+// per-issue lane routes on (authFailure / rateLimitFailure / Result.Crashed /
+// agent.TransientError) so both surfaces agree on what a given failure means.
+// The self-clearing classes are checked before the crash: a failure that killed
+// the agent before it wrote a terminal result also looks like a crash
+// (Result.Crashed), and "reconnect" / "wait for the reset" is the advice that
+// matters, so they must win the tie (issues #733, #1290, #792).
 func repoChatFailureText(runDir string, hasRun bool) string {
 	if !hasRun {
 		return repoChatFailureNote
@@ -113,15 +115,24 @@ func repoChatFailureText(runDir string, hasRun bool) string {
 	if _, isAuth := authFailure(res, runDir); isAuth {
 		return repoChatAuthNote
 	}
-	if res.Crashed {
-		return repoChatCrashNote
-	}
 	// Rate/quota limits are neither auth nor transient (TransientError does not
 	// match the 429/quota wording), but a resend after the reset does help — so
 	// they get their own retry-able note rather than falling through to the raw
-	// error quote below.
-	if agent.IsRateLimit(res) {
+	// error quote below. Classified through rateLimitFailure, not IsRateLimit,
+	// so a quota error that only reached stderr behind acpx's startup wrapper
+	// gets the "try again after the reset" advice instead of "resend now"
+	// (issue #792).
+	//
+	// It beats the crash check for the same reason auth does: a quota error can
+	// kill the agent before it writes a terminal result, so the run looks
+	// crashed too — and telling a user to resend immediately into a closed quota
+	// window is the one piece of advice guaranteed to fail. finishOne parks such
+	// a run rather than retrying it; both surfaces must agree.
+	if _, ok := rateLimitFailure(res, runDir, time.Now()); ok {
 		return repoChatRateLimitNote
+	}
+	if res.Crashed {
+		return repoChatCrashNote
 	}
 	if agent.TransientError(res.ErrorMessage) {
 		return repoChatTransientNote

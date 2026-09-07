@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -833,6 +834,33 @@ func AuthErrorLine(s string) string {
 	return ""
 }
 
+// RateLimitLine returns the first line of s that names an Anthropic quota
+// reset, or "" when none does. It is the rate-limit sibling of AuthErrorLine:
+// when acpx fails while *starting* a session it reports only the generic
+// "Session queue owner failed to start" wrapper and the real quota error
+// reaches the agent's stderr and nowhere else, so a classifier that reads
+// Result.ErrorMessage alone is blind to it (issue #792).
+//
+// Only a line carrying a reset that RateLimitReset can actually parse ("resets 9am
+// (UTC)", "resets Aug 24, 3pm (Europe/Berlin)") matches. A bare "rate limit"
+// mention is deliberately not enough: acpx and the agent CLIs print quota
+// wording on stderr in contexts that are not a quota failure, and parking the
+// whole fleet on stderr chatter is the expensive mistake here (issue #801) —
+// the same lesson AuthErrorLine had to learn. Every real Anthropic quota error
+// carries the reset tail, so requiring it costs no coverage.
+func RateLimitLine(s string, now time.Time) string {
+	if s == "" {
+		return ""
+	}
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if _, ok := RateLimitReset(line, now); ok {
+			return line
+		}
+	}
+	return ""
+}
+
 // IsAuthError reports whether the result represents a Claude auth failure.
 // It checks the classified errorKind first (newer acpx builds surface
 // "authentication_failed" explicitly) and falls back to a text match on
@@ -1016,4 +1044,74 @@ func readCredentials(home string) *credentials {
 		return nil
 	}
 	return wrapper.ClaudeAiOauth
+}
+
+// CauseOnlyOnStderr reports whether a failed result carries no cause of its
+// own, so the real one can only be on the agent's stderr: either acpx's opaque
+// queue-owner startup wrapper, or no error message at all (a stream that died
+// before writing a terminal record).
+//
+// It is the gate every stderr-consulting classifier must pass first. Scanning
+// stderr unconditionally is not safe: an agent that hit a per-request 429,
+// printed the quota line, retried past it and failed twenty minutes later on a
+// genuine tool error would have that stale line still sitting in the 16 KiB
+// tail — and a classifier reading it would park the whole loop for hours on a
+// failure that must escalate. A false park is the expensive mistake here
+// (issues #801, #815); restricting the fallback to results that admit they know
+// nothing keeps it to the blind spot it exists for (issue #792).
+func CauseOnlyOnStderr(res Result) bool {
+	if res.ErrorMessage == "" {
+		return true
+	}
+	return strings.Contains(res.ErrorMessage, queueOwnerStartupSignature)
+}
+
+// rateLimited reports whether a failed run hit an Anthropic quota limit,
+// testing the parsed result first and — only for a result whose cause can
+// only be on stderr — the agent's stderr tail second.
+//
+// It is the agent-package sibling of loop.rateLimitFailure. Both exist because
+// IsRateLimit reads Result.ErrorMessage / Result.ErrorKind alone, and acpx
+// reports a session that failed to *start* as the generic "Session queue owner
+// failed to start" wrapper — the quota error itself only ever reaches stderr
+// (issue #792).
+func rateLimited(res Result, stderr string, now time.Time) bool {
+	if IsRateLimit(res) {
+		return true
+	}
+	if !CauseOnlyOnStderr(res) {
+		return false
+	}
+	return RateLimitLine(stderr, now) != ""
+}
+
+// stderrTailCap bounds the in-memory copy of an agent's stderr kept for
+// failure classification. Only the trailing error lines matter, and the buffer
+// must not grow with a chatty agent's output.
+const stderrTailCap = 16 * 1024
+
+// tailBuffer keeps the trailing stderrTailCap bytes written through it.
+//
+// Writes come from the os/exec copier goroutine, which cmd.Wait joins before
+// Run returns, so reads after the run are already sequenced; the mutex keeps
+// that true if a second writer is ever teed in.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > stderrTailCap {
+		t.buf = t.buf[len(t.buf)-stderrTailCap:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
 }

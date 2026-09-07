@@ -675,6 +675,23 @@ func Run(ctx context.Context, spec StartSpec) error {
 		// while the grpc backend streams them to the leader (issue #1089).
 		runDir := filepath.Dir(spec.OutputPath)
 
+		// Capture acpx's stderr as it is written so the fallback decision below
+		// can read it. The worker cannot read its own stderr back: in grpc mode
+		// fsStore streams it to the leader and no file exists on this Pod at all
+		// (issues #1089, #1117), so the text has to be teed off in memory.
+		//
+		// Two consequences worth knowing before changing this. In fs mode errf
+		// is an *os.File, so teeing costs acpx's stderr its direct fd: os/exec
+		// now opens a pipe and a copier goroutine, and cmd.WaitDelay (set by
+		// setGracefulCancel) applies to it. Nothing lingering holds the write
+		// end today — acpx spawns its queue owner detached with stdio:"ignore"
+		// — but a future grandchild that inherits stderr would turn a clean run
+		// into exec.ErrWaitDelay. And the failure-path diagnostics below write
+		// to errf directly, deliberately outside the tee: they only echo
+		// material already in res, which IsRateLimit reads first, so feeding
+		// them back to the classifier would be circular.
+		stderrTail := &tailBuffer{}
+
 		var res Result
 		runErr := func() error {
 			stdin, err := os.Open(os.DevNull)
@@ -712,7 +729,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 			cmd.Dir = spec.CloneDir
 			cmd.Stdin = stdin
 			cmd.Stdout = out
-			cmd.Stderr = errf
+			cmd.Stderr = io.MultiWriter(errf, stderrTail)
 			if runSpec.Config != nil && len(runSpec.Config.Env) > 0 {
 				cmd.Env = overlayEnv(os.Environ(), runSpec.Config.Env)
 			}
@@ -772,7 +789,11 @@ func Run(ctx context.Context, spec StartSpec) error {
 		if runErr != nil || !res.Success {
 			lastErr = wrapRunErr(runErr, res, spec.StderrPath)
 
-			if i < len(agents)-1 && IsRateLimit(res) {
+			// A quota error that acpx wrapped in a generic startup failure is
+			// visible only on the agent's stderr, so consult the tail as well as
+			// the result — otherwise a configured backup agent silently goes
+			// unused on exactly the failure it exists for (issue #792).
+			if i < len(agents)-1 && rateLimited(res, stderrTail.String(), time.Now()) {
 				slog.WarnContext(ctx, "agent hit a rate/quota limit, falling back to the next agent", "agent", ag, "err", lastErr)
 				continue
 			}
