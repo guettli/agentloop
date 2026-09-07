@@ -401,7 +401,7 @@ func enrichFailure(rs *RunSummary, runDir, sidecarErrorKind string) {
 	if res, err := agent.ReadResult(runDir); err == nil {
 		rs.ErrorKind = res.ErrorKind
 		rs.ErrorMessage = firstLine(res.ErrorMessage)
-		rs.FailureClass = classifyFailure(res)
+		rs.FailureClass = classifyFailure(res, runDir)
 		if rs.FailureClass != "" {
 			// Rate-limit failures often carry the reset-time hint on the same
 			// line as the error, which is useful in a retro — keep it.
@@ -431,8 +431,15 @@ func enrichFailure(rs *RunSummary, runDir, sidecarErrorKind string) {
 // classifyFailure buckets an agent.Result into one of the FailureClass* labels.
 // Returns "" when the result is not obviously classifiable (no error message,
 // not crashed) so the caller falls back to start-failure.json before giving up.
-func classifyFailure(res agent.Result) string {
-	if agent.IsRateLimit(res) {
+//
+// The quota check consults the run's stderr as well as the result, because a
+// session that failed to start reports only acpx's generic wrapper and hides
+// the quota error on stderr. This must stay in step with the loop runner's
+// rateLimitFailure: a run the loop parked as rate-limited would otherwise be
+// counted as transient here, and the retro is what we measure the classifiers
+// with (issue #792).
+func classifyFailure(res agent.Result, runDir string) string {
+	if agent.IsRateLimit(res) || agent.RateLimitLine(readStderr(runDir), time.Now()) != "" {
 		return FailureClassRateLimit
 	}
 	if agent.IsAuthError(res) {
@@ -768,4 +775,22 @@ func ParseSince(s string, fallback time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("parse --since %q: window must be positive", s)
 	}
 	return d, nil
+}
+
+// stderrReadMax bounds how much of a run's stderr is read back for
+// classification. Matches the loop runner's stderrTailMax so both classifiers
+// see the same window.
+const stderrReadMax = 16 * 1024
+
+// readStderr returns the trailing stderrReadMax bytes of runDir's agent stderr,
+// or "" when the file is absent, unreadable or empty.
+func readStderr(runDir string) string {
+	data, err := os.ReadFile(filepath.Join(runDir, agent.StderrFile))
+	if err != nil {
+		return ""
+	}
+	if len(data) > stderrReadMax {
+		data = data[len(data)-stderrReadMax:]
+	}
+	return string(data)
 }
