@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -119,8 +120,11 @@ func repoChatFailureText(runDir string, hasRun bool) string {
 	// Rate/quota limits are neither auth nor transient (TransientError does not
 	// match the 429/quota wording), but a resend after the reset does help — so
 	// they get their own retry-able note rather than falling through to the raw
-	// error quote below.
-	if agent.IsRateLimit(res) {
+	// error quote below. Classified through rateLimitFailure, not IsRateLimit,
+	// so a quota error that only reached stderr behind acpx's startup wrapper
+	// gets the "try again after the reset" advice instead of the transient
+	// note's "resend now" (issue #792).
+	if _, ok := rateLimitFailure(res, runDir, time.Now()); ok {
 		return repoChatRateLimitNote
 	}
 	if agent.TransientError(res.ErrorMessage) {
