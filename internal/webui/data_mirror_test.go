@@ -5,7 +5,15 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/guettli/agentloop/internal/loop"
 )
+
+// escalationFooter mirrors internal/loop.restartFooter — the stable marker
+// loop.EscalationReason keys on. Duplicated here (it is unexported) so the
+// webui reason-wiring test builds a realistic escalation comment body.
+const escalationFooter = "_To retry: remove the `NeedSupervisor` label. " +
+	"agentloop will reset its per-issue budgets and dispatch a fresh agent on the next tick._"
 
 // writeDemoLoop creates a minimal one-prompt loop so Data.FindRepo succeeds.
 func writeDemoLoop(t *testing.T, loopDir string) {
@@ -81,6 +89,72 @@ func TestIssueViewMirrorClosedStatePropagates(t *testing.T) {
 	}
 	if !det.Closed {
 		t.Errorf("Closed = false, want true when mirror reports state=closed")
+	}
+}
+
+// TestIssueSupervisorReasonFromComments asserts the issue-detail read path
+// surfaces the escalation reason (issue #1317): when the issue carries the
+// NeedSupervisor label, the most recent agentloop escalation comment's text is
+// extracted (footer + UI links stripped) into IssueView.SupervisorReason.
+func TestIssueSupervisorReasonFromComments(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return []string{"loop/plan", loop.SupervisorLabel}, "", "T", "open", true
+	}
+	d.IssueComments = func(string, int) ([]CommentView, bool) {
+		return []CommentView{
+			{Author: "alice", Body: "please fix"},
+			{Author: "agentloop", Body: "agentloop: the agent crashed twice.\n\n" +
+				"[Open in AgentLoop UI](https://agentloop.thomas-guettler.de/issues/demo/7)\n\n" +
+				escalationFooter},
+		}, true
+	}
+
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if det.SupervisorReason != "agentloop: the agent crashed twice." {
+		t.Errorf("SupervisorReason = %q", det.SupervisorReason)
+	}
+}
+
+// TestIssueSupervisorReasonSkippedWithoutLabel asserts the comment lookup is
+// gated on the NeedSupervisor label: an issue without it must not even call
+// IssueComments, so the loop-list read path (which shares readIssue) stays
+// cheap.
+func TestIssueSupervisorReasonSkippedWithoutLabel(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	writeDemoLoop(t, loopDir)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	writeIssue(t, dataDir, "demo", 7, issueFixture{prompt: "plan"})
+
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(string, int) ([]string, string, string, string, bool) {
+		return []string{"loop/plan"}, "", "T", "open", true
+	}
+	called := false
+	d.IssueComments = func(string, int) ([]CommentView, bool) {
+		called = true
+		return nil, false
+	}
+
+	det, err := d.Issue("demo", 7, now)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if called {
+		t.Errorf("IssueComments must not be called for a non-escalated issue")
+	}
+	if det.SupervisorReason != "" {
+		t.Errorf("SupervisorReason = %q, want empty", det.SupervisorReason)
 	}
 }
 

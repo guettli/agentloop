@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -257,6 +258,24 @@ type IssueView struct {
 	BlockedReason string
 	BlockedDetail string
 	BlockedUntil  time.Time
+
+	// SupervisorReason is the human-facing escalation reason surfaced when the
+	// issue carries the NeedSupervisor label: the text of the most recent
+	// agentloop escalation comment (posted by failWithLabels) with the restart
+	// footer and AgentLoop UI links stripped. Empty when the issue is not
+	// escalated, no comment mirror is wired, or no escalation comment is
+	// mirrored yet. Computed only on the issue-detail read path so the loop-list
+	// view does not pay for the comment lookup (issue #1317).
+	SupervisorReason string
+}
+
+// CommentView is one forge-mirrored issue comment as the read path sees it.
+// It carries just the fields the escalation-reason lookup needs; the full
+// comment thread is not otherwise surfaced in the UI (issue #1317).
+type CommentView struct {
+	Author    string
+	Body      string
+	CreatedAt time.Time
 }
 
 // IssueDetail extends IssueView with a windowed list of runs (for the
@@ -875,6 +894,15 @@ type Data struct {
 	// forge mirror; the read-only `serve` command leaves it nil. ok is false
 	// when the loop has no mirror yet or the issue is not mirrored.
 	IssueMirror func(loop string, number int) (labels []string, body, title, state string, ok bool)
+
+	// IssueComments, when set, returns the forge-mirrored comment thread for an
+	// issue (oldest first) so the issue-detail read path can surface the
+	// NeedSupervisor escalation reason (issue #1317). nil leaves
+	// IssueView.SupervisorReason empty. The daemon backs this with the loop's
+	// live forge mirror; the read-only `serve` command leaves it nil. ok is
+	// false when the loop has no mirror yet or the issue is not mirrored. It
+	// never issues a forge GET — the mirror is the read source of truth.
+	IssueComments func(loop string, number int) (comments []CommentView, ok bool)
 
 	// WebhookStatus, when set, returns whether the loop's forge webhook is
 	// wired (auto-install succeeded) and — when it is not — a short
@@ -2115,6 +2143,12 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 	if err != nil {
 		return nil, err
 	}
+	// Surface why the issue was escalated (issue #1317). Gated on the label so
+	// the loop-list read path (which also calls readIssue) never pays for the
+	// comment lookup — only the single issue-detail page does.
+	if d.IssueComments != nil && slices.Contains(base.Labels, loop.SupervisorLabel) {
+		base.SupervisorReason = d.supervisorReason(loopName, number)
+	}
 	runs, total, err := d.runsWindow(loopName, number, metaDir, 0, DefaultRunPageSize)
 	if err != nil {
 		return nil, err
@@ -2127,6 +2161,27 @@ func (d *Data) Issue(loopName string, number int, now time.Time) (*IssueDetail, 
 		return nil, err
 	}
 	return &IssueDetail{IssueView: base, Runs: runs, TotalRuns: total, Timeline: timeline}, nil
+}
+
+// supervisorReason returns the human-facing escalation reason for an issue: the
+// text of the most recent agentloop NeedSupervisor comment (the one
+// failWithLabels posts) with the restart footer and AgentLoop UI links
+// stripped, or empty when no such comment is mirrored. Comments arrive
+// oldest-first, so it scans newest-first and returns the first escalation
+// comment it finds — matching the "most recent reason wins" the SPA renders.
+// Only meaningful while the issue carries SupervisorLabel; the caller gates on
+// that so the loop-list read path never pays for the comment lookup (#1317).
+func (d *Data) supervisorReason(loopName string, number int) string {
+	comments, ok := d.IssueComments(loopName, number)
+	if !ok {
+		return ""
+	}
+	for i := len(comments) - 1; i >= 0; i-- {
+		if reason, ok := loop.EscalationReason(comments[i].Body); ok {
+			return reason
+		}
+	}
+	return ""
 }
 
 // PlanDiffView is the before/after snapshot of an issue's plan-block. Current
