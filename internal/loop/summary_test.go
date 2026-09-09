@@ -33,6 +33,8 @@ func (stubDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, 
 	panic("stubDispatcher.Classify not implemented")
 }
 
+func (stubDispatcher) WatchdogGrace() time.Duration { return 0 }
+
 func (stubDispatcher) Adopt(context.Context) (map[int]lock.Info, error) {
 	panic("stubDispatcher.Adopt not implemented")
 }

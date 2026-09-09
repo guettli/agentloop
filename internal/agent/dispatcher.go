@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"time"
 
 	"github.com/guettli/agentloop/internal/lock"
 )
@@ -65,6 +66,28 @@ type Dispatcher interface {
 	// diagnostics-collection failure must never flip the run's outcome
 	// (issue #671).
 	Diagnostics(ctx context.Context, info lock.Info) (WorkerDiagnostics, error)
+	// WatchdogGrace reports how much wall-clock beyond a prompt's Timeout the
+	// leader must wait before treating a still-live run as hung.
+	//
+	// The leader's watchdog measures elapsed time from the run directory's
+	// timestamp, which is created before the run is dispatched, while the
+	// agent's own budget only starts ticking once the agent process runs — and
+	// the worker deliberately winds down config.DefaultWindDown before that
+	// budget to snapshot its environment for a resume (issue #1200). The gap
+	// between the two origins is whatever the dispatcher spends getting the
+	// agent started: for the Kubernetes JobDispatcher that is Job creation, Pod
+	// scheduling, image pull and, in devcontainer mode, the in-Pod image build.
+	//
+	// Without this allowance the watchdog fires while the worker is still
+	// inside its own budget and escalates a healthy run to NeedSupervisor
+	// moments before it would have wound down and been resumed (issue #1327).
+	// Implementations must return the same allowance they build into their own
+	// hard deadline, so the intended ordering holds:
+	//
+	//	worker wind-down  <  leader watchdog  <  dispatcher hard deadline
+	//
+	// Zero is valid for a dispatcher whose agent starts immediately.
+	WatchdogGrace() time.Duration
 }
 
 // WorkerDiagnostics is the post-mortem bundle Dispatcher.Diagnostics returns

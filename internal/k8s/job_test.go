@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 )
 
@@ -799,9 +800,18 @@ func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
 	if lastJob.Spec.ActiveDeadlineSeconds == nil {
 		t.Fatal("ActiveDeadlineSeconds was not set")
 	}
-	// budget(1800) + 60 margin + grace(120), all additive.
-	if got, want := *lastJob.Spec.ActiveDeadlineSeconds, int64(1800)+60+workerTerminationGraceSecs; got != want {
-		t.Errorf("ActiveDeadlineSeconds = %d, want %d (budget+60+grace)", got, want)
+	// budget(1800) + the leader's watchdog allowance (startup margin + the
+	// wind-down grace, since this is a grpc worker) + the hard-kill lead, all
+	// additive — so the wind-down, the watchdog and the Kubernetes kill land in
+	// that order (issue #1327). Derived from WatchdogGrace rather than spelled
+	// out, so the deadline cannot drift away from the watchdog's threshold.
+	wantGrace := d.grace() + time.Duration(imagePullMarginSecs+workerTerminationGraceSecs)*time.Second
+	if got := d.WatchdogGrace(); got != wantGrace {
+		t.Errorf("WatchdogGrace = %s, want %s", got, wantGrace)
+	}
+	want := int64(1800) + int64(wantGrace/time.Second) + watchdogHardKillLeadSecs
+	if got := *lastJob.Spec.ActiveDeadlineSeconds; got != want {
+		t.Errorf("ActiveDeadlineSeconds = %d, want %d (budget+watchdogGrace+lead)", got, want)
 	}
 }
 
@@ -2407,5 +2417,129 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 	}
 	if got["RUNSTORE_TOKEN"] != "s3cr3t" {
 		t.Errorf("RUNSTORE_TOKEN = %q", got["RUNSTORE_TOKEN"])
+	}
+}
+
+// TestWatchdogGraceOrdersTimeouts pins the invariant issue #1327 was about, by
+// dispatching a real Job per worker shape and reading its deadline back: the
+// worker's own wind-down must come first, the leader's watchdog second and
+// Kubernetes' hard kill last. Before the fix the leader's threshold was the bare
+// budget, so on a devcontainer repo — where the image is built inside the Pod,
+// minutes before the agent's budget even starts ticking — the watchdog beat the
+// worker's graceful wind-down every time and escalated healthy runs to
+// NeedSupervisor.
+func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
+	const budgetSecs = 1800
+	const budget = budgetSecs * time.Second
+	for _, tc := range []struct {
+		name         string
+		grpc         bool
+		devcontainer bool
+		wantGrace    time.Duration
+	}{
+		{"pv worker", false, false, 3 * time.Minute},
+		{"pv-free worker", true, false, 3*time.Minute + 120*time.Second},
+		{"devcontainer pv worker", false, true, 3*time.Minute + 600*time.Second},
+		{
+			// The sharedinbox shape: the in-Pod envbuilder build runs before
+			// the agent, so the leader must not charge it to the agent.
+			"devcontainer pv-free worker", true, true,
+			3*time.Minute + 120*time.Second + 600*time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lastJob Job
+			mux := http.NewServeMux()
+			mux.HandleFunc("/apis/batch/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					http.Error(w, "wrong method", http.StatusMethodNotAllowed)
+					return
+				}
+				var j Job
+				if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				lastJob = j
+				_ = json.NewEncoder(w).Encode(j)
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+
+			d := &JobDispatcher{
+				Client:          newTestClient(t, ts.URL),
+				Namespace:       "agentloop",
+				LoopName:        "acme",
+				AgentloopBinary: "/usr/local/bin/agentloop",
+				Template: PodSpec{
+					"restartPolicy": "Never",
+					"containers":    []any{map[string]any{"name": "worker", "image": "img:1"}},
+				},
+				PollInterval: time.Second,
+				liveCache:    newLiveCache(),
+				Devcontainer: tc.devcontainer,
+			}
+			if tc.grpc {
+				d.GRPC = &GRPCWorkerConfig{
+					RepoURL:          "https://forge/acme.git",
+					HeadBranch:       "main",
+					CredentialHelper: "!/bin/true",
+					Endpoint:         "runstore:9090",
+					Token:            "tok",
+				}
+			}
+			// The grace is spelled out above rather than recomputed from the
+			// same constants WatchdogGrace uses, so a change to any of them has
+			// to be made here too and cannot silently pass.
+			grace := d.WatchdogGrace()
+			if grace != tc.wantGrace {
+				t.Errorf("WatchdogGrace = %s, want %s", grace, tc.wantGrace)
+			}
+			// The placement term must cover the same wait Live() calls healthy,
+			// or the watchdog would escalate a Pod the dispatcher considers to
+			// be starting up normally.
+			if grace < d.grace() {
+				t.Errorf("WatchdogGrace (%s) is under the unschedulable grace (%s)", grace, d.grace())
+			}
+
+			runDir := t.TempDir()
+			if _, err := d.Start(context.Background(), agent.Issue{Number: 42}, agent.StartSpec{
+				Config:     &agent.Config{Agent: "claude", Timeout: budgetSecs},
+				Session:    "agentloop-acme-issue-42-code",
+				CloneDir:   "/data/agentloop/acme/issues/42",
+				PromptPath: filepath.Join(runDir, "prompt.md"),
+				OutputPath: filepath.Join(runDir, "output.json"),
+				StderrPath: filepath.Join(runDir, "stderr"),
+			}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if lastJob.Spec.ActiveDeadlineSeconds == nil {
+				t.Fatal("ActiveDeadlineSeconds was not set")
+			}
+
+			// The three deadlines, as the deployment actually sees them: the
+			// worker's wind-down from its own budget, the leader's watchdog
+			// threshold, and the hard kill read back off the dispatched Job.
+			watchdog := budget + grace
+			hardKill := time.Duration(*lastJob.Spec.ActiveDeadlineSeconds) * time.Second
+			if watchdog >= hardKill {
+				t.Errorf("watchdog (%s) must fire before the Job deadline (%s)", watchdog, hardKill)
+			}
+			// A PV worker has no wind-down timer at all (runissue.go returns
+			// early on the fs backend), so only assert it where it exists.
+			if tc.grpc {
+				windDown := budget - config.DefaultWindDown
+				if windDown >= watchdog {
+					t.Errorf("wind-down (%s) must precede the watchdog (%s)", windDown, watchdog)
+				}
+				// And it must still precede it for a worker that started as
+				// late as the allowance permits — the #1327 failure mode.
+				latestStart := grace - time.Duration(workerTerminationGraceSecs)*time.Second
+				if latestStart+windDown >= watchdog {
+					t.Errorf("a worker starting %s late winds down at %s, past the watchdog threshold (%s)",
+						latestStart, latestStart+windDown, watchdog)
+				}
+			}
+		})
 	}
 }
