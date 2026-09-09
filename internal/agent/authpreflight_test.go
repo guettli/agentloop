@@ -273,7 +273,7 @@ func TestWriteClaudeAuthPreflightFailureStagesAuthResult(t *testing.T) {
 	if !IsAuthError(res) {
 		t.Errorf("staged result must classify as an auth error, got errorKind=%q msg=%q", res.ErrorKind, res.ErrorMessage)
 	}
-	if !strings.Contains(res.ErrorMessage, "issue #746") {
+	if !strings.Contains(res.ErrorMessage, "no readable claudeAiOauth token") {
 		t.Errorf("staged message should carry the cause, got: %q", res.ErrorMessage)
 	}
 }
