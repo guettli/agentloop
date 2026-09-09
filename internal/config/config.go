@@ -202,6 +202,17 @@ type Config struct {
 	// issue is GitHub-only (the transferIssue mutation); on other forges the
 	// lane comments that a manual move is needed.
 	RepoRoutingEnabled bool
+
+	// SREAlertsEnabled opts this loop into the SRE alert receiver (issue
+	// #1166): POST /alerts/<loop> then accepts Prometheus Alertmanager webhook
+	// deliveries, the traditional summarizer turns each firing alert into an
+	// issue labelled loop/sre (deduplicated on alertname+severity), and the sre
+	// agent root-causes it and either opens a PR or posts a conclusion. Off by
+	// default; the endpoint returns 503 until an operator enables it here. The
+	// delivery is authenticated with the same WebhookSecret the forge webhook
+	// uses (falling back to the daemon-wide default), so no separate secret is
+	// needed.
+	SREAlertsEnabled bool
 }
 
 // ChatConfig configures the AgentLoop UI's private per-issue chat thread.
