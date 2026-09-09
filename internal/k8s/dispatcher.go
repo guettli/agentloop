@@ -59,17 +59,23 @@ const UnschedulableGrace = 2 * time.Minute
 // so build time is not charged against the agent's own timeout budget.
 const devcontainerBuildMarginSecs = 600
 
-// podStartupMarginSecs covers the wall-clock a worker Pod spends between the
-// leader recording the run start and the agent process actually running: Job
-// creation, scheduling and image pull. It is charged neither to the agent's own
-// budget (which starts inside the Pod) nor against it (see WatchdogGrace).
-const podStartupMarginSecs int64 = 60
+// imagePullMarginSecs covers pulling the worker image once the Pod has been
+// placed on a node. It sits on top of the unschedulable grace (see
+// WatchdogGrace), which covers only the placement itself.
+const imagePullMarginSecs int64 = 60
 
-// watchdogHardKillLeadSecs is how far the Job's activeDeadlineSeconds is pushed
-// out beyond the leader's watchdog threshold. Kubernetes' DeadlineExceeded kill
-// is anonymous and drops the run's diagnosis on the floor, so agentloop's own
-// watchdog — which names the prompt, quotes the last assistant messages and
-// links the run page — must always get there first. See WatchdogGrace.
+// watchdogHardKillLeadSecs pushes the Job's activeDeadlineSeconds just past the
+// leader's watchdog threshold, so that when a tick does land in between,
+// agentloop's own diagnosis — which names the prompt, quotes the last assistant
+// messages and links the run page — is preferred over Kubernetes' anonymous
+// DeadlineExceeded kill.
+//
+// It is a precedence rule, not a guarantee: ticks are event-driven with a long
+// safety-net interval, so nothing schedules a wake inside this window. A wedged
+// worker is normally stopped by the Job deadline instead, which routes through
+// Classify -> handleTimeout and therefore through the timeout-resume budget
+// rather than straight to NeedSupervisor. Both outcomes are acceptable; only
+// the ordering between them is expressed here.
 const watchdogHardKillLeadSecs int64 = 60
 
 // workerTerminationGraceSecs is the terminationGracePeriodSeconds set on PV-free
@@ -314,10 +320,10 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	}
 	// The Job's hard deadline is the agent's own budget plus the very same
 	// startup and wind-down allowance the leader's watchdog grants
-	// (WatchdogGrace), plus a lead so the watchdog always fires first and
-	// Kubernetes' anonymous DeadlineExceeded kill stays the outer edge case
-	// rather than the routine outcome (issues #1200, #1327). Deriving both from
-	// WatchdogGrace is what keeps the two from drifting apart.
+	// (WatchdogGrace), plus watchdogHardKillLeadSecs so the two are ordered
+	// rather than racing (issues #1200, #1327). Deriving both from WatchdogGrace
+	// is what keeps them from drifting apart, which is exactly how #1327
+	// happened: the deadline grew a devcontainer margin the watchdog never got.
 	timeoutSecs := agentBudgetSecs(spec) + int64(d.WatchdogGrace()/time.Second) + watchdogHardKillLeadSecs
 	ttl := int32(3600)
 	backoff := int32(0)
@@ -511,13 +517,18 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 // override (StartSpec.TimeoutSecs) when set, so the Job's deadline matches what
 // the prompt asked for, else the loop-wide acpx-config default, else 30 minutes.
 // This is the budget the worker's in-Pod wind-down timer counts down, and the
-// figure the leader's watchdog adds WatchdogGrace to.
+// figure the leader's watchdog adds WatchdogGrace to. The nil-Config guard
+// mirrors runissue.go's workerRunBudget, which computes the same thing on the
+// worker side: the repo-chat lane can pass a nil Config and sets no
+// TimeoutSecs, so both ends must fall through to the default rather than panic.
 func agentBudgetSecs(spec agent.StartSpec) int64 {
 	if secs := int64(spec.TimeoutSecs); secs > 0 {
 		return secs
 	}
-	if secs := int64(spec.Config.Timeout); secs > 0 {
-		return secs
+	if spec.Config != nil {
+		if secs := int64(spec.Config.Timeout); secs > 0 {
+			return secs
+		}
 	}
 	return int64(config.DefaultTimeout / time.Second)
 }
@@ -540,7 +551,13 @@ func agentBudgetSecs(spec agent.StartSpec) int64 {
 // worker's wind-down, the leader's watchdog and the Kubernetes hard kill stay
 // ordered by construction.
 func (d *JobDispatcher) WatchdogGrace() time.Duration {
-	secs := podStartupMarginSecs
+	// Placement + image pull. The placement term is the dispatcher's own
+	// unschedulable grace: Live() calls a Pod that has been waiting that long
+	// healthy rather than backpressured, so the watchdog must not meanwhile be
+	// charging the same wait to the agent. Deriving it (rather than restating a
+	// constant) keeps the two definitions of "still starting up" identical,
+	// including when an operator raises UnschedulableGrace.
+	secs := int64(d.grace()/time.Second) + imagePullMarginSecs
 	if d.GRPC != nil {
 		secs += workerTerminationGraceSecs
 	}

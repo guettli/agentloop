@@ -2606,8 +2606,10 @@ func TestWatchdogFiresPastDispatcherGrace(t *testing.T) {
 	r := newRunner(t, f, "")
 	r.Dispatcher = graceDispatcher{grace: 11 * time.Minute}
 	r.Repo.Prompts[0].Timeout = 10 * time.Minute
-	// 25 min elapsed: past budget+grace (21 min).
-	if _, err := r.store(1).CreateRun(now().Add(-25 * time.Minute)); err != nil {
+	// 21m30s elapsed: just past budget+grace (21 min), so this test brackets
+	// TestWatchdogWaitsOutDispatcherGrace from the other side and fails if the
+	// grace is ever applied twice or made larger than the dispatcher reports.
+	if _, err := r.store(1).CreateRun(now().Add(-21*time.Minute - 30*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	writeLiveLockAged(t, r.lockPath(1))
@@ -2629,7 +2631,7 @@ func TestWatchdogFiresPastDispatcherGrace(t *testing.T) {
 	}
 	// The note reports the grace, so an operator reading it can tell the run
 	// blew through the allowance rather than merely reaching its budget.
-	for _, want := range []string{"10m0s runtime budget", "11m0s of dispatcher startup and wind-down grace"} {
+	for _, want := range []string{"10m0s runtime budget", "11m0s of dispatcher startup grace"} {
 		if !strings.Contains(f.comments[1][0], want) {
 			t.Errorf("escalation comment missing %q: %s", want, f.comments[1][0])
 		}

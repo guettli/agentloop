@@ -56,9 +56,11 @@ const (
 // DefaultConcurrency is the per-prompt concurrency when not set.
 const DefaultConcurrency = 1
 
-// DefaultTimeout is the per-prompt max-runtime budget when not set. An agent
-// run alive longer than this is treated as hung and moved to NeedSupervisor by
-// the watchdog (see internal/loop).
+// DefaultTimeout is the per-prompt max-runtime budget when not set. It is the
+// budget the worker counts down from its own start, winding down DefaultWindDown
+// before it. A run still alive this long PLUS the dispatcher's startup grace
+// (agent.Dispatcher.WatchdogGrace) is treated as hung and moved to
+// NeedSupervisor by the watchdog (see internal/loop, issue #1327).
 const DefaultTimeout = 30 * time.Minute
 
 // DefaultWindDown is how long before the run deadline the worker begins a
@@ -228,9 +230,11 @@ type Prompt struct {
 	// once. Defaults to DefaultConcurrency.
 	Concurrency int
 
-	// Timeout bounds how long a single agent run may stay alive. An agent
-	// older than this is killed and the issue moved to NeedSupervisor (see
-	// internal/loop watchdog). Defaults to DefaultTimeout.
+	// Timeout bounds how long a single agent run may stay alive, measured from
+	// the agent's own start inside the worker. The watchdog additionally allows
+	// the dispatcher's startup grace before calling a run hung and moving the
+	// issue to NeedSupervisor (see internal/loop watchdog and
+	// agent.Dispatcher.WatchdogGrace). Defaults to DefaultTimeout.
 	Timeout time.Duration
 
 	// MaxRestarts caps how many times a crashed acpx process may be
@@ -295,10 +299,11 @@ type Prompt struct {
 	// worker Pod that is wedged before the agent started (missing pull secret,
 	// bad image, failed init container) instead of leaving it to run out the
 	// runtime budget. Defaults to DefaultPendingInfraTimeout. Zero disables the
-	// fast path — the loop then waits for Timeout as before (issue #746
-	// follow-up). Only meaningful when strictly less than Timeout: at or above
-	// it the fast-fail window (PendingInfraTimeout, Timeout] is empty and the
-	// feature silently never fires.
+	// fast path — the loop then waits for the full hung threshold as before
+	// (issue #746 follow-up). The fast-fail window is
+	// (PendingInfraTimeout, Timeout + WatchdogGrace], so it is meaningful for
+	// any value below that upper bound; set at or above it, the window is empty
+	// and the feature silently never fires.
 	PendingInfraTimeout time.Duration
 
 	// MaxIssueUpdates caps how many times the loop runner may resume the

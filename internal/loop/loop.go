@@ -1837,8 +1837,8 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	r.stats.hung++
 	note := fmt.Sprintf(
 		"agentloop: agent was still running %s after its run started — past its %s runtime budget "+
-			"plus %s of dispatcher startup and wind-down grace — so it was treated as hung and stopped. "+
-			"It did not wind down on its own, so there is no environment snapshot to resume from.",
+			"plus %s of dispatcher startup grace — so it was treated as hung and stopped rather than "+
+			"exiting on its own.",
 		elapsed.Truncate(time.Second), p.Timeout, r.watchdogGrace())
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
