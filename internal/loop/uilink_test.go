@@ -222,6 +222,34 @@ func TestFailNoDoubleLinkWhenNotePreDecorated(t *testing.T) {
 	}
 }
 
+// TestEscalationReason asserts the Web UI reason extractor (issue #1317)
+// recognises an agentloop escalation comment and strips the restart footer and
+// the appended AgentLoop UI link, leaving just the human-facing reason — and
+// rejects a comment that carries no footer (so is not an escalation comment).
+func TestEscalationReason(t *testing.T) {
+	reason := "agentloop: the agent crashed twice in a row.\n\nLast error: boom."
+	comment := withRestartFooter(reason + "\n\n" + renderUILinkSection("r", 1))
+
+	got, ok := EscalationReason(comment)
+	if !ok {
+		t.Fatalf("EscalationReason should recognise an escalation comment:\n%s", comment)
+	}
+	if got != reason {
+		t.Errorf("reason mismatch:\n got: %q\nwant: %q", got, reason)
+	}
+	if strings.Contains(got, restartFooter) {
+		t.Errorf("restart footer must be stripped, got:\n%s", got)
+	}
+	if strings.Contains(got, uiLinkBaseURL) {
+		t.Errorf("AgentLoop UI link must be stripped, got:\n%s", got)
+	}
+
+	// A plain human comment carries no footer, so it is not an escalation.
+	if _, ok := EscalationReason("just a normal comment"); ok {
+		t.Errorf("non-escalation comment must not be recognised")
+	}
+}
+
 // TestSyncCodePRIssueLinkForcesUILinkToTop guards the issue #538 contract on
 // PRs: the reconciler must move the agentloop:ui-link block to the very top
 // even when the PR body already carries the block below the issue-link block.

@@ -340,6 +340,9 @@ func newDaemonCmd() *cobra.Command {
 			// show state-appropriate action buttons and render the plan body.
 			uiData := webui.NewData(repoStore, resolvedData)
 			uiData.IssueMirror = mirrors.issueLabelsBody
+			// Mirrored comment thread, read on the issue-detail page to surface
+			// why an escalated issue was moved to NeedSupervisor (issue #1317).
+			uiData.IssueComments = mirrors.issueComments
 			// Webhook wiring status — surfaced by the SPA as a "no webhook
 			// wired" warning when auto-install failed or the daemon has no
 			// webhook base-URL / secret configured (issue #713). An arriving

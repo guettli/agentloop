@@ -88,3 +88,28 @@ func (r *Runner) withEscalationUILink(note string, number int) string {
 	trimmed := strings.TrimRight(note, "\n")
 	return trimmed + "\n\n" + r.escalationUILink(number)
 }
+
+// EscalationReason reports whether body is an agentloop NeedSupervisor
+// escalation comment — one carrying the stable restart footer that
+// failWithLabels appends to every escalation (see withRestartFooter) — and if
+// so returns the human-facing failure reason with the appended footer and the
+// AgentLoop UI links (the "View detailed output" link and the old/new run
+// bullets) stripped. The Web UI uses it to surface *why* an issue was escalated
+// at the top of the issue page without re-deriving the marker wording
+// (issue #1317). ok is false for any comment that is not an escalation comment.
+func EscalationReason(body string) (reason string, ok bool) {
+	if !strings.Contains(body, restartFooter) {
+		return "", false
+	}
+	var kept []string
+	for _, line := range strings.Split(body, "\n") {
+		// Drop the restart footer and every appended AgentLoop UI link: the
+		// "View detailed output" link and the old/new run bullets all point
+		// into uiLinkBaseURL, so a single base-URL match strips them all.
+		if strings.Contains(line, restartFooter) || strings.Contains(line, uiLinkBaseURL) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n")), true
+}

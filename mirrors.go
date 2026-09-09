@@ -534,6 +534,31 @@ func (r *mirrorRegistry) issueLabelsBody(loop string, number int) (labels []stri
 	return row.Labels, row.Body, row.Title, row.State, true
 }
 
+// issueComments returns the mirrored comment thread (oldest first) for an
+// issue, for the Web UI's escalation-reason read path
+// (webui.Data.IssueComments, issue #1317). ok is false when the loop has no
+// open mirror yet or the issue is not mirrored. It never issues a forge GET —
+// the mirror is the read source of truth (see internal/forgemirror).
+func (r *mirrorRegistry) issueComments(loop string, number int) ([]webui.CommentView, bool) {
+	m := r.mirrorFor(loop)
+	if m == nil {
+		return nil, false
+	}
+	rows, err := m.ListIssueComments(number)
+	if err != nil {
+		return nil, false
+	}
+	out := make([]webui.CommentView, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, webui.CommentView{
+			Author:    row.Author,
+			Body:      row.Body,
+			CreatedAt: row.CreatedAt,
+		})
+	}
+	return out, true
+}
+
 // applyIssueLabels write-throughs a just-issued label change into the loop's
 // forgemirror, mirroring what tracker.CachedClient.SetLabels does for the
 // loop's own writes. It is wired as webui.Config.MirrorApplyLabels so a Web UI
