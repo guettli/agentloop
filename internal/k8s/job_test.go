@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 )
 
@@ -799,9 +800,18 @@ func TestJobDispatcherGRPCSetsGraceAndAdditiveDeadline(t *testing.T) {
 	if lastJob.Spec.ActiveDeadlineSeconds == nil {
 		t.Fatal("ActiveDeadlineSeconds was not set")
 	}
-	// budget(1800) + 60 margin + grace(120), all additive.
-	if got, want := *lastJob.Spec.ActiveDeadlineSeconds, int64(1800)+60+workerTerminationGraceSecs; got != want {
-		t.Errorf("ActiveDeadlineSeconds = %d, want %d (budget+60+grace)", got, want)
+	// budget(1800) + the leader's watchdog allowance (startup margin + the
+	// wind-down grace, since this is a grpc worker) + the hard-kill lead, all
+	// additive — so the wind-down, the watchdog and the Kubernetes kill land in
+	// that order (issue #1327). Derived from WatchdogGrace rather than spelled
+	// out, so the deadline cannot drift away from the watchdog's threshold.
+	wantGrace := time.Duration(podStartupMarginSecs+workerTerminationGraceSecs) * time.Second
+	if got := d.WatchdogGrace(); got != wantGrace {
+		t.Errorf("WatchdogGrace = %s, want %s", got, wantGrace)
+	}
+	want := int64(1800) + int64(wantGrace/time.Second) + watchdogHardKillLeadSecs
+	if got := *lastJob.Spec.ActiveDeadlineSeconds; got != want {
+		t.Errorf("ActiveDeadlineSeconds = %d, want %d (budget+watchdogGrace+lead)", got, want)
 	}
 }
 
@@ -2407,5 +2417,60 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 	}
 	if got["RUNSTORE_TOKEN"] != "s3cr3t" {
 		t.Errorf("RUNSTORE_TOKEN = %q", got["RUNSTORE_TOKEN"])
+	}
+}
+
+// TestWatchdogGraceOrdersTimeouts pins the invariant issue #1327 was about:
+// for every worker shape, the worker's own wind-down must come first, the
+// leader's watchdog second and Kubernetes' hard kill last. Before the fix the
+// leader's threshold was the bare budget, so on a devcontainer repo — where the
+// image is built inside the Pod, minutes before the agent's budget even starts
+// ticking — the watchdog beat the worker's graceful wind-down every time and
+// escalated healthy runs to NeedSupervisor.
+func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
+	const budget = 1800 * time.Second
+	for _, tc := range []struct {
+		name      string
+		d         *JobDispatcher
+		wantGrace time.Duration
+	}{
+		{"pv worker", &JobDispatcher{}, time.Duration(podStartupMarginSecs) * time.Second},
+		{
+			"pv-free worker",
+			&JobDispatcher{GRPC: &GRPCWorkerConfig{}},
+			time.Duration(podStartupMarginSecs+workerTerminationGraceSecs) * time.Second,
+		},
+		{
+			// The sharedinbox shape: the in-Pod envbuilder build runs before
+			// the agent, so the leader must not charge it to the agent.
+			"devcontainer pv-free worker",
+			&JobDispatcher{Devcontainer: true, GRPC: &GRPCWorkerConfig{}},
+			time.Duration(podStartupMarginSecs+workerTerminationGraceSecs+devcontainerBuildMarginSecs) * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grace := tc.d.WatchdogGrace()
+			if grace != tc.wantGrace {
+				t.Errorf("WatchdogGrace = %s, want %s", grace, tc.wantGrace)
+			}
+			// The worker cancels acpx DefaultWindDown before its own budget and
+			// then snapshots; the leader must still be waiting at that point.
+			windDown := budget - config.DefaultWindDown
+			watchdog := budget + grace
+			hardKill := budget + grace + time.Duration(watchdogHardKillLeadSecs)*time.Second
+			if windDown >= watchdog || watchdog >= hardKill {
+				t.Errorf("ordering violated: windDown=%s watchdog=%s hardKill=%s", windDown, watchdog, hardKill)
+			}
+			// The allowance must actually cover an in-Pod build: a devcontainer
+			// worker that starts devcontainerBuildMarginSecs late still gets its
+			// full budget plus its wind-down before the leader intervenes.
+			if tc.d.Devcontainer {
+				latestStart := time.Duration(devcontainerBuildMarginSecs) * time.Second
+				if latestStart+windDown >= watchdog {
+					t.Errorf("a build-delayed worker's wind-down (%s) is not protected by the watchdog threshold (%s)",
+						latestStart+windDown, watchdog)
+				}
+			}
+		})
 	}
 }

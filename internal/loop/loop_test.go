@@ -2553,6 +2553,137 @@ func TestWatchdogFlagsHungAgent(t *testing.T) {
 	}
 }
 
+// TestWatchdogWaitsOutDispatcherGrace is the regression test for issue #1327:
+// a run that is past the prompt's Timeout but still inside the dispatcher's
+// startup + wind-down allowance must NOT be touched.
+//
+// The watchdog's clock starts when the run directory is created, while the
+// agent's own budget only starts once the agent process runs — and the worker
+// winds down config.DefaultWindDown BEFORE that budget to snapshot its
+// environment for a resume (issue #1200). Firing at the bare Timeout therefore
+// escalated healthy runs to NeedSupervisor seconds before their own graceful
+// wind-down would have handed them to handleTimeout, which is why MaxTimeouts
+// never once fired in production.
+func TestWatchdogWaitsOutDispatcherGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = graceDispatcher{grace: 11 * time.Minute}
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	// 15 min elapsed: past the 10 min budget, but well inside budget+grace
+	// (21 min) — the worker is still legitimately running.
+	if _, err := r.store(1).CreateRun(now().Add(-15 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	writeLiveLockAged(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("run inside the dispatcher grace must not be escalated: %v", got)
+	}
+	if _, ok, _ := lock.Read(r.lockPath(1)); !ok {
+		t.Error("run inside the dispatcher grace should keep its lock")
+	}
+	if len(f.comments[1]) != 0 {
+		t.Errorf("run inside the dispatcher grace should get no comment, got %v", f.comments[1])
+	}
+	if r.stats.hung != 0 {
+		t.Errorf("hung = %d, want 0", r.stats.hung)
+	}
+}
+
+// TestWatchdogFiresPastDispatcherGrace: once even the dispatcher's allowance is
+// exhausted the worker is genuinely wedged — it never wound down on its own —
+// so the watchdog still escalates, and says so (issue #1327).
+func TestWatchdogFiresPastDispatcherGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Dispatcher = graceDispatcher{grace: 11 * time.Minute}
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	// 25 min elapsed: past budget+grace (21 min).
+	if _, err := r.store(1).CreateRun(now().Add(-25 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	writeLiveLockAged(t, r.lockPath(1))
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := labelsOf(f, 1); !contains(got, SupervisorLabel) {
+		t.Fatalf("hung agent labels = %v, want %s", got, SupervisorLabel)
+	}
+	if r.stats.hung != 1 {
+		t.Errorf("hung = %d, want 1", r.stats.hung)
+	}
+	if len(f.comments[1]) != 1 {
+		t.Fatalf("expected one escalation comment, got %v", f.comments[1])
+	}
+	// The note reports the grace, so an operator reading it can tell the run
+	// blew through the allowance rather than merely reaching its budget.
+	for _, want := range []string{"10m0s runtime budget", "11m0s of dispatcher startup and wind-down grace"} {
+		if !strings.Contains(f.comments[1][0], want) {
+			t.Errorf("escalation comment missing %q: %s", want, f.comments[1][0])
+		}
+	}
+}
+
+// TestWatchdogFastFailsWedgedPodInsideGrace: the infra fast-fail window is
+// bounded by the same budget+grace threshold as the hang check, so a Pod wedged
+// before the agent started is still caught while the grace is running rather
+// than falling into a gap where neither check applies (issue #1327).
+func TestWatchdogFastFailsWedgedPodInsideGrace(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.Repo.Prompts[0].Timeout = 10 * time.Minute
+	r.Repo.Prompts[0].PendingInfraTimeout = 3 * time.Minute
+	r.Dispatcher = &infraTestDispatcher{
+		live:  true, // still pending, so finish() skips it and the watchdog owns it
+		infra: true,
+		sf:    agent.StartFailure{Reason: "CreateContainerConfigError"},
+		grace: 11 * time.Minute,
+	}
+	// 15 min: past Timeout, inside Timeout+grace — the old upper bound of
+	// p.Timeout would have skipped the infra check here.
+	if _, err := r.store(1).CreateRun(now().Add(-15 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A live lock carrying the worker's Job name (info.Match), as the k8s
+	// dispatcher writes it, so the infra path can clean the stuck Job up.
+	if err := lock.Write(r.lockPath(1), lock.Info{Match: "worker-job-1"}); err != nil {
+		t.Fatal(err)
+	}
+	ageLockfile(t, r.lockPath(1)) // past listLiveLocks' 30s freshness grace
+	if err := r.store(1).Set(promptKey, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.stats.hung != 0 {
+		t.Errorf("a wedged Pod is an infra failure, not a runtime-budget hang: hung = %d", r.stats.hung)
+	}
+	if r.stats.infraRetried != 1 {
+		t.Errorf("infraRetried = %d, want 1 (the infra path must own this run)", r.stats.infraRetried)
+	}
+	if got := labelsOf(f, 1); contains(got, SupervisorLabel) {
+		t.Fatalf("infra fast-fail with budget left must not escalate, labels = %v", got)
+	}
+	if got := latestRunStatus(t, r, 1); !strings.Contains(got, "CreateContainerConfigError") {
+		t.Errorf("run-status note missing the infra reason: %q", got)
+	}
+}
+
 // TestWatchdogFastFailsWedgedPod: a still-live worker whose Pod is wedged
 // before the agent started (CreateContainerConfigError — a missing pull secret)
 // is failed as soon as it passes PendingInfraTimeout, WITHOUT waiting out the
@@ -6095,7 +6226,8 @@ type infraTestDispatcher struct {
 	infra   bool
 	live    bool // Live() result: false = worker exited (finish path); true = still pending (watchdog path)
 	diag    agent.WorkerDiagnostics
-	cleaned []lock.Info // captured Cleanup calls (for issue #430 assertions)
+	cleaned []lock.Info   // captured Cleanup calls (for issue #430 assertions)
+	grace   time.Duration // WatchdogGrace() result (issue #1327)
 }
 
 func (*infraTestDispatcher) Start(context.Context, agent.Issue, agent.StartSpec) (lock.Info, error) {
@@ -6107,6 +6239,8 @@ func (d *infraTestDispatcher) Live(lock.Info) bool { return d.live }
 func (d *infraTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
 	return d.sf, d.infra, nil
 }
+
+func (d *infraTestDispatcher) WatchdogGrace() time.Duration { return d.grace }
 
 func (*infraTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
 
@@ -6597,6 +6731,8 @@ func (*timeoutTestDispatcher) Live(info lock.Info) bool { return info.Match == "
 func (d *timeoutTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
 	return d.sf, d.ok, nil
 }
+
+func (*timeoutTestDispatcher) WatchdogGrace() time.Duration { return 0 }
 
 func (*timeoutTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { return nil, nil }
 
