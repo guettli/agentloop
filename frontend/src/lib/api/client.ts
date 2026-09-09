@@ -183,7 +183,52 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return data as T;
 }
 
+// AttachmentUpload mirrors the hand-written attachment upload response (not
+// part of the codegen surface — see internal/webui/attachments.go). url is
+// absolute so it renders in the forge and can be fetched by the worker pod.
+export type AttachmentUpload = {
+  url: string;
+  filename: string;
+  contentType: string;
+  size: number;
+};
+
+// maxAttachmentBytes mirrors the server-side 5 MB cap so the picker can reject
+// an oversized file before uploading it (internal/webui/attachments.go).
+export const maxAttachmentBytes = 5 * 1024 * 1024;
+
+// uploadAttachment posts a single file as multipart/form-data to the loop's
+// attachment endpoint and returns its public URL. Deliberately a sibling of
+// request() rather than a caller: it must NOT set a JSON content-type so the
+// browser can attach the multipart boundary itself.
+export async function uploadAttachment(
+  loop: string,
+  file: File,
+): Promise<AttachmentUpload> {
+  const form = new FormData();
+  form.append("file", file);
+  const resp = await fetch(
+    `/api/v1/loops/${encodeURIComponent(loop)}/attachments`,
+    { method: "POST", credentials: "include", body: form },
+  );
+  const text = await resp.text();
+  let data: unknown = undefined;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!resp.ok) {
+    const err = (data ?? {}) as { error?: string; code?: string };
+    throw new ApiError(resp.status, err.error || resp.statusText, err.code);
+  }
+  return data as AttachmentUpload;
+}
+
 export const api = {
+  uploadAttachment,
   getMe: () => request<MeView>("GET", "/api/v1/me"),
   connectForge: (req: ForgeConnectRequest) =>
     request<ForgeIdentityView>("PUT", "/api/v1/me/forge", req),

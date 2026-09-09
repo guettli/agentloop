@@ -24,6 +24,8 @@
   import { links, navigate } from "../lib/router";
   import { forgeConnected, meState } from "../lib/state.svelte";
   import { renderMarkdown } from "../lib/markdown";
+  import AttachmentButton from "../lib/AttachmentButton.svelte";
+  import { appendSnippet } from "../lib/attachments";
 
   let { repo, chatId }: { repo: string; chatId?: string } = $props();
 
@@ -275,6 +277,7 @@
           rows="3"
         ></textarea>
         <div class="actions">
+          <AttachmentButton loop={repo} disabled={busy} onInsert={(s) => (text = appendSnippet(text, s))} />
           <button class="primary" onclick={send} disabled={busy || !text.trim()}>
             {busy ? "Sending…" : "Send"}
           </button>
@@ -458,6 +461,8 @@
   .composer .actions {
     display: flex;
     justify-content: flex-end;
+    align-items: center;
+    gap: 0.5rem;
   }
   .chat-list {
     list-style: none;

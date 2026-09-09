@@ -34,6 +34,15 @@ export function inline(s: string, repoBase?: string): string {
 
   // Inline code first so its contents are not further transformed.
   s = s.replace(/`([^`]+)`/g, (_m, code) => keep(`<code>${code}</code>`));
+  // Images before links (else `![alt](url)` is half-matched as a link) and
+  // before bold/italic so the alt text is stashed intact. Only http(s) absolute
+  // targets survive — the same strict allowlist as links — so an attachment
+  // (issue #1318) renders inline while `javascript:`/`data:` sources cannot.
+  // The alt and src are already HTML-escaped, so the quoted attributes are safe.
+  s = s.replace(
+    /!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_m, alt, src) => keep(`<img src="${src}" alt="${alt}" loading="lazy" />`),
+  );
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
   // Links: only http(s) targets survive (already escaped, so quotes are safe).

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { api, ApiError } from "../lib/api/client";
   import { links, navigate } from "../lib/router";
+  import AttachmentButton from "../lib/AttachmentButton.svelte";
+  import { appendSnippet } from "../lib/attachments";
 
   // NewIssue is the direct issue-creation form behind the green "New issue"
   // buttons on the per-repo and issue-detail pages (issue #1061). It opens a
@@ -57,6 +59,10 @@
     <textarea bind:value={body} rows="10" placeholder="Describe the change…"></textarea>
   </label>
 
+  <div class="attach-row">
+    <AttachmentButton {loop} disabled={busy} onInsert={(s) => (body = appendSnippet(body, s))} />
+  </div>
+
   {#if error}<p class="error">{error}</p>{/if}
 
   <div class="actions">
@@ -66,3 +72,9 @@
     </button>
   </div>
 </form>
+
+<style>
+  .attach-row {
+    margin: 0.25rem 0 0.5rem;
+  }
+</style>
