@@ -228,6 +228,8 @@ func TestRestoreEnvConflictLeavesCleanTree(t *testing.T) {
 	// Seed main with one commit, then a working clone that tracks origin/main.
 	seed := filepath.Join(root, "seed")
 	git(t, "", "clone", origin, seed)
+	git(t, seed, "config", "user.email", "t@example.com")
+	git(t, seed, "config", "user.name", "tester")
 	if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +258,8 @@ func TestRestoreEnvConflictLeavesCleanTree(t *testing.T) {
 	// Meanwhile a conflicting change lands on main.
 	other := filepath.Join(root, "other")
 	git(t, "", "clone", "--branch", "main", origin, other)
+	git(t, other, "config", "user.email", "t@example.com")
+	git(t, other, "config", "user.name", "tester")
 	if err := os.WriteFile(filepath.Join(other, "base.txt"), []byte("base version\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
