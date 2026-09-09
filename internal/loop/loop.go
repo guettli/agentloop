@@ -27,6 +27,7 @@ import (
 	forges "github.com/git-pkgs/forge"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/alert"
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/gitcred"
@@ -832,6 +833,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 			return err
 		}
 	}
+	// Marker label for alert-driven issues (see internal/alert, issue #1166).
+	// Registered only when there is an sre prompt to consume the issues the SRE
+	// receiver opens, and only when the loop opts into the receiver.
+	if repo.Config != nil && repo.Config.SREAlertsEnabled && sreInputLabelFor(repo) != "" {
+		if err := tr.EnsureLabel(ctx, config.SREAlertLabel, alert.MarkerLabelDescription()); err != nil {
+			return err
+		}
+	}
 	// Parked-awaiting-confirmation marker for the repo-routing lane. Registered
 	// only when the lane is opted in so a loop that never routes does not grow
 	// a stray label (issue #1047).
@@ -953,6 +962,27 @@ func ciInputLabelFor(repo *config.Repo) string {
 	}
 	for _, p := range repo.Prompts {
 		if p.InputLabel == "loop/code" {
+			return p.InputLabel
+		}
+	}
+	return ""
+}
+
+// SREInputLabelFor returns the InputLabel of the sre prompt — the one the alert
+// receiver attaches to newly opened alert issues so the sre agent picks them
+// up. Returns "" when no such prompt is configured (which the daemon's OnAlert
+// callback treats as "the loop cannot consume alert issues"). Prefers a prompt
+// named "sre" and falls back to the conventional "loop/sre" InputLabel.
+func SREInputLabelFor(repo *config.Repo) string { return sreInputLabelFor(repo) }
+
+func sreInputLabelFor(repo *config.Repo) string {
+	for _, p := range repo.Prompts {
+		if p.Name == "sre" {
+			return p.InputLabel
+		}
+	}
+	for _, p := range repo.Prompts {
+		if p.InputLabel == "loop/sre" {
 			return p.InputLabel
 		}
 	}

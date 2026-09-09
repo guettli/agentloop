@@ -45,6 +45,7 @@ The default workflow is embedded in the binary:
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
 | alert-report | `loop/alert-report` | `loop/alert-report-reviewed` | — | — | 1 |
+| sre | `loop/sre` | `loop/sre-reviewed` | — | `loop/sre-ci-pending` | 1 |
 | triage | `loop/triage` | `loop/triage-done` | — | — | 3 |
 | repo-check | `loop/repo-check` | `loop/repo-check-done` | — | — | 1 |
 | retro | `loop/retro` | `loop/retro-done` | — | — | 1 |
@@ -181,6 +182,37 @@ follow-up queries against Parca / ClickHouse / VictoriaMetrics — and posts a
 warranted it files a follow-up `loop/code` issue. The end-to-end pattern and
 the parts that live outside agentloop core are documented in
 [Alert → report → AI conclusion](alert-to-conclusion.md).
+
+## Built-in `sre` prompt
+
+The `sre` prompt is agentloop's OpenSRE-style loop (issue #1166): a firing
+Prometheus alert becomes a pull request or an evidence-linked conclusion,
+without a human paging through dashboards first.
+
+The in-tree receiver `POST /alerts/{loop}` accepts an Alertmanager webhook
+delivery, the **traditional (non-AI) summarizer** in `internal/alert` turns the
+firing group into a factual issue body, and agentloop opens one issue per
+alertname+severity labelled `loop/sre` plus a non-`loop/` `sre-alert` marker
+(the dedup key, so a flapping alert updates one ticket rather than spamming new
+ones — the same shape as the `ci-failure` marker). The `sre` agent then
+root-causes the alert — using whatever live query tools are wired at the agent
+layer — and drives it to one of two outcomes:
+
+- **a pull request** with a concrete fix (a GitOps manifest change, a tuned
+  alerting rule, or — after cloning the referenced application repo — an
+  application fix). The loop gates on CI in `loop/sre-ci-pending` exactly like
+  the `code` prompt before advancing to `loop/sre-reviewed`; or
+- **a conclusion comment** when no code change is warranted, ending with the
+  `<!-- loop-route: no-fix -->` marker so the issue advances straight to
+  `loop/sre-reviewed` (the same shortcut the `code` prompt's `no-change` route
+  gives, so an analysis-only outcome is not held in the CI gate waiting for a PR
+  that never arrives).
+
+The loop runs on the **GitOps repo** (its own `RepoURL`); when a fix belongs in
+the application code the agent clones that repo itself. The receiver is
+per-repo opt-in (`sreAlertsEnabled`) and authenticated with the loop's
+`webhookSecret`. The end-to-end setup — Alertmanager webhook config, the
+summarizer, and the outcomes — is documented in [OpenSRE in agentloop](sre.md).
 
 ## Built-in `retro` prompt
 

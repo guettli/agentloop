@@ -74,6 +74,7 @@ type testConfigYAML struct {
 	Devcontainer         *bool         `yaml:"devcontainer"`
 	Chat                 *testChatYAML `yaml:"chat"`
 	RepoTriggeredJobs    *bool         `yaml:"repoTriggeredJobs"`
+	SREAlertsEnabled     *bool         `yaml:"sreAlertsEnabled"`
 }
 
 type testChatYAML struct {
@@ -117,6 +118,9 @@ func loadRepoForTest(dir string) (*config.Repo, error) {
 	}
 	if y.RepoTriggeredJobs != nil {
 		cfg.RepoTriggeredJobs = *y.RepoTriggeredJobs
+	}
+	if y.SREAlertsEnabled != nil {
+		cfg.SREAlertsEnabled = *y.SREAlertsEnabled
 	}
 	if y.DefaultPrompts != nil {
 		cfg.DefaultPrompts = *y.DefaultPrompts

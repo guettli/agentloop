@@ -140,6 +140,11 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN pending_infra_timeout_sec`); err != nil {
 		t.Fatalf("drop pending_infra_timeout_sec column: %v", err)
 	}
+	// v12's ADD COLUMN is likewise not idempotent; revert it so the
+	// re-migration re-adds it cleanly (issue #1166).
+	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN sre_alerts_enabled`); err != nil {
+		t.Fatalf("drop sre_alerts_enabled column: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -815,6 +820,7 @@ func fullyPopulatedRepo() *config.Repo {
 			RepoJobServiceAccount:    "restricted-runner",
 			RepoJobAllowedRegistries: []string{"reg.example.com/", "ghcr.io/guettli/"},
 			RepoRoutingEnabled:       true,
+			SREAlertsEnabled:         true,
 		},
 		Prompts:        []*config.Prompt{codePrompt, planPrompt},
 		Builtin:        map[string]bool{"code": true},

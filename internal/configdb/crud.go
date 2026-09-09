@@ -82,8 +82,9 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			acpx_config,
 			chat_enabled, chat_question_route, chat_retention_sec,
 			repo_triggered_jobs, repo_job_service_account,
-			repo_routing_enabled, max_issue_cost_usd
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			repo_routing_enabled, max_issue_cost_usd,
+			sre_alerts_enabled
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Name, r.Dir,
 		cfg.RepoURL, cfg.BotUsername, cfg.HeadBranch,
 		durationToSec(cfg.RateLimitWindow), cfg.RateLimitMax, boolToInt(cfg.DefaultPrompts),
@@ -93,6 +94,7 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 		boolToInt(cfg.Chat.Enabled), cfg.Chat.QuestionRoute, durationToSec(cfg.Chat.Retention),
 		boolToInt(cfg.RepoTriggeredJobs), cfg.RepoJobServiceAccount,
 		boolToInt(cfg.RepoRoutingEnabled), cfg.MaxIssueCostUSD,
+		boolToInt(cfg.SREAlertsEnabled),
 	); err != nil {
 		return fmt.Errorf("configdb: insert repo %q: %w", r.Name, err)
 	}
@@ -349,6 +351,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		repoJobServiceAccount                   string
 		repoRoutingEnabled                      int
 		maxIssueCostUSD                         float64
+		sreAlertsEnabled                        int
 	)
 	err := s.read.QueryRowContext(ctx, `
 		SELECT dir, repo_url, bot_username, head_branch,
@@ -358,7 +361,8 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		       acpx_config,
 		       chat_enabled, chat_question_route, chat_retention_sec,
 		       repo_triggered_jobs, repo_job_service_account,
-		       repo_routing_enabled, max_issue_cost_usd
+		       repo_routing_enabled, max_issue_cost_usd,
+		       sre_alerts_enabled
 		  FROM repo
 		 WHERE name = ?`,
 		name,
@@ -371,6 +375,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 		&chatEnabled, &chatQuestionRoute, &chatRetentionSec,
 		&repoTriggeredJobs, &repoJobServiceAccount,
 		&repoRoutingEnabled, &maxIssueCostUSD,
+		&sreAlertsEnabled,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
@@ -402,6 +407,7 @@ func (s *Store) loadRepoRow(ctx context.Context, name string) (*config.Repo, err
 			RepoTriggeredJobs:     repoTriggeredJobs != 0,
 			RepoJobServiceAccount: repoJobServiceAccount,
 			RepoRoutingEnabled:    repoRoutingEnabled != 0,
+			SREAlertsEnabled:      sreAlertsEnabled != 0,
 		},
 		Builtin:        map[string]bool{},
 		AcpxConfigYAML: acpxConfig,

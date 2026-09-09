@@ -183,6 +183,46 @@ func TestDefaultAlertReportPrompt(t *testing.T) {
 	}
 }
 
+// The built-in "sre" prompt (issue #1166) is the OpenSRE-style loop that
+// root-causes a firing alert and either opens a PR with a fix or posts an
+// evidence-linked conclusion. Unlike alert-report it is PR-capable, so it gates
+// on CI like the code prompt and carries a `no-fix` route to its OutputLabel for
+// the analysis-only path (mirroring code's `no-change` route). Guard the labels,
+// the CI gate, the route and the load-bearing body guidance against silent
+// regression the way the other prompt tests do.
+func TestDefaultSREPrompt(t *testing.T) {
+	sre, err := LoadDefaultPrompt("sre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sre.InputLabel != "loop/sre" {
+		t.Errorf("sre InputLabel = %q, want loop/sre", sre.InputLabel)
+	}
+	if sre.InProcessLabel != "loop/sre-in-process" {
+		t.Errorf("sre InProcessLabel = %q, want loop/sre-in-process", sre.InProcessLabel)
+	}
+	if sre.OutputLabel != "loop/sre-reviewed" {
+		t.Errorf("sre OutputLabel = %q, want loop/sre-reviewed", sre.OutputLabel)
+	}
+	if sre.CIGateLabel != "loop/sre-ci-pending" {
+		t.Errorf("sre CIGateLabel = %q, want loop/sre-ci-pending", sre.CIGateLabel)
+	}
+	if sre.Concurrency != 1 {
+		t.Errorf("sre Concurrency = %d, want 1", sre.Concurrency)
+	}
+	if got, want := sre.Routes["no-fix"], sre.OutputLabel; got != want {
+		t.Errorf("sre routes[no-fix] = %q, want %q", got, want)
+	}
+	if sre.AutoMergeLabel != DefaultAutoMergeLabel {
+		t.Errorf("sre AutoMergeLabel = %q, want %q", sre.AutoMergeLabel, DefaultAutoMergeLabel)
+	}
+	for _, phrase := range []string{"root-cause", "pull request", "loop-route: no-fix", "GitOps", "git clone"} {
+		if !strings.Contains(sre.Body, phrase) {
+			t.Errorf("sre body is missing %q", phrase)
+		}
+	}
+}
+
 // The built-in "retro" prompt (issue #772) is a standalone loop that mines
 // recent acpx run history for harness gaps. Its labels drive the loop/retro ->
 // loop/retro-done state machine, and reportIssue: true routes its final message

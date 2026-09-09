@@ -44,6 +44,13 @@ const (
 	// picked the issue up, and a duplicate issue would be opened on the
 	// next failing tick.
 	CIFailureLabel = "ci-failure"
+
+	// SREAlertLabel marks issues agentloop opened from an Alertmanager alert
+	// (see internal/alert and the sre built-in prompt, issue #1166). Like
+	// CIFailureLabel it lives outside LabelNamespace so the loop/* state-machine
+	// transitions preserve it — it is the dedup key that keeps a flapping alert
+	// on one issue rather than opening a new one each time it re-fires.
+	SREAlertLabel = "sre-alert"
 )
 
 // DefaultConcurrency is the per-prompt concurrency when not set.
