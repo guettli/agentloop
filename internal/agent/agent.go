@@ -1236,7 +1236,7 @@ func claudeUsesSubscriptionOAuth(cfg *Config) bool {
 // burned a full 30-minute budget per plan run with zero tokens (issue #746).
 func claudeAuthPreflight(home string, now time.Time) error {
 	if home == "" {
-		return errors.New("claude auth preflight: HOME is not set; cannot locate $HOME/.claude/.credentials.json for the subscription OAuth token")
+		return errors.New("claude sign-in required: HOME is not set; cannot locate $HOME/.claude/.credentials.json for the subscription OAuth token")
 	}
 	if AuthCredentialsValid(home, now) {
 		return nil
@@ -1249,14 +1249,15 @@ func claudeAuthPreflight(home string, now time.Time) error {
 	case creds.ExpiresAt <= 0:
 		state = "the token has no valid expiry (expiresAt<=0), so Claude Code holds no usable session — this is the state a failed silent refresh leaves behind"
 	default:
-		state = fmt.Sprintf("the token expired at %s", time.UnixMilli(creds.ExpiresAt).UTC().Format(time.RFC3339))
+		exp := time.UnixMilli(creds.ExpiresAt).UTC()
+		state = fmt.Sprintf("the token expired at %s (%s ago)", exp.Format(time.RFC3339), now.Sub(exp).Round(time.Second))
 	}
 	return fmt.Errorf(
-		"claude auth preflight: %s (%s). The Claude subscription is not signed in, so this "+
-			"run cannot reach the API. Reconnect via the Web UI's \"Reconnect Claude\" flow "+
-			"(or run `claude auth login --claudeai` in the worker's HOME=%s), then clear the "+
-			"NeedSupervisor label to retry. Failing fast here instead of letting acpx hang "+
-			"until the runtime budget expires (issue #746)",
+		"claude sign-in required: %s (%s). The Claude subscription is signed out, so this "+
+			"run — and every retry — will keep failing without ever reaching the API. "+
+			"To fix it, reconnect the Claude subscription: click \"Reconnect Claude\" in the "+
+			"AgentLoop Web UI, or run `claude auth login --claudeai` in the worker's HOME=%s. "+
+			"Runs resume automatically once the credentials are valid again — no manual retry needed",
 		state, path, home)
 }
 
