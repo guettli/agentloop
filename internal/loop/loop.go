@@ -2465,8 +2465,7 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	if strings.TrimSpace(have) != episode {
 		note := fmt.Sprintf(
 			"agentloop: Claude subscription needs re-authentication (%s); pausing this loop until the operator reconnects "+
-				"via the AgentLoop UI. Will resume automatically once credentials are refreshed. "+
-				"See [AgentLoop UI](%s) for details.",
+				"via the AgentLoop UI. See [AgentLoop UI](%s) for details.",
 			errMsg, uiLink)
 		if err := r.Tracker.CreateComment(ctx, issue.Number, note); err != nil {
 			return err
