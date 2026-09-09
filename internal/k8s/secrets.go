@@ -1,6 +1,10 @@
 package k8s
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
 
 // Convention-named Secrets the dispatcher hands to every worker container, one
 // per injection level. Operators create these Secrets out-of-band
@@ -8,29 +12,48 @@ import "fmt"
 // ever touches the config DB or the leader process. Every reference is optional,
 // so an absent Secret at any level is a plain no-op.
 //
-// The names are:
+// Each delivery path has its OWN Secret family, so a Secret can never leak the
+// wrong way. The suffix picks the path:
 //
-//	agentloop-worker-secrets                          instance-wide
-//	agentloop-repo-<loop>-secrets                     per repo (loop)
-//	agentloop-repo-<loop>-issue-<number>-secrets      per issue
+//	agentloop-worker-<suffix>                          instance-wide
+//	agentloop-repo-<loop>-<suffix>                     per repo (loop)
+//	agentloop-repo-<loop>-issue-<number>-<suffix>      per issue
 //
 // where <loop> is the loop name run through dns1123 so the reference is always a
 // valid Secret name.
 //
-// Each Secret is injected two ways, so an operator picks per key how the worker
-// consumes it:
+// The two families are:
 //
-//   - as env vars (injectSecretEnvFrom): every data key becomes an environment
-//     variable on the worker verbatim, which the agent inherits (run-issue execs
-//     acpx without resetting the environment).
-//   - as files (injectSecretVolume): every data key becomes a file under
-//     /run/agentloop/secrets/<level>/, for file-shaped credentials such as a
-//     kubeconfig, a client cert or an SSH key.
-const instanceSecretName = "agentloop-worker-secrets"
+//   - "-env" (injectSecretEnvFrom): delivered via envFrom only. Every data key
+//     becomes an environment variable on the worker verbatim, which the agent
+//     inherits (run-issue execs acpx without resetting the environment). For
+//     tokens, API keys, base URLs, paths.
+//   - "-files" (injectSecretVolume): mounted read-only as files only. Every data
+//     key becomes a file under /run/agentloop/secrets/<level>/, for file-shaped
+//     credentials such as a kubeconfig, a client cert or an SSH key. Never enters
+//     the environment, so a value redact.SecretEnvVars cannot scrub (a raw
+//     kubeconfig) is never exposed as an env var.
+//
+// The legacy "-secrets" family injected the SAME Secret both ways, so a
+// file-shaped value like a kubeconfig ALSO surfaced as an env var (e.g. "config")
+// the fixed redact allowlist does not scrub (issue #1185). It is retired:
+// checkNoLegacySecrets rejects a dispatch that still has one, telling the
+// operator to rename it to "-env" (env delivery) or "-files" (file delivery).
+const (
+	envSuffix    = "env"
+	fileSuffix   = "files"
+	legacySuffix = "secrets"
+)
 
-// secretMountBase is the read-only directory under which the convention Secrets
-// are mounted as files, one subdirectory per level.
+// secretMountBase is the read-only directory under which the "-files" family is
+// mounted, one subdirectory per level.
 const secretMountBase = "/run/agentloop/secrets"
+
+// ErrLegacySecretName is returned (wrapped) when a run still has one of the
+// retired agentloop-*-secrets Secrets. The old name injected the Secret both as
+// env vars and as files, which is the exact leak issue #1185 fixes, so the
+// dispatch fails loudly rather than running with the ambiguous delivery.
+var ErrLegacySecretName = errors.New("k8s: legacy agentloop-*-secrets Secret is no longer supported; rename it to -env (env-var delivery) or -files (file delivery)")
 
 // secretLevel is one convention-Secret injection level: the Secret's name and
 // the subdirectory (under secretMountBase) its files are mounted at.
@@ -39,29 +62,46 @@ type secretLevel struct {
 	dir  string
 }
 
-// secretLevels returns the ordered (instance → repo → issue) convention Secret
-// levels for a run. The repo and issue levels are only added when the loop name
+// conventionLevels returns the ordered (instance → repo → issue) convention
+// Secret levels for a run, named with the given suffix ("env", "files", or the
+// legacy "secrets"). The repo and issue levels are only added when the loop name
 // yields a non-empty dns1123 label, so a nameless loop still gets the instance
-// level.
-func secretLevels(loopName string, issueNumber int) []secretLevel {
-	levels := []secretLevel{{name: instanceSecretName, dir: "instance"}}
+// level. Both families share this construction so their names cannot drift.
+func conventionLevels(loopName string, issueNumber int, suffix string) []secretLevel {
+	levels := []secretLevel{{name: "agentloop-worker-" + suffix, dir: "instance"}}
 	loop := dns1123(loopName)
 	if loop == "" {
 		return levels
 	}
-	levels = append(levels, secretLevel{name: "agentloop-repo-" + loop + "-secrets", dir: "repo"})
+	levels = append(levels, secretLevel{name: "agentloop-repo-" + loop + "-" + suffix, dir: "repo"})
 	if issueNumber > 0 {
 		levels = append(levels, secretLevel{
-			name: fmt.Sprintf("agentloop-repo-%s-issue-%d-secrets", loop, issueNumber),
+			name: fmt.Sprintf("agentloop-repo-%s-issue-%d-%s", loop, issueNumber, suffix),
 			dir:  "issue",
 		})
 	}
 	return levels
 }
 
-// secretNames returns just the ordered Secret names for a run (see secretLevels).
+// envSecretLevels returns the "-env" family levels — delivered via envFrom only.
+func envSecretLevels(loopName string, issueNumber int) []secretLevel {
+	return conventionLevels(loopName, issueNumber, envSuffix)
+}
+
+// fileSecretLevels returns the "-files" family levels — mounted as files only.
+func fileSecretLevels(loopName string, issueNumber int) []secretLevel {
+	return conventionLevels(loopName, issueNumber, fileSuffix)
+}
+
+// legacySecretLevels returns the retired "-secrets" family levels, used only by
+// checkNoLegacySecrets to detect and reject them.
+func legacySecretLevels(loopName string, issueNumber int) []secretLevel {
+	return conventionLevels(loopName, issueNumber, legacySuffix)
+}
+
+// secretNames returns just the ordered "-env" Secret names for a run.
 func secretNames(loopName string, issueNumber int) []string {
-	levels := secretLevels(loopName, issueNumber)
+	levels := envSecretLevels(loopName, issueNumber)
 	names := make([]string, len(levels))
 	for i, level := range levels {
 		names[i] = level.name
@@ -69,8 +109,8 @@ func secretNames(loopName string, issueNumber int) []string {
 	return names
 }
 
-// injectSecretEnvFrom appends the optional Secret envFrom refs to container[0]
-// of the worker PodSpec, ordered instance → repo → issue.
+// injectSecretEnvFrom appends the optional "-env" Secret envFrom refs to
+// container[0] of the worker PodSpec, ordered instance → repo → issue.
 //
 // Kubernetes applies envFrom entries in order and lets a later entry override an
 // earlier one on a duplicate key, so this ordering makes the most specific level
@@ -102,19 +142,23 @@ func injectSecretEnvFrom(spec PodSpec, loopName string, issueNumber int) PodSpec
 	return spec
 }
 
-// injectSecretVolume mounts the same convention Secrets as files on
-// container[0] of the worker PodSpec, the file-shaped counterpart of
-// injectSecretEnvFrom. Each level is mounted read-only at
-// secretMountBase/<level>/ (instance, repo, issue), so a file key such as
-// "kubeconfig" lands at a stable path regardless of the repo or issue. Every
-// volume is optional, so an absent Secret at any level is a plain no-op.
+// injectSecretVolume mounts the "-files" family Secrets as files on container[0]
+// of the worker PodSpec, the file-shaped counterpart of injectSecretEnvFrom.
+// Each level is mounted read-only at secretMountBase/<level>/ (instance, repo,
+// issue), so a file key such as "kubeconfig" lands at a stable path regardless
+// of the repo or issue. Every volume is optional, so an absent Secret at any
+// level is a plain no-op.
 //
-// This lets an operator hand the worker file-shaped credentials (a kubeconfig, a
-// client cert, an SSH key) through the same per-repo/per-issue Secret channel
-// used for env vars, without editing the shared worker template. Separate
-// per-level subdirectories (rather than one merged projected volume) keep the
-// issue → repo → instance precedence explicit and avoid the duplicate-key mount
-// failure a projected volume hits when two levels share a data key.
+// The "-files" family is NEVER envFrom-ed, so a file-shaped credential (a
+// kubeconfig, a client cert) never also surfaces as an env var the fixed
+// redact.SecretEnvVars allowlist cannot scrub (issue #1185).
+//
+// This lets an operator hand the worker file-shaped credentials through the same
+// per-repo/per-issue Secret channel used for env vars, without editing the
+// shared worker template. Separate per-level subdirectories (rather than one
+// merged projected volume) keep the issue → repo → instance precedence explicit
+// and avoid the duplicate-key mount failure a projected volume hits when two
+// levels share a data key.
 func injectSecretVolume(spec PodSpec, loopName string, issueNumber int) PodSpec {
 	containers, _ := spec["containers"].([]any)
 	if len(containers) == 0 {
@@ -127,7 +171,7 @@ func injectSecretVolume(spec PodSpec, loopName string, issueNumber int) PodSpec 
 
 	volumes, _ := spec["volumes"].([]any)
 	mounts, _ := c0["volumeMounts"].([]any)
-	for _, level := range secretLevels(loopName, issueNumber) {
+	for _, level := range fileSecretLevels(loopName, issueNumber) {
 		volName := "agentloop-secret-" + level.dir
 		volumes = append(volumes, secretVolume(volName, level.name))
 		mounts = append(mounts, map[string]any{
@@ -142,6 +186,32 @@ func injectSecretVolume(spec PodSpec, loopName string, issueNumber int) PodSpec 
 	containers[0] = c0
 	spec["containers"] = containers
 	return spec
+}
+
+// checkNoLegacySecrets returns a non-nil error (wrapping ErrLegacySecretName)
+// when any retired agentloop-*-secrets Secret still exists for a run. The old
+// name injected the same Secret both as env vars and as files, which is the leak
+// issue #1185 fixes, so a run that still has one must fail to dispatch with a
+// rename instruction rather than silently run without its secrets.
+//
+// The check is metadata-only: it asks the API server whether the Secret exists,
+// never reading its data, so no secret value touches the leader. Zero legacy
+// Secrets returns nil.
+func checkNoLegacySecrets(ctx context.Context, client *Client, namespace, loopName string, issueNumber int) error {
+	var found []string
+	for _, level := range legacySecretLevels(loopName, issueNumber) {
+		exists, err := client.SecretExists(ctx, namespace, level.name)
+		if err != nil {
+			return fmt.Errorf("k8s: check for legacy Secret %q: %w", level.name, err)
+		}
+		if exists {
+			found = append(found, level.name)
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w (found: %v)", ErrLegacySecretName, found)
 }
 
 // secretRef builds an optional envFrom secretRef entry in PodSpec map form.

@@ -253,6 +253,16 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 		return lock.Info{}, fmt.Errorf("k8s: stage acpx-config for worker: %w", err)
 	}
 
+	// Reject a run that still carries a retired agentloop-*-secrets Secret: the
+	// old name injected the Secret both as env vars and as files, so a
+	// file-shaped value like a kubeconfig also leaked as an env var the redact
+	// allowlist does not scrub (issue #1185). Fail loudly with rename guidance
+	// (metadata-only, so no secret value reaches the leader) rather than run
+	// without its secrets.
+	if err := checkNoLegacySecrets(ctx, d.Client, d.Namespace, d.LoopName, issue.Number); err != nil {
+		return lock.Info{}, err
+	}
+
 	var podSpec PodSpec
 	if d.Devcontainer {
 		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
@@ -262,17 +272,19 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
 	podSpec = injectTraceparent(ctx, podSpec)
-	// Hand the worker the optional instance/repo/issue Secrets as env vars
-	// (envFrom) so operator-managed secrets reach the worker (and the agent)
-	// without any secret value passing through the config DB or the leader.
-	// Runs after the overlay, which preserves envFrom. See secrets.go.
+	// Hand the worker the optional instance/repo/issue "-env" Secrets as env
+	// vars (envFrom) so operator-managed secrets reach the worker (and the
+	// agent) without any secret value passing through the config DB or the
+	// leader. Runs after the overlay, which preserves envFrom. See secrets.go.
 	podSpec = injectSecretEnvFrom(podSpec, d.LoopName, issue.Number)
-	// Also mount those Secrets as files under /run/agentloop/secrets/<level>/
-	// for file-shaped credentials (kubeconfig, client cert, …) — but NOT in
-	// devcontainer mode: envbuilder rebuilds "/" and temp-remounts every
-	// existing mount, which fails on read-only Secret volumes
-	// ("temp remount: … permission denied"). Devcontainer workers still get the
-	// same Secrets as env vars above; file-shaped secrets there need envbuilder
+	// Mount the separate "-files" Secrets as files under
+	// /run/agentloop/secrets/<level>/ for file-shaped credentials (kubeconfig,
+	// client cert, …). The "-files" family is never envFrom-ed, so such a value
+	// never also surfaces as an env var the redact allowlist cannot scrub
+	// (issue #1185). NOT in devcontainer mode: envbuilder rebuilds "/" and
+	// temp-remounts every existing mount, which fails on read-only Secret
+	// volumes ("temp remount: … permission denied"). Devcontainer workers still
+	// get their "-env" Secrets above; file-shaped secrets there need envbuilder
 	// ignore-path support (follow-up).
 	if !d.Devcontainer {
 		podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)

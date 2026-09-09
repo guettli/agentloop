@@ -170,6 +170,65 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
 }
 
+// SecretExists reports whether a Secret named name exists in namespace. It is a
+// metadata-only probe: the request asks the API server for a
+// PartialObjectMetadata response, so the Secret's data never leaves the API
+// server and no secret value reaches the leader. A 404 is reported as "absent"
+// (exists=false, err=nil); any other non-2xx surfaces as an error.
+//
+// The dispatcher uses this to reject a run that still carries a retired
+// agentloop-*-secrets Secret (issue #1185) without ever reading secret values.
+func (c *Client) SecretExists(ctx context.Context, namespace, name string) (bool, error) {
+	if namespace == "" {
+		namespace = c.Namespace
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s", namespace, name)
+	// Ask for object metadata only — Kubernetes strips .data from a
+	// PartialObjectMetadata response, so the Secret's values never travel here.
+	const accept = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+	if err := c.getWithAccept(ctx, path, accept); err != nil {
+		if IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// getWithAccept issues a GET with a caller-supplied Accept header, discarding
+// the response body — callers that only need existence (SecretExists) do not
+// decode it. It mirrors do's auth handling (Bearer only when the in-cluster
+// token is set, so a kubeconfig-loaded Client's transport is not double-authed)
+// and surfaces non-2xx as *APIError so IsNotFound works.
+func (c *Client) getWithAccept(ctx context.Context, path, accept string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", accept)
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := &APIError{Code: resp.StatusCode, Status: resp.Status}
+		_ = json.Unmarshal(body, apiErr) // best-effort
+		if apiErr.Code == 0 {
+			apiErr.Code = resp.StatusCode
+		}
+		return apiErr
+	}
+	return nil
+}
+
 // getRaw issues a GET and returns the raw response body without JSON decoding.
 // The Kubernetes pod-log endpoint returns text/plain, not JSON, so decoding
 // through do() would fail. Non-2xx responses are still surfaced as *APIError so
