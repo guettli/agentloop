@@ -554,10 +554,17 @@ attach points as commented-out fields; uncomment the one you want.
   A prompt with `concurrency: 1` therefore caps to one worker Pod across
   the entire cluster.
 * **Worker timeouts.** A Job's `activeDeadlineSeconds` is the prompt's
-  `timeout` (Go duration) plus a 60 s margin so agentloop's own watchdog fires
-  first. PV-free (grpc-backend) workers add a further `terminationGracePeriod`
-  (120 s) on top, so the hard wall lands strictly after the wind-down + grace —
-  see **Wind-down and environment-snapshot resume** below.
+  `timeout` (Go duration) plus `Dispatcher.WatchdogGrace()` plus a 60 s lead.
+  The grace is the wall-clock a worker may legitimately spend *outside* the
+  agent's budget: the unschedulable grace (120 s) plus an image pull (60 s), a
+  `terminationGracePeriod` (120 s) for PV-free (grpc-backend) workers, and
+  600 s for devcontainer workers, whose image is built inside the Pod before
+  the agent starts. The leader's hung-agent watchdog uses the same grace, so
+  the three deadlines stay ordered — worker wind-down, then watchdog, then the
+  Kubernetes wall — see **Wind-down and environment-snapshot resume** below.
+  Before issue #1327 the watchdog compared against the bare `timeout` while the
+  deadline carried these margins, so on a devcontainer repo it escalated
+  healthy runs to `NeedSupervisor` minutes before their own wind-down.
 * **Failed leader.** When the leader Pod dies mid-tick, the new leader
   reconciles on its first tick: it lists every running Job and treats any
   whose issue no longer carries the matching InProcessLabel as an orphan.
@@ -600,9 +607,12 @@ How it works:
   `errorKind:"timeout"` on its output stream so the leader routes it to the
   `maxTimeouts` resume budget (not the crash budget).
 * **Grace (headroom).** grpc worker Pods get `terminationGracePeriodSeconds:
-  120` and an **additive** `activeDeadlineSeconds` (`timeout + 60 + 120`), so
-  Kubernetes cannot SIGKILL mid-snapshot. 120 s comfortably exceeds acpx's own
-  25 s shutdown grace plus the pack + upload.
+  120` and an **additive** `activeDeadlineSeconds`
+  (`timeout + WatchdogGrace() + 60`, so `timeout + 300 + 60` for a plain grpc
+  worker), so Kubernetes cannot SIGKILL mid-snapshot. 120 s comfortably exceeds
+  acpx's own 25 s shutdown grace plus the pack + upload. The leader waits out
+  the same grace, so the wind-down is never pre-empted by an escalation
+  (issue #1327).
 * **Keying.** The snapshot is keyed by the **acpx session name**
   (`agentloop-<repo>-issue-<N>-<phase>[-gN]`), not the per-run directory, so a
   resumed run under a fresh run dir finds it. The generation suffix means a

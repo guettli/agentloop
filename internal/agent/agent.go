@@ -1182,8 +1182,8 @@ const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 // posts the reconnect prompt (handleAuthHold) within seconds — instead of
 // dispatching acpx against a token it can neither use nor refresh, which spins
 // with zero tokens until the run's runtime budget stops it ~30 min later and
-// the operator sees only a misleading "exceeded its 30m0s runtime budget"
-// comment with no cause (issue #746).
+// the operator sees only a misleading runtime-budget escalation with no cause
+// (issue #746).
 const claudeAuthPreflightErrorKind = "authentication_failed"
 
 // claudeSubscriptionOAuthOverrideEnv names the environment variables that point

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 )
 
@@ -57,6 +58,25 @@ const UnschedulableGrace = 2 * time.Minute
 // activeDeadlineSeconds to cover the in-Pod image build before the agent runs,
 // so build time is not charged against the agent's own timeout budget.
 const devcontainerBuildMarginSecs = 600
+
+// imagePullMarginSecs covers pulling the worker image once the Pod has been
+// placed on a node. It sits on top of the unschedulable grace (see
+// WatchdogGrace), which covers only the placement itself.
+const imagePullMarginSecs int64 = 60
+
+// watchdogHardKillLeadSecs pushes the Job's activeDeadlineSeconds just past the
+// leader's watchdog threshold, so that when a tick does land in between,
+// agentloop's own diagnosis — which names the prompt, quotes the last assistant
+// messages and links the run page — is preferred over Kubernetes' anonymous
+// DeadlineExceeded kill.
+//
+// It is a precedence rule, not a guarantee: ticks are event-driven with a long
+// safety-net interval, so nothing schedules a wake inside this window. A wedged
+// worker is normally stopped by the Job deadline instead, which routes through
+// Classify -> handleTimeout and therefore through the timeout-resume budget
+// rather than straight to NeedSupervisor. Both outcomes are acceptable; only
+// the ordering between them is expressed here.
+const watchdogHardKillLeadSecs int64 = 60
 
 // workerTerminationGraceSecs is the terminationGracePeriodSeconds set on PV-free
 // worker Pods so Kubernetes does not SIGKILL them mid-snapshot at the deadline.
@@ -289,36 +309,22 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	if !d.Devcontainer {
 		podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)
 	}
-	// Prefer the per-prompt budget (StartSpec.TimeoutSecs) when set so the
-	// Job's activeDeadlineSeconds matches what the prompt asked for; fall back
-	// to the loop-wide acpx-config default otherwise.
-	timeoutSecs := int64(spec.TimeoutSecs)
-	if timeoutSecs <= 0 {
-		timeoutSecs = int64(spec.Config.Timeout)
-	}
-	if timeoutSecs <= 0 {
-		timeoutSecs = 1800
-	}
-	// Add a small margin so Kubernetes' kill is the rare outer edge case,
-	// not the routine outcome — agentloop's own Timeout watchdog should
-	// catch the issue first.
-	timeoutSecs += 60
 	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
-	// environment before the wall (issue #1200). Give it room on both sides:
-	// set terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack
-	// (the default 30s is eaten by acpx's own 25s shutdownGrace), and make
-	// activeDeadlineSeconds additive with that grace so the hard wall lands
+	// environment before the wall (issue #1200). Set
+	// terminationGracePeriodSeconds so Kubernetes does not SIGKILL mid-pack —
+	// the default 30s is eaten by acpx's own 25s shutdownGrace. WatchdogGrace
+	// carries the matching term into the deadline below, so the hard wall lands
 	// strictly after the wind-down + grace, never during them.
 	if d.GRPC != nil {
 		podSpec["terminationGracePeriodSeconds"] = workerTerminationGraceSecs
-		timeoutSecs += workerTerminationGraceSecs
 	}
-	// Devcontainer mode builds the image inside the Pod before the agent even
-	// starts; that build time would otherwise eat into the agent's run budget,
-	// so give the Job a larger margin to cover the first-run build.
-	if d.Devcontainer {
-		timeoutSecs += devcontainerBuildMarginSecs
-	}
+	// The Job's hard deadline is the agent's own budget plus the very same
+	// startup and wind-down allowance the leader's watchdog grants
+	// (WatchdogGrace), plus watchdogHardKillLeadSecs so the two are ordered
+	// rather than racing (issues #1200, #1327). Deriving both from WatchdogGrace
+	// is what keeps them from drifting apart, which is exactly how #1327
+	// happened: the deadline grew a devcontainer margin the watchdog never got.
+	timeoutSecs := agentBudgetSecs(spec) + int64(d.WatchdogGrace()/time.Second) + watchdogHardKillLeadSecs
 	ttl := int32(3600)
 	backoff := int32(0)
 	kind := spec.Kind
@@ -505,6 +511,60 @@ func (d *JobDispatcher) Adopt(ctx context.Context) (map[int]lock.Info, error) {
 		out[n] = lock.Info{Match: j.Metadata.Name}
 	}
 	return out, nil
+}
+
+// agentBudgetSecs is the agent's own run budget in whole seconds: the per-prompt
+// override (StartSpec.TimeoutSecs) when set, so the Job's deadline matches what
+// the prompt asked for, else the loop-wide acpx-config default, else 30 minutes.
+// This is the budget the worker's in-Pod wind-down timer counts down, and the
+// figure the leader's watchdog adds WatchdogGrace to. The nil-Config guard
+// mirrors runissue.go's workerRunBudget, which computes the same thing on the
+// worker side: the repo-chat lane can pass a nil Config and sets no
+// TimeoutSecs, so both ends must fall through to the default rather than panic.
+func agentBudgetSecs(spec agent.StartSpec) int64 {
+	if secs := int64(spec.TimeoutSecs); secs > 0 {
+		return secs
+	}
+	if spec.Config != nil {
+		if secs := int64(spec.Config.Timeout); secs > 0 {
+			return secs
+		}
+	}
+	return int64(config.DefaultTimeout / time.Second)
+}
+
+// WatchdogGrace implements agent.Dispatcher. It reports the wall-clock a worker
+// Pod may legitimately consume outside the agent's own budget, at both ends of
+// the run:
+//
+//   - podStartupMarginSecs, plus devcontainerBuildMarginSecs when the image is
+//     built inside the Pod, for everything between the leader recording the run
+//     start and the agent process running. The agent's budget does not start
+//     ticking until then, so the leader must not count it either — before
+//     issue #1327 it did, and on a devcontainer repo the watchdog fired while
+//     the worker was still minutes inside its own budget.
+//   - workerTerminationGraceSecs for a PV-free worker's wind-down snapshot at
+//     the far end (issue #1200), so the leader waits for the graceful exit it
+//     is supposed to resume from instead of escalating on top of it.
+//
+// Start builds the Job's activeDeadlineSeconds from this same value, so the
+// worker's wind-down, the leader's watchdog and the Kubernetes hard kill stay
+// ordered by construction.
+func (d *JobDispatcher) WatchdogGrace() time.Duration {
+	// Placement + image pull. The placement term is the dispatcher's own
+	// unschedulable grace: Live() calls a Pod that has been waiting that long
+	// healthy rather than backpressured, so the watchdog must not meanwhile be
+	// charging the same wait to the agent. Deriving it (rather than restating a
+	// constant) keeps the two definitions of "still starting up" identical,
+	// including when an operator raises UnschedulableGrace.
+	secs := int64(d.grace()/time.Second) + imagePullMarginSecs
+	if d.GRPC != nil {
+		secs += workerTerminationGraceSecs
+	}
+	if d.Devcontainer {
+		secs += devcontainerBuildMarginSecs
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // Cleanup deletes the worker Job named in info.Match (and its Pods via the

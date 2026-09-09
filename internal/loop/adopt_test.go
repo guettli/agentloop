@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
@@ -30,6 +31,8 @@ func (a *adoptTestDispatcher) Live(lock.Info) bool { return false }
 func (a *adoptTestDispatcher) Classify(context.Context, lock.Info) (agent.StartFailure, bool, error) {
 	return agent.StartFailure{}, false, nil
 }
+
+func (*adoptTestDispatcher) WatchdogGrace() time.Duration { return 0 }
 
 func (a *adoptTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) {
 	a.calls++

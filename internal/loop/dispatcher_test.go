@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/lock"
@@ -51,6 +52,12 @@ func (localTestDispatcher) Adopt(context.Context) (map[int]lock.Info, error) { r
 // (like a Kubernetes Job) to delete after a run finishes — the per-issue lock
 // release already removes the only state the runner cares about.
 func (localTestDispatcher) Cleanup(context.Context, lock.Info) error { return nil }
+
+// WatchdogGrace on the local test dispatcher is zero: a detached child starts
+// immediately, so the run directory's timestamp and the agent's own budget
+// share an origin and the watchdog needs no startup allowance. Tests that
+// exercise the allowance itself wrap this with graceDispatcher.
+func (localTestDispatcher) WatchdogGrace() time.Duration { return 0 }
 
 // Diagnostics on the local test dispatcher returns nothing: the detached-
 // subprocess model has no Pod / container log to fetch. Tests that need to
@@ -168,3 +175,13 @@ func sealInheritedFDs() {
 		syscall.CloseOnExec(n)
 	}
 }
+
+// graceDispatcher is localTestDispatcher with a non-zero WatchdogGrace, so the
+// loop tests can exercise the startup/wind-down allowance the real
+// k8s.JobDispatcher reports (issue #1327) without standing up a cluster.
+type graceDispatcher struct {
+	localTestDispatcher
+	grace time.Duration
+}
+
+func (d graceDispatcher) WatchdogGrace() time.Duration { return d.grace }

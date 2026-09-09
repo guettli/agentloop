@@ -369,6 +369,13 @@ func (r *Runner) dispatcher() agent.Dispatcher {
 	return r.Dispatcher
 }
 
+// watchdogGrace is the dispatcher's startup and wind-down allowance: how long
+// past a prompt's Timeout a still-live run may legitimately be before the
+// watchdog may call it hung. See agent.Dispatcher.WatchdogGrace and issue #1327.
+func (r *Runner) watchdogGrace() time.Duration {
+	return r.dispatcher().WatchdogGrace()
+}
+
 // workerHelper is the credential.helper to install into a clone for the worker
 // to run. It prefers WorkerHelperCmd (the --worker-binary path, which resolves
 // inside a devcontainer worker) and falls back to HelperCmd when unset, so
@@ -1784,6 +1791,19 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 		return nil // a live lock with no run dir is itself anomalous; reconcile owns it
 	}
 	elapsed := now.Sub(started)
+	// The threshold is the prompt's budget plus the dispatcher's startup and
+	// wind-down allowance, NOT the bare budget: this clock starts when the run
+	// directory is created, while the agent's own budget only starts once the
+	// agent process runs, and the worker deliberately winds down
+	// config.DefaultWindDown before that budget to snapshot its environment for
+	// a resume (issue #1200). Charging the leader's clock for startup made the
+	// watchdog beat the worker's own graceful timeout every time — on a
+	// devcontainer repo by minutes — so a healthy run was escalated to
+	// NeedSupervisor seconds before finishOne would have routed its wind-down
+	// through handleTimeout and resumed it, and MaxTimeouts never fired once
+	// (issue #1327). With the allowance the watchdog is what it is documented to
+	// be: a backstop for a worker that is genuinely wedged.
+	hung := p.Timeout + r.watchdogGrace()
 	// Fast-fail a worker Pod wedged BEFORE the agent ever started — a missing
 	// pull secret (CreateContainerConfigError), a bad image (ImagePullBackOff /
 	// InvalidImageName), a failed init container. Such a Pod never trips
@@ -1795,12 +1815,12 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	// confirmed infra start-failure through the same handler an exited worker
 	// takes — the "worker Pod failed to start (<reason>)" message and the
 	// infra-retry budget — instead of waiting out the deadline.
-	if p.PendingInfraTimeout > 0 && elapsed > p.PendingInfraTimeout && elapsed <= p.Timeout {
+	if p.PendingInfraTimeout > 0 && elapsed > p.PendingInfraTimeout && elapsed <= hung {
 		if handled, err := r.watchdogInfraFastFail(ctx, p, lk); handled || err != nil {
 			return err
 		}
 	}
-	if elapsed <= p.Timeout {
+	if elapsed <= hung {
 		return nil // within budget
 	}
 	issue, err := r.Tracker.GetIssue(ctx, lk.number)
@@ -1816,7 +1836,10 @@ func (r *Runner) watchdogOne(ctx context.Context, lk liveLock, now time.Time) er
 	r.killOrphan(lk.info)
 	r.stats.hung++
 	note := fmt.Sprintf(
-		"agentloop: agent exceeded its %s runtime budget and was stopped.", p.Timeout)
+		"agentloop: agent was still running %s after its run started — past its %s runtime budget "+
+			"plus %s of dispatcher startup grace — so it was treated as hung and stopped rather than "+
+			"exiting on its own.",
+		elapsed.Truncate(time.Second), p.Timeout, r.watchdogGrace())
 	if runDir, ok, _ := r.store(lk.number).LatestRunDir(); ok {
 		note += stderrTail(runDir)
 		note += assistantMessagesNote(runDir)
