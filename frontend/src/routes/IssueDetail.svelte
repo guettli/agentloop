@@ -33,6 +33,11 @@
   let loopLabel = $derived(labels.find((l) => l.startsWith("loop/")) ?? null);
   let isUrgent = $derived(labels.includes("Urgent"));
   let isNeedSupervisor = $derived(labels.includes("NeedSupervisor"));
+  // The human-facing reason agentloop escalated to NeedSupervisor — the text
+  // of the most recent escalation comment, stripped of the restart footer and
+  // UI links server-side (issue #1317). Empty until the comment mirror has
+  // synced it, so the banner only renders once there is something to show.
+  let supervisorReason = $derived(detail?.issue.supervisorReason ?? "");
   // Whether the forge reports this issue as closed (issue #960). The loop
   // skips closed issues, so the Move-to-state / Mark urgent / Abandon
   // buttons are no-ops until it reopens — the Actions card collapses to a
@@ -495,6 +500,19 @@
       <a href={links.prDiff(loop, number)}>PR diff</a>
     {/if}
   </div>
+
+  {#if isNeedSupervisor && supervisorReason}
+    <!-- Why the loop paused (issue #1317): surface the escalation comment text
+         prominently near the top so an operator sees the reason without
+         scrolling the comment thread on the forge. -->
+    <div class="card" style="margin-bottom:1rem;border-left:3px solid var(--red, #ef4444);background:rgba(239, 68, 68, 0.08)">
+      <h3 style="margin-top:0">⚠️ Escalated to a supervisor</h3>
+      <p class="muted" style="margin:0 0 0.6rem;color:var(--text)">
+        agentloop moved this issue to <code>NeedSupervisor</code> and paused. The reason it reported:
+      </p>
+      <div class="md">{@html renderMarkdown(supervisorReason, repoBase)}</div>
+    </div>
+  {/if}
 
   {#if !forgeConnected()}
     <div class="card" style="margin-bottom:1rem">

@@ -1732,6 +1732,17 @@ export interface components {
              * @enum {string}
              */
             waitState: "running" | "stale" | "ci" | "human" | "supervisor" | "agent" | "failed" | "closed" | "nolabel";
+            /**
+             * @description Human-facing reason the issue was escalated to `NeedSupervisor`:
+             *     the text of the most recent agentloop escalation comment (posted by
+             *     `failWithLabels`) with the restart footer and AgentLoop UI links
+             *     stripped. Empty when the issue is not escalated, no comment mirror
+             *     is wired, or no escalation comment has been mirrored yet. Computed
+             *     only on the issue-detail read path, so loop-list rows always carry
+             *     an empty string here. The SPA renders it at the top of the issue
+             *     page so an operator sees why the loop paused (issue #1317).
+             */
+            supervisorReason: string;
         };
         /**
          * @description `IssueView` plus a windowed list of runs (the first paint of the

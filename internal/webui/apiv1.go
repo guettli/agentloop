@@ -879,6 +879,7 @@ func toAPIIssueView(v IssueView, ciGateLabel string, agentLabels map[string]bool
 		BlockedUntil:           blockedUntil,
 		WaitState:              apiv1.IssueViewWaitState(ClassifyWait(v, ciGateLabel, agentLabels)),
 		Closed:                 v.Closed,
+		SupervisorReason:       v.SupervisorReason,
 	}
 }
 
