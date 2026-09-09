@@ -589,9 +589,9 @@ func TestJobDispatcherStartInjectsSecretVolume(t *testing.T) {
 
 	got := secretVolumeMounts(t, lastJob.Spec.Template.Spec)
 	want := []secVol{
-		{"/run/agentloop/secrets/instance", "agentloop-worker-secrets", true, true},
-		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-secrets", true, true},
-		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-secrets", true, true},
+		{"/run/agentloop/secrets/instance", "agentloop-worker-files", true, true},
+		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-files", true, true},
+		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-files", true, true},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("secret volume mounts = %v, want %d (instance→repo→issue)", got, len(want))
@@ -660,9 +660,9 @@ func TestJobDispatcherStartDevcontainerSkipsSecretVolume(t *testing.T) {
 	// The Secrets must still reach the worker as env vars.
 	got := envFromNames(t, lastJob.Spec.Template.Spec)
 	want := []string{
-		"agentloop-worker-secrets",
-		"agentloop-repo-acme-secrets",
-		"agentloop-repo-acme-issue-42-secrets",
+		"agentloop-worker-env",
+		"agentloop-repo-acme-env",
+		"agentloop-repo-acme-issue-42-env",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("envFrom = %v, want %d entries (instance→repo→issue)", got, len(want))

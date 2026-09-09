@@ -1,6 +1,15 @@
 package k8s
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
 
 // envFromNames returns the ordered secretRef names on container[0]'s envFrom,
 // each tagged with whether it is optional, so tests can assert both the names
@@ -40,9 +49,9 @@ func TestInjectSecretEnvFromThreeLevels(t *testing.T) {
 	out := injectSecretEnvFrom(spec, "acme", 42)
 	got := envFromNames(t, out)
 	want := []string{
-		"agentloop-worker-secrets",
-		"agentloop-repo-acme-secrets",
-		"agentloop-repo-acme-issue-42-secrets",
+		"agentloop-worker-env",
+		"agentloop-repo-acme-env",
+		"agentloop-repo-acme-issue-42-env",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("envFrom = %v, want %d entries", got, len(want))
@@ -53,6 +62,13 @@ func TestInjectSecretEnvFromThreeLevels(t *testing.T) {
 		}
 		if !got[i].optional {
 			t.Errorf("envFrom[%d] (%s) must be optional so an absent Secret is a no-op", i, got[i].name)
+		}
+	}
+	// The "-files" family is mounted, never envFrom-ed: a file-shaped value must
+	// not also leak as an env var (issue #1185).
+	for _, e := range got {
+		if strings.HasSuffix(e.name, "-files") || strings.HasSuffix(e.name, "-secrets") {
+			t.Errorf("envFrom must not carry a -files or legacy -secrets Secret, got %q", e.name)
 		}
 	}
 }
@@ -71,7 +87,7 @@ func TestInjectSecretEnvFromPreservesTemplateEnvFrom(t *testing.T) {
 	}
 	// The convention Secrets are appended after the operator's, so on a key
 	// collision the more-specific convention Secret wins.
-	if got[3].name != "agentloop-repo-acme-issue-7-secrets" {
+	if got[3].name != "agentloop-repo-acme-issue-7-env" {
 		t.Errorf("issue Secret should be last (most specific wins), got %v", got)
 	}
 }
@@ -80,7 +96,7 @@ func TestInjectSecretEnvFromSanitisesLoopName(t *testing.T) {
 	spec := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
 	out := injectSecretEnvFrom(spec, "My Repo/Name", 3)
 	got := envFromNames(t, out)
-	want := "agentloop-repo-my-repo-name-secrets"
+	want := "agentloop-repo-my-repo-name-env"
 	if len(got) < 2 || got[1].name != want {
 		t.Errorf("repo Secret name = %v, want %q (dns1123-sanitised)", got, want)
 	}
@@ -90,7 +106,7 @@ func TestInjectSecretEnvFromNoLoopName(t *testing.T) {
 	spec := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
 	out := injectSecretEnvFrom(spec, "", 5)
 	got := envFromNames(t, out)
-	if len(got) != 1 || got[0].name != "agentloop-worker-secrets" {
+	if len(got) != 1 || got[0].name != "agentloop-worker-env" {
 		t.Errorf("nameless loop should get only the instance Secret, got %v", got)
 	}
 }
@@ -163,9 +179,9 @@ func TestInjectSecretVolumeThreeLevels(t *testing.T) {
 	out := injectSecretVolume(spec, "acme", 42)
 	got := secretVolumeMounts(t, out)
 	want := []secVol{
-		{"/run/agentloop/secrets/instance", "agentloop-worker-secrets", true, true},
-		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-secrets", true, true},
-		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-secrets", true, true},
+		{"/run/agentloop/secrets/instance", "agentloop-worker-files", true, true},
+		{"/run/agentloop/secrets/repo", "agentloop-repo-acme-files", true, true},
+		{"/run/agentloop/secrets/issue", "agentloop-repo-acme-issue-42-files", true, true},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("secret volume mounts = %v, want %d (instance→repo→issue)", got, len(want))
@@ -173,6 +189,25 @@ func TestInjectSecretVolumeThreeLevels(t *testing.T) {
 	for i, w := range want {
 		if got[i] != w {
 			t.Errorf("mount[%d] = %+v, want %+v", i, got[i], w)
+		}
+	}
+}
+
+// TestInjectSecretVolumeMountsOnlyFilesFamily is the regression guard for the
+// exact leak issue #1185 reports: injectSecretVolume must mount ONLY the
+// "-files" Secrets, never the "-env" family and never the retired "-secrets"
+// name. Mounting an env-shaped Secret as files (or vice-versa) is the ambiguity
+// the env/file split removes.
+func TestInjectSecretVolumeMountsOnlyFilesFamily(t *testing.T) {
+	spec := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
+	out := injectSecretVolume(spec, "acme", 42)
+	got := secretVolumeMounts(t, out)
+	if len(got) == 0 {
+		t.Fatalf("expected file-secret mounts, got none")
+	}
+	for _, m := range got {
+		if !strings.HasSuffix(m.secretName, "-files") {
+			t.Errorf("mounted Secret %q is not a -files Secret (must never mount -env or legacy -secrets)", m.secretName)
 		}
 	}
 }
@@ -206,7 +241,7 @@ func TestInjectSecretVolumeNoLoopName(t *testing.T) {
 	spec := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
 	out := injectSecretVolume(spec, "", 5)
 	got := secretVolumeMounts(t, out)
-	if len(got) != 1 || got[0].secretName != "agentloop-worker-secrets" {
+	if len(got) != 1 || got[0].secretName != "agentloop-worker-files" {
 		t.Errorf("nameless loop should get only the instance Secret volume, got %v", got)
 	}
 }
@@ -219,5 +254,90 @@ func TestInjectSecretVolumeNoContainers(t *testing.T) {
 	}
 	if _, ok := out["volumes"]; ok {
 		t.Errorf("no volumes should be added when there is no container, got %v", out["volumes"])
+	}
+}
+
+// legacySecretServer is a fake API server that reports the named Secrets as
+// present (200) and every other Secret as absent (404). It fails the test if a
+// request reads a Secret's data (a non-metadata Accept) or hits a non-Secret
+// path, proving checkNoLegacySecrets is a metadata-only existence probe that
+// never pulls secret values to the leader.
+func legacySecretServer(t *testing.T, present map[string]bool) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/agentloop/secrets/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept"), "PartialObjectMetadata") {
+			t.Errorf("Secret existence check must ask for metadata only, got Accept=%q", r.Header.Get("Accept"))
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/agentloop/secrets/")
+		if present[name] {
+			// Metadata only — deliberately no "data" field, mirroring a real
+			// PartialObjectMetadata response.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"kind":       "PartialObjectMetadata",
+				"apiVersion": "meta.k8s.io/v1",
+				"metadata":   map[string]any{"name": name, "namespace": "agentloop"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "code": 404, "reason": "NotFound"})
+	})
+	return httptest.NewServer(mux)
+}
+
+func TestCheckNoLegacySecretsAllAbsent(t *testing.T) {
+	ts := legacySecretServer(t, map[string]bool{})
+	defer ts.Close()
+	c := &Client{BaseURL: ts.URL, Token: "t", Namespace: "agentloop", HTTPClient: &http.Client{Timeout: 2 * time.Second}}
+
+	if err := checkNoLegacySecrets(context.Background(), c, "agentloop", "acme", 42); err != nil {
+		t.Errorf("no legacy Secret present should be nil, got %v", err)
+	}
+}
+
+func TestCheckNoLegacySecretsRejects(t *testing.T) {
+	cases := []struct {
+		name    string
+		present string
+	}{
+		{"instance", "agentloop-worker-secrets"},
+		{"repo", "agentloop-repo-acme-secrets"},
+		{"issue", "agentloop-repo-acme-issue-42-secrets"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := legacySecretServer(t, map[string]bool{tc.present: true})
+			defer ts.Close()
+			c := &Client{BaseURL: ts.URL, Token: "t", Namespace: "agentloop", HTTPClient: &http.Client{Timeout: 2 * time.Second}}
+
+			err := checkNoLegacySecrets(context.Background(), c, "agentloop", "acme", 42)
+			if err == nil {
+				t.Fatalf("legacy Secret %q present should fail the dispatch", tc.present)
+			}
+			if !errors.Is(err, ErrLegacySecretName) {
+				t.Errorf("error should wrap ErrLegacySecretName, got %v", err)
+			}
+			// The message must name the offending Secret and the -env/-files fix.
+			msg := err.Error()
+			if !strings.Contains(msg, tc.present) {
+				t.Errorf("error should name the offending Secret %q, got %q", tc.present, msg)
+			}
+			if !strings.Contains(msg, "-env") || !strings.Contains(msg, "-files") {
+				t.Errorf("error should tell the operator to rename to -env or -files, got %q", msg)
+			}
+		})
+	}
+}
+
+func TestCheckNoLegacySecretsNoLoopName(t *testing.T) {
+	// A nameless loop only has the instance level; present it and confirm it is
+	// still detected.
+	ts := legacySecretServer(t, map[string]bool{"agentloop-worker-secrets": true})
+	defer ts.Close()
+	c := &Client{BaseURL: ts.URL, Token: "t", Namespace: "agentloop", HTTPClient: &http.Client{Timeout: 2 * time.Second}}
+
+	if err := checkNoLegacySecrets(context.Background(), c, "agentloop", "", 0); !errors.Is(err, ErrLegacySecretName) {
+		t.Errorf("nameless-loop instance legacy Secret should be rejected, got %v", err)
 	}
 }

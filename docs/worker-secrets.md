@@ -1,39 +1,48 @@
 # Worker secrets
 
 AgentLoop hands each worker (and the agent inside it) a set of **convention-named
-Secrets** — as env vars, as files, or both. The operator creates the Secrets
-out-of-band (`kubectl`/GitOps); AgentLoop only references them **by name**, so no
-secret value ever passes through the config DB or the leader process. Every
-reference is **optional**, so an absent Secret at any level is a plain no-op.
+Secrets** — some delivered as env vars, some mounted as files. The operator
+creates the Secrets out-of-band (`kubectl`/GitOps); AgentLoop only references
+them **by name**, so no secret value ever passes through the config DB or the
+leader process. Every reference is **optional**, so an absent Secret at any level
+is a plain no-op.
 
-## The three levels
+## Two families, one delivery path each
 
-Injected in order, most-specific last:
+Each Secret has **exactly one** delivery path, picked by its name suffix. A
+Secret can never leak the wrong way: an env Secret is never mounted, a file
+Secret is never put in the environment.
 
-| Secret name | scope |
+| Delivery | Secret names (instance / repo / issue) |
 |---|---|
-| `agentloop-worker-secrets` | instance-wide (every worker) |
-| `agentloop-repo-<loop>-secrets` | one repo (loop) |
-| `agentloop-repo-<loop>-issue-<n>-secrets` | one issue |
+| **env vars** (`envFrom`) | `agentloop-worker-env` · `agentloop-repo-<loop>-env` · `agentloop-repo-<loop>-issue-<n>-env` |
+| **files** (read-only volume) | `agentloop-worker-files` · `agentloop-repo-<loop>-files` · `agentloop-repo-<loop>-issue-<n>-files` |
 
 `<loop>` is the loop name run through dns1123. The repo/issue levels are only
 added when the loop name is non-empty.
 
-## Two ways each Secret is consumed
+### The three levels
 
-Pick per key, by where you want it to land.
+Both families share the same instance → repo → issue levels, injected in order,
+most-specific last:
 
-### As env vars — `envFrom`
+| Level | Scope |
+|---|---|
+| `agentloop-worker-<suffix>` | instance-wide (every worker) |
+| `agentloop-repo-<loop>-<suffix>` | one repo (loop) |
+| `agentloop-repo-<loop>-issue-<n>-<suffix>` | one issue |
 
-Every data key becomes an environment variable on the worker verbatim, which the
-agent inherits. On a duplicate key the more-specific level wins
-(issue > repo > instance), and container env still wins over all of them.
+### `-env` — env vars, via `envFrom`
 
-Use for tokens, API keys, base URLs.
+Every data key of an `-env` Secret becomes an environment variable on the worker
+verbatim, which the agent inherits. On a duplicate key the more-specific level
+wins (issue > repo > instance), and container env still wins over all of them.
 
-### As files — volume mount
+Use for tokens, API keys, base URLs, paths.
 
-Every data key becomes a file, read-only, under:
+### `-files` — files, via a read-only volume mount
+
+Every data key of a `-files` Secret becomes a file, read-only, under:
 
 ```
 /run/agentloop/secrets/instance/<key>
@@ -47,17 +56,40 @@ a kubeconfig, a TLS client cert, an SSH key, an `.npmrc`.
 Each level is a separate subdirectory (not one merged directory), so two levels
 may reuse the same key without colliding, and precedence stays explicit.
 
+A `-files` Secret **never** enters the environment. That is the whole point of
+the split: a file-shaped value (a raw kubeconfig) placed in an `-env` Secret
+would also surface as an environment variable — one the fixed
+`redact.SecretEnvVars` allowlist does not scrub — so a credential would land in
+the environment and in agent output. Keeping file-shaped values in the `-files`
+family removes that gap entirely (issue #1185).
+
 > **Not available in devcontainer mode.** Workers built by envbuilder rebuild
 > `/` and temp-remount every existing mount, which fails on read-only Secret
-> volumes (`temp remount: … permission denied`). So the **file** mounts are
-> skipped for devcontainer repos; their Secrets still arrive as **env vars**.
+> volumes (`temp remount: … permission denied`). So the `-files` mounts are
+> skipped for devcontainer repos; their `-env` Secrets still arrive as env vars.
 > File-shaped secrets in devcontainer mode need envbuilder ignore-path support.
+
+## Migration / breaking change
+
+The old `agentloop-*-secrets` name is **retired**. It injected the same Secret
+both as env vars *and* as files, which is exactly the leak above. It is no longer
+consumed at all, and a dispatch now **fails with a clear error** if such a Secret
+still exists — telling the operator to rename it:
+
+- keys the worker reads as **env vars** → move to the matching `-env` Secret;
+- keys the worker reads as **files** → move to the matching `-files` Secret.
+
+For example, split `agentloop-repo-acme-secrets` into
+`agentloop-repo-acme-env` (its token/URL keys) and `agentloop-repo-acme-files`
+(its kubeconfig/cert keys). This is a breaking change; the leader's existence
+check is metadata-only, so no secret value is read to detect the old name.
 
 ## Example: a read-only kubeconfig, per repo
 
 A tenant who owns a cluster grants a coding agent read-only access **without
 handing AgentLoop any cluster access** — the credential is just data in their
-own repo Secret.
+own repo Secret. The kubeconfig is file-shaped, so it goes in the `-files`
+family and never touches the environment.
 
 1. Against **their** cluster (where they have admin, the operator does not):
 
@@ -66,24 +98,26 @@ own repo Secret.
      kubeconfig --apply --long-lived -o kubeconfig agent-readonly
    ```
 
-2. Store it under key `kubeconfig` in their repo Secret:
+2. Store it under key `config` in their repo **files** Secret:
 
    ```sh
-   kubectl -n agentloop create secret generic agentloop-repo-<repo>-secrets \
-     --from-file=kubeconfig=./kubeconfig
+   kubectl -n agentloop create secret generic agentloop-repo-<repo>-files \
+     --from-file=config=./kubeconfig
    ```
 
-3. Their workers mount it at `/run/agentloop/secrets/repo/kubeconfig`. Point the
-   agent at it, e.g. via the repo Secret's env side too:
+3. Their workers mount it at `/run/agentloop/secrets/repo/config`. Point the
+   agent at it with `KUBECONFIG` on the repo **env** Secret — the path is not
+   itself a secret, so it belongs in `-env`:
 
-   ```
-   KUBECONFIG=/run/agentloop/secrets/repo/kubeconfig
+   ```sh
+   kubectl -n agentloop create secret generic agentloop-repo-<repo>-env \
+     --from-literal=KUBECONFIG=/run/agentloop/secrets/repo/config
    ```
 
 The agent can now `kubectl get ...` against that cluster, scoped to that repo's
-workers only. See the read-only role notes in the syself tool for what
-`read-all-except-secrets` allows (everything read except Secrets and
-exec/attach/port-forward/proxy).
+workers only. See the gitops `docs/cluster-access.md` use case, and the
+read-only role notes in the syself tool for what `read-all-except-secrets`
+allows (everything read except Secrets and exec/attach/port-forward/proxy).
 
 ## Example: read-only access to the production observability stack
 
@@ -95,11 +129,11 @@ pre-generated report (issue #1132). The query CLIs — `clickhouse-client` and
 credentials are injected here. `curl` (for VictoriaMetrics' Prometheus HTTP
 API) is already present.
 
-Put the endpoints and credentials on the **instance** Secret so every worker
-gets them (all access is read-only):
+These are all env vars, so put the endpoints and credentials on the **instance
+env** Secret so every worker gets them (all access is read-only):
 
 ```sh
-kubectl -n agentloop create secret generic agentloop-worker-secrets \
+kubectl -n agentloop create secret generic agentloop-worker-env \
   --from-literal=VICTORIAMETRICS_URL=http://10.0.0.10:8428 \
   --from-literal=PARCA_ADDR=10.0.0.10:7070 \
   --from-literal=OTEL_CLICKHOUSE_HOST=10.0.0.10 \

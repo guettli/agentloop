@@ -20,7 +20,7 @@
 ## Querying production observability (read-only)
 
 Workers can read the production observability stack **live** when the operator
-has provisioned the credentials into `agentloop-worker-secrets` (see
+has provisioned the credentials into `agentloop-worker-env` (see
 `docs/worker-secrets.md`). All access is **read-only** and reaches the `tc`
 cluster over WireGuard. The env vars are **optional** — check they are set
 before relying on them, and skip gracefully if the loop has not been granted
