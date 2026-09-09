@@ -263,13 +263,25 @@ func newRunIssueCmd() *cobra.Command {
 			keyDir := sessionSnapshotKeyDir(filepath.Dir(outputPath), session)
 			sessionsDir := acpxSessionsDir()
 			if err := restoreEnv(cmd.Context(), store, keyDir, sessionsDir, cloneDir); err != nil {
-				// A code replay conflict (base-branch drift) needs a human;
-				// escalate rather than resume on a broken tree.
-				err = fmt.Errorf("run-issue: restore environment snapshot: %w", err)
-				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+				var conflict *envsnap.ConflictError
+				if errors.As(err, &conflict) {
+					// The code delta could not be replayed onto the advanced base
+					// (same-line drift during a long run against a busy base branch).
+					// Restore already rolled the clone back to a clean base and kept
+					// the restored session, so resume the conversation on the clean
+					// tree rather than discarding the whole run: the agent re-adopts
+					// its pushed PR branch and rebuilds the uncommitted tail; its
+					// committed work is safe on the remote regardless (issue #1320).
+					fmt.Fprintf(os.Stderr, "run-issue: code delta could not be replayed (%v); resuming session-only on a clean base\n", conflict)
+				} else {
+					// A broken restore (I/O, gzip, missing manifest) leaves the
+					// environment unusable; escalate rather than resume blind.
+					err = fmt.Errorf("run-issue: restore environment snapshot: %w", err)
+					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
+					}
+					os.Exit(preflightExitCode)
 				}
-				os.Exit(preflightExitCode)
 			}
 			// Save exactly once — primarily after the run below, with the exit
 			// path as a backstop. The once-guard stops the backstop from
@@ -632,8 +644,8 @@ func workerRunBudget(spec agent.StartSpec) time.Duration {
 // tree into sessionsDir and the agent's working-tree delta onto the fresh clone
 // — keyed by the acpx session name. A first run for the session has no snapshot
 // yet, which is not an error. A code replay conflict is surfaced (as
-// *envsnap.ConflictError) so the caller escalates instead of resuming on a
-// broken tree.
+// *envsnap.ConflictError) with the clone already rolled back to a clean base, so
+// the caller resumes session-only rather than discarding the whole run.
 func restoreEnv(ctx context.Context, store runstore.RunStore, keyDir, sessionsDir, cloneDir string) error {
 	rc, err := store.GetSessionSnapshot(keyDir)
 	if errors.Is(err, os.ErrNotExist) {

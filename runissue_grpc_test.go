@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/guettli/agentloop/internal/envsnap"
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
@@ -207,6 +209,82 @@ func TestPrepareWorkerClone(t *testing.T) {
 	// origin points at the forge, not any local cache.
 	if got := gitOut(t, dest, "remote", "get-url", "origin"); got != bare {
 		t.Fatalf("origin = %q, want %q", got, bare)
+	}
+}
+
+// TestRestoreEnvConflictLeavesCleanTree is the #1320 regression: a code-delta
+// replay that conflicts with base-branch drift must surface *envsnap.ConflictError
+// with the clone rolled back to a clean base and the session restored — the
+// caller (RunE) then resumes session-only instead of discarding the whole run.
+func TestRestoreEnvConflictLeavesCleanTree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	git(t, "", "init", "--bare", "--initial-branch=main", origin)
+
+	// Seed main with one commit, then a working clone that tracks origin/main.
+	seed := filepath.Join(root, "seed")
+	git(t, "", "clone", origin, seed)
+	git(t, seed, "config", "user.email", "t@example.com")
+	git(t, seed, "config", "user.name", "tester")
+	if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, seed, "add", "-A")
+	git(t, seed, "commit", "-m", "base")
+	git(t, seed, "push", "origin", "HEAD:main")
+
+	clone := filepath.Join(root, "clone")
+	git(t, "", "clone", "--branch", "main", origin, clone)
+	// The agent edits base.txt; snapshot the environment (session + code delta).
+	if err := os.WriteFile(filepath.Join(clone, "base.txt"), []byte("agent version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "conv.json"), []byte(`{"resume":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var store runstore.FS
+	meta := filepath.Join(t.TempDir(), "loop", "issues", "1320.meta")
+	keyDir := sessionSnapshotKeyDir(filepath.Join(meta, "run-20260101T000000Z"), "agentloop-r-issue-1320-code")
+	if err := saveEnv(ctx, store, keyDir, src, clone); err != nil {
+		t.Fatalf("saveEnv: %v", err)
+	}
+
+	// Meanwhile a conflicting change lands on main.
+	other := filepath.Join(root, "other")
+	git(t, "", "clone", "--branch", "main", origin, other)
+	git(t, other, "config", "user.email", "t@example.com")
+	git(t, other, "config", "user.name", "tester")
+	if err := os.WriteFile(filepath.Join(other, "base.txt"), []byte("base version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, other, "add", "-A")
+	git(t, other, "commit", "-m", "drift")
+	git(t, other, "push", "origin", "HEAD:main")
+
+	// A fresh worker clone at the advanced tip resumes: the code delta conflicts.
+	fresh := filepath.Join(root, "fresh")
+	git(t, "", "clone", "--branch", "main", origin, fresh)
+	dest := filepath.Join(t.TempDir(), "sessions")
+
+	err := restoreEnv(ctx, store, keyDir, dest, fresh)
+	var conflict *envsnap.ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("expected *envsnap.ConflictError, got %v", err)
+	}
+	if got := gitOut(t, fresh, "status", "--porcelain"); got != "" {
+		t.Fatalf("clone not clean after conflict rollback: %q", got)
+	}
+	if body, err := os.ReadFile(filepath.Join(fresh, "base.txt")); err != nil || string(body) != "base version\n" {
+		t.Fatalf("clone not rolled back to base: base.txt=%q err=%v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "conv.json")); err != nil {
+		t.Fatalf("session not restored on conflict: %v", err)
 	}
 }
 

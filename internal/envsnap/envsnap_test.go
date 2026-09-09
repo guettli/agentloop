@@ -175,16 +175,25 @@ func TestReplayOntoAdvancedBase(t *testing.T) {
 	}
 }
 
-// TestReplayConflictEscalates: the agent and the base both changed the same
-// lines; Unpack must return *ConflictError rather than a broken tree.
-func TestReplayConflictEscalates(t *testing.T) {
+// TestReplayConflictResumesOnCleanBase: the agent and the base both changed the
+// same lines. Unpack must report *ConflictError, but rather than leave a broken
+// tree it rolls the clone back to a pristine base checkout — and the session
+// tree is still fully restored, so the caller can resume session-only.
+func TestReplayConflictResumesOnCleanBase(t *testing.T) {
 	origin, clone := newOriginAndClone(t)
 	if err := os.WriteFile(filepath.Join(clone, "base.txt"), []byte("agent version\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// An untracked file the failed apply would stage; it must not survive the
+	// rollback either.
+	if err := os.WriteFile(filepath.Join(clone, "extra.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessions := t.TempDir()
+	writeSessions(t, sessions)
 
 	var buf bytes.Buffer
-	if _, err := Pack(context.Background(), &buf, PackOptions{CloneDir: clone}); err != nil {
+	if _, err := Pack(context.Background(), &buf, PackOptions{SessionsDir: sessions, CloneDir: clone}); err != nil {
 		t.Fatalf("Pack: %v", err)
 	}
 
@@ -199,11 +208,28 @@ func TestReplayConflictEscalates(t *testing.T) {
 
 	fresh := filepath.Join(t.TempDir(), "fresh")
 	git(t, filepath.Dir(fresh), "clone", "--branch", "main", origin, "fresh")
+	restoredSessions := t.TempDir()
 
-	err := Unpack(context.Background(), &buf, UnpackOptions{CloneDir: fresh})
+	err := Unpack(context.Background(), &buf, UnpackOptions{SessionsDir: restoredSessions, CloneDir: fresh})
 	var conflict *ConflictError
 	if !errors.As(err, &conflict) {
 		t.Fatalf("expected *ConflictError, got %v", err)
+	}
+	// The clone is pristine base: the conflicting file holds the base version
+	// (no conflict markers), the staged untracked file is gone, and the tree is
+	// clean.
+	if got, err := os.ReadFile(filepath.Join(fresh, "base.txt")); err != nil || string(got) != "base version\n" {
+		t.Fatalf("clone not rolled back to base: base.txt=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(fresh, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("apply's staged file survived rollback (err=%v)", err)
+	}
+	if status := trim(git(t, fresh, "status", "--porcelain")); status != "" {
+		t.Fatalf("clone not clean after rollback: %q", status)
+	}
+	// The session tree still round-trips despite the code conflict.
+	if got, err := os.ReadFile(filepath.Join(restoredSessions, "s1", "conv.json")); err != nil || string(got) != `{"turns":3}` {
+		t.Fatalf("session not restored on conflict: %q err=%v", got, err)
 	}
 }
 

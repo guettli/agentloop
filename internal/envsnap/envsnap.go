@@ -22,9 +22,14 @@
 // tree plus the conversation, and the agent commits properly once it finishes.
 //
 // On restore the patch is applied to the fresh clone with `git apply --3way`,
-// so base-branch commits that landed while the run was in flight merge cleanly;
-// a genuine conflict surfaces as ConflictError for the caller to escalate rather
-// than resuming on a broken tree.
+// so base-branch commits that landed while the run was in flight merge cleanly.
+// A genuine conflict (the agent and the base changed the same lines during a
+// long run against a busy base branch) cannot be replayed onto the advanced
+// tip; rather than escalate to a human and discard the whole resume, Unpack
+// rolls the clone back to its pristine base checkout and reports ConflictError.
+// The already-restored session is kept, so the caller resumes the conversation
+// on a clean tree: the agent re-adopts its pushed PR branch and rebuilds the
+// uncommitted tail, and its committed work is safe on the remote regardless.
 package envsnap
 
 import (
@@ -108,8 +113,10 @@ type PackResult struct {
 
 // ConflictError is returned by Unpack when the code patch does not apply cleanly
 // onto the fresh clone — typically a merge conflict against base-branch commits
-// that landed while the run was in flight. The caller escalates instead of
-// resuming on a broken tree.
+// that landed while the run was in flight. Before returning it Unpack rolls the
+// clone back to its pristine base checkout, so it signals "the code delta was
+// dropped; resume session-only on a clean tree", not a broken working tree the
+// caller must escalate.
 type ConflictError struct {
 	Detail string
 }
@@ -304,18 +311,41 @@ func captureCodeDelta(ctx context.Context, dir string) (patch []byte, base strin
 
 // applyCodeDelta replays the captured patch onto the fresh clone. `git apply
 // --3way` applies cleanly when the base is unchanged and does a 3-way merge when
-// base-branch commits landed meanwhile; a real conflict is reported as
-// *ConflictError. --index leaves the result staged, matching the `git add -A`
-// state the agent was in.
+// base-branch commits landed meanwhile; a real conflict against base-branch
+// drift leaves the patch unapplied (or half-applied with conflict markers). In
+// that case the clone is rolled back to its pristine base checkout and a
+// *ConflictError is returned so the caller resumes session-only on a clean tree.
+// --index leaves a clean result staged, matching the `git add -A` state the
+// agent was in. A failure to even run git (missing binary, I/O) is a broken
+// worker environment rather than drift and is surfaced as-is.
 func applyCodeDelta(ctx context.Context, dir string, patch []byte) error {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "apply", "--3way", "--index", "--binary", "--whitespace=nowarn")
 	cmd.Stdin = bytes.NewReader(patch)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return &ConflictError{Detail: strings.TrimSpace(stderr.String())}
+	err := cmd.Run()
+	if err == nil {
+		return nil
 	}
-	return nil
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return fmt.Errorf("envsnap: run git apply: %w", err)
+	}
+	// git ran and rejected the patch: undo any partial `git apply --index`
+	// (staged hunks, conflict markers, files it added) so the resumed run sees a
+	// clean base checkout instead of a half-merged tree.
+	resetCloneToBase(ctx, dir)
+	return &ConflictError{Detail: strings.TrimSpace(stderr.String())}
+}
+
+// resetCloneToBase restores the fresh clone to its pristine, freshly-cloned
+// state (HEAD is still the base-branch tip; a failed `git apply` never commits).
+// Best-effort: the reset runs on the conflict path where the alternative is
+// discarding the resume entirely, so a failing cleanup command must not mask the
+// ConflictError the caller needs to see.
+func resetCloneToBase(ctx context.Context, dir string) {
+	_, _ = gitOut(ctx, dir, "reset", "--hard")
+	_, _ = gitOut(ctx, dir, "clean", "-fd")
 }
 
 // --- tar helpers ---
