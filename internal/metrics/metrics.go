@@ -202,6 +202,17 @@ type Registry struct {
 	// rule can page on `> 0` and recover automatically when it clears.
 	issuesNeedSupervisor metric.Int64Gauge
 
+	// dispatchFailures / lastSuccessfulDispatch make a worker dispatch that
+	// fails BEFORE a Pod exists observable. Such a failure (missing RBAC, a
+	// retired -secrets Secret, a bad template) escalates no run and moves none
+	// of the tick counters — the 2026-09 fleet outage was 100 % dispatch
+	// failure yet metrically indistinguishable from a healthy fleet (gitops#353).
+	// The gauge is the alerting primitive: it advances ONLY on a real Pod
+	// creation, so `time() - it` goes stale on a wedged loop where
+	// tick.last_finish (which advances on a failed dispatch too) does not.
+	dispatchFailures       metric.Int64Counter
+	lastSuccessfulDispatch metric.Int64Gauge
+
 	// forgemirror + webhook instruments, incremented continuously by the
 	// Reconciler / mirror / webhook receiver rather than folded in per tick.
 	forgeReconcile      metric.Int64Counter
@@ -297,6 +308,9 @@ func NewRegistry() *Registry {
 		tickFinish:   int64Gauge(m, "agentloop.tick.last_finish_timestamp", "Unix time of the most recent tick completion. Alert on time() - this.", "s"),
 
 		issuesNeedSupervisor: int64Gauge(m, "agentloop.issues.need_supervisor", "Issues currently carrying SupervisorLabel. Alert on > 0 (see docs/alerting).", ""),
+
+		dispatchFailures:       int64Counter(m, "agentloop.dispatch_failures", "Worker dispatches that failed before a Pod was created, by loop and reason (rbac_forbidden|legacy_secret|template|other). A pre-Pod failure moves no other counter, so a non-zero rate here is the only signal a loop cannot start workers at all."),
+		lastSuccessfulDispatch: int64Gauge(m, "agentloop.last_successful_dispatch_timestamp", "Unix time a worker was last successfully dispatched (Job created) for a loop. Advances only on a real dispatch (unlike tick.last_finish); alert on time() - this while the loop has open input.", "s"),
 
 		forgeReconcile:      int64Counter(m, "forgemirror.reconcile", "Reconciler GETs by result (ok|error)."),
 		forgeReconcileStuck: int64Counter(m, "forgemirror.reconcile_stuck", "Dirty keys crossing a repeated-failure milestone (issue #672)."),
@@ -510,6 +524,34 @@ func (r *Registry) IncAlertRejected(reason string) {
 		return
 	}
 	r.alertRejected.Add(context.Background(), 1, metric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// ---- dispatch health (issue #1331) -----------------------------------------
+
+// IncDispatchFailure counts one worker dispatch that failed before a Pod was
+// created for loop, by coarse reason (rbac_forbidden | legacy_secret | template
+// | other). It is the counterpart of RecordDispatchSuccess: together they make
+// a pre-Pod dispatch failure — which escalates no run and moves no tick counter
+// — visible. See gitops#353.
+func (r *Registry) IncDispatchFailure(loop, reason string) {
+	if r == nil {
+		return
+	}
+	r.dispatchFailures.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("loop", loop), attribute.String("reason", reason)))
+}
+
+// RecordDispatchSuccess stamps loop's most recent successful worker-Pod
+// creation with the current time. It advances only here, so a loop whose
+// dispatches all fail leaves this gauge stale even though tick.last_finish
+// keeps refreshing — the property that lets `time() - this` alert on a wedged
+// loop.
+func (r *Registry) RecordDispatchSuccess(loop string) {
+	if r == nil {
+		return
+	}
+	r.lastSuccessfulDispatch.Record(context.Background(), r.now().Unix(),
+		metric.WithAttributes(attribute.String("loop", loop)))
 }
 
 // ---- forge API instrumentation (issue #512) --------------------------------

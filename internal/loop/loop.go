@@ -2038,10 +2038,19 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 				// the per-run Web UI still shows a human-readable reason
 				// instead of an empty "Transcript is empty." page (#602).
 				reason := sf.Reason
-				if reason == "" {
-					reason = "no-result"
-				}
 				msg := sf.Message
+				if reason == "" {
+					// No classifier signal. If startOne already recorded a
+					// pre-Pod dispatch failure (issue #1331), keep its real
+					// cause (missing RBAC, a retired -secrets Secret, …) rather
+					// than clobbering the sidecar with the generic "no parseable
+					// result" — that cause is what the supervisor needs.
+					if prev, ok := readStartFailure(runDir); ok && prev.Reason == "DispatchFailed" {
+						reason, msg = prev.Reason, prev.Message
+					} else {
+						reason = "no-result"
+					}
+				}
 				if msg == "" {
 					msg = fmt.Sprintf("the agent run did not produce a parseable result: %v", err)
 				}
@@ -2058,10 +2067,19 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		runBranch, runErrorKind = "no-result", "other"
 		var base string
-		if sf.Message != "" {
+		switch {
+		case sf.Message != "":
 			base = fmt.Sprintf("agentloop: %s", sf.Message) + stderrTail(runDir)
-		} else {
-			base = fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
+		default:
+			// Prefer a pre-Pod dispatch cause recorded by startOne (#1331) over
+			// the generic read error, so the escalation names the real reason
+			// (e.g. a retired -secrets Secret) instead of "could not read the
+			// agent output", which sent operators to a Pod log that never existed.
+			if prev, ok := readStartFailure(runDir); ok && prev.Reason == "DispatchFailed" && prev.Message != "" {
+				base = fmt.Sprintf("agentloop: %s", prev.Message) + stderrTail(runDir)
+			} else {
+				base = fmt.Sprintf("agentloop: could not read the agent output: %v", err) + stderrTail(runDir)
+			}
 		}
 		return r.retryOrFail(ctx, p, issue, base)
 	}
@@ -5578,6 +5596,30 @@ func (r *Runner) infraNextAttempt(n int) (time.Time, bool, error) {
 	return t, true, nil
 }
 
+// classifyDispatchFailure maps a pre-Pod dispatch error to a coarse,
+// low-cardinality metric reason (see Registry.IncDispatchFailure). It matches
+// on the error text rather than a typed error so internal/loop stays decoupled
+// from internal/k8s — the dispatcher is reached only through the
+// agent.Dispatcher interface, and other backends produce different concrete
+// errors. Unknown shapes fall through to "other" rather than growing the label
+// set.
+func classifyDispatchFailure(err error) string {
+	if err == nil {
+		return "none"
+	}
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "legacy agentloop-*-secrets"):
+		return "legacy_secret"
+	case strings.Contains(s, "Forbidden") || strings.Contains(s, "403"):
+		return "rbac_forbidden"
+	case strings.Contains(s, "job template") || strings.Contains(s, "pod-spec.json") || strings.Contains(s, "no PodSpec"):
+		return "template"
+	default:
+		return "other"
+	}
+}
+
 func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Issue, stackParent *StackParent) error {
 	n := issue.Number
 
@@ -5682,7 +5724,23 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 		TimeoutSecs: promptTimeoutSecs(p),
 	})
 	if err != nil {
+		// Dispatch failed before a worker Pod exists (missing RBAC, a retired
+		// -secrets Secret, a bad template, …). This path escalates no run and
+		// increments no tick counter, so record it explicitly (issue #1331):
+		// a dispatch-failure metric so a wedged loop is alertable (gitops#353),
+		// and a start-failure.json sidecar so the run dir / per-run page carry
+		// the real cause rather than a later, generic "no output" note.
+		if r.Metrics != nil {
+			r.Metrics.IncDispatchFailure(r.Repo.Name, classifyDispatchFailure(err))
+		}
+		writeStartFailure(runDir, agent.StartFailure{
+			Reason:  "DispatchFailed",
+			Message: fmt.Sprintf("worker dispatch failed before the Pod was created: %v", err),
+		}, "unknown", r.now())
 		return err
+	}
+	if r.Metrics != nil {
+		r.Metrics.RecordDispatchSuccess(r.Repo.Name)
 	}
 	r.stats.started++
 
