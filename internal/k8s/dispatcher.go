@@ -308,6 +308,20 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 	// ignore-path support (follow-up).
 	if !d.Devcontainer {
 		podSpec = injectSecretVolume(podSpec, d.LoopName, issue.Number)
+	} else if present, err := presentFileSecrets(ctx, d.Client, d.Namespace, d.LoopName, issue.Number); err != nil {
+		// A probe failure is not fatal — the run can still start with its
+		// -env Secrets; just note we could not check.
+		slog.WarnContext(ctx, "could not check for -files Secrets skipped in devcontainer mode",
+			"component", "dispatcher", "loop", d.LoopName, "issue", issue.Number, "err", err)
+	} else if len(present) > 0 {
+		// injectSecretVolume was skipped (envbuilder can't temp-remount a
+		// read-only Secret volume), so these -files Secrets exist but are NOT
+		// delivered to this devcontainer worker. Warn loudly rather than let
+		// the drop stay invisible and surface later as a confusing "file not
+		// found" inside the run (issue #1330). Move the keys to a -env Secret,
+		// or disable devcontainer mode for this loop.
+		slog.WarnContext(ctx, "-files Secret(s) exist but are NOT delivered to a devcontainer worker (injectSecretVolume is skipped); move the keys to a -env Secret or disable devcontainer mode — issue #1330",
+			"component", "dispatcher", "loop", d.LoopName, "issue", issue.Number, "secrets", present)
 	}
 	// A PV-free worker winds down at (budget - DefaultWindDown) to snapshot the
 	// environment before the wall (issue #1200). Set
