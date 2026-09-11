@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"github.com/guettli/agentloop/internal/agent"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/configdb"
 )
@@ -421,5 +423,62 @@ func TestWorkerPreflightSkipsBlankProbes(t *testing.T) {
 
 	if err := workerPreflight(context.Background(), dir, []string{"", "  "}); err != nil {
 		t.Fatalf("blank probes should be skipped, got: %v", err)
+	}
+}
+
+// TestWorkerPreflightProbeFailureRoutesToPreflightKind pins the behaviour the
+// whole feature exists for: a failing capability probe flows through the same
+// writePreflightFailure path the git/tools/helper checks use, so the run
+// terminates with errorKind == preflightErrorKind (the budget-preserving,
+// loud-escalation lane) rather than looking like an agent error. Mirrors the
+// runissue main loop (workerPreflight err -> writePreflightFailure).
+func TestWorkerPreflightProbeFailureRoutesToPreflightKind(t *testing.T) {
+	disableBasicToolsCheck(t)
+	clone := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", clone)
+
+	pfErr := workerPreflight(context.Background(), clone, []string{"echo boom >&2; exit 1"})
+	if pfErr == nil {
+		t.Fatal("workerPreflight succeeded with a failing probe, want error")
+	}
+
+	run := filepath.Join(t.TempDir(), "run")
+	if err := os.MkdirAll(run, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(run, "output.json")
+	if err := writePreflightFailure(outPath, filepath.Join(run, "stderr"), pfErr); err != nil {
+		t.Fatalf("writePreflightFailure: %v", err)
+	}
+	res, err := agent.ReadResult(run)
+	if err != nil {
+		t.Fatalf("ReadResult: %v", err)
+	}
+	if res.ErrorKind != preflightErrorKind {
+		t.Errorf("ErrorKind = %q, want %q (must route to the budget-preserving lane)", res.ErrorKind, preflightErrorKind)
+	}
+	if !strings.Contains(res.ErrorMessage, "capability probe") {
+		t.Errorf("ErrorMessage should name the probe failure, got: %q", res.ErrorMessage)
+	}
+}
+
+// TestWorkerPreflightProbeTimeout: a probe that hangs past preflightCommandTimeout
+// is killed and reported as a timeout (naming the cap), not as the opaque
+// "signal: killed" a bare SIGKILL would surface.
+func TestWorkerPreflightProbeTimeout(t *testing.T) {
+	disableBasicToolsCheck(t)
+	clone := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", clone)
+
+	prev := preflightCommandTimeout
+	preflightCommandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { preflightCommandTimeout = prev })
+
+	err := workerPreflight(context.Background(), clone, []string{"sleep 30"})
+	if err == nil {
+		t.Fatal("workerPreflight succeeded on a hanging probe, want timeout error")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error should report a timeout, got: %v", err)
 	}
 }

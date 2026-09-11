@@ -94,7 +94,10 @@ type Config struct {
 	// retries one slow CI round-trip at a time. Each entry is run via `sh -c`,
 	// so it may use a pipeline or arguments (e.g. "task analyze --help",
 	// "dart --version"). Empty (the default) runs only the built-in basic-tool
-	// checks, so existing repos are unaffected.
+	// checks, so existing repos are unaffected. A failing probe's combined
+	// output tail is quoted into the (operator- and forge-visible) escalation,
+	// so a probe should not print secrets — prefer a "--version"/"--help" that
+	// proves reachability without dumping the environment.
 	PreflightCommands []string
 
 	// RateLimitWindow and RateLimitMax bound the per-issue agent start rate

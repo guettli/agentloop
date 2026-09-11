@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -463,8 +465,9 @@ func workerPreflight(ctx context.Context, cloneDir string, preflightCmds []strin
 // preflightCommandTimeout bounds a single capability probe. Probes are meant to
 // be cheap "is the toolchain reachable" checks (a --version, a --help), not the
 // full validation run, so a probe that hangs past this is itself a broken
-// environment and is failed as such.
-const preflightCommandTimeout = 2 * time.Minute
+// environment and is failed as such. A var (not a const) so tests can shrink it
+// without waiting the wall-clock out.
+var preflightCommandTimeout = 2 * time.Minute
 
 // runPreflightCommands runs each operator-declared probe via `sh -c` in the
 // clone. The first non-zero exit fails the preflight, naming the command and a
@@ -481,8 +484,30 @@ func runPreflightCommands(ctx context.Context, cloneDir string, cmds []string) e
 		cctx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
 		probe := exec.CommandContext(cctx, "sh", "-c", c)
 		probe.Dir = cloneDir // run in the repo, where its Taskfile/tooling lives
+		// Run the probe in its own process group and, on timeout, SIGKILL the
+		// whole group. Otherwise `sh -c` grandchildren (a `sleep`, a backgrounded
+		// build) that inherited the output pipe keep it open, and CombinedOutput
+		// blocks long past the deadline waiting for EOF — the timeout would not
+		// actually bound wall-clock. WaitDelay is a backstop: if a process still
+		// lingers after the group kill, force-close the pipes so Wait returns.
+		probe.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		probe.Cancel = func() error {
+			if probe.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-probe.Process.Pid, syscall.SIGKILL)
+		}
+		probe.WaitDelay = 5 * time.Second
 		out, err := probe.CombinedOutput()
+		timedOut := cctx.Err() == context.DeadlineExceeded
 		cancel()
+		if timedOut {
+			// A SIGKILLed probe returns "signal: killed", which hides the real
+			// cause; name the cap so the operator knows to speed the probe up or
+			// fix the environment it is waiting on.
+			return fmt.Errorf("worker preflight: capability probe %q timed out after %s\n%s",
+				c, preflightCommandTimeout, strings.TrimSpace(tailString(string(out), 2000)))
+		}
 		if err != nil {
 			return fmt.Errorf("worker preflight: capability probe %q failed: %w\n%s",
 				c, err, strings.TrimSpace(tailString(string(out), 2000)))
@@ -491,14 +516,20 @@ func runPreflightCommands(ctx context.Context, cloneDir string, cmds []string) e
 	return nil
 }
 
-// tailString returns the last n bytes of s (whole string when shorter), so a
-// probe's failure message quotes the end of its output — where the actual error
-// usually is — without flooding the escalation comment.
+// tailString returns roughly the last n bytes of s (whole string when shorter),
+// so a probe's failure message quotes the end of its output — where the actual
+// error usually is — without flooding the escalation comment. It advances to the
+// next UTF-8 rune boundary so the tail never begins mid-sequence (which would
+// render as U+FFFD in the escalation text).
 func tailString(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[len(s)-n:]
+	t := s[len(s)-n:]
+	for len(t) > 0 && !utf8.RuneStart(t[0]) {
+		t = t[1:]
+	}
+	return t
 }
 
 // missingBasicTools returns the subset of tools that are not resolvable as

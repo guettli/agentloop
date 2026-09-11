@@ -488,14 +488,14 @@ func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
 	}
 }
 
-// stringSliceOrEmpty guarantees the marshalled JSON emits [] instead of null,
-// matching the required-fields contract in the OpenAPI schema (which forbids
-// null via additionalProperties: false + omitting nullable).
 // ptrStringSlice returns a pointer to s, for an optional array field in a
 // generated request/response struct (nil would omit it; we always surface the
 // list, empty included, on the read side).
 func ptrStringSlice(s []string) *[]string { return &s }
 
+// stringSliceOrEmpty guarantees the marshalled JSON emits [] instead of null,
+// matching the required-fields contract in the OpenAPI schema (which forbids
+// null via additionalProperties: false + omitting nullable).
 func stringSliceOrEmpty(s []string) []string {
 	if s == nil {
 		return []string{}
