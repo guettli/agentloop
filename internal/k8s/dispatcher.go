@@ -1550,6 +1550,13 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 		"--output", spec.OutputPath,
 		"--stderr", spec.StderrPath,
 	}
+	// Per-repo capability probes workerPreflight runs on the fresh clone before
+	// the agent (StartSpec.PreflightCommands, set at the loop's dispatch
+	// chokepoint from config). One --preflight-cmd per command; appended before
+	// the mode-specific args so both fs and grpc workers carry them.
+	for _, c := range spec.PreflightCommands {
+		args = append(args, "--preflight-cmd", c)
+	}
 	if grpc != nil {
 		// PV-free worker: it fetches the prompt + acpx-config from the RunStore
 		// (so no --acpx-config path) and clones the repo itself. RUNSTORE_ENDPOINT

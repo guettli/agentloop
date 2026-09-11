@@ -2543,3 +2543,54 @@ func TestWatchdogGraceOrdersTimeouts(t *testing.T) {
 		})
 	}
 }
+
+// TestRunIssueArgsForwardsPreflightCommands: StartSpec.PreflightCommands become
+// repeated --preflight-cmd args (in order) for both worker modes, so the worker
+// runs the repo's capability probes in workerPreflight before the agent starts.
+func TestRunIssueArgsForwardsPreflightCommands(t *testing.T) {
+	spec := agent.StartSpec{
+		Session:           "s",
+		CloneDir:          "/clone",
+		PromptPath:        "/p",
+		OutputPath:        "/o",
+		StderrPath:        "/e",
+		PreflightCommands: []string{"task analyze --help", "dart --version"},
+	}
+	for _, tc := range []struct {
+		name string
+		grpc *GRPCWorkerConfig
+	}{
+		{"fs", nil},
+		{"grpc", &GRPCWorkerConfig{RepoURL: "u", HeadBranch: "main", CredentialHelper: "!x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := runIssueArgs(agent.Issue{Number: 7}, spec, "", tc.grpc)
+			var got []string
+			for i := range len(args) - 1 {
+				if args[i] == "--preflight-cmd" {
+					got = append(got, args[i+1])
+				}
+			}
+			want := []string{"task analyze --help", "dart --version"}
+			if len(got) != len(want) {
+				t.Fatalf("--preflight-cmd values = %v, want %v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("--preflight-cmd[%d] = %q, want %q", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestRunIssueArgsNoPreflightWhenUnset: an empty PreflightCommands adds no
+// --preflight-cmd args, so repos that declare none are unchanged.
+func TestRunIssueArgsNoPreflightWhenUnset(t *testing.T) {
+	args := runIssueArgs(agent.Issue{Number: 1}, agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, "", nil)
+	for _, a := range args {
+		if a == "--preflight-cmd" {
+			t.Fatalf("unexpected --preflight-cmd in %v", args)
+		}
+	}
+}

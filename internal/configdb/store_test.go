@@ -145,6 +145,11 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE repo DROP COLUMN sre_alerts_enabled`); err != nil {
 		t.Fatalf("drop sre_alerts_enabled column: %v", err)
 	}
+	// v13's CREATE TABLE is likewise not idempotent; drop it so the
+	// re-migration re-creates it cleanly (per-repo preflight commands).
+	if _, err := s.write.Exec(`DROP TABLE repo_preflight_command`); err != nil {
+		t.Fatalf("drop repo_preflight_command table: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -472,6 +477,10 @@ func TestEditSectionRoundTrip(t *testing.T) {
 		t.Errorf("SupervisorNotifyURLs drifted: got %v want %v",
 			got.Config.SupervisorNotifyURLs, orig.Config.SupervisorNotifyURLs)
 	}
+	if !reflect.DeepEqual(got.Config.PreflightCommands, orig.Config.PreflightCommands) {
+		t.Errorf("PreflightCommands drifted: got %v want %v",
+			got.Config.PreflightCommands, orig.Config.PreflightCommands)
+	}
 	if got.Config.WebhookSecret != orig.Config.WebhookSecret {
 		t.Errorf("WebhookSecret drifted: got %q want %q",
 			got.Config.WebhookSecret, orig.Config.WebhookSecret)
@@ -797,6 +806,7 @@ func fullyPopulatedRepo() *config.Repo {
 			BotUsername:          "agentloop-bot",
 			ExclusionLabels:      []string{"skip", "duplicate"},
 			HeadBranch:           "main",
+			PreflightCommands:    []string{"task analyze --help", "dart --version"},
 			RateLimitWindow:      2 * time.Hour,
 			RateLimitMax:         42,
 			MaxIssueCostUSD:      12.5,
