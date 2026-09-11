@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -342,6 +343,28 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 	}
 	if _, ok := cm.Data["pod-spec.json"]; !ok {
 		return nil, fmt.Errorf("scheduler: job template %q has no pod-spec.json key", opts.JobTemplate)
+	}
+	// Preflight the dispatcher's RBAC once at startup. A missing verb (e.g. the
+	// "get secrets" the legacy-secret probe needs) otherwise 403s silently on
+	// every dispatch — the 2026-09 outage (gitops#351) wedged the whole fleet
+	// this way with no clear signal. Log loudly rather than fail: a transient
+	// AuthZ-API error must not take down an otherwise-healthy daemon, and RBAC
+	// is normally granted, so a false hard-stop would be its own outage. The
+	// per-dispatch checks and the dispatch_failures metric (issue #1331) remain
+	// the backstop if a permission is revoked after boot.
+	if denied, err := k8s.PreflightDispatchRBAC(ctx, client, client.Namespace); err != nil {
+		slog.WarnContext(ctx, "dispatch RBAC preflight could not complete",
+			"component", "scheduler", "namespace", client.Namespace, "err", err)
+	} else if len(denied) > 0 {
+		names := make([]string, len(denied))
+		for i, p := range denied {
+			names[i] = p.String()
+		}
+		slog.ErrorContext(ctx, "dispatch RBAC preflight: missing permissions — worker dispatch will fail until the daemon Role grants them",
+			"component", "scheduler", "namespace", client.Namespace, "missing", strings.Join(names, ", "))
+	} else {
+		slog.InfoContext(ctx, "dispatch RBAC preflight ok",
+			"component", "scheduler", "namespace", client.Namespace)
 	}
 	return func(r *config.Repo) (agent.Dispatcher, error) {
 		d, err := k8s.NewJobDispatcher(ctx, client, client.Namespace, r.Name, opts.JobTemplate, binary, r.Config.WorkerImage, r.Config.Devcontainer)

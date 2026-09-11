@@ -195,6 +195,114 @@ func (c *Client) SecretExists(ctx context.Context, namespace, name string) (bool
 	return true, nil
 }
 
+// selfSubjectAccessReview is the minimal authorization.k8s.io/v1 shape: the
+// same object is sent (spec) and echoed back with .status populated.
+type selfSubjectAccessReview struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Spec       struct {
+		ResourceAttributes resourceAttributes `json:"resourceAttributes"`
+	} `json:"spec"`
+	Status struct {
+		Allowed bool   `json:"allowed"`
+		Reason  string `json:"reason,omitempty"`
+	} `json:"status"`
+}
+
+type resourceAttributes struct {
+	Namespace   string `json:"namespace,omitempty"`
+	Verb        string `json:"verb"`
+	Group       string `json:"group,omitempty"`
+	Resource    string `json:"resource"`
+	Subresource string `json:"subresource,omitempty"`
+}
+
+// CanI asks the API server, via a SelfSubjectAccessReview, whether the identity
+// this Client authenticates as may perform verb on group/resource[/subresource]
+// in namespace (group "" is the core API group). It is how a startup preflight
+// turns a silently-missing permission — which otherwise 403s once per dispatch,
+// forever — into one loud line at boot. The bool is meaningful only when err is
+// nil.
+func (c *Client) CanI(ctx context.Context, namespace, verb, group, resource, subresource string) (bool, error) {
+	var review selfSubjectAccessReview
+	review.APIVersion = "authorization.k8s.io/v1"
+	review.Kind = "SelfSubjectAccessReview"
+	review.Spec.ResourceAttributes = resourceAttributes{
+		Namespace:   namespace,
+		Verb:        verb,
+		Group:       group,
+		Resource:    resource,
+		Subresource: subresource,
+	}
+	const path = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+	if err := c.do(ctx, http.MethodPost, path, &review, &review); err != nil {
+		return false, err
+	}
+	return review.Status.Allowed, nil
+}
+
+// DispatchPermission is one (verb, group, resource[/subresource]) the worker
+// dispatcher requires in its namespace.
+type DispatchPermission struct {
+	Verb, Group, Resource, Subresource string
+}
+
+// String renders a permission as "verb resource[/subresource]" (group elided
+// when core), for a compact log line.
+func (p DispatchPermission) String() string {
+	res := p.Resource
+	if p.Subresource != "" {
+		res += "/" + p.Subresource
+	}
+	if p.Group != "" {
+		res += "." + p.Group
+	}
+	return p.Verb + " " + res
+}
+
+// RequiredDispatchPermissions is the RBAC the JobDispatcher exercises to start a
+// worker: create/list/delete worker Jobs, read their Pods + logs, read the job
+// template ConfigMap, and the metadata-only Secret existence probe
+// (checkNoLegacySecrets). Missing any of these fails a dispatch before a Pod is
+// created; the 2026-09 fleet outage was exactly the "get secrets" row.
+func RequiredDispatchPermissions() []DispatchPermission {
+	return []DispatchPermission{
+		{"create", "batch", "jobs", ""}, // Start: create the worker Job
+		{"get", "batch", "jobs", ""},    // Classify / deadlineAfterStart: GetJob
+		{"list", "batch", "jobs", ""},   // Adopt: list worker Jobs
+		{"delete", "batch", "jobs", ""}, // Cleanup: delete a finished Job
+		{"watch", "batch", "jobs", ""},  // liveness watch
+		{"list", "", "pods", ""},        // ListPodsForJob (label selector)
+		{"get", "", "pods", "log"},      // Diagnostics: worker Pod log
+		{"get", "", "configmaps", ""},   // job-template ConfigMap probe
+		{"get", "", "secrets", ""},      // checkNoLegacySecrets existence probe
+	}
+	// Deliberately NOT included: events (list) is best-effort diagnostics
+	// (collectEvents) and is not granted by the daemon Role, so requiring it
+	// would warn on every start for a non-dispatch-gating capability.
+}
+
+// PreflightDispatchRBAC returns the subset of RequiredDispatchPermissions the
+// Client is NOT allowed in namespace. An empty slice with a nil error means all
+// required permissions are granted. A review that could not be evaluated is
+// folded into the returned error but does not stop the remaining checks, so one
+// pass reports the full picture.
+func PreflightDispatchRBAC(ctx context.Context, c *Client, namespace string) ([]DispatchPermission, error) {
+	var denied []DispatchPermission
+	var errs []error
+	for _, p := range RequiredDispatchPermissions() {
+		allowed, err := c.CanI(ctx, namespace, p.Verb, p.Group, p.Resource, p.Subresource)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("review %q: %w", p, err))
+			continue
+		}
+		if !allowed {
+			denied = append(denied, p)
+		}
+	}
+	return denied, errors.Join(errs...)
+}
+
 // getWithAccept issues a GET with a caller-supplied Accept header, discarding
 // the response body — callers that only need existence (SecretExists) do not
 // decode it. It mirrors do's auth handling (Bearer only when the in-cluster

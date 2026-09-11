@@ -211,3 +211,30 @@ func TestRegistryNilSafe(t *testing.T) {
 	r.RecordTick("agentloop", Snapshot{Started: 1}, time.Second, time.Now(), nil)
 	r.SetClock(time.Now)
 }
+
+func TestDispatchHealthMetrics(t *testing.T) {
+	r := NewRegistry()
+
+	// A failed dispatch: one counter increment, labelled by loop+reason.
+	r.IncDispatchFailure("alpha", "rbac_forbidden")
+	r.IncDispatchFailure("alpha", "rbac_forbidden")
+	r.IncDispatchFailure("alpha", "legacy_secret")
+
+	// A successful dispatch stamps the gauge with the (overridden) clock.
+	r.SetClock(func() time.Time { return time.Unix(1700000000, 0) })
+	r.RecordDispatchSuccess("alpha")
+
+	mustContain(t, scrape(t, r),
+		`agentloop_dispatch_failures_total{loop="alpha",reason="rbac_forbidden"} 2`,
+		`agentloop_dispatch_failures_total{loop="alpha",reason="legacy_secret"} 1`,
+		`agentloop_last_successful_dispatch_timestamp_seconds{loop="alpha"} 1.7e+09`,
+	)
+}
+
+func TestDispatchHealthNilSafe(t *testing.T) {
+	var r *Registry
+	// The loop guards with `if r.Metrics != nil`, but the methods must also be
+	// nil-safe like every other recorder here.
+	r.IncDispatchFailure("alpha", "other")
+	r.RecordDispatchSuccess("alpha")
+}
