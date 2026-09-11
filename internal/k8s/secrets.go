@@ -214,6 +214,27 @@ func checkNoLegacySecrets(ctx context.Context, client *Client, namespace, loopNa
 	return fmt.Errorf("%w (found: %v)", ErrLegacySecretName, found)
 }
 
+// presentFileSecrets returns the names of the "-files" family Secrets that
+// actually exist for a run. It is the metadata-only probe (like
+// checkNoLegacySecrets) behind the devcontainer warning in Start: a "-files"
+// Secret is silently dropped for a devcontainer worker (injectSecretVolume is
+// skipped there — envbuilder can't temp-remount a read-only Secret volume), so
+// the daemon warns when one exists rather than leaving the drop invisible
+// (issue #1330). Zero present returns an empty slice.
+func presentFileSecrets(ctx context.Context, client *Client, namespace, loopName string, issueNumber int) ([]string, error) {
+	var found []string
+	for _, level := range fileSecretLevels(loopName, issueNumber) {
+		exists, err := client.SecretExists(ctx, namespace, level.name)
+		if err != nil {
+			return nil, fmt.Errorf("k8s: check for -files Secret %q: %w", level.name, err)
+		}
+		if exists {
+			found = append(found, level.name)
+		}
+	}
+	return found, nil
+}
+
 // secretRef builds an optional envFrom secretRef entry in PodSpec map form.
 func secretRef(name string) map[string]any {
 	return map[string]any{

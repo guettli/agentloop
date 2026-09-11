@@ -341,3 +341,33 @@ func TestCheckNoLegacySecretsNoLoopName(t *testing.T) {
 		t.Errorf("nameless-loop instance legacy Secret should be rejected, got %v", err)
 	}
 }
+
+func TestPresentFileSecrets(t *testing.T) {
+	// Only the per-repo -files Secret exists; the instance and per-issue levels
+	// do not. presentFileSecrets must return exactly the one present.
+	ts := legacySecretServer(t, map[string]bool{"agentloop-repo-sharedinbox-files": true})
+	defer ts.Close()
+	c := &Client{BaseURL: ts.URL, Token: "t", Namespace: "agentloop", HTTPClient: &http.Client{Timeout: 2 * time.Second}}
+
+	got, err := presentFileSecrets(context.Background(), c, "agentloop", "sharedinbox", 42)
+	if err != nil {
+		t.Fatalf("presentFileSecrets: %v", err)
+	}
+	if len(got) != 1 || got[0] != "agentloop-repo-sharedinbox-files" {
+		t.Fatalf("want [agentloop-repo-sharedinbox-files], got %v", got)
+	}
+}
+
+func TestPresentFileSecretsNoneExist(t *testing.T) {
+	ts := legacySecretServer(t, map[string]bool{})
+	defer ts.Close()
+	c := &Client{BaseURL: ts.URL, Token: "t", Namespace: "agentloop", HTTPClient: &http.Client{Timeout: 2 * time.Second}}
+
+	got, err := presentFileSecrets(context.Background(), c, "agentloop", "sharedinbox", 42)
+	if err != nil {
+		t.Fatalf("presentFileSecrets: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("want none present, got %v", got)
+	}
+}
