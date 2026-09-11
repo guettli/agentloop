@@ -501,6 +501,16 @@ type StartSpec struct {
 	// non-issue lanes — every lane shares issue and loop labels but must never
 	// be conflated (issue #852). Empty is treated as KindIssue.
 	Kind string
+
+	// PreflightCommands are the repo's per-run capability probes
+	// (config.Repo.Config.PreflightCommands), forwarded to the worker as
+	// repeated --preflight-cmd args so workerPreflight runs them on the fresh
+	// clone before the agent starts. A non-zero exit fails the run with the
+	// worker_preflight_failed reason rather than letting the agent run blind.
+	// Empty leaves only the built-in basic-tool checks (unchanged behaviour).
+	// The loop's dispatch chokepoint populates this from the repo config, so
+	// every lane (issue, resume, CI-fix, answer, chat) carries it uniformly.
+	PreflightCommands []string
 }
 
 // KindIssue, KindAnswer and KindChat are the recognised values for

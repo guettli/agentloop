@@ -62,7 +62,7 @@ func TestWorkerPreflightPassesWithAbsoluteHelper(t *testing.T) {
 	helper := "!'" + exe + "' git-credential"
 	runIssueGit(t, dir, "config", "--local", "credential.helper", helper)
 
-	if err := workerPreflight(context.Background(), dir); err != nil {
+	if err := workerPreflight(context.Background(), dir, nil); err != nil {
 		t.Fatalf("workerPreflight: unexpected error: %v", err)
 	}
 }
@@ -80,7 +80,7 @@ func TestWorkerPreflightRejectsMissingHelperBinary(t *testing.T) {
 	helper := "!'" + missing + "' git-credential"
 	runIssueGit(t, dir, "config", "--local", "credential.helper", helper)
 
-	err := workerPreflight(context.Background(), dir)
+	err := workerPreflight(context.Background(), dir, nil)
 	if err == nil {
 		t.Fatal("workerPreflight succeeded with a missing helper binary, want error")
 	}
@@ -102,7 +102,7 @@ func TestWorkerPreflightRejectsBareNameHelper(t *testing.T) {
 
 	runIssueGit(t, dir, "config", "--local", "credential.helper", "!auth git-credential")
 
-	err := workerPreflight(context.Background(), dir)
+	err := workerPreflight(context.Background(), dir, nil)
 	if err == nil {
 		t.Fatal("workerPreflight succeeded with a bare-name helper, want error")
 	}
@@ -119,7 +119,7 @@ func TestWorkerPreflightNoHelperIsFine(t *testing.T) {
 	dir := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", dir)
 
-	if err := workerPreflight(context.Background(), dir); err != nil {
+	if err := workerPreflight(context.Background(), dir, nil); err != nil {
 		t.Fatalf("workerPreflight on a clone without helper: %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestWorkerPreflightRejectsMissingBasicTools(t *testing.T) {
 	repo := t.TempDir()
 	runIssueGit(t, "", "init", "-b", "main", repo)
 
-	err = workerPreflight(context.Background(), repo)
+	err = workerPreflight(context.Background(), repo, nil)
 	if err == nil {
 		t.Fatal("workerPreflight succeeded despite missing basic tools, want error")
 	}
@@ -357,4 +357,69 @@ func TestEnsureDevEnvNonFatalOnScriptError(t *testing.T) {
 		t.Fatal(err)
 	}
 	ensureDevEnv(context.Background(), dir) // must return without panicking
+}
+
+// TestWorkerPreflightRunsPassingProbe: a per-repo capability probe that exits 0
+// (the toolchain is present) does not fail the preflight.
+func TestWorkerPreflightRunsPassingProbe(t *testing.T) {
+	disableBasicToolsCheck(t)
+	dir := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", dir)
+
+	if err := workerPreflight(context.Background(), dir, []string{"true", "exit 0"}); err != nil {
+		t.Fatalf("workerPreflight with passing probes: %v", err)
+	}
+}
+
+// TestWorkerPreflightFailsOnBrokenProbe is the core of the fix: when the
+// project's validation toolchain is unavailable, the probe exits non-zero and
+// the preflight fails loudly here — naming the command and quoting its output —
+// instead of letting the agent run blind and burn its retry budget.
+func TestWorkerPreflightFailsOnBrokenProbe(t *testing.T) {
+	disableBasicToolsCheck(t)
+	dir := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", dir)
+
+	err := workerPreflight(context.Background(), dir, []string{
+		"echo 'dagger: sops not found' >&2; exit 3",
+	})
+	if err == nil {
+		t.Fatal("workerPreflight succeeded with a failing probe, want error")
+	}
+	if !strings.Contains(err.Error(), "capability probe") {
+		t.Errorf("error should identify the probe failure, got: %v", err)
+	}
+	// The probe's own output must be surfaced so the operator sees the real
+	// cause, not just an exit code.
+	if !strings.Contains(err.Error(), "sops not found") {
+		t.Errorf("error should quote the probe output, got: %v", err)
+	}
+}
+
+// TestWorkerPreflightProbeRunsInClone: a probe runs with the clone as its
+// working directory, so it can inspect the repo (here: a marker file the probe
+// greps for). A probe keyed to the clone would fail from any other CWD.
+func TestWorkerPreflightProbeRunsInClone(t *testing.T) {
+	disableBasicToolsCheck(t)
+	dir := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", dir)
+	if err := os.WriteFile(filepath.Join(dir, "Taskfile.yaml"), []byte("marker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := workerPreflight(context.Background(), dir, []string{"test -f Taskfile.yaml"}); err != nil {
+		t.Fatalf("probe should run in the clone and find Taskfile.yaml: %v", err)
+	}
+}
+
+// TestWorkerPreflightSkipsBlankProbes: a blank/whitespace probe entry is
+// ignored rather than run, so an accidental empty config line is harmless.
+func TestWorkerPreflightSkipsBlankProbes(t *testing.T) {
+	disableBasicToolsCheck(t)
+	dir := t.TempDir()
+	runIssueGit(t, "", "init", "-b", "main", dir)
+
+	if err := workerPreflight(context.Background(), dir, []string{"", "  "}); err != nil {
+		t.Fatalf("blank probes should be skipped, got: %v", err)
+	}
 }

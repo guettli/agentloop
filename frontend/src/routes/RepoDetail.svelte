@@ -39,6 +39,9 @@
   let identity = $state<RepoIdentity>(blankIdentity());
   let alerts = $state<RepoAlerts>(blankAlerts());
   let infra = $state<RepoInfra>(blankInfra());
+  // Preflight probes edited one-per-line (a command may contain commas, so a
+  // newline-separated textarea is used rather than the CSV inputs above).
+  let infraPreflightCommands = $state("");
   // Comma-separated mirrors of the string[] fields — bound to inputs so the
   // user types the natural comma-separated form and we split on save.
   let identityUsernames = $state("");
@@ -118,6 +121,7 @@
     identityBotUsernames = joinCSV(v.identity.botUsernames);
     identityExclusionLabels = joinCSV(v.identity.exclusionLabels);
     alertsNotifyURLs = joinCSV(v.alerts.supervisorNotifyURLs);
+    infraPreflightCommands = (v.infra.preflightCommands ?? []).join("\n");
     webhookSecret = "";
   }
 
@@ -200,7 +204,15 @@
     infraError = null;
     infraFlash = null;
     try {
-      const body = { workerImage: infra.workerImage, devcontainer: infra.devcontainer };
+      const preflightCommands = infraPreflightCommands
+        .split("\n")
+        .map((v) => v.trim())
+        .filter((v) => v !== "");
+      const body = {
+        workerImage: infra.workerImage,
+        devcontainer: infra.devcontainer,
+        preflightCommands,
+      };
       const updated = await api.updateRepoInfra(repo, body);
       seedFromView(updated);
       infraFlash = "Infra saved";
@@ -438,6 +450,14 @@
       <label class="field row" style="align-items:center;gap:0.5rem">
         <input type="checkbox" style="width:auto" bind:checked={infra.devcontainer} />
         <span style="display:inline;margin:0">Devcontainer mode <span class="muted">(build worker from repo's <code>.devcontainer</code>)</span></span>
+      </label>
+      <label class="field">
+        <span>Preflight probes <span class="muted">(one per line; run before the agent, e.g. <code>task analyze --help</code>)</span></span>
+        <textarea
+          bind:value={infraPreflightCommands}
+          rows="3"
+          placeholder={"task analyze --help\ndart --version"}
+        ></textarea>
       </label>
       {#if infraError}<p class="error">{infraError}</p>{/if}
       {#if infraFlash}<p class="ok">{infraFlash}</p>{/if}

@@ -83,6 +83,20 @@ type Config struct {
 	// DefaultHeadBranch.
 	HeadBranch string
 
+	// PreflightCommands are per-repo capability probes the worker runs on a
+	// freshly-cloned tree BEFORE dispatching the agent (see internal/loop and
+	// runissue workerPreflight). Each must exit 0; a non-zero exit fails the
+	// preflight loudly (worker_preflight_failed) and escalates to NeedSupervisor
+	// WITHOUT consuming the code/CI-fix budget, so an environment that cannot
+	// validate the project (a missing SDK, an unreachable build engine) surfaces
+	// as an operator-actionable "fix the worker" signal at dispatch time rather
+	// than as the agent guessing fixes it cannot check and exhausting its
+	// retries one slow CI round-trip at a time. Each entry is run via `sh -c`,
+	// so it may use a pipeline or arguments (e.g. "task analyze --help",
+	// "dart --version"). Empty (the default) runs only the built-in basic-tool
+	// checks, so existing repos are unaffected.
+	PreflightCommands []string
+
 	// RateLimitWindow and RateLimitMax bound the per-issue agent start rate
 	// (see meta.RateLimitOK). Default to DefaultRateLimitWindow and
 	// DefaultRateLimitMax, matching README's "do not start an agent more often

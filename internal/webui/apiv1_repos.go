@@ -356,6 +356,11 @@ func (h *apiHandler) UpdateRepoInfra(w http.ResponseWriter, r *http.Request, nam
 		}
 		cfg.WorkerImage = body.WorkerImage
 		cfg.Devcontainer = body.Devcontainer
+		// Optional in the PATCH body: nil leaves the current probes unchanged,
+		// an explicit (possibly empty) array replaces them.
+		if body.PreflightCommands != nil {
+			cfg.PreflightCommands = cloneNonEmpty(*body.PreflightCommands)
+		}
 		return nil
 	})
 }
@@ -473,8 +478,9 @@ func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
 			SupervisorNotifyURLs:    stringSliceOrEmpty(cfg.SupervisorNotifyURLs),
 		},
 		Infra: apiv1.RepoInfra{
-			WorkerImage:  cfg.WorkerImage,
-			Devcontainer: cfg.Devcontainer,
+			WorkerImage:       cfg.WorkerImage,
+			Devcontainer:      cfg.Devcontainer,
+			PreflightCommands: ptrStringSlice(stringSliceOrEmpty(cfg.PreflightCommands)),
 		},
 		Webhook: apiv1.RepoWebhookView{
 			WebhookSecretSet: cfg.WebhookSecret != "",
@@ -485,6 +491,11 @@ func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
 // stringSliceOrEmpty guarantees the marshalled JSON emits [] instead of null,
 // matching the required-fields contract in the OpenAPI schema (which forbids
 // null via additionalProperties: false + omitting nullable).
+// ptrStringSlice returns a pointer to s, for an optional array field in a
+// generated request/response struct (nil would omit it; we always surface the
+// list, empty included, on the read side).
+func ptrStringSlice(s []string) *[]string { return &s }
+
 func stringSliceOrEmpty(s []string) []string {
 	if s == nil {
 		return []string{}

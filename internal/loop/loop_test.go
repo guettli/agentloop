@@ -8170,3 +8170,53 @@ func TestRunWindDownTimeoutResumesSession(t *testing.T) {
 		t.Errorf("a resumable wind-down should not escalate, labels = %v", got)
 	}
 }
+
+// captureSpecDispatcher records the StartSpec passed to Start so a test can
+// assert what the loop's dispatch chokepoint populated onto it.
+type captureSpecDispatcher struct {
+	localTestDispatcher
+	spec agent.StartSpec
+}
+
+func (d *captureSpecDispatcher) Start(_ context.Context, _ agent.Issue, spec agent.StartSpec) (lock.Info, error) {
+	d.spec = spec
+	return lock.Info{Match: "captured"}, nil
+}
+
+// TestDispatchForwardsRepoPreflightCommands: every worker launch flows through
+// r.dispatch, which stamps the repo's PreflightCommands onto the StartSpec so
+// the worker runs the project's capability probes before the agent. Guards the
+// single chokepoint so a new dispatch path cannot silently drop the gate.
+func TestDispatchForwardsRepoPreflightCommands(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	d := &captureSpecDispatcher{}
+	r.Dispatcher = d
+	r.Repo.Config.PreflightCommands = []string{"task analyze --help"}
+
+	if _, err := r.dispatch(context.Background(), agent.Issue{Number: 1}, agent.StartSpec{Session: "s"}); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if len(d.spec.PreflightCommands) != 1 || d.spec.PreflightCommands[0] != "task analyze --help" {
+		t.Fatalf("dispatched spec.PreflightCommands = %v, want [task analyze --help]", d.spec.PreflightCommands)
+	}
+}
+
+// TestDispatchLeavesExplicitPreflightCommands: a spec that already carries
+// PreflightCommands is left as-is (the chokepoint only fills a nil), so a caller
+// can override if it ever needs to.
+func TestDispatchLeavesExplicitPreflightCommands(t *testing.T) {
+	f := newFake()
+	r := newRunner(t, f, "")
+	d := &captureSpecDispatcher{}
+	r.Dispatcher = d
+	r.Repo.Config.PreflightCommands = []string{"from-repo"}
+
+	if _, err := r.dispatch(context.Background(), agent.Issue{Number: 1},
+		agent.StartSpec{Session: "s", PreflightCommands: []string{"explicit"}}); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if len(d.spec.PreflightCommands) != 1 || d.spec.PreflightCommands[0] != "explicit" {
+		t.Fatalf("dispatched spec.PreflightCommands = %v, want [explicit]", d.spec.PreflightCommands)
+	}
+}
