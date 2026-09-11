@@ -131,6 +131,14 @@ func (s *Store) UpsertRepo(ctx context.Context, r *config.Repo) error {
 			return fmt.Errorf("configdb: insert supervisorNotifyURL[%d] for %q: %w", i, r.Name, err)
 		}
 	}
+	for i, cmd := range cfg.PreflightCommands {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repo_preflight_command (repo_name, command, ordinal) VALUES (?,?,?)`,
+			r.Name, cmd, i,
+		); err != nil {
+			return fmt.Errorf("configdb: insert preflightCommand[%d] for %q: %w", i, r.Name, err)
+		}
+	}
 
 	// repo_job_fingerprint: the operator's pin list for repo-triggered jobs
 	// (issue #1209). Sorted by job name so a round-trip Upsert -> LoadOne is
@@ -435,7 +443,10 @@ func (s *Store) loadRepoSideTables(ctx context.Context, repo *config.Repo) error
 	if err := s.loadJobFingerprints(ctx, repo); err != nil {
 		return err
 	}
-	return s.loadJobAllowedRegistries(ctx, repo)
+	if err := s.loadJobAllowedRegistries(ctx, repo); err != nil {
+		return err
+	}
+	return s.loadPreflightCommands(ctx, repo)
 }
 
 func (s *Store) loadUsernames(ctx context.Context, repo *config.Repo) error {
@@ -496,6 +507,22 @@ func (s *Store) loadSupervisorURLs(ctx context.Context, repo *config.Repo) error
 		return fmt.Errorf("configdb: scan supervisor URLs for %q: %w", repo.Name, err)
 	}
 	repo.Config.SupervisorNotifyURLs = strs
+	return nil
+}
+
+func (s *Store) loadPreflightCommands(ctx context.Context, repo *config.Repo) error {
+	rows, err := s.read.QueryContext(ctx,
+		`SELECT command FROM repo_preflight_command WHERE repo_name = ? ORDER BY ordinal`,
+		repo.Name,
+	)
+	if err != nil {
+		return fmt.Errorf("configdb: load preflight commands for %q: %w", repo.Name, err)
+	}
+	strs, err := scanStrings(rows)
+	if err != nil {
+		return fmt.Errorf("configdb: scan preflight commands for %q: %w", repo.Name, err)
+	}
+	repo.Config.PreflightCommands = strs
 	return nil
 }
 

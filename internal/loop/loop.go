@@ -389,6 +389,14 @@ func (r *Runner) workerHelper() string {
 
 // dispatch starts an agent run via the configured dispatcher.
 func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.StartSpec) (lock.Info, error) {
+	// Forward the repo's per-run preflight probes to every worker launch,
+	// uniformly across all lanes, from this single chokepoint (issue: agents
+	// running blind when their validation toolchain is missing). Set here rather
+	// than at each StartSpec literal so a new dispatch path cannot silently drop
+	// the gate.
+	if spec.PreflightCommands == nil {
+		spec.PreflightCommands = r.Repo.Config.PreflightCommands
+	}
 	return r.dispatcher().Start(ctx, issue, spec)
 }
 

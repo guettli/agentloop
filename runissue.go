@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -79,6 +81,7 @@ func newRunIssueCmd() *cobra.Command {
 		repoURL        string
 		headBranch     string
 		credHelper     string
+		preflightCmds  []string
 	)
 	cmd := &cobra.Command{
 		Use:           "run-issue",
@@ -150,7 +153,7 @@ func newRunIssueCmd() *cobra.Command {
 			// script, or a flaky install, is a logged no-op — never a preflight
 			// failure.
 			ensureDevEnv(cmd.Context(), cloneDir)
-			if err := workerPreflight(cmd.Context(), cloneDir); err != nil {
+			if err := workerPreflight(cmd.Context(), cloneDir, preflightCmds); err != nil {
 				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
 					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
@@ -352,6 +355,7 @@ func newRunIssueCmd() *cobra.Command {
 	cmd.Flags().StringVar(&repoURL, "repo-url", "", "forge repo URL to clone (grpc mode only; the leader stages the clone on the shared volume in fs mode)")
 	cmd.Flags().StringVar(&headBranch, "head-branch", "", "branch to check out in the fresh clone (grpc mode only): the base branch for a new issue, the PR head branch on resume")
 	cmd.Flags().StringVar(&credHelper, "git-credential-helper", "", "git credential.helper callback the worker installs for clone/push auth (grpc mode only)")
+	cmd.Flags().StringArrayVar(&preflightCmds, "preflight-cmd", nil, "per-repo capability probe run (via `sh -c`) on the fresh clone before the agent; a non-zero exit fails the worker preflight. Repeatable.")
 	return cmd
 }
 
@@ -392,7 +396,7 @@ func ensureDevEnv(ctx context.Context, cloneDir string) {
 	}
 }
 
-func workerPreflight(ctx context.Context, cloneDir string) error {
+func workerPreflight(ctx context.Context, cloneDir string, preflightCmds []string) error {
 	// git is used for every subsequent step (pre-commit install, agent's own
 	// commits, push). A missing git binary is the loudest of the failure modes
 	// and is checked first.
@@ -446,7 +450,86 @@ func workerPreflight(ctx context.Context, cloneDir string) error {
 			return fmt.Errorf("worker preflight: credential.helper binary %q is not executable (mode %v)", binPath, info.Mode())
 		}
 	}
+	// Per-repo capability probes (Config.PreflightCommands), run last — after
+	// the generic tool/helper checks — on the fresh clone. These are the
+	// project's own "can this worker validate my code" gate (e.g. that
+	// `task analyze` / the build engine is actually reachable), so a missing
+	// project toolchain escalates loudly here instead of the agent running
+	// blind and burning its retry budget one slow CI round-trip at a time.
+	if err := runPreflightCommands(ctx, cloneDir, preflightCmds); err != nil {
+		return err
+	}
 	return nil
+}
+
+// preflightCommandTimeout bounds a single capability probe. Probes are meant to
+// be cheap "is the toolchain reachable" checks (a --version, a --help), not the
+// full validation run, so a probe that hangs past this is itself a broken
+// environment and is failed as such. A var (not a const) so tests can shrink it
+// without waiting the wall-clock out.
+var preflightCommandTimeout = 2 * time.Minute
+
+// runPreflightCommands runs each operator-declared probe via `sh -c` in the
+// clone. The first non-zero exit fails the preflight, naming the command and a
+// tail of its combined output so the operator sees the real cause (e.g. "dagger:
+// sops not found") rather than a downstream symptom. A probe is trusted config
+// (config.Repo.Config.PreflightCommands), same trust level as the worker image
+// and acpx-config, and runs in the tree the agent would run its tests in — so
+// `sh -c` (allowing a pipeline or arguments) adds no trust surface.
+func runPreflightCommands(ctx context.Context, cloneDir string, cmds []string) error {
+	for _, c := range cmds {
+		if strings.TrimSpace(c) == "" {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
+		probe := exec.CommandContext(cctx, "sh", "-c", c)
+		probe.Dir = cloneDir // run in the repo, where its Taskfile/tooling lives
+		// Run the probe in its own process group and, on timeout, SIGKILL the
+		// whole group. Otherwise `sh -c` grandchildren (a `sleep`, a backgrounded
+		// build) that inherited the output pipe keep it open, and CombinedOutput
+		// blocks long past the deadline waiting for EOF — the timeout would not
+		// actually bound wall-clock. WaitDelay is a backstop: if a process still
+		// lingers after the group kill, force-close the pipes so Wait returns.
+		probe.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		probe.Cancel = func() error {
+			if probe.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-probe.Process.Pid, syscall.SIGKILL)
+		}
+		probe.WaitDelay = 5 * time.Second
+		out, err := probe.CombinedOutput()
+		timedOut := cctx.Err() == context.DeadlineExceeded
+		cancel()
+		if timedOut {
+			// A SIGKILLed probe returns "signal: killed", which hides the real
+			// cause; name the cap so the operator knows to speed the probe up or
+			// fix the environment it is waiting on.
+			return fmt.Errorf("worker preflight: capability probe %q timed out after %s\n%s",
+				c, preflightCommandTimeout, strings.TrimSpace(tailString(string(out), 2000)))
+		}
+		if err != nil {
+			return fmt.Errorf("worker preflight: capability probe %q failed: %w\n%s",
+				c, err, strings.TrimSpace(tailString(string(out), 2000)))
+		}
+	}
+	return nil
+}
+
+// tailString returns roughly the last n bytes of s (whole string when shorter),
+// so a probe's failure message quotes the end of its output — where the actual
+// error usually is — without flooding the escalation comment. It advances to the
+// next UTF-8 rune boundary so the tail never begins mid-sequence (which would
+// render as U+FFFD in the escalation text).
+func tailString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	t := s[len(s)-n:]
+	for len(t) > 0 && !utf8.RuneStart(t[0]) {
+		t = t[1:]
+	}
+	return t
 }
 
 // missingBasicTools returns the subset of tools that are not resolvable as
