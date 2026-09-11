@@ -48,6 +48,69 @@ const streamRetryBudget = 3 * time.Minute
 // streamRetryBackoff paces streamWriter reconnect attempts.
 const streamRetryBackoff = 500 * time.Millisecond
 
+// restoreDownload fully reads a restore-path server stream into memory, re-fetching
+// the whole archive from scratch when the runstore connection is torn mid-download.
+//
+// The output/stderr WRITE path already rides out a runstore restart by reconnecting
+// and replaying its buffer (streamWriter, issue #1228); the restore READ path had no
+// such cover, so a daemon rollout that severs an in-flight download (the runstore
+// server is co-located in the daemon Pod — issue #1282) crashed the worker with
+// "connection reset by peer" mid restoreCredential/restoreEnv and, after two
+// crashes, escalated a healthy issue to NeedSupervisor (issue #754).
+//
+// A torn server stream cannot be resumed at an offset (the runstore RPCs are not
+// ranged), so recovery re-fetches from the start. That is only safe if nothing has
+// been committed yet, hence the full buffer: the caller unpacks to disk, but only
+// after the complete archive is in hand. The reads are idempotent snapshots on the
+// PVC-backed store, so a fresh fetch after the channel's WaitForReady reconnect
+// yields the same bytes. Only codes.Unavailable — the connection-lost / server-
+// restarting class — is retried, within the same window streamWriter uses; a real
+// os.ErrNotExist (missing snapshot) or any other status surfaces immediately rather
+// than burning the budget. label tags the diagnostics ("credential"/"session snapshot").
+func restoreDownload(label string, open func() (io.ReadCloser, error)) (io.ReadCloser, error) {
+	start := time.Now()
+	deadline := start.Add(streamRetryBudget)
+	attempts := 0
+	var lastErr error
+	for {
+		attempts++
+		rc, err := open()
+		if err == nil {
+			var buf bytes.Buffer
+			_, err = buf.ReadFrom(rc)
+			_ = rc.Close()
+			if err == nil {
+				if attempts > 1 {
+					slog.Warn("runstore restore download recovered after a restart",
+						"stream", label, "attempts", attempts,
+						"bytes", buf.Len(), "elapsed_ms", time.Since(start).Milliseconds())
+				}
+				return io.NopCloser(&buf), nil
+			}
+		}
+		// A missing snapshot is a normal outcome (restoreEnv treats it as "no
+		// prior session"), not a transient fault — surface it without retrying.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		// Anything other than the connection-lost class is not something a
+		// reconnect fixes; fail now instead of burning the whole budget.
+		if status.Code(err) != codes.Unavailable {
+			return nil, err
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			slog.Error("runstore restore download gave up after the retry budget",
+				"stream", label, "attempts", attempts,
+				"elapsed_ms", time.Since(start).Milliseconds(), "err", lastErr)
+			return nil, lastErr
+		}
+		slog.Warn("runstore restore download lost; retrying to ride out a restart",
+			"stream", label, "attempt", attempts, "err", err)
+		time.Sleep(streamRetryBackoff)
+	}
+}
+
 // grpcClient implements RunStore by forwarding each call to the leader-hosted
 // RunStore server. The runDir the interface is called with is parsed into a
 // RunRef for the wire; the server maps it back onto its PVC.
@@ -208,7 +271,16 @@ func (g *grpcClient) PutSessionSnapshot(runDir string, r io.Reader) error {
 	return err
 }
 
+// GetSessionSnapshot streams the run's stored session snapshot, riding out a
+// runstore restart mid-download (see restoreDownload). os.ErrNotExist for a
+// missing snapshot is preserved and never retried.
 func (g *grpcClient) GetSessionSnapshot(runDir string) (io.ReadCloser, error) {
+	return restoreDownload("session snapshot", func() (io.ReadCloser, error) {
+		return g.getSessionSnapshotOnce(runDir)
+	})
+}
+
+func (g *grpcClient) getSessionSnapshotOnce(runDir string) (io.ReadCloser, error) {
 	ref, err := pbRef(runDir)
 	if err != nil {
 		return nil, err
@@ -226,10 +298,15 @@ func (g *grpcClient) GetSessionSnapshot(runDir string) (io.ReadCloser, error) {
 	return &snapshotReader{stream: stream, buf: first.GetData()}, nil
 }
 
-// GetCredential streams the leader's fleet-global Claude credential archive. The
-// server always sends a valid (possibly empty) tar.gz, so there is no not-found
-// case: an unauthenticated leader simply yields an empty archive.
+// GetCredential streams the leader's fleet-global Claude credential archive,
+// riding out a runstore restart mid-download (see restoreDownload). The server
+// always sends a valid (possibly empty) tar.gz, so there is no not-found case:
+// an unauthenticated leader simply yields an empty archive.
 func (g *grpcClient) GetCredential() (io.ReadCloser, error) {
+	return restoreDownload("credential", g.getCredentialOnce)
+}
+
+func (g *grpcClient) getCredentialOnce() (io.ReadCloser, error) {
 	stream, err := g.c.GetCredential(context.Background(), &runstorepb.GetCredentialRequest{})
 	if err != nil {
 		return nil, err

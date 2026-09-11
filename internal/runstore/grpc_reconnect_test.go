@@ -3,17 +3,23 @@ package runstore_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/guettli/agentloop/internal/runstore"
@@ -228,5 +234,131 @@ func TestGRPCOutputStreamSurvivesRunstoreRestart(t *testing.T) {
 	if out := logs.String(); !strings.Contains(out, "runstore stream reconnected") ||
 		!strings.Contains(out, `"stream":"output"`) {
 		t.Fatalf("expected a logged reconnect event tagged stream=output; got:\n%s", out)
+	}
+}
+
+// dialSwappable dials the in-memory listener with backend.New's production call
+// options (WaitForReady + fast reconnect), shared by the restore-download tests
+// below. The caller closes the returned conn.
+func dialSwappable(t *testing.T, lis *bufconn.Listener) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 20 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 100 * time.Millisecond},
+			MinConnectTimeout: 100 * time.Millisecond,
+		}),
+		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// TestGRPCRestoreDownloadRidesOutRunstoreRestart guards issue #754: the restore
+// READ path (GetSessionSnapshot / GetCredential the worker runs at startup) had
+// no cover for a runstore restart, unlike the output WRITE path (#1228). A daemon
+// rollout that severed an in-flight download surfaced as
+// "connection reset by peer" mid restoreCredential/restoreEnv, crashed the worker,
+// and after two crashes escalated a healthy issue to NeedSupervisor. restoreDownload
+// must re-fetch the whole archive on a codes.Unavailable tear and return the
+// complete, correct bytes.
+func TestGRPCRestoreDownloadRidesOutRunstoreRestart(t *testing.T) {
+	base := t.TempDir()
+	runDir := filepath.Join(base, "demo", "issues", "1.meta", "run-20260827T103812.000000000Z")
+
+	// Fail the FIRST call of each restore RPC with Unavailable (the class a
+	// severed connection reports), then pass through — modelling one rollout
+	// window that recovers. Keyed by method so Put (the seed) is never failed.
+	var failedOnce sync.Map
+	interceptor := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		restoreMethod := info.FullMethod == runstorepb.RunStore_GetSessionSnapshot_FullMethodName ||
+			info.FullMethod == runstorepb.RunStore_GetCredential_FullMethodName
+		if _, seen := failedOnce.LoadOrStore(info.FullMethod, true); !seen && restoreMethod {
+			return status.Error(codes.Unavailable, "simulated runstore restart: connection reset by peer")
+		}
+		return handler(srv, ss)
+	}
+	l := bufconn.Listen(1 << 20)
+	s := grpc.NewServer(grpc.StreamInterceptor(interceptor))
+	runstorepb.RegisterRunStoreServer(s, runstore.NewServer(base, base))
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(s.Stop)
+
+	client := runstore.NewGRPCClient(dialSwappable(t, l))
+
+	// Seed a multi-chunk session snapshot on the PVC (Put is not intercepted).
+	want := bytes.Repeat([]byte("session-snapshot-bytes;"), 8000) // ~184 KB
+	if err := client.PutSessionSnapshot(runDir, bytes.NewReader(want)); err != nil {
+		t.Fatalf("seed PutSessionSnapshot: %v", err)
+	}
+
+	// The worker's restore hits the injected Unavailable on its first attempt
+	// and must recover to the full archive rather than crashing.
+	rc, err := client.GetSessionSnapshot(runDir)
+	if err != nil {
+		t.Fatalf("GetSessionSnapshot rode out no restart: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read restored snapshot: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("restored snapshot = %d bytes, want %d (byte-mismatch after retry)", len(got), len(want))
+	}
+
+	// The credential restore (the exact #754 stack) shares restoreDownload; its
+	// first call is likewise failed and must recover (an unauthenticated leader
+	// yields an empty archive, which is a valid restore).
+	cs, ok := client.(runstore.CredentialSyncer)
+	if !ok {
+		t.Fatal("grpc client does not implement CredentialSyncer")
+	}
+	crc, err := cs.GetCredential()
+	if err != nil {
+		t.Fatalf("GetCredential rode out no restart: %v", err)
+	}
+	_ = crc.Close()
+}
+
+// TestGRPCRestoreDownloadNotFoundSurfacesWithoutRetry: a missing snapshot is a
+// normal outcome (restoreEnv reads it as "no prior session"), not a transient
+// fault, so restoreDownload must return os.ErrNotExist immediately and call the
+// server exactly once — never burning the reconnect budget on it (issue #754).
+func TestGRPCRestoreDownloadNotFoundSurfacesWithoutRetry(t *testing.T) {
+	base := t.TempDir()
+	runDir := filepath.Join(base, "demo", "issues", "9.meta", "run-20260827T103812.000000000Z")
+
+	var getCalls atomic.Int32
+	interceptor := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod == runstorepb.RunStore_GetSessionSnapshot_FullMethodName {
+			getCalls.Add(1)
+		}
+		return handler(srv, ss)
+	}
+	l := bufconn.Listen(1 << 20)
+	s := grpc.NewServer(grpc.StreamInterceptor(interceptor))
+	runstorepb.RegisterRunStoreServer(s, runstore.NewServer(base, base))
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(s.Stop)
+
+	client := runstore.NewGRPCClient(dialSwappable(t, l))
+
+	start := time.Now()
+	_, err := client.GetSessionSnapshot(runDir) // nothing was ever stored here
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("GetSessionSnapshot on a missing snapshot = %v, want os.ErrNotExist", err)
+	}
+	if n := getCalls.Load(); n != 1 {
+		t.Fatalf("server GetSessionSnapshot calls = %d, want 1 (not-found must not retry)", n)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("not-found took %s — it should return immediately, not ride the retry budget", elapsed)
 	}
 }
