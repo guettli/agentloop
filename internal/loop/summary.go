@@ -213,6 +213,25 @@ func writeWorkerDiagnostics(ctx context.Context, runDir string, d agent.Dispatch
 	}
 }
 
+// readStartFailure loads an existing start-failure.json sidecar. ok is false
+// when the file is absent or unreadable/malformed — callers treat that as "no
+// prior sidecar" rather than an error. Used by finishOne to avoid clobbering a
+// pre-Pod dispatch cause startOne already recorded (issue #1331).
+func readStartFailure(runDir string) (startFailure, bool) {
+	if runDir == "" {
+		return startFailure{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, StartFailureFile))
+	if err != nil {
+		return startFailure{}, false
+	}
+	var sf startFailure
+	if err := json.Unmarshal(data, &sf); err != nil {
+		return startFailure{}, false
+	}
+	return sf, true
+}
+
 // writeStartFailure persists the per-run start-failure.json sidecar. Errors
 // are intentionally swallowed: a sidecar write failure must not flip the
 // run's outcome or block the caller's own error handling.
