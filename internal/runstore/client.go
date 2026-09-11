@@ -67,38 +67,75 @@ const streamRetryBackoff = 500 * time.Millisecond
 // restarting class — is retried, within the same window streamWriter uses; a real
 // os.ErrNotExist (missing snapshot) or any other status surfaces immediately rather
 // than burning the budget. label tags the diagnostics ("credential"/"session snapshot").
-func restoreDownload(label string, open func() (io.ReadCloser, error)) (io.ReadCloser, error) {
+func restoreDownload(label string, open func() (io.ReadCloser, error)) (_ io.ReadCloser, err error) {
+	// Spill to a temp file, not memory: a session snapshot carries the
+	// gzipped acpx transcript plus up to envsnap.DefaultMaxCodeBytes of code
+	// delta, and the WRITE path caps its own in-memory replay at
+	// streamReplayCap precisely so a worker cannot OOM on it. io.Copy streams
+	// at O(chunk), so the restore holds only the constant copy buffer in
+	// memory while the archive lands on disk (the same disk the caller then
+	// unpacks it onto). An OOM here would just re-crash the worker — the very
+	// escalation this change removes.
+	f, err := os.CreateTemp("", "runstore-restore-*")
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
+
 	start := time.Now()
 	deadline := start.Add(streamRetryBudget)
 	attempts := 0
 	var lastErr error
 	for {
 		attempts++
-		rc, err := open()
-		if err == nil {
-			var buf bytes.Buffer
-			_, err = buf.ReadFrom(rc)
+		// Reset the file so a retry re-fetches from the start rather than
+		// appending to a partial download.
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return nil, serr
+		}
+		if terr := f.Truncate(0); terr != nil {
+			return nil, terr
+		}
+		rc, oerr := open()
+		derr := oerr
+		var n int64
+		if oerr == nil {
+			n, derr = io.Copy(f, rc)
 			_ = rc.Close()
-			if err == nil {
-				if attempts > 1 {
-					slog.Warn("runstore restore download recovered after a restart",
-						"stream", label, "attempts", attempts,
-						"bytes", buf.Len(), "elapsed_ms", time.Since(start).Milliseconds())
-				}
-				return io.NopCloser(&buf), nil
+		}
+		if derr == nil {
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				return nil, serr
 			}
+			if attempts > 1 {
+				slog.Warn("runstore restore download recovered after a restart",
+					"stream", label, "attempts", attempts,
+					"bytes", n, "elapsed_ms", time.Since(start).Milliseconds())
+			}
+			keep = true
+			return &tempFileReader{f: f}, nil
 		}
 		// A missing snapshot is a normal outcome (restoreEnv treats it as "no
 		// prior session"), not a transient fault — surface it without retrying.
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		if errors.Is(derr, os.ErrNotExist) {
+			return nil, derr
 		}
-		// Anything other than the connection-lost class is not something a
-		// reconnect fixes; fail now instead of burning the whole budget.
-		if status.Code(err) != codes.Unavailable {
-			return nil, err
+		// Retry only the connection-lost class (codes.Unavailable) — the
+		// signature a severed runstore stream reports ("connection reset by
+		// peer"), the exact #754 error. A different status (a genuine server
+		// fault, an InvalidArgument, or the codes.Internal some RST_STREAM
+		// teardowns surface as) is not something a reconnect fixes, so fail
+		// now rather than burning the whole budget on it.
+		if status.Code(derr) != codes.Unavailable {
+			return nil, derr
 		}
-		lastErr = err
+		lastErr = derr
 		if time.Now().After(deadline) {
 			slog.Error("runstore restore download gave up after the retry budget",
 				"stream", label, "attempts", attempts,
@@ -106,9 +143,24 @@ func restoreDownload(label string, open func() (io.ReadCloser, error)) (io.ReadC
 			return nil, lastErr
 		}
 		slog.Warn("runstore restore download lost; retrying to ride out a restart",
-			"stream", label, "attempt", attempts, "err", err)
+			"stream", label, "attempt", attempts, "err", derr)
 		time.Sleep(streamRetryBackoff)
 	}
+}
+
+// tempFileReader hands the buffered restore archive to the caller and removes
+// the backing temp file when the caller closes it, so the spill is cleaned up
+// whether or not the unpack succeeds.
+type tempFileReader struct{ f *os.File }
+
+func (t *tempFileReader) Read(p []byte) (int, error) { return t.f.Read(p) }
+
+func (t *tempFileReader) Close() error {
+	err := t.f.Close()
+	if rerr := os.Remove(t.f.Name()); err == nil {
+		err = rerr
+	}
+	return err
 }
 
 // grpcClient implements RunStore by forwarding each call to the leader-hosted

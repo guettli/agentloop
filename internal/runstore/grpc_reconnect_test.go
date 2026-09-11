@@ -362,3 +362,104 @@ func TestGRPCRestoreDownloadNotFoundSurfacesWithoutRetry(t *testing.T) {
 		t.Fatalf("not-found took %s — it should return immediately, not ride the retry budget", elapsed)
 	}
 }
+
+// tearAfterFirstSend wraps a server stream so its SendMsg succeeds once and then
+// returns codes.Unavailable — modelling a transport reset AFTER some chunks have
+// already reached the client, the literal #754 shape (the tear surfaces through
+// snapshotReader.Read mid io.Copy, not at RPC establishment).
+type tearAfterFirstSend struct {
+	grpc.ServerStream
+	sent int
+}
+
+func (w *tearAfterFirstSend) SendMsg(m any) error {
+	if w.sent >= 1 {
+		return status.Error(codes.Unavailable, "simulated mid-stream reset: connection reset by peer")
+	}
+	w.sent++
+	return w.ServerStream.SendMsg(m)
+}
+
+// TestGRPCRestoreDownloadRidesOutMidStreamTear is the high-fidelity companion to
+// TestGRPCRestoreDownloadRidesOutRunstoreRestart: the failure lands DURING the
+// download (after the client has already consumed the first chunk), exactly as a
+// severed runstore connection does mid restoreCredential/restoreEnv (#754), not at
+// call establishment. restoreDownload must discard the partial spill and re-fetch
+// the whole, byte-correct archive.
+func TestGRPCRestoreDownloadRidesOutMidStreamTear(t *testing.T) {
+	base := t.TempDir()
+	runDir := filepath.Join(base, "demo", "issues", "2.meta", "run-20260827T103812.000000000Z")
+
+	var torn sync.Map // fail the first GetSessionSnapshot mid-stream, then pass through
+	interceptor := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod == runstorepb.RunStore_GetSessionSnapshot_FullMethodName {
+			if _, seen := torn.LoadOrStore(info.FullMethod, true); !seen {
+				return handler(srv, &tearAfterFirstSend{ServerStream: ss})
+			}
+		}
+		return handler(srv, ss)
+	}
+	l := bufconn.Listen(1 << 20)
+	s := grpc.NewServer(grpc.StreamInterceptor(interceptor))
+	runstorepb.RegisterRunStoreServer(s, runstore.NewServer(base, base))
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(s.Stop)
+
+	client := runstore.NewGRPCClient(dialSwappable(t, l))
+
+	// Span several chunkBytes (1 MiB) chunks so the tear after the first send is
+	// genuinely mid-stream, past the client's initial peek.
+	want := bytes.Repeat([]byte("A"), 3*(1<<20)+123)
+	if err := client.PutSessionSnapshot(runDir, bytes.NewReader(want)); err != nil {
+		t.Fatalf("seed PutSessionSnapshot: %v", err)
+	}
+
+	rc, err := client.GetSessionSnapshot(runDir)
+	if err != nil {
+		t.Fatalf("GetSessionSnapshot did not ride out the mid-stream tear: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read restored snapshot: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("restored snapshot = %d bytes, want %d (mismatch after mid-stream retry)", len(got), len(want))
+	}
+}
+
+// TestGRPCRestoreDownloadNonUnavailableSurfacesImmediately: a status other than
+// Unavailable (here codes.Internal) is not something a reconnect fixes, so
+// restoreDownload must surface it at once — one server call, no budget spent.
+func TestGRPCRestoreDownloadNonUnavailableSurfacesImmediately(t *testing.T) {
+	base := t.TempDir()
+	runDir := filepath.Join(base, "demo", "issues", "3.meta", "run-20260827T103812.000000000Z")
+
+	var calls atomic.Int32
+	interceptor := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod == runstorepb.RunStore_GetSessionSnapshot_FullMethodName {
+			calls.Add(1)
+			return status.Error(codes.Internal, "boom")
+		}
+		return handler(srv, ss)
+	}
+	l := bufconn.Listen(1 << 20)
+	s := grpc.NewServer(grpc.StreamInterceptor(interceptor))
+	runstorepb.RegisterRunStoreServer(s, runstore.NewServer(base, base))
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(s.Stop)
+
+	client := runstore.NewGRPCClient(dialSwappable(t, l))
+
+	start := time.Now()
+	_, err := client.GetSessionSnapshot(runDir)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("GetSessionSnapshot err = %v, want codes.Internal surfaced immediately", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("server calls = %d, want 1 (a non-Unavailable status must not retry)", n)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("non-Unavailable status took %s — must not ride the retry budget", elapsed)
+	}
+}
