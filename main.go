@@ -124,6 +124,7 @@ func newRootCmd() *cobra.Command {
 		newWebhookCmd(),
 		newDoctorCmd(),
 		newConfigCmd(),
+		newRepoCmd(),
 		newRetroCmd(),
 		newTriageCmd(),
 	)

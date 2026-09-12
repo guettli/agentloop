@@ -110,6 +110,77 @@ curl -sS -X POST https://agentloop.example.com/api/v1/passkeys/pending/bob/appro
 # {"error":"token is missing required scope \"act\""}
 ```
 
+## Adding a repo via automation
+
+New repos are provisioned through the same `POST /api/v1/repos` operation the
+Web UI's **Add repo** flow calls: it persists the config row and then runs
+onboarding (installs the forge webhook, ensures the `loop/*` labels exist,
+verifies the bot has write access), rolling the row back on any onboarding
+failure so a caller never lands on a half-configured repo. Two automation-
+friendly entry points sit on top of it.
+
+### Ways to automate (trade-offs)
+
+| approach | pro | con |
+| -------- | --- | --- |
+| **`curl` the REST API** (below) | zero extra tooling; language-agnostic; runs the full validated onboarding path | multi-step (mint a token, hand-assemble the JSON body) |
+| **`agentloop repo add` CLI** (below) | one ergonomic command; same server-side validation + onboarding + rollback | needs a reachable running daemon and an `act`-scoped token |
+| **write `config.db` directly** (e.g. `configdb` from a script) | works offline / in-cluster with no running server | bypasses onboarding entirely (no webhook, labels or bot invite), so the repo does not function until onboarding runs some other way — the divergence [#839][2] deliberately removed |
+
+The first two share the exact code path as the UI and are the recommended
+options; writing the DB directly is documented only so its downside is explicit.
+
+### Via `curl`
+
+Mint a token with the `act` scope (mutating endpoints require it), then post
+the repo body:
+
+```bash
+TOKEN='agl_…'   # from POST /api/v1/tokens with {"scopes":["act"]}
+curl -sS -X POST https://agentloop.example.com/api/v1/repos \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "name": "my-repo",
+        "identity": {
+          "repoURL": "https://github.com/owner/my-repo",
+          "usernames": ["alice"],
+          "botUsernames": [],
+          "exclusionLabels": [],
+          "botUsername": ""
+        },
+        "alerts": {"idleAlertWindowSeconds": 0, "stuckAlertWindowSeconds": 0, "supervisorNotifyURLs": []},
+        "infra": {"workerImage": "", "devcontainer": false}
+      }' | jq .
+```
+
+A `201` returns the created repo; `409` means the name is taken, `502` names the
+onboarding step that failed (the row was rolled back), and `503` means the
+daemon was started without `--config-db`.
+
+### Via the CLI
+
+`agentloop repo add` wraps the same call so a script does not have to
+hand-assemble the JSON. It reads the server URL and token from `--server` /
+`--token` or the `AGENTLOOP_SERVER` / `AGENTLOOP_TOKEN` environment variables
+(keeping the token out of shell history):
+
+```bash
+export AGENTLOOP_SERVER=https://agentloop.example.com
+export AGENTLOOP_TOKEN=agl_…   # act scope
+
+agentloop repo add my-repo \
+  --repo-url https://github.com/owner/my-repo \
+  --username alice
+```
+
+Optional flags mirror the Web UI form: `--bot-username` (repeatable),
+`--mention-bot`, `--exclusion-label` (repeatable), `--worker-image`,
+`--devcontainer`, `--webhook-secret`, `--acpx-config-file` and
+`--no-seed-prompts`. Any field left unset takes the server's default, exactly
+like the UI's minimal form. On failure the command exits non-zero and prints the
+daemon's own error message.
+
 ## Error shape
 
 Every non-`2xx` response carries a single-field JSON body:
@@ -122,3 +193,4 @@ This is captured in the spec as the `Error` component and reused by every
 operation's `4xx`/`5xx` responses.
 
 [1]: https://github.com/guettli/agentloop/issues/255
+[2]: https://github.com/guettli/agentloop/issues/839
