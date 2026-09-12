@@ -92,7 +92,7 @@ func (r *Runner) syncTimelineSection(ctx context.Context, issue *forges.Issue) e
 	// steady-state tick still produces a byte-identical body (no #665 churn),
 	// and an empty ledger strips the block so a healthy issue shows nothing.
 	newBody = applyRunStatusSection(newBody, r.loadRunStatus(issue.Number))
-	newBody = applyTimelineSection(newBody, segs, open)
+	newBody = applyTimelineSection(newBody, segs, open, r.Repo.Name, issue.Number)
 	// Once the issue has left the plan stage, neutralise any stale "answer them
 	// in the AgentLoop UI" summary in a plan block so a code-done issue does not
 	// advertise a dead answer-link (issue #1001). Self-heals existing issues on
