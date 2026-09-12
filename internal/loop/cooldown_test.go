@@ -1311,3 +1311,82 @@ func TestAuthHoldArmedWhenExpiredCredentialsRewrittenMidRun(t *testing.T) {
 		t.Errorf("cooldown reason = %q, want %q — an expired credential rewritten mid-run must still arm the auth hold", cd.Reason, cooldownReasonAuth)
 	}
 }
+
+// TestCooldownSkipReasonNamesCause pins that the skip reason spells out the
+// cause + remediation, so a fleet cooldown is diagnosable from the skip log
+// itself rather than requiring a hunt through run outcomes. The auth case is
+// the one that silently wedged the fleet (expired Claude token).
+func TestCooldownSkipReasonNamesCause(t *testing.T) {
+	until := time.Date(2026, 9, 12, 6, 0, 0, 0, time.UTC)
+
+	auth := cooldownSkipReason(cooldownFile{
+		Until:  until,
+		Reason: cooldownReasonAuth,
+		Detail: "the token expired at 2026-09-11T17:15:18Z",
+	})
+	for _, want := range []string{"auth hold", "the token expired at 2026-09-11T17:15:18Z", "Reconnect Claude", "claude auth login --claudeai"} {
+		if !strings.Contains(auth, want) {
+			t.Errorf("auth reason missing %q: %s", want, auth)
+		}
+	}
+	// Auth hold with no recorded detail still explains itself.
+	if got := cooldownSkipReason(cooldownFile{Until: until, Reason: cooldownReasonAuth}); !strings.Contains(got, "signed out") {
+		t.Errorf("auth reason without detail should still explain the cause: %s", got)
+	}
+
+	quota := cooldownSkipReason(cooldownFile{
+		Until:   until,
+		Scope:   agent.RateLimitScopeWeekly,
+		Message: "You've hit your weekly limit · resets Sep 14",
+	})
+	for _, want := range []string{"quota", agent.RateLimitScopeWeekly, "weekly limit"} {
+		if !strings.Contains(quota, want) {
+			t.Errorf("quota reason missing %q: %s", want, quota)
+		}
+	}
+
+	// A plain (unclassified) cooldown keeps the original terse form.
+	if got := cooldownSkipReason(cooldownFile{Until: until}); got != "loop is in cooldown until "+until.Format(time.RFC3339) {
+		t.Errorf("plain reason = %q", got)
+	}
+}
+
+// TestEligibleFlagsLoopLevelCooldown: a fleet cooldown makes eligible return
+// loopLevel=true with the cause-naming reason, so start() logs it once per tick
+// instead of once per skipped issue. A per-issue skip (excluded label) is not
+// loop-level.
+func TestEligibleFlagsLoopLevelCooldown(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	// A rate-limit cooldown is not auto-released by the auth-hold logic, so it
+	// stays active for the check (unlike an auth hold, which needs creds state).
+	until := r.now().Add(30 * time.Minute)
+	if err := r.setRateLimitCooldown(until, agent.RateLimitScopeWeekly, "weekly limit hit"); err != nil {
+		t.Fatal(err)
+	}
+	ok, reason, loopLevel, err := r.eligible(*f.issues[1])
+	if err != nil {
+		t.Fatalf("eligible: %v", err)
+	}
+	if ok || !loopLevel {
+		t.Fatalf("cooldown skip: ok=%v loopLevel=%v, want ok=false loopLevel=true", ok, loopLevel)
+	}
+	if !strings.Contains(reason, "quota") {
+		t.Errorf("reason should name the quota cause: %s", reason)
+	}
+
+	// Clear the cooldown; an excluded-label skip is per-issue, not loop-level.
+	if err := r.clearCooldown(); err != nil {
+		t.Fatal(err)
+	}
+	r.Repo.Config.ExclusionLabels = []string{"blocked"}
+	f.add(2, "guettli", "open", "loop/plan", "blocked")
+	ok, _, loopLevel, err = r.eligible(*f.issues[2])
+	if err != nil {
+		t.Fatalf("eligible(2): %v", err)
+	}
+	if ok || loopLevel {
+		t.Fatalf("excluded-label skip: ok=%v loopLevel=%v, want ok=false loopLevel=false", ok, loopLevel)
+	}
+}

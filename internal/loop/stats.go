@@ -270,6 +270,14 @@ type tickStats struct {
 	// short-circuits the rest of that prompt's issues and lets the next
 	// tick try again — no tick error, no budget burned (issue #296).
 	forgeRateLimited int
+
+	// cooldownSkipLogged records that this tick already logged the
+	// loop-global cooldown skip reason once. A fleet cooldown (Claude auth
+	// hold, Anthropic quota) skips every input issue for the same reason, so
+	// without this the log fills with one identical line per skipped issue and
+	// buries the actual cause. The per-issue skip is still counted; only the
+	// log line is deduped to once per loop-tick.
+	cooldownSkipLogged bool
 }
 
 func newTickStats() *tickStats {
