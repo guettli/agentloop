@@ -6272,12 +6272,20 @@ func cooldownSkipReason(cd cooldownFile) string {
 		return fmt.Sprintf("loop parked by a Claude auth hold — %s. Reconnect via the AgentLoop UI "+
 			"(Reconnect Claude) or `claude auth login --claudeai` in the worker HOME; the loop "+
 			"auto-resumes once the token is valid (backstop %s)", detail, until)
-	case cd.Message != "":
+	case cd.Message != "" || cd.Scope != "":
+		// A quota cooldown, reached only when Reason != auth. Message can be
+		// empty when the hit was classified by errorKind alone (rateLimitWait
+		// fallback) yet still carry a Scope, so key on either and append Claude's
+		// text only when present rather than a dangling ": ".
 		scope := cd.Scope
 		if scope == "" {
 			scope = "hourly/extra-usage"
 		}
-		return fmt.Sprintf("loop in Anthropic-quota cooldown (%s) until %s: %s", scope, until, cd.Message)
+		reason := fmt.Sprintf("loop in Anthropic-quota cooldown (%s) until %s", scope, until)
+		if cd.Message != "" {
+			reason += ": " + cd.Message
+		}
+		return reason
 	default:
 		return fmt.Sprintf("loop is in cooldown until %s", until)
 	}
