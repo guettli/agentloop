@@ -124,6 +124,47 @@ func TestAPIv1ListRepos(t *testing.T) {
 	if !got[0].Webhook.WebhookSecretSet {
 		t.Errorf("Webhook.WebhookSecretSet = false, want true (seed has a secret configured)")
 	}
+	// The default test server does not wire Data.WebhookStatus (there is no
+	// live mirror to observe), so WebhookActive must default to true and carry
+	// no reason — mirroring LoopView.WebhookConfigured (issue #713) so the SPA
+	// does not warn on a signal it cannot see.
+	if !got[0].Webhook.WebhookActive {
+		t.Errorf("Webhook.WebhookActive = false, want true by default when Data.WebhookStatus is unwired")
+	}
+	if got[0].Webhook.WebhookReason != nil {
+		t.Errorf("Webhook.WebhookReason = %q, want nil when active", *got[0].Webhook.WebhookReason)
+	}
+}
+
+// TestAPIv1ListReposWebhookStatus proves the live webhookActive/webhookReason
+// pair flows through from Data.WebhookStatus into the repo edit view, the same
+// daemon-only signal LoopView surfaces (issue #713). It is the repo-side
+// parallel of TestAPIv1ListLoopsWebhookStatus.
+func TestAPIv1ListReposWebhookStatus(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	// Simulate the daemon's mirrorRegistry.webhookStatusFor reporting a
+	// not-wired webhook for this repo.
+	s.cfg.Data.WebhookStatus = func(loop string) (bool, string) {
+		if loop == "demo" {
+			return false, "auto-install failed: 403 admin:repo_hook missing"
+		}
+		return true, ""
+	}
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/repos", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got []apiv1.RepoConfigView
+	decode(t, w, &got)
+	if len(got) != 1 {
+		t.Fatalf("len(repos) = %d, want 1", len(got))
+	}
+	if got[0].Webhook.WebhookActive {
+		t.Errorf("Webhook.WebhookActive = true, want false; got=%+v", got[0].Webhook)
+	}
+	if got[0].Webhook.WebhookReason == nil || !strings.Contains(*got[0].Webhook.WebhookReason, "auto-install failed") {
+		t.Errorf("Webhook.WebhookReason = %v, want the daemon's reason", got[0].Webhook.WebhookReason)
+	}
 }
 
 // TestAPIv1GetRepoWebhookSecretWriteOnly is the acceptance guard for issue

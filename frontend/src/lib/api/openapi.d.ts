@@ -1368,11 +1368,30 @@ export interface components {
         RepoWebhookView: {
             /**
              * @description True when a per-repo `webhookSecret` is configured. False means
-             *     webhook receipt is disabled for this repo (unless a daemon-wide
-             *     default is configured). The plaintext value is never returned;
-             *     write it via `PATCH /api/v1/repos/{name}/webhook`.
+             *     this repo has no secret *override* and falls back to the
+             *     daemon-wide default secret; it does NOT mean webhook receipt is
+             *     off. The plaintext value is never returned; write it via
+             *     `PATCH /api/v1/repos/{name}/webhook`.
              */
             webhookSecretSet: boolean;
+            /**
+             * @description True when the forge webhook is wired for this repo — auto-install
+             *     succeeded or a verified delivery arrived within the freshness
+             *     window. False means the loop currently reacts only on the
+             *     `--interval` safety-net tick; `webhookReason` explains why. This
+             *     is the live delivery state, distinct from `webhookSecretSet`
+             *     (which only reports the per-repo secret override). Defaults to
+             *     true when the daemon cannot observe webhook status (read-only
+             *     `serve`), matching `LoopView.webhookConfigured` (issue #713).
+             */
+            webhookActive: boolean;
+            /**
+             * @description Short human-readable reason the webhook is not active, e.g.
+             *     "AGENTLOOP_WEBHOOK_SECRET unset on the daemon" or
+             *     "auto-install failed: …". Empty/omitted when `webhookActive` is
+             *     true.
+             */
+            webhookReason?: string;
         };
         /**
          * @description Union of `identity.usernames` and `identity.botUsernames` across every
