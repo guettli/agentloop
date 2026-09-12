@@ -228,7 +228,9 @@
     // Empty means "leave the current secret in place" — this is the only place
     // the plaintext can be written and we deliberately never echo it back.
     if (webhookSecret === "") {
-      webhookError = "Enter a new secret (blank leaves the current one unchanged; use Clear to disable).";
+      webhookError = view?.webhook.webhookSecretSet
+        ? "Enter a new secret (blank leaves the current one unchanged; use Clear to disable)."
+        : "Enter a webhook secret (≥ 16 chars).";
       return;
     }
     webhookBusy = true;
@@ -246,7 +248,7 @@
   }
 
   async function clearWebhookSecret() {
-    if (!confirm("Clear the webhook secret? This disables webhook receipt for this repo.")) {
+    if (!confirm("Clear this repo's secret override? Delivery falls back to the daemon-wide default secret (receipt is not disabled unless the daemon has no default).")) {
       return;
     }
     webhookBusy = true;
@@ -255,7 +257,7 @@
     try {
       const updated = await api.updateRepoWebhook(repo, { webhookSecret: "" });
       seedFromView(updated);
-      webhookFlash = "Webhook receipt disabled";
+      webhookFlash = "Secret override cleared — using the daemon default";
     } catch (err) {
       webhookError = formatError(err);
     } finally {
@@ -470,18 +472,48 @@
 
     <form class="card" style="margin-top:1rem" onsubmit={saveWebhook}>
       <h3>Webhook</h3>
-      <p>
-        {#if view.webhook.webhookSecretSet}
-          <span class="badge green">Set</span>
+
+      <!-- Live wiring/delivery state: whether the forge is actually delivering
+           to us. This is the signal an operator wants ("is the webhook working?")
+           and is independent of the per-repo secret override below. -->
+      <p class="webhook-state">
+        <span class="label">Delivery:</span>
+        {#if view.webhook.webhookActive}
+          <span class="badge green">Active</span>
+          <span class="muted" style="margin-left:0.5rem">
+            The forge webhook is wired — issues, CI gates and unblocks react
+            immediately.
+          </span>
         {:else}
-          <span class="badge grey">Not set</span>
+          <span class="badge red">Not active</span>
+          <span class="muted" style="margin-left:0.5rem">
+            This repo only reacts on the <code>--interval</code> safety-net
+            tick.{view.webhook.webhookReason ? ` Reason: ${view.webhook.webhookReason}.` : ""}
+          </span>
         {/if}
-        <span class="muted" style="margin-left:0.5rem">
-          The current value is never displayed. Enter a new secret to replace it.
-        </span>
       </p>
+
+      <!-- Per-repo secret override. Empty is the normal case: the daemon-wide
+           default secret is used, so an empty override does NOT mean "no
+           webhook" — the Delivery row above is the real state. -->
+      <p class="webhook-state">
+        <span class="label">Secret override:</span>
+        {#if view.webhook.webhookSecretSet}
+          <span class="badge green">Set for this repo</span>
+        {:else}
+          <span class="badge grey">Daemon default</span>
+          <span class="muted" style="margin-left:0.5rem">
+            No per-repo secret; the daemon-wide default is used.
+          </span>
+        {/if}
+      </p>
+
       <label class="field">
-        <span>New webhook secret <span class="muted">(≥ 16 chars; leave blank to keep the current one)</span></span>
+        {#if view.webhook.webhookSecretSet}
+          <span>Replace webhook secret <span class="muted">(≥ 16 chars; leave blank to keep the current one)</span></span>
+        {:else}
+          <span>Webhook secret <span class="muted">(≥ 16 chars; overrides the daemon default for this repo)</span></span>
+        {/if}
         <input
           type="password"
           autocomplete="new-password"
@@ -493,11 +525,11 @@
       {#if webhookFlash}<p class="ok">{webhookFlash}</p>{/if}
       <div class="actions">
         <button type="submit" class="primary" disabled={webhookBusy || webhookSecret === ""}>
-          {webhookBusy ? "Saving…" : "Change secret"}
+          {webhookBusy ? "Saving…" : view.webhook.webhookSecretSet ? "Change secret" : "Set secret"}
         </button>
         {#if view.webhook.webhookSecretSet}
           <button type="button" onclick={clearWebhookSecret} disabled={webhookBusy}>
-            Clear secret (disable webhook)
+            Clear secret override
           </button>
         {/if}
       </div>
@@ -663,5 +695,13 @@
   }
   .card.danger h3 {
     color: var(--red);
+  }
+  .webhook-state {
+    margin: 0.25rem 0;
+  }
+  .webhook-state .label {
+    display: inline-block;
+    min-width: 8.5rem;
+    color: var(--muted);
   }
 </style>

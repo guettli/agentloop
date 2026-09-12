@@ -39,7 +39,7 @@ func (h *apiHandler) ListRepos(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]apiv1.RepoConfigView, 0, len(repos))
 	for _, repo := range repos {
-		out = append(out, toAPIRepoConfigView(repo))
+		out = append(out, toAPIRepoConfigView(repo, h.webhookStatusFn()))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -192,7 +192,7 @@ func (h *apiHandler) CreateRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, toAPIRepoConfigView(created))
+	writeJSON(w, http.StatusCreated, toAPIRepoConfigView(created, h.webhookStatusFn()))
 }
 
 // buildNewRepo turns the API body into a *config.Repo ready for CreateRepo.
@@ -271,7 +271,7 @@ func (h *apiHandler) GetRepo(w http.ResponseWriter, r *http.Request, name apiv1.
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, toAPIRepoConfigView(repo))
+	writeJSON(w, http.StatusOK, toAPIRepoConfigView(repo, h.webhookStatusFn()))
 }
 
 // DeleteRepo removes a repo row via configdb.Store.DeleteRepo, which cascades
@@ -415,7 +415,7 @@ func (h *apiHandler) patchRepo(w http.ResponseWriter, r *http.Request, name stri
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, toAPIRepoConfigView(updated))
+	writeJSON(w, http.StatusOK, toAPIRepoConfigView(updated, h.webhookStatusFn()))
 }
 
 // userForgeToken returns the acting caller's decrypted forge PAT, or "" when
@@ -461,8 +461,20 @@ func cloneNonEmpty(s []string) []string {
 	return out
 }
 
-func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
+// toAPIRepoConfigView renders a repo row for the /api/v1/repos read side.
+// webhookStatus is the daemon's live webhook-status lookup (Data.WebhookStatus,
+// backed by mirrorRegistry.webhookStatusFor); pass nil in the read-only `serve`
+// command, where the signal cannot be observed — the view then reports the
+// webhook as active, matching LoopView.WebhookConfigured's default so the SPA
+// does not warn on a signal it cannot see (issue #713).
+func toAPIRepoConfigView(r *config.Repo, webhookStatus func(loop string) (bool, string)) apiv1.RepoConfigView {
 	cfg := r.Config
+	// Live wiring/delivery state, distinct from the per-repo secret override.
+	webhookActive := true
+	var webhookReason string
+	if webhookStatus != nil {
+		webhookActive, webhookReason = webhookStatus(r.Name)
+	}
 	return apiv1.RepoConfigView{
 		Name: r.Name,
 		Identity: apiv1.RepoIdentity{
@@ -484,8 +496,29 @@ func toAPIRepoConfigView(r *config.Repo) apiv1.RepoConfigView {
 		},
 		Webhook: apiv1.RepoWebhookView{
 			WebhookSecretSet: cfg.WebhookSecret != "",
+			WebhookActive:    webhookActive,
+			WebhookReason:    strPtrOrNil(webhookReason),
 		},
 	}
+}
+
+// webhookStatusFn returns the daemon's live webhook-status lookup, or nil when
+// no Data source is wired (e.g. a directly-constructed handler in tests, or the
+// read-only serve command). toAPIRepoConfigView treats nil as "active".
+func (h *apiHandler) webhookStatusFn() func(loop string) (bool, string) {
+	if h.s.cfg.Data == nil {
+		return nil
+	}
+	return h.s.cfg.Data.WebhookStatus
+}
+
+// strPtrOrNil returns nil for the empty string so an optional string field is
+// omitted from the JSON rather than emitted as "".
+func strPtrOrNil(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // ptrStringSlice returns a pointer to s, for an optional array field in a
