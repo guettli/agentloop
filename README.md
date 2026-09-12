@@ -44,9 +44,11 @@ authored as markdown under [`docs/`](docs/):
 Every repo lives in a single SQLite `config.db` that the daemon reads
 directly — the file-based `repo/*/config.yaml` layout was removed in
 issue #839. Provision repos through the embedded Web UI's **Add repo**
-flow (see [Web UI](docs/web-ui.md)); the built-in `plan`/`code` prompts
-run out of the box. Then add `loop/plan` to an issue and AgentLoop
-takes it from there. See [Running](docs/running.md) for the rest.
+flow (see [Web UI](docs/web-ui.md)), or, for automation, `agentloop repo
+add` / `POST /api/v1/repos` (see [API](docs/api.md)); the built-in
+`plan`/`code` prompts run out of the box. Then add `loop/plan` to an
+issue and AgentLoop takes it from there. See [Running](docs/running.md)
+for the rest.
 
 AgentLoop is Kubernetes-only: `daemon` and `scheduler` refuse to start
 outside a Pod. See [Deployment](KUBERNETES.md) for the deployment model.
