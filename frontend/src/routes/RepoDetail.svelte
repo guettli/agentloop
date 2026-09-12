@@ -248,7 +248,7 @@
   }
 
   async function clearWebhookSecret() {
-    if (!confirm("Clear the webhook secret? This disables webhook receipt for this repo.")) {
+    if (!confirm("Clear this repo's secret override? Delivery falls back to the daemon-wide default secret (receipt is not disabled unless the daemon has no default).")) {
       return;
     }
     webhookBusy = true;
@@ -257,7 +257,7 @@
     try {
       const updated = await api.updateRepoWebhook(repo, { webhookSecret: "" });
       seedFromView(updated);
-      webhookFlash = "Webhook receipt disabled";
+      webhookFlash = "Secret override cleared — using the daemon default";
     } catch (err) {
       webhookError = formatError(err);
     } finally {
@@ -529,7 +529,7 @@
         </button>
         {#if view.webhook.webhookSecretSet}
           <button type="button" onclick={clearWebhookSecret} disabled={webhookBusy}>
-            Clear secret (disable webhook)
+            Clear secret override
           </button>
         {/if}
       </div>
