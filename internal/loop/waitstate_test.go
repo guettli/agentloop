@@ -377,7 +377,7 @@ func TestApplyWaitStateAndTimelineCoexist(t *testing.T) {
 	segs := waitStateSegments(WaitForDecision)
 	body := "Feature foo.\nDescription.\n"
 	got := applyWaitStateNote(body, segs, nil, true, true, true, waitStateCooldown{})
-	got = applyTimelineSection(got, segs, true)
+	got = applyTimelineSection(got, segs, true, "agentloop", 1326)
 
 	waitOpen := strings.Index(got, "<!-- agentloop:waitstate -->")
 	descIdx := strings.Index(got, "Feature foo.")

@@ -40,10 +40,17 @@ const timelineMaxRows = 20
 // (timelineOngoingDuration) so a mere clock tick never rewrites the body
 // (#665). Completed segments always show their real duration.
 //
+// loopName / number identify the issue in the AgentLoop web UI so the section
+// can link back into it (issue #1326): every agent-run row deep-links to that
+// run's page (renderTimelineEventCell) and a footer links to the live per-issue
+// timeline. Both targets are stable, so the links add no per-tick churn (#665).
+// An empty loopName suppresses all links — used by tests that only exercise the
+// table shape.
+//
 // An empty segs returns "", which applyTimelineSection translates into
 // "remove the block": an issue with no recorded history should not display
 // an empty table.
-func renderTimelineSection(segs []Segment, openTrailing bool) string {
+func renderTimelineSection(segs []Segment, openTrailing bool, loopName string, number int) string {
 	if len(segs) == 0 {
 		return ""
 	}
@@ -78,10 +85,19 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 		}
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n",
 			formatTimelineWhen(s.From),
-			renderTimelineEvent(s.FromEvent),
+			renderTimelineEventCell(s.FromEvent, loopName, number),
 			dur,
 			renderWaitReason(s.Reason),
 		)
+	}
+	// A link from the timeline back into the AgentLoop web UI (issue #1326).
+	// The UI renders the same history with live elapsed durations — the forge
+	// table freezes the trailing segment as "ongoing" to avoid per-tick churn
+	// (#665) — so the footer points a forge reader at the richer, always-current
+	// view. The target is a fixed per-issue URL, so it never churns the body.
+	if loopName != "" {
+		fmt.Fprintf(&sb, "\n[View the live timeline in the AgentLoop UI](%s/issues/%s/%d)\n",
+			uiLinkBaseURL, loopName, number)
 	}
 	sb.WriteString("\n</details>")
 	return sb.String()
@@ -91,12 +107,14 @@ func renderTimelineSection(segs []Segment, openTrailing bool) string {
 // body. Empty segs removes the block; otherwise it is appended at the bottom
 // of body via appendManagedSection, alongside the other appended blocks
 // (waiting, summary). openTrailing is forwarded to renderTimelineSection so an
-// open issue's live trailing segment does not churn the body (#665).
-func applyTimelineSection(body string, segs []Segment, openTrailing bool) string {
+// open issue's live trailing segment does not churn the body (#665); loopName /
+// number are forwarded so the rendered rows and footer link into the AgentLoop
+// web UI (issue #1326).
+func applyTimelineSection(body string, segs []Segment, openTrailing bool, loopName string, number int) string {
 	if len(segs) == 0 {
 		return stripManagedSection(body, timelineMarker)
 	}
-	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing))
+	return appendManagedSection(body, timelineMarker, renderTimelineSection(segs, openTrailing, loopName, number))
 }
 
 // formatTimelineWhen renders a segment start as a compact UTC stamp. The year
@@ -165,6 +183,29 @@ func renderTimelineEvent(e Event) string {
 		return "issue closed"
 	}
 	return "?"
+}
+
+// renderTimelineEventCell renders the "Event" column for one timeline row. When
+// the headline event is an agent run (EventRunStart / EventRunEnd) that recorded
+// its run directory, the human-readable event text (renderTimelineEvent) is
+// wrapped in a deep-link to that run's page in the AgentLoop web UI
+// (/issues/{loop}/{number}/runs/{run}), so a reader of the forge issue can jump
+// straight from an "agent run …" row to the run's detailed output (issue #1326).
+// Rows without a run — label changes and the "+K earlier events" collapse row —
+// render as plain text. An empty loopName disables the link (tests).
+//
+// The link target is stable for the life of a run, so wrapping it introduces no
+// per-tick body churn (#665): the same segment always renders the same cell.
+func renderTimelineEventCell(e Event, loopName string, number int) string {
+	text := renderTimelineEvent(e)
+	if loopName == "" || e.RunName == "" {
+		return text
+	}
+	switch e.Kind {
+	case EventRunStart, EventRunEnd:
+		return renderRunUILink(text, loopName, number, e.RunName)
+	}
+	return text
 }
 
 // renderWaitReason maps a WaitReason to its Markdown chip. The chip is a
