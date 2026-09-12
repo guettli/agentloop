@@ -1,7 +1,9 @@
 package loop
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1309,5 +1311,168 @@ func TestAuthHoldArmedWhenExpiredCredentialsRewrittenMidRun(t *testing.T) {
 	}
 	if cd.Reason != cooldownReasonAuth {
 		t.Errorf("cooldown reason = %q, want %q — an expired credential rewritten mid-run must still arm the auth hold", cd.Reason, cooldownReasonAuth)
+	}
+}
+
+// TestCooldownSkipReasonNamesCause pins that the skip reason spells out the
+// cause + remediation, so a fleet cooldown is diagnosable from the skip log
+// itself rather than requiring a hunt through run outcomes. The auth case is
+// the one that silently wedged the fleet (expired Claude token).
+func TestCooldownSkipReasonNamesCause(t *testing.T) {
+	until := time.Date(2026, 9, 12, 6, 0, 0, 0, time.UTC)
+
+	auth := cooldownSkipReason(cooldownFile{
+		Until:  until,
+		Reason: cooldownReasonAuth,
+		Detail: "the token expired at 2026-09-11T17:15:18Z",
+	})
+	for _, want := range []string{"auth hold", "the token expired at 2026-09-11T17:15:18Z", "Reconnect Claude", "claude auth login --claudeai"} {
+		if !strings.Contains(auth, want) {
+			t.Errorf("auth reason missing %q: %s", want, auth)
+		}
+	}
+	// Auth hold with no recorded detail still explains itself.
+	if got := cooldownSkipReason(cooldownFile{Until: until, Reason: cooldownReasonAuth}); !strings.Contains(got, "signed out") {
+		t.Errorf("auth reason without detail should still explain the cause: %s", got)
+	}
+
+	quota := cooldownSkipReason(cooldownFile{
+		Until:   until,
+		Scope:   agent.RateLimitScopeWeekly,
+		Message: "You've hit your weekly limit · resets Sep 14",
+	})
+	for _, want := range []string{"quota", agent.RateLimitScopeWeekly, "weekly limit"} {
+		if !strings.Contains(quota, want) {
+			t.Errorf("quota reason missing %q: %s", want, quota)
+		}
+	}
+
+	// A plain (unclassified) cooldown keeps the original terse form.
+	if got := cooldownSkipReason(cooldownFile{Until: until}); got != "loop is in cooldown until "+until.Format(time.RFC3339) {
+		t.Errorf("plain reason = %q", got)
+	}
+}
+
+// TestEligibleFlagsLoopLevelCooldown: a fleet cooldown makes eligible return
+// loopLevel=true with the cause-naming reason, so start() logs it once per tick
+// instead of once per skipped issue. A per-issue skip (excluded label) is not
+// loop-level.
+func TestEligibleFlagsLoopLevelCooldown(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	// A rate-limit cooldown is not auto-released by the auth-hold logic, so it
+	// stays active for the check (unlike an auth hold, which needs creds state).
+	until := r.now().Add(30 * time.Minute)
+	if err := r.setRateLimitCooldown(until, agent.RateLimitScopeWeekly, "weekly limit hit"); err != nil {
+		t.Fatal(err)
+	}
+	ok, reason, loopLevel, err := r.eligible(*f.issues[1])
+	if err != nil {
+		t.Fatalf("eligible: %v", err)
+	}
+	if ok || !loopLevel {
+		t.Fatalf("cooldown skip: ok=%v loopLevel=%v, want ok=false loopLevel=true", ok, loopLevel)
+	}
+	if !strings.Contains(reason, "quota") {
+		t.Errorf("reason should name the quota cause: %s", reason)
+	}
+
+	// Clear the cooldown; an excluded-label skip is per-issue, not loop-level.
+	if err := r.clearCooldown(); err != nil {
+		t.Fatal(err)
+	}
+	r.Repo.Config.ExclusionLabels = []string{"blocked"}
+	f.add(2, "guettli", "open", "loop/plan", "blocked")
+	ok, _, loopLevel, err = r.eligible(*f.issues[2])
+	if err != nil {
+		t.Fatalf("eligible(2): %v", err)
+	}
+	if ok || loopLevel {
+		t.Fatalf("excluded-label skip: ok=%v loopLevel=%v, want ok=false loopLevel=false", ok, loopLevel)
+	}
+}
+
+// captureLoopLogs redirects slog to a buffer for the duration of fn and returns
+// everything logged, so a test can assert on the loop's log lines.
+func captureLoopLogs(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	fn()
+	return buf.String()
+}
+
+// TestCooldownSkipLogsOncePerTick pins the dedupe: a fleet cooldown skips every
+// input issue, but the cause is logged once per tick ("loop skipping all input
+// issues"), not once per issue — while every issue is still counted skipped.
+func TestCooldownSkipLogsOncePerTick(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	f.add(2, "guettli", "open", "loop/plan")
+	f.add(3, "guettli", "open", "loop/plan")
+	r := newRunner(t, f, "")
+	if err := r.setRateLimitCooldown(r.now().Add(30*time.Minute), agent.RateLimitScopeWeekly, "weekly limit hit"); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := captureLoopLogs(t, func() {
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+
+	if n := strings.Count(logs, "loop skipping all input issues"); n != 1 {
+		t.Errorf("loop-global cooldown skip logged %d times, want exactly 1", n)
+	}
+	if n := strings.Count(logs, `"issue skipped"`); n != 0 {
+		t.Errorf("per-issue skip lines = %d, want 0 (cooldown is loop-global, deduped)", n)
+	}
+	// The count is not deduped — every skipped issue is still tallied.
+	if !strings.Contains(logs, `"skipped":3`) {
+		t.Errorf("tick summary should report skipped:3; logs:\n%s", logs)
+	}
+	// The one line names the cause so it is actionable on its own.
+	if !strings.Contains(logs, "Anthropic-quota cooldown") {
+		t.Errorf("the skip line should name the cause")
+	}
+}
+
+// TestAuthHoldLogsFleetLineOnce: arming a fleet auth hold emits exactly one loud
+// fleet-level line naming the remediation — the single signal an operator needs,
+// independent of any Notifier. Mirrors TestAuthHoldParksLoop's arming setup.
+func TestAuthHoldLogsFleetLineOnce(t *testing.T) {
+	origHome := os.Getenv("HOME")
+	defer func() { _ = os.Setenv("HOME", origHome) }()
+	_ = os.Setenv("HOME", t.TempDir())
+
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := `{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Internal error: Failed to authenticate. API Error: 401 Invalid authentication credentials"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := captureLoopLogs(t, func() {
+		if err := r.Run(context.Background()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	})
+
+	if n := strings.Count(logs, "FLEET AUTH HOLD ARMED"); n != 1 {
+		t.Fatalf("FLEET AUTH HOLD ARMED logged %d times, want exactly 1; logs:\n%s", n, logs)
+	}
+	if !strings.Contains(logs, "claude auth login --claudeai") {
+		t.Errorf("the fleet arm line should carry the reconnect remediation")
 	}
 }
