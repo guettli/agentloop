@@ -2495,6 +2495,15 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	if err := r.setAuthCooldown(until, authHoldDetail(errMsg)); err != nil {
 		return err
 	}
+	if newHold {
+		// One loud, fleet-level line the moment the hold arms — the single
+		// signal an operator (or agent) tailing logs needs, instead of having
+		// to infer a fleet outage from a flood of per-issue cooldown skips.
+		// Independent of the Notifier below so it fires even when none is wired.
+		slog.ErrorContext(ctx, "FLEET AUTH HOLD ARMED — pausing all dispatch until the Claude subscription is reconnected",
+			"component", "loop", "loop", r.Repo.Name, "cause", errMsg,
+			"remediation", `Reconnect Claude in the AgentLoop UI, or run "claude auth login --claudeai" in the worker HOME`)
+	}
 	_ = lock.Release(r.lockPath(issue.Number))
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
 		return err
@@ -5384,7 +5393,7 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 		} else {
 			issue.Body = newBody
 		}
-		ok, reason, err := r.eligible(issue)
+		ok, reason, loopLevel, err := r.eligible(issue)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("issue %d: %w", issue.Number, err))
 			continue
@@ -5397,7 +5406,19 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 			// why). Count it and log the reason so a stuck input issue is
 			// diagnosable (e.g. an author outside the usernames allowlist).
 			r.stats.skipped++
-			slog.WarnContext(ctx, "issue skipped", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "label", p.InputLabel, "reason", reason)
+			// A loop-global cooldown (Claude auth hold / Anthropic quota) skips
+			// every input issue for the same reason; log it once per tick so the
+			// cause is visible, not buried under one identical line per issue.
+			// Per-issue skips (author allowlist, excluded label, infra backoff)
+			// still log individually.
+			if loopLevel {
+				if !r.stats.cooldownSkipLogged {
+					r.stats.cooldownSkipLogged = true
+					slog.WarnContext(ctx, "loop skipping all input issues", "component", "loop", "loop", r.Repo.Name, "reason", reason)
+				}
+			} else {
+				slog.WarnContext(ctx, "issue skipped", "component", "loop", "loop", r.Repo.Name, "issue", issue.Number, "label", p.InputLabel, "reason", reason)
+			}
 			// The author-allowlist skip is permanent (it never clears on its
 			// own, unlike cooldown / rate-limit / infra-backoff), so the issue
 			// silently never progresses. Annotate the issue body with a visible
@@ -5474,43 +5495,48 @@ func (r *Runner) start(ctx context.Context, p *config.Prompt) error {
 // returns false without an error, the second return value is a short
 // human-readable reason (logged by start() so a skipped issue is observable);
 // it is empty when ok is true.
-func (r *Runner) eligible(issue forges.Issue) (bool, string, error) {
+// eligible reports whether an input issue may be started this tick. The reason
+// is logged by start() when ok is false. loopLevel marks a skip whose cause is
+// the whole loop (a fleet cooldown — auth hold / Anthropic quota), not this one
+// issue: start() logs those once per tick instead of once per skipped issue, so
+// the cause is not buried under identical per-issue lines.
+func (r *Runner) eligible(issue forges.Issue) (bool, string, bool, error) {
 	if !r.authorAllowed(issue) {
-		return false, fmt.Sprintf("author %q is not in the configured usernames or botUsernames allowlist", issue.Author.Login), nil
+		return false, fmt.Sprintf("author %q is not in the configured usernames or botUsernames allowlist", issue.Author.Login), false, nil
 	}
 	if hasAny(issue, r.excluded()) {
-		return false, "carries an excluded label", nil
+		return false, "carries an excluded label", false, nil
 	}
-	until, err := r.getCooldown()
+	cd, err := r.getCooldownFile()
 	if err != nil {
-		return false, "", err
+		return false, "", false, err
 	}
-	if r.now().Before(until) {
-		return false, fmt.Sprintf("loop is in cooldown until %s", until.Format(time.RFC3339)), nil
+	if r.now().Before(cd.Until) {
+		return false, cooldownSkipReason(cd), true, nil
 	}
 	// Honour the per-issue infra-retry backoff window: an issue that just hit
 	// an infrastructure failure must wait until infraNextAttemptKey before
 	// start() re-dispatches it (issue #216).
 	if next, ok, err := r.infraNextAttempt(issue.Number); err != nil {
-		return false, "", err
+		return false, "", false, err
 	} else if ok && r.now().Before(next) {
-		return false, fmt.Sprintf("infra-retry backoff until %s", next.Format(time.RFC3339)), nil
+		return false, fmt.Sprintf("infra-retry backoff until %s", next.Format(time.RFC3339)), false, nil
 	}
 	_, live, err := r.isHeldLive(r.lockPath(issue.Number))
 	if err != nil {
-		return false, "", err
+		return false, "", false, err
 	}
 	if live {
-		return false, "an agent is already active for this issue", nil
+		return false, "an agent is already active for this issue", false, nil
 	}
 	ok, err := r.store(issue.Number).RateLimitOK(r.Repo.Config.RateLimitWindow, r.Repo.Config.RateLimitMax, r.now())
 	if err != nil {
-		return false, "", err
+		return false, "", false, err
 	}
 	if !ok {
-		return false, "per-issue rate limit reached", nil
+		return false, "per-issue rate limit reached", false, nil
 	}
-	return true, "", nil
+	return true, "", false, nil
 }
 
 // authorSkipMarker delimits the managed block agentloop appends to an issue it
@@ -6205,17 +6231,64 @@ func (r *Runner) readCooldown() (cooldownFile, error) {
 // under the old rule so an in-flight hold from a previous binary still
 // releases on reconnect instead of pinning the loop until the backstop.
 func (r *Runner) getCooldown() (time.Time, error) {
-	cd, err := r.readCooldown()
+	cd, err := r.getCooldownFile()
 	if err != nil {
 		return time.Time{}, err
 	}
+	return cd.Until, nil
+}
+
+// getCooldownFile returns the active cooldown, auto-releasing a resolved auth
+// hold (credentials replaced + unexpired) exactly as getCooldown does. Callers
+// that only need the deadline use getCooldown; eligible reads the whole record
+// so it can name the cause (auth vs quota) in the skip reason.
+func (r *Runner) getCooldownFile() (cooldownFile, error) {
+	cd, err := r.readCooldown()
+	if err != nil {
+		return cooldownFile{}, err
+	}
 	if cd.Reason == cooldownReasonAuth && r.authHoldReleased(cd) {
 		if err := r.clearCooldown(); err != nil {
-			return time.Time{}, err
+			return cooldownFile{}, err
 		}
-		return time.Time{}, nil
+		return cooldownFile{}, nil
 	}
-	return cd.Until, nil
+	return cd, nil
+}
+
+// cooldownSkipReason renders the eligibility skip reason for a loop parked in
+// cooldown, naming the CAUSE and its remediation so the skip log points at the
+// fix instead of only a timestamp. The auth case is the one that silently
+// wedges a whole fleet (an expired/signed-out Claude token), so it spells out
+// the reconnect path — the exact signal that was buried in cooldown spam.
+func cooldownSkipReason(cd cooldownFile) string {
+	until := cd.Until.Format(time.RFC3339)
+	switch {
+	case cd.Reason == cooldownReasonAuth:
+		detail := cd.Detail
+		if detail == "" {
+			detail = "the Claude subscription is signed out or its token expired"
+		}
+		return fmt.Sprintf("loop parked by a Claude auth hold — %s. Reconnect via the AgentLoop UI "+
+			"(Reconnect Claude) or `claude auth login --claudeai` in the worker HOME; the loop "+
+			"auto-resumes once the token is valid (backstop %s)", detail, until)
+	case cd.Message != "" || cd.Scope != "":
+		// A quota cooldown, reached only when Reason != auth. Message can be
+		// empty when the hit was classified by errorKind alone (rateLimitWait
+		// fallback) yet still carry a Scope, so key on either and append Claude's
+		// text only when present rather than a dangling ": ".
+		scope := cd.Scope
+		if scope == "" {
+			scope = "hourly/extra-usage"
+		}
+		reason := fmt.Sprintf("loop in Anthropic-quota cooldown (%s) until %s", scope, until)
+		if cd.Message != "" {
+			reason += ": " + cd.Message
+		}
+		return reason
+	default:
+		return fmt.Sprintf("loop is in cooldown until %s", until)
+	}
 }
 
 // authHoldReleased reports whether the auth hold recorded in cd is over: the
