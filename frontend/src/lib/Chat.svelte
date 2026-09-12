@@ -17,6 +17,8 @@
   import { on, type ChatChanged } from "./sse";
   import { forgeConnected, meState } from "./state.svelte";
   import { renderMarkdown } from "./markdown";
+  import AttachmentButton from "./AttachmentButton.svelte";
+  import { appendSnippet } from "./attachments";
 
   let {
     loop,
@@ -199,6 +201,7 @@
         rows="3"
       ></textarea>
       <div class="actions">
+        <AttachmentButton {loop} disabled={busy} onInsert={(s) => (text = appendSnippet(text, s))} />
         <button class="primary" onclick={send} disabled={busy || !text.trim()}>
           {busy ? "Sending…" : "Send"}
         </button>
@@ -302,7 +305,9 @@
   }
   .composer .actions {
     display: flex;
-    justify-content: flex-end;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
   }
   .error {
     color: #b00;

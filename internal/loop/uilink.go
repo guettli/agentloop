@@ -12,11 +12,19 @@ import (
 // — properties of the issue itself, not of any specific prompt.
 const uiLinkMarker = "agentloop:ui-link"
 
-// uiLinkBaseURL is the public AgentLoop web UI. The deep-link path uses the
+// UILinkBaseURL is the public AgentLoop web UI. The deep-link path uses the
 // SPA's History API routing (/issues/{loop}/{number}); the router still
 // redirects legacy /#/... bookmarks to the clean URL so old comments keep
 // working (see frontend/src/lib/router.ts).
-const uiLinkBaseURL = "https://agentloop.thomas-guettler.de"
+//
+// Exported so internal/webui can build absolute attachment URLs against the
+// same public base the forge-facing UI links use (issue #1318) — a single
+// source of truth for "where AgentLoop is reachable from the outside".
+const UILinkBaseURL = "https://agentloop.thomas-guettler.de"
+
+// uiLinkBaseURL is the unexported alias kept so the rest of internal/loop reads
+// the same constant without churn.
+const uiLinkBaseURL = UILinkBaseURL
 
 // renderUILinkSection returns the markdown for the AgentLoop UI link block:
 // a single "Open in AgentLoop UI" link to the deep-link in the SPA so a
