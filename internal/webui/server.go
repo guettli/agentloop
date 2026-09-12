@@ -551,8 +551,25 @@ func (s *Server) routes() {
 	// path is owned here.
 	s.mux.HandleFunc("GET /api/v1/forge-auth", s.handleForgeAuthStatus)
 
+	// Attachment upload (issue #1318). Hand-written and registered before
+	// mountAPIv1 for the same reason as /api/v1/claude-auth: it is the only
+	// multipart endpoint, and the generated JSON pipeline does not model file
+	// bodies. Authenticated per-handler, mirroring CreateLoopIssue's forge
+	// identity + usernames-allowlist gate. Registered as an exact path so it
+	// never collides with the generated /api/v1/loops/{loop}/... surface.
+	s.mux.HandleFunc("POST /api/v1/loops/{loop}/attachments", s.handleUploadAttachment)
+
 	// /api/v1/* — the generated handler surface backed by Data and Store.
 	s.mountAPIv1()
+
+	// Public attachment serving (issue #1318). Unauthenticated by design: the
+	// SHA-256 in the path is the unguessable capability token, and both the
+	// forge (rendering markdown via camo) and the worker pod fetch it without a
+	// session cookie. handleServeAttachment hardens it — nosniff always, inline
+	// only for a raster-image allowlist, forced download for everything else.
+	// Registered before the SPA catch-all so the /attachments prefix is owned
+	// here.
+	s.mux.HandleFunc("GET /attachments/{hash}/{name}", s.handleServeAttachment)
 
 	// Public documentation site. Unauthenticated and read-only — the docs are
 	// first-party content embedded in the binary, same posture as /api/v1/docs

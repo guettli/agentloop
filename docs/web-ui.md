@@ -143,6 +143,38 @@ Access is gated by the same trust boundary as the issue actions: the
 signed-in user must have a connected forge identity whose login is in the
 repo's `usernames` allowlist.
 
+## Attachments
+
+The new-issue form, the issue **Feedback** (comment) box, and both chat
+composers (per-issue and repo chat) carry an **📎 Attach files** button. Pick
+one or more files and each is uploaded to the daemon and inserted into the
+textarea as markdown — an inline image (`![name](url)`) for PNG/JPEG/GIF/WebP,
+a plain link (`[name](url)`) for anything else. The markdown is posted with the
+rest of the issue body, comment, or message unchanged, so an attached image
+renders inline both in AgentLoop's own views and on the forge.
+
+Files are capped at **5 MB** each (all file types are accepted) and stored
+content-addressed under `<dataDir>/attachments/<sha256>/<filename>` — a shared,
+cross-loop store, so identical files are only kept once. Each upload returns an
+**absolute, public URL** (`/attachments/<sha256>/<filename>`) whose SHA-256 is
+an unguessable capability token; the serving route is unauthenticated so the
+forge (which fetches the image through GitHub's camo proxy) and the worker pod
+can both read it straight from the markdown. This requires the daemon to be
+reachable at its public base URL — the same one the "Open in AgentLoop UI"
+links use.
+
+Because arbitrary user files are served from the daemon's origin, the serving
+route is hardened: every response carries `X-Content-Type-Options: nosniff`,
+only the raster image types above are served inline, and everything else —
+including SVG and HTML — is forced to download (`Content-Disposition:
+attachment`) so an uploaded file can never execute script in the daemon's
+origin.
+
+GitHub itself offers no issue-attachment API, so agentloop hosts the file and
+embeds a public URL rather than uploading into the forge. Uploading is gated by
+the same trust boundary as the issue actions: the signed-in user must have a
+connected forge identity whose login is in the loop's `usernames` allowlist.
+
 ## API documentation
 
 The Web UI's HTTP API is described by an OpenAPI spec served from the

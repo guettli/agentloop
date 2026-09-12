@@ -9,6 +9,8 @@
   import QuestionsForm from "../lib/QuestionsForm.svelte";
   import TimelineStrip from "../lib/TimelineStrip.svelte";
   import Chat from "../lib/Chat.svelte";
+  import AttachmentButton from "../lib/AttachmentButton.svelte";
+  import { appendSnippet } from "../lib/attachments";
 
   let { loop, number }: { loop: string; number: number } = $props();
 
@@ -659,6 +661,7 @@
     <p class="muted" style="margin:0 0 0.5rem;font-size:0.9rem">Public comment posted on the forge issue.</p>
     <textarea aria-label="Forge comment" bind:this={commentBox} bind:value={comment} placeholder={commentPlaceholder} disabled={busy}></textarea>
     <div class="actions">
+      <AttachmentButton {loop} disabled={busy} onInsert={(s) => (comment = appendSnippet(comment, s))} />
       <button class="primary" onclick={doComment} disabled={busy || !comment.trim()}>
         Post comment
       </button>
