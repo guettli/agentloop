@@ -3,8 +3,9 @@
 // Safety first: the entire input is HTML-escaped BEFORE any markup is applied,
 // so a forge issue body can never inject elements or attributes. Only a small,
 // well-known subset is then re-introduced — headings, fenced/inline code,
-// bold/italic, links (http/https only), unordered lists, and GFM tables —
-// which keeps the bundle tiny and the output safe without a parser dependency.
+// bold/italic, links (http/https only, including bare autolinked URLs),
+// unordered lists, and GFM tables — which keeps the bundle tiny and the output
+// safe without a parser dependency.
 
 export function escapeHtml(s: string): string {
   return s
@@ -19,7 +20,8 @@ export function escapeHtml(s: string): string {
 // invoking the block-level pipeline. When repoBase (a forge repo HTML root
 // such as https://github.com/owner/repo) is supplied, bare `#NNN` issue/PR
 // references are linkified to repoBase/issues/NNN — GitHub redirects
-// /issues/NNN to /pull/NNN for PRs, so one target covers both.
+// /issues/NNN to /pull/NNN for PRs, so one target covers both. Bare http(s)
+// URLs are autolinked regardless of repoBase.
 export function inline(s: string, repoBase?: string): string {
   // Stash-and-restore: inline code spans and link anchors are pulled out into
   // NUL-delimited placeholders before the `#NNN` rule runs, so a `#123` inside
@@ -62,6 +64,21 @@ export function inline(s: string, repoBase?: string): string {
         `${pre}<a href="${repoBase}/issues/${n}" target="_blank" rel="noreferrer">#${n}</a>`,
     );
   }
+  // Bare URLs: linkify naked http(s) URLs. Runs after the markdown-link, image
+  // and `#NNN` rules and after code/anchor/image HTML is stashed, so a URL
+  // already inside a `<code>` span or a [text](url) anchor is never double-
+  // linked (the stashed run stops the match at the U+0000 placeholder). The
+  // leading `(^|[^"=\/])` boundary is a belt-and-suspenders guard so the rule
+  // can never fire on the tail of a URL sitting inside a stashed anchor's
+  // href="…". Trailing sentence punctuation and unbalanced closers are left
+  // outside the link, matching GFM/forge autolinking. The matched run is
+  // already HTML-escaped, so `&` arrives as `&amp;` (valid in an href) and a
+  // `<`-stopped core cannot swallow injected markup.
+  s = s.replace(/(^|[^"=\/])(https?:\/\/[^\s<]+)/g, (_m, pre, url) => {
+    const trailing = url.match(/[.,;:!?)\]}]+$/)?.[0] ?? "";
+    const clean = url.slice(0, url.length - trailing.length);
+    return `${pre}${keep(`<a href="${clean}" target="_blank" rel="noreferrer">${clean}</a>`)}${trailing}`;
+  });
   // Restore stashed code/anchor HTML.
   s = s.replace(/\u0000(\d+)\u0000/g, (_m, i) => stash[Number(i)]);
   return s;
