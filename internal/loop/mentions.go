@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -71,14 +72,26 @@ func (r *Runner) scanMentions(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// mentionRegexCache memoizes the compiled pattern per login. containsMention
+// runs once per comment over a stable login (r.Repo.Config.BotUsername), so
+// without a cache the same program is recompiled thousands of times per loop
+// pass — compiled regex machinery was a quarter of live heap (issue #1329).
+var mentionRegexCache sync.Map // login -> *regexp.Regexp
+
 // mentionRegex builds a case-insensitive, token-boundary regex for @<login>.
 // A trailing "[bot]" suffix (as GitHub renders bot accounts) is quoted so
 // the match still succeeds; login is otherwise regex-escaped so a dot or
 // dash in the name is treated literally. The boundary characters allow the
 // mention to appear at end of line, before punctuation, or before a space.
+// The compiled result is cached per login; a benign double-compile on a
+// concurrent first miss just stores the same value twice.
 func mentionRegex(login string) *regexp.Regexp {
-	quoted := regexp.QuoteMeta(login)
-	return regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_/-])@` + quoted + `([^A-Za-z0-9_-]|$)`)
+	if re, ok := mentionRegexCache.Load(login); ok {
+		return re.(*regexp.Regexp)
+	}
+	re := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_/-])@` + regexp.QuoteMeta(login) + `([^A-Za-z0-9_-]|$)`)
+	mentionRegexCache.Store(login, re)
+	return re
 }
 
 // containsMention reports whether body contains @<login> as a whole token.
