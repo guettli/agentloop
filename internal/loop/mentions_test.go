@@ -318,6 +318,18 @@ func TestMentionRegexQuotesSpecialChars(t *testing.T) {
 	}
 }
 
+// TestMentionRegexCachesPerLogin locks in that the compiled pattern is
+// memoized per login (issue #1329): the same login yields the identical
+// *regexp.Regexp, and distinct logins yield distinct ones.
+func TestMentionRegexCachesPerLogin(t *testing.T) {
+	if re1, re2 := mentionRegex("bot"), mentionRegex("bot"); re1 != re2 {
+		t.Errorf("mentionRegex(%q) must return the cached instance", "bot")
+	}
+	if mentionRegex("bot") == mentionRegex("other") {
+		t.Errorf("distinct logins must not share a compiled regex")
+	}
+}
+
 // TestScanMentionsRefusesBodyMentionFromNonAllowlistedAuthor: a fresh
 // issue whose *body* @-mentions the bot from a non-allowlisted author
 // triggers a refusal, even though no comments have been posted yet.
