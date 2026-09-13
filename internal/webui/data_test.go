@@ -1544,6 +1544,61 @@ func TestRequestedModelFromArgs(t *testing.T) {
 	}
 }
 
+func TestVendorForConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *agent.Config
+		want string
+	}{
+		{"nil config", nil, ""},
+		{"empty config", &agent.Config{}, ""},
+		{"base claude", &agent.Config{Agent: "claude"}, "Anthropic"},
+		{"base codex", &agent.Config{Agent: "codex"}, "OpenAI"},
+		{"base gemini", &agent.Config{Agent: "gemini"}, "Google"},
+		{"openrouter provider", &agent.Config{Agent: "claude", Provider: "openrouter"}, "OpenRouter"},
+		{"openrouter case insensitive", &agent.Config{Provider: "OpenRouter"}, "OpenRouter"},
+		{"openrouter base url", &agent.Config{Agent: "claude", Env: map[string]string{"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}}, "OpenRouter"},
+		{"openrouter api key in env", &agent.Config{Agent: "claude", Env: map[string]string{"OPENROUTER_API_KEY": "sk-or-test"}}, "OpenRouter"},
+		{"custom provider", &agent.Config{Agent: "claude", Provider: "custom"}, "Custom"},
+		{"provider only", &agent.Config{Provider: "together"}, "Together"},
+		{"provider with multi-byte rune", &agent.Config{Provider: "über"}, "Über"},
+		{"unknown agent fallback", &agent.Config{Agent: "mytool"}, "Mytool"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := vendorForConfig(tc.cfg); got != tc.want {
+				t.Errorf("vendorForConfig = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestedModelFromConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *agent.Config
+		want string
+	}{
+		{"nil config", nil, ""},
+		{"empty config", &agent.Config{}, ""},
+		{"model field", &agent.Config{Model: "qwen/qwen3-coder-next"}, "qwen/qwen3-coder-next"},
+		{"prompt args space", &agent.Config{PromptArgs: []string{"--model", "claude-sonnet-4-5"}}, "claude-sonnet-4-5"},
+		{"prompt args equals", &agent.Config{PromptArgs: []string{"--model=claude-sonnet-4-5"}}, "claude-sonnet-4-5"},
+		{"global args space", &agent.Config{GlobalArgs: []string{"--approve-all", "--model", "opus[1m]"}}, "opus[1m]"},
+		{"model field priority over global args", &agent.Config{Model: "qwen", GlobalArgs: []string{"--model", "opus"}}, "qwen"},
+		{"model field priority over prompt args", &agent.Config{Model: "qwen", PromptArgs: []string{"--model", "opus"}}, "qwen"},
+		{"prompt args priority over global args", &agent.Config{PromptArgs: []string{"--model", "sonnet"}, GlobalArgs: []string{"--model", "opus"}}, "sonnet"},
+		{"non-model flags only", &agent.Config{PromptArgs: []string{"--max-turns", "5"}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requestedModelFromConfig(tc.cfg); got != tc.want {
+				t.Errorf("requestedModelFromConfig = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRunFileAllowsStartFailure asserts start-failure.json passes the
 // RunFile allow-list so the SPA can offer a raw download link alongside
 // prompt/output/stderr (issue #602).
