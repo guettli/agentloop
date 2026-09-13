@@ -473,6 +473,9 @@ func ParseResult(data []byte) Result {
 			if m.Error.Data != nil {
 				res.ErrorKind = m.Error.Data.ErrorKind
 			}
+			if res.ErrorKind == "" && insufficientCreditsRE.MatchString(res.ErrorMessage) {
+				res.ErrorKind = "insufficient_credits"
+			}
 			if res.ErrorKind == "rate_limit" {
 				if email := getClaudeAccount(); email != "" {
 					res.ErrorMessage = res.ErrorMessage + " (account: " + email + ")"
@@ -920,6 +923,17 @@ func IsRateLimit(res Result) bool {
 	return ok
 }
 
+// insufficientCreditsRE matches OpenRouter 402 / credit exhaustion messages.
+var insufficientCreditsRE = regexp.MustCompile(`(?i)(?:\b402\b|payment required|insufficient credits|out of credits|insufficient balance)`)
+
+// IsInsufficientCredits reports whether the result represents an OpenRouter credit exhaustion error.
+func IsInsufficientCredits(res Result) bool {
+	if strings.EqualFold(res.ErrorKind, "insufficient_credits") {
+		return true
+	}
+	return insufficientCreditsRE.MatchString(res.ErrorMessage)
+}
+
 // AuthCredentialsValid reports whether the Claude subscription OAuth token at
 // $HOME/.claude/.credentials.json exists and its expiresAt is strictly after
 // now. It never fails: a missing / unreadable / malformed credentials file is
@@ -1076,7 +1090,7 @@ func CauseOnlyOnStderr(res Result) bool {
 // failed to start" wrapper — the quota error itself only ever reaches stderr
 // (issue #792).
 func rateLimited(res Result, stderr string, now time.Time) bool {
-	if IsRateLimit(res) {
+	if IsRateLimit(res) || IsInsufficientCredits(res) {
 		return true
 	}
 	if !CauseOnlyOnStderr(res) {
