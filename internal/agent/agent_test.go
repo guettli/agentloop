@@ -1058,3 +1058,161 @@ func TestDefaultAcpxConfigYAMLPinsModel(t *testing.T) {
 		t.Errorf("DefaultAcpxConfigYAML globalArgs = %q, want it to pin %q", joined, DefaultAgentModel)
 	}
 }
+
+func TestOpenRouterConfigParsing(t *testing.T) {
+	yamlText := `agent: claude
+provider: openrouter
+model: qwen/qwen3-coder-next
+`
+	c, err := ParseConfig([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	if c.Provider != "openrouter" {
+		t.Errorf("Provider = %q, want openrouter", c.Provider)
+	}
+	if c.Model != "qwen/qwen3-coder-next" {
+		t.Errorf("Model = %q, want qwen/qwen3-coder-next", c.Model)
+	}
+	if !c.IsOpenRouter() {
+		t.Errorf("IsOpenRouter = false, want true")
+	}
+}
+
+func TestOpenRouterResolveEnvNormalization(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+	yamlText := `agent: claude
+provider: openrouter
+model: qwen/qwen3-coder-next
+`
+	c, err := ParseConfig([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	resolved := c.Resolve(nil)
+
+	// Check model in GlobalArgs
+	joined := strings.Join(resolved.GlobalArgs, " ")
+	if !strings.Contains(joined, "--model qwen/qwen3-coder-next") {
+		t.Errorf("GlobalArgs = %v, want --model qwen/qwen3-coder-next", resolved.GlobalArgs)
+	}
+
+	// Check normalized env (gateway settings)
+	if resolved.Env["ANTHROPIC_BASE_URL"] != OpenRouterBaseURL {
+		t.Errorf("ANTHROPIC_BASE_URL = %q, want %q", resolved.Env["ANTHROPIC_BASE_URL"], OpenRouterBaseURL)
+	}
+	// ANTHROPIC_AUTH_TOKEN is not in Config.Env to avoid leaking to disk/runstore
+	if resolved.Env["ANTHROPIC_AUTH_TOKEN"] != "" {
+		t.Errorf("ANTHROPIC_AUTH_TOKEN in Config.Env = %q, want empty (injected at runtime via buildCmdEnv)", resolved.Env["ANTHROPIC_AUTH_TOKEN"])
+	}
+	if resolved.Env["ANTHROPIC_API_KEY"] != "" {
+		t.Errorf("ANTHROPIC_API_KEY = %q, want empty string", resolved.Env["ANTHROPIC_API_KEY"])
+	}
+	if resolved.Env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] != "1" {
+		t.Errorf("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = %q, want 1", resolved.Env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"])
+	}
+	if resolved.Env["ANTHROPIC_MODEL"] != "qwen/qwen3-coder-next" {
+		t.Errorf("ANTHROPIC_MODEL = %q, want qwen/qwen3-coder-next", resolved.Env["ANTHROPIC_MODEL"])
+	}
+
+	// Verify buildCmdEnv injects ANTHROPIC_AUTH_TOKEN at process execution time
+	spec := StartSpec{Config: resolved}
+	cmdEnv := spec.buildCmdEnv()
+	var foundAuthToken bool
+	for _, env := range cmdEnv {
+		if env == "ANTHROPIC_AUTH_TOKEN=sk-or-test-key" {
+			foundAuthToken = true
+			break
+		}
+	}
+	if !foundAuthToken {
+		t.Errorf("buildCmdEnv missing ANTHROPIC_AUTH_TOKEN=sk-or-test-key")
+	}
+}
+
+func TestOpenRouterToolOverride(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-tool-key")
+	yamlText := `agent: claude
+tools:
+  - name: qwen
+    label: loop/qwen
+    provider: openrouter
+    model: qwen/qwen3-coder-next
+  - name: sonnet
+    label: loop/sonnet
+    provider: openrouter
+    model: anthropic/claude-3.5-sonnet
+`
+	c, err := ParseConfig([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	// Unmatched issue label resolves to base Claude with default Opus model
+	base := c.Resolve([]string{"loop/plan"})
+	if !strings.Contains(strings.Join(base.GlobalArgs, " "), "--model "+DefaultAgentModel) {
+		t.Errorf("base GlobalArgs = %v, want DefaultAgentModel %s", base.GlobalArgs, DefaultAgentModel)
+	}
+	if base.IsOpenRouter() {
+		t.Errorf("base should not be OpenRouter")
+	}
+
+	// Matched tool loop/qwen
+	qwenResolved := c.Resolve([]string{"loop/qwen", "loop/plan"})
+	if !strings.Contains(strings.Join(qwenResolved.GlobalArgs, " "), "--model qwen/qwen3-coder-next") {
+		t.Errorf("qwen GlobalArgs = %v, want --model qwen/qwen3-coder-next", qwenResolved.GlobalArgs)
+	}
+	if !qwenResolved.IsOpenRouter() {
+		t.Errorf("qwenResolved should be OpenRouter")
+	}
+	if qwenResolved.Env["ANTHROPIC_MODEL"] != "qwen/qwen3-coder-next" {
+		t.Errorf("qwenResolved ANTHROPIC_MODEL = %q, want qwen/qwen3-coder-next", qwenResolved.Env["ANTHROPIC_MODEL"])
+	}
+
+	// Matched tool loop/sonnet
+	sonnetResolved := c.Resolve([]string{"loop/sonnet"})
+	if !strings.Contains(strings.Join(sonnetResolved.GlobalArgs, " "), "--model anthropic/claude-3.5-sonnet") {
+		t.Errorf("sonnet GlobalArgs = %v, want --model anthropic/claude-3.5-sonnet", sonnetResolved.GlobalArgs)
+	}
+}
+
+func TestOpenRouterDefaultModel(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+	yamlText := `agent: claude
+provider: openrouter
+`
+	c, err := ParseConfig([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	resolved := c.Resolve(nil)
+
+	// Should default to DefaultOpenRouterModel, not DefaultAgentModel (opus)
+	if !strings.Contains(strings.Join(resolved.GlobalArgs, " "), "--model "+DefaultOpenRouterModel) {
+		t.Errorf("GlobalArgs = %v, want DefaultOpenRouterModel %s", resolved.GlobalArgs, DefaultOpenRouterModel)
+	}
+	if strings.Contains(strings.Join(resolved.GlobalArgs, " "), DefaultAgentModel) {
+		t.Errorf("GlobalArgs must not contain opus[1m] on OpenRouter, got: %v", resolved.GlobalArgs)
+	}
+}
+
+func TestOpenRouterBypassesSubscriptionOAuth(t *testing.T) {
+	// Base Claude with no overrides uses subscription OAuth
+	baseClaude := &Config{Agent: "claude", Agents: []string{"claude"}}
+	if !claudeUsesSubscriptionOAuth(baseClaude) {
+		t.Errorf("base claude should use subscription OAuth")
+	}
+
+	// Provider openrouter bypasses it
+	orCfg := &Config{Agent: "claude", Agents: []string{"claude"}, Provider: "openrouter"}
+	if claudeUsesSubscriptionOAuth(orCfg) {
+		t.Errorf("provider: openrouter should NOT use subscription OAuth")
+	}
+
+	// OPENROUTER_API_KEY in host env must NOT bypass base Claude subscription OAuth
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-test")
+	keyCfg := &Config{Agent: "claude", Agents: []string{"claude"}}
+	if !claudeUsesSubscriptionOAuth(keyCfg) {
+		t.Errorf("base claude with OPENROUTER_API_KEY in env should STILL use subscription OAuth")
+	}
+}

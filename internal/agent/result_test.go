@@ -1003,3 +1003,58 @@ func TestWindDownTimeoutRecord(t *testing.T) {
 		t.Error("ErrorMessage should carry the wind-down explanation")
 	}
 }
+
+func TestInsufficientCredits(t *testing.T) {
+	cases := []struct {
+		name    string
+		stream  string
+		want    bool
+		wantErr string
+	}{
+		{
+			name: "OpenRouter 402 json error",
+			stream: `{"jsonrpc":"2.0","id":"req-1","error":{"code":-32603,"message":"API Error: 402 Payment Required: User has insufficient credits to complete this generation"}}
+`,
+			want:    true,
+			wantErr: "insufficient_credits",
+		},
+		{
+			name: "OpenRouter insufficient credits phrasing",
+			stream: `{"jsonrpc":"2.0","id":"req-1","error":{"code":-32603,"message":"insufficient credits"}}
+`,
+			want:    true,
+			wantErr: "insufficient_credits",
+		},
+		{
+			name: "OpenRouter errorKind already set",
+			stream: `{"jsonrpc":"2.0","id":"req-1","error":{"code":-32603,"message":"something else","data":{"errorKind":"insufficient_credits"}}}
+`,
+			want:    true,
+			wantErr: "insufficient_credits",
+		},
+		{
+			name: "standard success",
+			stream: `{"jsonrpc":"2.0","id":"req-1","result":{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}}
+`,
+			want: false,
+		},
+		{
+			name: "rate limit error is not insufficient credits",
+			stream: `{"jsonrpc":"2.0","id":"req-1","error":{"code":-32603,"message":"rate limit exceeded","data":{"errorKind":"rate_limit"}}}
+`,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ParseResult([]byte(tc.stream))
+			if got := IsInsufficientCredits(res); got != tc.want {
+				t.Errorf("IsInsufficientCredits = %v, want %v", got, tc.want)
+			}
+			if tc.wantErr != "" && res.ErrorKind != tc.wantErr {
+				t.Errorf("ErrorKind = %q, want %q", res.ErrorKind, tc.wantErr)
+			}
+		})
+	}
+}

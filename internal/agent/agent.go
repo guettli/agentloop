@@ -88,6 +88,14 @@ const defaultTimeout = 1800
 // original size-lottery back sets `--model default` explicitly.
 const DefaultAgentModel = "opus[1m]"
 
+// DefaultOpenRouterModel is the default model used for OpenRouter when no
+// model is explicitly specified.
+const DefaultOpenRouterModel = "qwen/qwen3-coder-next"
+
+// OpenRouterBaseURL is the OpenRouter endpoint compatible with the Anthropic
+// Messages API used by Claude Code.
+const OpenRouterBaseURL = "https://openrouter.ai/api"
+
 // shutdownGrace bounds how long a child process has to handle SIGTERM and exit
 // cleanly after the parent context is cancelled, before Go escalates to
 // SIGKILL via Cmd.WaitDelay. Must stay comfortably under the worker Pod's
@@ -115,6 +123,18 @@ type Config struct {
 	// Agents is the list of agents to try in order (configurable fallback).
 	// If empty, defaults to [Agent] or fallback sequence.
 	Agents []string `yaml:"agents"`
+
+	// Model is the optional agent model to run, e.g. "qwen/qwen3-coder-next",
+	// "anthropic/claude-3.5-sonnet", or "opus[1m]". When set, agentloop ensures
+	// `--model <Model>` is passed to acpx and relevant environment variables
+	// (ANTHROPIC_MODEL, etc.) are configured.
+	Model string `yaml:"model,omitempty"`
+
+	// Provider is the optional inference provider backend, e.g. "openrouter".
+	// When set to "openrouter", agentloop automatically configures the gateway
+	// base URL (https://openrouter.ai/api), bearer token authentication, and
+	// disables direct Anthropic OAuth checks.
+	Provider string `yaml:"provider,omitempty"`
 
 	// GlobalArgs are acpx-global flags placed before the agent name.
 	GlobalArgs []string `yaml:"globalArgs"`
@@ -174,6 +194,8 @@ type ToolConfig struct {
 	// selected. See Config for the meaning of each.
 	Agent      string            `yaml:"agent"`
 	Agents     []string          `yaml:"agents"`
+	Model      string            `yaml:"model,omitempty"`
+	Provider   string            `yaml:"provider,omitempty"`
 	GlobalArgs []string          `yaml:"globalArgs"`
 	PromptArgs []string          `yaml:"promptArgs"`
 	Account    string            `yaml:"account"`
@@ -303,6 +325,7 @@ func (c *Config) Resolve(labels []string) *Config {
 			if present[c.Tools[i].Label] {
 				out = c.applyTool(&c.Tools[i])
 				out.pinDefaultModel()
+				out.normalizeOpenRouter()
 				return out
 			}
 		}
@@ -318,11 +341,12 @@ func (c *Config) Resolve(labels []string) *Config {
 	base.Tools = nil
 	out = &base
 	out.pinDefaultModel()
+	out.normalizeOpenRouter()
 	return out
 }
 
-// pinDefaultModel adds the fleet default model to GlobalArgs when this resolved
-// config runs Claude-only and names no model of its own (issue #982).
+// pinDefaultModel adds the configured or default model to GlobalArgs when this
+// resolved config runs Claude-only and names no model of its own (issue #982).
 //
 // --model is a top-level acpx flag, so placing it in GlobalArgs makes it apply
 // at BOTH the `sessions ensure` pre-step (which does not accept agent-scoped
@@ -336,8 +360,91 @@ func (c *Config) Resolve(labels []string) *Config {
 // backing slice (Resolve's *c copy, or a tool inheriting the base) is not
 // mutated. A mixed-agent config must pin its own model.
 func (c *Config) pinDefaultModel() {
-	if allClaude(c.Agents) && !hasModelFlag(c.GlobalArgs) && !hasModelFlag(c.PromptArgs) {
-		c.GlobalArgs = append(append([]string(nil), c.GlobalArgs...), "--model", DefaultAgentModel)
+	if hasModelFlag(c.GlobalArgs) || hasModelFlag(c.PromptArgs) {
+		return
+	}
+	if c.Model != "" {
+		c.GlobalArgs = append(append([]string(nil), c.GlobalArgs...), "--model", c.Model)
+		return
+	}
+	if allClaude(c.Agents) {
+		model := DefaultAgentModel
+		if c.IsOpenRouter() {
+			model = DefaultOpenRouterModel
+			if envDef := os.Getenv("AGENTLOOP_DEFAULT_OPENROUTER_MODEL"); envDef != "" {
+				model = envDef
+			}
+		} else if envDef := os.Getenv("AGENTLOOP_DEFAULT_MODEL"); envDef != "" {
+			model = envDef
+		}
+		c.Model = model
+		c.GlobalArgs = append(append([]string(nil), c.GlobalArgs...), "--model", model)
+	}
+}
+
+// IsOpenRouter reports whether the configuration targets OpenRouter, either via
+// Provider: "openrouter", an OpenRouter base URL, or an explicit OPENROUTER_API_KEY in config.
+func (c *Config) IsOpenRouter() bool {
+	if c == nil {
+		return false
+	}
+	if strings.EqualFold(c.Provider, "openrouter") {
+		return true
+	}
+	if c.Env != nil {
+		if strings.Contains(c.Env["ANTHROPIC_BASE_URL"], "openrouter.ai") || c.Env["OPENROUTER_API_KEY"] != "" {
+			return true
+		}
+	}
+	if strings.Contains(os.Getenv("ANTHROPIC_BASE_URL"), "openrouter.ai") {
+		return true
+	}
+	return false
+}
+
+// normalizeOpenRouter injects the necessary gateway environment variables and model
+// settings when OpenRouter is targeted. Secrets from the host environment are not
+// written into c.Env here to prevent leaking them into persisted acpx-config artifacts;
+// instead, auth tokens are injected at execution time by buildCmdEnv.
+func (c *Config) normalizeOpenRouter() {
+	if c == nil || !c.IsOpenRouter() {
+		return
+	}
+	if c.Env == nil {
+		c.Env = make(map[string]string)
+	}
+	if c.Env["ANTHROPIC_BASE_URL"] == "" {
+		if envURL := os.Getenv("ANTHROPIC_BASE_URL"); envURL != "" {
+			c.Env["ANTHROPIC_BASE_URL"] = envURL
+		} else {
+			c.Env["ANTHROPIC_BASE_URL"] = OpenRouterBaseURL
+		}
+	}
+	if key := c.Env["OPENROUTER_API_KEY"]; key != "" && c.Env["ANTHROPIC_AUTH_TOKEN"] == "" {
+		c.Env["ANTHROPIC_AUTH_TOKEN"] = key
+	}
+	if _, ok := c.Env["ANTHROPIC_API_KEY"]; !ok {
+		c.Env["ANTHROPIC_API_KEY"] = ""
+	}
+	if _, ok := c.Env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"]; !ok {
+		c.Env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
+	}
+	if _, ok := c.Env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"]; !ok {
+		c.Env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
+	}
+	if c.Model != "" {
+		if c.Env["ANTHROPIC_MODEL"] == "" {
+			c.Env["ANTHROPIC_MODEL"] = c.Model
+		}
+		if c.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "" {
+			c.Env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = c.Model
+		}
+		if c.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "" {
+			c.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = c.Model
+		}
+		if c.Env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "" {
+			c.Env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = c.Model
+		}
 	}
 }
 
@@ -367,6 +474,12 @@ func (c *Config) ResolvedTool(labels []string) string {
 func (c *Config) applyTool(tl *ToolConfig) *Config {
 	out := *c
 	out.Tools = nil
+	if tl.Model != "" {
+		out.Model = tl.Model
+	}
+	if tl.Provider != "" {
+		out.Provider = tl.Provider
+	}
 	switch {
 	case len(tl.Agents) > 0:
 		out.Agents = append([]string(nil), tl.Agents...)
@@ -569,6 +682,37 @@ func (s StartSpec) ensureSessionArgs() []string {
 	return args
 }
 
+// buildCmdEnv returns the environment variable slice for acpx child processes.
+// It merges os.Environ() with s.Config.Env, and for OpenRouter runs injects
+// ANTHROPIC_AUTH_TOKEN from OPENROUTER_API_KEY at execution time without
+// persisting it to the config struct or run artifacts.
+func (s StartSpec) buildCmdEnv() []string {
+	base := os.Environ()
+	var overlay map[string]string
+	if s.Config != nil && len(s.Config.Env) > 0 {
+		overlay = make(map[string]string, len(s.Config.Env))
+		for k, v := range s.Config.Env {
+			overlay[k] = v
+		}
+	}
+	if s.Config != nil && s.Config.IsOpenRouter() {
+		if overlay == nil {
+			overlay = make(map[string]string)
+		}
+		if overlay["ANTHROPIC_AUTH_TOKEN"] == "" {
+			if key := s.Config.Env["OPENROUTER_API_KEY"]; key != "" {
+				overlay["ANTHROPIC_AUTH_TOKEN"] = key
+			} else if key := os.Getenv("OPENROUTER_API_KEY"); key != "" {
+				overlay["ANTHROPIC_AUTH_TOKEN"] = key
+			}
+		}
+	}
+	if len(overlay) == 0 {
+		return base
+	}
+	return overlayEnv(base, overlay)
+}
+
 // workspaceSetupScript is the optional per-clone bootstrap script the worker
 // runs immediately before invoking acpx. It lets repositories install
 // dependencies or stage tools the agent needs without baking them into the
@@ -588,6 +732,18 @@ func Run(ctx context.Context, spec StartSpec) error {
 	if spec.Config == nil {
 		return fmt.Errorf("agent: nil config")
 	}
+	cfgCopy := *spec.Config
+	if spec.Config.Env != nil {
+		copied := make(map[string]string, len(spec.Config.Env))
+		for k, v := range spec.Config.Env {
+			copied[k] = v
+		}
+		cfgCopy.Env = copied
+	}
+	cfgCopy.pinDefaultModel()
+	cfgCopy.normalizeOpenRouter()
+	spec.Config = &cfgCopy
+
 	if spec.Session == "" {
 		return fmt.Errorf("agent: empty session name")
 	}
@@ -740,9 +896,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 			cmd.Stdin = stdin
 			cmd.Stdout = out
 			cmd.Stderr = io.MultiWriter(errf, stderrTail)
-			if runSpec.Config != nil && len(runSpec.Config.Env) > 0 {
-				cmd.Env = overlayEnv(os.Environ(), runSpec.Config.Env)
-			}
+			cmd.Env = runSpec.buildCmdEnv()
 			setGracefulCancel(cmd)
 			runErr := cmd.Run()
 
@@ -867,9 +1021,7 @@ func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
-	if spec.Config != nil && len(spec.Config.Env) > 0 {
-		cmd.Env = overlayEnv(os.Environ(), spec.Config.Env)
-	}
+	cmd.Env = spec.buildCmdEnv()
 	setGracefulCancel(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
@@ -1218,6 +1370,9 @@ var claudeSubscriptionOAuthOverrideEnv = []string{
 // preflight from falsely parking an API-key-only fleet that has no
 // .credentials.json at all (issue #746 review).
 func claudeUsesSubscriptionOAuth(cfg *Config) bool {
+	if cfg != nil && (cfg.IsOpenRouter() || strings.EqualFold(cfg.Provider, "openrouter")) {
+		return false
+	}
 	for _, k := range claudeSubscriptionOAuthOverrideEnv {
 		if cfg != nil && cfg.Env[k] != "" {
 			return false
