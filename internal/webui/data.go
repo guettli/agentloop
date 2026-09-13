@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/clone"
@@ -328,14 +330,15 @@ type RunDetail struct {
 	// dispatcher staging it). The effective model the agent actually bound
 	// to rides on Result.Model.
 	Agent string
-	// Vendor is the display name of the company behind Agent (e.g.
-	// "Anthropic" for "claude"), derived from Agent via vendorForAgent.
+	// Vendor is the display name of the company or provider behind the run
+	// (e.g. "Anthropic" for native claude, "OpenRouter" for OpenRouter gateways,
+	// or custom provider names), derived from the run's acpx-config via vendorForConfig.
 	// Empty when Agent is empty.
 	Vendor string
 	// RequestedModel is the model the loop asked acpx for via the config's
-	// prompt args (`--model`). It may differ from the effective Result.Model
-	// acpx reported: acpx can fall back to a different model and a resumed
-	// session keeps its first binding. Empty when no --model was configured
+	// model field, prompt args, or global args (`--model`). It may differ from the
+	// effective Result.Model acpx reported: acpx can fall back to a different model
+	// and a resumed session keeps its first binding. Empty when no model was configured
 	// or the run has no acpx-config.
 	RequestedModel string
 	// Account is the free-text operator label copied from the run's
@@ -2594,8 +2597,44 @@ func vendorForAgent(agentName string) string {
 	case "gemini":
 		return "Google"
 	default:
-		return strings.ToUpper(agentName[:1]) + agentName[1:]
+		r, size := utf8.DecodeRuneInString(agentName)
+		return string(unicode.ToUpper(r)) + agentName[size:]
 	}
+}
+
+// vendorForConfig maps the resolved acpx-config to a display vendor name.
+// For OpenRouter providers, it returns "OpenRouter" so the user/operator can
+// immediately see OpenRouter was used rather than direct Anthropic/OpenAI.
+func vendorForConfig(cfg *agent.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if cfg.IsOpenRouter() || strings.EqualFold(cfg.Provider, "openrouter") {
+		return "OpenRouter"
+	}
+	if cfg.Provider != "" {
+		r, size := utf8.DecodeRuneInString(cfg.Provider)
+		return string(unicode.ToUpper(r)) + cfg.Provider[size:]
+	}
+	return vendorForAgent(cfg.Agent)
+}
+
+// requestedModelFromConfig extracts the model the loop asked acpx for from the
+// resolved acpx-config, checking Config.Model, GlobalArgs, and PromptArgs.
+func requestedModelFromConfig(cfg *agent.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if cfg.Model != "" {
+		return cfg.Model
+	}
+	if m := requestedModelFromArgs(cfg.PromptArgs); m != "" {
+		return m
+	}
+	if m := requestedModelFromArgs(cfg.GlobalArgs); m != "" {
+		return m
+	}
+	return ""
 }
 
 // requestedModelFromArgs extracts the model the loop asked acpx for from a
@@ -2836,8 +2875,8 @@ func (d *Data) Run(loopName string, number int, runName string) (*RunDetail, err
 	}
 	if cfg, ok := readRunConfig(runDir); ok {
 		rd.Agent = cfg.Agent
-		rd.Vendor = vendorForAgent(cfg.Agent)
-		rd.RequestedModel = requestedModelFromArgs(cfg.PromptArgs)
+		rd.Vendor = vendorForConfig(cfg)
+		rd.RequestedModel = requestedModelFromConfig(cfg)
 		rd.Account = cfg.Account
 	}
 	tr, err := d.readTranscript(runDir)
