@@ -20,8 +20,8 @@ both entrypoints — there is no in-process agent mode:
 - **`agentloop scheduler`** — a headless, tick-only sibling (no Web UI, no
   webhooks; see "Webhooks" below). It joins a Lease-based leader election
   (`coordination.k8s.io/v1`) so only one replica ticks. It does not host the
-  RunStore, so it runs `--storage-backend=fs` with the leader and its workers on
-  one node. Most deployments want `daemon`.
+  RunStore, so its leader and workers run on one node (there is no cross-node
+  shared volume). Most deployments want `daemon`.
 
 A `CronJob` is the wrong shape for either: the process needs to stay up between
 ticks (it owns the Lease, serves webhooks, and holds the in-memory tick
@@ -155,8 +155,8 @@ degrades only the trace viewer.
 
 The headless `agentloop scheduler` is the alternative when you want ticks only
 (no Web UI, no webhooks, no probes): swap `command:` to `["agentloop",
-"scheduler"]`, add `--lease-name`, and run it `--storage-backend=fs` with its
-workers on the same node — it does not host the RunStore.
+"scheduler"]` and add `--lease-name`. It does not host the RunStore, so its
+leader and workers must run on the same node.
 
 ### Delivering the repo config
 
@@ -537,8 +537,8 @@ attach points as commented-out fields; uncomment the one you want.
 * **Replicas.** `daemon` runs a single Pod (no leader election — do not scale
   it past one). The headless `scheduler` sibling takes a Lease so only one
   replica ticks, but it does not host the RunStore, so its leader and workers
-  must share one node (`--storage-backend=fs`). Tune the Lease via
-  `--lease-name` if you run multiple agentloop instances in one namespace.
+  must share one node. Tune the Lease via `--lease-name` if you run multiple
+  agentloop instances in one namespace.
 * **Worker concurrency.** The leader still enforces every prompt's
   `concurrency:` ceiling, just by counting Jobs labelled
   `agentloop.io/loop=<name>` rather than by counting processes on a host.
