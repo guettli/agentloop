@@ -1,17 +1,13 @@
-// Package runstore is the storage seam between the leader (scheduler) and the
-// per-issue worker (acpx) Pod. It abstracts exactly the worker-visible files
-// that today live on the ReadWriteMany PVC mounted at /data in every Pod:
+// Package runstore is the storage seam between the leader and the per-issue
+// worker (acpx) Pod. It abstracts the worker-visible files exchanged for a run:
 // the leader→worker inputs (prompt.md, acpx-config), the worker→leader outputs
 // (output.json, stderr) and the acpx session snapshot.
 //
-// The goal (see issue #1089) is to move every byte a worker reads or writes off
-// the shared volume so worker Pods can carry no PersistentVolume at all and the
-// leader's PVC can be narrowed from RWX to RWO. This package introduces the
-// interface and the byte-for-byte filesystem backend; a gRPC backend (worker
-// dials the leader), the --storage-backend selector and the run reference it
-// keys commits by land in a later phase, when main() actually reaches them (the
-// deadcode gate rejects shipping that API before it is wired). The gRPC service
-// contract is sketched in runstore.proto.
+// PV-free workers (issue #1089) carry no PersistentVolume: they route every
+// byte over the gRPC backend to the leader, which holds the only PVC (RWO). The
+// filesystem backend keeps the byte-for-byte same layout for a worker that
+// shares the leader's volume. The --storage-backend selector picks between the
+// two; the gRPC service contract lives in runstore.proto.
 //
 // Keys. A run lives in the directory <loop>/issues/<N>/run-<ts> — the same run
 // directory the leader creates today (see meta.Store.CreateRun). The filesystem

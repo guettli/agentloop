@@ -41,14 +41,12 @@ func logParkedUnaryCall(ctx context.Context, method string, req, reply any,
 // this. 64 MiB comfortably covers a long acpx output.json.
 const maxMsgBytes = 64 << 20
 
-// Backend selects a RunStore implementation. The rollout (issue #1089) is staged
-// behind --storage-backend: "fs" stays the default until the gRPC path is proven,
-// then the default flips to "grpc" and "fs" is removed.
+// Backend selects a RunStore implementation, chosen with --storage-backend
+// (issue #1089).
 type Backend string
 
 const (
-	// BackendFS keeps today's behaviour: every file lives on the shared
-	// filesystem (the RWX PVC).
+	// BackendFS keeps every file on a filesystem the worker and leader share.
 	BackendFS Backend = "fs"
 	// BackendGRPC routes the worker's file I/O over gRPC to the leader, which
 	// holds the only PVC. Selected on PV-free worker Pods.

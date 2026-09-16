@@ -17,11 +17,11 @@ both entrypoints — there is no in-process agent mode:
   it also serves the read-only Web UI and receives forge webhooks (so a labelled
   issue picks up an agent within seconds). It has no leader election, so **do not
   scale it beyond one replica**. This is the simplest setup.
-- **`agentloop scheduler`** — the highly available variant. Two or more replicas
-  join a Lease-based leader election (`coordination.k8s.io/v1`); only the leader
-  ticks, the rest idle until it is replaced. It does **not** receive webhooks
-  today (see "Webhooks" below). Use it when you cannot afford the gap between a
-  node failure and the next reconcile tick.
+- **`agentloop scheduler`** — a headless, tick-only sibling (no Web UI, no
+  webhooks; see "Webhooks" below). It joins a Lease-based leader election
+  (`coordination.k8s.io/v1`) so only one replica ticks. It does not host the
+  RunStore, so it runs `--storage-backend=fs` with the leader and its workers on
+  one node. Most deployments want `daemon`.
 
 A `CronJob` is the wrong shape for either: the process needs to stay up between
 ticks (it owns the Lease, serves webhooks, and holds the in-memory tick
@@ -38,10 +38,10 @@ bare process did not:
   `container[0].command` with `agentloop run-issue …` and a few
   `AGENTLOOP_ISSUE_*` env vars; everything else (image, securityContext,
   envFrom, volumes, resources) is passed through verbatim.
-- **A shared `repo-data` PVC** mounted by both the leader Pod and every worker
-  Pod. Use `ReadWriteMany` for `scheduler` or any multi-node cluster;
-  `ReadWriteOnce` works only when the leader and all worker Pods are guaranteed
-  to land on one node (e.g. single-node k3s).
+- **A leader-only `repo-data` PVC** — `ReadWriteOnce` is enough because only the
+  daemon Pod mounts it (the default `local-path` StorageClass on k3s works
+  as-is). Workers are PV-free: they exchange run files with the leader over the
+  RunStore gRPC service (see "Worker Jobs"), so no volume is shared across Pods.
 
 ## What you need
 
@@ -50,10 +50,11 @@ bare process did not:
 | Container image | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
 | `ServiceAccount` + `Role` + `RoleBinding` | Let the process create worker Jobs, read their Pods/logs, read the job-template ConfigMap, and (for `scheduler`) hold the leader Lease. |
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
-| `repo-data` `PersistentVolumeClaim` | Shared between the leader Pod and every worker Pod: per-issue meta, locks, rate-limit state and the run output the agent writes and the leader reads back. RWX for multi-node, RWO only for single-node. |
-| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token). The agent CLI's own credentials live on the PVC, **not** here — see "Agent authentication" below. |
+| `repo-data` `PersistentVolumeClaim` | The daemon's only durable store (`ReadWriteOnce`, mounted by the leader Pod alone): per-issue meta, locks, rate-limit state, the config DB and the run output workers stream in over the RunStore. |
+| `agentloop-runstore` `Service` | The `:8090` gRPC endpoint PV-free workers dial to reach the leader's RunStore. |
+| `Secret` | Holds `GITHUB_TOKEN` (or the equivalent forge token) and `RUNSTORE_TOKEN`. The agent CLI's own credentials live on the leader's PVC, **not** here — see "Agent authentication" below. |
 | The config DB (`/data/config.db`) | The SQLite store on the same PVC that holds every repo's config, prompts and `acpx-config`. Populate it through the Web UI's **Add repo** flow; the file-based `repo/*/config.yaml` layout was removed in issue #839. See "Delivering the repo config" below. |
-| `Deployment` | `agentloop daemon` (1 replica) or `agentloop scheduler` (2+ replicas with leader election). |
+| `Deployment` | `agentloop daemon`, a single Pod (`replicas: 1`, `strategy: Recreate`). |
 
 ## Building the image
 
@@ -83,16 +84,18 @@ account, and how to re-authenticate.
 A ready-to-apply, end-to-end manifest lives at
 [`contrib/k8s/agentloop.yaml`](contrib/k8s/agentloop.yaml). It is the single
 source of truth for a working deployment and bundles everything from "What you
-need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, a
-`ReadWriteMany` `repo-data` PVC, the `agentloop-job-template` worker PodSpec
-`ConfigMap`, the `Deployment` and a `PodDisruptionBudget`.
+need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, the
+leader-only `repo-data` PVC, the `agentloop-runstore` `Service`, the
+`agentloop-job-template` worker PodSpec `ConfigMap` and the `Deployment`.
 
-As shipped it runs `agentloop scheduler` with two replicas (one leader, one
-warm standby) and reads its repo set from `--config-db=/data/config.db` (the
-SQLite file that sits on the `repo-data` PVC). To use it, adjust:
+As shipped it runs `agentloop daemon` as a single Pod (`--storage-backend=grpc`,
+so worker Pods run PV-free) and reads its repo set from
+`--config-db=/data/config.db` (the SQLite file on the `repo-data` PVC). To use
+it, adjust:
 
 - the image reference (if you build your own),
-- the `storageClassName` on the PVC (pick an RWX-capable class),
+- the `storageClassName` on the PVC (any `ReadWriteOnce` class; blank uses the
+  cluster default, e.g. `local-path` on k3s),
 - the tokens in the `Secret` — the forge token, the per-tenant `OTLP_JWT` and
   the `CLICKHOUSE_DSN` (see "Observability" below), and
 - populate the config DB with `agentloop config import <dir>` — see
@@ -117,20 +120,18 @@ read-only `agentloop_ro` user — isolation is ClickHouse row policies on the
 tenant resource attribute, not a private database. The full picture is in
 [docs/otel.md](docs/otel.md).
 
-### Running the single-Pod daemon instead
+### The daemon's HTTP surface and probes
 
-For the simplest setup — and to get webhook-driven responsiveness, the Web UI
-and the CI trace viewer — run `agentloop daemon` instead of `scheduler`.
-Starting from `contrib/k8s/agentloop.yaml`, change the `Deployment` only:
+The shipped `Deployment` runs `agentloop daemon` as a single Pod: it dispatches
+worker Jobs, hosts the RunStore gRPC server the PV-free workers dial, and serves
+the Web UI, the CI trace viewer and the forge webhook receiver on `:8080` — on
+top of the RBAC, the `agentloop-job-template` ConfigMap, the `repo-data` PVC and
+the `agentloop-runstore` Service. Two things it needs:
 
-- set `replicas: 1` (daemon has no leader election),
-- set the container `command:` to `["agentloop", "daemon"]` and drop the
-  `--lease-name` flag,
-- make sure `CLICKHOUSE_DSN` in the `Secret` is real: unlike `scheduler`,
-  `daemon` **requires** it and exits non-zero at startup when it is empty or
-  cannot be opened (issue #646 removed the fallback),
-- expose the HTTP port and wire the probes — daemon serves HTTP, scheduler does
-  not, which is why the shipped Deployment has no probes:
+- `CLICKHOUSE_DSN` in the `Secret` must be real: `daemon` **requires** it and
+  exits non-zero at startup when it is empty or cannot be opened (issue #646
+  removed the fallback).
+- The HTTP port is wired to liveness/readiness probes:
 
   ```yaml
   ports:
@@ -146,19 +147,16 @@ Starting from `contrib/k8s/agentloop.yaml`, change the `Deployment` only:
     failureThreshold: 3
   ```
 
-- you may drop the `PodDisruptionBudget` (it guards leader handoff, which
-  daemon does not do).
-
 `/livez` (aliased as `/healthz`) deliberately checks **nothing external**: if it
 pinged ClickHouse or the config DB, someone else's outage would restart the
 daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
 checks the config DB and the passkey store — but not ClickHouse, whose loss
 degrades only the trace viewer.
 
-Everything else — the RBAC, the `agentloop-job-template` ConfigMap, the
-`repo-data` PVC — is still required, because daemon dispatches worker Jobs
-exactly the way scheduler does. On a single-node cluster you can also relax the
-PVC to `ReadWriteOnce` (see "The deployment model").
+The headless `agentloop scheduler` is the alternative when you want ticks only
+(no Web UI, no webhooks, no probes): swap `command:` to `["agentloop",
+"scheduler"]`, add `--lease-name`, and run it `--storage-backend=fs` with its
+workers on the same node — it does not host the RunStore.
 
 ### Delivering the repo config
 
@@ -178,15 +176,13 @@ a scheduled backup Job to the same PVC.
 
 ### `HOME` and persistence
 
-The shipped manifest puts `home` on an `emptyDir`, which means both the acpx
-session store (`~/.acpx/sessions/`, the per-issue conversation record that
-lets a crashed run resume without losing context) and the agent CLI's login
-(`~/.claude/`, or the equivalent for other agents) are **lost when the Pod
-restarts** — fine for evaluation, **not** for production. For production,
-back `home` with its own `PersistentVolumeClaim` (or carve a `subPath` out of
-the `repo-data` PVC) so a crashed agent resumes from its real session and the
-agent login survives rollouts. See "Agent authentication" below for the full
-model.
+The shipped manifest mounts the leader's `$HOME` from the `repo-data` PVC (a
+`subPath`), so both the acpx session store (`~/.acpx/sessions/`, the per-issue
+conversation record that lets a crashed run resume without losing context) and
+the agent CLI's login (`~/.claude/`, or the equivalent for other agents) survive
+Pod restarts and rollouts. PV-free worker Pods keep `$HOME` on a per-Pod
+`emptyDir` and seed it from the leader over the RunStore. See "Agent
+authentication" below for the full model.
 
 ## Quickstart on k3s
 
@@ -206,12 +202,10 @@ chmod 600 ~/.kube/agentloop.yaml
 sed -i 's#https://127.0.0.1:6443#https://<vm>:6443#' ~/.kube/agentloop.yaml
 export KUBECONFIG=~/.kube/agentloop.yaml
 
-# 3. Edit contrib/k8s/agentloop.yaml: set the Secret tokens, and — for
-#    single-node k3s — switch the Deployment to the single-Pod daemon
-#    (replicas: 1, command agentloop daemon; see "Running the single-Pod
-#    daemon instead") and relax the PVC to accessModes: [ReadWriteOnce] with
-#    no storageClassName (local-path). k3s pulls ghcr.io/guettli/agentloop:
-#    latest from the registry automatically.
+# 3. Edit contrib/k8s/agentloop.yaml: set the Secret tokens. The shipped
+#    manifest already targets a single node — agentloop daemon, replicas: 1,
+#    a ReadWriteOnce local-path PVC — so nothing else needs changing. k3s
+#    pulls ghcr.io/guettli/agentloop:latest from the registry automatically.
 kubectl apply -f contrib/k8s/agentloop.yaml
 
 # 3a. Populate the config DB with `agentloop config import` (see
@@ -249,13 +243,14 @@ on `/metrics` as `agentloop_tick_*_total{loop}` and pushed over OTLP — see
 
 ## Worker Jobs
 
-Every per-issue agent run — under `daemon` or `scheduler` — is a `batch/v1.Job`
-("worker Pod"). The leader dispatches the Job, the worker mounts the same
-`repo-data` volume the leader does and writes `run-XXXX/output.json` into it,
-and the leader's next tick reads the result. The Job is built from the
-`agentloop-job-template` ConfigMap: the dispatcher overlays
-`container[0].command` with `agentloop run-issue …` and injects a few
-`AGENTLOOP_ISSUE_*` env vars, while everything else (image, securityContext,
+Every per-issue agent run is a `batch/v1.Job` ("worker Pod"). The leader
+dispatches the Job; the PV-free worker clones the repo itself, streams its
+inputs (prompt, acpx-config) from the leader's RunStore and writes
+`run-XXXX/output.json` back over it, and the leader's next tick reads the
+result. The Job is built from the `agentloop-job-template` ConfigMap: the
+dispatcher overlays `container[0].command` with `agentloop run-issue …` and
+injects the `AGENTLOOP_ISSUE_*` and `RUNSTORE_*` env vars plus
+`--storage-backend=grpc`, while everything else (image, securityContext,
 envFrom, volumes, imagePullSecrets, resource requests) is passed through
 verbatim.
 
@@ -269,25 +264,21 @@ pin plus a restricted ServiceAccount. See
 
 ### The acpx queue directory is Pod-local
 
-The dispatcher adds one `emptyDir` named `acpx-home`, mounted at
-`$HOME/.acpx`, and re-mounts `$HOME/.acpx/sessions/` on top of it from the
-`repo-data` PVC by `subPath`. The whole change is applied by the dispatcher —
-no ConfigMap edit is needed.
+A PV-free worker's `$HOME` is a per-Pod `emptyDir`, so everything under
+`$HOME/.acpx` — including the queue-owner locks acpx writes per session under
+`$HOME/.acpx/queues/` — is private to that Pod.
 
-acpx writes a queue-owner lock per session under `$HOME/.acpx/queues/`,
-holding the **PID** of the process that owns the session's queue. When it
-meets a lock whose heartbeat has gone stale it SIGTERMs — then SIGKILLs — that
-PID before taking the lease over, and it identifies the process by PID alone:
-no host, no boot id, no start time. A PID is only meaningful inside the Pod
-that wrote it, so with `$HOME` on the shared `repo-data` PVC those locks would
-outlive their Pod and the next worker would act on a PID that now belongs to
-*its own* freshly-started agent — killing it within a second of startup,
-leaving 0 tokens and an empty `output.json` (issue #783). The private `.acpx`
-emptyDir means a worker only ever sees locks it wrote itself.
+That isolation matters. Each lock holds the **PID** of the process that owns the
+session's queue, and acpx identifies a stale lock's owner by PID alone: no host,
+no boot id, no start time. A PID is only meaningful inside the Pod that wrote it,
+so a lock visible across Pods would let the next worker SIGTERM — then SIGKILL —
+a PID that now belongs to *its own* freshly-started agent, killing it within a
+second of startup and leaving 0 tokens and an empty `output.json` (issue #783).
+A per-Pod `$HOME` rules that out: a worker only ever sees locks it wrote itself.
 
-`~/.acpx/sessions/` is deliberately mounted back from the PVC on top of the
-emptyDir: that is the conversation record a run resumes from and it must
-persist across Pods. acpx never chmods it, so the PVC's own ownership is fine.
+The conversation record a run resumes from (`$HOME/.acpx/sessions/`) does need to
+survive across Pods; it persists through the leader's RunStore, not a shared
+volume — see "Wind-down and environment-snapshot resume".
 
 #### Why the emptyDir is at `.acpx`, not at `.acpx/queues/`
 
@@ -370,12 +361,12 @@ the same `Secret` via `envFrom`:
     AGENTLOOP_TOKEN_ENC_KEY: "Wf3v...=="   # openssl rand -base64 32
   ```
 * Agent CLI credentials (Claude/Codex/Gemini config) — these live under
-  `$HOME` on the shared `repo-data` PVC, not in a `Secret`. The worker
-  PodSpec template mounts the same PVC and sets `HOME` to the same path the
-  leader does, so the worker sees the same login the leader uses. See
-  "Agent authentication" below for the full model — Claude in particular
-  uses an OAuth token that the CLI refreshes in place and that a static
-  `Secret` value cannot represent.
+  `$HOME` on the leader's `repo-data` PVC, not in a `Secret`. Each PV-free
+  worker pulls the fleet-global credential from the leader's RunStore at
+  startup and pushes any in-run refresh back, so every worker uses the same
+  login as the leader. See "Agent authentication" below for the full model —
+  Claude in particular uses an OAuth token that the CLI refreshes in place and
+  that a static `Secret` value cannot represent.
 
 The agentloop binary itself acts as the git credential helper (installed
 per-clone via `agentloop git-credential`), so a worker Pod running the same
@@ -544,10 +535,10 @@ attach points as commented-out fields; uncomment the one you want.
 ### Worker operations
 
 * **Replicas.** `daemon` runs a single Pod (no leader election — do not scale
-  it past one). `scheduler` runs two or more: a leader and warm standbys. The
-  Lease's `LeaseDuration` (30 s by default) bounds how long the cluster can be
-  without a leader after a node loss. Tune via `--lease-name` if you run
-  multiple agentloop instances in one namespace.
+  it past one). The headless `scheduler` sibling takes a Lease so only one
+  replica ticks, but it does not host the RunStore, so its leader and workers
+  must share one node (`--storage-backend=fs`). Tune the Lease via
+  `--lease-name` if you run multiple agentloop instances in one namespace.
 * **Worker concurrency.** The leader still enforces every prompt's
   `concurrency:` ceiling, just by counting Jobs labelled
   `agentloop.io/loop=<name>` rather than by counting processes on a host.
@@ -734,15 +725,14 @@ three that bite most often:
   while a hung agent leaves the Pod `Running` until the deadline fires. In
   the latter case `kubectl -n agentloop logs <worker>` is where the agent's
   last output lives.
-* **Agent runs but is unauthenticated.** The agent CLI reads its credentials
-  from `$HOME` (e.g. `/data/home/.claude` for Claude). If the worker's `HOME`
-  resolves to an empty `emptyDir` instead of the volume holding those
-  credentials, the agent starts cleanly but acts as an anonymous user. Make
-  sure the worker PodSpec template sets `HOME` to the mount path of the
-  volume that carries the agent config, the same way the leader Pod does
-  (see "Auth handover" above). The "Inspecting which account
-  is logged in" one-liner under "Agent authentication" below confirms which
-  account the leader (and therefore every worker) is using.
+* **Agent runs but is unauthenticated.** A PV-free worker seeds `$HOME`
+  (e.g. `/home/agentloop/.claude` for Claude) from the leader's fleet-global
+  credential over the RunStore at startup. If that credential is missing — the
+  leader itself is signed out, or `RUNSTORE_ENDPOINT`/`RUNSTORE_TOKEN` are wrong
+  so the worker cannot reach the RunStore — the agent starts cleanly but acts as
+  an anonymous user. Confirm the leader is signed in with the "Inspecting which
+  account is logged in" one-liner under "Agent authentication" below; every
+  worker inherits that account.
 
 ## Other Kubernetes distributions
 
@@ -755,13 +745,11 @@ docs for both.
 
 ## Optional: expose the web UI
 
-`agentloop serve` is a separate sub-command (README "Web UI"). To run it in
-the same cluster, add a second container to the Pod (or a second
-`Deployment`) that runs `agentloop serve --addr 0.0.0.0:8080` against the
-same `repo` and `repo-data` volumes, then put a `Service` and `Ingress` in
-front of it with TLS terminated by your ingress controller. Set
-`--rp-id` and `--origins` to the public hostname — WebAuthn refuses non-HTTPS
-origins other than `localhost`.
+The `agentloop daemon` already serves the Web UI, the CI trace viewer and the
+webhook receiver on `:8080`. To reach it from outside the cluster, put a
+`Service` and `Ingress` in front of that port with TLS terminated by your
+ingress controller, and set `--rp-id` and `--origins` to the public hostname —
+WebAuthn refuses non-HTTPS origins other than `localhost`.
 
 `serve` needs the same `CLICKHOUSE_DSN` the daemon does (it serves the CI viewer
 too, and refuses to start without it), and it exposes the same probe endpoints —
@@ -932,12 +920,11 @@ metadata:
 ```
 
 keel polls GHCR from inside the cluster, so no CI credentials need to leave
-the cluster. It honours the Deployment's update strategy. The shipped
-`scheduler` manifest uses `RollingUpdate` with `maxUnavailable: 0` on a
-`ReadWriteMany` PVC, so a new leader is ready before the old one steps down.
-A single-node `daemon` setup on a `ReadWriteOnce` PVC must instead use
-`strategy: Recreate`, so the old Pod releases the PVC before the new one
-starts.
+the cluster. It honours the Deployment's update strategy. The shipped manifest runs a single
+`daemon` Pod on a `ReadWriteOnce` PVC, so it uses `strategy: Recreate` — the old
+Pod releases the PVC before the new one starts. (Because the leader also hosts
+the RunStore, "Rolling the daemon without losing in-flight runs" below covers
+how a rollout avoids cutting workers off mid-run.)
 
 Docs-only pushes (changes confined to `*.md` / `LICENSE`) still get a
 monotonic `vX.Y.Z` tag, but the workflow retags the existing `:latest`
@@ -1028,7 +1015,7 @@ actually using?".
 | Subject              | Credential                            | Where it lives                              |
 |---|---|---|
 | agentloop → forge    | `GITHUB_TOKEN` / `GITEA_TOKEN` / …    | `agentloop-secrets` `Secret` (env var)      |
-| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under `$HOME` on the `repo-data` PVC |
+| agent CLI → provider | OAuth token (Claude Max), API key, … | A file under the leader's `$HOME` on the `repo-data` PVC (each worker gets a copy over the RunStore) |
 
 The rest of this section focuses on the **agent** half. For the forge half,
 see README "Running" (agentloop reuses the forge CLI's own resolution).
@@ -1051,13 +1038,12 @@ acpx's persistent session store (`$HOME/.acpx/sessions/`) sits under
 `$HOME` on the same PVC, so a re-auth and any in-flight agent sessions
 survive Pod restarts together.
 
-**This requires `$HOME` to be on persistent storage.** The example manifest
-above puts `home` on an `emptyDir` and is therefore evaluation-only — back
-`home` with its own PVC (or a `subPath` of `repo-data`) before relying on
-the deployment. The production deployment maintained by this repo's authors
-mounts `$HOME=/data/home` directly from the `repo-data` PVC. In scheduler
-mode the same path must be set on the worker PodSpec template so every
-worker Pod sees the same login (see "Auth handover" above).
+**This requires the leader's `$HOME` to be on persistent storage.** The shipped
+manifest mounts the leader's `$HOME` from the `repo-data` PVC (a `subPath`), so
+the credential and sessions survive rollouts. PV-free worker Pods keep `$HOME` on
+a per-Pod `emptyDir`; they pull the fleet-global credential from the leader's
+RunStore at startup and push any in-run refresh back, so every worker uses the
+leader's login without ever mounting its volume.
 
 ### Inspecting which account is logged in
 
@@ -1080,11 +1066,10 @@ The relevant fields:
   `.credentials.json` — which plan is in effect (e.g. `max5x`, `pro`).
 
 Run this before you trust a deployment to do real work: every agent run is
-billed against the signed-in account, and the CLI itself does not surface
-which one is which. In scheduler mode the leader Pod and the worker Pods
-mount the same PVC, so the leader's credential file is the authoritative
-source — checking it on the leader Pod answers the question for every
-worker Job it will dispatch.
+billed against the signed-in account, and the CLI itself does not surface which
+one is which. The leader's credential file is authoritative — each worker pulls a
+copy from the leader's RunStore — so checking it on the leader Pod answers the
+question for every worker Job it will dispatch.
 
 ### Re-authenticating when it breaks
 
@@ -1101,10 +1086,9 @@ kubectl -n agentloop exec -it "$POD" -c agentloop -- claude
 #   /login
 ```
 
-The login flow writes a fresh `.credentials.json` to `$HOME/.claude/`. As
-long as `$HOME` is on the PVC, the file survives the next Pod restart and
-the next agentloop tick (or the next worker Job in scheduler mode) picks
-the new credential up — no Deployment rollout required. (For non-Claude
+The login flow writes a fresh `.credentials.json` to `$HOME/.claude/` on the
+leader's PVC, so it survives the next Pod restart and the next worker Job picks
+it up from the leader's RunStore — no Deployment rollout required. (For non-Claude
 agents, substitute the equivalent login command from that CLI; the same
 "interactive login writes a file under `$HOME`" shape applies.)
 
