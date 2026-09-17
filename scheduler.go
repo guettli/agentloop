@@ -411,7 +411,7 @@ func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFact
 
 // tickOnce is one scheduling round: run every loop concurrently with its own
 // per-loop JobDispatcher. The Lease is the global lock; the on-disk lockfile
-// is not used (running it on a shared RWX volume risks "live" PIDs that
+// is not used (running it on a shared volume risks "live" PIDs that
 // belong to a different Pod's namespace).
 //
 // hints carries the per-tick wake state accumulated since the last tick, keyed
