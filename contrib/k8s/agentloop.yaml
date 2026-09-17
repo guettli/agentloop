@@ -1,19 +1,21 @@
-# Highly available agentloop deployment for Kubernetes.
+# agentloop deployment for Kubernetes.
 #
-# Compared to the single-replica setup in KUBERNETES.md, this manifest:
+# This manifest runs the single-leader model:
 #
-#   * Runs `agentloop scheduler` in two or more replicas. Only one replica is
-#     leader at any moment (Lease in coordination.k8s.io/v1); the others sit
-#     idle and take over within ~LeaseDuration of a leader failure.
-#   * Dispatches per-issue agent runs to short-lived worker Pods (batch/v1.Job),
-#     so the agent's process tree is decoupled from the leader Pod's lifecycle.
-#   * Mounts a shared ReadWriteMany repo-data PVC into both the schedulers and
-#     every worker Job (the agent writes run-XXXX/output.json into it, the
-#     leader reads it back). Adjust storageClassName for your cluster.
-#   * Reads the repo set from a SQLite config DB on the same PVC (issue #687).
-#     Populate it once with `agentloop config import <dir>`; subsequent edits
-#     go through the Web UI. There is no git-sync sidecar and no `agentloop-
-#     loop` ConfigMap any more.
+#   * Runs `agentloop daemon` (webhooks, Web UI, CI viewer, the tick loop and
+#     the RunStore gRPC server) as one Pod. It owns a leader-only `repo-data`
+#     PVC and is the single writer of the config DB and run history, so the
+#     Deployment uses `replicas: 1` with `strategy: Recreate`.
+#   * Dispatches per-issue agent runs to short-lived, PV-free worker Pods
+#     (batch/v1.Job). A worker carries no PersistentVolume: it clones the repo
+#     itself and exchanges every run file (prompt, acpx-config, output.json,
+#     stderr, the session snapshot) and the fleet-global Claude credential with
+#     the leader over the RunStore gRPC service (`--storage-backend=grpc`,
+#     issue #1089). The agent's process tree is decoupled from the leader Pod.
+#   * Reads the repo set from a SQLite config DB on the leader's PVC (issue
+#     #687). Populate it once with `agentloop config import <dir>`; subsequent
+#     edits go through the Web UI. There is no git-sync sidecar and no
+#     `agentloop-loop` ConfigMap.
 #
 # Secrets and tokens are pulled from a single Secret by both leader and worker,
 # so there is no handover step (the worker Pod authenticates directly to the
@@ -30,8 +32,8 @@ kind: ServiceAccount
 metadata:
   name: agentloop
   namespace: agentloop
-# Uncomment to make every Pod created under this ServiceAccount (scheduler
-# replicas + worker Jobs) pull from a private registry. The Secret is created
+# Uncomment to make every Pod created under this ServiceAccount (the leader
+# Pod + worker Jobs) pull from a private registry. The Secret is created
 # separately with `kubectl create secret docker-registry` — see
 # KUBERNETES.md "Private worker images" for the one-liner.
 # For devcontainer-mode repos the same ghcr-pull token doubles as envbuilder's
@@ -52,7 +54,7 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update", "watch", "list"]
-  # The scheduler creates Jobs for per-issue workers and watches their status.
+  # The leader creates Jobs for per-issue workers and watches their status.
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "create", "update", "delete", "list", "watch"]
@@ -100,6 +102,12 @@ stringData:
   # For Codeberg / Forgejo repos uncomment:
   # GITEA_TOKEN: "your_codeberg_token"
 
+  # Bearer token the PV-free workers present when they dial the leader's
+  # RunStore gRPC service. The leader authenticates its server with the same
+  # value (RUNSTORE_TOKEN, injected below), and stamps it onto each worker Job.
+  # Pick any long random string.
+  RUNSTORE_TOKEN: "replace_me_with_a_long_random_string"
+
   # Observability (see docs/otel.md). agentloop pushes traces, metrics and logs
   # over OTLP straight to the multi-tenant otelhouse gateway — there is no
   # collector in this namespace — and reads spans/logs/metrics back out of
@@ -119,7 +127,6 @@ stringData:
   #
   # MANDATORY for `agentloop daemon` and `agentloop serve`: an empty or
   # unopenable DSN is a hard startup failure (issue #646 removed the fallback).
-  # `agentloop scheduler` never reads ClickHouse and ignores it.
   CLICKHOUSE_DSN: "clickhouse://agentloop_ro:READPW@clickhouse.otelhouse.svc:9000/otel?dial_timeout=10s"
 ---
 # SSH deploy-key alternative (issue #603). Uncomment the two objects below and
@@ -152,34 +159,53 @@ stringData:
 #   known_hosts: |
 #     github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 # ---
-# Shared runtime state: per-issue clones, the rate-limit history, the acpx
-# session store, the per-issue run/ directories the agent writes into and the
-# scheduler reads from. MUST be ReadWriteMany so multiple Pods (scheduler
-# replicas + worker Jobs) can mount it at the same time.
+# Leader-only runtime state: per-issue clones, the rate-limit history, the acpx
+# session store, the config DB, and the per-issue run/ directories the agent
+# writes into (over the RunStore) and the leader reads back. Mounted by the
+# single leader Pod only, so `ReadWriteOnce` is all it needs — the default
+# `local-path` StorageClass on k3s works as-is.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: repo-data
   namespace: agentloop
 spec:
-  accessModes: [ReadWriteMany]
+  accessModes: [ReadWriteOnce]
   resources:
     requests:
       storage: 20Gi
-  # Pick a RWX-capable StorageClass for your cluster — e.g. nfs-client,
-  # longhorn (with the rwx feature gate), efs-sc on EKS, azurefile-csi on AKS,
-  # filestore-csi on GKE.
-  # storageClassName: nfs-client
+  # storageClassName: local-path
 ---
-# Operator-supplied PodSpec for the per-issue worker. The scheduler overlays
-# container[0].command and args (agentloop run-issue ...) and injects three
-# AGENTLOOP_ISSUE_* env vars; the rest (image, securityContext, volumes,
-# envFrom, resources) is passed through verbatim. This is how the leader hands
-# auth to the worker: by referencing the same Secret you give the leader.
+# In-cluster Service the PV-free workers dial for the RunStore gRPC server. Its
+# only endpoint is the single leader Pod (selector app=agentloop). To expose the
+# Web UI (:8080) add a separate Service + Ingress — see KUBERNETES.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentloop-runstore
+  namespace: agentloop
+spec:
+  selector:
+    app: agentloop
+  ports:
+    - name: runstore
+      port: 8090
+      targetPort: 8090
+---
+# Operator-supplied PodSpec for the per-issue worker. The leader overlays
+# container[0].command and args (agentloop run-issue …), injects the
+# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the
+# --storage-backend=grpc flags; the rest (image, securityContext, volumes,
+# envFrom, resources) is passed through verbatim. Auth is handed to the worker
+# by referencing the same Secret you give the leader.
+#
+# The worker is PV-free: /data is a pod-private emptyDir cache, $HOME is an
+# emptyDir the worker seeds from the leader's fleet-global Claude credential
+# over the RunStore. No worker mounts the leader's PVC.
 #
 # The `inject-agentloop` init-container copies the `agentloop` binary out of
-# the scheduler image into a shared `emptyDir` the worker container mounts at
-# the same path the scheduler runs from. This means the worker image only
+# the leader image into a shared `emptyDir` the worker container mounts at
+# the same path the leader runs from. This means the worker image only
 # needs to carry the agent CLIs it launches (`acpx` and whichever agent CLI
 # `acpx` runs) — a custom `workerImage` does not need to bake `agentloop` in.
 # See KUBERNETES.md "Worker image" for the full requirements.
@@ -297,26 +323,23 @@ data:
         }
       ],
       "volumes": [
-        { "name": "data",          "persistentVolumeClaim": { "claimName": "repo-data" } },
+        { "name": "data",          "emptyDir": {} },
         { "name": "home",          "emptyDir": {} },
         { "name": "agentloop-bin", "emptyDir": {} }
       ]
     }
 ---
-# Highly available scheduler Deployment. Two replicas — one leader and one
-# warm standby. Only the leader runs ticks; followers sit idle on the Lease.
+# The single-leader daemon Deployment. One Pod owns the RWO PVC, so it uses
+# strategy: Recreate — the old Pod releases the PVC before the new one starts.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: agentloop
   namespace: agentloop
 spec:
-  replicas: 2
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app: agentloop
@@ -330,19 +353,33 @@ spec:
         runAsUser: 1000
         fsGroup: 1000
       containers:
-        - name: scheduler
+        - name: agentloop
           image: ghcr.io/guettli/agentloop:latest
-          command: ["agentloop", "scheduler"]
-          # Reads the repo set from --config-db (the SQLite file sitting next
-          # to the repo-data PVC — see issue #687). Populate it with
+          command: ["agentloop", "daemon"]
+          # Reads the repo set from --config-db (the SQLite file on the
+          # leader's PVC — see issue #687). Populate it with
           # `agentloop config import <dir>` once, then subsequent edits go
           # through the Web UI (which shares the same DB).
+          #
+          # --storage-backend=grpc makes the leader host the RunStore server on
+          # --runstore-addr; PV-free workers dial it via RUNSTORE_ENDPOINT below.
           args:
             - --config-db=/data/config.db
             - --repo-data=/data/agentloop
+            - --addr=0.0.0.0:8080
             - --interval=5m
-            - --lease-name=agentloop
             - --job-template=agentloop-job-template
+            - --storage-backend=grpc
+            - --runstore-addr=0.0.0.0:8090
+            # Set --origins/--rp-id to the public Web UI origin so passkey
+            # sign-in works — see KUBERNETES.md "Optional: expose the web UI".
+            # Defaults suit
+            # port-forward-only evaluation.
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: runstore
+              containerPort: 8090
           env:
             # Downward API: lease identity == Pod name. Also stamped onto every
             # span/metric/log record as agentloop.pod.
@@ -354,6 +391,17 @@ spec:
               value: /home/agentloop
             - name: XDG_CACHE_HOME
               value: /data
+
+            # Where PV-free workers dial the leader's RunStore, and the token
+            # they present (the leader authenticates its server with the same
+            # RUNSTORE_TOKEN). RUNSTORE_ENDPOINT is the Service DNS above.
+            - name: RUNSTORE_ENDPOINT
+              value: agentloop-runstore.agentloop.svc:8090
+            - name: RUNSTORE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agentloop-secrets
+                  key: RUNSTORE_TOKEN
 
             # Telemetry export (docs/otel.md). Traces, metrics AND logs go
             # straight to the multi-tenant otelhouse gateway over OTLP/HTTP —
@@ -386,61 +434,30 @@ spec:
             # - name: AGENTLOOP_LOG_LEVEL
             #   value: debug
           envFrom:
-            # Forge tokens + CLICKHOUSE_DSN. The scheduler serves no HTTP and
-            # never reads ClickHouse, so the DSN is inert here — it is in the
-            # Secret for the `agentloop daemon` variant below.
+            # Forge tokens + CLICKHOUSE_DSN (mandatory for daemon: an empty DSN
+            # is a hard startup failure).
             - secretRef:
                 name: agentloop-secrets
-          # No probes on this container on purpose: `agentloop scheduler` serves
-          # no HTTP at all (no /livez, no /readyz — those live on daemon/serve).
-          # Liveness here would have nothing to talk to. See "Running the
-          # single-Pod daemon instead" in KUBERNETES.md for the daemon variant,
-          # which does get probes.
+          # /livez checks nothing external on purpose (a ClickHouse outage must
+          # not restart the daemon and destroy the in-flight tick); /readyz
+          # checks the config DB and the passkey store, but not ClickHouse.
+          livenessProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: home
+            # The leader's $HOME lives on the PVC (a subPath of repo-data) so the
+            # Claude OAuth credential and the acpx session store survive rollouts.
+            - name: data
               mountPath: /home/agentloop
+              subPath: home
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: repo-data
-        - name: home
-          emptyDir: {}
----
-# The `agentloop daemon` variant (single Pod, webhooks, Web UI, CI viewer).
-# See KUBERNETES.md "Running the single-Pod daemon instead". Change the
-# Deployment above to `replicas: 1`, swap the command to
-# ["agentloop", "daemon"], drop --lease-name and the PodDisruptionBudget, and
-# add the container bits below. CLICKHOUSE_DSN (already in the Secret, arriving
-# via envFrom) is mandatory for daemon: an empty DSN is a hard startup failure.
-#
-#     ports:
-#       - name: http
-#         containerPort: 8080
-#     livenessProbe:
-#       httpGet: { path: /livez, port: http }
-#       periodSeconds: 10
-#       failureThreshold: 3
-#     readinessProbe:
-#       httpGet: { path: /readyz, port: http }
-#       periodSeconds: 10
-#       failureThreshold: 3
-#
-# /livez checks nothing external on purpose (a ClickHouse outage must not
-# restart the daemon and destroy the in-flight tick); /readyz checks the config
-# DB and the passkey store, but not ClickHouse. See docs/otel.md.
-#
-# Keep at least one leader available across voluntary disruptions (node drain,
-# rollout). The Lease takes care of leader handoff; the PDB ensures we never
-# go to zero candidate Pods during a maintenance window.
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: agentloop
-  namespace: agentloop
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      app: agentloop
