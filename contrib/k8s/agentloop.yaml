@@ -369,11 +369,11 @@ spec:
             - --addr=0.0.0.0:8080
             - --interval=5m
             - --job-template=agentloop-job-template
-            - --worker-binary=/agentloop-bin/agentloop
             - --storage-backend=grpc
             - --runstore-addr=0.0.0.0:8090
             # Set --origins/--rp-id to the public Web UI origin so passkey
-            # sign-in works — see KUBERNETES.md "Web UI". Defaults suit
+            # sign-in works — see KUBERNETES.md "Optional: expose the web UI".
+            # Defaults suit
             # port-forward-only evaluation.
           ports:
             - name: http

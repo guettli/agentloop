@@ -153,10 +153,10 @@ daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
 checks the config DB and the passkey store — but not ClickHouse, whose loss
 degrades only the trace viewer.
 
-The headless `agentloop scheduler` is the alternative when you want ticks only
-(no Web UI, no webhooks, no probes): swap `command:` to `["agentloop",
-"scheduler"]` and add `--lease-name`. It does not host the RunStore, so its
-leader and workers must run on the same node.
+There is also a headless `agentloop scheduler` sub-command (ticks only — no Web
+UI, webhooks, or RunStore). It predates the PV-free worker model and needs an
+fs-backend, single-node setup this manifest does not provide, so it is not a
+drop-in swap here — use `daemon`.
 
 ### Delivering the repo config
 

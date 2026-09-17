@@ -1164,8 +1164,8 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 const acpxHomeVolume = "acpx-home"
 
 // isolateAcpxQueueDir gives the worker Pod a private $HOME/.acpx, keeping the
-// sessions inside it on the PVC, so a Pod can only ever see queue-owner locks
-// it wrote itself.
+// sessions inside it on whatever volume carries $HOME, so a Pod can only ever
+// see queue-owner locks it wrote itself.
 //
 // Why .acpx and not .acpx/queues, which is the directory that actually needs
 // isolating: acpx's ensureQueueDir() runs
@@ -1186,8 +1186,8 @@ const acpxHomeVolume = "acpx-home"
 // .acpx is world-writable, so acpx creates queues/ inside it AS the worker's
 // own uid, owns it, and its chmod succeeds. The sessions — which must outlive
 // the Pod for an agent to resume its conversation — are mounted back from the
-// PVC, nested inside the emptyDir. acpx never chmods those, so their ownership
-// on the volume is fine as it is.
+// volume carrying $HOME, nested inside the emptyDir. acpx never chmods those, so
+// their ownership on the volume is fine as it is.
 //
 // A global acpx config at $HOME/.acpx/config.json would be shadowed by this,
 // which is harmless here: the worker is always handed its config explicitly via
@@ -1199,8 +1199,8 @@ const acpxHomeVolume = "acpx-home"
 // and the only check it makes is a bare kill(pid, 0): no host, no boot id, no
 // process start time.
 //
-// $HOME is on the repo-data PVC, which every worker Pod mounts. Without this
-// isolation the locks are therefore shared across Pods and outlive the Pod
+// When $HOME is on a volume shared across Pods (the fs storage backend),
+// without this isolation the locks are shared across Pods and outlive the Pod
 // that wrote them, while the PID inside them only means anything in that dead
 // Pod's PID namespace. Each worker Pod is a fresh PID namespace in which
 // acpx's own agent tree lands on the same low PIDs (44-50 observed), so a
@@ -1213,7 +1213,8 @@ const acpxHomeVolume = "acpx-home"
 // The lock is Pod-scoped state by nature: its socketPath points into the Pod's
 // own /tmp, so a lock from another Pod is meaningless by construction. The
 // sessions themselves ($HOME/.acpx/sessions), which must persist for an agent
-// to resume its conversation, stay on the PVC.
+// to resume its conversation, are kept on the volume carrying $HOME (and, for
+// PV-free workers, snapshotted to the leader's RunStore between runs).
 //
 // A template without HOME leaves acpx on the image's own home directory, which
 // is not shared between Pods and so cannot carry a foreign PID; there is
