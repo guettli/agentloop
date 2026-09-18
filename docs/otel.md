@@ -11,7 +11,7 @@ logs and traces to the multi-tenant **otelhouse gateway** (ClickHouse), and metr
 VictoriaMetrics.
 
 ```
- agentloop daemon / scheduler / worker        Dagger, other producers
+ agentloop daemon / worker                    Dagger, other producers
    • traces  (tracing)                                     │
    • metrics (metrics)                                     │
    • logs    (logging)                                     │
@@ -85,8 +85,7 @@ agentloop depends on the otelhouse ClickHouse infra with no fallback, so an
 empty DSN or an unopenable DSN is a hard startup failure. Isolation on the
 read side is *not* a separate database — it is ClickHouse **row policies** on
 `ResourceAttributes['tenant']`, so the read-only user sees only agentloop's
-rows of the shared tables. `agentloop scheduler` does not read ClickHouse and
-does not need the DSN.
+rows of the shared tables.
 
 Logging has two knobs of its own:
 
@@ -96,7 +95,7 @@ Logging has two knobs of its own:
 | `AGENTLOOP_LOG_LEVEL` | `debug` \| `info` \| `warn` \| `error` | `info` |
 
 The format default is environment-sensitive rather than fixed: the daemon
-and scheduler run headless, where a parser wants JSON; `doctor` / `init` /
+runs headless, where a parser wants JSON; `doctor` / `init` /
 `status` run in front of a human, where JSON is hostile. `debug` also turns
 on `source` (file:line).
 

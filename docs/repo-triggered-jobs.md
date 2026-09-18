@@ -249,7 +249,7 @@ RepoJobAllowedRegistries:
   lives in `repo-triggers.json`.
 - **Instant trigger, on an opted-in loop.** Enabling `RepoTriggeredJobs` also
   subscribes the loop's forge hook to `push` and makes a push wake the tick, so
-  a merge is picked up in seconds rather than waiting for the scheduler's
+  a merge is picked up in seconds rather than waiting for the daemon's
   `--interval` safety net (issue #1224).
 
   It is opt-in for both, and only for this feature. A push changes no issue's

@@ -41,32 +41,7 @@ func logParkedUnaryCall(ctx context.Context, method string, req, reply any,
 // this. 64 MiB comfortably covers a long acpx output.json.
 const maxMsgBytes = 64 << 20
 
-// Backend selects a RunStore implementation, chosen with --storage-backend
-// (issue #1089).
-type Backend string
-
-const (
-	// BackendFS keeps every file on a filesystem the worker and leader share.
-	BackendFS Backend = "fs"
-	// BackendGRPC routes the worker's file I/O over gRPC to the leader, which
-	// holds the only PVC. Selected on PV-free worker Pods.
-	BackendGRPC Backend = "grpc"
-)
-
-// ParseBackend validates a --storage-backend value.
-func ParseBackend(s string) (Backend, error) {
-	switch Backend(s) {
-	case BackendFS:
-		return BackendFS, nil
-	case BackendGRPC:
-		return BackendGRPC, nil
-	default:
-		return "", fmt.Errorf("runstore: unknown storage backend %q (want %q or %q)", s, BackendFS, BackendGRPC)
-	}
-}
-
-// Config carries the connection parameters the grpc backend needs. It is
-// ignored by the fs backend.
+// Config carries the connection parameters the RunStore client needs.
 type Config struct {
 	// Endpoint is the leader's RunStore gRPC address (host:port).
 	Endpoint string
@@ -75,61 +50,54 @@ type Config struct {
 	Token string
 }
 
-// New returns the RunStore for the selected backend. The fs backend needs no
-// config; the grpc backend dials cfg.Endpoint. The caller owns the returned
-// store for the process lifetime (the grpc client's connection closes on exit).
-func New(b Backend, cfg Config) (RunStore, error) {
-	switch b {
-	case BackendFS:
-		return FS{}, nil
-	case BackendGRPC:
-		if cfg.Endpoint == "" {
-			return nil, fmt.Errorf("runstore: grpc backend requires an endpoint")
-		}
-		conn, err := grpc.NewClient(cfg.Endpoint,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithPerRPCCredentials(bearerToken(cfg.Token)),
-			// Surface a parked unary call (WaitForReady riding out a runstore
-			// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
-			grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
-			// A daemon rollout restarts the runstore server (its only endpoint
-			// is the daemon Pod itself) and can hand the runstore Service a new
-			// ClusterIP. Reconnect aggressively so the channel re-resolves DNS
-			// and recovers within a rollout window instead of backing off up to
-			// the 120s library default while an in-flight worker's saves fail.
-			// (#1228 root cause A.)
-			grpc.WithConnectParams(grpc.ConnectParams{
-				Backoff: backoff.Config{
-					BaseDelay:  500 * time.Millisecond,
-					Multiplier: 1.6,
-					Jitter:     0.2,
-					MaxDelay:   5 * time.Second,
-				},
-				MinConnectTimeout: 5 * time.Second,
-			}),
-			grpc.WithDefaultCallOptions(
-				grpc.MaxCallRecvMsgSize(maxMsgBytes),
-				grpc.MaxCallSendMsgSize(maxMsgBytes),
-				// Wait for the channel to recover from a transient runstore
-				// restart rather than fast-failing an in-flight worker's save
-				// with "connection refused" (the failure that lost partial work
-				// on sharedinbox#707). Unary calls cap this wait with a per-call
-				// timeout (client.go unaryCallTimeout) so a permanently-down
-				// runstore still fails fast at preflight; the long-lived
-				// output/stderr streams instead reconnect-and-replay in-band
-				// (client.go streamWriter). The worker Job's
-				// activeDeadlineSeconds is the ultimate backstop either way.
-				// (#1228 root cause A.)
-				grpc.WaitForReady(true),
-			),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("runstore: dial %q: %w", cfg.Endpoint, err)
-		}
-		return NewGRPCClient(conn), nil
-	default:
-		return nil, fmt.Errorf("runstore: unknown backend %q", b)
+// New dials the leader's RunStore gRPC server at cfg.Endpoint and returns a
+// client. The caller owns the returned store for the process lifetime (the grpc
+// client's connection closes on exit).
+func New(cfg Config) (RunStore, error) {
+	if cfg.Endpoint == "" {
+		return nil, fmt.Errorf("runstore: an endpoint is required")
 	}
+	conn, err := grpc.NewClient(cfg.Endpoint,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithPerRPCCredentials(bearerToken(cfg.Token)),
+		// Surface a parked unary call (WaitForReady riding out a runstore
+		// restart) in the logs; see logParkedUnaryCall. (#1228 root cause A.)
+		grpc.WithChainUnaryInterceptor(logParkedUnaryCall),
+		// A daemon rollout restarts the runstore server (its only endpoint
+		// is the daemon Pod itself) and can hand the runstore Service a new
+		// ClusterIP. Reconnect aggressively so the channel re-resolves DNS
+		// and recovers within a rollout window instead of backing off up to
+		// the 120s library default while an in-flight worker's saves fail.
+		// (#1228 root cause A.)
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  500 * time.Millisecond,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   5 * time.Second,
+			},
+			MinConnectTimeout: 5 * time.Second,
+		}),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(maxMsgBytes),
+			grpc.MaxCallSendMsgSize(maxMsgBytes),
+			// Wait for the channel to recover from a transient runstore
+			// restart rather than fast-failing an in-flight worker's save
+			// with "connection refused" (the failure that lost partial work
+			// on sharedinbox#707). Unary calls cap this wait with a per-call
+			// timeout (client.go unaryCallTimeout) so a permanently-down
+			// runstore still fails fast at preflight; the long-lived
+			// output/stderr streams instead reconnect-and-replay in-band
+			// (client.go streamWriter). The worker Job's
+			// activeDeadlineSeconds is the ultimate backstop either way.
+			// (#1228 root cause A.)
+			grpc.WaitForReady(true),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("runstore: dial %q: %w", cfg.Endpoint, err)
+	}
+	return NewGRPCClient(conn), nil
 }
 
 // NewGRPCClient wraps an existing gRPC connection as a RunStore. It is the seam

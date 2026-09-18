@@ -20,7 +20,6 @@ import (
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/clone"
 	"github.com/guettli/agentloop/internal/config"
-	"github.com/guettli/agentloop/internal/configdb"
 	"github.com/guettli/agentloop/internal/doctor"
 	"github.com/guettli/agentloop/internal/envsnap"
 	"github.com/guettli/agentloop/internal/gitcred"
@@ -68,8 +67,6 @@ const preflightExitCode = 78
 // "empty output" watchdog restart the way issue #597 did.
 func newRunIssueCmd() *cobra.Command {
 	var (
-		dataDir        string
-		configDB       string
 		acpxConfigPath string
 		issueNumber    int
 		session        string
@@ -77,7 +74,6 @@ func newRunIssueCmd() *cobra.Command {
 		promptPath     string
 		outputPath     string
 		stderrPath     string
-		storageBackend string
 		repoURL        string
 		headBranch     string
 		credHelper     string
@@ -103,15 +99,10 @@ func newRunIssueCmd() *cobra.Command {
 			// run outcome. os.Exit paths (preflight) skip defers by design, but
 			// nothing has run at that point so there is no peak worth logging.
 			defer logPeakRSS()
-			// Select the RunStore backend the agent routes worker-visible file
-			// I/O through. "fs" (default) keeps today's shared-volume behaviour;
-			// "grpc" dials the leader (issue #1089). Endpoint/token come from the
-			// operator-injected Secret env when grpc is selected.
-			backend, err := runstore.ParseBackend(storageBackend)
-			if err != nil {
-				return err
-			}
-			store, err := runstore.New(backend, runstore.Config{
+			// The worker routes all worker-visible file I/O over gRPC to the
+			// leader's RunStore (issue #1089); endpoint/token come from the
+			// operator-injected Secret env.
+			store, err := runstore.New(runstore.Config{
 				Endpoint: os.Getenv("RUNSTORE_ENDPOINT"),
 				Token:    os.Getenv("RUNSTORE_TOKEN"),
 			})
@@ -126,26 +117,24 @@ func newRunIssueCmd() *cobra.Command {
 				}
 				return err
 			}
-			// In grpc mode the leader no longer pre-seeds the clone on a shared
-			// volume, so the worker clones the repo fresh from the forge itself
-			// (issue #1089). A fresh clone is always at the branch's forge tip, so
-			// none of the leader's stale-clone syncing is needed here — just the
-			// same push-auth (credential helper) and pre-commit setup the leader
-			// used to install before dispatch.
-			if backend == runstore.BackendGRPC {
-				if repoURL == "" || headBranch == "" || credHelper == "" {
-					err := fmt.Errorf("--repo-url, --head-branch and --git-credential-helper are required with --storage-backend=grpc")
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
+			// The PV-free worker clones the repo fresh from the forge itself
+			// (issue #1089); the leader no longer pre-seeds a clone on a shared
+			// volume. A fresh clone is always at the branch's forge tip, so none
+			// of the leader's stale-clone syncing is needed here — just the same
+			// push-auth (credential helper) and pre-commit setup the leader used
+			// to install before dispatch.
+			if repoURL == "" || headBranch == "" || credHelper == "" {
+				err := fmt.Errorf("--repo-url, --head-branch and --git-credential-helper are required")
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
-				if err := prepareWorkerClone(cmd.Context(), repoURL, headBranch, cloneDir, credHelper); err != nil {
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					os.Exit(preflightExitCode)
+				return err
+			}
+			if err := prepareWorkerClone(cmd.Context(), repoURL, headBranch, cloneDir, credHelper); err != nil {
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
+				os.Exit(preflightExitCode)
 			}
 			// Provision the local toolchain (task/golangci-lint/deadcode/prek) so
 			// an agent working on this repo can reproduce the CI `task check`
@@ -160,72 +149,35 @@ func newRunIssueCmd() *cobra.Command {
 				os.Exit(preflightExitCode)
 			}
 			// Resolve the acpx-config and the prompt file acpx opens with --file.
-			// In grpc mode the worker carries no shared volume, so both arrive
-			// from the run store rather than a mounted path (issue #1089); in fs
-			// mode they are already local, exactly as before.
+			// The PV-free worker carries no shared volume, so both arrive from the
+			// run store rather than a mounted path (issue #1089).
 			var acpxConfig *agent.Config
-			switch backend {
-			case runstore.BackendGRPC:
-				// The DB-backed acpx-config fallback needs the config DB on the
-				// shared volume, which a PV-free worker does not have: the leader
-				// must resolve the config and stage it in the store. An explicit
-				// --acpx-config path is equally unavailable, so reject it loudly.
-				if acpxConfigPath != "" {
-					err := fmt.Errorf("run-issue: --acpx-config is not supported with --storage-backend=grpc; the leader stages the acpx-config in the run store")
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
+			// The DB-backed acpx-config fallback needs the config DB on a shared
+			// volume, which a PV-free worker does not have: the leader resolves the
+			// config and stages it in the store. An explicit --acpx-config path is
+			// equally unavailable, so reject it loudly.
+			if acpxConfigPath != "" {
+				err := fmt.Errorf("run-issue: --acpx-config is not supported; the leader stages the acpx-config in the run store")
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
-				dest, err := os.MkdirTemp("", "run-inputs-")
-				if err != nil {
-					err = fmt.Errorf("run-issue: create local input dir: %w", err)
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
+				return err
+			}
+			dest, err := os.MkdirTemp("", "run-inputs-")
+			if err != nil {
+				err = fmt.Errorf("run-issue: create local input dir: %w", err)
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
-				promptPath, acpxConfig, err = fetchRunInputs(store, filepath.Dir(outputPath), dest)
-				if err != nil {
-					err = fmt.Errorf("run-issue: %w", err)
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
+				return err
+			}
+			promptPath, acpxConfig, err = fetchRunInputs(store, filepath.Dir(outputPath), dest)
+			if err != nil {
+				err = fmt.Errorf("run-issue: %w", err)
+				if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
+					fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
 				}
-			default:
-				cfgPath := acpxConfigPath
-				if cfgPath == "" {
-					resolvedData, err := resolveDataDir(dataDir)
-					if err != nil {
-						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-						}
-						return err
-					}
-					dbPath, err := resolveConfigDBPath(configDB)
-					if err != nil {
-						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-						}
-						return err
-					}
-					cfgPath, err = inferAcpxConfigPath(cmd.Context(), resolvedData, cloneDir, dbPath)
-					if err != nil {
-						if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-							fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-						}
-						return err
-					}
-				}
-				acpxConfig, err = agent.LoadConfig(cfgPath)
-				if err != nil {
-					err = fmt.Errorf("run-issue: load acpx-config: %w", err)
-					if wErr := writePreflightFailure(outputPath, stderrPath, err); wErr != nil {
-						fmt.Fprintf(os.Stderr, "run-issue: write preflight failure: %v\n", wErr)
-					}
-					return err
-				}
+				return err
 			}
 			spec := agent.StartSpec{
 				Config:     acpxConfig,
@@ -235,13 +187,8 @@ func newRunIssueCmd() *cobra.Command {
 				OutputPath: outputPath,
 				StderrPath: stderrPath,
 			}
-			// In fs mode the shared volume carries the session and the clone, so
-			// the worker just runs the agent.
-			if backend != runstore.BackendGRPC {
-				return agent.Run(cmd.Context(), spec)
-			}
-			// grpc / PV-free worker: nothing outlives the Pod except what we push
-			// to the RunStore. Restore the environment (acpx session + the agent's
+			// PV-free worker: nothing outlives the Pod except what we push to the
+			// RunStore. Restore the environment (acpx session + the agent's
 			// working-tree delta) before the run, and snapshot it again at a soft
 			// deadline before the wall, so a killed run resumes instead of
 			// restarting from zero (issue #1200).
@@ -342,19 +289,16 @@ func newRunIssueCmd() *cobra.Command {
 			return runErr
 		},
 	}
-	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source for the --acpx-config fallback); default: "+configDBFlagHelp)
-	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "explicit acpx-config path (default: staged by the leader on the shared volume)")
+	cmd.Flags().StringVar(&acpxConfigPath, "acpx-config", "", "unsupported; the leader stages the acpx-config in the run store (rejected if set)")
 	cmd.Flags().IntVar(&issueNumber, "issue", 0, "issue number this worker is running")
 	cmd.Flags().StringVar(&session, "session", "", "acpx session name (stable per issue)")
 	cmd.Flags().StringVar(&cloneDir, "clone-dir", "", "per-issue clone directory (working directory for acpx)")
 	cmd.Flags().StringVar(&promptPath, "prompt", "", "absolute path to the rendered prompt file")
 	cmd.Flags().StringVar(&outputPath, "output", "", "where to write the acpx JSON output stream")
 	cmd.Flags().StringVar(&stderrPath, "stderr", "", "where to write acpx stderr")
-	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker-visible file I/O backend: "fs" (shared volume, default) or "grpc" (dial the leader; issue #1089)`)
-	cmd.Flags().StringVar(&repoURL, "repo-url", "", "forge repo URL to clone (grpc mode only; the leader stages the clone on the shared volume in fs mode)")
-	cmd.Flags().StringVar(&headBranch, "head-branch", "", "branch to check out in the fresh clone (grpc mode only): the base branch for a new issue, the PR head branch on resume")
-	cmd.Flags().StringVar(&credHelper, "git-credential-helper", "", "git credential.helper callback the worker installs for clone/push auth (grpc mode only)")
+	cmd.Flags().StringVar(&repoURL, "repo-url", "", "forge repo URL the worker clones (required)")
+	cmd.Flags().StringVar(&headBranch, "head-branch", "", "branch to check out in the fresh clone (required): the base branch for a new issue, the PR head branch on resume")
+	cmd.Flags().StringVar(&credHelper, "git-credential-helper", "", "git credential.helper callback the worker installs for clone/push auth (required)")
 	cmd.Flags().StringArrayVar(&preflightCmds, "preflight-cmd", nil, "per-repo capability probe run (via `sh -c`) on the fresh clone before the agent; a non-zero exit fails the worker preflight. Repeatable.")
 	return cmd
 }
@@ -786,45 +730,4 @@ func fetchRunInputs(store runstore.RunStore, runDir, dest string) (string, *agen
 		return "", nil, fmt.Errorf("parse acpx-config from run store: %w", err)
 	}
 	return promptPath, cfg, nil
-}
-
-// inferAcpxConfigPath finds the right acpx-config for the run. The worker
-// receives --clone-dir but not the loop name directly: the clone path always
-// looks like <data>/<loop>/issues/<NNNN>/, so the loop name is the segment
-// two levels above the clone.
-//
-// The fallback is only reached when the dispatcher did not pass --acpx-config
-// (the leader always does — see internal/k8s/dispatcher.Start's WriteConfig).
-// This path materialises the DB-held acpx-config YAML as a file next to the
-// clone so the worker's downstream `agent.LoadConfig` reads it the same way
-// it reads the staged copy.
-func inferAcpxConfigPath(ctx context.Context, dataDir, cloneDir, dbPath string) (string, error) {
-	rel := strings.TrimPrefix(cloneDir, dataDir+string(os.PathSeparator))
-	parts := strings.Split(rel, string(os.PathSeparator))
-	if len(parts) < 3 {
-		return "", fmt.Errorf("run-issue: cannot infer loop name from clone-dir %q (expected <data>/<loop>/issues/<NNNN>)", cloneDir)
-	}
-	loopName := parts[0]
-	store, err := configdb.Open(dbPath)
-	if err != nil {
-		return "", fmt.Errorf("run-issue: open config-db %s: %w", dbPath, err)
-	}
-	defer func() { _ = store.Close() }()
-	repo, err := store.LoadOne(ctx, loopName)
-	if err != nil {
-		if errors.Is(err, configdb.ErrNotFound) {
-			return "", fmt.Errorf("run-issue: loop %q not in config-db %s", loopName, dbPath)
-		}
-		return "", fmt.Errorf("run-issue: load repo %q from config-db: %w", loopName, err)
-	}
-	if repo.AcpxConfigYAML == "" {
-		return "", fmt.Errorf("run-issue: loop %q has no acpx-config in the config DB", loopName)
-	}
-	// Stage the DB-held YAML next to the clone so LoadConfig can read the
-	// standard on-disk shape.
-	dst := filepath.Join(filepath.Dir(cloneDir), config.AcpxConfigFilename)
-	if err := os.WriteFile(dst, []byte(repo.AcpxConfigYAML), 0o644); err != nil {
-		return "", fmt.Errorf("run-issue: stage acpx-config for %q: %w", loopName, err)
-	}
-	return dst, nil
 }

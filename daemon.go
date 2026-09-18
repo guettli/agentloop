@@ -45,7 +45,6 @@ func newDaemonCmd() *cobra.Command {
 		jobTemplate    string
 		workerBinary   string
 		webhookBaseURL string
-		storageBackend string
 		runstoreAddr   string
 		debugAddr      string
 	)
@@ -76,25 +75,16 @@ func newDaemonCmd() *cobra.Command {
 			}
 			recordInstallHistory(resolvedData)
 
-			// RunStore gRPC server: once workers run PV-free (--storage-backend
-			// =grpc on the worker Pod), the leader hosts the RunStore they dial
-			// and writes their bytes to its own PVC (issue #1089). Off by default;
-			// starting it is harmless while no worker connects.
-			backend, err := runstore.ParseBackend(storageBackend)
+			// RunStore gRPC server: PV-free workers dial the leader, which hosts
+			// the RunStore and writes their bytes to its own PVC (issue #1089).
+			// The server is started further down, once the tick wake machinery
+			// (hints + queueTick) exists: its output-close callback wakes the
+			// owning loop to finalize a finished chat run promptly (issue #1295).
+			// Bind the listener here so a port clash still fails fast, before the
+			// rest of daemon setup.
+			runstoreListener, err := net.Listen("tcp", runstoreAddr)
 			if err != nil {
-				return err
-			}
-			// The runstore gRPC server is started further down, once the tick
-			// wake machinery (hints + queueTick) exists: its output-close
-			// callback wakes the owning loop to finalize a finished chat run
-			// promptly (issue #1295). Bind the listener here so a port clash
-			// still fails fast, before the rest of daemon setup.
-			var runstoreListener net.Listener
-			if backend == runstore.BackendGRPC {
-				runstoreListener, err = net.Listen("tcp", runstoreAddr)
-				if err != nil {
-					return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
-				}
+				return fmt.Errorf("daemon: runstore listen %s: %w", runstoreAddr, err)
 			}
 
 			originList := splitOrigins(origins)
@@ -475,12 +465,11 @@ func newDaemonCmd() *cobra.Command {
 				RateLimits:   rateLimits,
 				ForgeAuth:    forgeAuth,
 				Mirrors:      mirrors,
-				// PV-free worker dispatch (issue #1089). When the leader hosts the
-				// RunStore server (backend==grpc) it also tells each worker how to
-				// reach it: RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS,
+				// PV-free worker dispatch (issue #1089). The leader hosts the
+				// RunStore server and tells each worker how to reach it:
+				// RUNSTORE_ENDPOINT is the leader's in-cluster Service DNS,
 				// RUNSTORE_TOKEN the shared bearer token — both from the daemon's env
 				// (the same token the server above authenticates with).
-				StorageBackend:   backend,
 				RunStoreEndpoint: os.Getenv("RUNSTORE_ENDPOINT"),
 				RunStoreToken:    os.Getenv("RUNSTORE_TOKEN"),
 			}
@@ -523,11 +512,8 @@ func newDaemonCmd() *cobra.Command {
 			// runstore out from under an active run (#1228 root cause A). Bounded
 			// by RUNSTORE_DRAIN_TIMEOUT so a stuck run can't block the rollout;
 			// runs that outlast it fall back to the worker-side reconnect. A no-op
-			// when idle (drains on the first poll), when the env is unset, or when
-			// the backend is not grpc.
-			if backend == runstore.BackendGRPC {
-				drainInflightWorkers(ctx, client)
-			}
+			// when idle (drains on the first poll) or when the env is unset.
+			drainInflightWorkers(ctx, client)
 			return webErr
 		},
 	}
@@ -541,8 +527,7 @@ func newDaemonCmd() *cobra.Command {
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
 	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
 	cmd.Flags().StringVar(&webhookBaseURL, "webhook-base-url", "", "public base URL the forge delivers webhooks to (e.g. https://agentloop.example.com); empty uses the first --origins entry. Hooks are auto-installed at <base>/webhooks/<loop> when AGENTLOOP_WEBHOOK_SECRET is set")
-	cmd.Flags().StringVar(&storageBackend, "storage-backend", "fs", `worker↔leader data path: "fs" (shared volume, default) or "grpc" (host the RunStore server workers dial; issue #1089)`)
-	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on when --storage-backend=grpc")
+	cmd.Flags().StringVar(&runstoreAddr, "runstore-addr", "0.0.0.0:8090", "TCP address the RunStore gRPC server listens on (PV-free workers dial it; issue #1089)")
 	cmd.Flags().StringVar(&debugAddr, "debug-addr", "", "TCP address to serve net/http/pprof on (e.g. 127.0.0.1:6060); empty disables it. Never bind this to a public interface -- pprof exposes stacks, the command line and heap contents")
 	return cmd
 }

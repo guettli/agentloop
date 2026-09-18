@@ -4,16 +4,12 @@
 // (output.json, stderr) and the acpx session snapshot.
 //
 // PV-free workers (issue #1089) carry no PersistentVolume: they route every
-// byte over the gRPC backend to the leader, which holds the only PVC (RWO). The
-// filesystem backend keeps the byte-for-byte same layout for a worker that
-// shares the leader's volume. The --storage-backend selector picks between the
-// two; the gRPC service contract lives in runstore.proto.
+// byte over gRPC to the leader, which holds the only PVC (RWO). The gRPC service
+// contract lives in runstore.proto.
 //
 // Keys. A run lives in the directory <loop>/issues/<N>/run-<ts> — the same run
-// directory the leader creates today (see meta.Store.CreateRun). The filesystem
-// backend operates on that absolute run directory directly; the future gRPC
-// backend maps it to a run reference on the leader side and keys idempotent
-// commits by it.
+// directory the leader creates (see meta.Store.CreateRun). The client maps it to
+// a run reference on the leader side and keys idempotent commits by it.
 package runstore
 
 import "io"
@@ -74,9 +70,7 @@ var CredentialEntries = []string{".claude", ".claude.json"}
 
 // CredentialSyncer transfers the fleet-global Claude credential between a
 // PV-free worker and the leader. It is separate from RunStore because the
-// credential is NOT keyed by a run: there is one credential per leader. Only the
-// grpc backend implements it — in fs mode the credential lives on the shared
-// volume and needs no transfer, so the worker skips the sync entirely.
+// credential is NOT keyed by a run: there is one credential per leader.
 type CredentialSyncer interface {
 	// GetCredential streams the leader's Claude credential archive (tar.gz of
 	// CredentialEntries under $HOME). The caller closes the returned reader. An

@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 )
 
-// FS is the filesystem RunStore: every method reads or writes a file inside the
-// given run directory, byte-for-byte as the agent and loop packages have always
-// done on the shared PVC. It is stateless, so the zero value is ready to use.
+// FS is the leader-side on-disk RunStore: every method reads or writes a file
+// inside the given run directory on the leader's PVC. The gRPC Server delegates
+// its handlers to an FS so a PV-free worker's calls land on exactly the files
+// the leader's own access sees. It is stateless, so the zero value is ready to
+// use.
 type FS struct{}
 
 var _ RunStore = FS{}

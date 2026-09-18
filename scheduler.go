@@ -12,7 +12,6 @@ import (
 	"time"
 
 	forges "github.com/git-pkgs/forge"
-	"github.com/spf13/cobra"
 
 	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
@@ -24,7 +23,6 @@ import (
 	"github.com/guettli/agentloop/internal/metrics"
 	"github.com/guettli/agentloop/internal/notify"
 	"github.com/guettli/agentloop/internal/ratelimits"
-	"github.com/guettli/agentloop/internal/runstore"
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
@@ -64,102 +62,19 @@ func logConfigErrorOnce(ctx context.Context, repo, msg string) {
 		"component", "loop", "loop", repo, "err", msg)
 }
 
-// defaultSchedulerInterval is the time between two scheduled ticks the
-// long-running scheduler runs. With forge webhooks waking the daemon in
-// between, this is the safety-net cadence (cooldown expiry, idle-alert
-// window, missed/dropped events). Webhook delivery is not yet wired in
-// `scheduler` mode under Kubernetes, so a busy in-cluster install can
-// still pass --interval=5m to keep the historical cadence.
-const defaultSchedulerInterval = time.Hour
-
-// defaultLeaseName is the Lease object the scheduler campaigns on. Operators
-// can override with --lease-name when running multiple agentloop instances
-// in the same namespace (e.g. staging + prod). The default matches the
-// Deployment name in the recommended manifest.
-const defaultLeaseName = "agentloop"
-
-// defaultJobTemplateConfigMap is the ConfigMap the scheduler reads the worker
+// defaultJobTemplateConfigMap is the ConfigMap the daemon reads the worker
 // PodSpec from. It must live in the same namespace as the leader Pod.
 const defaultJobTemplateConfigMap = "agentloop-job-template"
 
-// newSchedulerCmd is the long-running entrypoint. It joins a Lease-based
-// leader election with its peers, and only the leader actually runs ticks.
-// Each tick dispatches per-issue agents as batch/v1.Jobs, so the agent process
-// lives in a worker Pod instead of the leader's process tree.
-//
-// On SIGTERM or loss of leadership the scheduler stops scheduling new ticks
-// but does not interrupt an in-flight tick — each tick is short and may be
-// aborted at the next signal-check.
-func newSchedulerCmd() *cobra.Command {
-	var (
-		dataDir      string
-		configDB     string
-		interval     time.Duration
-		leaseName    string
-		jobTemplate  string
-		workerBinary string
-	)
-	cmd := &cobra.Command{
-		Use:           "scheduler",
-		Short:         "Run agentloop as a long-lived scheduler (Kubernetes leader election)",
-		Args:          cobra.NoArgs,
-		SilenceUsage:  true,
-		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			dbPath, err := resolveConfigDBPath(configDB)
-			if err != nil {
-				return err
-			}
-			if err := refuseLegacyRepoTree(dbPath); err != nil {
-				return err
-			}
-			resolvedData, err := resolveDataDir(dataDir)
-			if err != nil {
-				return err
-			}
-			recordInstallHistory(resolvedData)
-			store, err := configdb.Open(dbPath)
-			if err != nil {
-				return fmt.Errorf("scheduler: open --config-db %q: %w", dbPath, err)
-			}
-			defer func() { _ = store.Close() }()
-			if err := reseedBuiltinPrompts(cmd.Context(), store, "scheduler"); err != nil {
-				return fmt.Errorf("scheduler: reseed built-in prompts: %w", err)
-			}
-			return runScheduler(cmd.Context(), schedulerOpts{
-				DataDir:      resolvedData,
-				ConfigDB:     store,
-				Interval:     interval,
-				LeaseName:    leaseName,
-				JobTemplate:  jobTemplate,
-				WorkerBinary: workerBinary,
-			})
-		},
-	}
-	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory (clones, metadata); default: "+dataDirFlagHelp)
-	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
-	cmd.Flags().DurationVar(&interval, "interval", defaultSchedulerInterval, "safety-net interval between scheduled ticks (forge webhooks wake the daemon in between)")
-	cmd.Flags().StringVar(&leaseName, "lease-name", defaultLeaseName, "Kubernetes Lease object name used for leader election")
-	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
-	cmd.Flags().StringVar(&workerBinary, "worker-binary", "", "path the worker Pod runs agentloop from; empty uses the leader's own path. Set to the inject-agentloop target (e.g. /agentloop-bin/agentloop) to use the injected binary regardless of worker image")
-	return cmd
-}
-
-// schedulerOpts groups the scheduler's plumbing for testability.
+// schedulerOpts groups the tick loop's plumbing for testability.
 type schedulerOpts struct {
 	DataDir     string
 	Interval    time.Duration
-	LeaseName   string
 	JobTemplate string
 
-	// StorageBackend selects how workers exchange run files with the leader:
-	// BackendFS (shared volume, default) or BackendGRPC (PV-free workers dial the
-	// leader's RunStore; issue #1089). In grpc mode the dispatcher factory stamps
-	// each loop's JobDispatcher with a GRPCWorkerConfig.
-	StorageBackend runstore.Backend
 	// RunStoreEndpoint is the gRPC address PV-free workers dial (the leader's
 	// in-cluster Service); RunStoreToken is the bearer token they present. Both
-	// are read from the daemon's env and used only when StorageBackend is grpc.
+	// are read from the daemon's env (issue #1089).
 	RunStoreEndpoint string
 	RunStoreToken    string
 
@@ -178,28 +93,25 @@ type schedulerOpts struct {
 
 	// Metrics is the shared in-memory metrics registry, threaded into each
 	// Runner so /metrics observes every loop's counters. nil disables
-	// recording — the `agentloop scheduler` mode leaves this unset because it
-	// does not serve HTTP.
+	// recording (e.g. in tests that drive a tick without the daemon's registry).
 	Metrics *metrics.Registry
 
 	// RateLimits is the shared in-memory tracker each Runner publishes
 	// observed forge rate-limit hits into, so the Web UI banner (issue
 	// #511) reflects the current daemon-wide throttle state. nil disables
-	// publishing — the standalone `agentloop scheduler` mode leaves it
-	// unset because there is no Web UI in that process.
+	// publishing (e.g. in tests).
 	RateLimits *ratelimits.Tracker
 
 	// ForgeAuth is the shared in-memory tracker each Runner publishes its
 	// forge-token health into, so the Web UI banner and the operator alert
 	// reflect a 401/expiry outage across every loop (issue #973). nil
-	// disables publishing — the standalone `agentloop scheduler` mode leaves
-	// it unset because there is no Web UI in that process.
+	// disables publishing (e.g. in tests).
 	ForgeAuth *forgetoken.Tracker
 
 	// Mirrors owns the per-loop forgemirror.Mirror + Reconciler for the daemon's
 	// lifetime. When set, runLoopWithDispatcher fetches the loop's Tracker from
 	// it (a mirror-backed CachedClient) instead of building a bare tracker every
-	// tick. nil (e.g. `agentloop scheduler` mode) keeps the direct-tracker path.
+	// tick. nil (e.g. in tests) keeps the direct-tracker path.
 	Mirrors *mirrorRegistry
 }
 
@@ -242,63 +154,6 @@ func refuseLegacyRepoTree(dbPath string) error {
 		}
 	}
 	return nil
-}
-
-// runScheduler is the scheduler's body, split out so tests can drive it
-// directly without a cobra command.
-func runScheduler(ctx context.Context, opts schedulerOpts) error {
-	if err := k8s.RequireInCluster(); err != nil {
-		return fmt.Errorf("scheduler: %w", err)
-	}
-	client, err := k8s.NewInClusterClient()
-	if err != nil {
-		return fmt.Errorf("scheduler: %w", err)
-	}
-	identity := podIdentity()
-	slog.InfoContext(ctx, "joining leader election", "component", "scheduler", "identity", identity, "namespace", client.Namespace)
-
-	dispatcherFactory, err := schedulerDispatcherFactory(ctx, client, opts)
-	if err != nil {
-		return err
-	}
-
-	leaseErr := make(chan error, 1)
-	go func() {
-		leaseErr <- client.RunLeaderElection(ctx, k8s.LeaderElectionConfig{
-			Namespace: client.Namespace,
-			Name:      opts.LeaseName,
-			Identity:  identity,
-			OnStartedLeading: func(leaderCtx context.Context) {
-				slog.InfoContext(leaderCtx, "became leader; starting tick loop", "component", "scheduler", "interval", opts.Interval)
-				if err := tickForever(leaderCtx, opts, dispatcherFactory); err != nil &&
-					!errors.Is(err, context.Canceled) {
-					slog.ErrorContext(leaderCtx, "tick loop failed", "component", "scheduler", "err", err)
-				}
-			},
-			OnStoppedLeading: func() {
-				slog.InfoContext(ctx, "lost leadership; the next acquirer will take over", "component", "scheduler")
-			},
-		})
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-leaseErr:
-		return err
-	}
-}
-
-// podIdentity returns the lease identity to use for this Pod. POD_NAME is
-// expected to be wired via the downward API; we fall back to the hostname
-// when it's missing so the scheduler still has a stable identity in tests.
-func podIdentity() string {
-	if name := os.Getenv("POD_NAME"); name != "" {
-		return name
-	}
-	if host, err := os.Hostname(); err == nil {
-		return host
-	}
-	return fmt.Sprintf("pid-%d", os.Getpid())
 }
 
 // dispatcherFactory builds one agent.Dispatcher per loop. Each loop gets its
@@ -371,42 +226,20 @@ func schedulerDispatcherFactory(ctx context.Context, client *k8s.Client, opts sc
 		if err != nil {
 			return nil, fmt.Errorf("build dispatcher for loop %s: %w", r.Name, err)
 		}
-		if opts.StorageBackend == runstore.BackendGRPC {
-			// PV-free workers: the branch is always the base branch (the leader
-			// resets its clone to base every dispatch; the agent recovers its PR
-			// branch in-session), and the credential helper uses the worker-binary
-			// path so it resolves inside a devcontainer worker too.
-			d.GRPC = &k8s.GRPCWorkerConfig{
-				RepoURL:          r.Config.RepoURL,
-				HeadBranch:       r.Config.HeadBranch,
-				CredentialHelper: workerHelperCmd(binary),
-				Endpoint:         opts.RunStoreEndpoint,
-				Token:            opts.RunStoreToken,
-			}
+		// PV-free workers dial the leader's RunStore: the branch is always the
+		// base branch (the leader resets its clone to base every dispatch; the
+		// agent recovers its PR branch in-session), and the credential helper
+		// uses the worker-binary path so it resolves inside a devcontainer worker
+		// too.
+		d.GRPC = &k8s.GRPCWorkerConfig{
+			RepoURL:          r.Config.RepoURL,
+			HeadBranch:       r.Config.HeadBranch,
+			CredentialHelper: workerHelperCmd(binary),
+			Endpoint:         opts.RunStoreEndpoint,
+			Token:            opts.RunStoreToken,
 		}
 		return d, nil
 	}, nil
-}
-
-// tickForever runs a tick on every interval until ctx is cancelled.
-func tickForever(ctx context.Context, opts schedulerOpts, factory dispatcherFactory) error {
-	// The standalone scheduler command has no Web UI / webhook receiver, so it
-	// never accumulates per-issue wake hints — every tick is un-hinted.
-	if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
-		slog.ErrorContext(ctx, "tick failed", "component", "scheduler", "err", err)
-	}
-	t := time.NewTicker(opts.Interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-			if err := tickOnce(ctx, opts, factory, nil, false, nil); err != nil {
-				slog.ErrorContext(ctx, "tick failed", "component", "scheduler", "err", err)
-			}
-		}
-	}
 }
 
 // tickOnce is one scheduling round: run every loop concurrently with its own
@@ -631,7 +464,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 	if mirrors != nil {
 		webhookOK, webhookReason = mirrors.webhookStatusFor(repo.Name)
 	} else {
-		webhookReason = "scheduler mode does not install webhooks"
+		webhookReason = "webhook status unavailable (no mirror registry)"
 	}
 	r := &loop.Runner{
 		Repo:            repo,

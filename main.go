@@ -1,7 +1,7 @@
 // Command agentloop runs agents on issues inside a Kubernetes cluster.
 //
-// agentloop is invoked as a long-lived process (`daemon` or `scheduler`
-// subcommands) running inside a Pod. Configuration lives in the config
+// agentloop is invoked as a long-lived process (the `daemon` subcommand)
+// running inside a Pod. Configuration lives in the config
 // database (SQLite; see internal/configdb and issue #661); runtime state
 // (clones and per-issue metadata) lives in repo-data/.
 package main
@@ -97,7 +97,7 @@ func main() {
 
 // newRootCmd returns the top-level "agentloop" command. It requires a
 // subcommand: the runtime model is Kubernetes-only, so there is no bare-tick
-// mode — operators run `agentloop daemon` or `agentloop scheduler`.
+// mode — operators run `agentloop daemon`.
 func newRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "agentloop",
@@ -119,7 +119,6 @@ func newRootCmd() *cobra.Command {
 		newGitCredentialCmd(),
 		newDaemonCmd(),
 		newVersionCmd(),
-		newSchedulerCmd(),
 		newRunIssueCmd(),
 		newWebhookCmd(),
 		newDoctorCmd(),

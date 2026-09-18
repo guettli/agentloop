@@ -14,7 +14,7 @@ issues filed by configured users are picked up.
 flowchart TD
     User(["User"])
     GitHub["GitHub<br/>(issues)"]
-    Daemon["daemon / scheduler<br/>(leader)"]
+    Daemon["daemon<br/>(leader)"]
     Worker["worker<br/>agent CLI"]
 
     User -->|"files issues"| GitHub
