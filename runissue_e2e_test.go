@@ -175,7 +175,7 @@ func setupE2E(t *testing.T) *e2eEnv {
 	t.Setenv("RUNSTORE_ENDPOINT", endpoint)
 	t.Setenv("RUNSTORE_TOKEN", token)
 
-	leader, err := runstore.New(runstore.BackendGRPC, runstore.Config{Endpoint: endpoint, Token: token})
+	leader, err := runstore.New(runstore.Config{Endpoint: endpoint, Token: token})
 	if err != nil {
 		t.Fatalf("leader store: %v", err)
 	}
@@ -201,10 +201,9 @@ func (e *e2eEnv) run(t *testing.T, ctx context.Context, cloneDir, runDir string)
 		"--issue", "42",
 		"--session", e.session,
 		"--clone-dir", cloneDir,
-		"--prompt", filepath.Join(runDir, "prompt.md"), // required flag; grpc refetches
+		"--prompt", filepath.Join(runDir, "prompt.md"), // required flag; worker refetches
 		"--output", filepath.Join(runDir, agent.OutputFile),
 		"--stderr", filepath.Join(runDir, agent.StderrFile),
-		"--storage-backend", "grpc",
 		"--repo-url", e.forge,
 		"--head-branch", "main",
 		"--git-credential-helper", "!/bin/true",

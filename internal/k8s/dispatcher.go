@@ -1553,8 +1553,7 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 	}
 	// Per-repo capability probes workerPreflight runs on the fresh clone before
 	// the agent (StartSpec.PreflightCommands, set at the loop's dispatch
-	// chokepoint from config). One --preflight-cmd per command; appended before
-	// the mode-specific args so both fs and grpc workers carry them.
+	// chokepoint from config). One --preflight-cmd per command.
 	for _, c := range spec.PreflightCommands {
 		args = append(args, "--preflight-cmd", c)
 	}
@@ -1563,7 +1562,6 @@ func runIssueArgs(issue agent.Issue, spec agent.StartSpec, acpxConfigPath string
 		// (so no --acpx-config path) and clones the repo itself. RUNSTORE_ENDPOINT
 		// / RUNSTORE_TOKEN arrive via env (runstoreEnv).
 		return append(args,
-			"--storage-backend", "grpc",
 			"--repo-url", grpc.RepoURL,
 			"--head-branch", grpc.HeadBranch,
 			"--git-credential-helper", grpc.CredentialHelper,

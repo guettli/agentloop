@@ -3,7 +3,7 @@
 ## Components
 
 - **agentloop** — the service. Runs as a long-lived process
-  (`agentloop daemon` or `agentloop scheduler`), ticks on an interval
+  (`agentloop daemon`), ticks on an interval
   and on forge webhooks, and dispatches a per-issue worker for each
   picked-up issue.
 - **[forge](https://github.com/git-pkgs/forge)** — the library agentloop
@@ -32,7 +32,7 @@
 
 ## Where configuration lives
 
-The daemon and scheduler read all repo configuration from a single
+The daemon reads all repo configuration from a single
 SQLite database at `--config-db` (default
 `$XDG_CONFIG_HOME/agentloop/config.db`). This is the sole source of
 truth — the file-based `repo/*/config.yaml` layout was removed in

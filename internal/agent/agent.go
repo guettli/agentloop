@@ -41,15 +41,15 @@ import (
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
-// fsStore is the filesystem RunStore backend the agent package routes its
-// worker-visible file I/O through. It wraps today's behaviour byte-for-byte;
-// the storage backend becomes selectable (fs→grpc) in a later phase of #1089.
+// fsStore is the RunStore the agent package routes its worker-visible file I/O
+// through. It defaults to the on-disk FS store (used by the leader and in
+// tests); the worker entrypoint replaces it via SetStore with a gRPC client
+// dialing the leader's RunStore (issue #1089).
 var fsStore runstore.RunStore = runstore.FS{}
 
-// SetStore selects the RunStore backend the agent package routes worker-visible
-// file I/O through. The worker entrypoint (run-issue) calls it once at startup
-// from --storage-backend, so a PV-free worker (grpc backend) and today's shared
-// volume (fs backend) run the same agent code. Not safe for concurrent use;
+// SetStore sets the RunStore the agent package routes worker-visible file I/O
+// through. The worker entrypoint (run-issue) calls it once at startup with a
+// gRPC client dialing the leader's RunStore. Not safe for concurrent use;
 // call it before agent.Run.
 func SetStore(s runstore.RunStore) { fsStore = s }
 
