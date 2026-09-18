@@ -211,17 +211,10 @@ func workerHelperCmd(workerBinary string) string {
 
 // registerPasskeyFlags registers the passkey (WebAuthn) sign-in flags on cmd,
 // binding them to rpID (the domain sign-in is bound to — the WebAuthn Relying
-// Party ID) and rpName (the display name shown in the passkey prompt). The
-// pre-rename names --rp-id/--rp-name stay as hidden, deprecated aliases bound to
-// the same vars so existing deployments keep working; remove them after one
-// release.
+// Party ID) and rpName (the display name shown in the passkey prompt).
 func registerPasskeyFlags(cmd *cobra.Command, rpID, rpName *string) {
 	cmd.Flags().StringVar(rpID, "passkey-domain", "localhost", "domain passkey sign-in is bound to (the WebAuthn Relying Party ID; effective domain, no scheme/port)")
 	cmd.Flags().StringVar(rpName, "passkey-display-name", "AgentLoop", "display name shown in the platform passkey prompt (the WebAuthn Relying Party name)")
-	cmd.Flags().StringVar(rpID, "rp-id", "localhost", "deprecated alias for --passkey-domain")
-	cmd.Flags().StringVar(rpName, "rp-name", "AgentLoop", "deprecated alias for --passkey-display-name")
-	_ = cmd.Flags().MarkDeprecated("rp-id", "use --passkey-domain")
-	_ = cmd.Flags().MarkDeprecated("rp-name", "use --passkey-display-name")
 }
 
 // resolveDataDir returns the runtime data dir to use. An explicit dataDir is
