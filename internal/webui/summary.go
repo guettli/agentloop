@@ -115,9 +115,7 @@ func (s *Server) buildSummary(now time.Time) (SummaryAPI, error) {
 }
 
 // leaderIdentity returns the Pod name (from POD_NAME, downward-API wired by
-// the recommended manifest) with the hostname as fallback. Mirrors
-// scheduler.podIdentity so the same value appears in the lease and in this
-// payload.
+// the recommended manifest) with the hostname as fallback.
 func leaderIdentity() LeaderInfo {
 	id := os.Getenv("POD_NAME")
 	if id == "" {
