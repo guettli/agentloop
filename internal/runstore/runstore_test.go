@@ -10,19 +10,21 @@ import (
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
+// TestFSConformance drives the leader-side on-disk store (the one the gRPC
+// Server delegates to) through the shared RunStore assertions.
 func TestFSConformance(t *testing.T) {
 	runConformance(t, func(t *testing.T) (runstore.RunStore, string) {
 		return runstore.FS{}, t.TempDir()
 	})
 }
 
-// runConformance exercises the behaviour every runstore.RunStore backend must
-// share. The factory returns a store together with the run directory (or its
-// logical equivalent) that store operates on, so both the filesystem backend
-// and a future gRPC backend can be driven through the same assertions. It lives
-// in a _test.go file (not a shipped helper package): agentloop is a binary, so
-// the deadcode gate treats anything main() cannot reach as dead even when a
-// test calls it.
+// runConformance exercises the behaviour every runstore.RunStore
+// implementation must share. The factory returns a store together with the run
+// directory (or its logical equivalent) that store operates on, so both the
+// leader's on-disk FS store and the gRPC client are driven through the same
+// assertions. It lives in a _test.go file (not a shipped helper package):
+// agentloop is a binary, so the deadcode gate treats anything main() cannot
+// reach as dead even when a test calls it.
 func runConformance(t *testing.T, factory func(t *testing.T) (runstore.RunStore, string)) {
 	t.Helper()
 

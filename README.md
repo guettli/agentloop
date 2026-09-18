@@ -11,7 +11,7 @@ author allowlist: only issues filed by a configured user are picked up.
 ```mermaid
 flowchart TD
     Forge["Forge<br/>(issues)"]
-    Daemon["daemon / scheduler<br/>(leader)"]
+    Daemon["daemon<br/>(leader)"]
     Worker["worker Pod<br/>acpx + agent CLI"]
 
     Daemon -->|"labels, comments, PRs"| Forge
@@ -50,7 +50,7 @@ add` / `POST /api/v1/repos` (see [API](docs/api.md)); the built-in
 issue and AgentLoop takes it from there. See [Running](docs/running.md)
 for the rest.
 
-AgentLoop is Kubernetes-only: `daemon` and `scheduler` refuse to start
+AgentLoop is Kubernetes-only: `agentloop daemon` refuses to start
 outside a Pod. See [Deployment](KUBERNETES.md) for the deployment model.
 
 ## Contributing

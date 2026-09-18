@@ -19,9 +19,10 @@ import (
 // set. Matches the namespace used in contrib/k8s/agentloop.yaml.
 const defaultClusterStatusNamespace = "agentloop"
 
-// defaultClusterStatusLeaseName mirrors scheduler.go's defaultLeaseName: the
-// coordination Lease the scheduler campaigns on (and which the cluster-status
-// command reads to resolve the leader Pod).
+// defaultClusterStatusLeaseName is the coordination Lease the cluster-status
+// command reads to resolve the leader Pod. The daemon no longer campaigns for a
+// lease (leader election was removed), so it is usually absent and lookups fall
+// back to the app=agentloop selector.
 const defaultClusterStatusLeaseName = "agentloop"
 
 // defaultClusterStatusSelector is the label selector used as a fallback when

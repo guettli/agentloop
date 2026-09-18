@@ -10,8 +10,8 @@
 #     (batch/v1.Job). A worker carries no PersistentVolume: it clones the repo
 #     itself and exchanges every run file (prompt, acpx-config, output.json,
 #     stderr, the session snapshot) and the fleet-global Claude credential with
-#     the leader over the RunStore gRPC service (`--storage-backend=grpc`,
-#     issue #1089). The agent's process tree is decoupled from the leader Pod.
+#     the leader over the RunStore gRPC service (issue #1089). The agent's
+#     process tree is decoupled from the leader Pod.
 #   * Reads the repo set from a SQLite config DB on the leader's PVC (issue
 #     #687). Populate it once with `agentloop config import <dir>`; subsequent
 #     edits go through the Web UI. There is no git-sync sidecar and no
@@ -50,10 +50,12 @@ metadata:
   name: agentloop
   namespace: agentloop
 rules:
-  # Leader election uses Leases.
+  # The leader reads the coordination Lease to resolve the leader Pod (a
+  # single-replica daemon writes none, so this is a best-effort get that falls
+  # back to the app=agentloop selector). No leader election — get is enough.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "watch", "list"]
+    verbs: ["get"]
   # The leader creates Jobs for per-issue workers and watches their status.
   - apiGroups: ["batch"]
     resources: ["jobs"]
@@ -194,10 +196,10 @@ spec:
 ---
 # Operator-supplied PodSpec for the per-issue worker. The leader overlays
 # container[0].command and args (agentloop run-issue …), injects the
-# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the
-# --storage-backend=grpc flags; the rest (image, securityContext, volumes,
-# envFrom, resources) is passed through verbatim. Auth is handed to the worker
-# by referencing the same Secret you give the leader.
+# AGENTLOOP_ISSUE_* and RUNSTORE_ENDPOINT/RUNSTORE_TOKEN env vars and the clone
+# flags; the rest (image, securityContext, volumes, envFrom, resources) is
+# passed through verbatim. Auth is handed to the worker by referencing the same
+# Secret you give the leader.
 #
 # The worker is PV-free: /data is a pod-private emptyDir cache, $HOME is an
 # emptyDir the worker seeds from the leader's fleet-global Claude credential
@@ -361,14 +363,13 @@ spec:
           # `agentloop config import <dir>` once, then subsequent edits go
           # through the Web UI (which shares the same DB).
           #
-          # --storage-backend=grpc makes the leader host the RunStore server on
-          # --runstore-addr; PV-free workers dial it via RUNSTORE_ENDPOINT below.
+          # The leader hosts the RunStore gRPC server on --runstore-addr; PV-free
+          # workers dial it via RUNSTORE_ENDPOINT below.
           args:
             - --config-db=/data/config.db
             - --repo-data=/data/agentloop
             - --interval=5m
             - --job-template=agentloop-job-template
-            - --storage-backend=grpc
             - --runstore-addr=0.0.0.0:8090
             # --addr defaults to 0.0.0.0:8080 (daemon is in-cluster only).
             # Set --origins/--rp-id to the public Web UI origin so passkey

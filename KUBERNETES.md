@@ -1,7 +1,7 @@
 # Running agentloop in Kubernetes
 
-agentloop is a Kubernetes-only Go binary: the long-running entrypoints
-(`agentloop daemon` and `agentloop scheduler`) refuse to start outside a Pod.
+agentloop is a Kubernetes-only Go binary: the long-running entrypoint
+(`agentloop daemon`) refuses to start outside a Pod.
 Any Kubernetes distribution can host it: this guide uses
 [k3s](https://k3s.io/) as the example because it installs with one command on
 a single VM, but the same manifests work on GKE, AKS, EKS, Syself, OpenShift,
@@ -9,19 +9,15 @@ k0s, kind/minikube — anything that speaks the Kubernetes API.
 
 ## The deployment model
 
-agentloop runs as a long-lived `Deployment`, and every per-issue agent run is
-dispatched as its own short-lived `batch/v1.Job` ("worker Pod"). This holds for
-both entrypoints — there is no in-process agent mode:
+agentloop runs as a long-lived `Deployment` — a single `agentloop daemon` Pod —
+and every per-issue agent run is dispatched as its own short-lived
+`batch/v1.Job` ("worker Pod"). There is no in-process agent mode.
 
-- **`agentloop daemon`** — a single active Pod. It dispatches worker Jobs, and
-  it also serves the read-only Web UI and receives forge webhooks (so a labelled
-  issue picks up an agent within seconds). It has no leader election, so **do not
-  scale it beyond one replica**. This is the simplest setup.
-- **`agentloop scheduler`** — a headless, tick-only sibling (no Web UI, no
-  webhooks; see "Webhooks" below). It joins a Lease-based leader election
-  (`coordination.k8s.io/v1`) so only one replica ticks. It does not host the
-  RunStore, so its leader and workers run on one node (there is no cross-node
-  shared volume). Most deployments want `daemon`.
+The `daemon` Pod dispatches worker Jobs, hosts the RunStore gRPC server the
+PV-free workers dial, and serves the read-only Web UI and the forge webhook
+receiver (so a labelled issue picks up an agent within seconds). It owns a
+single `ReadWriteOnce` PVC, so run it at **`replicas: 1`** with
+`strategy: Recreate` — do not scale it beyond one replica.
 
 A `CronJob` is the wrong shape for either: the process needs to stay up between
 ticks (it owns the Lease, serves webhooks, and holds the in-memory tick
@@ -32,7 +28,7 @@ bare process did not:
 
 - **RBAC** — a `ServiceAccount` + `Role` + `RoleBinding` granting
   `create/list/watch/delete` on `batch/jobs`, `get/list/watch` on `pods`,
-  `pods/log` and `configmaps`, plus `leases` for `scheduler`.
+  `pods/log` and `configmaps`.
 - **A worker PodSpec `ConfigMap`** (`agentloop-job-template` by default) — the
   template every worker Job is built from. The dispatcher overlays
   `container[0].command` with `agentloop run-issue …` and a few
@@ -48,7 +44,7 @@ bare process did not:
 | Object | Purpose |
 |---|---|
 | Container image | Holds the `agentloop` binary, `acpx` (from `pnpm-lock.yaml`) and any agent CLI it launches. |
-| `ServiceAccount` + `Role` + `RoleBinding` | Let the process create worker Jobs, read their Pods/logs, read the job-template ConfigMap, and (for `scheduler`) hold the leader Lease. |
+| `ServiceAccount` + `Role` + `RoleBinding` | Let the process create worker Jobs, read their Pods/logs, and read the job-template ConfigMap. |
 | `agentloop-job-template` `ConfigMap` | The worker PodSpec every per-issue Job is built from. |
 | `repo-data` `PersistentVolumeClaim` | The daemon's only durable store (`ReadWriteOnce`, mounted by the leader Pod alone): per-issue meta, locks, rate-limit state, the config DB and the run output workers stream in over the RunStore. |
 | `agentloop-runstore` `Service` | The `:8090` gRPC endpoint PV-free workers dial to reach the leader's RunStore. |
@@ -88,8 +84,8 @@ need": the `Namespace`, `ServiceAccount`, `Role`/`RoleBinding`, `Secret`, the
 leader-only `repo-data` PVC, the `agentloop-runstore` `Service`, the
 `agentloop-job-template` worker PodSpec `ConfigMap` and the `Deployment`.
 
-As shipped it runs `agentloop daemon` as a single Pod (`--storage-backend=grpc`,
-so worker Pods run PV-free) and reads its repo set from
+As shipped it runs `agentloop daemon` as a single Pod (worker Pods run PV-free,
+dialing the leader's RunStore) and reads its repo set from
 `--config-db=/data/config.db` (the SQLite file on the `repo-data` PVC). To use
 it, adjust:
 
@@ -105,7 +101,7 @@ Then `kubectl apply -f contrib/k8s/agentloop.yaml`.
 
 ### Observability
 
-Both the scheduler Pod and every worker Job Pod push traces, metrics **and**
+Both the daemon Pod and every worker Job Pod push traces, metrics **and**
 logs over OTLP straight to the multi-tenant otelhouse gateway
 (`otelhouse-gateway.otelhouse.svc:4318`). There is no collector in the agentloop
 namespace and nothing scrapes the Pods; the manifest sets
@@ -152,11 +148,6 @@ pinged ClickHouse or the config DB, someone else's outage would restart the
 daemon and destroy the in-flight tick plus the adopted worker Jobs. `/readyz`
 checks the config DB and the passkey store — but not ClickHouse, whose loss
 degrades only the trace viewer.
-
-There is also a headless `agentloop scheduler` sub-command (ticks only — no Web
-UI, webhooks, or RunStore). It predates the PV-free worker model and needs an
-fs-backend, single-node setup this manifest does not provide, so it is not a
-drop-in swap here — use `daemon`.
 
 ### Delivering the repo config
 
@@ -249,10 +240,9 @@ inputs (prompt, acpx-config) from the leader's RunStore and writes
 `run-XXXX/output.json` back over it, and the leader's next tick reads the
 result. The Job is built from the `agentloop-job-template` ConfigMap: the
 dispatcher overlays `container[0].command` with `agentloop run-issue …` and
-injects the `AGENTLOOP_ISSUE_*` and `RUNSTORE_*` env vars plus
-`--storage-backend=grpc`, while everything else (image, securityContext,
-envFrom, volumes, imagePullSecrets, resource requests) is passed through
-verbatim.
+injects the `AGENTLOOP_ISSUE_*` and `RUNSTORE_*` env vars plus the clone
+flags, while everything else (image, securityContext, envFrom, volumes,
+imagePullSecrets, resource requests) is passed through verbatim.
 
 ### Repo-triggered jobs
 
@@ -313,10 +303,10 @@ those CLIs inside the worker Pod, so they need to be on its `PATH`.
 
 The `agentloop` binary itself does **not** need to be baked into the worker
 image. The PodSpec template ships an `inject-agentloop` init-container that
-copies `agentloop` out of the scheduler image into a shared `emptyDir` mounted
+copies `agentloop` out of the leader image into a shared `emptyDir` mounted
 in the worker container at `/agentloop-bin`. To make the worker actually run
 that **injected** binary (rather than one baked into its own image), point the
-scheduler at it with `--worker-binary /agentloop-bin/agentloop`; the dispatcher
+daemon at it with `--worker-binary /agentloop-bin/agentloop`; the dispatcher
 then sets the worker's `command[0]` to that path. With the flag set, a custom
 `workerImage` — to pin a specific `acpx` version, add tooling or shrink the
 image — only needs to provide the CLIs.
@@ -498,7 +488,7 @@ Then attach it at one of two scopes:
 
 * **Worker PodSpec only** (recommended). Add `imagePullSecrets` inside the
   PodSpec JSON in the `agentloop-job-template` ConfigMap so it covers only the
-  worker Pods — the scheduler image stays unaffected:
+  worker Pods — the leader image stays unaffected:
 
   ```jsonc
   "serviceAccountName": "agentloop",
@@ -512,7 +502,7 @@ Then attach it at one of two scopes:
 
 * **ServiceAccount** (cluster-wide). Add `imagePullSecrets` to the `agentloop`
   ServiceAccount instead. Kubernetes then propagates the field onto every Pod
-  the SA backs, which covers both the scheduler Deployment and the worker
+  the SA backs, which covers both the daemon Deployment and the worker
   Jobs:
 
   ```yaml
@@ -525,7 +515,7 @@ Then attach it at one of two scopes:
     - name: ghcr-pull
   ```
 
-  Pick this scope when the scheduler image is also private — otherwise the
+  Pick this scope when the leader image is also private — otherwise the
   PodSpec scope keeps the credential surface smaller.
 
 The ready-to-apply manifest at
@@ -534,11 +524,9 @@ attach points as commented-out fields; uncomment the one you want.
 
 ### Worker operations
 
-* **Replicas.** `daemon` runs a single Pod (no leader election — do not scale
-  it past one). The headless `scheduler` sibling takes a Lease so only one
-  replica ticks, but it does not host the RunStore, so its leader and workers
-  must share one node. Tune the Lease via `--lease-name` if you run multiple
-  agentloop instances in one namespace.
+* **Replicas.** `daemon` runs a single Pod and owns a `ReadWriteOnce` PVC plus
+  the RunStore server, so keep it at one replica with `strategy: Recreate` — do
+  not scale it past one.
 * **Worker concurrency.** The leader still enforces every prompt's
   `concurrency:` ceiling, just by counting Jobs labelled
   `agentloop.io/loop=<name>` rather than by counting processes on a host.
@@ -582,7 +570,7 @@ reuse layers and differing ones never collide across source repos.
 
 ### Wind-down and environment-snapshot resume
 
-PV-free (grpc-backend) workers carry no shared volume: the clone is created
+PV-free workers carry no shared volume: the clone is created
 fresh each run and `$HOME` is a per-Pod `emptyDir`. So when a worker is cut
 short, the only state that survives is what it pushed to the RunStore. Issue
 \#1200 makes the worker snapshot its **environment** — the acpx session tree
@@ -703,7 +691,7 @@ surface it after the fact.
 
 ### Troubleshooting workers
 
-The worker Pods that the scheduler dispatches are short-lived Jobs, so their
+The worker Pods that the daemon dispatches are short-lived Jobs, so their
 failure modes are easy to miss — the Pod is gone by the time you look. The
 three that bite most often:
 
@@ -770,14 +758,9 @@ and leak nothing beyond `ok` or a store error.
 
 ## Webhooks
 
-Forge webhooks (README "Webhooks") wake the tick loop on the `daemon`
-sub-command, which owns the HTTP server — this is the main reason to prefer
-`daemon` when you do not need multi-replica failover. The `scheduler`
-sub-command does *not* receive webhooks today: only the leader-elected Pod owns
-the on-disk state, so a Service routing webhooks to any replica is not
-currently safe. Until that is wired, drop the default `--interval=1h` back down
-to `--interval=5m` on `scheduler` if you need the historical "tick every 5
-minutes" responsiveness in-cluster.
+Forge webhooks (README "Webhooks") wake the tick loop on the `daemon`, which
+owns the HTTP server — a labelled issue is picked up within seconds rather than
+waiting for the next `--interval` tick.
 
 The `--interval` tick is a **safety net**, not the primary trigger: when
 webhooks are wired, a labelled issue is picked up within seconds and the tick
@@ -803,7 +786,7 @@ backstop rather than the clock everything runs on:
    tick (issue #1287). The watch reconnects with backoff after each stream end
    (the API server closes idle watches after a few minutes) and dedups the
    several `MODIFIED` frames a Job emits so each completion wakes at most once.
-   This is what takes repo-chat latency from ~10 min of scheduler lag down to
+   This is what takes repo-chat latency from ~10 min of tick lag down to
    seconds plus the agent's own runtime.
 
 ### The webhook secret, end to end
@@ -855,7 +838,7 @@ AGENTLOOP_WEBHOOK_SECRET (operator secret store)
 | repoURL, usernames, prompts, per-repo `webhook_secret` | config DB `--config-db` (`/data/config.db`) | `agentloop config import` (from `repo/*/`) or the web UI | `agentloop config show <repo>` |
 | `AGENTLOOP_WEBHOOK_SECRET`, forge tokens | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTLP_JWT` — the per-tenant EdDSA JWT the otelhouse gateway verifies. **Required for any telemetry to leave the Pod**: without it the gateway rejects every export and traces, metrics and logs are silently lost (telemetry never fails the work, so nothing crashes — you just see no data) | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
-| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` scope it), not a private cluster. Mandatory for `daemon`/`serve`, unused by `scheduler` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
+| `CLICKHOUSE_DSN` — read-back for the CI viewer + forge-usage panel. Points at otelhouse's **shared** ClickHouse as the read-only `agentloop_ro` user (row policies on `ResourceAttributes['tenant']` scope it), not a private cluster. Mandatory for `daemon`/`serve` | `agentloop-secrets` Secret (env) | your secret tooling → `kubectl apply` | `kubectl -n <ns> get secret agentloop-secrets` |
 | `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `AGENTLOOP_LOG_FORMAT`, `AGENTLOOP_LOG_LEVEL` | Deployment container `env` | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 | `--interval`, `--config-db`, `--origins`, `--webhook-base-url` | Deployment container args | edit the Deployment manifest | `kubectl get deploy agentloop -o yaml` |
 
@@ -1237,10 +1220,9 @@ agent output by `internal/redact`; the rest are credential-free endpoints.
 
 ## Operational notes
 
-- **Replicas.** `daemon` must stay at one replica (no leader election).
-  `scheduler` replicas each join a Lease-based leader election, so it is safe to
-  scale beyond one; only the leader runs ticks, non-leaders idle waiting for the
-  Lease.
+- **Replicas.** `daemon` must stay at one replica: it owns a `ReadWriteOnce`
+  PVC and hosts the RunStore server, so use `strategy: Recreate` and never scale
+  it beyond one.
 - **Forge token lifecycle.** Rotate the token by updating the `Secret`; the
   next tick picks it up. The per-clone git credential helper resolves the
   token at push time, so no clone needs to be rewritten.

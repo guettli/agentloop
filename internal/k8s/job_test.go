@@ -2391,7 +2391,6 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 	args, _ := c0["args"].([]string)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"--storage-backend grpc",
 		"--repo-url https://forge/acme/repo.git",
 		"--head-branch main",
 		"--git-credential-helper !'/agentloop-bin/agentloop' git-credential",
