@@ -570,7 +570,7 @@ reuse layers and differing ones never collide across source repos.
 
 ### Wind-down and environment-snapshot resume
 
-PV-free (grpc-backend) workers carry no shared volume: the clone is created
+PV-free workers carry no shared volume: the clone is created
 fresh each run and `$HOME` is a per-Pod `emptyDir`. So when a worker is cut
 short, the only state that survives is what it pushed to the RunStore. Issue
 \#1200 makes the worker snapshot its **environment** — the acpx session tree

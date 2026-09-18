@@ -50,10 +50,12 @@ metadata:
   name: agentloop
   namespace: agentloop
 rules:
-  # Leader election uses Leases.
+  # The leader reads the coordination Lease to resolve the leader Pod (a
+  # single-replica daemon writes none, so this is a best-effort get that falls
+  # back to the app=agentloop selector). No leader election — get is enough.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "watch", "list"]
+    verbs: ["get"]
   # The leader creates Jobs for per-issue workers and watches their status.
   - apiGroups: ["batch"]
     resources: ["jobs"]
