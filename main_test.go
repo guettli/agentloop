@@ -126,3 +126,15 @@ func TestWorkerHelperCmd(t *testing.T) {
 		t.Errorf("workerHelperCmd(bare) = %q, want leader fallback %q", got, leader)
 	}
 }
+
+// TestAddrDefaults locks in the split from issue #1354: `daemon` runs in-cluster
+// only, where a 127.0.0.1 bind is unreachable by any Service, so its --addr must
+// default to 0.0.0.0; `serve` can run locally and keeps the loopback default.
+func TestAddrDefaults(t *testing.T) {
+	if got := newDaemonCmd().Flags().Lookup("addr").DefValue; got != "0.0.0.0:8080" {
+		t.Errorf("daemon --addr default = %q, want 0.0.0.0:8080", got)
+	}
+	if got := newServeCmd().Flags().Lookup("addr").DefValue; got != "127.0.0.1:8080" {
+		t.Errorf("serve --addr default = %q, want 127.0.0.1:8080", got)
+	}
+}
