@@ -523,8 +523,7 @@ func newDaemonCmd() *cobra.Command {
 	// bind is unreachable by any Service, so default to 0.0.0.0. `serve` keeps
 	// 127.0.0.1 for local dev. See issue #1354.
 	cmd.Flags().StringVar(&addr, "addr", "0.0.0.0:8080", "TCP address to listen on")
-	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
-	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
+	registerPasskeyFlags(cmd, &rpID, &rpName)
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")
 	cmd.Flags().DurationVar(&interval, "interval", time.Hour, "safety-net interval between scheduled agent loop ticks (webhooks wake the loop in between)")
 	cmd.Flags().StringVar(&jobTemplate, "job-template", defaultJobTemplateConfigMap, "ConfigMap name holding the worker PodSpec template")
