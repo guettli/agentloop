@@ -533,7 +533,10 @@ func newDaemonCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&dataDir, "repo-data", "", "path to the runtime data directory; default: "+dataDirFlagHelp)
 	cmd.Flags().StringVar(&configDB, "config-db", "", "path to the v2 config SQLite database (source of truth for the repo set); default: "+configDBFlagHelp)
-	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:8080", "TCP address to listen on")
+	// daemon runs in-cluster only (RequireInCluster above), where a loopback
+	// bind is unreachable by any Service, so default to 0.0.0.0. `serve` keeps
+	// 127.0.0.1 for local dev. See issue #1354.
+	cmd.Flags().StringVar(&addr, "addr", "0.0.0.0:8080", "TCP address to listen on")
 	cmd.Flags().StringVar(&rpID, "rp-id", "localhost", "WebAuthn Relying Party ID (effective domain, no scheme/port)")
 	cmd.Flags().StringVar(&rpName, "rp-name", "AgentLoop", "WebAuthn display name shown by the platform passkey UI")
 	cmd.Flags().StringVar(&origins, "origins", "", "comma-separated list of allowed browser origins (e.g. http://localhost:8080)")

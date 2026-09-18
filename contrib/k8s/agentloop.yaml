@@ -366,15 +366,14 @@ spec:
           args:
             - --config-db=/data/config.db
             - --repo-data=/data/agentloop
-            - --addr=0.0.0.0:8080
             - --interval=5m
             - --job-template=agentloop-job-template
             - --storage-backend=grpc
             - --runstore-addr=0.0.0.0:8090
+            # --addr defaults to 0.0.0.0:8080 (daemon is in-cluster only).
             # Set --origins/--rp-id to the public Web UI origin so passkey
             # sign-in works — see KUBERNETES.md "Optional: expose the web UI".
-            # Defaults suit
-            # port-forward-only evaluation.
+            # Defaults suit port-forward-only evaluation.
           ports:
             - name: http
               containerPort: 8080
