@@ -309,7 +309,7 @@ type Server struct {
 // New constructs a Server.
 func New(cfg Config) (*Server, error) {
 	if cfg.RPID == "" {
-		return nil, fmt.Errorf("rp-id is required")
+		return nil, fmt.Errorf("passkey-domain is required")
 	}
 	if len(cfg.Origins) == 0 {
 		return nil, fmt.Errorf("at least one origin is required")

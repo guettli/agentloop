@@ -736,7 +736,7 @@ docs for both.
 The `agentloop daemon` already serves the Web UI, the CI trace viewer and the
 webhook receiver on `:8080`. To reach it from outside the cluster, put a
 `Service` and `Ingress` in front of that port with TLS terminated by your
-ingress controller, and set `--rp-id` and `--origins` to the public hostname —
+ingress controller, and set `--passkey-domain` and `--origins` to the public hostname —
 WebAuthn refuses non-HTTPS origins other than `localhost`.
 
 `serve` needs the same `CLICKHOUSE_DSN` the daemon does (it serves the CI viewer

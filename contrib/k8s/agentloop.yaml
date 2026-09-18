@@ -372,7 +372,7 @@ spec:
             - --job-template=agentloop-job-template
             - --runstore-addr=0.0.0.0:8090
             # --addr defaults to 0.0.0.0:8080 (daemon is in-cluster only).
-            # Set --origins/--rp-id to the public Web UI origin so passkey
+            # Set --origins/--passkey-domain to the public Web UI origin so passkey
             # sign-in works — see KUBERNETES.md "Optional: expose the web UI".
             # Defaults suit port-forward-only evaluation.
           ports:

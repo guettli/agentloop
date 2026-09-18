@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/guettli/agentloop/internal/gitcred"
+	"github.com/spf13/cobra"
 )
 
 func TestDefaultDataDir(t *testing.T) {
@@ -136,5 +137,35 @@ func TestAddrDefaults(t *testing.T) {
 	}
 	if got := newServeCmd().Flags().Lookup("addr").DefValue; got != "127.0.0.1:8080" {
 		t.Errorf("serve --addr default = %q, want 127.0.0.1:8080", got)
+	}
+}
+
+// TestPasskeyFlags verifies the passkey sign-in flags exist with the right
+// defaults on both daemon and serve, and that the deprecated --rp-id/--rp-name
+// aliases still parse into the same values (zero-downtime rename).
+func TestPasskeyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  *cobra.Command
+	}{{"daemon", newDaemonCmd()}, {"serve", newServeCmd()}} {
+		f := tc.cmd.Flags()
+		if got := f.Lookup("passkey-domain").DefValue; got != "localhost" {
+			t.Errorf("%s --passkey-domain default = %q, want localhost", tc.name, got)
+		}
+		if got := f.Lookup("passkey-display-name").DefValue; got != "AgentLoop" {
+			t.Errorf("%s --passkey-display-name default = %q, want AgentLoop", tc.name, got)
+		}
+		if dep := f.Lookup("rp-id"); dep == nil || dep.Deprecated == "" {
+			t.Errorf("%s --rp-id should exist as a deprecated alias", tc.name)
+		}
+		if err := f.Parse([]string{"--rp-id=example.com", "--rp-name=Example"}); err != nil {
+			t.Fatalf("%s parse deprecated aliases: %v", tc.name, err)
+		}
+		if got := f.Lookup("passkey-domain").Value.String(); got != "example.com" {
+			t.Errorf("%s --rp-id did not alias --passkey-domain: got %q", tc.name, got)
+		}
+		if got := f.Lookup("passkey-display-name").Value.String(); got != "Example" {
+			t.Errorf("%s --rp-name did not alias --passkey-display-name: got %q", tc.name, got)
+		}
 	}
 }
