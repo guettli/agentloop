@@ -63,7 +63,7 @@ that just-built image.
 
 To avoid rebuilding the whole image on every run, envbuilder pushes the
 built layers to a shared registry cache (`ENVBUILDER_CACHE_REPO`,
-`ghcr.io/guettli/agentloop-devcontainer-cache` by default) and pulls them
+`ghcr.io/guettlibot/agentloop-devcontainer-cache` by default) and pulls them
 back on the next run. The cache key is content-addressed over the
 `.devcontainer` definition, so a repo whose devcontainer is unchanged
 reuses layers instead of building from scratch, and differing definitions
