@@ -38,7 +38,7 @@ metadata:
 # KUBERNETES.md "Private worker images" for the one-liner.
 # For devcontainer-mode repos the same ghcr-pull token doubles as envbuilder's
 # push/pull credential for the layer cache, so its PAT must carry write:packages
-# on ghcr.io/guettli/agentloop-devcontainer-cache — see KUBERNETES.md
+# on ghcr.io/guettlibot/agentloop-devcontainer-cache — see KUBERNETES.md
 # "Devcontainer layer cache". Clearing/bumping the cache-repo ref forces a fresh
 # build.
 # imagePullSecrets:
@@ -235,7 +235,7 @@ data:
   # see KUBERNETES.md "Private worker images" for the full one-liner. In
   # devcontainer mode the dispatcher reuses that same ghcr-pull Secret as
   # envbuilder's push/pull credential for the layer cache, so its token needs
-  # write:packages on ghcr.io/guettli/agentloop-devcontainer-cache — see
+  # write:packages on ghcr.io/guettlibot/agentloop-devcontainer-cache — see
   # KUBERNETES.md "Devcontainer layer cache".
   #
   # To switch git auth to the SSH deploy-key alternative (issue #603), add

@@ -472,10 +472,14 @@ Create the registry secret once, with a PAT scoped to `read:packages` (ghcr.io)
 or the registry's equivalent read-only role. If any repo runs in devcontainer
 mode (`devcontainer: true`), the same `ghcr-pull` token is reused as
 envbuilder's push/pull credential for the devcontainer layer cache
-(`ghcr.io/guettli/agentloop-devcontainer-cache`), so extend the PAT with
-`write:packages` on that cache repo — a fresh, pull-only token would let the
-build read the cache but fail to push new layers. See **Devcontainer layer
-cache** below.
+(`ghcr.io/guettlibot/agentloop-devcontainer-cache`), so extend the PAT with
+`write:packages` — a fresh, pull-only token would let the build read the cache
+but fail to push new layers. The cache repo's **namespace must belong to the
+token's own account**: GHCR only lets an account create packages under its own
+namespace, so a `guettlibot` token cannot push to `ghcr.io/guettli/…` (it fails
+`DENIED: create_package`, even with `write:packages`). Keep the cache repo under
+the same account as the `ghcr-pull` token. See **Devcontainer layer cache**
+below.
 
 ```bash
 kubectl -n agentloop create secret docker-registry ghcr-pull \
@@ -556,7 +560,7 @@ worker with `coder/envbuilder`. Without a cache every run rebuilds from scratch
 (~8 min observed), so the dispatcher points envbuilder at a shared registry
 cache: it pushes the built layers (`ENVBUILDER_CACHE_REPO` +
 `ENVBUILDER_PUSH_IMAGE`) and pulls them back next run. The default cache repo is
-`ghcr.io/guettli/agentloop-devcontainer-cache`; the cache key is
+`ghcr.io/guettlibot/agentloop-devcontainer-cache`; the cache key is
 content-addressed over the `.devcontainer` definition, so unchanged devcontainers
 reuse layers and differing ones never collide across source repos.
 
