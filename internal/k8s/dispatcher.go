@@ -29,13 +29,21 @@ const DefaultEnvbuilderImage = "ghcr.io/coder/envbuilder:1.3.0"
 // layers dedupe and differing definitions never collide. Caching is on
 // cluster-wide out of the box; bump the ref to force a fresh build. See issue
 // #1189.
-const DefaultEnvbuilderCacheRepo = "ghcr.io/guettli/agentloop-devcontainer-cache"
+//
+// The namespace MUST be the one the ghcr-pull push credential owns. The token
+// is guettlibot's, and GHCR only lets an account create packages under its own
+// namespace: pushing to ghcr.io/guettli/… returned "DENIED: create_package" on
+// every build for weeks (the push is best-effort in envbuilder, so it was
+// swallowed as a warning — issue #1360), silently disabling the cache and
+// forcing a full ~2min rebuild per run. Keep this under guettlibot/.
+const DefaultEnvbuilderCacheRepo = "ghcr.io/guettlibot/agentloop-devcontainer-cache"
 
 // ghcrPullSecretName is the kubernetes.io/dockerconfigjson Secret the operator
 // creates for private-registry pulls (imagePullSecrets). Its .dockerconfigjson
 // key is reused as envbuilder's push/pull credential for the layer cache, so no
-// second credential exists to rotate — the token must carry write:packages on
-// the cache repo. See issue #1189.
+// second credential exists to rotate — the token must carry write:packages AND
+// own the cache repo's namespace (see DefaultEnvbuilderCacheRepo). See issue
+// #1189.
 const ghcrPullSecretName = "ghcr-pull"
 
 // envbuilderDockerConfigDir is the directory on the writable /data volume where
@@ -1387,6 +1395,15 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		envs = append(envs,
 			envVar("ENVBUILDER_CACHE_REPO", cacheRepo),
 			envVar("ENVBUILDER_PUSH_IMAGE", "true"),
+			// Fail the run if the cache push fails, instead of envbuilder's
+			// default of logging "⚠️ Failed to push image!" and carrying on. A
+			// swallowed push failure disables the layer cache silently and taxes
+			// every later run with a full rebuild — the exact failure mode that
+			// went unnoticed for weeks (DENIED: create_package). A broken cache
+			// credential must surface as a red run, not a warning in a log nobody
+			// reads. envbuilder pushes before it execs the agent, so this aborts
+			// before the agent starts rather than after wasted work.
+			envVar("ENVBUILDER_EXIT_ON_PUSH_FAILURE", "true"),
 			envVar("DOCKER_CONFIG", envbuilderDockerConfigDir),
 		)
 	}

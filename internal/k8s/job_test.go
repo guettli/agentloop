@@ -259,7 +259,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "ghcr.io/guettli/agentloop-devcontainer-cache", "",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
 		agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -272,11 +272,16 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 			env[m["name"].(string)] = v
 		}
 	}
-	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettli/agentloop-devcontainer-cache" {
+	if env["ENVBUILDER_CACHE_REPO"] != "ghcr.io/guettlibot/agentloop-devcontainer-cache" {
 		t.Errorf("ENVBUILDER_CACHE_REPO = %q, want the cache repo", env["ENVBUILDER_CACHE_REPO"])
 	}
 	if env["ENVBUILDER_PUSH_IMAGE"] != "true" {
 		t.Errorf("ENVBUILDER_PUSH_IMAGE = %q, want true", env["ENVBUILDER_PUSH_IMAGE"])
+	}
+	// A cache-push failure must abort the run, not degrade to a warning that
+	// silently disables the cache (issue #1360).
+	if env["ENVBUILDER_EXIT_ON_PUSH_FAILURE"] != "true" {
+		t.Errorf("ENVBUILDER_EXIT_ON_PUSH_FAILURE = %q, want true", env["ENVBUILDER_EXIT_ON_PUSH_FAILURE"])
 	}
 	if env["DOCKER_CONFIG"] != "/data/.docker" {
 		t.Errorf("DOCKER_CONFIG = %q, want /data/.docker", env["DOCKER_CONFIG"])
@@ -320,7 +325,7 @@ func TestOverlayDevcontainerWorkerNoLayerCache(t *testing.T) {
 	c0, _ := containers[0].(map[string]any)
 	for _, e := range c0["env"].([]any) {
 		switch e.(map[string]any)["name"] {
-		case "ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "DOCKER_CONFIG":
+		case "ENVBUILDER_CACHE_REPO", "ENVBUILDER_PUSH_IMAGE", "ENVBUILDER_EXIT_ON_PUSH_FAILURE", "DOCKER_CONFIG":
 			t.Errorf("%v should be absent without a cache repo", e.(map[string]any)["name"])
 		}
 	}
