@@ -93,6 +93,39 @@ func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, 
 	}, nil
 }
 
+// minLevelHandler drops records below min before they reach the wrapped
+// handler, independent of any other sink's level.
+//
+// It exists for the OTLP sink specifically. The stderr level is deliberately
+// operator-tunable (AGENTLOOP_LOG_LEVEL) because `kubectl logs` at debug is how
+// you watch a misbehaving Pod — but debug records are not worth shipping to and
+// storing in ClickHouse: they were ~98% of every log row there, almost all of
+// it dashboard-tick noise (webui: issues() built and friends). Flooring the
+// OTLP sink at info keeps stderr as verbose as the operator wants while the
+// telemetry backend only ever receives info and above.
+type minLevelHandler struct {
+	slog.Handler
+	min slog.Level
+}
+
+func (h minLevelHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	if l < h.min {
+		return false
+	}
+	return h.Handler.Enabled(ctx, l)
+}
+
+// WithAttrs and WithGroup must re-wrap: slog clones a handler via these, and a
+// bare embedded promotion would return the inner handler and silently drop the
+// floor.
+func (h minLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return minLevelHandler{Handler: h.Handler.WithAttrs(attrs), min: h.min}
+}
+
+func (h minLevelHandler) WithGroup(name string) slog.Handler {
+	return minLevelHandler{Handler: h.Handler.WithGroup(name), min: h.min}
+}
+
 // fanout dispatches every record to each handler.
 //
 // stderr stays in the list even when OTLP is on: `kubectl logs` is the first
