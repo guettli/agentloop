@@ -146,3 +146,22 @@ var errBroken = errSink("collector unreachable")
 type errSink string
 
 func (e errSink) Error() string { return string(e) }
+
+// TestSetupOTLPDisabledByLogsExporterNone: with an OTLP endpoint set (traces
+// use it) but OTEL_LOGS_EXPORTER=none, the log exporter is not built — so a
+// node-level collector can own log shipping without agentloop double-sending.
+func TestSetupOTLPDisabledByLogsExporterNone(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example:4318")
+	t.Setenv("OTEL_LOGS_EXPORTER", "none")
+
+	h, shutdown, err := setupOTLP(context.Background())
+	if err != nil {
+		t.Fatalf("setupOTLP returned error: %v", err)
+	}
+	if h != nil {
+		t.Error("OTLP log handler must be nil when OTEL_LOGS_EXPORTER=none")
+	}
+	if err := shutdown(context.Background()); err != nil {
+		t.Errorf("noop shutdown returned error: %v", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
@@ -40,6 +41,15 @@ const serviceName = "agentloop"
 // state for the local subcommands.
 func setupOTLP(ctx context.Context) (slog.Handler, func(context.Context) error, error) {
 	noop := func(context.Context) error { return nil }
+
+	// OTEL_LOGS_EXPORTER=none disables OTLP log export while leaving traces
+	// (their own setup, unaffected) alone. It is set once a node-level
+	// collector scrapes this Pod's stdout: shipping the same lines a second
+	// time over OTLP would double them in ClickHouse. "none" is the standard
+	// OpenTelemetry SDK convention for "export this signal nowhere".
+	if strings.EqualFold(os.Getenv("OTEL_LOGS_EXPORTER"), "none") {
+		return nil, noop, nil
+	}
 
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" && os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") == "" {
 		return nil, noop, nil
