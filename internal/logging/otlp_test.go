@@ -75,6 +75,65 @@ func TestFanoutStderrSurvivesABrokenSink(t *testing.T) {
 	}
 }
 
+// The OTLP sink is floored at info even when stderr is at debug: debug lines
+// stay visible in `kubectl logs` but must never reach ClickHouse. This is the
+// test that would catch someone dropping the floor and re-flooding the backend.
+func TestOTLPSinkFloorsBelowInfo(t *testing.T) {
+	var stderr bytes.Buffer
+	sink := &capture{}
+
+	// Mirror Setup: stderr at debug, OTLP sink wrapped with an info floor.
+	stderrH := slog.NewJSONHandler(&stderr, &slog.HandlerOptions{Level: slog.LevelDebug})
+	l := slog.New(&handler{Handler: &fanout{handlers: []slog.Handler{
+		stderrH,
+		minLevelHandler{Handler: sink, min: slog.LevelInfo},
+	}}})
+
+	l.Debug("webui: issues() built", "count", 42)
+	l.Info("tick finished", "loop", "gitops")
+
+	// stderr keeps both — the operator asked for debug.
+	if !strings.Contains(stderr.String(), "issues() built") {
+		t.Errorf("debug line missing from stderr: %q", stderr.String())
+	}
+	// The OTLP sink gets only info and above.
+	if len(sink.records) != 1 {
+		t.Fatalf("OTLP sink got %d records, want 1 (info only)", len(sink.records))
+	}
+	if got := sink.records[0].Message; got != "tick finished" {
+		t.Errorf("OTLP sink got %q, want the info record", got)
+	}
+}
+
+// The floor must survive WithAttrs — slog clones a handler through it, and a
+// naive embed would return the inner sink and lose the floor.
+func TestMinLevelHandlerFloorSurvivesWithAttrs(t *testing.T) {
+	sink := &capture{}
+	h := minLevelHandler{Handler: sink, min: slog.LevelInfo}.
+		WithAttrs([]slog.Attr{slog.String("loop", "gitops")})
+
+	if h.Enabled(context.Background(), slog.LevelDebug) {
+		t.Error("floor lost after WithAttrs: debug reported enabled")
+	}
+	if !h.Enabled(context.Background(), slog.LevelInfo) {
+		t.Error("info wrongly disabled after WithAttrs")
+	}
+}
+
+// WithGroup has the identical re-wrap requirement as WithAttrs and the same
+// silent-floor-loss failure mode, so it gets the same guard.
+func TestMinLevelHandlerFloorSurvivesWithGroup(t *testing.T) {
+	sink := &capture{}
+	h := minLevelHandler{Handler: sink, min: slog.LevelInfo}.WithGroup("tick")
+
+	if h.Enabled(context.Background(), slog.LevelDebug) {
+		t.Error("floor lost after WithGroup: debug reported enabled")
+	}
+	if !h.Enabled(context.Background(), slog.LevelInfo) {
+		t.Error("info wrongly disabled after WithGroup")
+	}
+}
+
 type brokenHandler struct{}
 
 func (brokenHandler) Enabled(context.Context, slog.Level) bool  { return true }
