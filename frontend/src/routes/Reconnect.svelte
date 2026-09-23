@@ -12,6 +12,7 @@
     needsReconnect,
   } from "../lib/claudeAuth.svelte";
   import { links, navigate } from "../lib/router";
+  import GeminiReconnect from "../lib/GeminiReconnect.svelte";
 
   type Phase = "idle" | "starting" | "code" | "submitting" | "done";
 
@@ -193,6 +194,8 @@
       {returnTo ? "Go back" : "Go to dashboard"}
     </button>
   {/if}
+
+  <GeminiReconnect />
 </div>
 
 <style>

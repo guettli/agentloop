@@ -97,7 +97,31 @@ tools:
   - name: codex
     label: ai/codex
     agent: codex
+
+  # Google's Gemini CLI (via `gemini --acp`) for issues labelled ai/gemini.
+  # GEMINI_CLI_TRUST_WORKSPACE lets the CLI load the API key the Web UI's
+  # Reconnect Gemini card stores in ~/.gemini/.env.
+  - name: gemini
+    label: ai/gemini
+    agent: gemini
+    env:
+      GEMINI_CLI_TRUST_WORKSPACE: "true"
+    promptArgs:
+      - --model
+      - gemini-3.1-pro-preview
 ```
+
+The model above is the Pro tier (1M-token context, Google's most capable
+agentic-coding model as of this writing) — the Gemini analogue of the
+fleet-default `opus[1m]` pin. `-preview` ids are rotated/retired over time
+(e.g. `gemini-3-pro-preview` was shut down 2026-03-09), so check the
+[current model list](https://ai.google.dev/gemini-api/docs/models) when a run
+starts 404ing on the model; `gemini-3.8-flash` is the cheaper/faster fallback.
+
+Gemini authenticates with a Google AI Studio API key set through the Web
+UI's **Reconnect Gemini** card (see [Web UI](web-ui.md#reconnecting-gemini)),
+not a subscription login — its OAuth flow is interactive-only and does not
+work on a headless worker.
 
 Routing rules:
 

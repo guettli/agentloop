@@ -114,14 +114,18 @@ The repo needs two things:
    for the full Feature reference.
 
 The `agentloop` binary itself is **not** installed by the Feature —
-agentloop injects it into every worker from a shared volume. The same
-devcontainer therefore works unchanged as a local IDE environment.
+an init container injects it into every worker Pod via a per-Pod volume.
+The same devcontainer therefore works unchanged as a local IDE
+environment.
 
 ### Agent credentials
 
-Agent credentials live under `$HOME` on shared storage, mounted onto the
-built devcontainer at runtime. The devcontainer image itself is
-stateless — rebuilding it does not lose the login.
+Worker Pods are PV-free: their `$HOME` is ephemeral. The fleet-global
+agent credential lives under the leader's `$HOME` on its `repo-data`
+PVC, and each worker pulls it from the leader's RunStore at startup
+(pushing any in-run refresh back), so the built devcontainer sees the
+same login as the leader. The devcontainer image itself is stateless —
+rebuilding it does not lose the login.
 
 ### Failure modes
 

@@ -99,6 +99,28 @@ Two banner states surface at the top of the SPA:
   its stored expiry. Reconnect at a convenient time to avoid a stalled
   queue (issue #966). No runs are failing yet.
 
+## Reconnecting Gemini
+
+The `gemini` agent (`gemini --acp`) cannot use the Claude-style browser
+reconnect: Gemini CLI has no scriptable login and its "Sign in with
+Google" flow only completes over a loopback redirect an interactive
+terminal owns — unreachable on a headless daemon. So Gemini
+authenticates with a **Google AI Studio API key** instead.
+
+The **Reconnect Gemini** card (bottom of the same Reconnect page) takes
+a pasted key, validates it live against the Generative Language API, and
+stores it as `GEMINI_API_KEY` in the daemon's `$HOME/.gemini/.env`. That
+directory is part of the fleet-global credential blob, so each PV-free
+worker pulls the key with the same mechanism as the Claude token — no
+Kubernetes Secret. Workers must run gemini with
+`GEMINI_CLI_TRUST_WORKSPACE=true` (set in the gemini tool's acpx-config
+`env:`) so the CLI trusts the clone and loads `~/.gemini/.env`. See
+[AI tools](features.md#ai-tools).
+
+An API key bills against its own quota, **not** a Gemini subscription:
+subscription ("Login with Google") auth is interactive-only and not
+supported for the headless worker.
+
 ## Repo chats
 
 Every repo detail page (`/repos/<loop>`) carries a **Chat →** link that
