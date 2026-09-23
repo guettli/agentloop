@@ -2269,6 +2269,45 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		}
 		runErrorKind = computeErrorKind(res, false)
 		writeRunStats(runDir, res, res.Success, false, false, r.now())
+		// A preflight failure (worker_preflight_failed) means the worker
+		// exited before the agent started (e.g. restoreCredential/restoreEnv
+		// failed with a transient gRPC error). This is an infrastructure
+		// failure, not an agent crash, so route it to the infra handler
+		// instead of the restart budget (issue #1366).
+		if res.ErrorKind == "worker_preflight_failed" {
+			if sf, kind, info, classifyErr := r.classifyRunFailure(ctx, issue); classifyErr != nil {
+				slog.ErrorContext(ctx, "classify preflight failure failed",
+					"component", "loop", "issue", issue.Number, "err", classifyErr)
+				writeStartFailure(runDir, agent.StartFailure{
+					Reason:  "preflight-classifier-error",
+					Message: fmt.Sprintf("preflight failure could not be classified: %v", classifyErr),
+				}, "unknown", r.now())
+			} else {
+				switch kind {
+				case "infra":
+					runBranch, runErrorKind = "infra", "infra"
+					return r.handleInfraFailure(ctx, p, issue, sf, info, runDir)
+				case "timeout":
+					runBranch, runErrorKind = "timeout", "timeout"
+					return r.handleTimeout(ctx, p, issue, sf, info, runDir, res)
+				case "oom":
+					runBranch, runErrorKind = "oom", "oom"
+					return r.handleOOM(ctx, p, issue, sf, info, runDir)
+				default:
+					// The dispatcher has no signal for a preflight failure
+					// (the worker Pod did run, just failed before the agent started).
+					// Treat it as an infra failure to use the MaxInfraRetries budget.
+					writeStartFailure(runDir, agent.StartFailure{
+						Reason:  "preflight",
+						Message: failNote(res) + stderrTail(runDir),
+					}, "infra", r.now())
+					return r.handleInfraFailure(ctx, p, issue, agent.StartFailure{
+						Reason:  "preflight",
+						Message: failNote(res) + stderrTail(runDir),
+					}, info, runDir)
+				}
+			}
+		}
 		// Retry transient failures against the same acpx session before
 		// escalating: a crashed/truncated stream, a result-less stream (no
 		// output produced — ErrorMessage is empty), a transient API error
