@@ -1973,6 +1973,56 @@ paths:
         "503":
           $ref: "#/components/responses/RepoStoreUnavailable"
 
+  /api/v1/repos/{name}/acpx-config:
+    patch:
+      operationId: updateRepoAcpxConfig
+      tags: [repos]
+      summary: Replace a repo's acpx-config YAML.
+      description: |
+        Replaces the whole acpx-config the daemon parses before dispatching
+        each run (`internal/agent.ParseConfig`): the agent, its flags, and the
+        `tools:` list a prompt's `tool:` selects from.
+
+        Until this existed the acpx-config could only be set when the repo was
+        created, so a per-prompt `tool:` could not be configured on any
+        existing loop (issue #1373).
+
+        The body is parsed and the whole repo re-validated before it is
+        written, so an unparseable config — or one that drops a `tools:` entry
+        some prompt still names — is rejected with 400 and nothing changes.
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoAcpxConfigUpdate"
+      responses:
+        "200":
+          description: Updated repo config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoConfigView"
+        "400":
+          description: The update failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
   /api/v1/repos/{name}/webhook:
     patch:
       operationId: updateRepoWebhook
@@ -2633,6 +2683,21 @@ components:
       allOf:
         - $ref: "#/components/schemas/RepoInfra"
 
+    RepoAcpxConfigUpdate:
+      type: object
+      description: |
+        Body of `PATCH /api/v1/repos/{name}/acpx-config`. Carries the whole
+        acpx-config YAML; it replaces the stored one wholesale.
+      additionalProperties: false
+      required: [acpxConfig]
+      properties:
+        acpxConfig:
+          type: string
+          description: |
+            The acpx-config YAML (`agent:`, `globalArgs:`, `tools:`, ...).
+            Must be non-empty and parseable, and must still declare every
+            tool a prompt's `tool:` names.
+
     RepoWebhookUpdate:
       type: object
       description: |
@@ -2682,6 +2747,12 @@ components:
         - mergeFixConcurrency
         - maxUnknownMergeabilityPolls
         - updateIssueBody
+        - pendingInfraTimeoutSeconds
+        - maxOOMRetries
+        - parkingLabels
+        - reportIssue
+        - reviewsPR
+        - tool
         - routes
         - body
         - builtin
@@ -2774,6 +2845,55 @@ components:
           type: integer
           format: int32
           minimum: 0
+        pendingInfraTimeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            How long a worker Pod wedged before the agent ever started
+            (missing pull secret, bad image, failed init container) is
+            tolerated before the watchdog fails it fast. 0 disables the fast
+            path and waits out the full runtime budget.
+        maxOOMRetries:
+          type: integer
+          format: int32
+          minimum: 0
+          description: |
+            How many times an out-of-memory-killed worker may be
+            re-dispatched before the issue escalates.
+        parkingLabels:
+          type: array
+          items:
+            type: string
+          description: |
+            Plain (non-`loop/`) labels this prompt may route an issue to as a
+            parking target. A route to a plain label not listed here is
+            rejected, so a typo in a destructive route cannot silently create
+            a junk label.
+        reportIssue:
+          type: boolean
+          description: |
+            When true a successful run files its final message as a NEW
+            issue rather than commenting on the triggering issue.
+        reviewsPR:
+          type: boolean
+          description: |
+            When true the prompt's subject is the issue's code PR rather than
+            the issue: the run's prompt gets the PR and its branch injected
+            (the per-issue clone is reset to the base branch on every start,
+            so the agent would otherwise review the wrong tree) and its final
+            message is posted as a comment on that PR.
+        tool:
+          type: string
+          description: |
+            Name of an entry in the repo's acpx-config `tools:` list whose
+            overrides apply to every run of this prompt, regardless of the
+            labels on the issue. This is how one repo runs one phase on one
+            agent and another phase on a different one ("code on Claude,
+            review on Gemini") — a tool label routes the whole issue, so it
+            cannot express a per-phase choice. Empty means the base config,
+            or whatever tool the issue's own label selects. Must name a tool
+            the repo's acpx-config declares.
         updateIssueBody:
           type: boolean
         routes:
@@ -2827,6 +2947,12 @@ components:
         - mergeFixConcurrency
         - maxUnknownMergeabilityPolls
         - updateIssueBody
+        - pendingInfraTimeoutSeconds
+        - maxOOMRetries
+        - parkingLabels
+        - reportIssue
+        - reviewsPR
+        - tool
         - routes
         - body
       properties:
@@ -2899,6 +3025,55 @@ components:
           type: integer
           format: int32
           minimum: 0
+        pendingInfraTimeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            How long a worker Pod wedged before the agent ever started
+            (missing pull secret, bad image, failed init container) is
+            tolerated before the watchdog fails it fast. 0 disables the fast
+            path and waits out the full runtime budget.
+        maxOOMRetries:
+          type: integer
+          format: int32
+          minimum: 0
+          description: |
+            How many times an out-of-memory-killed worker may be
+            re-dispatched before the issue escalates.
+        parkingLabels:
+          type: array
+          items:
+            type: string
+          description: |
+            Plain (non-`loop/`) labels this prompt may route an issue to as a
+            parking target. A route to a plain label not listed here is
+            rejected, so a typo in a destructive route cannot silently create
+            a junk label.
+        reportIssue:
+          type: boolean
+          description: |
+            When true a successful run files its final message as a NEW
+            issue rather than commenting on the triggering issue.
+        reviewsPR:
+          type: boolean
+          description: |
+            When true the prompt's subject is the issue's code PR rather than
+            the issue: the run's prompt gets the PR and its branch injected
+            (the per-issue clone is reset to the base branch on every start,
+            so the agent would otherwise review the wrong tree) and its final
+            message is posted as a comment on that PR.
+        tool:
+          type: string
+          description: |
+            Name of an entry in the repo's acpx-config `tools:` list whose
+            overrides apply to every run of this prompt, regardless of the
+            labels on the issue. This is how one repo runs one phase on one
+            agent and another phase on a different one ("code on Claude,
+            review on Gemini") — a tool label routes the whole issue, so it
+            cannot express a per-phase choice. Empty means the base config,
+            or whatever tool the issue's own label selects. Must name a tool
+            the repo's acpx-config declares.
         updateIssueBody:
           type: boolean
         routes:

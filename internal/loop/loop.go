@@ -2462,7 +2462,7 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// rounds), an approval clears the round. Runs after postResult so the
 	// review is on the PR either way.
 	if p.ReviewsPR {
-		escalated, err := r.applyReviewRoute(ctx, p, issue, target, res.Text)
+		escalated, err := r.applyReviewRoute(ctx, p, issue, res.Route, target, res.Text)
 		if err != nil {
 			return err
 		}

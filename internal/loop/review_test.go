@@ -336,3 +336,29 @@ func TestReviewPromptCarriesThePR(t *testing.T) {
 		}
 	}
 }
+
+// A review that ends without one of the three verdict markers has not decided
+// anything. Parking it on the review prompt's own output label would strand
+// the issue in a state no poll acts on, so it goes to a human instead.
+func TestReviewWithoutVerdictEscalates(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	finishReviewWith(t, f, r, "I looked at it and I am not sure.")
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("a review with no verdict must escalate: %v", got)
+	}
+	if contains(got, "loop/review-done") {
+		t.Fatalf("a review with no verdict must not park on the review terminus: %v", got)
+	}
+	// The reviewer's notes still reach the PR, so the human has them.
+	if len(f.comments[7]) == 0 || !strings.Contains(f.comments[7][0], "I am not sure") {
+		t.Fatalf("the review notes must still be posted on the PR: %v", f.comments[7])
+	}
+}

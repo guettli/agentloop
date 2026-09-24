@@ -181,8 +181,20 @@ func (r *Runner) recordReviewChangesRequested(n int, findings string) (exhausted
 //     over, so the review state is cleared;
 //   - an escalation clears it too, so a human clearing NeedSupervisor does not
 //     resume an issue whose budget is already spent.
-func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue forges.Issue, target, findings string) (escalated bool, err error) {
+func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue forges.Issue, route, target, findings string) (escalated bool, err error) {
 	n := issue.Number
+	// No verdict at all. The prompt asks for exactly one of three markers, so
+	// this is an incomplete run — and parking it on the prompt's own output
+	// label would leave the issue in a state no poll acts on and no UI offers
+	// an action for. Hand it to a human with the review text already on the
+	// PR, the same way triage refuses to apply an unexplained decision.
+	if route == "" {
+		clearReviewState(r.store(n))
+		return true, r.fail(ctx, issue, fmt.Sprintf(
+			"agentloop: the %s prompt finished without a verdict (no approve / changes-requested / blocked route). "+
+				"Its notes, if any, are on the pull request. Decide by hand: add the coding prompt's input label to "+
+				"send it back, or move the issue on yourself.", p.Name))
+	}
 	if target == SupervisorLabel {
 		clearReviewState(r.store(n))
 		return false, nil

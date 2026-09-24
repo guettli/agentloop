@@ -50,6 +50,12 @@
   let mergeFixConcurrency = $state(untrack(() => prompt.mergeFixConcurrency));
   let maxUnknownMergeabilityPolls = $state(untrack(() => prompt.maxUnknownMergeabilityPolls));
   let updateIssueBody = $state(untrack(() => prompt.updateIssueBody));
+  let pendingInfraTimeoutSeconds = $state(untrack(() => prompt.pendingInfraTimeoutSeconds));
+  let maxOOMRetries = $state(untrack(() => prompt.maxOOMRetries));
+  let parkingLabels = $state(untrack(() => (prompt.parkingLabels ?? []).join(", ")));
+  let reportIssue = $state(untrack(() => prompt.reportIssue));
+  let reviewsPR = $state(untrack(() => prompt.reviewsPR));
+  let tool = $state(untrack(() => prompt.tool));
   let body = $state(untrack(() => prompt.body));
   // Routes are round-tripped as newline-separated `token = label` lines so the
   // whole map fits in one <textarea>. Splitting on save keeps the API contract
@@ -112,6 +118,15 @@
       mergeFixConcurrency: Number(mergeFixConcurrency) || 0,
       maxUnknownMergeabilityPolls: Number(maxUnknownMergeabilityPolls) || 0,
       updateIssueBody,
+      pendingInfraTimeoutSeconds: Number(pendingInfraTimeoutSeconds) || 0,
+      maxOOMRetries: Number(maxOOMRetries) || 0,
+      parkingLabels: parkingLabels
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+      reportIssue,
+      reviewsPR,
+      tool,
       routes,
       body,
     };
@@ -246,6 +261,33 @@
       <label class="field row" style="align-items:center;gap:0.5rem">
         <input type="checkbox" style="width:auto" bind:checked={updateIssueBody} />
         <span style="display:inline;margin:0">Update issue body <span class="muted">(let the agent rewrite the issue description)</span></span>
+      </label>
+    </div>
+
+    <div class="grid2">
+      <label class="field">
+        <span>Agent tool <span class="muted">(name from this repo's acpx-config <code>tools:</code>; empty = base agent)</span></span>
+        <input bind:value={tool} placeholder="gemini" />
+      </label>
+      <label class="field">
+        <span>Parking labels <span class="muted">(comma separated, non-<code>loop/</code>)</span></span>
+        <input bind:value={parkingLabels} placeholder="later" />
+      </label>
+      <label class="field">
+        <span>Pending-infra timeout (seconds)</span>
+        <input type="number" min="0" bind:value={pendingInfraTimeoutSeconds} />
+      </label>
+      <label class="field">
+        <span>Max OOM retries</span>
+        <input type="number" min="0" bind:value={maxOOMRetries} />
+      </label>
+      <label class="field row" style="align-items:center;gap:0.5rem">
+        <input type="checkbox" style="width:auto" bind:checked={reviewsPR} />
+        <span style="display:inline;margin:0">Reviews the PR <span class="muted">(run against the issue's code PR; the result is posted there)</span></span>
+      </label>
+      <label class="field row" style="align-items:center;gap:0.5rem">
+        <input type="checkbox" style="width:auto" bind:checked={reportIssue} />
+        <span style="display:inline;margin:0">Report issue <span class="muted">(file the result as a new issue)</span></span>
       </label>
     </div>
 

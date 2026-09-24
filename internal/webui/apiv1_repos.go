@@ -379,6 +379,32 @@ func (h *apiHandler) UpdateRepoWebhook(w http.ResponseWriter, r *http.Request, n
 	})
 }
 
+// UpdateRepoAcpxConfig replaces the repo's acpx-config YAML — the agent, its
+// flags and the tools: list a prompt's tool: selects from. It is the only way
+// to change it after the repo was created, which is what a per-prompt tool
+// needs: a reviewer that runs on a different agent than the coder has to be
+// declared in tools: first (issue #1373).
+//
+// The YAML is parsed here so a typo is a 400 with the parse error rather than
+// a repo the tick engine silently refuses later; UpsertRepo then re-validates
+// the whole repo, so dropping a tool a prompt still names is rejected too.
+func (h *apiHandler) UpdateRepoAcpxConfig(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	h.patchRepoFull(w, r, name, func(repo *config.Repo) error {
+		var body apiv1.RepoAcpxConfigUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return fmt.Errorf("invalid JSON body: %w", err)
+		}
+		if strings.TrimSpace(body.AcpxConfig) == "" {
+			return fmt.Errorf("acpxConfig must not be empty: a repo without one is rejected by the tick engine")
+		}
+		if _, err := agent.ParseConfig([]byte(body.AcpxConfig)); err != nil {
+			return fmt.Errorf("acpxConfig is not a valid acpx-config: %w", err)
+		}
+		repo.AcpxConfigYAML = body.AcpxConfig
+		return nil
+	})
+}
+
 // patchRepo is the shared plumbing for every UpdateRepo* endpoint: it loads
 // the repo, hands its Config to the section-specific mutator, then persists
 // the whole repo via UpsertRepo so the section rewrite is atomic. LoadOne
@@ -386,6 +412,12 @@ func (h *apiHandler) UpdateRepoWebhook(w http.ResponseWriter, r *http.Request, n
 // writes on a single connection (see internal/configdb.Open) — no
 // interleaving reader can observe a half-migrated repo.
 func (h *apiHandler) patchRepo(w http.ResponseWriter, r *http.Request, name string, mutate func(*config.Config) error) {
+	h.patchRepoFull(w, r, name, func(repo *config.Repo) error { return mutate(repo.Config) })
+}
+
+// patchRepoFull is patchRepo for a section that lives on the Repo rather than
+// on its Config (today: the acpx-config YAML).
+func (h *apiHandler) patchRepoFull(w http.ResponseWriter, r *http.Request, name string, mutate func(*config.Repo) error) {
 	if h.s.cfg.ConfigDB == nil {
 		writeConfigDBUnavailable(w)
 		return
@@ -400,8 +432,8 @@ func (h *apiHandler) patchRepo(w http.ResponseWriter, r *http.Request, name stri
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := mutate(repo.Config); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+	if err := mutate(repo); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := h.s.cfg.ConfigDB.UpsertRepo(ctx, repo); err != nil {

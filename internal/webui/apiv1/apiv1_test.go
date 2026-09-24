@@ -121,6 +121,8 @@ func (stubServer) UpdateRepoIdentity(http.ResponseWriter, *http.Request, string)
 }
 func (stubServer) UpdateRepoAlerts(http.ResponseWriter, *http.Request, string) {
 }
+func (stubServer) UpdateRepoAcpxConfig(http.ResponseWriter, *http.Request, string) {
+}
 func (stubServer) UpdateRepoInfra(http.ResponseWriter, *http.Request, string) {
 }
 func (stubServer) UpdateRepoWebhook(http.ResponseWriter, *http.Request, string) {

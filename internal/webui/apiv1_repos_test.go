@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -1031,5 +1032,57 @@ func TestAPIv1DeleteRepoOffboarderErrorNonFatal(t *testing.T) {
 	}
 	if _, err := store.LoadOne(context.Background(), "demo"); !errors.Is(err, configdb.ErrNotFound) {
 		t.Errorf("row survived DELETE even though offboarder failed: LoadOne err=%v", err)
+	}
+}
+
+// The acpx-config is the only place `tools:` can be declared, and until this
+// endpoint existed it could only be set at repo creation — so a per-prompt
+// tool: could not be configured on any existing loop (issue #1373).
+func TestAPIv1UpdateRepoAcpxConfig(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	yaml := "agent: claude\nglobalArgs: [--approve-all]\n" +
+		"tools:\n  - {name: gemini, label: ai/gemini, agent: gemini}\n"
+	body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: yaml})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	repo, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if repo.AcpxConfigYAML != yaml {
+		t.Errorf("stored acpx-config = %q, want %q", repo.AcpxConfigYAML, yaml)
+	}
+}
+
+// An unparseable config is a 400 with the parse error, and nothing is stored:
+// the tick engine would otherwise refuse the repo on the next tick with no
+// clue where the bad edit came from.
+func TestAPIv1UpdateRepoAcpxConfigRejectsBadYAML(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	before, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "   ", "agent: [unclosed\n", "notAField: x\n"} {
+		body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("acpxConfig %q: status %d, want 400 (body=%s)", bad, w.Code, w.Body.String())
+		}
+	}
+	after, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.AcpxConfigYAML != before.AcpxConfigYAML {
+		t.Errorf("a rejected edit must not be stored: %q", after.AcpxConfigYAML)
 	}
 }
