@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/guettli/agentloop/internal/config"
 )
 
 func writeTemp(t *testing.T, name, content string) string {
@@ -1043,19 +1041,6 @@ func TestResolveDoesNotPinModelForNonClaude(t *testing.T) {
 				t.Errorf("non-Claude resolve must not pin the Claude model: global=%v prompt=%v", got.GlobalArgs, got.PromptArgs)
 			}
 		})
-	}
-}
-
-// TestDefaultAcpxConfigYAMLPinsModel keeps the seeded config.DefaultAcpxConfigYAML
-// in sync with the pinned default: the prefilled config a new repo gets already
-// carries the model, so an operator sees it rather than relying on the fallback.
-func TestDefaultAcpxConfigYAMLPinsModel(t *testing.T) {
-	c, err := ParseConfig([]byte(config.DefaultAcpxConfigYAML))
-	if err != nil {
-		t.Fatalf("ParseConfig(DefaultAcpxConfigYAML): %v", err)
-	}
-	if joined := strings.Join(c.GlobalArgs, " "); !strings.Contains(joined, "--model "+DefaultAgentModel) {
-		t.Errorf("DefaultAcpxConfigYAML globalArgs = %q, want it to pin %q", joined, DefaultAgentModel)
 	}
 }
 

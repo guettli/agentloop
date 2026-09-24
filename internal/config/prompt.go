@@ -417,6 +417,25 @@ type Prompt struct {
 	// internal/loop/repocheck.go.
 	ReportIssue bool
 
+	// Tool names an entry in the loop's acpx-config `tools:` list (see
+	// agent.ToolConfig) whose overrides are applied to every run of THIS
+	// prompt, regardless of the labels on the issue. Empty (the default)
+	// keeps today's behaviour: the run uses the base acpx-config, or the
+	// tool the issue's own label selects.
+	//
+	// It is the per-phase counterpart of the per-issue tool label: a tool
+	// label routes a whole issue to another agent, which cannot express
+	// "code on Claude, review on Gemini" because one issue carries the same
+	// labels through every phase. When both apply, Tool wins for this
+	// prompt's runs — the phase-level choice is the more specific one, and
+	// a review that silently ran on the writer's own model would defeat the
+	// point of having it (issue #1373).
+	//
+	// Validated at config-load time against the repo's acpx-config
+	// (see Repo.validate): naming a tool that does not exist is an error,
+	// not a silent fallback to the base agent.
+	Tool string
+
 	// Body is the markdown prompt text (front-matter stripped).
 	Body string
 }
@@ -451,6 +470,7 @@ type frontMatter struct {
 	ParkingLabels               []string          `yaml:"parkingLabels"`
 	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
 	ReportIssue                 *bool             `yaml:"reportIssue"`
+	Tool                        string            `yaml:"tool"`
 	Default                     string            `yaml:"default"`
 }
 
@@ -500,6 +520,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		MaxUnknownMergeabilityPolls: DefaultMaxUnknownMergeabilityPolls,
 		Routes:                      fm.Routes,
 		ParkingLabels:               fm.ParkingLabels,
+		Tool:                        fm.Tool,
 		Body:                        strings.TrimSpace(string(body)),
 	}
 	if fm.MergeMethod != "" {

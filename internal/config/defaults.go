@@ -112,5 +112,8 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.ReportIssue == nil {
 		p.ReportIssue = base.ReportIssue
 	}
+	if fm.Tool == "" {
+		p.Tool = base.Tool
+	}
 	return nil
 }

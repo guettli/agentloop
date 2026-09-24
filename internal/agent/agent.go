@@ -448,6 +448,38 @@ func (c *Config) normalizeOpenRouter() {
 	}
 }
 
+// ResolveTool is Resolve's per-phase counterpart: it returns the base config
+// with the named tool's overrides applied, ignoring the issue's labels
+// entirely. The loop calls it for a prompt that declares `tool:` so a single
+// repo can run one phase on one agent and another phase on a different one
+// ("code on Claude, review on Gemini") — a label-selected tool cannot express
+// that, because one issue carries the same labels through every phase
+// (issue #1373).
+//
+// An unknown name is an error rather than a silent fallback to the base
+// agent: a review that quietly ran on the model that wrote the code is worth
+// less than no review. Config.Repo validation rejects the same case at
+// config-load time, so this is the runtime backstop for a config that changed
+// underneath a running loop.
+//
+// Like Resolve, the returned config never carries Tools and the receiver is
+// left unmodified.
+func (c *Config) ResolveTool(name string) (*Config, error) {
+	if c == nil {
+		return nil, fmt.Errorf("no acpx-config to resolve tool %q against", name)
+	}
+	for i := range c.Tools {
+		if c.Tools[i].Name != name {
+			continue
+		}
+		out := c.applyTool(&c.Tools[i])
+		out.pinDefaultModel()
+		out.normalizeOpenRouter()
+		return out, nil
+	}
+	return nil, fmt.Errorf("acpx-config declares no tool named %q", name)
+}
+
 // ResolvedTool returns the name of the tool Resolve would select for the given
 // labels, or "" when none matches. Used for logging and issue-note attribution
 // so a reader can tell which AI tool produced a run.
