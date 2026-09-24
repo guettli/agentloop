@@ -70,8 +70,13 @@ what flags — the `agent` / `agents` / `globalArgs` / `promptArgs` /
 example a Claude subscription for most work and an OpenRouter-backed
 agent for the rest — without a second repo.
 
-Declare them under `tools:` in the same acpx-config (edit it in the Web
-UI, or via the repo's `acpxConfig` field). Each tool has an
+A tool can also be bound to a **prompt** instead of an issue, which is how
+one repo runs one phase on one agent and another phase on a different one —
+see "Per-prompt tools" below.
+
+Declare them under `tools:` in the same acpx-config (set on repo create via
+the `acpxConfig` field, and changed afterwards with
+`PATCH /api/v1/repos/{name}/acpx-config`). Each tool has an
 operator-chosen `name` and `label`, both required and unique, plus any
 of the base fields to override:
 
@@ -142,10 +147,41 @@ Routing rules:
 - Tool selection is orthogonal to the `loop/*` state machine: add the
   tool label alongside `loop/plan` / `loop/code`. The resolved config is
   what the worker Pod runs; the worker never sees the tool list.
+- A prompt's `tool:` **wins over the issue's tool label** for that prompt's
+  runs (see below).
 - **Validation via doctor**: Passing `--acpx-config <file>` to `agentloop doctor`
   extracts and validates all agent binaries declared across both the base configuration
   and every `tools:` override, catching missing executables before an issue with that
   label is dispatched.
+
+### Per-prompt tools
+
+A tool label routes a *whole issue* to one agent. That cannot express "code on
+Claude, review on Gemini": one issue carries the same labels through plan,
+code and review, so every phase would go to the same agent.
+
+A prompt's `tool:` field names a tool by `name` and applies to every run of
+that prompt, whatever the issue is labelled:
+
+```yaml
+# the review prompt's front-matter
+tool: gemini
+```
+
+This is what the built-in [review step](label-state-machine.md#built-in-review-prompt)
+uses to have a *different* model check the code before it merges. A second,
+independent model catching bugs before merge is exactly where a different
+provider earns its keep.
+
+Naming a tool the acpx-config does not declare is rejected at config load —
+never a silent fallback to the base agent, because a review that quietly ran
+on the model that wrote the code is worth less than no review. Remember that
+a tool override replaces `globalArgs` wholesale: a base config pinning
+`--model opus[1m]` must not leak that flag into a Gemini run.
+
+The run footer agentloop appends to every posted result names the agent and
+account that produced it, so which model wrote a given review is visible on
+the PR.
 
 ### OpenRouter
 
