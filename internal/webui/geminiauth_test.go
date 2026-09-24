@@ -495,3 +495,74 @@ func TestGeminiOAuthHTTPHandlers(t *testing.T) {
 		t.Fatalf("creds not written: %v", err)
 	}
 }
+
+// selectedTypeIn reads security.auth.selectedType from a settings.json path.
+func selectedTypeIn(t *testing.T, path string) string {
+	t.Helper()
+	d, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var s map[string]any
+	if err := json.Unmarshal(d, &s); err != nil {
+		t.Fatalf("settings.json not JSON: %v", err)
+	}
+	sec, _ := s["security"].(map[string]any)
+	auth, _ := sec["auth"].(map[string]any)
+	v, _ := auth["selectedType"].(string)
+	return v
+}
+
+// The key and OAuth paths must not shadow each other: SetKey pins
+// gemini-api-key, an OAuth login pins oauth-personal, and Disconnect clears it.
+func TestGeminiAuthTypeSelection(t *testing.T) {
+	g, home := newTestGeminiAuth(t, "") // no live key validation
+	sp := filepath.Join(home, ".gemini", "settings.json")
+
+	if _, err := g.SetKey(context.Background(), goodKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectedTypeIn(t, sp); got != "gemini-api-key" {
+		t.Fatalf("after SetKey selectedType=%q, want gemini-api-key", got)
+	}
+	// Simulate a subsequent Google sign-in.
+	if err := g.writeSelectedAuthType("oauth-personal"); err != nil {
+		t.Fatal(err)
+	}
+	// Saving a key again must re-pin the key path (the HIGH regression).
+	if _, err := g.SetKey(context.Background(), goodKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectedTypeIn(t, sp); got != "gemini-api-key" {
+		t.Fatalf("SetKey did not re-pin after oauth-personal: %q", got)
+	}
+	// Disconnect reverts to the default (no selectedType).
+	if _, err := g.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectedTypeIn(t, sp); got != "" {
+		t.Fatalf("Disconnect left selectedType=%q, want cleared", got)
+	}
+}
+
+// A settings.json we cannot round-trip (gemini-cli allows comments) must not be
+// clobbered — writeSelectedAuthType refuses and leaves it untouched.
+func TestGeminiSettingsRefusesNonJSON(t *testing.T) {
+	g, home := newTestGeminiAuth(t, "")
+	sp := filepath.Join(home, ".gemini", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original := "// operator settings\n{\n  \"ui\": {\"theme\": \"dark\"}\n}\n"
+	if err := os.WriteFile(sp, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := g.writeSelectedAuthType("oauth-personal")
+	if err == nil || !strings.Contains(err.Error(), "not plain JSON") {
+		t.Fatalf("want refuse error, got %v", err)
+	}
+	got, _ := os.ReadFile(sp)
+	if string(got) != original {
+		t.Fatalf("settings.json was modified:\n%s", got)
+	}
+}

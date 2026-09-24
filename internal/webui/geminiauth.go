@@ -184,6 +184,11 @@ func (g *geminiAuth) SetKey(ctx context.Context, key string) (geminiAuthStatus, 
 	if err := writeEnvVar(g.envPath(), geminiKeyEnvVar, key); err != nil {
 		return geminiAuthStatus{}, fmt.Errorf("write %s: %w", g.envPath(), err)
 	}
+	// Pin the auth type to the key path so a leftover oauth-personal from an
+	// earlier Google sign-in can't make gemini ignore this key.
+	if err := g.writeSelectedAuthType("gemini-api-key"); err != nil {
+		return geminiAuthStatus{}, err
+	}
 	slog.Info("stored gemini API key", "component", "webui", "subsystem", "gemini-auth", "validated", validated, "key_hint", maskKey(key))
 
 	st := g.Status()
@@ -204,6 +209,11 @@ func (g *geminiAuth) Disconnect() (geminiAuthStatus, error) {
 	// regardless of which method was used.
 	if err := os.Remove(g.oauthCredsPath()); err != nil && !os.IsNotExist(err) {
 		return geminiAuthStatus{}, fmt.Errorf("remove %s: %w", g.oauthCredsPath(), err)
+	}
+	// Clear the pinned auth type so a re-connect starts from gemini-cli's default
+	// resolution rather than a stale selectedType.
+	if err := g.writeSelectedAuthType(""); err != nil {
+		return geminiAuthStatus{}, err
 	}
 	slog.Info("removed gemini credentials", "component", "webui", "subsystem", "gemini-auth")
 	return g.Status(), nil
@@ -477,12 +487,20 @@ func (g *geminiAuth) OAuthComplete(ctx context.Context, pastedURL string) (gemin
 		IDToken:      tok.IDToken,
 		ExpiryDate:   g.now().Add(time.Duration(tok.ExpiresIn) * time.Second).UnixMilli(),
 	}
+	// Hold g.mu around the on-disk writes so they don't race a concurrent
+	// SetKey/Disconnect. Select the auth type first: if it fails (e.g. a
+	// non-JSON settings.json), bail before writing creds, so we never leave
+	// creds on disk with the auth type still pointing elsewhere.
+	g.mu.Lock()
+	if err := g.writeSelectedAuthType("oauth-personal"); err != nil {
+		g.mu.Unlock()
+		return geminiAuthStatus{}, err
+	}
 	if err := g.writeOAuthCreds(creds); err != nil {
+		g.mu.Unlock()
 		return geminiAuthStatus{}, err
 	}
-	if err := g.selectOAuthAuthType(); err != nil {
-		return geminiAuthStatus{}, err
-	}
+	g.mu.Unlock()
 
 	g.clearOAuth(sess)
 	slog.Info("gemini Connect-with-Google succeeded; wrote oauth_creds.json", "component", "webui", "subsystem", "gemini-auth")
@@ -565,14 +583,30 @@ func (g *geminiAuth) writeOAuthCreds(creds geminiOAuthCreds) error {
 // selectOAuthAuthType sets security.auth.selectedType=oauth-personal in
 // $HOME/.gemini/settings.json (merging into any existing settings) so gemini-cli
 // picks the subscription login rather than prompting or looking for an API key.
-func (g *geminiAuth) selectOAuthAuthType() error {
+// writeSelectedAuthType sets security.auth.selectedType in
+// $HOME/.gemini/settings.json so gemini-cli picks the right method
+// deterministically: "oauth-personal" after a Google sign-in, "gemini-api-key"
+// after saving a key, and "" to remove the key (reverting to gemini-cli's
+// default resolution). Without this the two paths interfere — a leftover
+// oauth-personal makes a later API key silently ignored, and vice versa.
+//
+// The existing file is merged, never blindly replaced: if it exists but is not
+// plain JSON (gemini-cli allows JSON-with-comments), we refuse rather than
+// clobber the operator's other settings — Go's encoder can neither parse the
+// comments nor round-trip them.
+func (g *geminiAuth) writeSelectedAuthType(value string) error {
 	path := filepath.Join(g.geminiDir(), "settings.json")
 	settings := map[string]any{}
 	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &settings) // tolerate a malformed file by overwriting the auth block
+		if len(strings.TrimSpace(string(data))) > 0 {
+			if err := json.Unmarshal(data, &settings); err != nil {
+				return fmt.Errorf("existing %s is not plain JSON (comments?); fix or remove it, then retry: %w", path, err)
+			}
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+
 	sec, _ := settings["security"].(map[string]any)
 	if sec == nil {
 		sec = map[string]any{}
@@ -583,7 +617,17 @@ func (g *geminiAuth) selectOAuthAuthType() error {
 		auth = map[string]any{}
 		sec["auth"] = auth
 	}
-	auth["selectedType"] = "oauth-personal"
+	if value == "" {
+		delete(auth, "selectedType")
+		if len(auth) == 0 {
+			delete(sec, "auth")
+		}
+		if len(sec) == 0 {
+			delete(settings, "security")
+		}
+	} else {
+		auth["selectedType"] = value
+	}
 
 	out, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
@@ -722,7 +766,9 @@ func (s *Server) handleGeminiAuthOAuthCallback(w http.ResponseWriter, r *http.Re
 	}
 	st, err := s.geminiAuth.OAuthComplete(r.Context(), req.RedirectURL)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+		// These failures are operator-actionable (bad/expired paste, state
+		// mismatch, no refresh token) rather than an upstream fault, so 400.
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
