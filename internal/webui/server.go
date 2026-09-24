@@ -298,6 +298,7 @@ type Server struct {
 	now        func() time.Time
 	broker     *Broker
 	claudeAuth *claudeAuth
+	geminiAuth *geminiAuth
 
 	// pollerMu guards poller against concurrent read/write between the
 	// goroutine that owns RunEventPoller and request handlers that read the
@@ -341,7 +342,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ListForgeRepos == nil {
 		cfg.ListForgeRepos = defaultForgeRepoLister
 	}
-	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth()}
+	s := &Server{cfg: cfg, wa: wa, mux: http.NewServeMux(), now: time.Now, broker: NewBroker(), claudeAuth: newClaudeAuth(), geminiAuth: newGeminiAuth()}
 	s.routes()
 	return s, nil
 }
@@ -465,6 +466,9 @@ func (s *Server) SetClock(now func() time.Time) {
 	if s.claudeAuth != nil {
 		s.claudeAuth.now = now
 	}
+	if s.geminiAuth != nil {
+		s.geminiAuth.now = now
+	}
 }
 
 func (s *Server) routes() {
@@ -535,6 +539,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/claude-auth", s.handleClaudeAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/start", s.handleClaudeAuthStart)
 	s.mux.HandleFunc("POST /api/v1/claude-auth/code", s.handleClaudeAuthCode)
+
+	// Gemini reconnect: hand-registered exact paths (not codegen'd), mirroring
+	// claude-auth. Gemini has no scriptable OAuth, so this manages the API key
+	// the CLI reads from ~/.gemini/.env (see geminiauth.go). Operator-only.
+	s.mux.HandleFunc("GET /api/v1/gemini-auth", s.handleGeminiAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/gemini-auth/key", s.handleGeminiAuthKey)
+	s.mux.HandleFunc("POST /api/v1/gemini-auth/disconnect", s.handleGeminiAuthDisconnect)
 
 	// Anthropic-quota banner (issue #909). Hand-written for the same reason
 	// as /api/v1/claude-auth: it reports a daemon-wide state (loops parked

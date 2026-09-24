@@ -17,7 +17,7 @@ flowchart TD
     Daemon -->|"labels, comments, PRs"| Forge
     Forge -->|"webhook"| Daemon
     Daemon -->|"Job dispatch"| Worker
-    Worker -->|"output.json via shared PVC"| Daemon
+    Worker -->|"output.json via RunStore gRPC"| Daemon
 ```
 
 ## Documentation

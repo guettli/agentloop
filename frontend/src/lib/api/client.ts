@@ -104,6 +104,24 @@ export type ClaudeAuthStatus = {
   daysUntilExpiry?: number;
 };
 
+// GeminiAuthStatus mirrors the hand-written /api/v1/gemini-auth response (not
+// part of the codegen surface — see internal/webui/geminiauth.go). Gemini has
+// no scriptable OAuth, so the Web UI manages the API key the CLI reads from
+// ~/.gemini/.env rather than driving a login flow.
+export type GeminiAuthStatus = {
+  // connected is true when a GEMINI_API_KEY is stored on the daemon.
+  connected: boolean;
+  // keyHint is a masked form of the stored key (first4…last4).
+  keyHint?: string;
+  // validated is true when the most recent save confirmed the key live
+  // against the API (set only by the save response, never a plain status read).
+  validated: boolean;
+  // detail carries a short note, e.g. "saved but could not be verified".
+  detail?: string;
+  // oauth is true when a Sign-in-with-Google token also exists — informational.
+  oauth: boolean;
+};
+
 // AgentQuotaStatus mirrors the hand-written /api/v1/agent-quota response
 // (see internal/webui/agentquota.go). It reports the loops currently parked
 // in an Anthropic-quota rate-limit cooldown so the SPA can render a global
@@ -459,6 +477,15 @@ export const api = {
   startClaudeAuth: () => request<{ url: string }>("POST", "/api/v1/claude-auth/start"),
   submitClaudeAuthCode: (code: string) =>
     request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/code", { code }),
+
+  // Gemini reconnect (internal/webui/geminiauth.go). getGeminiAuth powers the
+  // page; setGeminiAuthKey stores + validates a pasted AI Studio API key;
+  // disconnectGeminiAuth removes it.
+  getGeminiAuth: () => request<GeminiAuthStatus>("GET", "/api/v1/gemini-auth"),
+  setGeminiAuthKey: (apiKey: string) =>
+    request<GeminiAuthStatus>("POST", "/api/v1/gemini-auth/key", { apiKey }),
+  disconnectGeminiAuth: () =>
+    request<GeminiAuthStatus>("POST", "/api/v1/gemini-auth/disconnect"),
 
   // Anthropic-quota banner (internal/webui/agentquota.go). Powers the global
   // "agent hit the limit" banner in App.svelte (issue #909).

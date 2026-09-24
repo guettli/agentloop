@@ -583,7 +583,7 @@ func prepareWorkerClone(ctx context.Context, repoURL, headBranch, cloneDir, help
 	return nil
 }
 
-// restoreCredential pulls the leader's fleet-global Claude credential into the
+// restoreCredential pulls the leader's fleet-global agent credential into the
 // worker's $HOME so acpx can authenticate. It is a no-op for the fs backend
 // (which does not implement CredentialSyncer — the credential is already on the
 // shared volume) so callers need not branch on the backend.
@@ -600,16 +600,22 @@ func restoreCredential(store runstore.RunStore, home string) error {
 	return sessionsnap.Unpack(rc, home)
 }
 
-// saveCredential pushes the worker's (CLI-refreshed) Claude credential back to
+// saveCredential pushes the worker's (CLI-refreshed) agent credential back to
 // the leader so its durable copy stays current. No-op for the fs backend. It
-// skips the push when the run never established a credential, so a failed auth
-// cannot clobber the leader's good copy with an empty one.
+// skips the push when the run never established a credential (no agent marker
+// file present), so a failed auth cannot clobber the leader's good copy with an
+// empty one.
 func saveCredential(store runstore.RunStore, home string) error {
 	cs, ok := store.(runstore.CredentialSyncer)
 	if !ok {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", ".credentials.json")); err != nil {
+	// Skip only when NO agent credential exists at all. Since the worker pulled
+	// the leader's blob at restore, some marker is usually present even for a
+	// claude-only run; that is fine because the push is an overlay
+	// (sessionsnap.Unpack never deletes), so a blob that happens to omit an
+	// agent cannot wipe the leader's copy of it.
+	if !runstore.HasCredential(home) {
 		return nil
 	}
 	pr, pw := io.Pipe()
