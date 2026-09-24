@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -610,12 +611,75 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Clie
 	// cardinality the same way it would for a metric label. forgeapi already
 	// solved this for /metrics; reusing it keeps the two views comparable.
 	return &http.Client{
-		Transport: otelhttp.NewTransport(inner,
+		Transport: otelhttp.NewTransport(errorLogTransport{next: inner},
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 				return r.Method + " " + forgeapi.NormalizeRoute(r.URL.Path)
 			}),
 		),
 	}
+}
+
+// errorLogTransport emits a trace-correlated log for every forge HTTP call that
+// fails, so the log line lands on the same trace AND span as the error span the
+// CI viewer and otelhousereport show. It is wrapped by otelhttp (not the other
+// way round), so by the time RoundTrip runs, otelhttp has already started the
+// client span and cloned the request with it into req.Context(); logging with
+// that context makes otelslog stamp the span's trace_id/span_id onto the record.
+// A join on (TraceId, SpanId) then lights up `otelhousereport --logs` against
+// the exact error span — which was previously dark because the error was only
+// logged higher up, under the tick/run span, never the leaf HTTP span.
+//
+// What it logs is tuned to be signal, not noise: transport errors and 5xx at
+// ERROR; other 4xx (422/409/400/429/…) at WARN. Deliberately skipped are
+// context cancellation/deadline (the caller unwinding, not a forge failure) and
+// 403/404 (expected control flow all over this codebase — Actions-disabled
+// polls, cache-miss label ensures, access probes). otelhttp still marks those
+// spans Error, so the trace is complete; this only governs which failures also
+// get a correlated log line.
+type errorLogTransport struct{ next http.RoundTripper }
+
+func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := t.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	resp, err := next.RoundTrip(req)
+
+	route := forgeapi.NormalizeRoute(req.URL.Path)
+	if err != nil {
+		// A cancelled/expired context is the caller stopping, not a forge
+		// failure: a daemon rollout cancels in-flight requests by design
+		// (AGENTS.md — drain in-flight workers on shutdown) and a tick can hit
+		// its deadline. ERROR is the severity most likely to page, so leave
+		// these to whatever is unwinding the call.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return resp, err
+		}
+		slog.ErrorContext(req.Context(), "forge request failed",
+			"component", "tracker", "method", req.Method, "route", route, "err", err)
+		return resp, err
+	}
+	if resp == nil || resp.StatusCode < 400 {
+		return resp, err
+	}
+	// 403/404 are expected control flow throughout this codebase — an
+	// Actions-disabled repo 404s on every CI poll, a label ensure 404s on a
+	// cache miss, write/access probes 403/404 by design — so correlating them
+	// would be per-tick noise, not signal. otelhttp still marks the span Error
+	// either way; a caller that cares about a specific one logs it at the call
+	// site. Every other 4xx (422/409/400/429/…) is unexpected enough to want on
+	// the trace.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
+		return resp, err
+	}
+
+	attrs := []any{"component", "tracker", "method", req.Method, "route", route, "status", resp.StatusCode}
+	if resp.StatusCode >= 500 {
+		slog.ErrorContext(req.Context(), "forge request server error", attrs...)
+		return resp, err
+	}
+	slog.WarnContext(req.Context(), "forge request client error", attrs...)
+	return resp, err
 }
 
 // newGitHubClient returns a go-github client authenticated with token. It is
