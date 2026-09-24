@@ -629,10 +629,13 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Clie
 // the exact error span — which was previously dark because the error was only
 // logged higher up, under the tick/run span, never the leaf HTTP span.
 //
-// Threshold matches otelhttp's own client-span error rule (status >= 400): 5xx
-// and transport errors log at ERROR, 4xx at WARN (a 4xx is often expected
-// control flow, e.g. a repo-existence probe's 404, so it should correlate
-// without paging). Raise the floor to 500 here if 4xx volume proves noisy.
+// What it logs is tuned to be signal, not noise: transport errors and 5xx at
+// ERROR; other 4xx (422/409/400/429/…) at WARN. Deliberately skipped are
+// context cancellation/deadline (the caller unwinding, not a forge failure) and
+// 403/404 (expected control flow all over this codebase — Actions-disabled
+// polls, cache-miss label ensures, access probes). otelhttp still marks those
+// spans Error, so the trace is complete; this only governs which failures also
+// get a correlated log line.
 type errorLogTransport struct{ next http.RoundTripper }
 
 func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -644,11 +647,29 @@ func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 	route := forgeapi.NormalizeRoute(req.URL.Path)
 	if err != nil {
+		// A cancelled/expired context is the caller stopping, not a forge
+		// failure: a daemon rollout cancels in-flight requests by design
+		// (AGENTS.md — drain in-flight workers on shutdown) and a tick can hit
+		// its deadline. ERROR is the severity most likely to page, so leave
+		// these to whatever is unwinding the call.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return resp, err
+		}
 		slog.ErrorContext(req.Context(), "forge request failed",
 			"component", "tracker", "method", req.Method, "route", route, "err", err)
 		return resp, err
 	}
 	if resp == nil || resp.StatusCode < 400 {
+		return resp, err
+	}
+	// 403/404 are expected control flow throughout this codebase — an
+	// Actions-disabled repo 404s on every CI poll, a label ensure 404s on a
+	// cache miss, write/access probes 403/404 by design — so correlating them
+	// would be per-tick noise, not signal. otelhttp still marks the span Error
+	// either way; a caller that cares about a specific one logs it at the call
+	// site. Every other 4xx (422/409/400/429/…) is unexpected enough to want on
+	// the trace.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
 		return resp, err
 	}
 

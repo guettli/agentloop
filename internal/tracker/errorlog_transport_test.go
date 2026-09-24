@@ -50,9 +50,13 @@ func TestErrorLogTransportLogsByStatus(t *testing.T) {
 	}{
 		{"2xx is silent", http.StatusOK, nil, ""},
 		{"304 is silent", http.StatusNotModified, nil, ""},
-		{"4xx warns", http.StatusNotFound, nil, "WARN"},
+		{"403 is silent (expected control flow)", http.StatusForbidden, nil, ""},
+		{"404 is silent (expected control flow)", http.StatusNotFound, nil, ""},
+		{"422 warns", http.StatusUnprocessableEntity, nil, "WARN"},
 		{"5xx errors", http.StatusInternalServerError, nil, "ERROR"},
 		{"transport error errors", 0, errors.New("dial tcp: boom"), "ERROR"},
+		{"context canceled is silent", 0, context.Canceled, ""},
+		{"deadline exceeded is silent", 0, context.DeadlineExceeded, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,5 +129,46 @@ func TestErrorLogTransportNilNext(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("expected a transport error against an unreachable host")
+	}
+}
+
+// ctxCaptureHandler records the context each record is emitted with.
+type ctxCaptureHandler struct{ got func(context.Context) }
+
+func (h *ctxCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *ctxCaptureHandler) Handle(ctx context.Context, _ slog.Record) error {
+	h.got(ctx)
+	return nil
+}
+func (h *ctxCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *ctxCaptureHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestErrorLogTransportUsesRequestContext is the crux of the whole change: the
+// log must be emitted with the request's own context. That context is what
+// carries otelhttp's client span, and only if it reaches the slog call does
+// otelslog stamp the span's trace_id/span_id onto the record so the log
+// correlates to the exact error span. (The stamping itself is the logging
+// package's job and is tested there; here we prove the context is threaded
+// through rather than dropped.)
+func TestErrorLogTransportUsesRequestContext(t *testing.T) {
+	type marker struct{}
+	var gotCtx context.Context
+	prev := slog.Default()
+	slog.SetDefault(slog.New(&ctxCaptureHandler{got: func(ctx context.Context) { gotCtx = ctx }}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	rt := errorLogTransport{next: stubRT{status: http.StatusInternalServerError}}
+	ctx := context.WithValue(context.Background(), marker{}, "present")
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/o/r", nil)
+	resp, _ := rt.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	if gotCtx == nil {
+		t.Fatal("no log was emitted for a 5xx response")
+	}
+	if gotCtx.Value(marker{}) != "present" {
+		t.Fatal("log was emitted with a different context; span correlation would be lost")
 	}
 }
