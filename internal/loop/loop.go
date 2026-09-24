@@ -998,6 +998,11 @@ const upstreamSyncInterval = 7 * 24 * time.Hour
 // label so the planner picks it up.
 func (r *Runner) planInputLabel() string {
 	for _, p := range r.Repo.Prompts {
+		if p.Name == "plan" {
+			return p.InputLabel
+		}
+	}
+	for _, p := range r.Repo.Prompts {
 		if p.InputLabel == config.LabelNamespace+"plan" {
 			return p.InputLabel
 		}
@@ -1016,13 +1021,11 @@ func (r *Runner) checkUpstreamSync(ctx context.Context) error {
 	if planLabel == "" {
 		return nil
 	}
-	behindBy, isFork, branch, err := r.Tracker.BehindUpstream(ctx)
-	if err != nil {
-		return fmt.Errorf("behind upstream: %w", err)
-	}
-	if !isFork || behindBy <= 0 {
-		return nil
-	}
+	// Apply the cheap issue gate BEFORE the compare: if a sync is already in
+	// flight, or one was opened within the cooldown, we do nothing this tick, so
+	// there is no reason to spend the two GitHub compare calls BehindUpstream
+	// makes. This keeps a days-long in-flight window from polling the compare API
+	// every tick.
 	existing, err := r.Tracker.ListIssuesByLabelLive(ctx, config.UpstreamSyncLabel, false)
 	if err != nil {
 		return fmt.Errorf("list %q: %w", config.UpstreamSyncLabel, err)
@@ -1035,6 +1038,13 @@ func (r *Runner) checkUpstreamSync(ctx context.Context) error {
 		if now.Sub(iss.CreatedAt) < upstreamSyncInterval {
 			return nil // a sync issue was opened within the cooldown
 		}
+	}
+	behindBy, isFork, branch, err := r.Tracker.BehindUpstream(ctx)
+	if err != nil {
+		return fmt.Errorf("behind upstream: %w", err)
+	}
+	if !isFork || behindBy <= 0 {
+		return nil
 	}
 	if err := r.Tracker.EnsureLabel(ctx, config.UpstreamSyncLabel, upstreamSyncLabelDescription()); err != nil {
 		return fmt.Errorf("ensure %q: %w", config.UpstreamSyncLabel, err)

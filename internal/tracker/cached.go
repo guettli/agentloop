@@ -478,9 +478,13 @@ func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (str
 // GET (If-None-Match against the stored ETag), so an unchanged listing comes
 // back as 304 Not Modified and is served from the in-memory slot without
 // costing any rate-limit quota (issue #555).
-// BehindUpstream forwards to the live client: it is a small, low-frequency
-// GitHub compare call (checkUpstreamSync runs at most weekly) with nothing to
-// cache.
+
+// BehindUpstream forwards to the live client uncached. Each call costs two
+// GitHub REST calls (repo get + commit compare). checkUpstreamSync gates on the
+// cheap issue listing first and only reaches BehindUpstream when it might act
+// (no open sync issue and past the cooldown), so this is not polled while a
+// sync is in flight; caching a two-call, rarely-reached compare would add
+// staleness for little gain.
 func (c *CachedClient) BehindUpstream(ctx context.Context) (int, bool, string, error) {
 	return c.under.BehindUpstream(ctx)
 }
