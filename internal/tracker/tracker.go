@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -610,12 +611,54 @@ func instrumentedHTTPClient(obs forgeapi.Observer, loop, repo string) *http.Clie
 	// cardinality the same way it would for a metric label. forgeapi already
 	// solved this for /metrics; reusing it keeps the two views comparable.
 	return &http.Client{
-		Transport: otelhttp.NewTransport(inner,
+		Transport: otelhttp.NewTransport(errorLogTransport{next: inner},
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 				return r.Method + " " + forgeapi.NormalizeRoute(r.URL.Path)
 			}),
 		),
 	}
+}
+
+// errorLogTransport emits a trace-correlated log for every forge HTTP call that
+// fails, so the log line lands on the same trace AND span as the error span the
+// CI viewer and otelhousereport show. It is wrapped by otelhttp (not the other
+// way round), so by the time RoundTrip runs, otelhttp has already started the
+// client span and cloned the request with it into req.Context(); logging with
+// that context makes otelslog stamp the span's trace_id/span_id onto the record.
+// A join on (TraceId, SpanId) then lights up `otelhousereport --logs` against
+// the exact error span — which was previously dark because the error was only
+// logged higher up, under the tick/run span, never the leaf HTTP span.
+//
+// Threshold matches otelhttp's own client-span error rule (status >= 400): 5xx
+// and transport errors log at ERROR, 4xx at WARN (a 4xx is often expected
+// control flow, e.g. a repo-existence probe's 404, so it should correlate
+// without paging). Raise the floor to 500 here if 4xx volume proves noisy.
+type errorLogTransport struct{ next http.RoundTripper }
+
+func (t errorLogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := t.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	resp, err := next.RoundTrip(req)
+
+	route := forgeapi.NormalizeRoute(req.URL.Path)
+	if err != nil {
+		slog.ErrorContext(req.Context(), "forge request failed",
+			"component", "tracker", "method", req.Method, "route", route, "err", err)
+		return resp, err
+	}
+	if resp == nil || resp.StatusCode < 400 {
+		return resp, err
+	}
+
+	attrs := []any{"component", "tracker", "method", req.Method, "route", route, "status", resp.StatusCode}
+	if resp.StatusCode >= 500 {
+		slog.ErrorContext(req.Context(), "forge request server error", attrs...)
+		return resp, err
+	}
+	slog.WarnContext(req.Context(), "forge request client error", attrs...)
+	return resp, err
 }
 
 // newGitHubClient returns a go-github client authenticated with token. It is
