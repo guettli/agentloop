@@ -486,6 +486,15 @@ export const api = {
     request<GeminiAuthStatus>("POST", "/api/v1/gemini-auth/key", { apiKey }),
   disconnectGeminiAuth: () =>
     request<GeminiAuthStatus>("POST", "/api/v1/gemini-auth/disconnect"),
+  // Connect-with-Google (Pro subscription): start returns the Google sign-in
+  // URL; complete takes the URL the browser was redirected to (pasted back,
+  // since gemini's OAuth redirect is loopback).
+  startGeminiOAuth: () =>
+    request<{ url: string }>("POST", "/api/v1/gemini-auth/oauth/start"),
+  completeGeminiOAuth: (redirectUrl: string) =>
+    request<GeminiAuthStatus>("POST", "/api/v1/gemini-auth/oauth/callback", {
+      redirectUrl,
+    }),
 
   // Anthropic-quota banner (internal/webui/agentquota.go). Powers the global
   // "agent hit the limit" banner in App.svelte (issue #909).

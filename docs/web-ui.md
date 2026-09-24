@@ -101,25 +101,30 @@ Two banner states surface at the top of the SPA:
 
 ## Reconnecting Gemini
 
-The `gemini` agent (`gemini --acp`) cannot use the Claude-style browser
-reconnect: Gemini CLI has no scriptable login and its "Sign in with
-Google" flow only completes over a loopback redirect an interactive
-terminal owns — unreachable on a headless daemon. So Gemini
-authenticates with a **Google AI Studio API key** instead.
-
-The **Reconnect Gemini** card (bottom of the same Reconnect page) takes
-a pasted key, validates it live against the Generative Language API, and
-stores it as `GEMINI_API_KEY` in the daemon's `$HOME/.gemini/.env`. That
-directory is part of the fleet-global credential blob, so each PV-free
-worker pulls the key with the same mechanism as the Claude token — no
-Kubernetes Secret. Workers must run gemini with
+The **Reconnect Gemini** card (bottom of the same Reconnect page) offers
+two ways to connect the `gemini` agent (`gemini --acp`). Both write under
+the daemon's `$HOME/.gemini`, which is part of the fleet-global credential
+blob, so each PV-free worker pulls the credential with the same mechanism
+as the Claude token — no Kubernetes Secret. Workers must run gemini with
 `GEMINI_CLI_TRUST_WORKSPACE=true` (set in the gemini tool's acpx-config
-`env:`) so the CLI trusts the clone and loads `~/.gemini/.env`. See
+`env:`) so the CLI trusts the clone and loads `~/.gemini`. See
 [AI tools](features.md#ai-tools).
 
-An API key bills against its own quota, **not** a Gemini subscription:
-subscription ("Login with Google") auth is interactive-only and not
-supported for the headless worker.
+- **Connect with Google (recommended)** — uses your Gemini / Google AI
+  Pro **subscription**. gemini-cli's own sign-in is interactive and
+  redirects to `localhost` (which can't reach the daemon), so the card
+  runs the OAuth with gemini's public client and asks you to **paste back
+  the URL your browser was redirected to** — one manual step. It writes
+  `oauth_creds.json`, which gemini-cli refreshes in place, so after the
+  one-time sign-in runs are headless until the refresh token rotates
+  (~weeks), when you reconnect the same way. There is no fully
+  click-through variant: gemini's OAuth client only allows a loopback
+  redirect, so the paste-back is unavoidable.
+- **API key** (fallback, behind a disclosure) — a
+  [Google AI Studio](https://aistudio.google.com/app/apikey) key stored
+  as `GEMINI_API_KEY` in `~/.gemini/.env`, validated live on save. It
+  bills on the API tier (**its own quota, not your subscription**), so it
+  is the worse fit unless you specifically want a key.
 
 ## Repo chats
 
