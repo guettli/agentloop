@@ -277,7 +277,7 @@ func (r *Runner) dispatchRepoRoutingDetection(ctx context.Context, issue forges.
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, nil, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     r.repoRouteSessionName(n),
 		PromptPath:  promptPath,
