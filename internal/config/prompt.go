@@ -417,6 +417,21 @@ type Prompt struct {
 	// internal/loop/repocheck.go.
 	ReportIssue bool
 
+	// ReviewsPR marks a prompt whose subject is the code PR of the issue
+	// rather than the issue itself. It changes two things (issue #1373):
+	//
+	//   - the run's prompt gets an "## agentloop: pull request under
+	//     review" section naming the PR and its branch, because the
+	//     per-issue clone is reset to the repo's base branch on every
+	//     start (see clone.refresh) — without it the agent would review
+	//     the wrong tree; and
+	//   - the run's final message is posted as a comment on that PR
+	//     instead of on the issue, which is where a review belongs.
+	//
+	// A ReviewsPR prompt that finds no PR for its issue fails loudly
+	// rather than reviewing the base branch.
+	ReviewsPR bool
+
 	// Tool names an entry in the loop's acpx-config `tools:` list (see
 	// agent.ToolConfig) whose overrides are applied to every run of THIS
 	// prompt, regardless of the labels on the issue. Empty (the default)
@@ -470,6 +485,7 @@ type frontMatter struct {
 	ParkingLabels               []string          `yaml:"parkingLabels"`
 	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
 	ReportIssue                 *bool             `yaml:"reportIssue"`
+	ReviewsPR                   *bool             `yaml:"reviewsPR"`
 	Tool                        string            `yaml:"tool"`
 	Default                     string            `yaml:"default"`
 }
@@ -521,6 +537,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		Routes:                      fm.Routes,
 		ParkingLabels:               fm.ParkingLabels,
 		Tool:                        fm.Tool,
+		ReviewsPR:                   fm.ReviewsPR != nil && *fm.ReviewsPR,
 		Body:                        strings.TrimSpace(string(body)),
 	}
 	if fm.MergeMethod != "" {

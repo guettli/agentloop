@@ -309,3 +309,41 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// A built-in whose routes name another prompt's labels must not be inserted
+// into a repo that lacks them: the row would make Repo.Validate fail forever,
+// and LoadAll aborts on the first invalid repo — so one such repo would take
+// config load down for the whole daemon (issue #1373).
+func TestReseedSkipsBuiltinThatWouldInvalidateRepo(t *testing.T) {
+	repo := &config.Repo{
+		Name:   "renamed",
+		Config: &config.Config{RepoURL: "https://github.com/guettli/agentloop", Usernames: []string{"guettli"}},
+		Prompts: []*config.Prompt{{
+			Name:           "code",
+			InputLabel:     "loop/implement",
+			InProcessLabel: "loop/implement-in-process",
+			OutputLabel:    "loop/implement-done",
+			Body:           "code",
+		}},
+		Builtin: map[string]bool{},
+	}
+	routed := &config.Prompt{
+		Name:           "review",
+		InputLabel:     "loop/review",
+		InProcessLabel: "loop/review-in-process",
+		OutputLabel:    "loop/review-done",
+		Routes:         map[string]string{"approve": "loop/code-done"},
+		Body:           "review",
+	}
+	if insertKeepsRepoValid(repo, routed) {
+		t.Fatal("insert must be rejected: loop/code-done is not a label in this repo")
+	}
+	if len(repo.Prompts) != 1 {
+		t.Fatalf("the check must not mutate the repo's prompt set: %d prompts", len(repo.Prompts))
+	}
+
+	routed.Routes = map[string]string{"approve": "loop/implement-done"}
+	if !insertKeepsRepoValid(repo, routed) {
+		t.Fatal("insert must be accepted once the route names a label the repo has")
+	}
+}
