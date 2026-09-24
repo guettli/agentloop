@@ -816,6 +816,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 	if err := tr.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
+	// Labels some prompt owns outright (as its input / in-process / output /
+	// gate / merge label). A route target that is already one of these must
+	// NOT be re-ensured with the route's description: the owner's description
+	// is the accurate one, and writing both every backstop window would make
+	// the label's description on the forge alternate between the two. The
+	// review prompt routes to the coding prompt's input and output labels, so
+	// this is the normal case, not a corner one (issue #1373).
+	owned := ownedPromptLabels(repo)
 	for _, p := range repo.Prompts {
 		builtin := repo.Builtin[p.Name]
 		labels := []struct{ name, desc string }{
@@ -855,6 +863,9 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 			if target == "" || target == SupervisorLabel || target == config.RouteClose {
 				continue
 			}
+			if owned[target] {
+				continue // ensured above by the prompt that owns it
+			}
 			if err := tr.EnsureLabel(ctx, target, routeLabelDescription(p, token, target)); err != nil {
 				return err
 			}
@@ -889,6 +900,24 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 
 // supervisorDescription returns the description used for the global
 // NeedSupervisor label.
+// ownedPromptLabels is the set of labels some prompt in repo declares as one
+// of its own state labels, as opposed to merely routing to. EnsureLabels uses
+// it to ensure each label with exactly one description.
+func ownedPromptLabels(repo *config.Repo) map[string]bool {
+	owned := map[string]bool{}
+	for _, p := range repo.Prompts {
+		for _, l := range []string{
+			p.InputLabel, p.InProcessLabel, p.OutputLabel,
+			p.CIGateLabel, p.AutoMergeLabel, p.WaitingForReviewLabel,
+		} {
+			if l != "" {
+				owned[l] = true
+			}
+		}
+	}
+	return owned
+}
+
 func supervisorDescription() string {
 	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
 }

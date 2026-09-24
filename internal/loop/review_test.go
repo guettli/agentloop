@@ -362,3 +362,24 @@ func TestReviewWithoutVerdictEscalates(t *testing.T) {
 		t.Fatalf("the review notes must still be posted on the PR: %v", f.comments[7])
 	}
 }
+
+// A route target that another prompt owns as one of its own state labels must
+// be ensured with that owner's description only. Ensuring it a second time
+// with the route's description would make the label's description on the
+// forge alternate between the two every backstop window — and the review
+// prompt routes to the coding prompt's labels, so this is the normal case.
+func TestEnsureLabelsDoesNotRedescribeOwnedRouteTargets(t *testing.T) {
+	f := newFake()
+	r := reviewRunner(t, f)
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !f.ensured["loop/code-done"] || !f.ensured["loop/review-done"] {
+		t.Fatalf("both prompts' output labels must be ensured: %v", f.ensured)
+	}
+	desc := f.labelDesc["loop/code-done"]
+	if strings.Contains(desc, "review") {
+		t.Fatalf("loop/code-done must keep the coding prompt's own description, got %q", desc)
+	}
+}
