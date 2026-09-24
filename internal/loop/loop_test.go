@@ -161,6 +161,14 @@ type fakeTracker struct {
 	// exercise the CI workflow check).
 	workflowRuns []tracker.WorkflowRun
 
+	// behindBy, isFork, syncBranch and behindErr drive BehindUpstream for the
+	// checkUpstreamSync tests (guettli/agentloop#1370). syncBranch defaults to
+	// "main" when empty.
+	behindBy   int
+	isFork     bool
+	syncBranch string
+	behindErr  error
+
 	// rerunFailedRuns records every RerunFailedJobs invocation in call
 	// order, so tests can assert that checkCIWorkflows re-ran the right
 	// run (and only failing ones) before filing an issue.
@@ -568,6 +576,125 @@ func (f *fakeTracker) GetCIStatus(_ context.Context, _ string, sha string) (stri
 
 func (f *fakeTracker) ListWorkflowRuns(_ context.Context) ([]tracker.WorkflowRun, error) {
 	return append([]tracker.WorkflowRun(nil), f.workflowRuns...), nil
+}
+
+func (f *fakeTracker) BehindUpstream(_ context.Context) (int, bool, string, error) {
+	if f.behindErr != nil {
+		return 0, false, "", f.behindErr
+	}
+	branch := f.syncBranch
+	if branch == "" {
+		branch = "main"
+	}
+	return f.behindBy, f.isFork, branch, nil
+}
+
+func (f *fakeTracker) ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	// The fake has no mirror/live split; the issues map already carries
+	// State/CreatedAt, so the live path is the same read.
+	return f.ListIssuesByLabel(ctx, label, openOnly)
+}
+
+func TestCheckUpstreamSync(t *testing.T) {
+	up := config.UpstreamSyncLabel
+	newFake := func() *fakeTracker {
+		return &fakeTracker{
+			issues:          map[int]*forges.Issue{},
+			ensured:         map[string]bool{},
+			labelDesc:       map[string]string{},
+			nextIssueNumber: 1,
+		}
+	}
+	countSync := func(f *fakeTracker) int {
+		n := 0
+		for _, is := range f.issues {
+			if hasLabel(*is, up) {
+				n++
+			}
+		}
+		return n
+	}
+	run := func(t *testing.T, f *fakeTracker) {
+		t.Helper()
+		r := newRunner(t, f, "")
+		r.stats = newTickStats() // Run normally seeds this at the start of a tick.
+		if err := r.checkUpstreamSync(context.Background()); err != nil {
+			t.Fatalf("checkUpstreamSync: %v", err)
+		}
+	}
+
+	t.Run("fork behind opens one plan-first sync issue", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy, f.syncBranch = true, 3, "main"
+		run(t, f)
+		if got := countSync(f); got != 1 {
+			t.Fatalf("want 1 sync issue, got %d", got)
+		}
+		for _, is := range f.issues {
+			if is.Title != "Sync upstream into main" {
+				t.Errorf("title = %q, want stable %q", is.Title, "Sync upstream into main")
+			}
+			if !hasLabel(*is, "loop/plan") {
+				t.Error("sync issue must carry the loop/plan queue label")
+			}
+			if !hasLabel(*is, up) {
+				t.Error("sync issue must carry the upstream-sync dedup marker")
+			}
+		}
+	})
+
+	t.Run("not a fork is a no-op", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy = false, 9
+		run(t, f)
+		if got := countSync(f); got != 0 {
+			t.Fatalf("non-fork must not open a sync issue, got %d", got)
+		}
+	})
+
+	t.Run("up to date is a no-op", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy = true, 0
+		run(t, f)
+		if got := countSync(f); got != 0 {
+			t.Fatalf("behind==0 must not open a sync issue, got %d", got)
+		}
+	})
+
+	t.Run("an open sync issue blocks a duplicate", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy = true, 3
+		f.issues[1] = &forges.Issue{Number: 1, Title: "Sync upstream into main", State: "open", Labels: toLabels([]string{up})}
+		f.nextIssueNumber = 2
+		run(t, f)
+		if got := countSync(f); got != 1 {
+			t.Fatalf("no second issue while one is open, got %d", got)
+		}
+	})
+
+	t.Run("a recently closed sync issue holds the weekly cooldown", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy = true, 3
+		f.issues[1] = &forges.Issue{Number: 1, Title: "Sync upstream into main", State: "closed",
+			CreatedAt: time.Now().Add(-24 * time.Hour), Labels: toLabels([]string{up})}
+		f.nextIssueNumber = 2
+		run(t, f)
+		if got := countSync(f); got != 1 {
+			t.Fatalf("cooldown: no new issue within a week, got %d", got)
+		}
+	})
+
+	t.Run("an old closed sync issue lets a new one open", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy = true, 3
+		f.issues[1] = &forges.Issue{Number: 1, Title: "Sync upstream into main", State: "closed",
+			CreatedAt: time.Now().Add(-8 * 24 * time.Hour), Labels: toLabels([]string{up})}
+		f.nextIssueNumber = 2
+		run(t, f)
+		if got := countSync(f); got != 2 {
+			t.Fatalf("cooldown elapsed: want a fresh sync issue (2 total), got %d", got)
+		}
+	})
 }
 
 func (f *fakeTracker) RerunFailedJobs(_ context.Context, runID int64) error {

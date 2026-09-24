@@ -124,6 +124,10 @@ type tickStats struct {
 	// open issues carrying CIFailureLabel).
 	ciWorkflowIssuesCreated int
 
+	// upstreamSyncIssuesCreated counts fork-sync tracking issues opened by
+	// checkUpstreamSync this tick (guettli/agentloop#1370).
+	upstreamSyncIssuesCreated int
+
 	// ciWorkflowIssuesClosed counts CI-failure tracking issues closed by
 	// checkCIWorkflows this tick because the workflow's most-recent run went
 	// green again — the mirror of ciWorkflowIssuesCreated (issue #988).
@@ -332,6 +336,7 @@ func (s *tickStats) log(loopName string) {
 		"issue_updated", s.issueUpdated,
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
+		"upstream_sync_issues_created", s.upstreamSyncIssuesCreated,
 		"ci_workflow_issues_closed", s.ciWorkflowIssuesClosed,
 		"ci_workflow_reruns_triggered", s.ciWorkflowRerunsTriggered,
 		"ci_workflow_flakes_recovered", s.ciWorkflowFlakesRecovered,
