@@ -546,8 +546,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/gemini-auth", s.handleGeminiAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/gemini-auth/key", s.handleGeminiAuthKey)
 	s.mux.HandleFunc("POST /api/v1/gemini-auth/disconnect", s.handleGeminiAuthDisconnect)
-	s.mux.HandleFunc("POST /api/v1/gemini-auth/oauth/start", s.handleGeminiAuthOAuthStart)
-	s.mux.HandleFunc("POST /api/v1/gemini-auth/oauth/callback", s.handleGeminiAuthOAuthCallback)
 
 	// Anthropic-quota banner (issue #909). Hand-written for the same reason
 	// as /api/v1/claude-auth: it reports a daemon-wide state (loops parked

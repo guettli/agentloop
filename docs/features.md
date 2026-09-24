@@ -118,12 +118,12 @@ fleet-default `opus[1m]` pin. `-preview` ids are rotated/retired over time
 [current model list](https://ai.google.dev/gemini-api/docs/models) when a run
 starts 404ing on the model; `gemini-3.8-flash` is the cheaper/faster fallback.
 
-Gemini authenticates through the Web UI's **Reconnect Gemini** card (see
-[Web UI](web-ui.md#reconnecting-gemini)) — either **Connect with Google**
-(your Gemini/AI Pro subscription; a one-time sign-in with a paste-back
-step, since gemini's OAuth redirect is loopback-only) or a Google AI
-Studio **API key** (its own quota, not the subscription). Both land under
-`~/.gemini`, which rides the credential sync to workers.
+Gemini authenticates with a Google AI Studio API key set through the Web
+UI's **Reconnect Gemini** card (see [Web UI](web-ui.md#reconnecting-gemini)).
+There is no subscription/OAuth option: Google ended consumer Gemini CLI
+"Login with Google" on 2026-06-18, so a Gemini/AI Pro subscription cannot
+drive a headless agent — use an API key (or Vertex AI), which is also what
+OpenClaw recommends for the same acpx launcher.
 
 Routing rules:
 

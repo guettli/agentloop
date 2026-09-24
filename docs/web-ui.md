@@ -101,30 +101,29 @@ Two banner states surface at the top of the SPA:
 
 ## Reconnecting Gemini
 
-The **Reconnect Gemini** card (bottom of the same Reconnect page) offers
-two ways to connect the `gemini` agent (`gemini --acp`). Both write under
-the daemon's `$HOME/.gemini`, which is part of the fleet-global credential
-blob, so each PV-free worker pulls the credential with the same mechanism
-as the Claude token — no Kubernetes Secret. Workers must run gemini with
+The `gemini` agent (`gemini --acp`) authenticates with a **Google AI
+Studio API key** — there is no subscription/OAuth option. Google **ended
+consumer "Login with Google" access for the Gemini CLI on 2026-06-18**, so
+a Gemini / Google AI Pro subscription cannot drive a headless agent, and
+Antigravity's terms forbid third-party tools using its OAuth. This matches
+what OpenClaw does (its acpx is the same launcher we use): API key or
+Vertex AI, never OAuth. An API key is free to create at
+<https://aistudio.google.com/app/apikey> (any Google account); for real
+volume, attach a Cloud billing project or use Vertex AI.
+
+The **Reconnect Gemini** card (bottom of the same Reconnect page) takes
+a pasted key, validates it live against the Generative Language API, and
+stores it as `GEMINI_API_KEY` in the daemon's `$HOME/.gemini/.env`. That
+directory is part of the fleet-global credential blob, so each PV-free
+worker pulls the key with the same mechanism as the Claude token — no
+Kubernetes Secret. Workers must run gemini with
 `GEMINI_CLI_TRUST_WORKSPACE=true` (set in the gemini tool's acpx-config
-`env:`) so the CLI trusts the clone and loads `~/.gemini`. See
+`env:`) so the CLI trusts the clone and loads `~/.gemini/.env`. See
 [AI tools](features.md#ai-tools).
 
-- **Connect with Google (recommended)** — uses your Gemini / Google AI
-  Pro **subscription**. gemini-cli's own sign-in is interactive and
-  redirects to `localhost` (which can't reach the daemon), so the card
-  runs the OAuth with gemini's public client and asks you to **paste back
-  the URL your browser was redirected to** — one manual step. It writes
-  `oauth_creds.json`, which gemini-cli refreshes in place, so after the
-  one-time sign-in runs are headless until the refresh token rotates
-  (~weeks), when you reconnect the same way. There is no fully
-  click-through variant: gemini's OAuth client only allows a loopback
-  redirect, so the paste-back is unavoidable.
-- **API key** (fallback, behind a disclosure) — a
-  [Google AI Studio](https://aistudio.google.com/app/apikey) key stored
-  as `GEMINI_API_KEY` in `~/.gemini/.env`, validated live on save. It
-  bills on the API tier (**its own quota, not your subscription**), so it
-  is the worse fit unless you specifically want a key.
+An API key bills against its own quota (the API free/pay tier), **not** a
+Gemini subscription — the subscription is a consumer product with no
+headless-CLI path since the 2026-06-18 change above.
 
 ## Repo chats
 
