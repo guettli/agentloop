@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,5 +293,205 @@ func TestGeminiAuthHTTPHandlers(t *testing.T) {
 	}
 	if st.Connected {
 		t.Fatal("want disconnected")
+	}
+}
+
+// --- Connect with Google (OAuth) ---------------------------------------------
+
+func stubTokenServer(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.FormValue("grant_type") != "authorization_code" || r.FormValue("code") == "" || r.FormValue("code_verifier") == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_request"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGeminiOAuthStartURL(t *testing.T) {
+	g, _ := newTestGeminiAuth(t, "")
+	g.authEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+	raw, err := g.OAuthStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	checks := map[string]string{
+		"client_id":             geminiOAuthClientID,
+		"redirect_uri":          geminiOAuthRedirectURI,
+		"response_type":         "code",
+		"code_challenge_method": "S256",
+		"access_type":           "offline",
+		"prompt":                "consent",
+	}
+	for k, want := range checks {
+		if got := q.Get(k); got != want {
+			t.Errorf("authorize URL %s = %q, want %q", k, got, want)
+		}
+	}
+	if q.Get("code_challenge") == "" || q.Get("state") == "" {
+		t.Fatalf("missing code_challenge/state: %v", q)
+	}
+	if !strings.Contains(q.Get("scope"), "cloud-platform") {
+		t.Fatalf("scope missing cloud-platform: %q", q.Get("scope"))
+	}
+	if g.oauthSess == nil || g.oauthSess.state != q.Get("state") {
+		t.Fatal("session state not stored / mismatched")
+	}
+}
+
+func TestGeminiOAuthCompleteWritesCreds(t *testing.T) {
+	g, home := newTestGeminiAuth(t, "")
+	g.authEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+	g.tokenEndpoint = stubTokenServer(t, http.StatusOK,
+		`{"access_token":"AT","refresh_token":"RT","expires_in":3599,"scope":"s","token_type":"Bearer","id_token":"ID"}`).URL
+
+	if _, err := g.OAuthStart(); err != nil {
+		t.Fatal(err)
+	}
+	state := g.oauthSess.state
+	pasted := "http://localhost:8976/oauth2callback?code=abc123&state=" + url.QueryEscape(state)
+	st, err := g.OAuthComplete(context.Background(), pasted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Connected || !st.OAuth {
+		t.Fatalf("status = %+v, want connected+oauth", st)
+	}
+	// oauth_creds.json written with the exchanged tokens.
+	data, err := os.ReadFile(filepath.Join(home, ".gemini", "oauth_creds.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var creds geminiOAuthCreds
+	if err := json.Unmarshal(data, &creds); err != nil {
+		t.Fatal(err)
+	}
+	if creds.AccessToken != "AT" || creds.RefreshToken != "RT" || creds.TokenType != "Bearer" {
+		t.Fatalf("creds = %+v", creds)
+	}
+	if creds.ExpiryDate <= 0 {
+		t.Fatalf("expiry_date not set: %d", creds.ExpiryDate)
+	}
+	// settings.json selects oauth-personal.
+	sdata, err := os.ReadFile(filepath.Join(home, ".gemini", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s map[string]any
+	if err := json.Unmarshal(sdata, &s); err != nil {
+		t.Fatal(err)
+	}
+	got := s["security"].(map[string]any)["auth"].(map[string]any)["selectedType"]
+	if got != "oauth-personal" {
+		t.Fatalf("selectedType = %v, want oauth-personal", got)
+	}
+	// Session cleared after success.
+	if g.oauthSess != nil {
+		t.Fatal("oauth session not cleared after completion")
+	}
+}
+
+func TestGeminiOAuthStateMismatch(t *testing.T) {
+	g, home := newTestGeminiAuth(t, "")
+	g.authEndpoint = "https://x"
+	g.tokenEndpoint = stubTokenServer(t, http.StatusOK, `{"access_token":"AT","refresh_token":"RT"}`).URL
+	if _, err := g.OAuthStart(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := g.OAuthComplete(context.Background(), "http://localhost:8976/oauth2callback?code=abc&state=WRONG")
+	if err == nil || !strings.Contains(err.Error(), "state mismatch") {
+		t.Fatalf("want state mismatch error, got %v", err)
+	}
+	if _, e := os.Stat(filepath.Join(home, ".gemini", "oauth_creds.json")); !os.IsNotExist(e) {
+		t.Fatal("creds must not be written on state mismatch")
+	}
+}
+
+func TestGeminiOAuthNoRefreshToken(t *testing.T) {
+	g, home := newTestGeminiAuth(t, "")
+	g.authEndpoint = "https://x"
+	g.tokenEndpoint = stubTokenServer(t, http.StatusOK, `{"access_token":"AT","expires_in":3599}`).URL
+	if _, err := g.OAuthStart(); err != nil {
+		t.Fatal(err)
+	}
+	pasted := "http://localhost:8976/oauth2callback?code=abc&state=" + g.oauthSess.state
+	_, err := g.OAuthComplete(context.Background(), pasted)
+	if err == nil || !strings.Contains(err.Error(), "no refresh token") {
+		t.Fatalf("want no-refresh-token error, got %v", err)
+	}
+	if _, e := os.Stat(filepath.Join(home, ".gemini", "oauth_creds.json")); !os.IsNotExist(e) {
+		t.Fatal("creds must not be written without a refresh token")
+	}
+}
+
+func TestParseOAuthRedirect(t *testing.T) {
+	cases := []struct {
+		in         string
+		wantCode   string
+		wantErrSub string
+	}{
+		{"http://localhost:8976/oauth2callback?code=C1&state=S1", "C1", ""},
+		{"localhost:8976/oauth2callback?code=C2&state=S2", "C2", ""},
+		{"code=C3&state=S3", "C3", ""},
+		{"http://localhost:8976/?error=access_denied", "", "access_denied"},
+		{"", "", "paste"},
+		{"http://localhost:8976/?state=only", "", "no authorization code"},
+	}
+	for _, c := range cases {
+		code, _, err := parseOAuthRedirect(c.in)
+		if c.wantErrSub != "" {
+			if err == nil || !strings.Contains(err.Error(), c.wantErrSub) {
+				t.Errorf("parseOAuthRedirect(%q) err = %v, want contains %q", c.in, err, c.wantErrSub)
+			}
+			continue
+		}
+		if err != nil || code != c.wantCode {
+			t.Errorf("parseOAuthRedirect(%q) = (%q,%v), want code %q", c.in, code, err, c.wantCode)
+		}
+	}
+}
+
+func TestGeminiOAuthHTTPHandlers(t *testing.T) {
+	s, _ := newTestServer(t)
+	g, home := newTestGeminiAuth(t, "")
+	g.authEndpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+	g.tokenEndpoint = stubTokenServer(t, http.StatusOK,
+		`{"access_token":"AT","refresh_token":"RT","expires_in":3599,"token_type":"Bearer"}`).URL
+	s.geminiAuth = g
+
+	// start → returns a URL
+	w := authedAPI(t, s, "POST", "/api/v1/gemini-auth/oauth/start", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("oauth/start code = %d body=%s", w.Code, w.Body.String())
+	}
+	var startResp struct{ URL string }
+	if err := json.Unmarshal(w.Body.Bytes(), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(startResp.URL, "https://accounts.google.com/") {
+		t.Fatalf("unexpected auth url %q", startResp.URL)
+	}
+	state := g.oauthSess.state
+
+	// callback → completes, writes creds
+	body := `{"redirectUrl":"http://localhost:8976/oauth2callback?code=abc&state=` + state + `"}`
+	w = authedAPI(t, s, "POST", "/api/v1/gemini-auth/oauth/callback", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("oauth/callback code = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "oauth_creds.json")); err != nil {
+		t.Fatalf("creds not written: %v", err)
 	}
 }

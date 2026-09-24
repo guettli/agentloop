@@ -2,12 +2,16 @@ package webui
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,24 +19,25 @@ import (
 	"time"
 )
 
-// Gemini CLI (the agent acpx launches for `agent: gemini` via `gemini --acp`)
-// has no scriptable "login" and no paste-a-code OAuth flow: its "Sign in with
-// Google" path only runs in an interactive terminal and completes over a
-// loopback redirect the operator's browser cannot reach on a headless leader
-// (verified against gemini-cli 0.60.0). So unlike Claude — which reconnects by
-// driving `claude auth login` under a pty (see claudeauth.go) — Gemini
-// authenticates non-interactively with an **API key** from Google AI Studio.
+// geminiAuth backs the Web UI's "Reconnect Gemini" card. The gemini agent
+// (acpx launches `gemini --acp`) can authenticate two ways, both persisted
+// under $HOME/.gemini — which is part of runstore.CredentialEntries, so whatever
+// is written here rides the fleet-global credential blob a PV-free worker pulls
+// from the leader (issue #1089), no separate Kubernetes Secret:
 //
-// geminiAuth persists that key where the CLI reads it: $HOME/.gemini/.env as
-// GEMINI_API_KEY. The .gemini directory is part of runstore.CredentialEntries,
-// so the key rides the same fleet-global credential blob a PV-free worker pulls
-// from the leader (issue #1089) — no separate Kubernetes Secret. The worker
-// must run gemini with GEMINI_CLI_TRUST_WORKSPACE=true (set in the gemini tool's
-// acpx-config env) so the CLI trusts the clone and loads ~/.gemini/.env.
+//   - Connect with Google (recommended) — uses the operator's Gemini/AI Pro
+//     subscription. gemini-cli's own OAuth is interactive and loopback-only, so
+//     we run it ourselves with gemini's public client (see the geminiOAuth*
+//     section) and write oauth_creds.json, which gemini-cli loads as cached
+//     credentials and refreshes in place. The one manual step is pasting back
+//     the loopback-redirected URL, because it lands on the operator's browser.
+//   - API key — a Google AI Studio key stored as GEMINI_API_KEY in
+//     $HOME/.gemini/.env (bills on the API tier, not the subscription).
 //
-// There is no session or child process to manage, so this is a plain
-// read/validate/write of one file — the reconnect page just needs a status and
-// a "save key" action mirroring the Claude page's shape.
+// Either way the worker must run gemini with GEMINI_CLI_TRUST_WORKSPACE=true
+// (set in the gemini tool's acpx-config env) so the CLI trusts the clone and
+// loads ~/.gemini. Contrast claude, which reconnects by driving
+// `claude auth login` under a pty (see claudeauth.go).
 
 // geminiKeyEnvVar is the env var the Gemini CLI reads its AI Studio key from.
 const geminiKeyEnvVar = "GEMINI_API_KEY"
@@ -58,8 +63,17 @@ type geminiAuth struct {
 	validateBaseURL string
 	httpClient      *http.Client
 
+	// authEndpoint / tokenEndpoint are Google's OAuth endpoints, overridable in
+	// tests. Used by the "Connect with Google" flow that authenticates the Pro
+	// subscription (see geminiOAuth* below).
+	authEndpoint  string
+	tokenEndpoint string
+
 	mu  sync.Mutex
 	now func() time.Time
+
+	oauthMu   sync.Mutex
+	oauthSess *geminiOAuthSession
 }
 
 func newGeminiAuth() *geminiAuth {
@@ -67,6 +81,8 @@ func newGeminiAuth() *geminiAuth {
 		home:            os.Getenv("HOME"),
 		validateBaseURL: defaultGeminiValidateBaseURL,
 		httpClient:      &http.Client{Timeout: geminiValidateTimeout},
+		authEndpoint:    geminiOAuthAuthEndpoint,
+		tokenEndpoint:   geminiOAuthTokenEndpoint,
 		now:             time.Now,
 	}
 }
@@ -123,6 +139,7 @@ func (g *geminiAuth) Status() geminiAuthStatus {
 	}
 	if _, err := os.Stat(g.oauthCredsPath()); err == nil {
 		st.OAuth = true
+		st.Connected = true // a Sign-in-with-Google (subscription) login also counts
 	}
 	return st
 }
@@ -183,7 +200,12 @@ func (g *geminiAuth) Disconnect() (geminiAuthStatus, error) {
 	if err := writeEnvVar(g.envPath(), geminiKeyEnvVar, ""); err != nil {
 		return geminiAuthStatus{}, fmt.Errorf("clear %s: %w", g.envPath(), err)
 	}
-	slog.Info("removed gemini API key", "component", "webui", "subsystem", "gemini-auth")
+	// Also drop a Sign-in-with-Google token, so Disconnect fully disconnects
+	// regardless of which method was used.
+	if err := os.Remove(g.oauthCredsPath()); err != nil && !os.IsNotExist(err) {
+		return geminiAuthStatus{}, fmt.Errorf("remove %s: %w", g.oauthCredsPath(), err)
+	}
+	slog.Info("removed gemini credentials", "component", "webui", "subsystem", "gemini-auth")
 	return g.Status(), nil
 }
 
@@ -312,6 +334,310 @@ func parseEnvLine(line string) (string, string, bool) {
 	return k, v, true
 }
 
+// --- Connect with Google (Pro subscription OAuth) ----------------------------
+//
+// gemini-cli's "Sign in with Google" is the only way to use a Gemini Code
+// Assist / AI Pro subscription, but it runs an interactive loopback-redirect
+// flow that a headless worker cannot complete. We reproduce that flow ourselves
+// with gemini-cli's own public installed-app OAuth client (the exact client id,
+// secret and scopes it embeds), so the tokens we mint are ones the Code Assist
+// API accepts — then write them to $HOME/.gemini/oauth_creds.json, which
+// gemini-cli loads as cached credentials and refreshes in place (verified in
+// initOauthClient: valid cached creds are used non-interactively).
+//
+// The redirect is a loopback URL (all Google allows for this client), so Google
+// sends the authorization code to the operator's *browser* localhost, which
+// cannot reach the daemon. The operator therefore pastes the redirected URL
+// back into the Web UI once; we extract the code and exchange it here. That one
+// paste is the only manual step — the initial login and any later refresh-token
+// rotation aside, runs are fully headless.
+
+const (
+	// gemini-cli's public installed-app OAuth client (packages/core, verified in
+	// the vendored bundle). The "secret" is embedded in the shipped CLI and is
+	// not confidential in the OAuth sense; reusing it is what makes the minted
+	// tokens acceptable to the Code Assist backend.
+	geminiOAuthClientID     = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com"
+	geminiOAuthClientSecret = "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"
+
+	// A loopback redirect (the only kind Google accepts for this client). We
+	// never bind it — the operator pastes the redirected URL back — but it must
+	// be identical in the authorize request and the token exchange.
+	geminiOAuthRedirectURI = "http://localhost:8976/oauth2callback"
+
+	geminiOAuthAuthEndpoint  = "https://accounts.google.com/o/oauth2/v2/auth"
+	geminiOAuthTokenEndpoint = "https://oauth2.googleapis.com/token"
+
+	// geminiOAuthSessionTTL bounds how long a started-but-not-completed connect
+	// flow stays valid before the pasted code is rejected.
+	geminiOAuthSessionTTL = 15 * time.Minute
+)
+
+// geminiOAuthScopes are exactly gemini-cli's OAUTH_SCOPE.
+var geminiOAuthScopes = []string{
+	"https://www.googleapis.com/auth/cloud-platform",
+	"https://www.googleapis.com/auth/userinfo.email",
+	"https://www.googleapis.com/auth/userinfo.profile",
+}
+
+// geminiOAuthSession is one in-flight "Connect with Google" flow.
+type geminiOAuthSession struct {
+	verifier string // PKCE code_verifier
+	state    string // CSRF state echoed back in the redirect
+	started  time.Time
+}
+
+// geminiOAuthCreds is the on-disk shape of oauth_creds.json — the subset of the
+// google-auth-library Credentials object gemini-cli reads back.
+type geminiOAuthCreds struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	TokenType    string `json:"token_type,omitempty"`
+	IDToken      string `json:"id_token,omitempty"`
+	ExpiryDate   int64  `json:"expiry_date,omitempty"` // ms epoch
+}
+
+// OAuthStart begins a Connect-with-Google flow and returns the Google
+// authorization URL for the operator to open. Any prior in-flight flow is
+// superseded.
+func (g *geminiAuth) OAuthStart() (string, error) {
+	if g.home == "" {
+		return "", errors.New("HOME is not set; cannot locate the Gemini config directory")
+	}
+	verifier, err := randToken(64)
+	if err != nil {
+		return "", err
+	}
+	state, err := randToken(24)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	g.oauthMu.Lock()
+	g.oauthSess = &geminiOAuthSession{verifier: verifier, state: state, started: g.now()}
+	g.oauthMu.Unlock()
+
+	q := url.Values{
+		"client_id":             {geminiOAuthClientID},
+		"redirect_uri":          {geminiOAuthRedirectURI},
+		"response_type":         {"code"},
+		"scope":                 {strings.Join(geminiOAuthScopes, " ")},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {state},
+		"access_type":           {"offline"}, // request a refresh_token
+		"prompt":                {"consent"}, // force a refresh_token even on re-consent
+	}
+	slog.Info("started gemini Connect-with-Google flow", "component", "webui", "subsystem", "gemini-auth")
+	return g.authEndpoint + "?" + q.Encode(), nil
+}
+
+// OAuthComplete finishes the flow from the redirected URL the operator pastes
+// back, exchanges the code for tokens, and writes oauth_creds.json (+ selects
+// oauth-personal auth) so gemini-cli uses the subscription headlessly.
+func (g *geminiAuth) OAuthComplete(ctx context.Context, pastedURL string) (geminiAuthStatus, error) {
+	g.oauthMu.Lock()
+	sess := g.oauthSess
+	g.oauthMu.Unlock()
+	if sess == nil {
+		return geminiAuthStatus{}, errors.New("no Connect-with-Google flow in progress — start one first")
+	}
+	if g.now().Sub(sess.started) > geminiOAuthSessionTTL {
+		g.clearOAuth(sess)
+		return geminiAuthStatus{}, errors.New("the Connect-with-Google flow expired — start again")
+	}
+
+	code, state, err := parseOAuthRedirect(pastedURL)
+	if err != nil {
+		return geminiAuthStatus{}, err
+	}
+	if state != sess.state {
+		return geminiAuthStatus{}, errors.New("state mismatch — paste the URL from this reconnect, then retry")
+	}
+
+	tok, err := g.exchangeCode(ctx, code, sess.verifier)
+	if err != nil {
+		return geminiAuthStatus{}, err
+	}
+	if tok.RefreshToken == "" {
+		// Without a refresh token the worker cannot stay authenticated past the
+		// access token's ~1h life; fail loudly rather than write a creds file
+		// that dies in an hour.
+		return geminiAuthStatus{}, errors.New("no refresh token returned by Google; revoke the app's access at myaccount.google.com and connect again")
+	}
+
+	creds := geminiOAuthCreds{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		Scope:        tok.Scope,
+		TokenType:    tok.TokenType,
+		IDToken:      tok.IDToken,
+		ExpiryDate:   g.now().Add(time.Duration(tok.ExpiresIn) * time.Second).UnixMilli(),
+	}
+	if err := g.writeOAuthCreds(creds); err != nil {
+		return geminiAuthStatus{}, err
+	}
+	if err := g.selectOAuthAuthType(); err != nil {
+		return geminiAuthStatus{}, err
+	}
+
+	g.clearOAuth(sess)
+	slog.Info("gemini Connect-with-Google succeeded; wrote oauth_creds.json", "component", "webui", "subsystem", "gemini-auth")
+	return g.Status(), nil
+}
+
+func (g *geminiAuth) clearOAuth(sess *geminiOAuthSession) {
+	g.oauthMu.Lock()
+	if g.oauthSess == sess {
+		g.oauthSess = nil
+	}
+	g.oauthMu.Unlock()
+}
+
+// googleTokenResp is the token-endpoint response (success or error).
+type googleTokenResp struct {
+	AccessToken      string `json:"access_token"`
+	ExpiresIn        int64  `json:"expires_in"`
+	RefreshToken     string `json:"refresh_token"`
+	Scope            string `json:"scope"`
+	TokenType        string `json:"token_type"`
+	IDToken          string `json:"id_token"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+func (g *geminiAuth) exchangeCode(ctx context.Context, code, verifier string) (googleTokenResp, error) {
+	ctx, cancel := context.WithTimeout(ctx, geminiValidateTimeout)
+	defer cancel()
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {geminiOAuthClientID},
+		"client_secret": {geminiOAuthClientSecret},
+		"redirect_uri":  {geminiOAuthRedirectURI},
+		"code_verifier": {verifier},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return googleTokenResp{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return googleTokenResp{}, fmt.Errorf("token exchange request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var tr googleTokenResp
+	if err := json.Unmarshal(body, &tr); err != nil {
+		return googleTokenResp{}, fmt.Errorf("token endpoint returned unparseable response (HTTP %d)", resp.StatusCode)
+	}
+	if tr.Error != "" {
+		// Google's error strings are safe to surface (no secrets); help the
+		// operator distinguish a stale/reused code from a real failure.
+		return googleTokenResp{}, fmt.Errorf("authorization code rejected by Google: %s", tr.Error)
+	}
+	if tr.AccessToken == "" {
+		return googleTokenResp{}, fmt.Errorf("token endpoint returned no access token (HTTP %d)", resp.StatusCode)
+	}
+	return tr, nil
+}
+
+// writeOAuthCreds writes $HOME/.gemini/oauth_creds.json atomically at 0600.
+func (g *geminiAuth) writeOAuthCreds(creds geminiOAuthCreds) error {
+	if err := os.MkdirAll(g.geminiDir(), 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(creds)
+	if err != nil {
+		return err
+	}
+	tmp := g.oauthCredsPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, g.oauthCredsPath())
+}
+
+// selectOAuthAuthType sets security.auth.selectedType=oauth-personal in
+// $HOME/.gemini/settings.json (merging into any existing settings) so gemini-cli
+// picks the subscription login rather than prompting or looking for an API key.
+func (g *geminiAuth) selectOAuthAuthType() error {
+	path := filepath.Join(g.geminiDir(), "settings.json")
+	settings := map[string]any{}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &settings) // tolerate a malformed file by overwriting the auth block
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	sec, _ := settings["security"].(map[string]any)
+	if sec == nil {
+		sec = map[string]any{}
+		settings["security"] = sec
+	}
+	auth, _ := sec["auth"].(map[string]any)
+	if auth == nil {
+		auth = map[string]any{}
+		sec["auth"] = auth
+	}
+	auth["selectedType"] = "oauth-personal"
+
+	out, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(g.geminiDir(), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// parseOAuthRedirect pulls code+state out of the URL the operator pastes. It
+// accepts the full redirected URL, a bare "localhost:8976/...?..." (no scheme),
+// or just the "code=...&state=..." query string.
+func parseOAuthRedirect(pasted string) (code, state string, err error) {
+	pasted = strings.TrimSpace(pasted)
+	if pasted == "" {
+		return "", "", errors.New("paste the URL your browser was redirected to")
+	}
+	var q url.Values
+	if u, e := url.Parse(pasted); e == nil && u.RawQuery != "" {
+		q = u.Query()
+	} else {
+		// Fall back to treating the input as a raw query string.
+		raw := pasted
+		if i := strings.IndexByte(raw, '?'); i >= 0 {
+			raw = raw[i+1:]
+		}
+		q, _ = url.ParseQuery(raw)
+	}
+	if e := q.Get("error"); e != "" {
+		return "", "", fmt.Errorf("sign-in returned an error: %s", e)
+	}
+	code = q.Get("code")
+	state = q.Get("state")
+	if code == "" {
+		return "", "", errors.New("no authorization code found in the pasted URL")
+	}
+	return code, state, nil
+}
+
+// randToken returns n bytes of crypto-random data as a URL-safe string.
+func randToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
 // --- HTTP handlers -----------------------------------------------------------
 
 // handleGeminiAuthStatus (GET /api/v1/gemini-auth) reports whether a Gemini API
@@ -360,6 +686,43 @@ func (s *Server) handleGeminiAuthDisconnect(w http.ResponseWriter, r *http.Reque
 	st, err := s.geminiAuth.Disconnect()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleGeminiAuthOAuthStart (POST /api/v1/gemini-auth/oauth/start) begins the
+// Connect-with-Google flow and returns the Google authorization URL.
+func (s *Server) handleGeminiAuthOAuthStart(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	authURL, err := s.geminiAuth.OAuthStart()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
+}
+
+// handleGeminiAuthOAuthCallback (POST /api/v1/gemini-auth/oauth/callback)
+// completes the flow from the redirected URL the operator pastes back.
+func (s *Server) handleGeminiAuthOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req struct {
+		RedirectURL string `json:"redirectUrl"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, err := s.geminiAuth.OAuthComplete(r.Context(), req.RedirectURL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
