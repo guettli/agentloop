@@ -138,6 +138,35 @@ func (c *Client) RerunFailedJobs(ctx context.Context, runID int64) error {
 	return nil
 }
 
+// BehindUpstream reports how many commits this repository's default branch is
+// behind its fork parent's default branch, using the GitHub compare API. It
+// returns isFork=false (behindBy 0) for a non-GitHub backend, a repo that is not
+// a fork, or one whose parent the API does not report. branch is the repo's own
+// default branch, which the caller uses in the sync issue's stable title.
+func (c *Client) BehindUpstream(ctx context.Context) (behindBy int, isFork bool, branch string, err error) {
+	if !c.isGitHub() {
+		return 0, false, "", nil
+	}
+	repo, _, err := c.gh.Repositories.Get(ctx, c.owner, c.repo)
+	if err != nil {
+		return 0, false, "", fmt.Errorf("get repo %s/%s: %w", c.owner, c.repo, err)
+	}
+	parent := repo.GetParent()
+	if !repo.GetFork() || parent == nil {
+		return 0, false, repo.GetDefaultBranch(), nil
+	}
+	forkBranch := repo.GetDefaultBranch()
+	// compare base...head on the fork repo: base is the upstream owner's default
+	// branch, head is the fork's default branch, so GitHub's behind_by is the
+	// number of commits the fork's head trails the upstream base by.
+	base := parent.GetOwner().GetLogin() + ":" + parent.GetDefaultBranch()
+	cmp, _, err := c.gh.Repositories.CompareCommits(ctx, c.owner, c.repo, base, forkBranch, nil)
+	if err != nil {
+		return 0, true, forkBranch, fmt.Errorf("compare %s...%s on %s/%s: %w", base, forkBranch, c.owner, c.repo, err)
+	}
+	return cmp.GetBehindBy(), true, forkBranch, nil
+}
+
 // IsRerunForbidden reports whether err is a 403 from the rerun-failed-jobs
 // endpoint (the token lacks actions:write). It lets the loop classify the
 // failure without importing go-github's error types, mirroring IsAuthFailure.

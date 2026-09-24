@@ -255,6 +255,18 @@ type Tracker interface {
 	// non-GitHub forges or when the repository has no workflows.
 	ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error)
 
+	// BehindUpstream reports how many commits the repository's default branch is
+	// behind its fork parent's default branch. isFork is false (and behindBy 0)
+	// when the repo is not a fork or the forge is not GitHub, in which case the
+	// caller does nothing. Used by checkUpstreamSync (guettli/agentloop#1370).
+	BehindUpstream(ctx context.Context) (behindBy int, isFork bool, branch string, err error)
+
+	// ListIssuesByLabelLive is ListIssuesByLabel that always reads from the live
+	// forge rather than the mirror, so the returned issues carry CreatedAt/State.
+	// checkUpstreamSync needs CreatedAt for its weekly gate, which the mirror row
+	// does not store.
+	ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
+
 	// RerunFailedJobs re-runs the failed jobs of the given workflow run
 	// (the API equivalent of `gh run rerun <id> --failed`, so jobs that
 	// already succeeded are not restarted). Returns nil on non-GitHub
@@ -683,6 +695,14 @@ func (c *Client) ListIssuesByLabel(ctx context.Context, label string, openOnly b
 		State:  state,
 		Labels: []string{label},
 	})
+}
+
+// ListIssuesByLabelLive is the live implementation of ListIssuesByLabel. On the
+// direct Client the plain method already reads live, so this just forwards; the
+// distinct name matters for CachedClient, which serves ListIssuesByLabel from the
+// mirror (no CreatedAt) but must hit the forge for this one.
+func (c *Client) ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	return c.ListIssuesByLabel(ctx, label, openOnly)
 }
 
 func (c *Client) ListIssues(ctx context.Context, openOnly bool) ([]forges.Issue, error) {

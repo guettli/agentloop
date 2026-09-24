@@ -45,6 +45,14 @@ const (
 	// next failing tick.
 	CIFailureLabel = "ci-failure"
 
+	// UpstreamSyncLabel marks issues agentloop opened to sync a fork with its
+	// upstream (see internal/loop checkUpstreamSync, guettli/agentloop#1370).
+	// Like CIFailureLabel it lives outside LabelNamespace so the loop/* state
+	// machine preserves it as the sync issue travels through loop/plan ->
+	// loop/code; as a plain label it stays the dedup key that keeps one open sync
+	// issue at a time rather than opening a fresh one every tick.
+	UpstreamSyncLabel = "upstream-sync"
+
 	// SREAlertLabel marks issues agentloop opened from an Alertmanager alert
 	// (see internal/alert and the sre built-in prompt, issue #1166). Like
 	// CIFailureLabel it lives outside LabelNamespace so the loop/* state-machine

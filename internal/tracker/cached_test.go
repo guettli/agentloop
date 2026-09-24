@@ -144,6 +144,12 @@ func (c *countingTracker) ListPRComments(context.Context, int) ([]forges.Comment
 	atomic.AddInt32(&c.listPRCommentsHit, 1)
 	return c.prComments, nil
 }
+func (c *countingTracker) BehindUpstream(context.Context) (int, bool, string, error) {
+	return 0, false, "", nil
+}
+func (c *countingTracker) ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	return c.ListIssuesByLabel(ctx, label, openOnly)
+}
 func (c *countingTracker) ListWorkflowRuns(context.Context) ([]WorkflowRun, error) {
 	atomic.AddInt32(&c.listWorkflowRunsHit, 1)
 	if c.workflowRunsErr != nil {

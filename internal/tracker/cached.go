@@ -478,6 +478,19 @@ func (c *CachedClient) GetCIStatus(ctx context.Context, branch, sha string) (str
 // GET (If-None-Match against the stored ETag), so an unchanged listing comes
 // back as 304 Not Modified and is served from the in-memory slot without
 // costing any rate-limit quota (issue #555).
+// BehindUpstream forwards to the live client: it is a small, low-frequency
+// GitHub compare call (checkUpstreamSync runs at most weekly) with nothing to
+// cache.
+func (c *CachedClient) BehindUpstream(ctx context.Context) (int, bool, string, error) {
+	return c.under.BehindUpstream(ctx)
+}
+
+// ListIssuesByLabelLive bypasses the mirror and forwards to the live client so
+// the returned issues carry CreatedAt/State (the mirror row stores neither).
+func (c *CachedClient) ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error) {
+	return c.under.ListIssuesByLabelLive(ctx, label, openOnly)
+}
+
 func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 	c.workflowRunsMu.Lock()
 	if c.workflowRunsHasSeen && c.now().Sub(c.workflowRunsAt) < workflowRunsTTL {

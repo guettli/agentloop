@@ -696,6 +696,11 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 	if err := r.checkCIWorkflows(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("check ci workflows: %w", err))
 	}
+	// Open a plan-first "sync upstream" issue when the fork has fallen behind its
+	// upstream, at most once a week (guettli/agentloop#1370).
+	if err := r.checkUpstreamSync(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("check upstream sync: %w", err))
+	}
 	// Repo-triggered jobs: scan the checkout for .agentloop/jobs/*.yaml and,
 	// for any pinned-and-changed config, dispatch a clamped Job and file its
 	// job-request issue (issue #1209). Runs after CI-failure filing for the
@@ -981,6 +986,87 @@ func ciInputLabelFor(repo *config.Repo) string {
 		}
 	}
 	return ""
+}
+
+// upstreamSyncInterval bounds how often a fork sync issue is opened: at most one
+// a week, even if the fork keeps falling further behind (guettli/agentloop#1370).
+const upstreamSyncInterval = 7 * 24 * time.Hour
+
+// planInputLabel returns the InputLabel of the plan prompt (loop/plan) when one
+// is configured, else "". checkUpstreamSync uses it both to gate itself (no plan
+// prompt means nothing would consume the sync issue) and as the issue's queue
+// label so the planner picks it up.
+func (r *Runner) planInputLabel() string {
+	for _, p := range r.Repo.Prompts {
+		if p.InputLabel == config.LabelNamespace+"plan" {
+			return p.InputLabel
+		}
+	}
+	return ""
+}
+
+// checkUpstreamSync opens a plan-first tracking issue when the repo is a fork
+// that has fallen behind its upstream — at most once per upstreamSyncInterval and
+// never more than one open at a time. It is a no-op unless a plan prompt is
+// configured (nothing would consume the issue), the repo is a GitHub fork, and it
+// is actually behind. The dedup/weekly gate reads issue CreatedAt from the live
+// forge (ListIssuesByLabelLive) because the mirror row does not store it.
+func (r *Runner) checkUpstreamSync(ctx context.Context) error {
+	planLabel := r.planInputLabel()
+	if planLabel == "" {
+		return nil
+	}
+	behindBy, isFork, branch, err := r.Tracker.BehindUpstream(ctx)
+	if err != nil {
+		return fmt.Errorf("behind upstream: %w", err)
+	}
+	if !isFork || behindBy <= 0 {
+		return nil
+	}
+	existing, err := r.Tracker.ListIssuesByLabelLive(ctx, config.UpstreamSyncLabel, false)
+	if err != nil {
+		return fmt.Errorf("list %q: %w", config.UpstreamSyncLabel, err)
+	}
+	now := time.Now()
+	for _, iss := range existing {
+		if iss.State == "open" {
+			return nil // a sync is already in flight
+		}
+		if now.Sub(iss.CreatedAt) < upstreamSyncInterval {
+			return nil // a sync issue was opened within the cooldown
+		}
+	}
+	if err := r.Tracker.EnsureLabel(ctx, config.UpstreamSyncLabel, upstreamSyncLabelDescription()); err != nil {
+		return fmt.Errorf("ensure %q: %w", config.UpstreamSyncLabel, err)
+	}
+	if _, err := r.Tracker.CreateIssue(ctx,
+		upstreamSyncIssueTitle(branch),
+		upstreamSyncIssueBody(branch, behindBy),
+		[]string{planLabel, config.UpstreamSyncLabel}); err != nil {
+		return fmt.Errorf("create upstream-sync issue: %w", err)
+	}
+	slog.InfoContext(ctx, "upstream-sync: filed sync issue",
+		"component", "loop", "loop", r.Repo.Name, "behind_by", behindBy, "branch", branch)
+	r.stats.upstreamSyncIssuesCreated++
+	return nil
+}
+
+func upstreamSyncLabelDescription() string {
+	return "Issue opened by agentloop to sync a fork with its upstream; used for deduplication."
+}
+
+// upstreamSyncIssueTitle is deterministic (branch only — no count or timestamp)
+// so it is a stable dedup key across ticks.
+func upstreamSyncIssueTitle(branch string) string {
+	return "Sync upstream into " + branch
+}
+
+func upstreamSyncIssueBody(branch string, behindBy int) string {
+	return fmt.Sprintf(
+		"agentloop noticed this fork's `%s` is **%d commit(s) behind** its upstream.\n\n"+
+			"Merge the upstream default branch into `%s`, resolve any conflicts, and open a PR.\n"+
+			"The plan prompt runs first to lay out the merge; the code prompt then performs it.\n",
+		branch, behindBy, branch)
 }
 
 // SREInputLabelFor returns the InputLabel of the sre prompt — the one the alert
