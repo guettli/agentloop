@@ -118,10 +118,12 @@ fleet-default `opus[1m]` pin. `-preview` ids are rotated/retired over time
 [current model list](https://ai.google.dev/gemini-api/docs/models) when a run
 starts 404ing on the model; `gemini-3.8-flash` is the cheaper/faster fallback.
 
-Gemini authenticates with a Google AI Studio API key set through the Web
-UI's **Reconnect Gemini** card (see [Web UI](web-ui.md#reconnecting-gemini)),
-not a subscription login — its OAuth flow is interactive-only and does not
-work on a headless worker.
+Gemini authenticates through the Web UI's **Reconnect Gemini** card (see
+[Web UI](web-ui.md#reconnecting-gemini)) — either **Connect with Google**
+(your Gemini/AI Pro subscription; a one-time sign-in with a paste-back
+step, since gemini's OAuth redirect is loopback-only) or a Google AI
+Studio **API key** (its own quota, not the subscription). Both land under
+`~/.gemini`, which rides the credential sync to workers.
 
 Routing rules:
 
