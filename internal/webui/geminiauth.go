@@ -193,11 +193,17 @@ func (g *geminiAuth) Disconnect() (geminiAuthStatus, error) {
 func (g *geminiAuth) validateKey(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, geminiValidateTimeout)
 	defer cancel()
-	url := strings.TrimRight(g.validateBaseURL, "/") + "/v1beta/models?key=" + key
+	// The key goes in the x-goog-api-key header, NOT the query string: on a
+	// network failure net/http returns a *url.Error whose message embeds the
+	// full URL, and that error flows into logs and the client-facing detail. A
+	// key in the query string would leak there (and into any proxy access log);
+	// in a header it never appears in the URL or the error.
+	url := strings.TrimRight(g.validateBaseURL, "/") + "/v1beta/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
+	req.Header.Set("x-goog-api-key", key)
 	resp, err := g.httpClient.Do(req)
 	if err != nil {
 		return err

@@ -610,6 +610,11 @@ func saveCredential(store runstore.RunStore, home string) error {
 	if !ok {
 		return nil
 	}
+	// Skip only when NO agent credential exists at all. Since the worker pulled
+	// the leader's blob at restore, some marker is usually present even for a
+	// claude-only run; that is fine because the push is an overlay
+	// (sessionsnap.Unpack never deletes), so a blob that happens to omit an
+	// agent cannot wipe the leader's copy of it.
 	if !runstore.HasCredential(home) {
 		return nil
 	}

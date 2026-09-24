@@ -34,7 +34,12 @@ func stubModelsServer(t *testing.T, status int) *httptest.Server {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if r.URL.Query().Get("key") == "" {
+		// The key must arrive in the header, never the query string (so it
+		// cannot leak into a url.Error or proxy log — see validateKey).
+		if r.URL.Query().Get("key") != "" {
+			t.Errorf("API key leaked into query string: %s", r.URL.RawQuery)
+		}
+		if r.Header.Get("x-goog-api-key") == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -190,6 +195,27 @@ func TestGeminiSetKeyInconclusiveSavesUnverified(t *testing.T) {
 	}
 	if st.Detail == "" {
 		t.Fatal("expected a Detail note explaining the unverified save")
+	}
+}
+
+func TestGeminiSetKeyNoKeyLeakOnNetworkError(t *testing.T) {
+	// A base URL that fails to connect drives the "inconclusive" path, whose
+	// detail is returned to the client and logged. The key must never appear in
+	// it (regression guard for the query-string leak).
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close() // now nothing is listening → dial error
+
+	g, _ := newTestGeminiAuth(t, closedURL)
+	st, err := g.SetKey(context.Background(), goodKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Validated {
+		t.Fatal("expected unverified on a dial failure")
+	}
+	if strings.Contains(st.Detail, goodKey) {
+		t.Fatalf("API key leaked into Detail: %q", st.Detail)
 	}
 }
 

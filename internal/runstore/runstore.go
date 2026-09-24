@@ -102,6 +102,13 @@ var agentCredentials = map[string]agentCredential{
 // worker pulls/pushes is a tar.gz of exactly these; PackEntries skips any that
 // are absent, so a leader authenticated for only one agent still produces a
 // valid, minimal archive.
+//
+// Trade-off (accepted): the blob is one fleet-global archive the leader serves
+// to every worker via a single GetCredential RPC that does not know which agent
+// the caller will run, so a gemini-only worker also receives the .claude token
+// and vice versa. Workers are already trusted with the leader's credentials, so
+// this widening is acceptable; scoping the archive per run would require
+// threading the run's agent through the credential RPC.
 var CredentialEntries = derivedCredentialEntries()
 
 // derivedCredentialEntries flattens agentCredentials into a deduplicated,
