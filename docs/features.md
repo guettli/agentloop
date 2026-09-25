@@ -107,8 +107,8 @@ tools:
     agent: codex
 
   # Google's Gemini CLI (via `gemini --acp`) for issues labelled ai/gemini.
-  # GEMINI_CLI_TRUST_WORKSPACE lets the CLI load the API key the Web UI's
-  # Reconnect Gemini card stores in ~/.gemini/.env.
+  # GEMINI_CLI_TRUST_WORKSPACE lets the CLI run non-interactively in the
+  # worker's checkout. The API key is delivered as GEMINI_API_KEY (see below).
   - name: gemini
     label: ai/gemini
     agent: gemini
@@ -116,18 +116,29 @@ tools:
       GEMINI_CLI_TRUST_WORKSPACE: "true"
     promptArgs:
       - --model
-      - gemini-3.1-pro-preview
+      - gemini-3.1-pro-preview-customtools
 ```
 
-The model above is the Pro tier (1M-token context, Google's most capable
-agentic-coding model as of this writing) — the Gemini analogue of the
-fleet-default `opus[1m]` pin. `-preview` ids are rotated/retired over time
-(e.g. `gemini-3-pro-preview` was shut down 2026-03-09), so check the
-[current model list](https://ai.google.dev/gemini-api/docs/models) when a run
-starts 404ing on the model; `gemini-3.8-flash` is the cheaper/faster fallback.
+The model above is the Pro tier — the Gemini analogue of the fleet-default
+`opus[1m]` pin. Two caveats bite in ACP mode:
 
-Gemini authenticates with a Google AI Studio API key set through the Web
-UI's **Reconnect Gemini** card (see [Web UI](web-ui.md#reconnecting-gemini)).
+- The name must be one the **ACP agent advertises**, which is NOT the same set
+  as the [public model list](https://ai.google.dev/gemini-api/docs/models):
+  `gemini --acp` exposes ids like `gemini-3.1-pro-preview-customtools` (the
+  `-customtools` variant is the pro model wired for ACP's custom-tool calls).
+  Pin an unadvertised id and the run fails fast with
+  `Cannot apply --model "…": the ACP agent did not advertise that model`
+  followed by the exact available set — copy the id from there.
+- `-preview` ids are rotated/retired over time (e.g. `gemini-3-pro-preview`
+  was shut down 2026-03-09), so re-check that list when a run starts rejecting
+  the model; a flash id (e.g. `gemini-3.5-flash`) is the cheaper/faster tier.
+
+Gemini authenticates with a Google AI Studio API key delivered to the worker
+as the `GEMINI_API_KEY` env var (from the `agentloop-worker-env` Secret; see
+[KUBERNETES.md](../KUBERNETES.md)). Because `gemini --acp` does not
+auto-select an env key, the leader also writes `~/.gemini/settings.json` with
+`security.auth.selectedType: gemini-api-key` before launch — without it the
+agent returns "Authentication required" despite the key being present.
 There is no subscription/OAuth option: Google ended consumer Gemini CLI
 "Login with Google" on 2026-06-18, so a Gemini/AI Pro subscription cannot
 drive a headless agent — use an API key (or Vertex AI), which is also what
