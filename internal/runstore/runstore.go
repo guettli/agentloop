@@ -78,22 +78,21 @@ type agentCredential struct {
 }
 
 // agentCredentials maps an acpx agent name to its credential layout. An agent
-// belongs here when its login lives in a *file* under $HOME that must travel
-// with the PV-free worker (issue #1089) rather than on a shared volume:
+// belongs here ONLY when its login lives in a *file* under $HOME that must
+// travel with the PV-free worker (issue #1089) rather than on a shared volume:
 //
 //   - claude — the Max subscription OAuth token, rewritten in place on refresh.
-//   - gemini — either the API key the Web UI writes to .gemini/.env (the
-//     GEMINI_API_KEY the CLI loads for a trusted workspace) or a "Login with
-//     Google" OAuth token at .gemini/oauth_creds.json; the whole .gemini dir is
-//     snapshotted so whichever is present travels with the worker.
 //
-// Agents authenticated purely by a static env var injected from a worker Secret
-// need no entry — nothing to snapshot. Adding a new file-authenticated provider
-// is a one-line change here: CredentialEntries and HasCredential both derive
-// from this map.
+// Agents authenticated by a static env var injected from a worker Secret need
+// NO entry — nothing to snapshot. gemini is one such: its GEMINI_API_KEY is
+// delivered via the agentloop-worker-env Secret, so it must NOT be listed here.
+// (It briefly was, which shipped the leader's entire ~/.gemini tree —
+// antigravity-cli state and an OAuth token, ~1700 files — into every worker's
+// credential blob and broke the credential restore; removed.) Adding a new
+// file-authenticated provider is a one-line change here; CredentialEntries and
+// HasCredential both derive from this map.
 var agentCredentials = map[string]agentCredential{
 	"claude": {entries: []string{".claude", ".claude.json"}, markers: []string{filepath.Join(".claude", ".credentials.json")}},
-	"gemini": {entries: []string{".gemini"}, markers: []string{filepath.Join(".gemini", ".env"), filepath.Join(".gemini", "oauth_creds.json")}},
 }
 
 // CredentialEntries are the paths, relative to the leader's (and worker's)

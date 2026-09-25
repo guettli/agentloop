@@ -626,7 +626,9 @@ func saveCredential(store runstore.RunStore, home string) error {
 }
 
 // acpxSessionsDir is the acpx session store the worker snapshots in grpc mode.
-// It mirrors the dispatcher's $HOME/.acpx/sessions layout (isolateAcpxQueueDir).
+// acpx creates it under the worker's per-Pod emptyDir $HOME; it is captured to /
+// restored from the leader's RunStore between runs (no mounted volume — see
+// restoreEnv/saveEnv).
 func acpxSessionsDir() string {
 	return filepath.Join(os.Getenv("HOME"), ".acpx", "sessions")
 }

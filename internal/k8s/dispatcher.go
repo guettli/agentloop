@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1160,150 +1159,9 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 	}
 	c0["env"] = append(envs, extra...)
 	ensurePrepDataDirs(clone, spec)
-	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
-}
-
-// acpxHomeVolume is the emptyDir that gives every worker Pod a private
-// $HOME/.acpx — and with it, a private queues/ directory that acpx itself
-// creates and therefore owns.
-const acpxHomeVolume = "acpx-home"
-
-// isolateAcpxQueueDir gives the worker Pod a private $HOME/.acpx, keeping the
-// sessions inside it on whatever volume carries $HOME, so a Pod can only ever
-// see queue-owner locks it wrote itself.
-//
-// Why .acpx and not .acpx/queues, which is the directory that actually needs
-// isolating: acpx's ensureQueueDir() runs
-//
-//	await fs.mkdir(baseDir, {recursive: true, mode: 0o700});
-//	await fs.chmod(baseDir, 0o700);
-//
-// on every start, and chmod is permitted to a file's owner or to root, nobody
-// else. Kubernetes creates an emptyDir owned by ROOT — fsGroup only adds group
-// ownership (2777, root:fsGroup) — so mounting one directly at .acpx/queues
-// hands acpx a directory it can write in but cannot chmod. A worker running as
-// uid 1000 gets EPERM, its queue-owner process (spawned detached with
-// stdio:"ignore", hence silently) dies before binding its socket, and every run
-// fails with "Session queue owner failed to start". That was the 2026-07-12/13
-// fleet-wide outage.
-//
-// Mounting one level up sidesteps it without a root container: the emptyDir at
-// .acpx is world-writable, so acpx creates queues/ inside it AS the worker's
-// own uid, owns it, and its chmod succeeds. The sessions — which must outlive
-// the Pod for an agent to resume its conversation — are mounted back from the
-// volume carrying $HOME, nested inside the emptyDir. acpx never chmods those, so
-// their ownership on the volume is fine as it is.
-//
-// A global acpx config at $HOME/.acpx/config.json would be shadowed by this,
-// which is harmless here: the worker is always handed its config explicitly via
-// --acpx-config.
-//
-// acpx records the PID of a session's queue-owner process in
-// $HOME/.acpx/queues/<id>.lock. When it finds a lock whose heartbeat has gone
-// stale it SIGTERMs — then SIGKILLs — that PID before taking the lease over,
-// and the only check it makes is a bare kill(pid, 0): no host, no boot id, no
-// process start time.
-//
-// When $HOME is on a volume shared across Pods (the fs storage backend),
-// without this isolation the locks are shared across Pods and outlive the Pod
-// that wrote them, while the PID inside them only means anything in that dead
-// Pod's PID namespace. Each worker Pod is a fresh PID namespace in which
-// acpx's own agent tree lands on the same low PIDs (44-50 observed), so a
-// leftover lock reliably names a live process belonging to the *new* worker:
-// acpx kills the agent it just started, and the run dies with "signal:
-// terminated", 0 tokens and an empty output.json — which the loop then
-// misreads as "the agent failed to start" and retries into the same trap
-// (issue #783).
-//
-// The lock is Pod-scoped state by nature: its socketPath points into the Pod's
-// own /tmp, so a lock from another Pod is meaningless by construction. The
-// sessions themselves ($HOME/.acpx/sessions), which must persist for an agent
-// to resume its conversation, are kept on the volume carrying $HOME (and, for
-// PV-free workers, snapshotted to the leader's RunStore between runs).
-//
-// A template without HOME leaves acpx on the image's own home directory, which
-// is not shared between Pods and so cannot carry a foreign PID; there is
-// nothing to isolate and the PodSpec is returned untouched.
-func isolateAcpxQueueDir(clone PodSpec, c0 map[string]any) {
-	home := envValue(c0["env"], "HOME")
-	if home == "" {
-		return
-	}
-	mounts, _ := c0["volumeMounts"].([]any)
-	acpxDir := path.Join(home, ".acpx")
-	sessionsDir := path.Join(acpxDir, "sessions")
-
-	// Which volume carries $HOME? That is the one holding the sessions we have
-	// to keep. When nothing does, $HOME is on the container's own filesystem:
-	// already private, nothing shared to isolate, and mounting over .acpx would
-	// only throw the sessions away.
-	carrier, ok := mountCarrying(mounts, sessionsDir)
-	if !ok {
-		return
-	}
-
-	c0["volumeMounts"] = append(mounts,
-		// Pod-private .acpx. Kubernetes creates an emptyDir root-owned but
-		// group/world-writable, so the worker can create entries inside it —
-		// crucially including "queues", which it then OWNS. See below.
-		map[string]any{
-			"name":      acpxHomeVolume,
-			"mountPath": acpxDir,
-		},
-		// …and bring the sessions back from the PVC, nested inside it. A
-		// session must outlive its Pod or an agent cannot resume its
-		// conversation across runs (#783 kept them on the PVC for this reason).
-		map[string]any{
-			"name":      carrier.name,
-			"mountPath": sessionsDir,
-			"subPath":   carrier.subPathFor(sessionsDir),
-		},
-	)
-	volumes, _ := clone["volumes"].([]any)
-	clone["volumes"] = append(volumes, map[string]any{
-		"name":     acpxHomeVolume,
-		"emptyDir": map[string]any{},
-	})
-}
-
-// mountRef is a volumeMount resolved from the worker container.
-type mountRef struct {
-	name      string
-	mountPath string
-	subPath   string
-}
-
-// subPathFor returns the subPath that addresses target inside this mount's
-// volume, preserving any subPath the operator already set on it.
-func (m mountRef) subPathFor(target string) string {
-	rel := strings.TrimPrefix(strings.TrimPrefix(target, m.mountPath), "/")
-	return path.Join(m.subPath, rel)
-}
-
-// mountCarrying returns the volumeMount whose mountPath contains target — the
-// longest matching prefix wins, as in Kubernetes. ok is false when target lies
-// on the container's own filesystem rather than in any volume.
-func mountCarrying(mounts []any, target string) (mountRef, bool) {
-	var best mountRef
-	found := false
-	for _, m := range mounts {
-		mm, _ := m.(map[string]any)
-		mp, _ := mm["mountPath"].(string)
-		if mp == "" || (target != mp && !strings.HasPrefix(target, strings.TrimSuffix(mp, "/")+"/")) {
-			continue
-		}
-		if found && len(mp) <= len(best.mountPath) {
-			continue
-		}
-		name, _ := mm["name"].(string)
-		sub, _ := mm["subPath"].(string)
-		best = mountRef{name: name, mountPath: mp, subPath: sub}
-		found = true
-	}
-	return best, found
 }
 
 // overlayDevcontainerWorker is the devcontainer-mode counterpart of
@@ -1492,7 +1350,6 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		}
 	}
 	ensurePrepDataDirs(clone, spec)
-	isolateAcpxQueueDir(clone, c0)
 	containers[0] = c0
 	clone["containers"] = containers
 	return clone
