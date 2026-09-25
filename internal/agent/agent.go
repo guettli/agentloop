@@ -825,6 +825,18 @@ func Run(ctx context.Context, spec StartSpec) error {
 			}
 		}
 
+		// gemini authenticates from GEMINI_API_KEY (delivered via the
+		// agentloop-worker-env Secret), but in acpx/ACP mode it does NOT auto-
+		// select the API key from the env — it advertises auth methods and, with
+		// no pinned selectedType, returns "Authentication required" on the first
+		// prompt. Pin it in $HOME/.gemini/settings.json before acpx starts.
+		// Best-effort: a failure here just means acpx surfaces the auth error.
+		if ag == "gemini" && os.Getenv("GEMINI_API_KEY") != "" {
+			if err := ensureGeminiAPIKeyAuth(os.Getenv("HOME")); err != nil {
+				slog.WarnContext(ctx, "could not pin gemini api-key auth; run may hit 'Authentication required'", "component", "agent", "err", err)
+			}
+		}
+
 		if err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
 			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
@@ -1359,6 +1371,57 @@ var claudeSubscriptionOAuthOverrideEnv = []string{
 	"ANTHROPIC_API_KEY",
 	"ANTHROPIC_AUTH_TOKEN",
 	"CLAUDE_CODE_OAUTH_TOKEN",
+}
+
+// ensureGeminiAPIKeyAuth pins security.auth.selectedType="gemini-api-key" in
+// $HOME/.gemini/settings.json so `gemini --acp` authenticates with the
+// GEMINI_API_KEY env var non-interactively. In ACP mode gemini advertises its
+// auth methods and, with no pinned selectedType, returns "Authentication
+// required" on the first prompt even when GEMINI_API_KEY is set — the env var
+// alone is not consulted for the ACP session. Merge-safe (keeps other settings)
+// and fails safe on a non-JSON existing file rather than clobbering it.
+func ensureGeminiAPIKeyAuth(home string) error {
+	if home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, ".gemini")
+	path := filepath.Join(dir, "settings.json")
+	settings := map[string]any{}
+	if data, err := os.ReadFile(path); err == nil {
+		if len(bytes.TrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, &settings); err != nil {
+				return fmt.Errorf("existing %s is not plain JSON: %w", path, err)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	sec, _ := settings["security"].(map[string]any)
+	if sec == nil {
+		sec = map[string]any{}
+		settings["security"] = sec
+	}
+	auth, _ := sec["auth"].(map[string]any)
+	if auth == nil {
+		auth = map[string]any{}
+		sec["auth"] = auth
+	}
+	if auth["selectedType"] == "gemini-api-key" {
+		return nil // already pinned
+	}
+	auth["selectedType"] = "gemini-api-key"
+	out, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // claudeUsesSubscriptionOAuth reports whether a "claude" agent run authenticates
