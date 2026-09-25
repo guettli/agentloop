@@ -350,13 +350,18 @@ the same `Secret` via `envFrom`:
     AGENTLOOP_WEBHOOK_SECRET: ...
     AGENTLOOP_TOKEN_ENC_KEY: "Wf3v...=="   # openssl rand -base64 32
   ```
-* Agent CLI credentials (Claude/Codex/Gemini config) — these live under
-  `$HOME` on the leader's `repo-data` PVC, not in a `Secret`. Each PV-free
-  worker pulls the fleet-global credential from the leader's RunStore at
-  startup and pushes any in-run refresh back, so every worker uses the same
-  login as the leader. See "Agent authentication" below for the full model —
-  Claude in particular uses an OAuth token that the CLI refreshes in place and
-  that a static `Secret` value cannot represent.
+* Agent CLI credentials — **Claude** (and Codex) live under `$HOME` on the
+  leader's `repo-data` PVC, not in a `Secret`: each PV-free worker pulls the
+  fleet-global credential (`runstore.CredentialEntries` = `.claude`,
+  `.claude.json`) from the leader's RunStore at startup and pushes any in-run
+  refresh back, so every worker uses the same login as the leader. Claude in
+  particular uses an OAuth token the CLI refreshes in place, which a static
+  `Secret` value cannot represent. **Gemini is different**: it authenticates
+  from a `GEMINI_API_KEY` env var delivered by the `agentloop-worker-env`
+  Secret (an instance-level `-env` Secret injected on every worker), not a
+  synced `$HOME/.gemini` file — Google ended consumer Gemini CLI OAuth
+  (2026-06-18), so an AI Studio API key is the only option. See "Agent
+  authentication" below.
 
 The agentloop binary itself acts as the git credential helper (installed
 per-clone via `agentloop git-credential`), so a worker Pod running the same

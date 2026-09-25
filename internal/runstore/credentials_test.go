@@ -8,12 +8,12 @@ import (
 	"github.com/guettli/agentloop/internal/runstore"
 )
 
-// CredentialEntries is the union of every agent's credential paths, in a
-// deterministic order with Claude's paths first (so the pre-Gemini archive
-// layout is unchanged) and no duplicates.
+// CredentialEntries is the union of every file-authenticated agent's credential
+// paths, in a deterministic order and with no duplicates. gemini is NOT here: it
+// authenticates from the GEMINI_API_KEY worker-env Secret, not a synced file.
 func TestCredentialEntriesUnion(t *testing.T) {
 	got := runstore.CredentialEntries
-	want := []string{".claude", ".claude.json", ".gemini"}
+	want := []string{".claude", ".claude.json"}
 	if len(got) != len(want) {
 		t.Fatalf("CredentialEntries = %v, want %v", got, want)
 	}
@@ -36,7 +36,6 @@ func TestCredentialEntriesUnion(t *testing.T) {
 // a push-back that would clobber the leader's good copy.
 func TestHasCredential(t *testing.T) {
 	claudeMarker := filepath.Join(".claude", ".credentials.json")
-	geminiMarker := filepath.Join(".gemini", "oauth_creds.json")
 
 	tests := []struct {
 		name  string
@@ -45,11 +44,10 @@ func TestHasCredential(t *testing.T) {
 	}{
 		{"empty home", nil, false},
 		{"bare claude dir only", []string{".claude/settings.json"}, false},
-		{"bare gemini dir only", []string{".gemini/settings.json"}, false},
 		{"claude marker", []string{claudeMarker}, true},
-		{"gemini oauth marker", []string{geminiMarker}, true},
-		{"gemini api-key .env marker", []string{filepath.Join(".gemini", ".env")}, true},
-		{"both markers", []string{claudeMarker, geminiMarker}, true},
+		// gemini is env-authed (not in the credential set), so a .gemini file
+		// must NOT count as a syncable credential.
+		{"gemini files ignored", []string{filepath.Join(".gemini", ".env"), filepath.Join(".gemini", "oauth_creds.json")}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
