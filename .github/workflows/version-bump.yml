@@ -1,26 +1,41 @@
-# On every push to main, create the next vMAJOR.MINOR.(PATCH+1) tag and
-# publish a matching container image to ghcr.io. Versions start at v0.0.0
-# and bump patch on each commit; no GitHub Release is created (tags are the
-# source of truth for the Go module).
+# After CI passes on a push to main, create the next vMAJOR.MINOR.(PATCH+1) tag
+# and publish a matching container image to ghcr.io. Gating on CI (workflow_run
+# on the "CI" workflow) means a RED commit is never tagged or published
+# (gitops#491). Versions start at v0.0.0 and bump patch on each green commit; no
+# GitHub Release is created (tags are the source of truth for the Go module).
 name: Version bump
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
   packages: write
 
-# Never drop a bump: if two pushes land back-to-back, queue them so each
+# Never drop a bump: if two CI runs finish back-to-back, queue them so each
 # gets its own tag.
 concurrency:
   group: version-bump-main
   cancel-in-progress: false
 
+# The commit CI actually validated. Under workflow_run there is no push
+# GITHUB_SHA/before, and the checkout default (the workflow-file branch HEAD) may
+# have moved past it -- so every job checks out this ref and the tag/diff logic
+# uses it.
+env:
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
 jobs:
   bump:
     name: bump patch tag
+    # Only after a SUCCESSFUL CI run for a push to main -- not a PR CI run, and
+    # never a red one. If skipped (CI failed), the image jobs `needs: bump` skip too.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
     # Self-hosted ARC runner; see the note in ci.yml. Defined in the gitops
     # repo as the `agentloop-arc` scale set.
     runs-on: agentloop-arc
@@ -39,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -71,11 +87,16 @@ jobs:
       - name: detect docs-only push
         if: steps.guard.outputs.skip != 'true'
         id: docs
-        env:
-          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          # First push on a branch / force-push sentinel → treat as code.
+          # workflow_run carries no push `before`, and a push can hold >1 commit --
+          # so base the docs-only decision on the PREVIOUS release tag (what the last
+          # image was built from), not just HEAD's parent. A push whose last commit
+          # is docs-only but whose earlier commits touched code then still rebuilds
+          # (gitops#491 review). The bump has not tagged yet, so tags[0] is the prior.
+          mapfile -t _tags < <(git tag --list 'v*.*.*' --sort=-v:refname)
+          BEFORE=$(git rev-parse "${_tags[0]:-}^{commit}" 2>/dev/null || echo "")
+          # No prior release tag → treat as code (build).
           if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -86,7 +107,7 @@ jobs:
             exit 0
           fi
 
-          mapfile -t changed < <(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          mapfile -t changed < <(git diff --name-only "$BEFORE" "$HEAD_SHA")
           if [ "${#changed[@]}" -eq 0 ]; then
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -139,7 +160,7 @@ jobs:
           {
             echo "Previous tag: \`$latest\`"
             echo "New tag:      \`$next\`"
-            echo "Commit:       \`$GITHUB_SHA\`"
+            echo "Commit:       \`$HEAD_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: push tag
@@ -151,7 +172,7 @@ jobs:
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$NEXT" -m "auto patch bump from $LATEST" "$GITHUB_SHA"
+          git tag -a "$NEXT" -m "auto patch bump from $LATEST" "$HEAD_SHA"
           git push origin "$NEXT"
 
   image-build:
@@ -170,6 +191,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       # Image names must be lower-case; github.repository may be mixed case.
       - name: compute image reference
