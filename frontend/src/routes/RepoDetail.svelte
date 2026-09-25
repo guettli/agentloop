@@ -53,16 +53,20 @@
   let identityError = $state<string | null>(null);
   let alertsError = $state<string | null>(null);
   let infraError = $state<string | null>(null);
+  let acpxConfig = $state("");
+  let acpxError = $state<string | null>(null);
   let webhookError = $state<string | null>(null);
   let identityFlash = $state<string | null>(null);
   let alertsFlash = $state<string | null>(null);
   let infraFlash = $state<string | null>(null);
+  let acpxFlash = $state<string | null>(null);
   let webhookFlash = $state<string | null>(null);
   let removeError = $state<string | null>(null);
 
   let identityBusy = $state(false);
   let alertsBusy = $state(false);
   let infraBusy = $state(false);
+  let acpxBusy = $state(false);
   let webhookBusy = $state(false);
   let removeBusy = $state(false);
   let showRemove = $state(false);
@@ -132,6 +136,14 @@
       seedFromView(v);
       loadError = null;
       unavailable = false;
+      // Separate endpoint (write-scoped, see the API docs). A failure is shown
+      // in the acpx-config card only — the rest of the page stays usable.
+      try {
+        acpxConfig = (await api.getRepoAcpxConfig(repo)).acpxConfig;
+        acpxError = null;
+      } catch (e) {
+        acpxError = formatError(e);
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 503 && e.code === "config-db-not-configured") {
         unavailable = true;
@@ -220,6 +232,22 @@
       infraError = formatError(err);
     } finally {
       infraBusy = false;
+    }
+  }
+
+  async function saveAcpxConfig(e: Event) {
+    e.preventDefault();
+    acpxBusy = true;
+    acpxError = null;
+    acpxFlash = null;
+    try {
+      const updated = await api.updateRepoAcpxConfig(repo, { acpxConfig });
+      seedFromView(updated);
+      acpxFlash = "acpx-config saved";
+    } catch (err) {
+      acpxError = formatError(err);
+    } finally {
+      acpxBusy = false;
     }
   }
 
@@ -466,6 +494,30 @@
       <div class="actions">
         <button type="submit" class="primary" disabled={infraBusy}>
           {infraBusy ? "Saving…" : "Save infra"}
+        </button>
+      </div>
+    </form>
+
+    <form class="card" style="margin-top:1rem" onsubmit={saveAcpxConfig}>
+      <h3>acpx-config</h3>
+      <label class="field">
+        <span>
+          Agent configuration <span class="muted">
+            (YAML: which agent to run, its flags, and the <code>tools:</code> a
+            prompt's <code>tool:</code> selects from)
+          </span>
+        </span>
+        <textarea bind:value={acpxConfig} rows="12" spellcheck="false"></textarea>
+      </label>
+      <p class="muted">
+        Replaces the whole config. Keep secrets out of <code>env:</code> — the
+        worker reads them from its Kubernetes Secret.
+      </p>
+      {#if acpxError}<p class="error">{acpxError}</p>{/if}
+      {#if acpxFlash}<p class="ok">{acpxFlash}</p>{/if}
+      <div class="actions">
+        <button type="submit" class="primary" disabled={acpxBusy}>
+          {acpxBusy ? "Saving…" : "Save acpx-config"}
         </button>
       </div>
     </form>

@@ -258,6 +258,17 @@ type tickStats struct {
 	// summary (issue #976).
 	costCapped int
 
+	// reviewApproved / reviewChangesRequested / reviewCyclesExhausted count
+	// the verdicts a ReviewsPR prompt reached this tick (issue #1373):
+	// approvals that advanced the issue to the coding prompt's terminal
+	// state, hand-backs that re-queued the coding agent with findings, and
+	// escalations because the two agents used up the cycle budget without
+	// converging. Separated so an operator can see at a glance whether the
+	// review step is catching defects or just burning code+CI cycles.
+	reviewApproved         int
+	reviewChangesRequested int
+	reviewCyclesExhausted  int
+
 	// codePRsReaped counts orphan code PRs the loop runner closed this
 	// tick because their owning issue is closed or has been deleted from
 	// the tracker (see reconcileCodePRs).
@@ -356,6 +367,9 @@ func (s *tickStats) log(loopName string) {
 		"oom_retried", s.oomRetried,
 		"oom_escalated", s.oomEscalated,
 		"cost_capped", s.costCapped,
+		"review_approved", s.reviewApproved,
+		"review_changes_requested", s.reviewChangesRequested,
+		"review_cycles_exhausted", s.reviewCyclesExhausted,
 		"code_prs_reaped", s.codePRsReaped,
 		"stack_retargeted", s.stackRetargeted,
 		"forge_rate_limited", s.forgeRateLimited)

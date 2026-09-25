@@ -2,6 +2,9 @@ package config
 
 import (
 	"fmt"
+	"sort"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 // AcpxConfigFilename is the on-disk name of the per-repo acpx-config YAML the
@@ -129,5 +132,54 @@ func (r *Repo) validate() error {
 				p.Name, p.CIPassLabel)
 		}
 	}
+	return r.validatePromptTools()
+}
+
+// validatePromptTools checks every prompt's `tool:` against the tools declared
+// in the repo's acpx-config, so a typo'd or stale tool name fails at config
+// load instead of silently running the phase on the base agent — the exact
+// failure the per-prompt override exists to prevent (a review that quietly
+// runs on the same model that wrote the code).
+//
+// The acpx-config is parsed ONLY when at least one prompt sets `tool:`. An
+// absent or unparseable acpx-config is a separate, later error (the tick
+// engine rejects the repo — see scheduler.go), and legacy rows may carry an
+// empty one; parsing unconditionally here would turn that into a config-load
+// failure for repos that never asked for per-prompt tools.
+func (r *Repo) validatePromptTools() error {
+	var want []*Prompt
+	for _, p := range r.Prompts {
+		if p.Tool != "" {
+			want = append(want, p)
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	cfg, err := agent.ParseConfig([]byte(r.AcpxConfigYAML))
+	if err != nil {
+		return fmt.Errorf("prompt %s: tool %q needs a parseable acpx-config: %w", want[0].Name, want[0].Tool, err)
+	}
+	known := map[string]bool{}
+	for _, t := range cfg.Tools {
+		known[t.Name] = true
+	}
+	for _, p := range want {
+		if !known[p.Tool] {
+			return fmt.Errorf("prompt %s: tool %q is not declared in this repo's acpx-config tools: list (known: %v)",
+				p.Name, p.Tool, sortedToolNames(known))
+		}
+	}
 	return nil
+}
+
+// sortedToolNames renders the known tool names for an error message in a
+// stable order, so the same misconfiguration always produces the same text.
+func sortedToolNames(known map[string]bool) []string {
+	out := make([]string, 0, len(known))
+	for n := range known {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }

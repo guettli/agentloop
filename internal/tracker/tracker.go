@@ -251,6 +251,16 @@ type Tracker interface {
 	// the pull request identified by prNumber, in chronological order.
 	ListPRComments(ctx context.Context, prNumber int) ([]forges.Comment, error)
 
+	// CreatePRComment posts a general comment on the pull request identified
+	// by prNumber. On GitHub this is the same REST call CreateComment makes
+	// (a PR is an issue), but it is a distinct method because the caches keyed
+	// on it are not: CreateComment invalidates the mirror's ISSUE comment
+	// bucket, so using it with a PR number both leaves the PR's own mirrored
+	// comments stale and re-parents them into the issue bucket on the next
+	// reconcile — after which ListPRComments returns nothing. Any code that
+	// comments on a PR must use this (issue #1373).
+	CreatePRComment(ctx context.Context, prNumber int, body string) error
+
 	// ListWorkflowRuns returns the most recent run for each workflow
 	// configured on the repository. Returns an empty slice (no error) on
 	// non-GitHub forges or when the repository has no workflows.
@@ -844,6 +854,14 @@ func (c *Client) CreateComment(ctx context.Context, number int, body string) err
 	body = redact.Content(body)
 	_, err := c.forge.Issues().CreateComment(ctx, c.owner, c.repo, number, body)
 	return wrapWriteNotFound(err, fmt.Sprintf("create comment on issue #%d", number))
+}
+
+// CreatePRComment posts a general comment on a pull request. The forge call is
+// the same one CreateComment makes — on GitHub a PR is an issue — so the
+// redaction boundary is shared; the two differ only in which mirror bucket the
+// caching wrapper invalidates.
+func (c *Client) CreatePRComment(ctx context.Context, prNumber int, body string) error {
+	return c.CreateComment(ctx, prNumber, body)
 }
 
 func (c *Client) UpdateIssueBody(ctx context.Context, number int, body string) error {

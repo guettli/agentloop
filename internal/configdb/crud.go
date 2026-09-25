@@ -196,8 +196,9 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 			ci_pass_label, auto_merge_label, waiting_for_review_label,
 			merge_method, max_conflict_fixes, merge_fix_concurrency,
 			max_unknown_mergeability_polls, update_issue_body,
-			builtin, body, questions_label, report_issue
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			builtin, body, questions_label, report_issue,
+			tool, reviews_pr, max_review_cycles
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		repoName, p.Name, p.Path,
 		p.InputLabel, p.InProcessLabel, p.OutputLabel,
 		boolToInt(p.OpenOnly), p.Concurrency, durationToSec(p.Timeout),
@@ -209,6 +210,7 @@ func insertPrompt(ctx context.Context, tx *sql.Tx, repoName string, p *config.Pr
 		p.MergeMethod, p.MaxConflictFixes, p.MergeFixConcurrency,
 		p.MaxUnknownMergeabilityPolls, boolToInt(p.UpdateIssueBody),
 		boolToInt(builtin), p.Body, p.QuestionsLabel, boolToInt(p.ReportIssue),
+		p.Tool, boolToInt(p.ReviewsPR), p.MaxReviewCycles,
 	); err != nil {
 		return fmt.Errorf("configdb: insert prompt %q/%q: %w", repoName, p.Name, err)
 	}
@@ -607,7 +609,8 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 		       ci_pass_label, auto_merge_label, waiting_for_review_label,
 		       merge_method, max_conflict_fixes, merge_fix_concurrency,
 		       max_unknown_mergeability_polls, update_issue_body,
-		       builtin, body, questions_label, report_issue
+		       builtin, body, questions_label, report_issue,
+		       tool, reviews_pr, max_review_cycles
 		  FROM prompt
 		 WHERE repo_name = ?
 		 ORDER BY name`,
@@ -623,6 +626,7 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 		var (
 			p                                               config.Prompt
 			openOnly, updateIssueBody, builtin, reportIssue int
+			reviewsPR                                       int
 			timeoutSec, ciPendingTimeoutSec                 int64
 			pendingInfraTimeoutSec                          int64
 		)
@@ -638,12 +642,14 @@ func (s *Store) scanPromptRows(ctx context.Context, repo *config.Repo) ([]*confi
 			&p.MergeMethod, &p.MaxConflictFixes, &p.MergeFixConcurrency,
 			&p.MaxUnknownMergeabilityPolls, &updateIssueBody,
 			&builtin, &p.Body, &p.QuestionsLabel, &reportIssue,
+			&p.Tool, &reviewsPR, &p.MaxReviewCycles,
 		); err != nil {
 			return nil, fmt.Errorf("configdb: scan prompt row for %q: %w", repo.Name, err)
 		}
 		p.OpenOnly = openOnly != 0
 		p.UpdateIssueBody = updateIssueBody != 0
 		p.ReportIssue = reportIssue != 0
+		p.ReviewsPR = reviewsPR != 0
 		p.Timeout = secToDuration(timeoutSec)
 		p.CIPendingTimeout = secToDuration(ciPendingTimeoutSec)
 		p.PendingInfraTimeout = secToDuration(pendingInfraTimeoutSec)

@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -212,6 +213,8 @@ func TestAPIv1ReposConfigDBUnavailable(t *testing.T) {
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
+		{http.MethodGet, "/api/v1/repos/demo/acpx-config"},
+		{http.MethodPatch, "/api/v1/repos/demo/acpx-config"},
 		{http.MethodPatch, "/api/v1/repos/demo/webhook"},
 	} {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {
@@ -450,6 +453,8 @@ func TestAPIv1ReposUnauthenticated(t *testing.T) {
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
+		{http.MethodGet, "/api/v1/repos/demo/acpx-config"},
+		{http.MethodPatch, "/api/v1/repos/demo/acpx-config"},
 		{http.MethodPatch, "/api/v1/repos/demo/webhook"},
 	}
 	for _, e := range endpoints {
@@ -1031,5 +1036,88 @@ func TestAPIv1DeleteRepoOffboarderErrorNonFatal(t *testing.T) {
 	}
 	if _, err := store.LoadOne(context.Background(), "demo"); !errors.Is(err, configdb.ErrNotFound) {
 		t.Errorf("row survived DELETE even though offboarder failed: LoadOne err=%v", err)
+	}
+}
+
+// The acpx-config is the only place `tools:` can be declared, and until this
+// endpoint existed it could only be set at repo creation — so a per-prompt
+// tool: could not be configured on any existing loop (issue #1373).
+func TestAPIv1UpdateRepoAcpxConfig(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	yaml := "agent: claude\nglobalArgs: [--approve-all]\n" +
+		"tools:\n  - {name: gemini, label: ai/gemini, agent: gemini}\n"
+	body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: yaml})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	repo, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("LoadOne: %v", err)
+	}
+	if repo.AcpxConfigYAML != yaml {
+		t.Errorf("stored acpx-config = %q, want %q", repo.AcpxConfigYAML, yaml)
+	}
+}
+
+// An unparseable config is a 400 with the parse error, and nothing is stored:
+// the tick engine would otherwise refuse the repo on the next tick with no
+// clue where the bad edit came from.
+func TestAPIv1UpdateRepoAcpxConfigRejectsBadYAML(t *testing.T) {
+	s, store := newTestServerWithConfigDB(t)
+	before, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "   ", "agent: [unclosed\n", "notAField: x\n"} {
+		body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("acpxConfig %q: status %d, want 400 (body=%s)", bad, w.Code, w.Body.String())
+		}
+	}
+	after, err := store.LoadOne(context.Background(), "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.AcpxConfigYAML != before.AcpxConfigYAML {
+		t.Errorf("a rejected edit must not be stored: %q", after.AcpxConfigYAML)
+	}
+}
+
+// The acpx-config is readable on its own write-scoped endpoint so the Web UI
+// can edit it in place; it stays out of RepoConfigView deliberately.
+func TestAPIv1GetRepoAcpxConfig(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	yaml := "agent: claude\ntools:\n  - {name: gemini, label: ai/gemini, agent: gemini}\n"
+	body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: yaml})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body)); w.Code != http.StatusOK {
+		t.Fatalf("seed PATCH: status %d, body=%s", w.Code, w.Body.String())
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo/acpx-config", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.RepoAcpxConfigView
+	decode(t, w, &got)
+	if got.AcpxConfig != yaml {
+		t.Errorf("acpxConfig = %q, want %q", got.AcpxConfig, yaml)
+	}
+
+	// The general repo read must not carry it: that endpoint is reachable with
+	// a read-only token.
+	wr := authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo", "")
+	if strings.Contains(wr.Body.String(), "acpxConfig") {
+		t.Errorf("GET /repos/{name} must not expose acpxConfig: %s", wr.Body.String())
 	}
 }

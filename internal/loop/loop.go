@@ -407,11 +407,31 @@ func (r *Runner) dispatch(ctx context.Context, issue agent.Issue, spec agent.Sta
 // carries the tool list, so the worker Pod only ever sees a plain resolved
 // config. A nil r.Acpx passes through unchanged (defensive; a live loop always
 // has one).
-func (r *Runner) acpxFor(ctx context.Context, issue forges.Issue) *agent.Config {
+func (r *Runner) acpxFor(ctx context.Context, p *config.Prompt, issue forges.Issue) *agent.Config {
 	if r.Acpx == nil {
 		return nil
 	}
 	labels := labelNames(issue)
+	// A prompt-level tool wins over the issue's tool label for this prompt's
+	// runs. The label routes a whole issue to one agent, which cannot express
+	// "code on Claude, review on Gemini" — one issue carries the same labels
+	// through every phase — and a review that silently ran on the model that
+	// wrote the code would defeat the point of having it (issue #1373).
+	if p != nil && p.Tool != "" {
+		out, err := r.Acpx.ResolveTool(p.Tool)
+		if err == nil {
+			slog.InfoContext(ctx, "prompt routed to AI tool by prompt config",
+				"component", "loop", "issue", issue.Number, "prompt", p.Name, "tool", p.Tool,
+				"agent", out.Agent)
+			return out
+		}
+		// Config validation rejects an unknown tool at load time, so this is
+		// a config that changed underneath a running loop. Fall back to the
+		// label/base resolution rather than failing the run, but say so
+		// loudly: the phase is now running on an agent nobody selected.
+		slog.ErrorContext(ctx, "prompt tool could not be resolved; falling back to the base acpx-config",
+			"component", "loop", "issue", issue.Number, "prompt", p.Name, "tool", p.Tool, "err", err)
+	}
 	if tool := r.Acpx.ResolvedTool(labels); tool != "" {
 		slog.InfoContext(ctx, "issue routed to AI tool by label",
 			"component", "loop", "issue", issue.Number, "tool", tool)
@@ -801,6 +821,14 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 	if err := tr.EnsureLabel(ctx, SupervisorLabel, supervisorDescription()); err != nil {
 		return err
 	}
+	// Labels some prompt owns outright (as its input / in-process / output /
+	// gate / merge label). A route target that is already one of these must
+	// NOT be re-ensured with the route's description: the owner's description
+	// is the accurate one, and writing both every backstop window would make
+	// the label's description on the forge alternate between the two. The
+	// review prompt routes to the coding prompt's input and output labels, so
+	// this is the normal case, not a corner one (issue #1373).
+	owned := ownedPromptLabels(repo)
 	for _, p := range repo.Prompts {
 		builtin := repo.Builtin[p.Name]
 		labels := []struct{ name, desc string }{
@@ -840,6 +868,9 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 			if target == "" || target == SupervisorLabel || target == config.RouteClose {
 				continue
 			}
+			if owned[target] {
+				continue // ensured above by the prompt that owns it
+			}
 			if err := tr.EnsureLabel(ctx, target, routeLabelDescription(p, token, target)); err != nil {
 				return err
 			}
@@ -874,6 +905,24 @@ func EnsureLabels(ctx context.Context, tr tracker.Tracker, repo *config.Repo) er
 
 // supervisorDescription returns the description used for the global
 // NeedSupervisor label.
+// ownedPromptLabels is the set of labels some prompt in repo declares as one
+// of its own state labels, as opposed to merely routing to. EnsureLabels uses
+// it to ensure each label with exactly one description.
+func ownedPromptLabels(repo *config.Repo) map[string]bool {
+	owned := map[string]bool{}
+	for _, p := range repo.Prompts {
+		for _, l := range []string{
+			p.InputLabel, p.InProcessLabel, p.OutputLabel,
+			p.CIGateLabel, p.AutoMergeLabel, p.WaitingForReviewLabel,
+		} {
+			if l != "" {
+				owned[l] = true
+			}
+		}
+	}
+	return owned
+}
+
 func supervisorDescription() string {
 	return "Issue escalated to a human supervisor; agentloop will skip it until cleared."
 }
@@ -2436,6 +2485,17 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, "agentloop: triage run produced no final message; every triage decision must state its reason. Not applied.")
 	}
 
+	// A review's whole deliverable is its verdict and the reasoning behind it.
+	// An empty final message posts nothing anywhere, so an "approve" route
+	// would advance the PR to the merge step with no review on record at all —
+	// strictly worse than the silent close the triage guard above prevents.
+	if res.Text == "" && p.ReviewsPR {
+		r.stats.finishedFail++
+		return r.fail(ctx, issue,
+			"agentloop: the review run produced no final message, so there is no verdict and no reasoning to act on. "+
+				"Not applied — a change must not reach the merge step on an empty review.")
+	}
+
 	// A report prompt's whole deliverable is the report it files as a new
 	// issue (see fileReport). An empty final message means there is nothing to
 	// file, so escalate rather than open a blank report issue.
@@ -2532,6 +2592,22 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return nil
 	}
 
+	// A ReviewsPR prompt's verdict carries bookkeeping the label move alone
+	// does not: a hand-back books a cycle and stashes the findings for the
+	// coding prompt (or escalates when the two agents have used up their
+	// rounds), an approval clears the round. Runs after postResult so the
+	// review is on the PR either way.
+	if p.ReviewsPR {
+		escalated, err := r.applyReviewRoute(ctx, p, issue, res.Route, target, res.Text)
+		if err != nil {
+			return err
+		}
+		if escalated {
+			r.stats.finishedFail++
+			return nil
+		}
+	}
+
 	// Queued "answer & advance" handoff (issue #775): the user added the next
 	// stage's InputLabel while this run was in-process, so resolveMultiLoop
 	// parked the intent instead of quarantining. Now that the run finished
@@ -2577,6 +2653,14 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 	// stale comments on the next tick (issue #899).
 	if target == p.OutputLabel || (p.QuestionsLabel != "" && target == p.QuestionsLabel) {
 		r.baselineIssueFeedback(ctx, p, issue.Number)
+	} else if owner := r.promptByOutputLabel(target); owner != nil && owner != p {
+		// A cross-prompt handoff to another prompt's terminal state (an
+		// approved review advancing the issue to the coding prompt's
+		// OutputLabel). The polls that own that state are the other prompt's,
+		// so baseline against it — and against the PR too, or the review this
+		// run just posted there would come back on the next tick as "new
+		// maintainer feedback" and relaunch the coding agent.
+		r.handoffToPromptTerminal(ctx, owner, issue)
 	}
 	if err := r.Tracker.SetLabels(ctx, issue.Number, next); err != nil {
 		return err
@@ -2852,7 +2936,7 @@ func (r *Runner) maybeRestart(ctx context.Context, p *config.Prompt, issue forge
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -2972,7 +3056,7 @@ func (r *Runner) maybeRedoForUpdate(ctx context.Context, p *config.Prompt, issue
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -3477,7 +3561,7 @@ func (r *Runner) handleTimeout(ctx context.Context, p *config.Prompt, issue forg
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -3697,6 +3781,10 @@ func (r *Runner) failWithLabels(ctx context.Context, issue forges.Issue, note st
 	// total is meant to span the whole issue lifetime, so it is reset only here
 	// — when the issue is handed to a human — and never on a success transition.
 	_ = r.store(issue.Number).Delete(costSpentKey)
+	// Same reasoning for the review round: a human clearing NeedSupervisor
+	// must get a fresh cycle budget, not an issue that re-escalates on its
+	// first review (the #1231 trap).
+	clearReviewState(r.store(issue.Number))
 	r.cleanup(issue.Number)
 	r.refreshAndSummarize(ctx, issue.Number)
 	return nil
@@ -4087,7 +4175,10 @@ func (r *Runner) handleMissingCodePR(ctx context.Context, p *config.Prompt, issu
 		_ = st.Delete(ciPendingSinceKey)
 		_ = st.Delete(noCodePRSinceKey)
 		r.stats.ciPassed++
-		return r.handleCIPass(ctx, p, issue)
+		// Skip any CIPassLabel follow-up: the PR is already merged, so a
+		// review step (or any other post-CI action on the PR) has nothing
+		// left to act on and would hand an agent a merged PR to review.
+		return r.handleCIPassMerged(ctx, p, issue)
 	}
 	if detail.State == "closed" {
 		_ = st.Delete(noCodePRSinceKey)
@@ -4415,8 +4506,27 @@ func readCIPendingSince(st *meta.Store) (time.Time, bool, error) {
 // so the next tick can resume the agent under the same session for a
 // follow-up action (such as performing the final PR merge after CI passed).
 func (r *Runner) handleCIPass(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
+	return r.ciPassTo(ctx, p, issue, p.CIPassLabel)
+}
+
+// handleCIPassMerged is handleCIPass for a PR that is already merged. It
+// ignores CIPassLabel: the follow-up that label exists to trigger acts on the
+// open PR (the built-in use is the review step), and there is nothing left to
+// act on once it has landed — routing there would park the issue waiting for
+// an agent to review a merged PR.
+func (r *Runner) handleCIPassMerged(ctx context.Context, p *config.Prompt, issue forges.Issue) error {
 	if p.CIPassLabel != "" {
-		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.CIPassLabel))
+		slog.InfoContext(ctx, "PR already merged; skipping the CI-pass follow-up label",
+			"component", "loop", "issue", issue.Number, "ciPassLabel", p.CIPassLabel)
+	}
+	return r.ciPassTo(ctx, p, issue, "")
+}
+
+// ciPassTo performs the CI-pass transition to next (a follow-up InputLabel) or,
+// when next is empty, to the prompt's OutputLabel with the usual teardown.
+func (r *Runner) ciPassTo(ctx context.Context, p *config.Prompt, issue forges.Issue, next string) error {
+	if next != "" {
+		return r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, next))
 	}
 	// Baseline issue-comment feedback before the OutputLabel transition;
 	// matches the same step in finishOne so pollPRFeedback's next tick on this
@@ -4532,7 +4642,7 @@ func (r *Runner) relaunchForCIFix(ctx context.Context, p *config.Prompt, issue f
 
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -4788,7 +4898,7 @@ func (r *Runner) pollPRFeedbackOne(ctx context.Context, p *config.Prompt, issue 
 	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -5025,6 +5135,26 @@ func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.
 	}
 	if footer := runFooter(acpxCfg); footer != "" {
 		body = text + "\n\n" + footer
+	}
+	// A ReviewsPR prompt's subject is the pull request, so its verdict belongs
+	// on the PR where a reviewer would look for it — not on the issue. The
+	// write still goes through the tracker (and so through the redaction
+	// boundary); on GitHub a PR-number comment is an issue comment, which is
+	// the same call codepr.go already makes.
+	if p.ReviewsPR {
+		num, err := r.recordedCodePR(issue.Number)
+		if err != nil {
+			return "", err
+		}
+		if num > 0 {
+			return "", r.Tracker.CreatePRComment(ctx, num, reviewCommentBody(p, body))
+		}
+		// startOne refuses to dispatch a ReviewsPR run without a PR, so this
+		// is a PR that vanished mid-run (closed, branch deleted). Fall back to
+		// the issue rather than dropping the review on the floor.
+		slog.WarnContext(ctx, "review result has no PR to post on; commenting on the issue instead",
+			"component", "review", "issue", issue.Number)
+		return "", r.Tracker.CreateComment(ctx, issue.Number, body)
 	}
 	if !p.UpdateIssueBody {
 		return "", r.Tracker.CreateComment(ctx, issue.Number, body)
@@ -5845,10 +5975,52 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// parent is also persisted in meta so pollAutoMergeOne can recognise the
 	// PR as stacked even after the body advisory is dropped from the rendered
 	// prompt.
-	if stackParent != nil {
+	// Never on a review run: the advisory tells the agent to branch off the
+	// parent's head and open a PR, which is the opposite of what a reviewer
+	// should do.
+	if stackParent != nil && !p.ReviewsPR {
 		promptText += stackAdvisory(stackParent)
 		if err := st.Set(stackParentKey, strconv.Itoa(stackParent.IssueNumber)); err != nil {
 			return err
+		}
+	}
+	// A ReviewsPR prompt reviews the issue's code PR, not the issue: tell it
+	// which PR and branch, because the clone it starts in was just reset to
+	// the base branch. No PR means there is nothing to review — escalate
+	// rather than let the agent report that the base branch looks fine.
+	if p.ReviewsPR {
+		section, pr, err := r.reviewPromptContext(ctx, n)
+		if err != nil && r.reviewPRAlreadyMerged(ctx, n) {
+			// The PR landed while the issue waited its turn. There is nothing
+			// left to review and nothing left to block, so skip the review
+			// rather than escalating work that has already merged.
+			if owner := r.reviewHandoffPrompt(p); owner != nil {
+				slog.InfoContext(ctx, "PR already merged; skipping the review",
+					"component", "review", "issue", n, "target", owner.OutputLabel)
+				return r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, owner.OutputLabel))
+			}
+		}
+		if err != nil {
+			return r.fail(ctx, issue, fmt.Sprintf(
+				"agentloop: the %s prompt reviews a pull request, but none could be resolved for this issue: %v",
+				p.Name, err))
+		}
+		promptText += section
+		slog.InfoContext(ctx, "dispatching PR review", "component", "review",
+			"issue", n, "pr", pr.Number, "prompt", p.Name, "tool", p.Tool)
+	}
+	// A coding run that a review sent back gets the reviewer's findings folded
+	// into its prompt. Cleared only after the dispatch succeeds (below), so a
+	// crash in between re-delivers them instead of losing them.
+	reviewFindingsPending := false
+	if !p.ReviewsPR {
+		section, err := r.pendingReviewFindings(p, n)
+		if err != nil {
+			return err
+		}
+		if section != "" {
+			promptText += section
+			reviewFindingsPending = true
 		}
 	}
 	// Chat context: if the human posted any messages beyond deliveredSeq
@@ -5884,7 +6056,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	session := r.sessionName(n, p.Name)
 	info, err := r.dispatch(ctx, issueToAgent(issue), agent.StartSpec{
 		Bin:         r.Bin,
-		Config:      r.acpxFor(ctx, issue),
+		Config:      r.acpxFor(ctx, p, issue),
 		CloneDir:    r.cloneDir(n),
 		Session:     session,
 		PromptPath:  promptPath,
@@ -5938,6 +6110,9 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 			slog.ErrorContext(ctx, "advance chat delivered failed",
 				"component", "loop", "issue", n, "err", err)
 		}
+	}
+	if reviewFindingsPending {
+		r.consumeReviewFindings(ctx, n)
 	}
 	r.refreshAndSummarize(ctx, n)
 

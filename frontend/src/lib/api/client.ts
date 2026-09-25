@@ -68,6 +68,8 @@ export type RepoWebhookView = Schemas["RepoWebhookView"];
 export type RepoIdentityUpdate = Schemas["RepoIdentityUpdate"];
 export type RepoAlertsUpdate = Schemas["RepoAlertsUpdate"];
 export type RepoInfraUpdate = Schemas["RepoInfraUpdate"];
+export type RepoAcpxConfigView = Schemas["RepoAcpxConfigView"];
+export type RepoAcpxConfigUpdate = Schemas["RepoAcpxConfigUpdate"];
 export type RepoWebhookUpdate = Schemas["RepoWebhookUpdate"];
 export type RepoCreate = Schemas["RepoCreate"];
 export type KnownUsernamesView = Schemas["KnownUsernamesView"];
@@ -441,6 +443,12 @@ export const api = {
   updateRepoAlerts: (name: string, body: RepoAlertsUpdate) =>
     request<RepoConfigView>(
       "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/alerts`, body),
+  getRepoAcpxConfig: (name: string) =>
+    request<RepoAcpxConfigView>(
+      "GET", `/api/v1/repos/${encodeURIComponent(name)}/acpx-config`),
+  updateRepoAcpxConfig: (name: string, body: RepoAcpxConfigUpdate) =>
+    request<RepoConfigView>(
+      "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/acpx-config`, body),
   updateRepoInfra: (name: string, body: RepoInfraUpdate) =>
     request<RepoConfigView>(
       "PATCH", `/api/v1/repos/${encodeURIComponent(name)}/infra`, body),

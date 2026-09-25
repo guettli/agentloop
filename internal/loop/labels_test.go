@@ -20,12 +20,12 @@ func TestAcpxForRoutesByLabel(t *testing.T) {
 	}
 	r := &Runner{Acpx: base}
 
-	plain := r.acpxFor(context.Background(), forges.Issue{Number: 1})
+	plain := r.acpxFor(context.Background(), nil, forges.Issue{Number: 1})
 	if plain.Agent != "claude" {
 		t.Errorf("unlabelled issue: agent = %q, want claude", plain.Agent)
 	}
 
-	routed := r.acpxFor(context.Background(), forges.Issue{
+	routed := r.acpxFor(context.Background(), nil, forges.Issue{
 		Number: 2,
 		Labels: []forges.Label{{Name: "ai/openrouter"}},
 	})

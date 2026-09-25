@@ -236,6 +236,13 @@ func applyPromptUpdate(p *config.Prompt, name string, body apiv1.PromptUpdate) {
 	p.MergeFixConcurrency = int(body.MergeFixConcurrency)
 	p.MaxUnknownMergeabilityPolls = int(body.MaxUnknownMergeabilityPolls)
 	p.UpdateIssueBody = body.UpdateIssueBody
+	p.PendingInfraTimeout = time.Duration(body.PendingInfraTimeoutSeconds) * time.Second
+	p.MaxOOMRetries = int(body.MaxOOMRetries)
+	p.ParkingLabels = cloneNonEmpty(body.ParkingLabels)
+	p.ReportIssue = body.ReportIssue
+	p.ReviewsPR = body.ReviewsPR
+	p.MaxReviewCycles = int(body.MaxReviewCycles)
+	p.Tool = body.Tool
 	p.Routes = cloneStringMap(body.Routes)
 	p.Body = body.Body
 }
@@ -267,6 +274,13 @@ func toAPIPromptView(p *config.Prompt, builtin bool) apiv1.PromptView {
 		MergeFixConcurrency:         int32(p.MergeFixConcurrency),
 		MaxUnknownMergeabilityPolls: int32(p.MaxUnknownMergeabilityPolls),
 		UpdateIssueBody:             p.UpdateIssueBody,
+		PendingInfraTimeoutSeconds:  int64(p.PendingInfraTimeout / time.Second),
+		MaxOOMRetries:               int32(p.MaxOOMRetries),
+		ParkingLabels:               stringSliceOrEmpty(p.ParkingLabels),
+		ReportIssue:                 p.ReportIssue,
+		ReviewsPR:                   p.ReviewsPR,
+		MaxReviewCycles:             int32(p.MaxReviewCycles),
+		Tool:                        p.Tool,
 		Routes:                      stringMapOrEmpty(p.Routes),
 		Body:                        p.Body,
 		Builtin:                     builtin,

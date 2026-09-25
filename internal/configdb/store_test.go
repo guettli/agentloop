@@ -150,6 +150,17 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`DROP TABLE repo_preflight_command`); err != nil {
 		t.Fatalf("drop repo_preflight_command table: %v", err)
 	}
+	// v14's ADD COLUMNs are likewise not idempotent; revert them so the
+	// re-migration re-adds them cleanly (issue #1373).
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN tool`); err != nil {
+		t.Fatalf("drop tool column: %v", err)
+	}
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN reviews_pr`); err != nil {
+		t.Fatalf("drop reviews_pr column: %v", err)
+	}
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN max_review_cycles`); err != nil {
+		t.Fatalf("drop max_review_cycles column: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -796,6 +807,39 @@ func fullyPopulatedRepo() *config.Repo {
 		ReportIssue:                 true,
 		Body:                        "# Code\n\nImplement the plan.",
 	}
+	// The review prompt is the fixture's carrier for the v14 columns: it is the
+	// only shape that sets Tool (a per-phase agent override) and ReviewsPR
+	// (subject is the code PR, not the issue) — issue #1373.
+	reviewPrompt := &config.Prompt{
+		Name:                        "review",
+		Path:                        "/some/loops/all/prompts/review.md",
+		InputLabel:                  "loop/review",
+		InProcessLabel:              "loop/review-in-process",
+		OutputLabel:                 "loop/review-done",
+		OpenOnly:                    true,
+		Concurrency:                 1,
+		Timeout:                     config.DefaultTimeout,
+		MaxRestarts:                 config.DefaultMaxRestarts,
+		MaxInfraRetries:             config.DefaultMaxInfraRetries,
+		MaxTimeouts:                 config.DefaultMaxTimeouts,
+		MaxCIFixes:                  config.DefaultMaxCIFixes,
+		CIPendingTimeout:            config.DefaultCIPendingTimeout,
+		MaxIssueUpdates:             config.DefaultMaxIssueUpdates,
+		MaxPRFeedback:               0,
+		MergeMethod:                 config.DefaultMergeMethod,
+		MaxConflictFixes:            config.DefaultMaxConflictFixes,
+		MergeFixConcurrency:         config.DefaultMergeFixConcurrency,
+		MaxUnknownMergeabilityPolls: config.DefaultMaxUnknownMergeabilityPolls,
+		Routes: map[string]string{
+			"approve":           "loop/code-done",
+			"changes-requested": "loop/code",
+			"blocked":           config.SupervisorLabel,
+		},
+		Tool:            "gemini",
+		ReviewsPR:       true,
+		MaxReviewCycles: 3,
+		Body:            "# Review\n\nReview the PR.",
+	}
 	return &config.Repo{
 		Name: "everyfield",
 		Dir:  "/some/loops/all",
@@ -832,9 +876,10 @@ func fullyPopulatedRepo() *config.Repo {
 			RepoRoutingEnabled:       true,
 			SREAlertsEnabled:         true,
 		},
-		Prompts:        []*config.Prompt{codePrompt, planPrompt},
-		Builtin:        map[string]bool{"code": true},
-		AcpxConfigYAML: "agent: claude\nglobalArgs: [--approve-all]\n",
+		Prompts: []*config.Prompt{codePrompt, planPrompt, reviewPrompt},
+		Builtin: map[string]bool{"code": true},
+		AcpxConfigYAML: "agent: claude\nglobalArgs: [--approve-all]\n" +
+			"tools:\n  - {name: gemini, label: ai/gemini, agent: gemini}\n",
 	}
 }
 

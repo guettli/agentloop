@@ -1123,6 +1123,49 @@ export interface paths {
         patch: operations["updateRepoInfra"];
         trace?: never;
     };
+    "/api/v1/repos/{name}/acpx-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a repo's acpx-config YAML.
+         * @description Returns the acpx-config the daemon parses before dispatching each run,
+         *     so the Web UI can edit it in place rather than asking the operator to
+         *     retype the whole thing.
+         *
+         *     Deliberately **not** part of `RepoConfigView` and deliberately gated on
+         *     the *write* scope: an acpx-config can carry an `env:` map, so anyone who
+         *     reads it should already be able to rewrite it. A `read`-scoped token
+         *     gets the rest of the repo config without this. (Secrets belong in the
+         *     worker's Kubernetes Secret, not in `env:` — see docs/features.md — but
+         *     the endpoint does not rely on that convention being followed.)
+         */
+        get: operations["getRepoAcpxConfig"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Replace a repo's acpx-config YAML.
+         * @description Replaces the whole acpx-config the daemon parses before dispatching
+         *     each run (`internal/agent.ParseConfig`): the agent, its flags, and the
+         *     `tools:` list a prompt's `tool:` selects from.
+         *
+         *     Until this existed the acpx-config could only be set when the repo was
+         *     created, so a per-prompt `tool:` could not be configured on any
+         *     existing loop (issue #1373).
+         *
+         *     The body is parsed and the whole repo re-validated before it is
+         *     written, so an unparseable config — or one that drops a `tools:` entry
+         *     some prompt still names — is rejected with 400 and nothing changes.
+         */
+        patch: operations["updateRepoAcpxConfig"];
+        trace?: never;
+    };
     "/api/v1/repos/{name}/webhook": {
         parameters: {
             query?: never;
@@ -1473,6 +1516,23 @@ export interface components {
         RepoAlertsUpdate: components["schemas"]["RepoAlerts"];
         /** @description Body of `PATCH /api/v1/repos/{name}/infra`. */
         RepoInfraUpdate: components["schemas"]["RepoInfra"];
+        /** @description Response of `GET /api/v1/repos/{name}/acpx-config`. */
+        RepoAcpxConfigView: {
+            /** @description The repo's stored acpx-config YAML. */
+            acpxConfig: string;
+        };
+        /**
+         * @description Body of `PATCH /api/v1/repos/{name}/acpx-config`. Carries the whole
+         *     acpx-config YAML; it replaces the stored one wholesale.
+         */
+        RepoAcpxConfigUpdate: {
+            /**
+             * @description The acpx-config YAML (`agent:`, `globalArgs:`, `tools:`, ...).
+             *     Must be non-empty and parseable, and must still declare every
+             *     tool a prompt's `tool:` names.
+             */
+            acpxConfig: string;
+        };
         /**
          * @description Body of `PATCH /api/v1/repos/{name}/webhook`. The write path still
          *     takes the plaintext `webhookSecret`; the read path exposes only a
@@ -1546,6 +1606,59 @@ export interface components {
             mergeFixConcurrency: number;
             /** Format: int32 */
             maxUnknownMergeabilityPolls: number;
+            /**
+             * Format: int64
+             * @description How long a worker Pod wedged before the agent ever started
+             *     (missing pull secret, bad image, failed init container) is
+             *     tolerated before the watchdog fails it fast. 0 disables the fast
+             *     path and waits out the full runtime budget.
+             */
+            pendingInfraTimeoutSeconds: number;
+            /**
+             * Format: int32
+             * @description How many times an out-of-memory-killed worker may be
+             *     re-dispatched before the issue escalates.
+             */
+            maxOOMRetries: number;
+            /**
+             * @description Plain (non-`loop/`) labels this prompt may route an issue to as a
+             *     parking target. A route to a plain label not listed here is
+             *     rejected, so a typo in a destructive route cannot silently create
+             *     a junk label.
+             */
+            parkingLabels: string[];
+            /**
+             * @description When true a successful run files its final message as a NEW
+             *     issue rather than commenting on the triggering issue.
+             */
+            reportIssue: boolean;
+            /**
+             * @description When true the prompt's subject is the issue's code PR rather than
+             *     the issue: the run's prompt gets the PR and its branch injected
+             *     (the per-issue clone is reset to the base branch on every start,
+             *     so the agent would otherwise review the wrong tree) and its final
+             *     message is posted as a comment on that PR.
+             */
+            reviewsPR: boolean;
+            /**
+             * Format: int32
+             * @description How many times a `reviewsPR` prompt may hand an issue back with
+             *     findings before it escalates to `NeedSupervisor`. Each round costs
+             *     a coding run, a CI round-trip and another review. 0 escalates on
+             *     the first changes-requested verdict instead of handing back.
+             */
+            maxReviewCycles: number;
+            /**
+             * @description Name of an entry in the repo's acpx-config `tools:` list whose
+             *     overrides apply to every run of this prompt, regardless of the
+             *     labels on the issue. This is how one repo runs one phase on one
+             *     agent and another phase on a different one ("code on Claude,
+             *     review on Gemini") — a tool label routes the whole issue, so it
+             *     cannot express a per-phase choice. Empty means the base config,
+             *     or whatever tool the issue's own label selects. Must name a tool
+             *     the repo's acpx-config declares.
+             */
+            tool: string;
             updateIssueBody: boolean;
             /**
              * @description Map from the token the agent emits (in a trailing
@@ -1607,6 +1720,59 @@ export interface components {
             mergeFixConcurrency: number;
             /** Format: int32 */
             maxUnknownMergeabilityPolls: number;
+            /**
+             * Format: int64
+             * @description How long a worker Pod wedged before the agent ever started
+             *     (missing pull secret, bad image, failed init container) is
+             *     tolerated before the watchdog fails it fast. 0 disables the fast
+             *     path and waits out the full runtime budget.
+             */
+            pendingInfraTimeoutSeconds: number;
+            /**
+             * Format: int32
+             * @description How many times an out-of-memory-killed worker may be
+             *     re-dispatched before the issue escalates.
+             */
+            maxOOMRetries: number;
+            /**
+             * @description Plain (non-`loop/`) labels this prompt may route an issue to as a
+             *     parking target. A route to a plain label not listed here is
+             *     rejected, so a typo in a destructive route cannot silently create
+             *     a junk label.
+             */
+            parkingLabels: string[];
+            /**
+             * @description When true a successful run files its final message as a NEW
+             *     issue rather than commenting on the triggering issue.
+             */
+            reportIssue: boolean;
+            /**
+             * @description When true the prompt's subject is the issue's code PR rather than
+             *     the issue: the run's prompt gets the PR and its branch injected
+             *     (the per-issue clone is reset to the base branch on every start,
+             *     so the agent would otherwise review the wrong tree) and its final
+             *     message is posted as a comment on that PR.
+             */
+            reviewsPR: boolean;
+            /**
+             * Format: int32
+             * @description How many times a `reviewsPR` prompt may hand an issue back with
+             *     findings before it escalates to `NeedSupervisor`. Each round costs
+             *     a coding run, a CI round-trip and another review. 0 escalates on
+             *     the first changes-requested verdict instead of handing back.
+             */
+            maxReviewCycles: number;
+            /**
+             * @description Name of an entry in the repo's acpx-config `tools:` list whose
+             *     overrides apply to every run of this prompt, regardless of the
+             *     labels on the issue. This is how one repo runs one phase on one
+             *     agent and another phase on a different one ("code on Claude,
+             *     review on Gemini") — a tool label routes the whole issue, so it
+             *     cannot express a per-phase choice. Empty means the base config,
+             *     or whatever tool the issue's own label selects. Must name a tool
+             *     the repo's acpx-config declares.
+             */
+            tool: string;
             updateIssueBody: boolean;
             routes: {
                 [key: string]: string;
@@ -5142,6 +5308,79 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["RepoInfraUpdate"];
+            };
+        };
+        responses: {
+            /** @description Updated repo config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoConfigView"];
+                };
+            };
+            /** @description The update failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    getRepoAcpxConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repo's acpx-config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoAcpxConfigView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    updateRepoAcpxConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepoAcpxConfigUpdate"];
             };
         };
         responses: {
