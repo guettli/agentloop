@@ -118,5 +118,8 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	if fm.ReviewsPR == nil {
 		p.ReviewsPR = base.ReviewsPR
 	}
+	if fm.MaxReviewCycles == nil {
+		p.MaxReviewCycles = base.MaxReviewCycles
+	}
 	return nil
 }

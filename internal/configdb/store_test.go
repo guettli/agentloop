@@ -158,6 +158,9 @@ func TestMigrateV5BackfillsParkingLabels(t *testing.T) {
 	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN reviews_pr`); err != nil {
 		t.Fatalf("drop reviews_pr column: %v", err)
 	}
+	if _, err := s.write.Exec(`ALTER TABLE prompt DROP COLUMN max_review_cycles`); err != nil {
+		t.Fatalf("drop max_review_cycles column: %v", err)
+	}
 	if _, err := s.write.Exec(`UPDATE schema_migration SET version = 4`); err != nil {
 		t.Fatalf("rewind version: %v", err)
 	}
@@ -832,9 +835,10 @@ func fullyPopulatedRepo() *config.Repo {
 			"changes-requested": "loop/code",
 			"blocked":           config.SupervisorLabel,
 		},
-		Tool:      "gemini",
-		ReviewsPR: true,
-		Body:      "# Review\n\nReview the PR.",
+		Tool:            "gemini",
+		ReviewsPR:       true,
+		MaxReviewCycles: 1,
+		Body:            "# Review\n\nReview the PR.",
 	}
 	return &config.Repo{
 		Name: "everyfield",

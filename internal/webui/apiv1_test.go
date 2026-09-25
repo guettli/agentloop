@@ -154,6 +154,11 @@ func TestAPIv1Unauthenticated(t *testing.T) {
 		{http.MethodDelete, "/api/v1/loops/demo/issues/1/urgent"},
 		{http.MethodPost, "/api/v1/loops/demo/issues/1/comments"},
 		{http.MethodPost, "/api/v1/loops/demo/issues/1/abandon"},
+		// The acpx-config can carry an env: map, so reading it is gated on the
+		// write scope: anyone who may read it can already rewrite it, and a
+		// read-only token gets the rest of the repo config without it (#1373).
+		{http.MethodGet, "/api/v1/repos/demo/acpx-config"},
+		{http.MethodPatch, "/api/v1/repos/demo/acpx-config"},
 	}
 	for _, e := range endpoints {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {

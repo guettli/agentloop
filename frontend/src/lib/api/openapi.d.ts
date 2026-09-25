@@ -1130,7 +1130,20 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Read a repo's acpx-config YAML.
+         * @description Returns the acpx-config the daemon parses before dispatching each run,
+         *     so the Web UI can edit it in place rather than asking the operator to
+         *     retype the whole thing.
+         *
+         *     Deliberately **not** part of `RepoConfigView` and deliberately gated on
+         *     the *write* scope: an acpx-config can carry an `env:` map, so anyone who
+         *     reads it should already be able to rewrite it. A `read`-scoped token
+         *     gets the rest of the repo config without this. (Secrets belong in the
+         *     worker's Kubernetes Secret, not in `env:` — see docs/features.md — but
+         *     the endpoint does not rely on that convention being followed.)
+         */
+        get: operations["getRepoAcpxConfig"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1503,6 +1516,11 @@ export interface components {
         RepoAlertsUpdate: components["schemas"]["RepoAlerts"];
         /** @description Body of `PATCH /api/v1/repos/{name}/infra`. */
         RepoInfraUpdate: components["schemas"]["RepoInfra"];
+        /** @description Response of `GET /api/v1/repos/{name}/acpx-config`. */
+        RepoAcpxConfigView: {
+            /** @description The repo's stored acpx-config YAML. */
+            acpxConfig: string;
+        };
         /**
          * @description Body of `PATCH /api/v1/repos/{name}/acpx-config`. Carries the whole
          *     acpx-config YAML; it replaces the stored one wholesale.
@@ -1623,6 +1641,14 @@ export interface components {
              */
             reviewsPR: boolean;
             /**
+             * Format: int32
+             * @description How many times a `reviewsPR` prompt may hand an issue back with
+             *     findings before it escalates to `NeedSupervisor`. Each round costs
+             *     a coding run, a CI round-trip and another review. 0 escalates on
+             *     the first changes-requested verdict instead of handing back.
+             */
+            maxReviewCycles: number;
+            /**
              * @description Name of an entry in the repo's acpx-config `tools:` list whose
              *     overrides apply to every run of this prompt, regardless of the
              *     labels on the issue. This is how one repo runs one phase on one
@@ -1728,6 +1754,14 @@ export interface components {
              *     message is posted as a comment on that PR.
              */
             reviewsPR: boolean;
+            /**
+             * Format: int32
+             * @description How many times a `reviewsPR` prompt may hand an issue back with
+             *     findings before it escalates to `NeedSupervisor`. Each round costs
+             *     a coding run, a CI round-trip and another review. 0 escalates on
+             *     the first changes-requested verdict instead of handing back.
+             */
+            maxReviewCycles: number;
             /**
              * @description Name of an entry in the repo's acpx-config `tools:` list whose
              *     overrides apply to every run of this prompt, regardless of the
@@ -5293,6 +5327,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Error"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RepoStoreUnavailable"];
+        };
+    };
+    getRepoAcpxConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description Repo row name (matches `RepoConfigView.name`). Same identifier the
+                 *     legacy file loader used as the directory basename.
+                 */
+                name: components["parameters"]["RepoName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The repo's acpx-config. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoAcpxConfigView"];
                 };
             };
             401: components["responses"]["Unauthorized"];

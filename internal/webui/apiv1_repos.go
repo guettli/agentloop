@@ -379,6 +379,28 @@ func (h *apiHandler) UpdateRepoWebhook(w http.ResponseWriter, r *http.Request, n
 	})
 }
 
+// GetRepoAcpxConfig returns the repo's acpx-config YAML so the Web UI can edit
+// it in place. It is a separate endpoint from GetRepo, gated on the write
+// scope, because an acpx-config can carry an env: map: anyone who may read it
+// can already rewrite it, and a read-scoped token gets the rest of the repo
+// config without it.
+func (h *apiHandler) GetRepoAcpxConfig(w http.ResponseWriter, r *http.Request, name apiv1.RepoName) {
+	if h.s.cfg.ConfigDB == nil {
+		writeConfigDBUnavailable(w)
+		return
+	}
+	repo, err := h.s.cfg.ConfigDB.LoadOne(r.Context(), name)
+	if errors.Is(err, configdb.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, apiv1.RepoAcpxConfigView{AcpxConfig: repo.AcpxConfigYAML})
+}
+
 // UpdateRepoAcpxConfig replaces the repo's acpx-config YAML — the agent, its
 // flags and the tools: list a prompt's tool: selects from. It is the only way
 // to change it after the repo was created, which is what a per-prompt tool

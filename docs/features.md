@@ -74,9 +74,12 @@ A tool can also be bound to a **prompt** instead of an issue, which is how
 one repo runs one phase on one agent and another phase on a different one —
 see "Per-prompt tools" below.
 
-Declare them under `tools:` in the same acpx-config (set on repo create via
-the `acpxConfig` field, and changed afterwards with
-`PATCH /api/v1/repos/{name}/acpx-config`). Each tool has an
+Declare them under `tools:` in the same acpx-config — the **acpx-config** card
+on the repo's detail page, or `GET`/`PATCH /api/v1/repos/{name}/acpx-config`.
+Both are gated on the *write* scope rather than the read scope: an acpx-config
+can carry an `env:` map, so anyone who reads it should already be able to
+rewrite it. Keep secrets out of `env:` regardless — the worker reads them from
+its Kubernetes Secret (see the example below). Each tool has an
 operator-chosen `name` and `label`, both required and unique, plus any
 of the base fields to override:
 

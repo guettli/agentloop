@@ -13,19 +13,6 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// maxReviewCycles bounds how many times a ReviewsPR prompt may send an issue
-// back to the coding agent before the issue is escalated to NeedSupervisor.
-// Each cycle costs a full code run plus a CI round-trip plus another review,
-// so a reviewer and a coder that disagree must not be allowed to trade the
-// issue back and forth indefinitely.
-//
-// Deliberately a constant rather than a per-prompt knob: the maintainer's
-// call on the original request was "pick a default, we adapt later"
-// (issue #594), and every configurable budget is one more field on an
-// already wide prompt schema. Promote it to config when experience says the
-// default is wrong.
-const maxReviewCycles = 2
-
 // reviewFindingsKey is the per-issue meta key holding the reviewer's findings
 // while the issue travels back to the coding prompt. startOne folds it into
 // the next coding run's prompt and clears it once that run is dispatched, so
@@ -68,7 +55,7 @@ func reviewPRSection(pr *tracker.PR, headBranch string) string {
 
 // reviewFindingsSection is the advisory appended to a coding run that was
 // re-queued by a review. The findings are the reviewer's own final message.
-func reviewFindingsSection(findings string, cycle int) string {
+func reviewFindingsSection(findings string, cycle, budget int) string {
 	return fmt.Sprintf(
 		"\n\n---\n\n## agentloop: review findings\n\n"+
 			"A reviewing agent looked at your pull request and asked for changes "+
@@ -76,7 +63,7 @@ func reviewFindingsSection(findings string, cycle int) string {
 			"push; do not open a new PR. If you disagree with a point, say so in "+
 			"your final message and explain why rather than silently skipping it.\n\n"+
 			"%s\n",
-		cycle, maxReviewCycles, findings)
+		cycle, budget, findings)
 }
 
 // reviewPRFor resolves the code PR a ReviewsPR prompt is about. It mirrors the
@@ -125,7 +112,23 @@ func (r *Runner) pendingReviewFindings(n int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return reviewFindingsSection(findings, cycle), nil
+	return reviewFindingsSection(findings, cycle, r.reviewCycleBudget()), nil
+}
+
+// reviewCycleBudget is the cycle budget of the loop's ReviewsPR prompt. It is
+// read from the prompt set rather than passed in because the run that consumes
+// the findings belongs to the *coding* prompt — the budget it reports is the
+// reviewer's, so the coding agent knows how many rounds are left.
+//
+// A loop with no ReviewsPR prompt has no findings to consume, so the zero
+// fallback is unreachable in practice.
+func (r *Runner) reviewCycleBudget() int {
+	for _, p := range r.Repo.Prompts {
+		if p.ReviewsPR {
+			return p.MaxReviewCycles
+		}
+	}
+	return 0
 }
 
 // consumeReviewFindings clears the findings once the coding run that received
@@ -150,13 +153,13 @@ func clearReviewState(st *meta.Store) {
 // for the coding run the route hands off to. It reports whether the budget is
 // exhausted, in which case the caller escalates instead of applying the route:
 // a reviewer and a coder that cannot converge need a human, not another lap.
-func (r *Runner) recordReviewChangesRequested(n int, findings string) (exhausted bool, cycle int, err error) {
+func (r *Runner) recordReviewChangesRequested(n, budget int, findings string) (exhausted bool, cycle int, err error) {
 	st := r.store(n)
 	count, err := readCounter(st, reviewCyclesKey)
 	if err != nil {
 		return false, 0, err
 	}
-	if count >= maxReviewCycles {
+	if count >= budget {
 		return true, count, nil
 	}
 	next := count + 1
@@ -200,7 +203,7 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 		return false, nil
 	}
 	if next := r.promptByInputLabel(target); next != nil && next != p {
-		exhausted, cycle, err := r.recordReviewChangesRequested(n, findings)
+		exhausted, cycle, err := r.recordReviewChangesRequested(n, p.MaxReviewCycles, findings)
 		if err != nil {
 			return false, err
 		}
@@ -210,10 +213,10 @@ func (r *Runner) applyReviewRoute(ctx context.Context, p *config.Prompt, issue f
 				"agentloop: the %s prompt asked for changes again after %d round(s); "+
 					"the reviewing and coding agents are not converging, so this needs a human. "+
 					"The latest review is on the pull request.",
-				p.Name, maxReviewCycles))
+				p.Name, p.MaxReviewCycles))
 		}
 		slog.InfoContext(ctx, "review requested changes; handing back to the coding prompt",
-			"component", "review", "issue", n, "cycle", cycle, "budget", maxReviewCycles,
+			"component", "review", "issue", n, "cycle", cycle, "budget", p.MaxReviewCycles,
 			"target", target)
 		r.stats.reviewChangesRequested++
 		return false, nil

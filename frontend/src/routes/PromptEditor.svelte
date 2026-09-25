@@ -55,6 +55,7 @@
   let parkingLabels = $state(untrack(() => (prompt.parkingLabels ?? []).join(", ")));
   let reportIssue = $state(untrack(() => prompt.reportIssue));
   let reviewsPR = $state(untrack(() => prompt.reviewsPR));
+  let maxReviewCycles = $state(untrack(() => prompt.maxReviewCycles));
   let tool = $state(untrack(() => prompt.tool));
   let body = $state(untrack(() => prompt.body));
   // Routes are round-tripped as newline-separated `token = label` lines so the
@@ -126,6 +127,7 @@
         .filter((s) => s.length > 0),
       reportIssue,
       reviewsPR,
+      maxReviewCycles: Number(maxReviewCycles) || 0,
       tool,
       routes,
       body,
@@ -280,6 +282,10 @@
       <label class="field">
         <span>Max OOM retries</span>
         <input type="number" min="0" bind:value={maxOOMRetries} />
+      </label>
+      <label class="field">
+        <span>Max review cycles <span class="muted">(hand-backs before escalating; 0 = never hand back)</span></span>
+        <input type="number" min="0" bind:value={maxReviewCycles} />
       </label>
       <label class="field row" style="align-items:center;gap:0.5rem">
         <input type="checkbox" style="width:auto" bind:checked={reviewsPR} />

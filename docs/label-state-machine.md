@@ -205,10 +205,13 @@ bypass the review: the `code` prompt's `no-change` route (there is no PR to
 review) and a PR that merged while the CI gate was still waiting (there is
 nothing left to block).
 
-`changes-requested` is bounded: after **2** rounds the issue goes to a human
-instead of starting another code + CI + review lap. The counter resets when a
-review approves and at escalation, so clearing `NeedSupervisor` starts a fresh
-round. A reviewer and a coder that are not converging need a person.
+`changes-requested` is bounded by the review prompt's `maxReviewCycles`
+(default **2**): after that many rounds the issue goes to a human instead of
+starting another code + CI + review lap. The counter resets when a review
+approves and at escalation, so clearing `NeedSupervisor` starts a fresh round.
+`maxReviewCycles: 0` escalates on the first hand-back — useful for an
+annotate-only review that should never re-queue the coder. A reviewer and a
+coder that are not converging need a person.
 
 ### Reviewing with a different agent
 
@@ -241,9 +244,10 @@ Note that a tool override replaces `globalArgs` wholesale, which is usually
 what you want — a base config that pins an Anthropic model must not leak that
 flag into a Gemini run.
 
-The `tools:` list lives in the repo's acpx-config, which is edited with
-`PATCH /api/v1/repos/{name}/acpx-config`; the per-prompt `tool:` is a field on
-the prompt editor.
+The `tools:` list lives in the repo's acpx-config, edited in the **acpx-config**
+card on the repo's detail page (`GET`/`PATCH /api/v1/repos/{name}/acpx-config`,
+both gated on the write scope because the config can carry an `env:` map); the
+per-prompt `tool:` is a field on the prompt editor.
 
 ### What the reviewer sees
 

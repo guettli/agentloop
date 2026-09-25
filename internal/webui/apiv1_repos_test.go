@@ -213,6 +213,8 @@ func TestAPIv1ReposConfigDBUnavailable(t *testing.T) {
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
+		{http.MethodGet, "/api/v1/repos/demo/acpx-config"},
+		{http.MethodPatch, "/api/v1/repos/demo/acpx-config"},
 		{http.MethodPatch, "/api/v1/repos/demo/webhook"},
 	} {
 		t.Run(e.method+" "+e.path, func(t *testing.T) {
@@ -451,6 +453,8 @@ func TestAPIv1ReposUnauthenticated(t *testing.T) {
 		{http.MethodPatch, "/api/v1/repos/demo/identity"},
 		{http.MethodPatch, "/api/v1/repos/demo/alerts"},
 		{http.MethodPatch, "/api/v1/repos/demo/infra"},
+		{http.MethodGet, "/api/v1/repos/demo/acpx-config"},
+		{http.MethodPatch, "/api/v1/repos/demo/acpx-config"},
 		{http.MethodPatch, "/api/v1/repos/demo/webhook"},
 	}
 	for _, e := range endpoints {
@@ -1084,5 +1088,36 @@ func TestAPIv1UpdateRepoAcpxConfigRejectsBadYAML(t *testing.T) {
 	}
 	if after.AcpxConfigYAML != before.AcpxConfigYAML {
 		t.Errorf("a rejected edit must not be stored: %q", after.AcpxConfigYAML)
+	}
+}
+
+// The acpx-config is readable on its own write-scoped endpoint so the Web UI
+// can edit it in place; it stays out of RepoConfigView deliberately.
+func TestAPIv1GetRepoAcpxConfig(t *testing.T) {
+	s, _ := newTestServerWithConfigDB(t)
+	yaml := "agent: claude\ntools:\n  - {name: gemini, label: ai/gemini, agent: gemini}\n"
+	body, err := json.Marshal(apiv1.RepoAcpxConfigUpdate{AcpxConfig: yaml})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := authedAPI(t, s, http.MethodPatch, "/api/v1/repos/demo/acpx-config", string(body)); w.Code != http.StatusOK {
+		t.Fatalf("seed PATCH: status %d, body=%s", w.Code, w.Body.String())
+	}
+
+	w := authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo/acpx-config", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body=%s", w.Code, w.Body.String())
+	}
+	var got apiv1.RepoAcpxConfigView
+	decode(t, w, &got)
+	if got.AcpxConfig != yaml {
+		t.Errorf("acpxConfig = %q, want %q", got.AcpxConfig, yaml)
+	}
+
+	// The general repo read must not carry it: that endpoint is reachable with
+	// a read-only token.
+	wr := authedAPI(t, s, http.MethodGet, "/api/v1/repos/demo", "")
+	if strings.Contains(wr.Body.String(), "acpxConfig") {
+		t.Errorf("GET /repos/{name} must not expose acpxConfig: %s", wr.Body.String())
 	}
 }

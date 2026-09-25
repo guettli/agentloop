@@ -241,6 +241,7 @@ func applyPromptUpdate(p *config.Prompt, name string, body apiv1.PromptUpdate) {
 	p.ParkingLabels = cloneNonEmpty(body.ParkingLabels)
 	p.ReportIssue = body.ReportIssue
 	p.ReviewsPR = body.ReviewsPR
+	p.MaxReviewCycles = int(body.MaxReviewCycles)
 	p.Tool = body.Tool
 	p.Routes = cloneStringMap(body.Routes)
 	p.Body = body.Body
@@ -278,6 +279,7 @@ func toAPIPromptView(p *config.Prompt, builtin bool) apiv1.PromptView {
 		ParkingLabels:               stringSliceOrEmpty(p.ParkingLabels),
 		ReportIssue:                 p.ReportIssue,
 		ReviewsPR:                   p.ReviewsPR,
+		MaxReviewCycles:             int32(p.MaxReviewCycles),
 		Tool:                        p.Tool,
 		Routes:                      stringMapOrEmpty(p.Routes),
 		Body:                        p.Body,

@@ -106,6 +106,15 @@ const DefaultMaxTimeouts = 3
 // Zero disables OOM retry — a single OOM escalates immediately. See issue #1175.
 const DefaultMaxOOMRetries = 1
 
+// DefaultMaxReviewCycles caps how many times a ReviewsPR prompt may hand an
+// issue back to the coding prompt (its "changes requested" verdict) before the
+// issue is escalated to NeedSupervisor. Each cycle costs a full coding run, a
+// CI round-trip and another review, so a reviewer and a coder that disagree
+// must not trade the issue back and forth indefinitely. Zero means a
+// changes-requested verdict escalates immediately instead of ever handing back.
+// See issue #1373.
+const DefaultMaxReviewCycles = 2
+
 // DefaultMaxCIFixes caps how many times the loop runner may resume the same
 // acpx session to fix a CI failure on the PR before escalating to
 // NeedSupervisor. Only consulted when CIGateLabel is set. Zero disables CI-fix
@@ -432,6 +441,13 @@ type Prompt struct {
 	// rather than reviewing the base branch.
 	ReviewsPR bool
 
+	// MaxReviewCycles caps how many times this prompt may hand an issue back
+	// to another prompt with review findings before the issue is escalated
+	// to NeedSupervisor. Defaults to DefaultMaxReviewCycles. Only consulted
+	// when ReviewsPR is set. Zero escalates on the first changes-requested
+	// verdict instead of handing back at all.
+	MaxReviewCycles int
+
 	// Tool names an entry in the loop's acpx-config `tools:` list (see
 	// agent.ToolConfig) whose overrides are applied to every run of THIS
 	// prompt, regardless of the labels on the issue. Empty (the default)
@@ -486,6 +502,7 @@ type frontMatter struct {
 	UpdateIssueBody             *bool             `yaml:"updateIssueBody"`
 	ReportIssue                 *bool             `yaml:"reportIssue"`
 	ReviewsPR                   *bool             `yaml:"reviewsPR"`
+	MaxReviewCycles             *int              `yaml:"maxReviewCycles"`
 	Tool                        string            `yaml:"tool"`
 	Default                     string            `yaml:"default"`
 }
@@ -538,6 +555,7 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 		ParkingLabels:               fm.ParkingLabels,
 		Tool:                        fm.Tool,
 		ReviewsPR:                   fm.ReviewsPR != nil && *fm.ReviewsPR,
+		MaxReviewCycles:             DefaultMaxReviewCycles,
 		Body:                        strings.TrimSpace(string(body)),
 	}
 	if fm.MergeMethod != "" {
@@ -612,6 +630,9 @@ func parsePrompt(name, pathLabel string, content []byte) (*Prompt, error) {
 	if fm.MaxPRFeedback != nil {
 		p.MaxPRFeedback = *fm.MaxPRFeedback
 	}
+	if fm.MaxReviewCycles != nil {
+		p.MaxReviewCycles = *fm.MaxReviewCycles
+	}
 
 	if err := applyDefault(p, &fm, pathLabel); err != nil {
 		return nil, err
@@ -684,6 +705,9 @@ func (p *Prompt) validate() error {
 	}
 	if p.MaxPRFeedback < 0 {
 		return fmt.Errorf("maxPRFeedback must be >= 0, got %d", p.MaxPRFeedback)
+	}
+	if p.MaxReviewCycles < 0 {
+		return fmt.Errorf("maxReviewCycles must be >= 0, got %d", p.MaxReviewCycles)
 	}
 	if p.CIGateLabel != "" {
 		if !strings.HasPrefix(p.CIGateLabel, LabelNamespace) {

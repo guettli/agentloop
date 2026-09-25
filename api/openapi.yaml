@@ -1974,6 +1974,42 @@ paths:
           $ref: "#/components/responses/RepoStoreUnavailable"
 
   /api/v1/repos/{name}/acpx-config:
+    get:
+      operationId: getRepoAcpxConfig
+      tags: [repos]
+      summary: Read a repo's acpx-config YAML.
+      description: |
+        Returns the acpx-config the daemon parses before dispatching each run,
+        so the Web UI can edit it in place rather than asking the operator to
+        retype the whole thing.
+
+        Deliberately **not** part of `RepoConfigView` and deliberately gated on
+        the *write* scope: an acpx-config can carry an `env:` map, so anyone who
+        reads it should already be able to rewrite it. A `read`-scoped token
+        gets the rest of the repo config without this. (Secrets belong in the
+        worker's Kubernetes Secret, not in `env:` — see docs/features.md — but
+        the endpoint does not rely on that convention being followed.)
+      security:
+        - cookieAuth: []
+        - bearerAuth: [act]
+      parameters:
+        - $ref: "#/components/parameters/RepoName"
+      responses:
+        "200":
+          description: The repo's acpx-config.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoAcpxConfigView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RepoStoreUnavailable"
+
     patch:
       operationId: updateRepoAcpxConfig
       tags: [repos]
@@ -2683,6 +2719,17 @@ components:
       allOf:
         - $ref: "#/components/schemas/RepoInfra"
 
+    RepoAcpxConfigView:
+      type: object
+      description: |
+        Response of `GET /api/v1/repos/{name}/acpx-config`.
+      additionalProperties: false
+      required: [acpxConfig]
+      properties:
+        acpxConfig:
+          type: string
+          description: The repo's stored acpx-config YAML.
+
     RepoAcpxConfigUpdate:
       type: object
       description: |
@@ -2752,6 +2799,7 @@ components:
         - parkingLabels
         - reportIssue
         - reviewsPR
+        - maxReviewCycles
         - tool
         - routes
         - body
@@ -2883,6 +2931,15 @@ components:
             (the per-issue clone is reset to the base branch on every start,
             so the agent would otherwise review the wrong tree) and its final
             message is posted as a comment on that PR.
+        maxReviewCycles:
+          type: integer
+          format: int32
+          minimum: 0
+          description: |
+            How many times a `reviewsPR` prompt may hand an issue back with
+            findings before it escalates to `NeedSupervisor`. Each round costs
+            a coding run, a CI round-trip and another review. 0 escalates on
+            the first changes-requested verdict instead of handing back.
         tool:
           type: string
           description: |
@@ -2952,6 +3009,7 @@ components:
         - parkingLabels
         - reportIssue
         - reviewsPR
+        - maxReviewCycles
         - tool
         - routes
         - body
@@ -3063,6 +3121,15 @@ components:
             (the per-issue clone is reset to the base branch on every start,
             so the agent would otherwise review the wrong tree) and its final
             message is posted as a comment on that PR.
+        maxReviewCycles:
+          type: integer
+          format: int32
+          minimum: 0
+          description: |
+            How many times a `reviewsPR` prompt may hand an issue back with
+            findings before it escalates to `NeedSupervisor`. Each round costs
+            a coding run, a CI round-trip and another review. 0 escalates on
+            the first changes-requested verdict instead of handing back.
         tool:
           type: string
           description: |

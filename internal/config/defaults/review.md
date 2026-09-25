@@ -4,6 +4,7 @@ inProcessLabel: loop/review-in-process
 outputLabel: loop/review-done
 reviewsPR: true
 maxPRFeedback: 0
+maxReviewCycles: 2
 concurrency: 1
 routes:
   approve: loop/code-done
@@ -51,4 +52,6 @@ for the PR's reader: lead with the verdict, then the findings.
 
 Ask for changes only when you would block the merge over it. A review that
 asks for changes costs a full code + CI cycle, and the number of cycles is
-capped — spend them on defects, not preferences.
+capped (`maxReviewCycles`, 2 by default) — spend them on defects, not
+preferences. Once the cap is reached the issue goes to a human instead of
+being reviewed again.

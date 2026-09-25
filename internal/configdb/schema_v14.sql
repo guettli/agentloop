@@ -17,3 +17,8 @@
 -- agent would review the wrong tree) and its final message is posted on the PR.
 ALTER TABLE prompt ADD COLUMN tool TEXT NOT NULL DEFAULT '';
 ALTER TABLE prompt ADD COLUMN reviews_pr INTEGER NOT NULL DEFAULT 0;
+
+-- `max_review_cycles` bounds how many times such a prompt may hand an issue
+-- back with findings before it escalates. Only consulted when reviews_pr is
+-- set, so the default is irrelevant to every existing row.
+ALTER TABLE prompt ADD COLUMN max_review_cycles INTEGER NOT NULL DEFAULT 2;

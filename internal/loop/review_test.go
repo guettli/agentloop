@@ -43,16 +43,17 @@ func codeGatedToReviewPrompt() *config.Prompt {
 
 func prReviewPrompt() *config.Prompt {
 	return &config.Prompt{
-		Name:           "review",
-		InputLabel:     "loop/review",
-		InProcessLabel: "loop/review-in-process",
-		OutputLabel:    "loop/review-done",
-		ReviewsPR:      true,
-		MaxPRFeedback:  0,
-		OpenOnly:       true,
-		Concurrency:    1,
-		Timeout:        config.DefaultTimeout,
-		MaxRestarts:    config.DefaultMaxRestarts,
+		Name:            "review",
+		InputLabel:      "loop/review",
+		InProcessLabel:  "loop/review-in-process",
+		OutputLabel:     "loop/review-done",
+		ReviewsPR:       true,
+		MaxPRFeedback:   0,
+		MaxReviewCycles: config.DefaultMaxReviewCycles,
+		OpenOnly:        true,
+		Concurrency:     1,
+		Timeout:         config.DefaultTimeout,
+		MaxRestarts:     config.DefaultMaxRestarts,
 		Routes: map[string]string{
 			"approve":           "loop/code-done",
 			"changes-requested": "loop/code",
@@ -228,7 +229,7 @@ func TestReviewCycleBudgetEscalates(t *testing.T) {
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.store(1).Set(reviewCyclesKey, strconv.Itoa(maxReviewCycles)); err != nil {
+	if err := r.store(1).Set(reviewCyclesKey, strconv.Itoa(config.DefaultMaxReviewCycles)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -381,5 +382,33 @@ func TestEnsureLabelsDoesNotRedescribeOwnedRouteTargets(t *testing.T) {
 	desc := f.labelDesc["loop/code-done"]
 	if strings.Contains(desc, "review") {
 		t.Fatalf("loop/code-done must keep the coding prompt's own description, got %q", desc)
+	}
+}
+
+// maxReviewCycles: 0 means "never hand back" — a changes-requested verdict
+// escalates on the spot, matching how every sibling budget reads zero.
+func TestReviewZeroCycleBudgetEscalatesImmediately(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := newRunner(t, f, stub(t, "sleep 0.1\ntrue"))
+	review := prReviewPrompt()
+	review.MaxReviewCycles = 0
+	r.Repo.Prompts = []*config.Prompt{codeGatedToReviewPrompt(), review}
+	f.prsByPrefix["issue-1-"] = &tracker.PR{
+		Number: 7, Head: "issue-1-foo", Base: "main", HeadSHA: "abc123",
+		HTMLURL: "https://forge.example/pr/7",
+	}
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+
+	finishReviewWith(t, f, r, "Needs work.\n\n<!-- loop-route: changes-requested -->")
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("a zero cycle budget must escalate on the first hand-back: %v", got)
+	}
+	if _, ok, _ := r.store(1).Get(reviewFindingsKey); ok {
+		t.Fatal("no findings should be stashed when the budget forbids a hand-back")
 	}
 }
