@@ -733,9 +733,11 @@ func RateLimitReset(msg string, now time.Time) (time.Time, bool) {
 // root-owned emptyDir directly at $HOME/.acpx/queues, so acpx's uid-1000
 // ensureQueueDir chmod hit EPERM and the queue-owner process died silently on
 // every single run for ~15 hours across the fleet. No retry ever succeeded.
-// That class is now fixed at the mount (see internal/k8s.isolateAcpxQueueDir
-// and issue #814) and caught at the worker preflight (issue #816) with a
-// message that names the cause outright, before acpx is even invoked.
+// That class is caught at the worker preflight (issue #816) with a message
+// that names the cause outright, before acpx is even invoked. (The former
+// per-Pod .acpx mount isolation was removed once PV-free workers became the
+// only mode — a per-Pod emptyDir $HOME needs no isolation, and its root-owned
+// mount points broke acpx's own chmod; see the acpx-sessions fix.)
 //
 // What remains matched by this substring is a hypothesised startup race we
 // have never observed in production: acpx spawns the queue-owner detached with

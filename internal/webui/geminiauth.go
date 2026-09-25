@@ -23,16 +23,19 @@ import (
 // OpenClaw — whose acpx is the same launcher we use — recommends: an API key or
 // Vertex AI, never OAuth.
 //
-// geminiAuth persists the key where the CLI reads it: $HOME/.gemini/.env as
-// GEMINI_API_KEY. The .gemini directory is part of runstore.CredentialEntries,
-// so the key rides the same fleet-global credential blob a PV-free worker pulls
-// from the leader (issue #1089) — no separate Kubernetes Secret. The worker
-// must run gemini with GEMINI_CLI_TRUST_WORKSPACE=true (set in the gemini tool's
-// acpx-config env) so the CLI trusts the clone and loads ~/.gemini/.env.
+// geminiAuth writes the key to the leader's $HOME/.gemini/.env as
+// GEMINI_API_KEY.
+//
+// SUPERSEDED / pending removal (see issue): workers no longer receive Gemini's
+// key via this file. The fleet key is delivered as the GEMINI_API_KEY env var
+// from the `agentloop-worker-env` Secret (sops-managed in gitops, injected on
+// every worker via injectSecretEnvFrom), and `.gemini` was removed from
+// runstore.CredentialEntries (it used to sync the leader's entire ~/.gemini tree
+// to workers). So a key set through this card lands on the leader but is NOT
+// synced to workers. The card is retained only until it is removed.
 //
 // There is no session or child process to manage, so this is a plain
-// read/validate/write of one file — the reconnect page just needs a status and
-// a "save key" action mirroring the Claude page's shape.
+// read/validate/write of one file.
 
 // geminiKeyEnvVar is the env var the Gemini CLI reads its AI Studio key from.
 const geminiKeyEnvVar = "GEMINI_API_KEY"
