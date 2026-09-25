@@ -213,6 +213,20 @@ type Registry struct {
 	dispatchFailures       metric.Int64Counter
 	lastSuccessfulDispatch metric.Int64Gauge
 
+	// runFailures counts agent runs that finished as a failure, labelled by loop
+	// and error_kind (infra|timeout|oom|rate_limit|other and the finer ACP kinds
+	// finishOne stamps, e.g. queue_dir_preflight_failed). It closes the gap the
+	// other failure signals leave for the environment-preflight class: a worker
+	// that starts a Pod and then dies on a preflight (the acpx chmod EPERM broke
+	// every run in agentloop#1378) escalates to NeedSupervisor but moves no
+	// alertable delta — finished_fail lacks the kind, dispatch_failures fires only
+	// pre-Pod, and issues.need_supervisor sits at a standing level nobody pages
+	// on. A sustained rate of one preflight kind here is the signal a whole class
+	// of runs is failing the same way. (The "other" bucket is broader — it also
+	// catches read-error and pre-Pod dispatch cases already counted elsewhere —
+	// so alert on the specific *_preflight_failed kinds, not on "other".)
+	runFailures metric.Int64Counter
+
 	// forgemirror + webhook instruments, incremented continuously by the
 	// Reconciler / mirror / webhook receiver rather than folded in per tick.
 	forgeReconcile      metric.Int64Counter
@@ -311,6 +325,8 @@ func NewRegistry() *Registry {
 
 		dispatchFailures:       int64Counter(m, "agentloop.dispatch_failures", "Worker dispatches that failed before a Pod was created, by loop and reason (rbac_forbidden|legacy_secret|template|other). A pre-Pod failure moves no other counter, so a non-zero rate here is the only signal a loop cannot start workers at all."),
 		lastSuccessfulDispatch: int64Gauge(m, "agentloop.last_successful_dispatch_timestamp", "Unix time a worker was last successfully dispatched (Job created) for a loop. Advances only on a real dispatch (unlike tick.last_finish); alert on time() - this while the loop has open input.", "s"),
+
+		runFailures: int64Counter(m, "agentloop.run_failures", "Agent runs that finished as a failure, by loop and error_kind. Unlike dispatch_failures (pre-Pod only) or finished_fail (no kind) this carries the classification, so an alert can fire on a sustained rate of one infra-class kind (queue_dir_preflight_failed|infra|oom|timeout) that breaks every run."),
 
 		forgeReconcile:      int64Counter(m, "forgemirror.reconcile", "Reconciler GETs by result (ok|error)."),
 		forgeReconcileStuck: int64Counter(m, "forgemirror.reconcile_stuck", "Dirty keys crossing a repeated-failure milestone (issue #672)."),
@@ -539,6 +555,48 @@ func (r *Registry) IncDispatchFailure(loop, reason string) {
 	}
 	r.dispatchFailures.Add(context.Background(), 1, metric.WithAttributes(
 		attribute.String("loop", loop), attribute.String("reason", reason)))
+}
+
+// IncRunFailure counts one agent run that finished as a failure for loop,
+// labelled by errorKind (the same classification finishOne stamps on the run's
+// span and "run outcome" log). The kind is sanitized (see sanitizeErrorKind)
+// before it becomes a label, so a misbehaving ACP adapter cannot explode series
+// cardinality on the shared TSDB. This is the delta the alerting rule watches
+// for a whole class of runs failing the same way (see docs/alerting).
+func (r *Registry) IncRunFailure(loop, errorKind string) {
+	if r == nil {
+		return
+	}
+	r.runFailures.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("loop", loop), attribute.String("error_kind", sanitizeErrorKind(errorKind))))
+}
+
+// sanitizeErrorKind bounds the cardinality of the run_failures error_kind label.
+// On the generic failure path that value is acpx's error.data.errorKind, passed
+// through verbatim (internal/agent/result.go), so the set is only as bounded as
+// an external binary keeps it. A well-behaved kind is a short lowercase slug
+// (infra, timeout, queue_dir_preflight_failed, …); anything else — free text, an
+// embedded id or path, an overlong string, upper-case — is collapsed to "other"
+// so a single misbehaving adapter can never mint unbounded time series. A
+// slug-shaped kind passes through unchanged, so a future *_preflight_failed kind
+// still reaches the alert with no code change. Empty (a success reached this by
+// mistake, or an unclassified failure) also becomes "other".
+func sanitizeErrorKind(kind string) string {
+	if kind == "" || len(kind) > 40 {
+		return "other"
+	}
+	for _, c := range kind {
+		if !isSlugChar(c) {
+			return "other"
+		}
+	}
+	return kind
+}
+
+// isSlugChar reports whether c may appear in a sanitized error_kind slug:
+// lowercase ASCII letters, digits, underscore or hyphen.
+func isSlugChar(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
 // RecordDispatchSuccess stamps loop's most recent successful worker-Pod
