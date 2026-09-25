@@ -586,11 +586,17 @@ func sanitizeErrorKind(kind string) string {
 		return "other"
 	}
 	for _, c := range kind {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+		if !isSlugChar(c) {
 			return "other"
 		}
 	}
 	return kind
+}
+
+// isSlugChar reports whether c may appear in a sanitized error_kind slug:
+// lowercase ASCII letters, digits, underscore or hyphen.
+func isSlugChar(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
 // RecordDispatchSuccess stamps loop's most recent successful worker-Pod
