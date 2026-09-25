@@ -782,6 +782,16 @@ func (c *CachedClient) CreateComment(ctx context.Context, number int, body strin
 	return nil
 }
 
+// CreatePRComment forwards the write and invalidates the PULL-REQUEST comment
+// bucket — the whole reason it is separate from CreateComment (issue #1373).
+func (c *CachedClient) CreatePRComment(ctx context.Context, prNumber int, body string) error {
+	if err := c.under.CreatePRComment(ctx, prNumber, body); err != nil {
+		return err
+	}
+	_ = c.mirror.MarkDirty(forgemirror.CommentsKey("pr", prNumber))
+	return nil
+}
+
 func (c *CachedClient) UpdateIssueBody(ctx context.Context, number int, body string) error {
 	// Skip the live PATCH when the body already matches what the mirror holds.
 	// Callers re-render a managed section into the issue body every tick and

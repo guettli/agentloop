@@ -43,6 +43,7 @@ The default workflow is embedded in the binary:
 |--------|-------------|------------------|-----------------------|------------------------|-------------|
 | plan   | `loop/plan` | `loop/plan-done` | `loop/plan-questions` | —                      | >1          |
 | code   | `loop/code` | `loop/code-done` | —                     | `loop/code-ci-pending` | 1           |
+| review | `loop/review` | `loop/review-done` | —                 | —                      | 1           |
 | monitoring-report | `loop/monitoring-report` | `loop/monitoring-report-reviewed` | — | — | 1 |
 | alert-report | `loop/alert-report` | `loop/alert-report-reviewed` | — | — | 1 |
 | sre | `loop/sre` | `loop/sre-reviewed` | — | `loop/sre-ci-pending` | 1 |
@@ -169,6 +170,99 @@ options: **Enable auto-merge** (adds the label so agentloop merges as
 soon as CI is green), **Review PR** (opens the PR in the forge) and
 **Request changes** (focuses the comment box; a comment resumes the
 coding agent).
+
+## Built-in `review` prompt
+
+The `review` prompt is the optional **agent review step** between "CI is
+green" and "ready to merge" (issue #1373): a second agent reads the diff the
+coding agent produced and decides whether it should land.
+
+It is **inert until a repo opts in**. Point the `code` prompt's
+`ciPassLabel` at `loop/review` and the CI-pass transition hands the issue to
+the reviewer instead of straight to `loop/code-done`:
+
+```
+loop/code → loop/code-ci-pending → (CI green) → loop/review → verdict
+```
+
+The reviewer emits one of three routes:
+
+| Route token | Target | Effect |
+|-------------|--------|--------|
+| `approve` | `loop/code-done` | the change is good — the issue lands in the coding prompt's terminal state, where auto-merge (or the human's merge) takes over |
+| `changes-requested` | `loop/code` | concrete defects — the findings are stashed and folded into the coding agent's next run, which re-opens the CI gate and is reviewed again |
+| `blocked` | `NeedSupervisor` | the change cannot be judged, or is wrong in a way notes cannot fix |
+
+A run that emits **no** route has not decided anything, so it escalates to
+`NeedSupervisor` rather than parking on `loop/review-done` — a state no poll
+acts on and no UI offers an action for. (`loop/review-done` remains the
+prompt's declared terminus; nothing routes there today.)
+
+**Auto-merge is gated positionally, not by new code.** `pollAutoMerge` only
+scans the coding prompt's `outputLabel`, and with the gate wired that label is
+reachable only through the reviewer's `approve` route. Two paths deliberately
+bypass the review: the `code` prompt's `no-change` route (there is no PR to
+review) and a PR that merged while the CI gate was still waiting (there is
+nothing left to block).
+
+`changes-requested` is bounded by the review prompt's `maxReviewCycles`
+(default **2**): after that many rounds the issue goes to a human instead of
+starting another code + CI + review lap. The counter resets when a review
+approves and at escalation, so clearing `NeedSupervisor` starts a fresh round.
+`maxReviewCycles: 0` escalates on the first hand-back — useful for an
+annotate-only review that should never re-queue the coder. A reviewer and a
+coder that are not converging need a person.
+
+### Reviewing with a different agent
+
+The point of the step is **model diversity** — one agent writes, a different
+one reviews. A prompt's `tool:` names an entry in the repo's acpx-config
+`tools:` list and applies to every run of that prompt:
+
+```yaml
+# acpx-config
+agent: claude
+globalArgs: [--approve-all, --model, "opus[1m]"]
+tools:
+  - {name: gemini, label: ai/gemini, agent: gemini, globalArgs: [--approve-all]}
+```
+
+```yaml
+# the review prompt's front-matter
+tool: gemini
+```
+
+`tool:` is the per-phase counterpart of the per-issue tool **label**. A label
+routes a whole issue to one agent, which cannot express "code on Claude,
+review on Gemini" — one issue carries the same labels through plan, code and
+review. When both apply, the prompt's `tool:` wins for that prompt's runs.
+Naming a tool the acpx-config does not declare is a config-load error, never a
+silent fallback to the base agent: a review that quietly ran on the model that
+wrote the code is worth less than no review.
+
+Note that a tool override replaces `globalArgs` wholesale, which is usually
+what you want — a base config that pins an Anthropic model must not leak that
+flag into a Gemini run.
+
+The `tools:` list lives in the repo's acpx-config, edited in the **acpx-config**
+card on the repo's detail page (`GET`/`PATCH /api/v1/repos/{name}/acpx-config`,
+both gated on the write scope because the config can carry an `env:` map); the
+per-prompt `tool:` is a field on the prompt editor.
+
+### What the reviewer sees
+
+The per-issue clone is reset to the base branch at the start of every run, so
+a `reviewsPR` prompt gets an `## agentloop: pull request under review` section
+naming the PR, its head branch (already fetched) and its base — without it the
+agent would review the base tree and report that it found nothing wrong. An
+issue with no code PR escalates instead of dispatching.
+
+The verdict is posted as a comment **on the pull request**, through the tracker
+(so the redaction boundary still applies) and prefixed with the `agentloop:`
+marker every comment the loop writes carries. That prefix is what stops the
+review coming back on the next tick as "new maintainer feedback" and
+relaunching the coding agent: the comment is posted by the loop's own
+allowlisted account, and the feedback filter skips exactly those comments.
 
 ## Built-in `alert-report` prompt
 

@@ -555,7 +555,7 @@ func (r *Runner) dispatchRepoChat(ctx context.Context, chatID string) error {
 	session := r.repoChatSession(chatID)
 	info, err := r.dispatch(ctx, issue, agent.StartSpec{
 		Bin:        r.Bin,
-		Config:     r.acpxFor(ctx, forges.Issue{}),
+		Config:     r.acpxFor(ctx, nil, forges.Issue{}),
 		CloneDir:   r.repoChatCloneDir(chatID),
 		Session:    session,
 		PromptPath: promptPath,

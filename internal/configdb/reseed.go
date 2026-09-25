@@ -3,6 +3,7 @@ package configdb
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 
 	"github.com/guettli/agentloop/internal/config"
@@ -92,6 +93,17 @@ func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error
 			if present[name] {
 				continue
 			}
+			if !insertKeepsRepoValid(repo, bases[name]) {
+				// The built-in's routes name labels this repo does not have
+				// — typically because an operator renamed or relabelled the
+				// prompt the default hands off to. Inserting it anyway would
+				// write a row that makes Repo.Validate fail forever, and
+				// LoadAll aborts on the first invalid repo, so one such repo
+				// would take config load down for the whole daemon.
+				slog.WarnContext(ctx, "skipping built-in prompt insert: it would make the repo invalid",
+					"component", "configdb", "repo", repo.Name, "prompt", name)
+				continue
+			}
 			if err := s.addBuiltinPrompt(ctx, repo.Name, bases[name]); err != nil {
 				return nil, err
 			}
@@ -99,6 +111,20 @@ func (s *Store) ReseedBuiltinPrompts(ctx context.Context) ([]ReseedChange, error
 		}
 	}
 	return changes, nil
+}
+
+// insertKeepsRepoValid reports whether adding base to repo's prompt set leaves
+// the repo loadable. A built-in that routes to another prompt's labels (the
+// review prompt hands off to the code prompt's input/output labels) is only
+// valid in a repo that still has those labels, so the insert is checked
+// against this repo rather than assumed.
+//
+// The check is on a shallow copy: repo itself must not gain the prompt when
+// the answer is no.
+func insertKeepsRepoValid(repo *config.Repo, base *config.Prompt) bool {
+	candidate := *repo
+	candidate.Prompts = append(append([]*config.Prompt(nil), repo.Prompts...), base)
+	return candidate.Validate() == nil
 }
 
 // addBuiltinPrompt inserts a whole built-in prompt (row + routes) into repoName

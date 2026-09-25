@@ -132,7 +132,7 @@ func (r *Runner) codePROpenedByLoop(ctx context.Context, pr tracker.PR) (bool, e
 // best-effort with ErrNotFound tolerance: the branch may already be gone (e.g.
 // the PR came from a fork, or a previous tick raced on the delete).
 func (r *Runner) closeCodePR(ctx context.Context, pr tracker.PR) error {
-	if err := r.Tracker.CreateComment(ctx, pr.Number, codePRClosedComment); err != nil {
+	if err := r.Tracker.CreatePRComment(ctx, pr.Number, codePRClosedComment); err != nil {
 		slog.ErrorContext(ctx, "comment on orphan code PR failed",
 			"component", "code-pr", "pr", pr.Number, "err", err)
 	}

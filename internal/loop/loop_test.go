@@ -104,6 +104,11 @@ type fakeTracker struct {
 	// sweep already returned nil.
 	findMergedPRCalls int
 
+	// prCommentCalls counts CreatePRComment invocations, so a test can assert
+	// that a PR comment went through the PR-aware write (which invalidates the
+	// right mirror bucket) rather than the issue one.
+	prCommentCalls int
+
 	// ciStatus maps a head SHA to the CI conclusion GetCIStatus should
 	// return. A missing entry is treated as pending.
 	ciStatus map[string]string
@@ -439,6 +444,13 @@ func (f *fakeTracker) CreateComment(_ context.Context, number int, body string) 
 	}
 	f.comments[number] = append(f.comments[number], body)
 	return nil
+}
+
+// CreatePRComment records into the same map as CreateComment: the fake has one
+// comment surface, and tests assert on f.comments[prNumber].
+func (f *fakeTracker) CreatePRComment(ctx context.Context, prNumber int, body string) error {
+	f.prCommentCalls++
+	return f.CreateComment(ctx, prNumber, body)
 }
 
 func (f *fakeTracker) UpdateIssueBody(_ context.Context, number int, body string) error {

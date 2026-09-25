@@ -19,7 +19,7 @@ var defaultFS embed.FS
 // for harness gaps and files them for the planner (issue #772) — all only fire
 // on issues carrying their inputLabel. Iteration order here is the order
 // built-ins are appended to a loop's prompt set when not overridden.
-var DefaultNames = []string{"plan", "code", "monitoring-report", "alert-report", "sre", "triage", "repo-check", "retro"}
+var DefaultNames = []string{"plan", "code", "review", "monitoring-report", "alert-report", "sre", "triage", "repo-check", "retro"}
 
 // LoadDefaultPrompt parses one of the embedded built-in prompts by name (e.g.
 // "plan"). It returns an error when name is not in DefaultNames.
@@ -111,6 +111,15 @@ func applyDefault(p *Prompt, fm *frontMatter, pathLabel string) error {
 	}
 	if fm.ReportIssue == nil {
 		p.ReportIssue = base.ReportIssue
+	}
+	if fm.Tool == "" {
+		p.Tool = base.Tool
+	}
+	if fm.ReviewsPR == nil {
+		p.ReviewsPR = base.ReviewsPR
+	}
+	if fm.MaxReviewCycles == nil {
+		p.MaxReviewCycles = base.MaxReviewCycles
 	}
 	return nil
 }
