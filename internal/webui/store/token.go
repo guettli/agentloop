@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -139,6 +140,11 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 	wantHash := hashToken(plaintext)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens first: they never expire, have no file to
+	// read, and are the cheapest check on the path. See bootstraptoken.go.
+	if t := s.lookupBootstrapLocked(wantHash, now); t != nil {
+		return t, true, nil
+	}
 	// Fast path: a recent positive lookup is served from memory, avoiding the
 	// per-request directory scan. Expiry is re-checked against now.
 	if e, ok := s.tokenCache[wantHash]; ok && now.Sub(e.cachedAt) < authCacheTTL {
@@ -222,15 +228,17 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 func (s *Store) ListTokens() ([]*Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens are included so the listing is a complete
+	// inventory of what can authenticate, not just of what was minted here.
+	tokens := s.bootstrapTokensLocked()
 	dir := filepath.Join(s.dir, "tokens")
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return tokens, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var tokens []*Token
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -257,6 +265,11 @@ func (s *Store) ListTokens() ([]*Token, error) {
 // DeleteToken removes the token with the given id. Missing tokens return
 // fs.ErrNotExist so callers can map the case to HTTP 404.
 func (s *Store) DeleteToken(id string) error {
+	// Checked before the pattern so the operator gets the reason rather than a
+	// 404 that would imply the credential is gone when it still authenticates.
+	if strings.HasPrefix(id, BootstrapTokenIDPrefix) {
+		return ErrBootstrapTokenImmutable
+	}
 	if !tokenIDPattern.MatchString(id) {
 		return fmt.Errorf("token id %q must match %s", id, tokenIDPattern)
 	}
@@ -314,9 +327,19 @@ func hashToken(plaintext string) string {
 }
 
 func randomTokenID() (string, error) {
-	b := make([]byte, 9)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
+	// base64url's alphabet includes '-', so a random ID could in principle begin
+	// with BootstrapTokenIDPrefix and then be mistaken for an environment-declared
+	// token by DeleteToken. Astronomically unlikely, but the fix is one retry, and
+	// "unlikely" is a poor foundation for a check that decides whether a
+	// credential can be revoked.
+	for {
+		b := make([]byte, 9)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
+		id := base64.RawURLEncoding.EncodeToString(b)
+		if !strings.HasPrefix(id, BootstrapTokenIDPrefix) {
+			return id, nil
+		}
 	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
 }

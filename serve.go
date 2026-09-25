@@ -145,19 +145,29 @@ func newServeCmd() *cobra.Command {
 			// it is already cancelled by the time this runs on SIGTERM.
 			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
 
+			bootstrapTokens, err := store.ParseBootstrapTokens(os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS"))
+			if err != nil {
+				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
 				Origins:       originList,
 				Data:          webui.NewData(repoStore, resolvedData),
-				Store:         store.New(filepath.Join(resolvedData, webuiStoreDirName)),
-				Metrics:       reg,
-				OTelStore:     otelStore,
-				ForgeUsage:    forgeUsage,
-				SPA:           resolveSPA("serve"),
-				Docs:          resolveDocs("serve"),
-				Explore:       exploreHandler,
-				ConfigDB:      repoStore,
+				// Same environment-declared tokens as the daemon (issue #1386):
+				// `serve` exposes the same /api/v1 auth path, so a token that
+				// works against one must work against the other — an
+				// inconsistency here would surface as an unexplained 401.
+				Store: store.New(filepath.Join(resolvedData, webuiStoreDirName),
+					store.WithBootstrapTokens(time.Now(), bootstrapTokens)),
+				Metrics:    reg,
+				OTelStore:  otelStore,
+				ForgeUsage: forgeUsage,
+				SPA:        resolveSPA("serve"),
+				Docs:       resolveDocs("serve"),
+				Explore:    exploreHandler,
+				ConfigDB:   repoStore,
 			})
 			if err != nil {
 				return err

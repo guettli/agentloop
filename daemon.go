@@ -312,6 +312,18 @@ func newDaemonCmd() *cobra.Command {
 				return fmt.Errorf("AGENTLOOP_TOKEN_ENC_KEY is required (generate one with `openssl rand -base64 32`)")
 			}
 
+			// API tokens declared in the environment rather than minted through
+			// the API (issue #1386), so an unattended consumer can be provisioned
+			// declaratively — minting needs a WebAuthn session, which no
+			// automation has. Only the SHA-256 of each plaintext is declared, so
+			// this value is not itself a usable credential. Opt-in: unset means
+			// no bootstrap tokens. A malformed value is a hard startup error, not
+			// a skipped entry, so a typo cannot surface later as a mystery 401.
+			bootstrapTokens, err := store.ParseBootstrapTokens(os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS"))
+			if err != nil {
+				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
+			}
+
 			// v2 config-in-DB (issue #687): the config DB is the sole source of
 			// truth for the daemon. Opened once and shared with the tick engine,
 			// the Web UI edit surface and the read-only Data helpers so every
@@ -351,11 +363,12 @@ func newDaemonCmd() *cobra.Command {
 			uiData.HelperCmd = helperCmd()
 
 			s, err := webui.New(webui.Config{
-				RPID:                  rpID,
-				RPDisplayName:         rpName,
-				Origins:               originList,
-				Data:                  uiData,
-				Store:                 store.New(filepath.Join(resolvedData, webuiStoreDirName)),
+				RPID:          rpID,
+				RPDisplayName: rpName,
+				Origins:       originList,
+				Data:          uiData,
+				Store: store.New(filepath.Join(resolvedData, webuiStoreDirName),
+					store.WithBootstrapTokens(time.Now(), bootstrapTokens)),
 				OnWebhook:             wake,
 				OnRepoPush:            wakeRepoTrigger,
 				OnWebhookVerified:     mirrors.noteWebhookDelivery,

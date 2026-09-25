@@ -1,0 +1,288 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// hashOf is the digest an operator would paste into AGENTLOOP_BOOTSTRAP_TOKENS:
+// SHA-256 over the plaintext exactly as the client sends it.
+func hashOf(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestParseBootstrapTokensEmptyIsOptIn(t *testing.T) {
+	for _, raw := range []string{"", "   ", "\n\t ", ",,"} {
+		got, err := ParseBootstrapTokens(raw)
+		if err != nil {
+			t.Fatalf("ParseBootstrapTokens(%q) returned error: %v", raw, err)
+		}
+		if got != nil {
+			t.Fatalf("ParseBootstrapTokens(%q) = %v, want nil", raw, got)
+		}
+	}
+}
+
+func TestParseBootstrapTokensAcceptsEntries(t *testing.T) {
+	h1, h2 := hashOf("agl_one"), hashOf("agl_two")
+	// Mixed separators on purpose: a Secret value may arrive as multiple lines,
+	// and an operator may just as reasonably comma-separate them.
+	raw := "seats:read+act:" + h1 + ":codeN\n  ci:read:" + h2 + " ,"
+	got, err := ParseBootstrapTokens(raw)
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d tokens, want 2: %+v", len(got), got)
+	}
+
+	if got[0].Name != "seats" {
+		t.Errorf("name = %q, want seats", got[0].Name)
+	}
+	// The optional fourth field decouples the principal from the label; it
+	// matters because Username drives forge attribution.
+	if got[0].Username != "codeN" {
+		t.Errorf("username = %q, want codeN (the explicit 4th field)", got[0].Username)
+	}
+	if got[0].Hash != h1 {
+		t.Errorf("hash = %q, want %q", got[0].Hash, h1)
+	}
+	if !hasScope(got[0].Scopes, TokenScopeAct) || !hasScope(got[0].Scopes, TokenScopeRead) {
+		t.Errorf("scopes = %v, want read+act", got[0].Scopes)
+	}
+	if got[0].ID() != BootstrapTokenIDPrefix+"seats" {
+		t.Errorf("ID() = %q, want %q", got[0].ID(), BootstrapTokenIDPrefix+"seats")
+	}
+
+	// Username defaults to the name when the field is omitted.
+	if got[1].Username != "ci" {
+		t.Errorf("username = %q, want ci (defaulted from name)", got[1].Username)
+	}
+	// normaliseScopes always adds read, and act must not appear uninvited.
+	if hasScope(got[1].Scopes, TokenScopeAct) {
+		t.Errorf("scopes = %v, want read only", got[1].Scopes)
+	}
+}
+
+func TestParseBootstrapTokensUppercaseHashNormalised(t *testing.T) {
+	got, err := ParseBootstrapTokens("a:read:" + strings.ToUpper(hashOf("agl_x")))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	if got[0].Hash != hashOf("agl_x") {
+		t.Errorf("hash not lowercased: %q", got[0].Hash)
+	}
+}
+
+// A malformed declaration must fail startup rather than be skipped: a silently
+// dropped entry surfaces much later as an unexplained 401.
+func TestParseBootstrapTokensRejectsMalformed(t *testing.T) {
+	good := hashOf("agl_ok")
+	cases := map[string]string{
+		"too few fields":    "name:read",
+		"too many fields":   "name:read:" + good + ":user:extra",
+		"short hash":        "name:read:abc123",
+		"non-hex hash":      "name:read:" + strings.Repeat("z", 64),
+		"empty hash":        "name:read:",
+		"unknown scope":     "name:admin:" + good,
+		"empty scope field": "name::" + good,
+		"name with slash":   "a/b:read:" + good,
+		"empty name":        ":read:" + good,
+		// No whitespace in this one on purpose: entries are whitespace-separated,
+		// so "not a username" would split into further entries and the parse
+		// would fail on the wrong check.
+		"bad username":   "name:read:" + good + ":bad!user",
+		"duplicate name": "dup:read:" + good + " dup:read:" + hashOf("agl_other"),
+		"duplicate hash": "one:read:" + good + " two:read:" + good,
+	}
+	for label, raw := range cases {
+		if _, err := ParseBootstrapTokens(raw); err == nil {
+			t.Errorf("%s: ParseBootstrapTokens(%q) succeeded, want error", label, raw)
+		}
+	}
+}
+
+func TestBootstrapTokenAuthenticatesWithoutTouchingDisk(t *testing.T) {
+	dir := t.TempDir()
+	declared := time.Date(2026, 9, 25, 8, 0, 0, 0, time.UTC)
+	plaintext := "agl_bootstrap_secret"
+	tokens, err := ParseBootstrapTokens("seats:read+act:" + hashOf(plaintext) + ":codeN")
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(dir, WithBootstrapTokens(declared, tokens))
+
+	now := declared.Add(time.Hour)
+	got, ok, err := s.LookupToken(plaintext, now)
+	if err != nil || !ok {
+		t.Fatalf("LookupToken = (%v, %v, %v), want a token", got, ok, err)
+	}
+	if got.Username != "codeN" {
+		t.Errorf("Username = %q, want codeN", got.Username)
+	}
+	if !got.HasScope(TokenScopeAct) {
+		t.Errorf("scopes = %v, want act", got.Scopes)
+	}
+	if !got.CreatedAt.Equal(declared) {
+		t.Errorf("CreatedAt = %v, want the declaration time %v", got.CreatedAt, declared)
+	}
+	// No expiry field exists for a bootstrap token, so it must not appear to
+	// have one — an expiry nobody set would be a confusing way to fail.
+	if !got.ExpiresAt.IsZero() {
+		t.Errorf("ExpiresAt = %v, want zero", got.ExpiresAt)
+	}
+	// The whole point of declaring only a hash is that nothing lands on disk:
+	// the store dir must still be untouched.
+	if _, statErr := os.Stat(filepath.Join(dir, "tokens")); !os.IsNotExist(statErr) {
+		t.Errorf("tokens dir exists after a bootstrap lookup (stat err = %v)", statErr)
+	}
+
+	// A near-miss plaintext must not authenticate.
+	if _, ok, _ := s.LookupToken(plaintext+"x", now); ok {
+		t.Error("a wrong plaintext authenticated")
+	}
+	if _, ok, _ := s.LookupToken("", now); ok {
+		t.Error("the empty plaintext authenticated")
+	}
+}
+
+func TestBootstrapTokenListedWithLastUsed(t *testing.T) {
+	declared := time.Date(2026, 9, 25, 8, 0, 0, 0, time.UTC)
+	plaintext := "agl_listed"
+	tokens, err := ParseBootstrapTokens("seats:read:" + hashOf(plaintext))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokens(declared, tokens))
+
+	// Listed before ever being used, so the inventory is complete from startup.
+	list, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != BootstrapTokenIDPrefix+"seats" {
+		t.Fatalf("ListTokens = %+v, want one bootstrap token", list)
+	}
+	if !list[0].LastUsedAt.IsZero() {
+		t.Errorf("LastUsedAt = %v before first use, want zero", list[0].LastUsedAt)
+	}
+
+	used := declared.Add(2 * time.Hour)
+	if _, ok, _ := s.LookupToken(plaintext, used); !ok {
+		t.Fatal("bootstrap token did not authenticate")
+	}
+	list, err = s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	// LastUsedAt is the only detection surface for a credential that cannot be
+	// revoked through the API, so it has to be observable in the listing.
+	if !list[0].LastUsedAt.Equal(used) {
+		t.Errorf("LastUsedAt = %v, want %v", list[0].LastUsedAt, used)
+	}
+}
+
+func TestListTokensIncludesBothSources(t *testing.T) {
+	declared := time.Date(2026, 9, 25, 8, 0, 0, 0, time.UTC)
+	tokens, err := ParseBootstrapTokens("seats:read:" + hashOf("agl_env"))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokens(declared, tokens))
+	if _, _, err := s.NewToken("alice", "laptop", []string{TokenScopeRead}, time.Time{}, declared.Add(time.Minute)); err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	list, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("ListTokens returned %d tokens, want 2 (one minted, one declared): %+v", len(list), list)
+	}
+	var sawBootstrap, sawMinted bool
+	for _, tok := range list {
+		if strings.HasPrefix(tok.ID, BootstrapTokenIDPrefix) {
+			sawBootstrap = true
+		} else {
+			sawMinted = true
+		}
+	}
+	if !sawBootstrap || !sawMinted {
+		t.Errorf("listing missed a source: bootstrap=%v minted=%v", sawBootstrap, sawMinted)
+	}
+}
+
+func TestDeleteBootstrapTokenRefused(t *testing.T) {
+	tokens, err := ParseBootstrapTokens("seats:read:" + hashOf("agl_nodelete"))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokens(time.Now(), tokens))
+
+	err = s.DeleteToken(BootstrapTokenIDPrefix + "seats")
+	if !errors.Is(err, ErrBootstrapTokenImmutable) {
+		t.Fatalf("DeleteToken = %v, want ErrBootstrapTokenImmutable", err)
+	}
+	// It must still authenticate after the refused delete — the point of the
+	// distinct error is that nothing was removed.
+	if _, ok, _ := s.LookupToken("agl_nodelete", time.Now()); !ok {
+		t.Error("token stopped authenticating after a refused delete")
+	}
+	// The prefix is refused even for a name that was never declared, so the
+	// reserved ID space is not a per-token special case.
+	if err := s.DeleteToken(BootstrapTokenIDPrefix + "never-declared"); !errors.Is(err, ErrBootstrapTokenImmutable) {
+		t.Errorf("DeleteToken on an undeclared bootstrap id = %v, want ErrBootstrapTokenImmutable", err)
+	}
+}
+
+// A minted ID that happened to start with the reserved prefix would be
+// permanently unrevocable, so randomTokenID must never produce one.
+func TestRandomTokenIDNeverUsesBootstrapPrefix(t *testing.T) {
+	for range 2000 {
+		id, err := randomTokenID()
+		if err != nil {
+			t.Fatalf("randomTokenID: %v", err)
+		}
+		if strings.HasPrefix(id, BootstrapTokenIDPrefix) {
+			t.Fatalf("randomTokenID produced a reserved id %q", id)
+		}
+	}
+}
+
+// A minted token must keep working unchanged when bootstrap tokens are present:
+// the new branch sits in front of the on-disk path, so it must fall through.
+func TestMintedTokenStillWorksAlongsideBootstrap(t *testing.T) {
+	tokens, err := ParseBootstrapTokens("seats:read:" + hashOf("agl_env"))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	now := time.Date(2026, 9, 25, 8, 0, 0, 0, time.UTC)
+	s := New(t.TempDir(), WithBootstrapTokens(now, tokens))
+	_, plaintext, err := s.NewToken("alice", "laptop", []string{TokenScopeAct}, time.Time{}, now)
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	got, ok, err := s.LookupToken(plaintext, now)
+	if err != nil || !ok {
+		t.Fatalf("LookupToken = (%v, %v, %v), want the minted token", got, ok, err)
+	}
+	if got.Username != "alice" {
+		t.Errorf("Username = %q, want alice", got.Username)
+	}
+}
+
+func hasScope(scopes []string, want string) bool {
+	for _, s := range scopes {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}

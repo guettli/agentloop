@@ -55,6 +55,9 @@ Two interchangeable schemes:
   the operator **exactly once** at creation; only the SHA-256 hash is
   persisted on disk. Tokens are listed/revoked via `GET /api/v1/tokens` and
   `DELETE /api/v1/tokens/{id}`.
+- **Bootstrap token** — the same kind of bearer token, but *declared* in the
+  daemon's environment instead of minted. For any consumer that cannot perform
+  a WebAuthn ceremony; see [Bootstrap tokens](#bootstrap-tokens) below.
 
 ### Scopes
 
@@ -71,10 +74,66 @@ Missing-credential responses are `401`; scope-mismatch responses are `403`.
 Revoked and expired tokens are indistinguishable from unknown tokens — both
 return `401` so timing cannot be used to enumerate live IDs.
 
+### Bootstrap tokens
+
+Minting requires a credential you already have: `POST /api/v1/tokens` accepts a
+cookie session or an `act` token, and a cookie session comes only from a WebAuthn
+ceremony. So the first token of a deployment is necessarily a human at a browser,
+and — because minting is session-gated — there is no way to build a rotator for
+one either. That makes an unattended consumer (a coding-agent seat, a cron job)
+impossible to provision declaratively.
+
+A **bootstrap token** closes that gap. The deployment declares the token in
+`AGENTLOOP_BOOTSTRAP_TOKENS` and delivers the plaintext to the consumer by
+whatever already delivers its other secrets; both halves are then configuration,
+so provisioning and rotation are a commit rather than a ceremony.
+
+Only the **hash** is declared, so this environment variable is not itself a
+usable credential:
+
+```bash
+# Generate a token and its digest. Use printf, not echo: a trailing newline
+# would be hashed but not sent, and the token would simply never authenticate.
+TOKEN="agl_$(openssl rand -hex 32)"
+printf %s "$TOKEN" | sha256sum        # -> <hash>
+
+# Declare it (entries separated by whitespace or commas):
+AGENTLOOP_BOOTSTRAP_TOKENS='codeN-seats:read+act:<hash>:codeN'
+```
+
+Each entry is `name:scopes:sha256hex` with an optional fourth field:
+
+| field | meaning |
+| ----- | ------- |
+| `name` | label in listings; also forms the token id, `bootstrap-<name>` |
+| `scopes` | `+`-separated (`read`, `read+act`); `read` is always included |
+| `sha256hex` | hex SHA-256 of the plaintext, `agl_` prefix included |
+| `username` | optional principal, defaulting to `name`. It drives forge attribution and the action allowlist, so set it explicitly on a token that will touch those endpoints |
+
+A malformed value fails daemon startup rather than being skipped, so a typo
+cannot surface later as an unexplained `401`.
+
+Three properties worth knowing before relying on them:
+
+- **Not revocable through the API.** There is no file to delete, so
+  `DELETE /api/v1/tokens/bootstrap-<name>` returns `409` rather than pretending
+  to succeed. Revoking means removing the entry from the environment, which needs
+  a daemon restart — the variable is read once at startup. Where a fast revoke
+  matters, mint a short-lived token instead.
+- **They never expire.** Rotation is the deployment's job, not the token's.
+- **They are listed** by `GET /api/v1/tokens`, so the listing stays a complete
+  inventory of everything that can authenticate. `lastUsedAt` is tracked for them
+  too — the only detection signal available for a credential that cannot be
+  revoked here — but in memory, so it resets on restart: empty means "unused
+  since this process started", not "never used".
+
+Scope enforcement is identical to a minted token; declaring a credential in the
+environment is not a way around scopes.
+
 ## A quick `curl` walkthrough
 
-Mint a token in the SPA (Admin → API tokens) or via cookie-authenticated
-`curl`:
+Mint a token with a cookie-authenticated `curl` — there is no token screen in
+the SPA, so this (or a bootstrap token, below) is how one is created:
 
 ```bash
 curl -sS -X POST https://agentloop.example.com/api/v1/tokens \
