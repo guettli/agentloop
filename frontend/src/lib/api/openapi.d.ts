@@ -3134,10 +3134,23 @@ export interface components {
         /**
          * @description `read` covers every safe GET on `/api/v1`; `act` is additionally
          *     required for any mutating endpoint. New tokens always include
-         *     `read`; the operator opts in to `act`.
+         *     `read`; the operator opts in to the rest.
+         *
+         *     `config` is a narrow slice of `act`, for automation that should edit
+         *     loop configuration and nothing else: it covers the acpx-config and
+         *     prompt endpoints only. `act` implies `config`, so an existing `act`
+         *     token keeps working on them; `config` does **not** imply `act`, so a
+         *     config token cannot trigger runs, move labels, merge or close issues,
+         *     spend budget, approve passkeys, or mint further tokens.
+         *
+         *     Note what `config` still reaches: an acpx-config carries `agent`,
+         *     `globalArgs`, `promptArgs` and `env` — the command line and
+         *     environment of the process a worker runs — so writing one is indirect
+         *     code execution in a Pod with that repo's Secret mounted, one tick
+         *     later. It bounds the blast radius substantially; it does not remove it.
          * @enum {string}
          */
-        TokenScope: "read" | "act";
+        TokenScope: "read" | "act" | "config";
         /**
          * @description Metadata for one persisted API token. The plaintext is never echoed —
          *     only the hash is stored, and only `TokenCreated` surfaces the

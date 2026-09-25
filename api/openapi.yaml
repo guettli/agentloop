@@ -1991,7 +1991,7 @@ paths:
         the endpoint does not rely on that convention being followed.)
       security:
         - cookieAuth: []
-        - bearerAuth: [act]
+        - bearerAuth: [config]
       parameters:
         - $ref: "#/components/parameters/RepoName"
       responses:
@@ -2028,7 +2028,7 @@ paths:
         some prompt still names — is rejected with 400 and nothing changes.
       security:
         - cookieAuth: []
-        - bearerAuth: [act]
+        - bearerAuth: [config]
       parameters:
         - $ref: "#/components/parameters/RepoName"
       requestBody:
@@ -2171,7 +2171,7 @@ paths:
         effect on the next tick with no reload dance.
       security:
         - cookieAuth: []
-        - bearerAuth: [act]
+        - bearerAuth: [config]
       parameters:
         - $ref: "#/components/parameters/RepoName"
         - $ref: "#/components/parameters/PromptName"
@@ -2219,7 +2219,7 @@ paths:
         - **Custom name.** The row is removed entirely.
       security:
         - cookieAuth: []
-        - bearerAuth: [act]
+        - bearerAuth: [config]
       parameters:
         - $ref: "#/components/parameters/RepoName"
         - $ref: "#/components/parameters/PromptName"
@@ -5112,11 +5112,24 @@ components:
 
     TokenScope:
       type: string
-      enum: [read, act]
+      enum: [read, act, config]
       description: |
         `read` covers every safe GET on `/api/v1`; `act` is additionally
         required for any mutating endpoint. New tokens always include
-        `read`; the operator opts in to `act`.
+        `read`; the operator opts in to the rest.
+
+        `config` is a narrow slice of `act`, for automation that should edit
+        loop configuration and nothing else: it covers the acpx-config and
+        prompt endpoints only. `act` implies `config`, so an existing `act`
+        token keeps working on them; `config` does **not** imply `act`, so a
+        config token cannot trigger runs, move labels, merge or close issues,
+        spend budget, approve passkeys, or mint further tokens.
+
+        Note what `config` still reaches: an acpx-config carries `agent`,
+        `globalArgs`, `promptArgs` and `env` — the command line and
+        environment of the process a worker runs — so writing one is indirect
+        code execution in a Pod with that repo's Secret mounted, one tick
+        later. It bounds the blast radius substantially; it does not remove it.
 
     TokenView:
       type: object

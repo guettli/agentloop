@@ -24,11 +24,26 @@ const TokenPlaintextPrefix = "agl_"
 
 // Token scopes. Read-only tokens see every GET endpoint on /api/v1 but are
 // refused on action endpoints (anything that mutates state). Act tokens carry
-// both privileges. The set is deliberately small; finer-grained scopes can
-// land later without breaking the on-disk shape.
+// both privileges.
+//
+// TokenScopeConfig is a narrow slice of act, for automation that should edit
+// loop configuration and nothing else: the acpx-config and prompt endpoints. It
+// exists because act is 32 endpoints, three of which escalate — it mints
+// successor tokens, it approves pending passkey registrations, and a passkey
+// buys a cookie session that skips scope checks altogether — so handing act to
+// an unattended consumer hands it permanent operator access (issue #1343 Q2).
+//
+// act implies config (see principal.hasScope in apiv1.go); config does NOT
+// imply act. The implication lives in Go rather than the spec because
+// oapi-codegen emits one BearerAuthScopes context value per operation and the
+// middleware requires all of it, so OpenAPI's alternative security
+// requirements ("act OR config") collapse to whichever is written last.
+// Without the implication, retagging those endpoints would break every
+// existing act token.
 const (
-	TokenScopeRead = "read"
-	TokenScopeAct  = "act"
+	TokenScopeRead   = "read"
+	TokenScopeAct    = "act"
+	TokenScopeConfig = "config"
 )
 
 // tokenIDPattern restricts the public token ID alphabet so a path traversal in
@@ -307,7 +322,7 @@ func normaliseScopes(in []string) ([]string, error) {
 	seen := map[string]bool{TokenScopeRead: true}
 	for _, s := range in {
 		switch s {
-		case TokenScopeRead, TokenScopeAct:
+		case TokenScopeRead, TokenScopeAct, TokenScopeConfig:
 			seen[s] = true
 		default:
 			return nil, fmt.Errorf("unknown token scope %q", s)

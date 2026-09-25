@@ -63,10 +63,34 @@ Two interchangeable schemes:
 
 Bearer tokens carry one or more scopes:
 
-| scope  | grants                                                       |
-| ------ | ------------------------------------------------------------ |
-| `read` | every `GET` under `/api/v1`                                  |
-| `act`  | additionally, every mutating endpoint (`POST`/`DELETE`/…)    |
+| scope    | grants                                                                 |
+| -------- | ---------------------------------------------------------------------- |
+| `read`   | every `GET` under `/api/v1`                                            |
+| `act`    | additionally, every mutating endpoint (`POST`/`DELETE`/…)               |
+| `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
+
+`config` exists for automation that should edit loop configuration and nothing
+else. `act` is 32 endpoints, three of which escalate — it mints successor tokens,
+it approves pending passkey registrations, and a passkey buys a cookie session
+that skips scope checks entirely — so an `act` token handed to an unattended
+consumer is effectively permanent operator access. A `config` token covers:
+
+| operation | endpoint |
+| --------- | -------- |
+| `getRepoAcpxConfig` | `GET /api/v1/repos/{name}/acpx-config` |
+| `updateRepoAcpxConfig` | `PATCH /api/v1/repos/{name}/acpx-config` |
+| `updateRepoPrompt` | `PUT /api/v1/repos/{name}/prompts/{prompt}` |
+| `deleteRepoPrompt` | `DELETE /api/v1/repos/{name}/prompts/{prompt}` |
+
+`act` implies `config`, so tokens minted before this scope existed keep working
+on those endpoints. `config` does **not** imply `act`.
+
+What `config` still reaches, stated plainly: an acpx-config carries `agent`,
+`globalArgs`, `promptArgs` and `env` — the command line and environment of the
+process a worker runs — so writing one is indirect code execution in a Pod with
+that repo's Secret mounted, on the next tick. It bounds the blast radius
+substantially; it does not remove it. A credential that must not reach a worker's
+secrets at all needs a scope over the prompt endpoints alone.
 
 Cookie sessions always behave as if both scopes are granted.
 
@@ -98,7 +122,7 @@ TOKEN="agl_$(openssl rand -hex 32)"
 printf %s "$TOKEN" | sha256sum        # -> <hash>
 
 # Declare it (entries separated by whitespace or commas):
-AGENTLOOP_BOOTSTRAP_TOKENS='codeN-seats:read+act:<hash>:codeN'
+AGENTLOOP_BOOTSTRAP_TOKENS='codeN-seats:config:<hash>:codeN'
 ```
 
 Each entry is `name:scopes:sha256hex` with an optional fourth field:
@@ -106,7 +130,7 @@ Each entry is `name:scopes:sha256hex` with an optional fourth field:
 | field | meaning |
 | ----- | ------- |
 | `name` | label in listings; also forms the token id, `bootstrap-<name>` |
-| `scopes` | `+`-separated (`read`, `read+act`); `read` is always included |
+| `scopes` | `+`-separated (`read`, `config`, `read+act`); `read` is always included. Prefer the narrowest that works — `config` over `act` for a credential that only edits loop config |
 | `sha256hex` | hex SHA-256 of the plaintext, `agl_` prefix included |
 | `username` | optional principal, defaulting to `name`. It drives forge attribution and the action allowlist, so set it explicitly on a token that will touch those endpoints |
 
