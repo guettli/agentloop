@@ -178,9 +178,13 @@ provider earns its keep.
 
 Naming a tool the acpx-config does not declare is rejected at config load —
 never a silent fallback to the base agent, because a review that quietly ran
-on the model that wrote the code is worth less than no review. Remember that
-a tool override replaces `globalArgs` wholesale: a base config pinning
-`--model opus[1m]` must not leak that flag into a Gemini run.
+on the model that wrote the code is worth less than no review.
+
+Watch the model when the tool switches agent. A tool replaces `globalArgs`
+wholesale, so a `--model opus[1m]` pinned there does not follow the tool — but
+a **top-level `model:`** is inherited by a tool that sets none of its own, and
+is then appended as `--model` to whatever agent the tool selected. Give the
+tool its own `model:` (or its own `promptArgs`) whenever it changes agent.
 
 The run footer agentloop appends to every posted result names the agent and
 account that produced it, so which model wrote a given review is visible on

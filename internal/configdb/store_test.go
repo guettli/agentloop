@@ -837,7 +837,7 @@ func fullyPopulatedRepo() *config.Repo {
 		},
 		Tool:            "gemini",
 		ReviewsPR:       true,
-		MaxReviewCycles: 1,
+		MaxReviewCycles: 3,
 		Body:            "# Review\n\nReview the PR.",
 	}
 	return &config.Repo{

@@ -2389,6 +2389,17 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		return r.fail(ctx, issue, "agentloop: triage run produced no final message; every triage decision must state its reason. Not applied.")
 	}
 
+	// A review's whole deliverable is its verdict and the reasoning behind it.
+	// An empty final message posts nothing anywhere, so an "approve" route
+	// would advance the PR to the merge step with no review on record at all —
+	// strictly worse than the silent close the triage guard above prevents.
+	if res.Text == "" && p.ReviewsPR {
+		r.stats.finishedFail++
+		return r.fail(ctx, issue,
+			"agentloop: the review run produced no final message, so there is no verdict and no reasoning to act on. "+
+				"Not applied — a change must not reach the merge step on an empty review.")
+	}
+
 	// A report prompt's whole deliverable is the report it files as a new
 	// issue (see fileReport). An empty final message means there is nothing to
 	// file, so escalate rather than open a blank report issue.
@@ -5040,7 +5051,7 @@ func (r *Runner) postResult(ctx context.Context, p *config.Prompt, issue forges.
 			return "", err
 		}
 		if num > 0 {
-			return "", r.Tracker.CreateComment(ctx, num, body)
+			return "", r.Tracker.CreatePRComment(ctx, num, reviewCommentBody(p, body))
 		}
 		// startOne refuses to dispatch a ReviewsPR run without a PR, so this
 		// is a PR that vanished mid-run (closed, branch deleted). Fall back to
@@ -5868,7 +5879,10 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// parent is also persisted in meta so pollAutoMergeOne can recognise the
 	// PR as stacked even after the body advisory is dropped from the rendered
 	// prompt.
-	if stackParent != nil {
+	// Never on a review run: the advisory tells the agent to branch off the
+	// parent's head and open a PR, which is the opposite of what a reviewer
+	// should do.
+	if stackParent != nil && !p.ReviewsPR {
 		promptText += stackAdvisory(stackParent)
 		if err := st.Set(stackParentKey, strconv.Itoa(stackParent.IssueNumber)); err != nil {
 			return err
@@ -5880,6 +5894,16 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// rather than let the agent report that the base branch looks fine.
 	if p.ReviewsPR {
 		section, pr, err := r.reviewPromptContext(ctx, n)
+		if err != nil && r.reviewPRAlreadyMerged(ctx, n) {
+			// The PR landed while the issue waited its turn. There is nothing
+			// left to review and nothing left to block, so skip the review
+			// rather than escalating work that has already merged.
+			if owner := r.reviewHandoffPrompt(p); owner != nil {
+				slog.InfoContext(ctx, "PR already merged; skipping the review",
+					"component", "review", "issue", n, "target", owner.OutputLabel)
+				return r.Tracker.SetLabels(ctx, n, withLoopLabel(issue, owner.OutputLabel))
+			}
+		}
 		if err != nil {
 			return r.fail(ctx, issue, fmt.Sprintf(
 				"agentloop: the %s prompt reviews a pull request, but none could be resolved for this issue: %v",
@@ -5894,7 +5918,7 @@ func (r *Runner) startOne(ctx context.Context, p *config.Prompt, issue forges.Is
 	// crash in between re-delivers them instead of losing them.
 	reviewFindingsPending := false
 	if !p.ReviewsPR {
-		section, err := r.pendingReviewFindings(n)
+		section, err := r.pendingReviewFindings(p, n)
 		if err != nil {
 			return err
 		}

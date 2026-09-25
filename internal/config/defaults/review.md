@@ -15,8 +15,13 @@ You are reviewing a pull request that another agent wrote. Your job is to
 decide whether it should be merged — not to write the change yourself.
 
 agentloop has appended an `## agentloop: pull request under review` section
-below with the PR number and its branch. Check that branch out first; the
-clone you start in is on the repository's base branch, not on the PR.
+below with the PR number and its branch, and the exact git commands to get the
+PR into your working tree. Run those first: the clone you start in is on the
+repository's base branch, and the PR's branch may not be fetched yet.
+
+Review only. Do not commit and do not push to the branch, even though you have
+credentials that would let you — the coding agent owns the change, and your
+findings are handed to it.
 
 Review the diff against the issue:
 
@@ -33,7 +38,11 @@ Review the diff against the issue:
 Do not restyle working code, do not ask for changes you cannot justify from
 the diff, and do not re-litigate decisions the issue already settled.
 
-End your final message with exactly one of these markers on its own line:
+End your final message with exactly one of these markers on its own line. A
+final message with no marker is not a decision, so agentloop escalates the
+issue to a human instead of guessing — and an empty final message is rejected
+outright, because a change must not reach the merge step on a review that says
+nothing:
 
 - `<!-- loop-route: approve -->` — the change is correct and complete. The
   PR advances to the merge step (auto-merge if the issue opted in, otherwise

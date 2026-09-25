@@ -163,32 +163,52 @@ func TestReviewApproveAdvancesToCodeDone(t *testing.T) {
 	}
 }
 
-// The review the loop just posted on the PR must not come back on the next
-// tick as "new maintainer feedback" and relaunch the coding agent: the
-// handoff baselines the PR comment surface for the prompt that owns the
-// state it hands off to.
-func TestReviewApproveBaselinesPRFeedback(t *testing.T) {
+// The review the loop posts on the PR must not come back on the next tick as
+// "new maintainer feedback" and relaunch the coding agent. The comment is
+// written by the loop's own allowlisted account, so what keeps it out is the
+// agentloop: prefix that filterNewFeedbackComments skips.
+func TestReviewCommentIsFilteredFromPRFeedback(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/review-in-process")
 	r := reviewRunner(t, f)
 	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
-	// A pre-existing allowlisted PR comment stands in for the review the run
-	// is about to post: without a baseline, pollPRFeedback would forward it.
-	f.prComments[7] = []forges.Comment{{ID: 42, Author: forges.User{Login: "guettli"}, Body: "Looks correct."}}
 
 	finishReviewWith(t, f, r, "Ship it.\\n\\n<!-- loop-route: approve -->")
 
-	v, ok, err := r.store(1).Get(prFeedbackLastIDKey)
-	if err != nil {
+	if len(f.comments[7]) == 0 {
+		t.Fatal("the review must be posted on the PR")
+	}
+	posted := f.comments[7][0]
+	if !strings.Contains(posted, "Ship it.") {
+		t.Fatalf("the review text must survive: %q", posted)
+	}
+	// The exact property pollPRFeedback relies on.
+	kept, _ := filterNewFeedbackComments(
+		[]forges.Comment{{ID: 1, Author: forges.User{Login: "guettli"}, Body: posted}},
+		0, r.loginAllowed)
+	if len(kept) != 0 {
+		t.Fatalf("the loop's own review must not be forwarded back as feedback: %q", posted)
+	}
+}
+
+// A PR comment is written through CreatePRComment, not CreateComment: the two
+// invalidate different mirror buckets, and using the issue one with a PR
+// number re-parents the PR's mirrored comments and leaves ListPRComments
+// empty.
+func TestReviewUsesPRCommentWrite(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
 		t.Fatal(err)
 	}
-	if !ok {
-		t.Fatal("the approve handoff must baseline the PR feedback watermark")
-	}
-	if got, _ := strconv.ParseInt(v, 10, 64); got < 42 {
-		t.Fatalf("PR feedback watermark = %s, want >= 42 (the comments already on the PR)", v)
+
+	finishReviewWith(t, f, r, "Ship it.\\n\\n<!-- loop-route: approve -->")
+
+	if f.prCommentCalls == 0 {
+		t.Error("the review must be posted with CreatePRComment")
 	}
 }
 
@@ -331,10 +351,156 @@ func TestReviewRunsOnThePromptsTool(t *testing.T) {
 func TestReviewPromptCarriesThePR(t *testing.T) {
 	pr := &tracker.PR{Number: 7, Head: "issue-1-foo", Base: "main", HTMLURL: "https://forge.example/pr/7"}
 	got := reviewPRSection(pr, "main")
-	for _, want := range []string{"#7", "issue-1-foo", "git checkout -B issue-1-foo origin/issue-1-foo", "main"} {
+	for _, want := range []string{"#7", "issue-1-foo", "main"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("review PR section is missing %q:\n%s", want, got)
 		}
+	}
+	// A freshly-seeded per-issue clone is made with "git clone --local" from
+	// the shared cache, which maps only the cache's local heads — so the PR's
+	// branch is not present even as origin/<head>, and an instruction to check
+	// out origin/<head> fails with "not a commit". The fetch is the fix.
+	if !strings.Contains(got, "git fetch origin issue-1-foo") {
+		t.Errorf("the reviewer must be told to fetch the branch first:\n%s", got)
+	}
+	if strings.Contains(got, "origin/issue-1-foo") {
+		t.Errorf("origin/<head> is not guaranteed to exist in a fresh clone:\n%s", got)
+	}
+	// It has push credentials; it must be told not to use them.
+	if !strings.Contains(got, "do not push") {
+		t.Errorf("the reviewer must be told not to push:\n%s", got)
+	}
+}
+
+// The hand-back instruction has the same problem: cleanup() removed the clone
+// on the changes-requested transition, so the coding agent starts on a fresh
+// base-branch checkout with no ref for its own PR.
+func TestReviewFindingsSectionTellsTheCoderToFetch(t *testing.T) {
+	got := reviewFindingsSection("1. foo.go:10 leaks a handle.", "issue-1-foo", 1, 2)
+	for _, want := range []string{"round 1 of 2", "git fetch origin issue-1-foo", "leaks a handle"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("findings section is missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// A review that produced no final message has no verdict and no reasoning. An
+// "approve" on it would advance the PR to the merge step with nothing on
+// record, so it must be rejected outright.
+func TestReviewWithEmptyMessageIsRejected(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Write(r.lockPath(1), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(1).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A tool-heavy run that emitted no assistant message: it still counts as a
+	// SUCCESS (a terminal result plus output tokens), so the generic
+	// empty-output failure path does not catch it — only the ReviewsPR guard
+	// does. Without that guard the "approve" route below merges a change with
+	// no review whatsoever on record.
+	out := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":100,"size":200000,"_meta":{"usage":{"inputTokens":1000,"outputTokens":50}}}}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<!-- loop-route: approve -->"}}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("an empty review must escalate: %v", got)
+	}
+	if contains(got, "loop/code-done") {
+		t.Fatalf("an empty review must never reach the merge step: %v", got)
+	}
+}
+
+// The findings belong to the prompt the route targeted. A human who moves the
+// issue somewhere else must not have that prompt handed "address every point
+// below on the same branch and push" — nor have the findings consumed before
+// the coding agent ever sees them.
+func TestReviewFindingsOnlyGoToTheTargetedPrompt(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan")
+	r := reviewRunner(t, f)
+	st := r.store(1)
+	for k, v := range map[string]string{
+		reviewFindingsKey:       "1. foo.go:10 leaks a handle.",
+		reviewFindingsForKey:    "loop/code",
+		reviewFindingsBranchKey: "issue-1-foo",
+		reviewFindingsBudgetKey: "2",
+		reviewCyclesKey:         "1",
+	} {
+		if err := st.Set(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planPrompt := &config.Prompt{
+		Name: "plan", InputLabel: "loop/plan", InProcessLabel: "loop/plan-in-process",
+		OutputLabel: "loop/plan-done", Body: "plan it",
+	}
+
+	section, err := r.pendingReviewFindings(planPrompt, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if section != "" {
+		t.Fatalf("the planner must not receive coding findings:\n%s", section)
+	}
+	if _, ok, _ := st.Get(reviewFindingsKey); !ok {
+		t.Fatal("the findings must survive for the prompt they were routed to")
+	}
+
+	section, err = r.pendingReviewFindings(codeGatedToReviewPrompt(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(section, "leaks a handle") {
+		t.Fatalf("the coding prompt must receive the findings:\n%s", section)
+	}
+}
+
+// finishOne is re-entrant: a failed SetLabels leaves the run to be finished
+// again next tick. Booking the same verdict twice would spend a review cycle
+// per tick until the budget escalated an issue whose reviewer asked for
+// changes exactly once.
+func TestReviewVerdictIsBookedOncePerRun(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review-in-process")
+	r := reviewRunner(t, f)
+	st := r.store(1)
+	if err := st.Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRun(now()); err != nil {
+		t.Fatal(err)
+	}
+	r.stats = newTickStats() // normally set per tick by Run
+	issue := *f.issues[1]
+	p := prReviewPrompt()
+
+	for i := range 3 {
+		escalated, err := r.applyReviewRoute(context.Background(), p, issue,
+			"changes-requested", "loop/code", "1. fix it")
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		if escalated {
+			t.Fatalf("attempt %d escalated: the same run's verdict was counted again", i)
+		}
+	}
+	if n, _ := readCounter(st, reviewCyclesKey); n != 1 {
+		t.Fatalf("review cycles = %d, want 1 after three finishes of the same run", n)
 	}
 }
 
@@ -402,7 +568,7 @@ func TestReviewZeroCycleBudgetEscalatesImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	finishReviewWith(t, f, r, "Needs work.\n\n<!-- loop-route: changes-requested -->")
+	finishReviewWith(t, f, r, "Needs work.\\n\\n<!-- loop-route: changes-requested -->")
 
 	got := labelsOf(f, 1)
 	if !contains(got, SupervisorLabel) {
@@ -410,5 +576,31 @@ func TestReviewZeroCycleBudgetEscalatesImmediately(t *testing.T) {
 	}
 	if _, ok, _ := r.store(1).Get(reviewFindingsKey); ok {
 		t.Fatal("no findings should be stashed when the budget forbids a hand-back")
+	}
+}
+
+// FindPRByBranchPrefix only returns OPEN PRs, so a PR merged by hand while the
+// issue waited its turn at loop/review looks identical to "the agent never
+// opened one". Escalating that would hand a human an issue whose work has
+// already landed.
+func TestReviewSkippedWhenPRAlreadyMerged(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/review")
+	r := reviewRunner(t, f)
+	delete(f.prsByPrefix, "issue-1-") // merged PRs are not in the open-PR listing
+	if err := r.store(1).Set(codePRNumberKey, "7"); err != nil {
+		t.Fatal(err)
+	}
+	f.prDetails[7] = &tracker.PRDetail{Number: 7, State: "merged", Merged: true}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := labelsOf(f, 1)
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("an already-merged PR must not escalate: %v", got)
+	}
+	if !contains(got, "loop/code-done") {
+		t.Fatalf("an already-merged PR should land in the coding prompt's terminal state: %v", got)
 	}
 }

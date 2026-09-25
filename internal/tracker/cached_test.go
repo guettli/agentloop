@@ -112,7 +112,8 @@ func (c *countingTracker) CheckRepoWriteAccess(context.Context) error {
 	atomic.AddInt32(&c.checkAccessCalls, 1)
 	return c.checkAccessErr
 }
-func (c *countingTracker) CreateComment(context.Context, int, string) error { return nil }
+func (c *countingTracker) CreateComment(context.Context, int, string) error   { return nil }
+func (c *countingTracker) CreatePRComment(context.Context, int, string) error { return nil }
 func (c *countingTracker) UpdateIssueBody(context.Context, int, string) error {
 	atomic.AddInt32(&c.updateBodyCalls, 1)
 	return nil

@@ -321,7 +321,7 @@ func (h *apiHandler) UpdateRepoIdentity(w http.ResponseWriter, r *http.Request, 
 	h.patchRepo(w, r, name, func(cfg *config.Config) error {
 		var body apiv1.RepoIdentityUpdate
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			return err
+			return fmt.Errorf("invalid JSON body: %w", err)
 		}
 		cfg.RepoURL = body.RepoURL
 		cfg.Usernames = cloneNonEmpty(body.Usernames)
@@ -338,7 +338,7 @@ func (h *apiHandler) UpdateRepoAlerts(w http.ResponseWriter, r *http.Request, na
 	h.patchRepo(w, r, name, func(cfg *config.Config) error {
 		var body apiv1.RepoAlertsUpdate
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			return err
+			return fmt.Errorf("invalid JSON body: %w", err)
 		}
 		cfg.IdleAlertWindow = time.Duration(body.IdleAlertWindowSeconds) * time.Second
 		cfg.StuckAlertWindow = time.Duration(body.StuckAlertWindowSeconds) * time.Second
@@ -352,7 +352,7 @@ func (h *apiHandler) UpdateRepoInfra(w http.ResponseWriter, r *http.Request, nam
 	h.patchRepo(w, r, name, func(cfg *config.Config) error {
 		var body apiv1.RepoInfraUpdate
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			return err
+			return fmt.Errorf("invalid JSON body: %w", err)
 		}
 		cfg.WorkerImage = body.WorkerImage
 		cfg.Devcontainer = body.Devcontainer
@@ -372,7 +372,7 @@ func (h *apiHandler) UpdateRepoWebhook(w http.ResponseWriter, r *http.Request, n
 	h.patchRepo(w, r, name, func(cfg *config.Config) error {
 		var body apiv1.RepoWebhookUpdate
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			return err
+			return fmt.Errorf("invalid JSON body: %w", err)
 		}
 		cfg.WebhookSecret = body.WebhookSecret
 		return nil

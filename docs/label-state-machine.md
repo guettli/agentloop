@@ -258,10 +258,11 @@ agent would review the base tree and report that it found nothing wrong. An
 issue with no code PR escalates instead of dispatching.
 
 The verdict is posted as a comment **on the pull request**, through the tracker
-(so the redaction boundary still applies), and the hand-off then baselines the
-PR comment surface — otherwise the review, posted by the loop's own allowlisted
-account, would come back on the next tick as "new maintainer feedback" and
-relaunch the coding agent.
+(so the redaction boundary still applies) and prefixed with the `agentloop:`
+marker every comment the loop writes carries. That prefix is what stops the
+review coming back on the next tick as "new maintainer feedback" and
+relaunching the coding agent: the comment is posted by the loop's own
+allowlisted account, and the feedback filter skips exactly those comments.
 
 ## Built-in `alert-report` prompt
 
