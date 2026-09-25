@@ -18,6 +18,26 @@ import (
 	"github.com/guettli/agentloop/internal/webui/apiv1"
 )
 
+// goroutineWait bounds how long these tests wait for a goroutine to do
+// something it should already be doing: deliver a published event, or return
+// from Run after its context was cancelled.
+//
+// It is deliberately far longer than the work needs — a tick here scans a
+// temp dir and takes microseconds, and Poller.Run re-checks ctx.Done() before
+// every tick so it exits after at most one in-flight one. What the bound has
+// to survive is scheduling, not work: the whole suite runs as one `go test
+// ./...` in a single CI container, where a runnable goroutine can go
+// unscheduled for seconds. TestPollerRunRespectsContextCancel flaked in CI on
+// exactly that with a 1s bound while passing 15/15 locally.
+//
+// A generous bound costs nothing when the test passes — the channel fires as
+// soon as the goroutine runs — and only delays a genuine regression, which
+// the suite's own timeout still catches.
+//
+// Deliberately NOT used for the two negative assertions in this file ("no
+// event should arrive"), where a longer wait would just make the suite slower.
+const goroutineWait = 30 * time.Second
+
 // TestBrokerPublishFanOut proves that one Publish reaches every live
 // subscriber, and that the published JSON survives the round-trip unchanged.
 func TestBrokerPublishFanOut(t *testing.T) {
@@ -48,7 +68,7 @@ func TestBrokerPublishFanOut(t *testing.T) {
 			if ev.ID == "" {
 				t.Errorf("ID empty; want monotonically increasing string")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(goroutineWait):
 			t.Fatal("subscriber did not receive event in time")
 		}
 	}
@@ -103,7 +123,7 @@ func TestBrokerPublishNonBlocking(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(goroutineWait):
 		t.Fatal("Publish blocked on a full subscriber buffer")
 	}
 	// Drain fast — it should have received every publish (its buffer is the
@@ -260,7 +280,7 @@ func TestGetEventsCancelDoesNotLeak(t *testing.T) {
 
 	// Headroom: net/http server goroutines may briefly outlive the request,
 	// so allow a small slack and a couple of retries before concluding leak.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(goroutineWait)
 	for time.Now().Before(deadline) {
 		if runtime.NumGoroutine()-baseGoroutines < 8 {
 			return
@@ -292,7 +312,7 @@ func TestPollerEmitsRunEventOnStateTransition(t *testing.T) {
 	// Read events until we see one of kind EventRun whose payload names the
 	// issue we just seeded. The same tick also emits dashboard + issue events,
 	// so the run event may not be first.
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(goroutineWait)
 	for {
 		select {
 		case ev := <-sub.C:
@@ -331,7 +351,7 @@ func TestPollerDashboardCarriesRecentIssues(t *testing.T) {
 	writeAPITestIssue(t, s.cfg.Data.DataDir, "demo", 99, "plan", now)
 	p.tick()
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(goroutineWait)
 	for {
 		select {
 		case ev := <-sub.C:
@@ -399,7 +419,7 @@ func TestPollerEmitsIssueEventOnTimelineChange(t *testing.T) {
 	}
 	p.tick()
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(goroutineWait)
 	for {
 		select {
 		case ev := <-sub.C:
@@ -558,7 +578,7 @@ func TestRunEventPollerReusesWarmedPoller(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(goroutineWait):
 		t.Fatal("RunEventPoller did not exit on context cancel")
 	}
 }
@@ -607,7 +627,7 @@ func TestLatestDashboardConcurrentWithTicks(t *testing.T) {
 	cancel()
 	select {
 	case <-pollerDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(goroutineWait):
 		t.Fatal("RunEventPoller did not exit on context cancel")
 	}
 }
@@ -632,7 +652,7 @@ func TestPollerRunRespectsContextCancel(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(goroutineWait):
 		t.Fatal("Poller.Run did not exit on context cancel")
 	}
 }
@@ -642,7 +662,7 @@ func TestPollerRunRespectsContextCancel(t *testing.T) {
 // client returning and the server-side handler reaching its Subscribe call.
 func waitForSubscribers(t *testing.T, b *Broker, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(goroutineWait)
 	for time.Now().Before(deadline) {
 		if b.Subscribers() == want {
 			return
@@ -657,7 +677,7 @@ func waitForSubscribers(t *testing.T, b *Broker, want int) {
 // are skipped, which is exactly what an EventSource implementation does.
 func readSSEEvent(t *testing.T, br *bufio.Reader) (id, name, data string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(goroutineWait)
 	for {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out reading SSE event")
