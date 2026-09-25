@@ -238,3 +238,44 @@ func TestDispatchHealthNilSafe(t *testing.T) {
 	r.IncDispatchFailure("alpha", "other")
 	r.RecordDispatchSuccess("alpha")
 }
+
+func TestRunFailuresExposed(t *testing.T) {
+	r := NewRegistry()
+	// The failure that motivated this counter: a worker-side preflight EPERM that
+	// dies every run. Two of the same kind on one loop must sum on one series.
+	r.IncRunFailure("parca", "queue_dir_preflight_failed")
+	r.IncRunFailure("parca", "queue_dir_preflight_failed")
+	r.IncRunFailure("parca", "timeout")
+	// A different loop is a distinct series (the attribute set is the identity).
+	r.IncRunFailure("sharedinbox", "oom")
+	// An empty kind must still be counted, bucketed as "other".
+	r.IncRunFailure("parca", "")
+
+	mustContain(t, scrape(t, r),
+		"# TYPE agentloop_run_failures_total counter",
+		`agentloop_run_failures_total{error_kind="queue_dir_preflight_failed",loop="parca"} 2`,
+		`agentloop_run_failures_total{error_kind="timeout",loop="parca"} 1`,
+		`agentloop_run_failures_total{error_kind="oom",loop="sharedinbox"} 1`,
+		`agentloop_run_failures_total{error_kind="other",loop="parca"} 1`,
+	)
+}
+
+func TestSanitizeErrorKind(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"queue_dir_preflight_failed", "queue_dir_preflight_failed"}, // known slug passes
+		{"worker_preflight_failed", "worker_preflight_failed"},
+		{"infra", "infra"},
+		{"rate_limit", "rate_limit"},
+		{"network-preflight-failed", "network-preflight-failed"}, // future hyphen slug passes
+		{"", "other"},                                            // empty
+		{"Other", "other"},                                       // upper-case rejected
+		{"could not read /data/home/.acpx", "other"},             // free text (spaces, slash, dot)
+		{"err:12345-abcde-session-6789", "other"},                // embedded id with a colon
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaX", "other"},  // >40 chars
+	}
+	for _, c := range cases {
+		if got := sanitizeErrorKind(c.in); got != c.want {
+			t.Errorf("sanitizeErrorKind(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

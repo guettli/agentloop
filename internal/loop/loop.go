@@ -2141,6 +2141,18 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			"authHoldArmed", authHoldArmed, "authHoldSkipReason", authHoldSkipReason,
 			"claudeConnected", connected, "claudeExpired", expired,
 			"claudeExpiresAtRaw", expiresAtRaw)
+		// A non-empty errorKind means this run finished as a failure: runErrorKind
+		// is assigned only on the failure branches above, each of which returns
+		// before the success path, so on success it keeps its "" zero value and is
+		// not counted here. Count failures by kind so an alert can fire on a class
+		// of runs failing the same way — e.g. a worker-side preflight that dies
+		// every run yet moves no other alertable series (finished_fail lacks the
+		// kind, dispatch_failures fires only pre-Pod, need_supervisor sits at a
+		// standing level). r.Metrics may be nil (see the field doc); guard like the
+		// other call sites even though IncRunFailure also tolerates a nil receiver.
+		if runErrorKind != "" && r.Metrics != nil {
+			r.Metrics.IncRunFailure(r.Repo.Name, runErrorKind)
+		}
 		span.End()
 	}()
 
