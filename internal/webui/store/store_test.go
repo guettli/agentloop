@@ -218,9 +218,3 @@ func TestCleanupExpired(t *testing.T) {
 	}
 }
 
-// withClockForTesting replaces the store's internal clock with a mock. Only for
-// use in tests - the function sets nowFn directly since we deleted the exported
-// WithClock option to avoid dead code.
-func withClockForTesting(s *Store, nowFn func() time.Time) {
-	s.nowFn = nowFn
-}
