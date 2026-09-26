@@ -136,16 +136,43 @@ type Store struct {
 	// last flushed to disk, so writes can be throttled to lastUsedThrottle.
 	// Guarded by mu.
 	lastUsedWrite map[string]time.Time
+
+	// bootstrap holds the tokens declared in the daemon's environment (see
+	// bootstraptoken.go). Fixed at construction, so it needs no locking to read
+	// — but bootstrapLastUsed does, and both are only touched under mu for
+	// simplicity. bootstrapAt stands in for their CreatedAt.
+	bootstrap         []BootstrapToken
+	bootstrapAt       time.Time
+	bootstrapLastUsed map[string]time.Time
+}
+
+// Option configures a Store at construction.
+type Option func(*Store)
+
+// WithBootstrapTokens installs tokens declared in the daemon's environment.
+// declaredAt is reported as their CreatedAt — a bootstrap token has no creation
+// event, so the caller passes the time it observed the declaration (process
+// start), which keeps the clock injectable for tests.
+func WithBootstrapTokens(declaredAt time.Time, tokens []BootstrapToken) Option {
+	return func(s *Store) {
+		s.bootstrap = tokens
+		s.bootstrapAt = declaredAt
+	}
 }
 
 // New returns a Store rooted at dir. Sub-directories are created on demand.
-func New(dir string) *Store {
-	return &Store{
-		dir:           dir,
-		sessionCache:  make(map[string]sessionCacheEntry),
-		tokenCache:    make(map[string]tokenCacheEntry),
-		lastUsedWrite: make(map[string]time.Time),
+func New(dir string, opts ...Option) *Store {
+	s := &Store{
+		dir:               dir,
+		sessionCache:      make(map[string]sessionCacheEntry),
+		tokenCache:        make(map[string]tokenCacheEntry),
+		lastUsedWrite:     make(map[string]time.Time),
+		bootstrapLastUsed: make(map[string]time.Time),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Dir returns the directory the store writes to.
@@ -189,6 +216,18 @@ func (s *Store) GetUser(name string) (*User, bool, error) {
 		return nil, ok, err
 	}
 	return &u, true, nil
+}
+
+// userExistsLocked reports whether an approved user with this name exists. The
+// unlocked twin of GetUser, for callers that already hold s.mu (the bootstrap
+// impersonation guard) — GetUser locks, so calling it from under the lock would
+// deadlock. Must be called with s.mu held.
+func (s *Store) userExistsLocked(name string) (bool, error) {
+	if err := ValidateUsername(name); err != nil {
+		return false, err
+	}
+	var u User
+	return readJSON(s.userPath(name), &u)
 }
 
 // GetUserByHandle returns the approved user whose ID equals handle.

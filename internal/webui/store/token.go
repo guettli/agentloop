@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -23,11 +24,26 @@ const TokenPlaintextPrefix = "agl_"
 
 // Token scopes. Read-only tokens see every GET endpoint on /api/v1 but are
 // refused on action endpoints (anything that mutates state). Act tokens carry
-// both privileges. The set is deliberately small; finer-grained scopes can
-// land later without breaking the on-disk shape.
+// both privileges.
+//
+// TokenScopeConfig is a narrow slice of act, for automation that should edit
+// loop configuration and nothing else: the acpx-config and prompt endpoints. It
+// exists because act still gates 28 endpoints, three of which escalate — it mints
+// successor tokens, it approves pending passkey registrations, and a passkey
+// buys a cookie session that skips scope checks altogether — so handing act to
+// an unattended consumer hands it permanent operator access (issue #1343 Q2).
+//
+// act implies config (see principal.hasScope in apiv1.go); config does NOT
+// imply act. The implication lives in Go rather than the spec because
+// oapi-codegen emits one BearerAuthScopes context value per operation and the
+// middleware requires all of it, so OpenAPI's alternative security
+// requirements ("act OR config") collapse to whichever is written last.
+// Without the implication, retagging those endpoints would break every
+// existing act token.
 const (
-	TokenScopeRead = "read"
-	TokenScopeAct  = "act"
+	TokenScopeRead   = "read"
+	TokenScopeAct    = "act"
+	TokenScopeConfig = "config"
 )
 
 // tokenIDPattern restricts the public token ID alphabet so a path traversal in
@@ -139,6 +155,11 @@ func (s *Store) LookupToken(plaintext string, now time.Time) (*Token, bool, erro
 	wantHash := hashToken(plaintext)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens first: they never expire, have no file to
+	// read, and are the cheapest check on the path. See bootstraptoken.go.
+	if t := s.lookupBootstrapLocked(wantHash, now); t != nil {
+		return t, true, nil
+	}
 	// Fast path: a recent positive lookup is served from memory, avoiding the
 	// per-request directory scan. Expiry is re-checked against now.
 	if e, ok := s.tokenCache[wantHash]; ok && now.Sub(e.cachedAt) < authCacheTTL {
@@ -209,6 +230,18 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens have no file; resolve them from the declaration
+	// so every accessor agrees on what exists. Without this, a token ListTokens
+	// reports and DeleteToken special-cases would read as not-found here.
+	for _, b := range s.bootstrap {
+		if b.ID() == id {
+			t := b.token(s.bootstrapAt)
+			if used, ok := s.bootstrapLastUsed[b.Name]; ok {
+				t.LastUsedAt = used
+			}
+			return t, true, nil
+		}
+	}
 	var t Token
 	ok, err := readJSON(s.tokenPath(id), &t)
 	if err != nil || !ok {
@@ -222,15 +255,17 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 func (s *Store) ListTokens() ([]*Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens are included so the listing is a complete
+	// inventory of what can authenticate, not just of what was minted here.
+	tokens := s.bootstrapTokensLocked()
 	dir := filepath.Join(s.dir, "tokens")
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return tokens, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var tokens []*Token
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -257,6 +292,15 @@ func (s *Store) ListTokens() ([]*Token, error) {
 // DeleteToken removes the token with the given id. Missing tokens return
 // fs.ErrNotExist so callers can map the case to HTTP 404.
 func (s *Store) DeleteToken(id string) error {
+	// Checked before the pattern so the operator gets the reason rather than a
+	// 404 that would imply the credential is gone when it still authenticates.
+	// Only for an id that is ACTUALLY declared: answering "declared in the
+	// environment, go remove it and restart" for `bootstrap-typo`, which is
+	// declared nowhere, sends the operator after a credential that does not exist.
+	// An undeclared id falls through to the normal not-found path.
+	if strings.HasPrefix(id, BootstrapTokenIDPrefix) && s.isDeclaredBootstrapID(id) {
+		return ErrBootstrapTokenImmutable
+	}
 	if !tokenIDPattern.MatchString(id) {
 		return fmt.Errorf("token id %q must match %s", id, tokenIDPattern)
 	}
@@ -294,7 +338,7 @@ func normaliseScopes(in []string) ([]string, error) {
 	seen := map[string]bool{TokenScopeRead: true}
 	for _, s := range in {
 		switch s {
-		case TokenScopeRead, TokenScopeAct:
+		case TokenScopeRead, TokenScopeAct, TokenScopeConfig:
 			seen[s] = true
 		default:
 			return nil, fmt.Errorf("unknown token scope %q", s)
@@ -314,9 +358,19 @@ func hashToken(plaintext string) string {
 }
 
 func randomTokenID() (string, error) {
-	b := make([]byte, 9)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
+	// base64url's alphabet includes '-', so a random ID could in principle begin
+	// with BootstrapTokenIDPrefix and then be mistaken for an environment-declared
+	// token by DeleteToken. Astronomically unlikely, but the fix is one retry, and
+	// "unlikely" is a poor foundation for a check that decides whether a
+	// credential can be revoked.
+	for {
+		b := make([]byte, 9)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
+		id := base64.RawURLEncoding.EncodeToString(b)
+		if !strings.HasPrefix(id, BootstrapTokenIDPrefix) {
+			return id, nil
+		}
 	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
 }
