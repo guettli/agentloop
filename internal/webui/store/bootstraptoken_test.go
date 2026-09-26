@@ -16,6 +16,13 @@ import (
 
 // hashOf is the digest an operator would paste into AGENTLOOP_BOOTSTRAP_TOKENS:
 // SHA-256 over the plaintext exactly as the client sends it.
+// withClock replaces the store's internal clock, which is used only for the
+// bootstrap declaration-file TTL. Test-only on purpose: production always wants
+// time.Now, and CI's dead-code gate rejects an exported option no main() reaches.
+func withClock(now func() time.Time) Option {
+	return func(s *Store) { s.nowFn = now }
+}
+
 func hashOf(plaintext string) string {
 	sum := sha256.Sum256([]byte(plaintext))
 	return hex.EncodeToString(sum[:])
@@ -368,7 +375,7 @@ func TestBootstrapTokenFilePicksUpChanges(t *testing.T) {
 	}
 	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
 	clock := t0
-	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), WithClock(func() time.Time { return clock }))
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
 	if err := s.ValidateBootstrapTokens(); err != nil {
 		t.Fatalf("ValidateBootstrapTokens: %v", err)
 	}
@@ -406,7 +413,7 @@ func TestBootstrapTokenFileEmptiedRevokes(t *testing.T) {
 	}
 	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
 	clock := t0
-	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), WithClock(func() time.Time { return clock }))
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
 	if _, ok, _ := s.LookupToken("agl_revokeme", t0); !ok {
 		t.Fatal("token did not authenticate to begin with")
 	}
@@ -437,7 +444,7 @@ func TestBootstrapTokenFileMalformedFailsClosed(t *testing.T) {
 	}
 	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
 	clock := t0
-	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), WithClock(func() time.Time { return clock }))
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
 	if _, ok, _ := s.LookupToken("agl_good", t0); !ok {
 		t.Fatal("token did not authenticate to begin with")
 	}
@@ -548,7 +555,7 @@ func TestBootstrapTokenFileRotatesAfterOtherReaders(t *testing.T) {
 	}
 	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
 	clock := t0
-	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), WithClock(func() time.Time { return clock }))
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
 	if _, ok, _ := s.LookupToken("agl_old", clock); !ok {
 		t.Fatal("token did not authenticate to begin with")
 	}
