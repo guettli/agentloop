@@ -163,6 +163,17 @@ type JobDispatcher struct {
 	// envbuilder fallback image instead of the worker image itself.
 	WorkerImage string
 
+	// DefaultImage is the image this daemon is itself running, resolved from its
+	// own Pod at construction (ResolveOwnImage). It fills in any container or
+	// initContainer in the template that names no image, so the Job-template
+	// ConfigMap does not have to repeat the agentloop image once per container --
+	// the Deployment that pins the daemon is the single source, and a bump there
+	// reaches workers automatically (issue #476 / gitops#474).
+	//
+	// Empty means resolution failed; every use falls back to whatever the
+	// template specifies, i.e. the pre-#476 behaviour.
+	DefaultImage string
+
 	// Devcontainer turns on devcontainer worker mode: container[0] is replaced
 	// with coder/envbuilder, which builds the repo's .devcontainer/devcontainer.json
 	// in-cluster and runs the agentloop worker inside the result. See
@@ -218,6 +229,13 @@ func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, 
 	if err != nil {
 		return nil, fmt.Errorf("k8s: load job template %s/%s: %w", namespace, templateConfigMap, err)
 	}
+	// Best-effort: a failure here just means the template must carry its own
+	// images, which is what it did before #476. Never fatal to dispatch.
+	defaultImage, err := ResolveOwnImage(ctx, client, namespace)
+	if err != nil {
+		slog.WarnContext(ctx, "could not resolve own image; worker template must specify images itself",
+			"component", "dispatcher", "err", err)
+	}
 	return &JobDispatcher{
 		Client:          client,
 		Namespace:       namespace,
@@ -225,6 +243,7 @@ func NewJobDispatcher(ctx context.Context, client *Client, namespace, loopName, 
 		Template:        tmpl,
 		AgentloopBinary: agentloopBinary,
 		WorkerImage:     workerImage,
+		DefaultImage:    defaultImage,
 		Devcontainer:    devcontainer,
 		PollInterval:    3 * time.Second,
 		liveCache:       newLiveCache(),
@@ -292,9 +311,9 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 
 	var podSpec PodSpec
 	if d.Devcontainer {
-		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
+		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.DefaultImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
 	} else {
-		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, acpxConfigPath, issue, spec, d.GRPC)
+		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, d.DefaultImage, acpxConfigPath, issue, spec, d.GRPC)
 	}
 	// Hand the worker Pod the current trace so its spans hang under this tick's
 	// rather than starting a trace of their own. See traceparent.go.
@@ -1116,7 +1135,7 @@ func (d *JobDispatcher) cacheLive(name string, v bool) {
 // per-loop override); otherwise the template's image is kept. Everything else
 // (volumes, securityContext, resources, env_from, imagePullSecrets, …) is left
 // untouched so the operator's PodSpec is the source of truth.
-func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	// Defensive deep-copy via JSON: a shared map would let two concurrent
 	// Start() calls scribble each other's worker arguments.
 	clone, err := deepCopyPodSpec(base)
@@ -1135,8 +1154,13 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 	if c0 == nil {
 		return clone
 	}
+	// Precedence: the loop's per-repo WorkerImage, else whatever the template
+	// pinned, else the image this daemon runs. The last case is what lets the
+	// template omit `image` entirely (#476).
 	if workerImage != "" {
 		c0["image"] = workerImage
+	} else if img, _ := c0["image"].(string); img == "" && defaultImage != "" {
+		c0["image"] = defaultImage
 	}
 	c0["command"] = []string{binary}
 	c0["args"] = runIssueArgs(issue, spec, acpxConfigPath, grpc)
@@ -1148,6 +1172,12 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 			if ic, ok := icRaw.(map[string]any); ok {
 				if _, set := ic["terminationMessagePolicy"]; !set {
 					ic["terminationMessagePolicy"] = "FallbackToLogsOnError"
+				}
+				// Init containers that name no image inherit the daemon's, same
+				// as container[0]. They exist to copy the agentloop binary and
+				// prep /data, so they want exactly this image (#476).
+				if img, _ := ic["image"].(string); img == "" && defaultImage != "" {
+					ic["image"] = defaultImage
 				}
 			}
 		}
@@ -1191,7 +1221,7 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, acpxConfigPath stri
 // Secret, wired via DOCKER_CONFIG on the writable /data volume (see the
 // envbuilder-docker-config init container below) rather than a Secret file
 // mount, which envbuilder's temp-remount of "/" breaks on (#1187).
-func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -1205,7 +1235,15 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		return clone
 	}
 
+	// The image for the helper init containers below. The template may pin it;
+	// otherwise use the image this daemon runs (#476). The previous hardcoded
+	// "ghcr.io/guettli/agentloop:latest" fallback was both an extra copy of the
+	// ref and UNPINNED -- a devcontainer run could silently use a different build
+	// than the daemon dispatching it.
 	templateImage, _ := c0["image"].(string)
+	if templateImage == "" {
+		templateImage = defaultImage
+	}
 	home := envValue(c0["env"], "HOME")
 	c0["image"] = envbuilderImage
 	// envbuilder is the image entrypoint; a command/args overlay would replace
@@ -1285,6 +1323,9 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 		}
 		cloneImage := templateImage
 		if cloneImage == "" {
+			// Nothing pinned it and self-resolution failed; keep the historical
+			// literal so dispatch still works rather than emitting a Pod with an
+			// empty image.
 			cloneImage = "ghcr.io/guettli/agentloop:latest"
 		}
 		cloneInit := map[string]any{
@@ -1345,6 +1386,12 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 			if ic, ok := icRaw.(map[string]any); ok {
 				if _, set := ic["terminationMessagePolicy"]; !set {
 					ic["terminationMessagePolicy"] = "FallbackToLogsOnError"
+				}
+				// Init containers that name no image inherit the daemon's, same
+				// as container[0]. They exist to copy the agentloop binary and
+				// prep /data, so they want exactly this image (#476).
+				if img, _ := ic["image"].(string); img == "" && defaultImage != "" {
+					ic["image"] = defaultImage
 				}
 			}
 		}

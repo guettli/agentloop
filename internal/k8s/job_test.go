@@ -82,7 +82,7 @@ func TestOverlayWorkerCommandSetsArgsAndEnv(t *testing.T) {
 		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
-	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
+	out := overlayWorkerCommand(template, "/usr/local/bin/agentloop", "", "", "/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	if len(containers) != 1 {
 		t.Fatalf("containers = %d, want 1", len(containers))
@@ -123,7 +123,7 @@ func TestOverlayWorkerCommandOverridesImage(t *testing.T) {
 			map[string]any{"name": "worker", "image": "ghcr.io/guettli/default:latest"},
 		},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", "ghcr.io/acme/repo-dev:latest", "",
+	out := overlayWorkerCommand(template, "/bin/agentloop", "ghcr.io/acme/repo-dev:latest", "", "",
 		agent.Issue{Number: 7}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -162,7 +162,7 @@ func TestOverlayDevcontainerWorker(t *testing.T) {
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
 	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest", "",
+		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest", "", "",
 		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
 	c0, _ := containers[0].(map[string]any)
@@ -225,7 +225,7 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	containers, _ := out["containers"].([]any)
@@ -259,7 +259,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
 		agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -318,7 +318,7 @@ func TestOverlayDevcontainerWorkerNoLayerCache(t *testing.T) {
 		"containers": []any{map[string]any{"name": "worker", "image": "img"}},
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
 	containers, _ := out["containers"].([]any)
@@ -349,7 +349,7 @@ func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
 	}
 	out := overlayDevcontainerWorker(template, "/bin/agentloop",
-		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, agent.StartSpec{
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 702}, agent.StartSpec{
 			Session: "s", CloneDir: "/data/agentloop/sharedinbox/issues/702", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, grpc)
 	ics, _ := out["initContainers"].([]any)
@@ -387,7 +387,7 @@ func TestEnsurePrepDataDirs(t *testing.T) {
 		PromptPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/prompt.md",
 		OutputPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/output.json",
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 702}, spec, nil)
+	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 702}, spec, nil)
 	ics, _ := out["initContainers"].([]any)
 	ic0, _ := ics[0].(map[string]any)
 	cmd, _ := ic0["command"].([]string)
@@ -407,7 +407,7 @@ func TestOverlayWorkerCommandPreservesImagePullSecrets(t *testing.T) {
 			map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"},
 		},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	}, nil)
 	refs, ok := out["imagePullSecrets"].([]any)
@@ -424,7 +424,7 @@ func TestOverlayWorkerCommandDeepCopies(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "a"}},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	}, nil)
 	// Mutating the output should not touch the source template.
@@ -2168,7 +2168,7 @@ func TestOverlayWorkerCommandGRPC(t *testing.T) {
 		Token:            "s3cr3t",
 	}
 
-	out := overlayWorkerCommand(template, "/bin/agentloop", "", "/w/issues/42.meta/run-1/acpx-config", issue, spec, grpc)
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "/w/issues/42.meta/run-1/acpx-config", issue, spec, grpc)
 	c0, _ := out["containers"].([]any)[0].(map[string]any)
 	args, _ := c0["args"].([]string)
 	joined := strings.Join(args, " ")
@@ -2395,7 +2395,7 @@ func TestOverlayWorkerCommandAddsNoAcpxMounts(t *testing.T) {
 		},
 		"volumes": []any{map[string]any{"name": "data", "emptyDir": map[string]any{}}},
 	}
-	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	}, nil)
 
@@ -2431,7 +2431,7 @@ func TestOverlayDevcontainerWorkerAddsNoAcpxMounts(t *testing.T) {
 		},
 		"volumes": []any{map[string]any{"name": "data", "emptyDir": map[string]any{}}},
 	}
-	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	}, nil)
 
@@ -2449,5 +2449,81 @@ func TestOverlayDevcontainerWorkerAddsNoAcpxMounts(t *testing.T) {
 		if vm, _ := v.(map[string]any); vm["name"] == "acpx-home" {
 			t.Errorf("devcontainer overlay added the acpx-home volume")
 		}
+	}
+}
+
+// The worker template may omit `image` entirely; the daemon then fills in the
+// image it is itself running, so the agentloop ref lives in exactly one place --
+// the Deployment that pins the daemon (issue #476 / gitops#474).
+func TestOverlayWorkerCommandDefaultsImageFromDaemon(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{map[string]any{"name": "worker"}},
+		"initContainers": []any{
+			map[string]any{"name": "inject-agentloop"},
+			map[string]any{"name": "prep-data"},
+		},
+	}
+
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "ghcr.io/guettli/agentloop:v1.2.3", "",
+		agent.Issue{Number: 7}, agent.StartSpec{}, nil)
+
+	c0 := out["containers"].([]any)[0].(map[string]any)
+	if got := c0["image"]; got != "ghcr.io/guettli/agentloop:v1.2.3" {
+		t.Fatalf("container[0].image = %v, want the daemon's image", got)
+	}
+	for _, icRaw := range out["initContainers"].([]any) {
+		ic := icRaw.(map[string]any)
+		if got := ic["image"]; got != "ghcr.io/guettli/agentloop:v1.2.3" {
+			t.Errorf("initContainer %v image = %v, want the daemon's image", ic["name"], got)
+		}
+	}
+}
+
+// Precedence: an image the template pinned wins over the daemon's, so an operator
+// can still run workers on a different build than the daemon.
+func TestOverlayWorkerCommandTemplateImageBeatsDefault(t *testing.T) {
+	template := PodSpec{
+		"containers":     []any{map[string]any{"name": "worker", "image": "ghcr.io/acme/pinned:9"}},
+		"initContainers": []any{map[string]any{"name": "prep-data", "image": "ghcr.io/acme/init:9"}},
+	}
+
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "ghcr.io/guettli/agentloop:v1.2.3", "",
+		agent.Issue{Number: 7}, agent.StartSpec{}, nil)
+
+	c0 := out["containers"].([]any)[0].(map[string]any)
+	if got := c0["image"]; got != "ghcr.io/acme/pinned:9" {
+		t.Errorf("container[0].image = %v, want the template's pin", got)
+	}
+	ic := out["initContainers"].([]any)[0].(map[string]any)
+	if got := ic["image"]; got != "ghcr.io/acme/init:9" {
+		t.Errorf("initContainer image = %v, want the template's pin", got)
+	}
+}
+
+// And the per-loop WorkerImage still outranks both, since that is how a loop runs
+// in its own per-repo environment.
+func TestOverlayWorkerCommandWorkerImageBeatsDefault(t *testing.T) {
+	template := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
+
+	out := overlayWorkerCommand(template, "/bin/agentloop", "ghcr.io/acme/repo-dev:latest",
+		"ghcr.io/guettli/agentloop:v1.2.3", "", agent.Issue{Number: 7}, agent.StartSpec{}, nil)
+
+	c0 := out["containers"].([]any)[0].(map[string]any)
+	if got := c0["image"]; got != "ghcr.io/acme/repo-dev:latest" {
+		t.Errorf("container[0].image = %v, want the per-loop WorkerImage", got)
+	}
+}
+
+// With no daemon image resolved (resolution failed) and no template image, the
+// behaviour is unchanged from before #476: nothing is invented.
+func TestOverlayWorkerCommandNoDefaultLeavesImageUnset(t *testing.T) {
+	template := PodSpec{"containers": []any{map[string]any{"name": "worker"}}}
+
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "",
+		agent.Issue{Number: 7}, agent.StartSpec{}, nil)
+
+	c0 := out["containers"].([]any)[0].(map[string]any)
+	if _, set := c0["image"]; set {
+		t.Errorf("container[0].image = %v, want unset", c0["image"])
 	}
 }
