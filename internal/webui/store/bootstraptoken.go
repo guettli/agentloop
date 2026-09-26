@@ -4,6 +4,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -24,6 +27,27 @@ import (
 // delivered to the consumer by whatever already delivers its other secrets. Both
 // halves are then config, so provisioning and rotation are a commit rather than
 // a human at a browser.
+//
+// Two ways to declare, and the difference matters operationally:
+//
+//   - AGENTLOOP_BOOTSTRAP_TOKENS — the value inline. Read ONCE at startup,
+//     because environment variables are injected when the container starts and
+//     Kubernetes never updates them in a running container. So rotating or
+//     revoking an inline declaration needs a daemon restart.
+//   - AGENTLOOP_BOOTSTRAP_TOKENS_FILE — a path. Re-read at most once per
+//     bootstrapFileTTL, so an edit takes effect on its own. A Secret mounted as
+//     a volume IS refreshed in place by the kubelet, so this is the form that
+//     makes the credential rotatable with no restart and no reloader.
+//
+// The file form follows internal/otlpauth, which re-reads its token file rather
+// than caching it, for the same reason: "read once, serve stale" is the failure
+// this is here to prevent. It differs in bounding the re-read to an interval —
+// this sits on the per-request auth path, and a positive token lookup is already
+// cached for authCacheTTL, so a syscall per request would buy precision the rest
+// of the path does not have.
+//
+// Exactly one of the two may be set. Both together is a startup error rather
+// than a precedence rule nobody would remember.
 //
 // Only the HASH is declared. The daemon's environment therefore holds nothing a
 // thief could present as a credential — strictly better than RUNSTORE_TOKEN
@@ -84,6 +108,12 @@ var bootstrapHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // sha256OfEmpty is hex(sha256("")), rejected as a declared hash — see the guard
 // in ParseBootstrapTokens.
 const sha256OfEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// bootstrapFileTTL bounds how stale a file-declared token set may be. Matched to
+// authCacheTTL so the two staleness windows on the auth path agree: a revocation
+// takes effect within this long, which is the price of not paying a syscall on
+// every authenticated request.
+const bootstrapFileTTL = authCacheTTL
 
 // ErrBootstrapTokenImpersonates is returned when a declaration names a username
 // that belongs to a real, passkey-registered operator.
@@ -233,6 +263,7 @@ func (b BootstrapToken) token(declaredAt time.Time) *Token {
 // only state it records is LastUsedAt, in memory, for the listing.
 // Must be called with s.mu held.
 func (s *Store) lookupBootstrapLocked(wantHash string, now time.Time) *Token {
+	s.refreshBootstrapLocked(now)
 	for _, b := range s.bootstrap {
 		if subtle.ConstantTimeCompare([]byte(b.Hash), []byte(wantHash)) == 1 {
 			// Re-check the impersonation guard on every authentication, not just
@@ -251,11 +282,54 @@ func (s *Store) lookupBootstrapLocked(wantHash string, now time.Time) *Token {
 	return nil
 }
 
+// refreshBootstrapLocked re-reads the declaration file when the cached set is
+// older than bootstrapFileTTL. A no-op when no file is configured.
+//
+// Failure handling is deliberate, and the two cases are NOT the same:
+//
+//   - missing or empty file -> no tokens, no error. Emptying the file is how an
+//     operator revokes, so it must take effect quietly.
+//   - unparseable contents -> no tokens, logged at error level every refresh.
+//     That is a typo, not a revocation, so it fails CLOSED: denying a machine
+//     credential is recoverable, serving a half-understood declaration is not.
+//     Startup still rejects a bad declaration outright; this is the mid-flight
+//     case, where there is no startup left to fail.
+//
+// Must be called with s.mu held.
+func (s *Store) refreshBootstrapLocked(now time.Time) {
+	if s.bootstrapFile == "" {
+		return
+	}
+	if !s.bootstrapReadAt.IsZero() && now.Sub(s.bootstrapReadAt) < bootstrapFileTTL {
+		return
+	}
+	s.bootstrapReadAt = now
+	raw, err := os.ReadFile(s.bootstrapFile)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("reading the bootstrap token file failed; no declared tokens will authenticate",
+				"component", "store", "path", s.bootstrapFile, "err", err)
+		}
+		s.bootstrap = nil
+		return
+	}
+	tokens, err := ParseBootstrapTokens(string(raw))
+	if err != nil {
+		// Never log raw, even though it holds only digests and names.
+		slog.Error("the bootstrap token file is malformed; no declared tokens will authenticate",
+			"component", "store", "path", s.bootstrapFile, "err", err)
+		s.bootstrap = nil
+		return
+	}
+	s.bootstrap = tokens
+}
+
 // isDeclaredBootstrapID reports whether id names an actually-declared bootstrap
 // token. Takes s.mu itself, so it must NOT be called from under the lock.
 func (s *Store) isDeclaredBootstrapID(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshBootstrapLocked(time.Now())
 	for _, b := range s.bootstrap {
 		if b.ID() == id {
 			return true
@@ -270,6 +344,27 @@ func (s *Store) isDeclaredBootstrapID(id string) bool {
 func (s *Store) ValidateBootstrapTokens() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Load the file once here so a malformed declaration fails the daemon at
+	// startup, exactly as a malformed inline value does. After this, a later
+	// corruption can only fail closed -- see refreshBootstrapLocked.
+	if s.bootstrapFile != "" {
+		raw, err := os.ReadFile(s.bootstrapFile)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("reading %s: %w", s.bootstrapFile, err)
+		}
+		if err == nil {
+			tokens, perr := ParseBootstrapTokens(string(raw))
+			if perr != nil {
+				return fmt.Errorf("%s: %w", s.bootstrapFile, perr)
+			}
+			s.bootstrap = tokens
+			// s.bootstrapAt, NOT time.Now(): every other reader compares against
+			// the caller's clock, and mixing the two makes the TTL comparison
+			// meaningless (negative under an injected clock, so the file would
+			// never be re-read and a rotation would never take effect).
+			s.bootstrapReadAt = s.bootstrapAt
+		}
+	}
 	for _, b := range s.bootstrap {
 		ok, err := s.userExistsLocked(b.Username)
 		if err != nil {
@@ -286,7 +381,8 @@ func (s *Store) ValidateBootstrapTokens() error {
 // bootstrapTokensLocked renders every declaration as a Token for ListTokens,
 // carrying whatever LastUsedAt this process has observed.
 // Must be called with s.mu held.
-func (s *Store) bootstrapTokensLocked() []*Token {
+func (s *Store) bootstrapTokensLocked(now time.Time) []*Token {
+	s.refreshBootstrapLocked(now)
 	out := make([]*Token, 0, len(s.bootstrap))
 	for _, b := range s.bootstrap {
 		t := b.token(s.bootstrapAt)

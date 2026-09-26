@@ -355,3 +355,113 @@ func hasScope(scopes []string, want string) bool {
 	}
 	return false
 }
+
+// The whole point of the file form: an edit takes effect without restarting.
+func TestBootstrapTokenFilePicksUpChanges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	first := "seats:config:" + hashOf("agl_first")
+	if err := os.WriteFile(path, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path))
+	if err := s.ValidateBootstrapTokens(); err != nil {
+		t.Fatalf("ValidateBootstrapTokens: %v", err)
+	}
+	if _, ok, _ := s.LookupToken("agl_first", t0); !ok {
+		t.Fatal("the file-declared token did not authenticate")
+	}
+
+	// Rotate: new plaintext, same name.
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_second")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Within the TTL the old set is still served -- bounded staleness, by design.
+	if _, ok, _ := s.LookupToken("agl_second", t0.Add(bootstrapFileTTL/2)); ok {
+		t.Error("the new token authenticated before the TTL elapsed; the re-read is not bounded")
+	}
+	// After it, the new one works and the old one does not.
+	after := t0.Add(bootstrapFileTTL + time.Second)
+	if _, ok, _ := s.LookupToken("agl_second", after); !ok {
+		t.Error("the rotated token did not authenticate after the TTL")
+	}
+	if _, ok, _ := s.LookupToken("agl_first", after.Add(time.Second)); ok {
+		t.Error("the OLD token still authenticated after rotation -- revocation does not take effect")
+	}
+}
+
+// Emptying the file is how an operator revokes, so it must take effect quietly.
+func TestBootstrapTokenFileEmptiedRevokes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_revokeme")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path))
+	if _, ok, _ := s.LookupToken("agl_revokeme", t0); !ok {
+		t.Fatal("token did not authenticate to begin with")
+	}
+	if err := os.WriteFile(path, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.LookupToken("agl_revokeme", t0.Add(bootstrapFileTTL+time.Second)); ok {
+		t.Error("token still authenticated after the file was emptied")
+	}
+	// And the listing agrees, so an operator checking the inventory sees it gone.
+	list, err := s.ListTokens()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Errorf("ListTokens still reports %d tokens after revocation", len(list))
+	}
+}
+
+// A malformed file mid-flight is a typo, not a revocation, so it must fail CLOSED
+// rather than keep serving a half-understood declaration.
+func TestBootstrapTokenFileMalformedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_good")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path))
+	if _, ok, _ := s.LookupToken("agl_good", t0); !ok {
+		t.Fatal("token did not authenticate to begin with")
+	}
+	// Exactly the zsh `:c` corruption that hit the real seeding: three fields.
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_good")+"odeN-seats"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.LookupToken("agl_good", t0.Add(bootstrapFileTTL+time.Second)); ok {
+		t.Error("a malformed declaration kept authenticating; it must fail closed")
+	}
+}
+
+// A declaration file that is malformed at startup must fail the daemon, exactly
+// as a malformed inline value does.
+func TestBootstrapTokenFileMalformedAtStartupIsFatal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("not-a-declaration"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), path))
+	if err := s.ValidateBootstrapTokens(); err == nil {
+		t.Error("ValidateBootstrapTokens accepted a malformed declaration file")
+	}
+}
+
+// A missing file is not an error: the deployment may not have seeded one yet.
+func TestBootstrapTokenFileMissingIsNotAnError(t *testing.T) {
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), filepath.Join(t.TempDir(), "absent")))
+	if err := s.ValidateBootstrapTokens(); err != nil {
+		t.Errorf("ValidateBootstrapTokens on a missing file: %v", err)
+	}
+	if _, ok, _ := s.LookupToken("agl_anything", time.Now()); ok {
+		t.Error("something authenticated with no declaration file")
+	}
+}

@@ -230,9 +230,10 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Environment-declared tokens have no file; resolve them from the declaration
-	// so every accessor agrees on what exists. Without this, a token ListTokens
-	// reports and DeleteToken special-cases would read as not-found here.
+	// Environment-declared tokens have no token file; resolve them from the
+	// declaration so every accessor agrees on what exists. Without this, a token
+	// ListTokens reports and DeleteToken special-cases would read as not-found.
+	s.refreshBootstrapLocked(time.Now())
 	for _, b := range s.bootstrap {
 		if b.ID() == id {
 			t := b.token(s.bootstrapAt)
@@ -257,7 +258,9 @@ func (s *Store) ListTokens() ([]*Token, error) {
 	defer s.mu.Unlock()
 	// Environment-declared tokens are included so the listing is a complete
 	// inventory of what can authenticate, not just of what was minted here.
-	tokens := s.bootstrapTokensLocked()
+	// time.Now() rather than an injected clock: ListTokens takes none, and this
+	// only decides whether the declaration file is due a re-read.
+	tokens := s.bootstrapTokensLocked(time.Now())
 	dir := filepath.Join(s.dir, "tokens")
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {

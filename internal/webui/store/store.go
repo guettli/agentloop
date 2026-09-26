@@ -138,12 +138,19 @@ type Store struct {
 	lastUsedWrite map[string]time.Time
 
 	// bootstrap holds the tokens declared in the daemon's environment (see
-	// bootstraptoken.go). Fixed at construction, so it needs no locking to read
-	// — but bootstrapLastUsed does, and both are only touched under mu for
-	// simplicity. bootstrapAt stands in for their CreatedAt.
+	// bootstraptoken.go). bootstrapAt stands in for their CreatedAt. Guarded by
+	// mu, like bootstrapLastUsed: with a declaration FILE the set is re-read as
+	// it changes, so it is no longer fixed at construction.
 	bootstrap         []BootstrapToken
 	bootstrapAt       time.Time
 	bootstrapLastUsed map[string]time.Time
+
+	// bootstrapFile, when set, is a file whose contents are the declaration —
+	// re-read on a bounded interval so a rotation or a revocation takes effect
+	// without restarting the daemon. bootstrapReadAt is when it was last read.
+	// Mutually exclusive with an inline declaration; see WithBootstrapTokenFile.
+	bootstrapFile   string
+	bootstrapReadAt time.Time
 }
 
 // Option configures a Store at construction.
@@ -156,6 +163,22 @@ type Option func(*Store)
 func WithBootstrapTokens(declaredAt time.Time, tokens []BootstrapToken) Option {
 	return func(s *Store) {
 		s.bootstrap = tokens
+		s.bootstrapAt = declaredAt
+	}
+}
+
+// WithBootstrapTokenFile installs a FILE whose contents declare bootstrap tokens,
+// in the same format as the inline value. The file is re-read at most once per
+// bootstrapFileTTL, so editing it rotates or revokes the credential without a
+// daemon restart — which an inline declaration cannot do, because environment
+// variables are injected once at container start and Kubernetes never updates
+// them in a running container.
+//
+// declaredAt is reported as CreatedAt for tokens read from it, as with the
+// inline form.
+func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
+	return func(s *Store) {
+		s.bootstrapFile = path
 		s.bootstrapAt = declaredAt
 	}
 }

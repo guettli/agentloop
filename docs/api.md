@@ -112,8 +112,26 @@ A **bootstrap token** closes that gap. The deployment declares the token in
 whatever already delivers its other secrets; both halves are then configuration,
 so provisioning and rotation are a commit rather than a ceremony.
 
-Only the **hash** is declared, so this environment variable is not itself a
-usable credential:
+There are two forms, and the difference is operational:
+
+| variable | read | rotation / revocation |
+| -------- | ---- | --------------------- |
+| `AGENTLOOP_BOOTSTRAP_TOKENS` | once, at startup | needs a daemon restart |
+| `AGENTLOOP_BOOTSTRAP_TOKENS_FILE` | re-read, at most once per 30s | takes effect on its own |
+
+Prefer the **file** form for anything you expect to rotate. Environment variables
+are injected when the container starts and Kubernetes never updates them in a
+running container, so an inline declaration is frozen for the life of the Pod; a
+Secret mounted as a *volume* is refreshed in place by the kubelet, so the file
+form picks up a change with no restart and no reloader. Set one or the other —
+both together is a startup error rather than a precedence rule nobody remembers.
+
+Failure handling for the file is deliberate: a missing or empty file means no
+tokens and no error (emptying it is how you revoke), while unparseable contents
+mean no tokens plus an error log on every refresh — a typo is not a revocation,
+so it fails closed. A malformed file at *startup* still fails the daemon outright.
+
+Only the **hash** is declared, so neither form is itself a usable credential:
 
 ```bash
 # Generate a token and its digest. Use printf, not echo: a trailing newline
