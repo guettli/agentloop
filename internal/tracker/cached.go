@@ -495,6 +495,12 @@ func (c *CachedClient) ListIssuesByLabelLive(ctx context.Context, label string, 
 	return c.under.ListIssuesByLabelLive(ctx, label, openOnly)
 }
 
+// SyncUpstream forwards to the live client — it mutates the forge (branch, merge,
+// PR) so there is nothing to cache.
+func (c *CachedClient) SyncUpstream(ctx context.Context, prLabels []string) (SyncUpstreamResult, error) {
+	return c.under.SyncUpstream(ctx, prLabels)
+}
+
 func (c *CachedClient) ListWorkflowRuns(ctx context.Context) ([]WorkflowRun, error) {
 	c.workflowRunsMu.Lock()
 	if c.workflowRunsHasSeen && c.now().Sub(c.workflowRunsAt) < workflowRunsTTL {

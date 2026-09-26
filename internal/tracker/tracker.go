@@ -278,6 +278,15 @@ type Tracker interface {
 	// does not store.
 	ListIssuesByLabelLive(ctx context.Context, label string, openOnly bool) ([]forges.Issue, error)
 
+	// SyncUpstream mechanically syncs a GitHub fork with its upstream by merging
+	// the parent's default branch into a dedicated branch and opening a PR (with
+	// prLabels) against the fork's default branch, all via the GitHub API — no
+	// clone. It is idempotent (reuses an already-open sync PR) and returns
+	// Conflict=true with no PR when the merge conflicts, so checkUpstreamSync can
+	// fall back to a human/agent. A non-GitHub or non-fork repo is a no-op
+	// (guettli/agentloop#1390).
+	SyncUpstream(ctx context.Context, prLabels []string) (SyncUpstreamResult, error)
+
 	// RerunFailedJobs re-runs the failed jobs of the given workflow run
 	// (the API equivalent of `gh run rerun <id> --failed`, so jobs that
 	// already succeeded are not restarted). Returns nil on non-GitHub
