@@ -67,7 +67,12 @@ FROM node:22-slim
 # one produced a silent "the agent tried something and got ENOENT" failure
 # rather than a loud preflight error. Debian names the fd binary `fdfind`,
 # so we symlink it to `fd` to match every other distribution.
+#
+# build-essential provides gcc, g++, make, and libc-dev for cgo builds.
+# This is the shared worker/daemon image, so the toolchain is available to
+# both worker pods (agent runs) and the daemon pod.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
         git openssh-client ca-certificates tini python3-pip curl xz-utils \
         sqlite3 jq ripgrep fd-find gnupg \
     && install -d -m 0755 /etc/apt/keyrings \
