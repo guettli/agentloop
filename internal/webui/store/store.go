@@ -138,12 +138,35 @@ type Store struct {
 	lastUsedWrite map[string]time.Time
 
 	// bootstrap holds the tokens declared in the daemon's environment (see
-	// bootstraptoken.go). Fixed at construction, so it needs no locking to read
-	// — but bootstrapLastUsed does, and both are only touched under mu for
-	// simplicity. bootstrapAt stands in for their CreatedAt.
+	// bootstraptoken.go). bootstrapAt stands in for their CreatedAt. Guarded by
+	// mu, like bootstrapLastUsed: with a declaration FILE the set is re-read as
+	// it changes, so it is no longer fixed at construction.
 	bootstrap         []BootstrapToken
 	bootstrapAt       time.Time
 	bootstrapLastUsed map[string]time.Time
+
+	// bootstrapFile, when set, is a file whose contents are the declaration —
+	// re-read on a bounded interval so a rotation or a revocation takes effect
+	// without restarting the daemon. bootstrapReadAt is when it was last read.
+	// Mutually exclusive with an inline declaration; see WithBootstrapTokenFile.
+	bootstrapFile   string
+	bootstrapReadAt time.Time
+	// bootstrapRetryAfter is how long the current cached result is good for:
+	// bootstrapFileTTL after a successful read, bootstrapRetryInterval after a
+	// failed one. bootstrapLoggedAt rate-limits the problem log.
+	bootstrapRetryAfter time.Duration
+	bootstrapLoggedAt   time.Time
+
+	// nowFn is the store's OWN clock, used only for the declaration-file TTL.
+	//
+	// It exists because that TTL compares a stored timestamp against "now", and
+	// the callers of the readers do not share one notion of now: LookupToken is
+	// handed the server's clock, while ListTokens and GetToken take none. Writing
+	// the same field from two domains pins it — once the domain that is ahead
+	// stamps it, the other's subtraction is permanently negative and that reader
+	// never refreshes again, so a revoked token authenticates forever. Keeping the
+	// TTL on one clock removes the class rather than the instance.
+	nowFn func() time.Time
 }
 
 // Option configures a Store at construction.
@@ -160,6 +183,22 @@ func WithBootstrapTokens(declaredAt time.Time, tokens []BootstrapToken) Option {
 	}
 }
 
+// WithBootstrapTokenFile installs a FILE whose contents declare bootstrap tokens,
+// in the same format as the inline value. The file is re-read at most once per
+// bootstrapFileTTL, so editing it rotates or revokes the credential without a
+// daemon restart — which an inline declaration cannot do, because environment
+// variables are injected once at container start and Kubernetes never updates
+// them in a running container.
+//
+// declaredAt is reported as CreatedAt for tokens read from it, as with the
+// inline form.
+func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
+	return func(s *Store) {
+		s.bootstrapFile = path
+		s.bootstrapAt = declaredAt
+	}
+}
+
 // New returns a Store rooted at dir. Sub-directories are created on demand.
 func New(dir string, opts ...Option) *Store {
 	s := &Store{
@@ -168,6 +207,7 @@ func New(dir string, opts ...Option) *Store {
 		tokenCache:        make(map[string]tokenCacheEntry),
 		lastUsedWrite:     make(map[string]time.Time),
 		bootstrapLastUsed: make(map[string]time.Time),
+		nowFn:             time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)

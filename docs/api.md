@@ -112,8 +112,47 @@ A **bootstrap token** closes that gap. The deployment declares the token in
 whatever already delivers its other secrets; both halves are then configuration,
 so provisioning and rotation are a commit rather than a ceremony.
 
-Only the **hash** is declared, so this environment variable is not itself a
-usable credential:
+There are two forms, and the difference is operational:
+
+| variable | read | rotation / revocation |
+| -------- | ---- | --------------------- |
+| `AGENTLOOP_BOOTSTRAP_TOKENS` | once, at startup | needs a daemon restart |
+| `AGENTLOOP_BOOTSTRAP_TOKENS_FILE` | re-read, at most once per 30s | takes effect on its own |
+
+Prefer the **file** form for anything you expect to rotate. Environment variables
+are injected when the container starts and Kubernetes never updates them in a
+running container, so an inline declaration is frozen for the life of the Pod; a
+Secret mounted as a *volume* is refreshed in place by the kubelet, so the file
+form picks up a change with no restart and no reloader. Set one or the other —
+both together is a startup error rather than a precedence rule nobody remembers.
+
+Failure handling for the file is deliberate:
+
+| state | at startup | while running |
+| ----- | ---------- | ------------- |
+| parses | tokens live | tokens live |
+| **empty** | accepted, no tokens | no tokens, quietly — this is how you revoke |
+| **absent** | **daemon fails to start** | no tokens, logged once |
+| unreadable / unparseable | daemon fails to start | no tokens, logged (fails closed) |
+
+A configured path that does not exist is fatal at startup on purpose: it is far
+more often a typo than an intended empty state, and the silent version of that is
+every request returning 401 with nothing to grep for. To declare *no* tokens,
+present an empty file.
+
+Unparseable contents fail **closed** — a typo is not a revocation, and serving a
+half-understood declaration is worse than denying a machine credential. The error
+log is rate-limited to once per TTL, and **the file's contents are never logged**:
+the likeliest mistake is pasting the token plaintext where the digest belongs, and
+that must not end up in a log.
+
+**Publish the file atomically** — write a temporary file and rename it over the
+target, which is what a Kubernetes Secret volume does (it swaps a symlink). A
+publisher that truncates before writing leaves a window where the file is empty,
+which reads as a revocation; a failed read is retried within a second to keep that
+window short, but atomic replacement avoids it entirely.
+
+Only the **hash** is declared, so neither form is itself a usable credential:
 
 ```bash
 # Generate a token and its digest. Use printf, not echo: a trailing newline

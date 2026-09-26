@@ -230,11 +230,18 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Environment-declared tokens have no file; resolve them from the declaration
-	// so every accessor agrees on what exists. Without this, a token ListTokens
-	// reports and DeleteToken special-cases would read as not-found here.
+	// Environment-declared tokens have no token file; resolve them from the
+	// declaration so every accessor agrees on what exists. Without this, a token
+	// ListTokens reports and DeleteToken special-cases would read as not-found.
+	s.refreshBootstrapLocked()
 	for _, b := range s.bootstrap {
 		if b.ID() == id {
+			// Same impersonation guard as the auth path and the listing: a
+			// declaration that cannot authenticate is not a live credential, and
+			// reporting it as one is how an operator ends up trusting it.
+			if ok, uerr := s.userExistsLocked(b.Username); uerr != nil || ok {
+				return nil, false, nil
+			}
 			t := b.token(s.bootstrapAt)
 			if used, ok := s.bootstrapLastUsed[b.Name]; ok {
 				t.LastUsedAt = used
@@ -299,7 +306,7 @@ func (s *Store) DeleteToken(id string) error {
 	// declared nowhere, sends the operator after a credential that does not exist.
 	// An undeclared id falls through to the normal not-found path.
 	if strings.HasPrefix(id, BootstrapTokenIDPrefix) && s.isDeclaredBootstrapID(id) {
-		return ErrBootstrapTokenImmutable
+		return s.bootstrapImmutableError()
 	}
 	if !tokenIDPattern.MatchString(id) {
 		return fmt.Errorf("token id %q must match %s", id, tokenIDPattern)

@@ -145,7 +145,19 @@ func newServeCmd() *cobra.Command {
 			// it is already cancelled by the time this runs on SIGTERM.
 			defer func() { _ = reg.Shutdown(context.WithoutCancel(cmd.Context())) }()
 
-			bootstrapTokens, err := store.ParseBootstrapTokens(os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS"))
+			// Declared tokens, inline or from a file. The file form is re-read as it
+			// changes, so a rotation or revocation needs no restart; the inline form
+			// cannot be, since env vars are fixed for a container's lifetime.
+			inlineDecl := os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS")
+			// Trimmed: a whitespace-only value would otherwise count as "set" and
+			// send the daemon down the file path with a path of spaces.
+			declFile := strings.TrimSpace(os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS_FILE"))
+			if inlineDecl != "" && declFile != "" {
+				return fmt.Errorf("set AGENTLOOP_BOOTSTRAP_TOKENS or AGENTLOOP_BOOTSTRAP_TOKENS_FILE, not both: " +
+					"a precedence rule here would be silently forgotten, and the two forms differ in whether " +
+					"a change needs a restart")
+			}
+			bootstrapTokens, err := store.ParseBootstrapTokens(inlineDecl)
 			if err != nil {
 				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
 			}
@@ -154,10 +166,13 @@ func newServeCmd() *cobra.Command {
 			// bootstrap token naming a registered passkey operator would let the
 			// credential act with that human's decrypted forge identity, so it is
 			// a fatal misconfiguration rather than something to serve.
-			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName),
-				store.WithBootstrapTokens(time.Now(), bootstrapTokens))
+			bootstrapOpt := store.WithBootstrapTokens(time.Now(), bootstrapTokens)
+			if declFile != "" {
+				bootstrapOpt = store.WithBootstrapTokenFile(time.Now(), declFile)
+			}
+			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName), bootstrapOpt)
 			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
-				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
+				return fmt.Errorf("bootstrap tokens: %w", err)
 			}
 
 			s, err := webui.New(webui.Config{

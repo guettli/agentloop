@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,13 @@ import (
 
 // hashOf is the digest an operator would paste into AGENTLOOP_BOOTSTRAP_TOKENS:
 // SHA-256 over the plaintext exactly as the client sends it.
+// withClock replaces the store's internal clock, which is used only for the
+// bootstrap declaration-file TTL. Test-only on purpose: production always wants
+// time.Now, and CI's dead-code gate rejects an exported option no main() reaches.
+func withClock(now func() time.Time) Option {
+	return func(s *Store) { s.nowFn = now }
+}
+
 func hashOf(plaintext string) string {
 	sum := sha256.Sum256([]byte(plaintext))
 	return hex.EncodeToString(sum[:])
@@ -354,4 +363,248 @@ func hasScope(scopes []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// The whole point of the file form: an edit takes effect without restarting.
+func TestBootstrapTokenFilePicksUpChanges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	first := "seats:config:" + hashOf("agl_first")
+	if err := os.WriteFile(path, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
+	if err := s.ValidateBootstrapTokens(); err != nil {
+		t.Fatalf("ValidateBootstrapTokens: %v", err)
+	}
+	if _, ok, _ := s.LookupToken("agl_first", t0); !ok {
+		t.Fatal("the file-declared token did not authenticate")
+	}
+
+	// Rotate: new plaintext, same name.
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_second")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Within the TTL the old set is still served -- bounded staleness, by design.
+	clock = t0.Add(bootstrapFileTTL / 2)
+	if _, ok, _ := s.LookupToken("agl_second", clock); ok {
+		t.Error("the new token authenticated before the TTL elapsed; the re-read is not bounded")
+	}
+	// After it, the new one works and the old one does not.
+	after := t0.Add(bootstrapFileTTL + time.Second)
+	clock = after
+	if _, ok, _ := s.LookupToken("agl_second", after); !ok {
+		t.Error("the rotated token did not authenticate after the TTL")
+	}
+	clock = after.Add(bootstrapFileTTL + time.Second)
+	if _, ok, _ := s.LookupToken("agl_first", clock); ok {
+		t.Error("the OLD token still authenticated after rotation -- revocation does not take effect")
+	}
+}
+
+// Emptying the file is how an operator revokes, so it must take effect quietly.
+func TestBootstrapTokenFileEmptiedRevokes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_revokeme")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
+	if _, ok, _ := s.LookupToken("agl_revokeme", t0); !ok {
+		t.Fatal("token did not authenticate to begin with")
+	}
+	if err := os.WriteFile(path, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clock = t0.Add(bootstrapFileTTL + time.Second)
+	if _, ok, _ := s.LookupToken("agl_revokeme", clock); ok {
+		t.Error("token still authenticated after the file was emptied")
+	}
+	// And the listing agrees, so an operator checking the inventory sees it gone.
+	list, err := s.ListTokens()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Errorf("ListTokens still reports %d tokens after revocation", len(list))
+	}
+}
+
+// A malformed file mid-flight is a typo, not a revocation, so it must fail CLOSED
+// rather than keep serving a half-understood declaration.
+func TestBootstrapTokenFileMalformedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_good")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
+	if _, ok, _ := s.LookupToken("agl_good", t0); !ok {
+		t.Fatal("token did not authenticate to begin with")
+	}
+	// Exactly the zsh `:c` corruption that hit the real seeding: three fields.
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_good")+"odeN-seats"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clock = t0.Add(bootstrapFileTTL + time.Second)
+	if _, ok, _ := s.LookupToken("agl_good", clock); ok {
+		t.Error("a malformed declaration kept authenticating; it must fail closed")
+	}
+}
+
+// A declaration file that is malformed at startup must fail the daemon, exactly
+// as a malformed inline value does.
+func TestBootstrapTokenFileMalformedAtStartupIsFatal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "decl")
+	if err := os.WriteFile(path, []byte("not-a-declaration"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), path))
+	if err := s.ValidateBootstrapTokens(); err == nil {
+		t.Error("ValidateBootstrapTokens accepted a malformed declaration file")
+	}
+}
+
+// A missing file is not an error: the deployment may not have seeded one yet.
+// A configured path that is not there is far more often a typo than an intended
+// empty state, so it must fail startup rather than silently deny everything.
+func TestBootstrapTokenFileMissingIsFatalAtStartup(t *testing.T) {
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), filepath.Join(t.TempDir(), "absent")))
+	if err := s.ValidateBootstrapTokens(); err == nil {
+		t.Error("ValidateBootstrapTokens accepted a configured path that does not exist")
+	}
+	if _, ok, _ := s.LookupToken("agl_anything", time.Now()); ok {
+		t.Error("something authenticated with no declaration file")
+	}
+}
+
+// An operator who wants no declared tokens presents an EMPTY file, which is the
+// supported way to say so.
+func TestBootstrapTokenFileEmptyIsAcceptedAtStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decl")
+	if err := os.WriteFile(path, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), path))
+	if err := s.ValidateBootstrapTokens(); err != nil {
+		t.Errorf("ValidateBootstrapTokens on an empty file: %v", err)
+	}
+}
+
+// Setting both forms must be refused rather than resolved by a precedence rule.
+func TestBootstrapBothFormsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decl")
+	if err := os.WriteFile(path, []byte("f:read:"+hashOf("agl_f")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inline, err := ParseBootstrapTokens("i:read:" + hashOf("agl_i"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokens(time.Now(), inline), WithBootstrapTokenFile(time.Now(), path))
+	if err := s.ValidateBootstrapTokens(); err == nil {
+		t.Error("both an inline declaration and a file were accepted")
+	}
+}
+
+// The likeliest mistake in this file is pasting the token PLAINTEXT where the
+// digest belongs. The parser quotes the offending entry in its error, so logging
+// that error would write the credential to the log on every refresh. It must not.
+func TestBootstrapTokenFileMalformedDoesNotLogItsContents(t *testing.T) {
+	const plaintext = "agl_SUPERSECRETPLAINTEXT"
+	path := filepath.Join(t.TempDir(), "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+plaintext), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), path))
+	if _, ok, _ := s.LookupToken(plaintext, time.Now()); ok {
+		t.Error("a malformed declaration authenticated")
+	}
+	out := buf.String()
+	if out == "" {
+		t.Fatal("no diagnostic was logged at all for a malformed file")
+	}
+	if strings.Contains(out, plaintext) {
+		t.Errorf("the token plaintext was written to the log:\n%s", out)
+	}
+	if strings.Contains(out, "SUPERSECRET") {
+		t.Errorf("part of the plaintext leaked into the log:\n%s", out)
+	}
+}
+
+// Finding from review: the TTL was compared across two clock domains, so a
+// real-clock reader (ListTokens) could stamp the field and pin the injected-clock
+// auth path forever -- meaning a revoked token authenticated indefinitely. With
+// one store clock, interleaving the readers must not affect rotation.
+func TestBootstrapTokenFileRotatesAfterOtherReaders(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_old")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 9, 26, 9, 0, 0, 0, time.UTC)
+	clock := t0
+	s := New(t.TempDir(), WithBootstrapTokenFile(t0, path), withClock(func() time.Time { return clock }))
+	if _, ok, _ := s.LookupToken("agl_old", clock); !ok {
+		t.Fatal("token did not authenticate to begin with")
+	}
+	// Readers that take no caller clock, interleaved before the rotation.
+	if _, err := s.ListTokens(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.GetToken(BootstrapTokenIDPrefix + "seats"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_new")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(bootstrapFileTTL + time.Second)
+	if _, ok, _ := s.LookupToken("agl_new", clock); !ok {
+		t.Error("rotation did not take effect after other readers ran — the TTL is pinned")
+	}
+	if _, ok, _ := s.LookupToken("agl_old", clock); ok {
+		t.Error("the revoked token still authenticates")
+	}
+}
+
+// A declaration naming a registered operator is refused at authentication, so it
+// must not appear in the listing either -- otherwise the inventory claims a live
+// credential that every request is denied.
+func TestImpersonatingDeclarationIsNotListed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "decl")
+	if err := os.WriteFile(path, []byte("seats:config:"+hashOf("agl_imp")+":alice"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokenFile(time.Now(), path))
+	id, err := NewUserHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveUser(&User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.LookupToken("agl_imp", time.Now()); ok {
+		t.Fatal("an impersonating declaration authenticated")
+	}
+	list, err := s.ListTokens()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Errorf("listing reports %d tokens that cannot authenticate: %+v", len(list), list)
+	}
+	if _, ok, _ := s.GetToken(BootstrapTokenIDPrefix + "seats"); ok {
+		t.Error("GetToken reports an impersonating declaration as live")
+	}
 }
