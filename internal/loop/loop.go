@@ -1059,22 +1059,26 @@ func (r *Runner) planInputLabel() string {
 	return ""
 }
 
-// checkUpstreamSync opens a plan-first tracking issue when the repo is a fork
-// that has fallen behind its upstream — at most once per upstreamSyncInterval and
-// never more than one open at a time. It is a no-op unless a plan prompt is
-// configured (nothing would consume the issue), the repo is a GitHub fork, and it
-// is actually behind. The dedup/weekly gate reads issue CreatedAt from the live
-// forge (ListIssuesByLabelLive) because the mirror row does not store it.
+// checkUpstreamSync keeps a GitHub fork current with its upstream. When the fork
+// has fallen behind, agentloop does the merge itself — create a sync branch,
+// merge the upstream default branch into it, and open a CI-gated PR (labelled
+// upstream-sync plus the repo's automerge marker) — via the GitHub API, no
+// clone. Only a genuine merge CONFLICT, which needs a human or agent to resolve,
+// falls back to filing a tracking issue (guettli/agentloop#1390: the generic
+// code agent cannot perform the merge from prose, so relying on it left the sync
+// stuck).
+//
+// The PR is landed by the repo's own merge automation (GitHub-native auto-merge
+// keyed on the label, or a maintainer) — agentloop's issue-driven automerge
+// (pollAutoMerge) tracks PRs via their backing OutputLabel issue and so does not
+// land this bare sync PR.
+//
+// The clean path dedups on a fixed sync branch inside SyncUpstream (a second run
+// reuses the open PR). The cheap issue gate below still runs first so a prior
+// unresolved CONFLICT issue (open, or within the weekly cooldown) short-circuits
+// the compare + merge work. It reads CreatedAt from the live forge
+// (ListIssuesByLabelLive) because the mirror row does not store it.
 func (r *Runner) checkUpstreamSync(ctx context.Context) error {
-	planLabel := r.planInputLabel()
-	if planLabel == "" {
-		return nil
-	}
-	// Apply the cheap issue gate BEFORE the compare: if a sync is already in
-	// flight, or one was opened within the cooldown, we do nothing this tick, so
-	// there is no reason to spend the two GitHub compare calls BehindUpstream
-	// makes. This keeps a days-long in-flight window from polling the compare API
-	// every tick.
 	existing, err := r.Tracker.ListIssuesByLabelLive(ctx, config.UpstreamSyncLabel, false)
 	if err != nil {
 		return fmt.Errorf("list %q: %w", config.UpstreamSyncLabel, err)
@@ -1082,10 +1086,10 @@ func (r *Runner) checkUpstreamSync(ctx context.Context) error {
 	now := time.Now()
 	for _, iss := range existing {
 		if iss.State == "open" {
-			return nil // a sync is already in flight
+			return nil // a sync (PR or unresolved conflict issue) is already in flight
 		}
 		if now.Sub(iss.CreatedAt) < upstreamSyncInterval {
-			return nil // a sync issue was opened within the cooldown
+			return nil // one was opened within the cooldown
 		}
 	}
 	behindBy, isFork, branch, err := r.Tracker.BehindUpstream(ctx)
@@ -1098,16 +1102,58 @@ func (r *Runner) checkUpstreamSync(ctx context.Context) error {
 	if err := r.Tracker.EnsureLabel(ctx, config.UpstreamSyncLabel, upstreamSyncLabelDescription()); err != nil {
 		return fmt.Errorf("ensure %q: %w", config.UpstreamSyncLabel, err)
 	}
+	prLabels := []string{config.UpstreamSyncLabel}
+	if aml := r.autoMergeLabel(); aml != "" {
+		prLabels = append([]string{aml}, prLabels...)
+	}
+	res, err := r.Tracker.SyncUpstream(ctx, prLabels)
+	if err != nil {
+		return fmt.Errorf("sync upstream: %w", err)
+	}
+	if res.Conflict {
+		return r.fileUpstreamSyncConflictIssue(ctx, branch, behindBy)
+	}
+	if res.Created {
+		slog.InfoContext(ctx, "upstream-sync: opened sync PR",
+			"component", "loop", "loop", r.Repo.Name, "pr", res.PRNumber, "behind_by", behindBy, "branch", branch)
+		r.stats.upstreamSyncPRsOpened++
+	}
+	return nil
+}
+
+// fileUpstreamSyncConflictIssue is the fallback when the mechanical merge hits a
+// conflict agentloop cannot resolve. It files a plan-first issue (when a plan
+// prompt is configured) so an agent/human does the merge; otherwise it files a
+// plain tracking issue so the conflict is at least visible. The upstream-sync
+// label must already be ensured by the caller.
+func (r *Runner) fileUpstreamSyncConflictIssue(ctx context.Context, branch string, behindBy int) error {
+	labels := []string{config.UpstreamSyncLabel}
+	if pl := r.planInputLabel(); pl != "" {
+		labels = append([]string{pl}, labels...)
+	}
 	if _, err := r.Tracker.CreateIssue(ctx,
 		upstreamSyncIssueTitle(branch),
 		upstreamSyncIssueBody(branch, behindBy),
-		[]string{planLabel, config.UpstreamSyncLabel}); err != nil {
-		return fmt.Errorf("create upstream-sync issue: %w", err)
+		labels); err != nil {
+		return fmt.Errorf("create upstream-sync conflict issue: %w", err)
 	}
-	slog.InfoContext(ctx, "upstream-sync: filed sync issue",
+	slog.InfoContext(ctx, "upstream-sync: merge conflict, filed issue for manual resolution",
 		"component", "loop", "loop", r.Repo.Name, "behind_by", behindBy, "branch", branch)
 	r.stats.upstreamSyncIssuesCreated++
 	return nil
+}
+
+// autoMergeLabel returns the conventional automerge marker to put on the sync PR
+// (the repo's configured label, else the default). It signals intent for the
+// repo's merge automation; agentloop's own issue-driven automerge does not act
+// on this bare PR (see checkUpstreamSync).
+func (r *Runner) autoMergeLabel() string {
+	for _, p := range r.Repo.Prompts {
+		if p.AutoMergeLabel != "" {
+			return p.AutoMergeLabel
+		}
+	}
+	return config.DefaultAutoMergeLabel
 }
 
 func upstreamSyncLabelDescription() string {
@@ -1122,8 +1168,9 @@ func upstreamSyncIssueTitle(branch string) string {
 
 func upstreamSyncIssueBody(branch string, behindBy int) string {
 	return fmt.Sprintf(
-		"agentloop noticed this fork's `%s` is **%d commit(s) behind** its upstream.\n\n"+
-			"Merge the upstream default branch into `%s`, resolve any conflicts, and open a PR.\n"+
+		"agentloop tried to sync this fork's `%s` (**%d commit(s) behind** upstream) "+
+			"automatically, but the merge **conflicts** and cannot be done mechanically.\n\n"+
+			"Merge the upstream default branch into `%s`, resolve the conflicts, and open a PR.\n"+
 			"The plan prompt runs first to lay out the merge; the code prompt then performs it.\n",
 		branch, behindBy, branch)
 }
