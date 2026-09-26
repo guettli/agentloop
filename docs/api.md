@@ -55,26 +55,110 @@ Two interchangeable schemes:
   the operator **exactly once** at creation; only the SHA-256 hash is
   persisted on disk. Tokens are listed/revoked via `GET /api/v1/tokens` and
   `DELETE /api/v1/tokens/{id}`.
+- **Bootstrap token** — the same kind of bearer token, but *declared* in the
+  daemon's environment instead of minted. For any consumer that cannot perform
+  a WebAuthn ceremony; see [Bootstrap tokens](#bootstrap-tokens) below.
 
 ### Scopes
 
 Bearer tokens carry one or more scopes:
 
-| scope  | grants                                                       |
-| ------ | ------------------------------------------------------------ |
-| `read` | every `GET` under `/api/v1`                                  |
-| `act`  | additionally, every mutating endpoint (`POST`/`DELETE`/…)    |
+| scope    | grants                                                                 |
+| -------- | ---------------------------------------------------------------------- |
+| `read`   | every `GET` under `/api/v1`                                            |
+| `act`    | additionally, every mutating endpoint (`POST`/`DELETE`/…)               |
+| `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
 
-Cookie sessions always behave as if both scopes are granted.
+`config` exists for automation that should edit loop configuration and nothing
+else. `act` still gates 28 endpoints, three of which escalate — it mints successor tokens,
+it approves pending passkey registrations, and a passkey buys a cookie session
+that skips scope checks entirely — so an `act` token handed to an unattended
+consumer is effectively permanent operator access. A `config` token covers:
+
+| operation | endpoint |
+| --------- | -------- |
+| `getRepoAcpxConfig` | `GET /api/v1/repos/{name}/acpx-config` |
+| `updateRepoAcpxConfig` | `PATCH /api/v1/repos/{name}/acpx-config` |
+| `updateRepoPrompt` | `PUT /api/v1/repos/{name}/prompts/{prompt}` |
+| `deleteRepoPrompt` | `DELETE /api/v1/repos/{name}/prompts/{prompt}` |
+
+`act` implies `config`, so tokens minted before this scope existed keep working
+on those endpoints. `config` does **not** imply `act`.
+
+What `config` still reaches, stated plainly: an acpx-config carries `agent`,
+`globalArgs`, `promptArgs` and `env` — the command line and environment of the
+process a worker runs — so writing one is indirect code execution in a Pod with
+that repo's Secret mounted, on the next tick. It bounds the blast radius
+substantially; it does not remove it. A credential that must not reach a worker's
+secrets at all needs a scope over the prompt endpoints alone.
+
+Cookie sessions always behave as if every scope is granted.
 
 Missing-credential responses are `401`; scope-mismatch responses are `403`.
 Revoked and expired tokens are indistinguishable from unknown tokens — both
 return `401` so timing cannot be used to enumerate live IDs.
 
+### Bootstrap tokens
+
+Minting requires a credential you already have: `POST /api/v1/tokens` accepts a
+cookie session or an `act` token, and a cookie session comes only from a WebAuthn
+ceremony. So the first token of a deployment is necessarily a human at a browser,
+and — because minting is session-gated — there is no way to build a rotator for
+one either. That makes an unattended consumer (a coding-agent seat, a cron job)
+impossible to provision declaratively.
+
+A **bootstrap token** closes that gap. The deployment declares the token in
+`AGENTLOOP_BOOTSTRAP_TOKENS` and delivers the plaintext to the consumer by
+whatever already delivers its other secrets; both halves are then configuration,
+so provisioning and rotation are a commit rather than a ceremony.
+
+Only the **hash** is declared, so this environment variable is not itself a
+usable credential:
+
+```bash
+# Generate a token and its digest. Use printf, not echo: a trailing newline
+# would be hashed but not sent, and the token would simply never authenticate.
+TOKEN="agl_$(openssl rand -hex 32)"
+printf %s "$TOKEN" | sha256sum        # -> <hash>
+
+# Declare it (entries separated by whitespace or commas):
+AGENTLOOP_BOOTSTRAP_TOKENS='codeN-seats:config:<hash>:codeN'
+```
+
+Each entry is `name:scopes:sha256hex` with an optional fourth field:
+
+| field | meaning |
+| ----- | ------- |
+| `name` | label in listings; also forms the token id, `bootstrap-<name>` |
+| `scopes` | `+`-separated (`read`, `config`, `read+act`); `read` is always included. Prefer the narrowest that works — `config` over `act` for a credential that only edits loop config |
+| `sha256hex` | hex SHA-256 of the plaintext, `agl_` prefix included |
+| `username` | optional principal, defaulting to `name`. It drives forge attribution and the action allowlist. **It must not name a registered passkey operator** — the daemon refuses to start if it does, and refuses to authenticate the token if such a user is created later. A forge credential is resolved from this string alone, so naming a real user would let the token act with their decrypted forge PAT |
+
+A malformed value fails daemon startup rather than being skipped, so a typo
+cannot surface later as an unexplained `401`.
+
+Three properties worth knowing before relying on them:
+
+- **Not revocable through the API.** There is no file to delete, so
+  `DELETE /api/v1/tokens/bootstrap-<name>` returns `409` rather than pretending
+  to succeed. Revoking means removing the entry from the environment, which needs
+  a daemon restart — the variable is read once at startup. Where a fast revoke
+  matters, mint a short-lived token instead.
+- **They never expire.** Rotation is the deployment's job, not the token's.
+- **They are listed** by `GET /api/v1/tokens`, so the listing stays a complete
+  inventory of everything that can authenticate. `lastUsedAt` is tracked for them
+  too — the only detection signal available for a credential that cannot be
+  revoked here — but in memory, so it resets on restart: empty means "unused
+  since this process started", not "never used".
+
+Scope enforcement is identical to a minted token; declaring a credential in the
+environment is not a way around scopes — nor around identity: a declaration may
+not name a registered operator (see `username` above).
+
 ## A quick `curl` walkthrough
 
-Mint a token in the SPA (Admin → API tokens) or via cookie-authenticated
-`curl`:
+Mint a token with a cookie-authenticated `curl` — there is no token screen in
+the SPA, so this (or a bootstrap token, below) is how one is created:
 
 ```bash
 curl -sS -X POST https://agentloop.example.com/api/v1/tokens \

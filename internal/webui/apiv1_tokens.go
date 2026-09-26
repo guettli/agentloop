@@ -70,6 +70,13 @@ func (h *apiHandler) RevokeToken(w http.ResponseWriter, _ *http.Request, id stri
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no token with id %q", id))
 		return
 	}
+	// 409, not 404: an environment-declared token still exists and still
+	// authenticates. Reporting "not found" would tell an operator the credential
+	// was gone when it is not.
+	if errors.Is(err, store.ErrBootstrapTokenImmutable) {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

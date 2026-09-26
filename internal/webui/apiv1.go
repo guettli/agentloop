@@ -74,9 +74,22 @@ type principal struct {
 	scopes    []string
 }
 
+// hasScope reports whether the principal satisfies the named scope, honouring
+// the one implication in the scope model: `act` satisfies `config`, because
+// `config` is a strict subset of it (store.TokenScopeConfig). The reverse does
+// not hold — a config token must not reach an act endpoint.
+//
+// This has to live here rather than in the spec: oapi-codegen emits a single
+// BearerAuthScopes context value per operation and apiAuth requires all of it,
+// so declaring two alternative bearerAuth requirements would silently collapse
+// to whichever came last. Do not "simplify" this to a plain equality check —
+// that would 403 every pre-existing `act` token on the config endpoints.
 func (p *principal) hasScope(scope string) bool {
 	for _, s := range p.scopes {
 		if s == scope {
+			return true
+		}
+		if scope == store.TokenScopeConfig && s == store.TokenScopeAct {
 			return true
 		}
 	}

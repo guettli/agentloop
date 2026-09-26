@@ -1137,9 +1137,9 @@ export interface paths {
          *     retype the whole thing.
          *
          *     Deliberately **not** part of `RepoConfigView` and deliberately gated on
-         *     the *write* scope: an acpx-config can carry an `env:` map, so anyone who
-         *     reads it should already be able to rewrite it. A `read`-scoped token
-         *     gets the rest of the repo config without this. (Secrets belong in the
+         *     the `config` scope rather than `read`: an acpx-config can carry an `env:`
+         *     map, so anyone who reads it should already be able to rewrite it. A
+         *     `read`-scoped token gets the rest of the repo config without this. (Secrets belong in the
          *     worker's Kubernetes Secret, not in `env:` — see docs/features.md — but
          *     the endpoint does not rely on that convention being followed.)
          */
@@ -3134,10 +3134,23 @@ export interface components {
         /**
          * @description `read` covers every safe GET on `/api/v1`; `act` is additionally
          *     required for any mutating endpoint. New tokens always include
-         *     `read`; the operator opts in to `act`.
+         *     `read`; the operator opts in to the rest.
+         *
+         *     `config` is a narrow slice of `act`, for automation that should edit
+         *     loop configuration and nothing else: it covers the acpx-config and
+         *     prompt endpoints only. `act` implies `config`, so an existing `act`
+         *     token keeps working on them; `config` does **not** imply `act`, so a
+         *     config token cannot trigger runs, move labels, merge or close issues,
+         *     spend budget, approve passkeys, or mint further tokens.
+         *
+         *     Note what `config` still reaches: an acpx-config carries `agent`,
+         *     `globalArgs`, `promptArgs` and `env` — the command line and
+         *     environment of the process a worker runs — so writing one is indirect
+         *     code execution in a Pod with that repo's Secret mounted, one tick
+         *     later. It bounds the blast radius substantially; it does not remove it.
          * @enum {string}
          */
-        TokenScope: "read" | "act";
+        TokenScope: "read" | "act" | "config";
         /**
          * @description Metadata for one persisted API token. The plaintext is never echoed —
          *     only the hash is stored, and only `TokenCreated` surfaces the
@@ -4324,6 +4337,21 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            /**
+             * @description The token is declared in the daemon's environment
+             *     (`AGENTLOOP_BOOTSTRAP_TOKENS`) and is not this API's to remove. It
+             *     still exists and still authenticates — deliberately not a 404, which
+             *     would imply the credential was gone. Remove the declaration and
+             *     restart the daemon.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getMe: {
