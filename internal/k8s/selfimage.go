@@ -3,7 +3,6 @@ package k8s
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"os"
 )
 
@@ -57,15 +56,11 @@ func ResolveOwnImage(ctx context.Context, c *Client, namespace string) (string, 
 
 	for _, ct := range pod.Spec.Containers {
 		if ct.Name == DaemonContainerName && ct.Image != "" {
-			slog.Info("resolved own container image from pod spec",
-				"component", "selfimage", "image", ct.Image, "podName", name, "namespace", namespace)
 			return ct.Image, nil
 		}
 	}
 	// Fall back to the first container so a renamed daemon container still works.
 	if len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Image != "" {
-		slog.Info("resolved own container image from pod spec (fallback to first container)",
-			"component", "selfimage", "image", pod.Spec.Containers[0].Image, "podName", name, "namespace", namespace)
 		return pod.Spec.Containers[0].Image, nil
 	}
 	return "", fmt.Errorf("k8s: resolve own image: pod %s/%s has no container image", namespace, name)
