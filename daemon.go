@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -323,7 +324,9 @@ func newDaemonCmd() *cobra.Command {
 			// changes, so a rotation or revocation needs no restart; the inline form
 			// cannot be, since env vars are fixed for a container's lifetime.
 			inlineDecl := os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS")
-			declFile := os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS_FILE")
+			// Trimmed: a whitespace-only value would otherwise count as "set" and
+			// send the daemon down the file path with a path of spaces.
+			declFile := strings.TrimSpace(os.Getenv("AGENTLOOP_BOOTSTRAP_TOKENS_FILE"))
 			if inlineDecl != "" && declFile != "" {
 				return fmt.Errorf("set AGENTLOOP_BOOTSTRAP_TOKENS or AGENTLOOP_BOOTSTRAP_TOKENS_FILE, not both: " +
 					"a precedence rule here would be silently forgotten, and the two forms differ in whether " +

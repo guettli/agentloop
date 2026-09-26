@@ -151,6 +151,22 @@ type Store struct {
 	// Mutually exclusive with an inline declaration; see WithBootstrapTokenFile.
 	bootstrapFile   string
 	bootstrapReadAt time.Time
+	// bootstrapRetryAfter is how long the current cached result is good for:
+	// bootstrapFileTTL after a successful read, bootstrapRetryInterval after a
+	// failed one. bootstrapLoggedAt rate-limits the problem log.
+	bootstrapRetryAfter time.Duration
+	bootstrapLoggedAt   time.Time
+
+	// nowFn is the store's OWN clock, used only for the declaration-file TTL.
+	//
+	// It exists because that TTL compares a stored timestamp against "now", and
+	// the callers of the readers do not share one notion of now: LookupToken is
+	// handed the server's clock, while ListTokens and GetToken take none. Writing
+	// the same field from two domains pins it — once the domain that is ahead
+	// stamps it, the other's subtraction is permanently negative and that reader
+	// never refreshes again, so a revoked token authenticates forever. Keeping the
+	// TTL on one clock removes the class rather than the instance.
+	nowFn func() time.Time
 }
 
 // Option configures a Store at construction.
@@ -183,6 +199,13 @@ func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
 	}
 }
 
+// WithClock replaces the store's internal clock, used only for the bootstrap
+// declaration-file TTL. Tests inject one so rotation can be exercised without
+// sleeping; production leaves it as time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(s *Store) { s.nowFn = now }
+}
+
 // New returns a Store rooted at dir. Sub-directories are created on demand.
 func New(dir string, opts ...Option) *Store {
 	s := &Store{
@@ -191,6 +214,7 @@ func New(dir string, opts ...Option) *Store {
 		tokenCache:        make(map[string]tokenCacheEntry),
 		lastUsedWrite:     make(map[string]time.Time),
 		bootstrapLastUsed: make(map[string]time.Time),
+		nowFn:             time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)

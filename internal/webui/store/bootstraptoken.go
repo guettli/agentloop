@@ -56,11 +56,11 @@ import (
 //
 // What they deliberately are NOT:
 //
-//   - not revocable through the API. They have no file to delete, so
+//   - not revocable through the API. They have no token file to delete, so
 //     DELETE /api/v1/tokens/{id} refuses them with ErrBootstrapTokenImmutable
 //     rather than appearing to succeed. Revoking one means removing it from the
-//     environment, which needs a daemon restart — the env is read once at
-//     startup. Prefer a short-lived minted token wherever a fast revoke matters.
+//     declaration: instant for the inline form but needing a restart, or within
+//     bootstrapFileTTL and restart-free for the file form.
 //   - not expiring. There is no expiry field: an expiry that outlived its
 //     declaration would be indistinguishable from a typo, and rotation here is
 //     the deployment's job, not the token's.
@@ -92,8 +92,20 @@ const BootstrapTokenIDPrefix = "bootstrap-"
 // Callers should surface it as a 409, not a 404: the token exists and
 // authenticates, it simply is not this API's to remove.
 var ErrBootstrapTokenImmutable = errors.New(
-	"token is declared in the daemon's environment (AGENTLOOP_BOOTSTRAP_TOKENS) " +
-		"and cannot be revoked through the API; remove it there and restart the daemon")
+	"token is declared in the daemon's configuration and cannot be revoked through this API")
+
+// bootstrapImmutableError explains where to go instead, which differs by form:
+// an inline declaration is frozen for the life of the Pod, a file one is not.
+func (s *Store) bootstrapImmutableError() error {
+	if s.bootstrapFile != "" {
+		return fmt.Errorf("%w: it comes from AGENTLOOP_BOOTSTRAP_TOKENS_FILE (%s) — "+
+			"remove its entry from that file; the change takes effect within %s, with no restart",
+			ErrBootstrapTokenImmutable, s.bootstrapFile, bootstrapFileTTL)
+	}
+	return fmt.Errorf("%w: it comes from AGENTLOOP_BOOTSTRAP_TOKENS — remove its entry there and "+
+		"restart the daemon, since an environment variable cannot change in a running container",
+		ErrBootstrapTokenImmutable)
+}
 
 // bootstrapNamePattern restricts a bootstrap token's name. Stricter than
 // tokenNamePattern, which permits spaces: the name is both a field in a
@@ -114,6 +126,11 @@ const sha256OfEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7
 // takes effect within this long, which is the price of not paying a syscall on
 // every authenticated request.
 const bootstrapFileTTL = authCacheTTL
+
+// bootstrapRetryInterval is how soon a FAILED read is retried, as opposed to the
+// full TTL after a good one. Short, so a publisher that truncates before writing
+// costs about a second of denial rather than a full TTL.
+const bootstrapRetryInterval = time.Second
 
 // ErrBootstrapTokenImpersonates is returned when a declaration names a username
 // that belongs to a real, passkey-registered operator.
@@ -263,7 +280,7 @@ func (b BootstrapToken) token(declaredAt time.Time) *Token {
 // only state it records is LastUsedAt, in memory, for the listing.
 // Must be called with s.mu held.
 func (s *Store) lookupBootstrapLocked(wantHash string, now time.Time) *Token {
-	s.refreshBootstrapLocked(now)
+	s.refreshBootstrapLocked()
 	for _, b := range s.bootstrap {
 		if subtle.ConstantTimeCompare([]byte(b.Hash), []byte(wantHash)) == 1 {
 			// Re-check the impersonation guard on every authentication, not just
@@ -283,45 +300,94 @@ func (s *Store) lookupBootstrapLocked(wantHash string, now time.Time) *Token {
 }
 
 // refreshBootstrapLocked re-reads the declaration file when the cached set is
-// older than bootstrapFileTTL. A no-op when no file is configured.
+// older than bootstrapFileTTL. A no-op when no file is configured. Uses the
+// store's own clock (see Store.nowFn) so the TTL is never compared across two
+// notions of now.
 //
-// Failure handling is deliberate, and the two cases are NOT the same:
+// Three outcomes, deliberately distinguished:
 //
-//   - missing or empty file -> no tokens, no error. Emptying the file is how an
-//     operator revokes, so it must take effect quietly.
-//   - unparseable contents -> no tokens, logged at error level every refresh.
-//     That is a typo, not a revocation, so it fails CLOSED: denying a machine
-//     credential is recoverable, serving a half-understood declaration is not.
-//     Startup still rejects a bad declaration outright; this is the mid-flight
-//     case, where there is no startup left to fail.
+//   - parsed -> the new set replaces the old, and the next read is a full TTL
+//     away.
+//   - empty or absent -> no tokens, quietly. Emptying or removing the file is how
+//     an operator revokes, so it must take effect without complaint.
+//   - unreadable or unparseable -> no tokens, and the next read is retried after
+//     bootstrapRetryInterval instead of a full TTL. It FAILS CLOSED, because a
+//     typo is not a revocation and serving a half-understood declaration is worse
+//     than denying a machine credential; but a publisher that truncates before
+//     writing leaves a brief window where the file is unparseable, and making the
+//     recovery wait a full TTL would turn a millisecond of bad timing into a
+//     minute of 401s. The error log is rate-limited to once per TTL regardless, so
+//     a permanently broken file cannot flood the log at one line per request.
 //
 // Must be called with s.mu held.
-func (s *Store) refreshBootstrapLocked(now time.Time) {
+func (s *Store) refreshBootstrapLocked() {
 	if s.bootstrapFile == "" {
 		return
 	}
-	if !s.bootstrapReadAt.IsZero() && now.Sub(s.bootstrapReadAt) < bootstrapFileTTL {
+	now := s.nowFn()
+	if !s.bootstrapReadAt.IsZero() && now.Sub(s.bootstrapReadAt) < s.bootstrapRetryAfter {
 		return
 	}
 	s.bootstrapReadAt = now
+	s.bootstrapRetryAfter = bootstrapFileTTL
+
 	raw, err := os.ReadFile(s.bootstrapFile)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			slog.Error("reading the bootstrap token file failed; no declared tokens will authenticate",
-				"component", "store", "path", s.bootstrapFile, "err", err)
-		}
 		s.bootstrap = nil
+		if errors.Is(err, fs.ErrNotExist) {
+			// Treated as a revocation, not an error -- but say it once, because the
+			// other way to get here is a mistyped path, which would otherwise be a
+			// silent "everything 401s" with nothing to grep for.
+			s.logBootstrapProblemLocked(now, "the bootstrap token file is absent; no declared tokens will authenticate", nil)
+			return
+		}
+		s.bootstrapRetryAfter = bootstrapRetryInterval
+		s.logBootstrapProblemLocked(now, "reading the bootstrap token file failed; no declared tokens will authenticate", err)
 		return
 	}
 	tokens, err := ParseBootstrapTokens(string(raw))
 	if err != nil {
-		// Never log raw, even though it holds only digests and names.
-		slog.Error("the bootstrap token file is malformed; no declared tokens will authenticate",
-			"component", "store", "path", s.bootstrapFile, "err", err)
 		s.bootstrap = nil
+		s.bootstrapRetryAfter = bootstrapRetryInterval
+		// NB: err is NOT logged. ParseBootstrapTokens quotes the offending entry,
+		// and the likeliest mistake in this file is pasting the token PLAINTEXT
+		// where the digest belongs -- which would then be written to the log, on
+		// every refresh, for as long as the file stayed broken. Position and reason
+		// are enough to fix it; the bytes are not ours to publish.
+		s.logBootstrapProblemLocked(now, "the bootstrap token file is malformed; no declared tokens will authenticate "+
+			"(check it is name:scopes:sha256hex[:username]; the value is not logged, in case a plaintext was pasted into it)", nil)
 		return
 	}
 	s.bootstrap = tokens
+	// Drop last-used bookkeeping for names the declaration no longer carries, so a
+	// rename-based rotation scheme does not leak an entry per historical name.
+	for name := range s.bootstrapLastUsed {
+		still := false
+		for _, b := range tokens {
+			if b.Name == name {
+				still = true
+				break
+			}
+		}
+		if !still {
+			delete(s.bootstrapLastUsed, name)
+		}
+	}
+}
+
+// logBootstrapProblemLocked emits at most one problem line per bootstrapFileTTL,
+// so a permanently broken file cannot turn every authenticated request into a log
+// entry. Must be called with s.mu held.
+func (s *Store) logBootstrapProblemLocked(now time.Time, msg string, err error) {
+	if !s.bootstrapLoggedAt.IsZero() && now.Sub(s.bootstrapLoggedAt) < bootstrapFileTTL {
+		return
+	}
+	s.bootstrapLoggedAt = now
+	if err != nil {
+		slog.Error(msg, "component", "store", "path", s.bootstrapFile, "err", err)
+		return
+	}
+	slog.Error(msg, "component", "store", "path", s.bootstrapFile)
 }
 
 // isDeclaredBootstrapID reports whether id names an actually-declared bootstrap
@@ -329,7 +395,7 @@ func (s *Store) refreshBootstrapLocked(now time.Time) {
 func (s *Store) isDeclaredBootstrapID(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refreshBootstrapLocked(time.Now())
+	s.refreshBootstrapLocked()
 	for _, b := range s.bootstrap {
 		if b.ID() == id {
 			return true
@@ -344,15 +410,26 @@ func (s *Store) isDeclaredBootstrapID(id string) bool {
 func (s *Store) ValidateBootstrapTokens() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Guarded here as well as in the commands, so the package cannot be misused
+	// into a state where a set that validated at startup is silently wiped by the
+	// first refresh.
+	if s.bootstrapFile != "" && len(s.bootstrap) > 0 {
+		return errors.New("both an inline bootstrap declaration and a declaration file were configured; " +
+			"pass exactly one (they differ in whether a change needs a restart)")
+	}
 	// Load the file once here so a malformed declaration fails the daemon at
 	// startup, exactly as a malformed inline value does. After this, a later
 	// corruption can only fail closed -- see refreshBootstrapLocked.
 	if s.bootstrapFile != "" {
 		raw, err := os.ReadFile(s.bootstrapFile)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
+			// Including ErrNotExist. Configuring a path that is not there is far
+			// more often a typo than an intentional empty state, and the silent
+			// version of that is every request 401ing with nothing to grep for.
+			// An operator who wants no tokens can present an empty file.
 			return fmt.Errorf("reading %s: %w", s.bootstrapFile, err)
 		}
-		if err == nil {
+		{
 			tokens, perr := ParseBootstrapTokens(string(raw))
 			if perr != nil {
 				return fmt.Errorf("%s: %w", s.bootstrapFile, perr)
@@ -381,10 +458,17 @@ func (s *Store) ValidateBootstrapTokens() error {
 // bootstrapTokensLocked renders every declaration as a Token for ListTokens,
 // carrying whatever LastUsedAt this process has observed.
 // Must be called with s.mu held.
-func (s *Store) bootstrapTokensLocked(now time.Time) []*Token {
-	s.refreshBootstrapLocked(now)
+func (s *Store) bootstrapTokensLocked() []*Token {
+	s.refreshBootstrapLocked()
 	out := make([]*Token, 0, len(s.bootstrap))
 	for _, b := range s.bootstrap {
+		// Apply the same impersonation guard the auth path applies. A declaration
+		// naming a registered operator is refused there, so listing it would tell
+		// an operator a credential is live when every request with it is denied --
+		// the listing must describe what can authenticate, not what was written.
+		if ok, err := s.userExistsLocked(b.Username); err != nil || ok {
+			continue
+		}
 		t := b.token(s.bootstrapAt)
 		if used, ok := s.bootstrapLastUsed[b.Name]; ok {
 			t.LastUsedAt = used

@@ -141,8 +141,19 @@ func TestAPIv1BootstrapTokenRevokeIsConflict(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("status %d, want 409 — body=%s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), "AGENTLOOP_BOOTSTRAP_TOKENS") {
-		t.Errorf("body %q does not say where to remove it", w.Body.String())
+	// The message must name the form actually in use. This store is configured
+	// inline, so it should point at the env var AND say a restart is needed --
+	// telling a file-configured deployment to restart would be the opposite of
+	// what the file form exists for.
+	body := w.Body.String()
+	if !strings.Contains(body, "AGENTLOOP_BOOTSTRAP_TOKENS") {
+		t.Errorf("body %q does not say where to remove it", body)
+	}
+	if !strings.Contains(body, "restart") {
+		t.Errorf("body %q does not mention the restart an inline declaration needs", body)
+	}
+	if strings.Contains(body, "_FILE") {
+		t.Errorf("body %q names the file form for an inline declaration", body)
 	}
 	// Still live.
 	check := httptest.NewRequest(http.MethodGet, "/api/v1/loops", nil)
