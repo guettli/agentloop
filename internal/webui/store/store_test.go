@@ -217,4 +217,3 @@ func TestCleanupExpired(t *testing.T) {
 		t.Fatal("expired session should be gone")
 	}
 }
-
