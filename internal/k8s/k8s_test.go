@@ -84,3 +84,19 @@ func TestAPIErrorMessage(t *testing.T) {
 		t.Fatalf("APIError.Error() = %q, missing one of the fields", msg)
 	}
 }
+
+// ResolveOwnImage does a GET on a single Pod, which neither {"list","","pods",""}
+// nor {"get","","pods","log"} covers. gitops ships a worker template that names no
+// image and relies on the daemon to supply it, so losing this verb would make the
+// preflight pass and then fail every Job CREATE with
+// "containers[0].image: Required value" -- the silent-RBAC class the preflight
+// exists to catch. Assert it so it cannot be dropped again.
+func TestRequiredDispatchPermissionsIncludesPodsGet(t *testing.T) {
+	want := DispatchPermission{"get", "", "pods", ""}
+	for _, p := range RequiredDispatchPermissions() {
+		if p == want {
+			return
+		}
+	}
+	t.Fatalf("RequiredDispatchPermissions() is missing %+v; ResolveOwnImage depends on it", want)
+}
