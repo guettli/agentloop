@@ -125,8 +125,13 @@ type tickStats struct {
 	ciWorkflowIssuesCreated int
 
 	// upstreamSyncIssuesCreated counts fork-sync tracking issues opened by
-	// checkUpstreamSync this tick (guettli/agentloop#1370).
+	// checkUpstreamSync this tick — now only the merge-conflict fallback
+	// (guettli/agentloop#1370, #1390).
 	upstreamSyncIssuesCreated int
+
+	// upstreamSyncPRsOpened counts fork-sync PRs agentloop opened this tick by
+	// merging upstream itself (the clean path, guettli/agentloop#1390).
+	upstreamSyncPRsOpened int
 
 	// ciWorkflowIssuesClosed counts CI-failure tracking issues closed by
 	// checkCIWorkflows this tick because the workflow's most-recent run went
@@ -348,6 +353,7 @@ func (s *tickStats) log(loopName string) {
 		"pr_feedback", s.prFeedbackRelaunched,
 		"ci_workflow_issues_created", s.ciWorkflowIssuesCreated,
 		"upstream_sync_issues_created", s.upstreamSyncIssuesCreated,
+		"upstream_sync_prs_opened", s.upstreamSyncPRsOpened,
 		"ci_workflow_issues_closed", s.ciWorkflowIssuesClosed,
 		"ci_workflow_reruns_triggered", s.ciWorkflowRerunsTriggered,
 		"ci_workflow_flakes_recovered", s.ciWorkflowFlakesRecovered,

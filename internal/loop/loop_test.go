@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -173,6 +174,12 @@ type fakeTracker struct {
 	isFork     bool
 	syncBranch string
 	behindErr  error
+
+	// syncResult / syncErr drive SyncUpstream, and syncCalls records the prLabels
+	// of each call, for the checkUpstreamSync tests (guettli/agentloop#1390).
+	syncResult tracker.SyncUpstreamResult
+	syncErr    error
+	syncCalls  [][]string
 
 	// rerunFailedRuns records every RerunFailedJobs invocation in call
 	// order, so tests can assert that checkCIWorkflows re-ran the right
@@ -607,6 +614,14 @@ func (f *fakeTracker) ListIssuesByLabelLive(ctx context.Context, label string, o
 	return f.ListIssuesByLabel(ctx, label, openOnly)
 }
 
+func (f *fakeTracker) SyncUpstream(_ context.Context, prLabels []string) (tracker.SyncUpstreamResult, error) {
+	f.syncCalls = append(f.syncCalls, prLabels)
+	if f.syncErr != nil {
+		return tracker.SyncUpstreamResult{}, f.syncErr
+	}
+	return f.syncResult, nil
+}
+
 func TestCheckUpstreamSync(t *testing.T) {
 	up := config.UpstreamSyncLabel
 	newFake := func() *fakeTracker {
@@ -626,31 +641,62 @@ func TestCheckUpstreamSync(t *testing.T) {
 		}
 		return n
 	}
-	run := func(t *testing.T, f *fakeTracker) {
+	run := func(t *testing.T, f *fakeTracker) *Runner {
 		t.Helper()
 		r := newRunner(t, f, "")
 		r.stats = newTickStats() // Run normally seeds this at the start of a tick.
 		if err := r.checkUpstreamSync(context.Background()); err != nil {
 			t.Fatalf("checkUpstreamSync: %v", err)
 		}
+		return r
 	}
 
-	t.Run("fork behind opens one plan-first sync issue", func(t *testing.T) {
+	t.Run("fork behind merges upstream and opens a PR (no issue)", func(t *testing.T) {
 		f := newFake()
 		f.isFork, f.behindBy, f.syncBranch = true, 3, "main"
-		run(t, f)
+		f.syncResult = tracker.SyncUpstreamResult{PRNumber: 42, Created: true, Branch: "main"}
+		r := run(t, f)
+		if got := len(f.syncCalls); got != 1 {
+			t.Fatalf("want SyncUpstream called once, got %d", got)
+		}
+		if got := countSync(f); got != 0 {
+			t.Fatalf("clean merge opens a PR, not an issue; got %d issues", got)
+		}
+		if got := r.stats.upstreamSyncPRsOpened; got != 1 {
+			t.Fatalf("want upstreamSyncPRsOpened=1, got %d", got)
+		}
+		labels := f.syncCalls[0]
+		if !slices.Contains(labels, up) {
+			t.Errorf("PR labels %v must include the upstream-sync marker", labels)
+		}
+		if !slices.Contains(labels, config.DefaultAutoMergeLabel) {
+			t.Errorf("PR labels %v must include an automerge label so CI-gated merge lands it", labels)
+		}
+	})
+
+	t.Run("merge conflict falls back to a plan-first issue", func(t *testing.T) {
+		f := newFake()
+		f.isFork, f.behindBy, f.syncBranch = true, 3, "main"
+		f.syncResult = tracker.SyncUpstreamResult{Conflict: true, Branch: "main"}
+		r := run(t, f)
+		if got := len(f.syncCalls); got != 1 {
+			t.Fatalf("want SyncUpstream called once, got %d", got)
+		}
 		if got := countSync(f); got != 1 {
-			t.Fatalf("want 1 sync issue, got %d", got)
+			t.Fatalf("a conflict must file exactly one fallback issue, got %d", got)
+		}
+		if got := r.stats.upstreamSyncPRsOpened; got != 0 {
+			t.Errorf("conflict opens no PR, got upstreamSyncPRsOpened=%d", got)
 		}
 		for _, is := range f.issues {
 			if is.Title != "Sync upstream into main" {
 				t.Errorf("title = %q, want stable %q", is.Title, "Sync upstream into main")
 			}
 			if !hasLabel(*is, "loop/plan") {
-				t.Error("sync issue must carry the loop/plan queue label")
+				t.Error("fallback issue must carry the loop/plan queue label")
 			}
 			if !hasLabel(*is, up) {
-				t.Error("sync issue must carry the upstream-sync dedup marker")
+				t.Error("fallback issue must carry the upstream-sync dedup marker")
 			}
 		}
 	})
@@ -659,8 +705,8 @@ func TestCheckUpstreamSync(t *testing.T) {
 		f := newFake()
 		f.isFork, f.behindBy = false, 9
 		run(t, f)
-		if got := countSync(f); got != 0 {
-			t.Fatalf("non-fork must not open a sync issue, got %d", got)
+		if len(f.syncCalls) != 0 || countSync(f) != 0 {
+			t.Fatalf("non-fork must neither sync nor file an issue (syncCalls=%d issues=%d)", len(f.syncCalls), countSync(f))
 		}
 	})
 
@@ -668,8 +714,8 @@ func TestCheckUpstreamSync(t *testing.T) {
 		f := newFake()
 		f.isFork, f.behindBy = true, 0
 		run(t, f)
-		if got := countSync(f); got != 0 {
-			t.Fatalf("behind==0 must not open a sync issue, got %d", got)
+		if len(f.syncCalls) != 0 || countSync(f) != 0 {
+			t.Fatalf("behind==0 must neither sync nor file an issue (syncCalls=%d issues=%d)", len(f.syncCalls), countSync(f))
 		}
 	})
 
@@ -679,6 +725,9 @@ func TestCheckUpstreamSync(t *testing.T) {
 		f.issues[1] = &forges.Issue{Number: 1, Title: "Sync upstream into main", State: "open", Labels: toLabels([]string{up})}
 		f.nextIssueNumber = 2
 		run(t, f)
+		if len(f.syncCalls) != 0 {
+			t.Fatalf("an open sync issue must short-circuit before SyncUpstream, got %d calls", len(f.syncCalls))
+		}
 		if got := countSync(f); got != 1 {
 			t.Fatalf("no second issue while one is open, got %d", got)
 		}
@@ -691,20 +740,24 @@ func TestCheckUpstreamSync(t *testing.T) {
 			CreatedAt: time.Now().Add(-24 * time.Hour), Labels: toLabels([]string{up})}
 		f.nextIssueNumber = 2
 		run(t, f)
-		if got := countSync(f); got != 1 {
-			t.Fatalf("cooldown: no new issue within a week, got %d", got)
+		if len(f.syncCalls) != 0 {
+			t.Fatalf("cooldown must short-circuit before SyncUpstream, got %d calls", len(f.syncCalls))
 		}
 	})
 
-	t.Run("an old closed sync issue lets a new one open", func(t *testing.T) {
+	t.Run("an old closed sync issue lets a new sync proceed", func(t *testing.T) {
 		f := newFake()
 		f.isFork, f.behindBy = true, 3
+		f.syncResult = tracker.SyncUpstreamResult{PRNumber: 7, Created: true, Branch: "main"}
 		f.issues[1] = &forges.Issue{Number: 1, Title: "Sync upstream into main", State: "closed",
 			CreatedAt: time.Now().Add(-8 * 24 * time.Hour), Labels: toLabels([]string{up})}
 		f.nextIssueNumber = 2
-		run(t, f)
-		if got := countSync(f); got != 2 {
-			t.Fatalf("cooldown elapsed: want a fresh sync issue (2 total), got %d", got)
+		r := run(t, f)
+		if len(f.syncCalls) != 1 {
+			t.Fatalf("cooldown elapsed: want a fresh SyncUpstream, got %d calls", len(f.syncCalls))
+		}
+		if got := r.stats.upstreamSyncPRsOpened; got != 1 {
+			t.Fatalf("want a fresh sync PR opened, got upstreamSyncPRsOpened=%d", got)
 		}
 	})
 }
