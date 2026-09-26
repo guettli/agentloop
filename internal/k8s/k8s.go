@@ -272,6 +272,7 @@ func RequiredDispatchPermissions() []DispatchPermission {
 		{"list", "batch", "jobs", ""},   // Adopt: list worker Jobs
 		{"delete", "batch", "jobs", ""}, // Cleanup: delete a finished Job
 		{"watch", "batch", "jobs", ""},  // liveness watch
+		{"get", "", "pods", ""},         // ResolveOwnImage: get daemon's own Pod
 		{"list", "", "pods", ""},        // ListPodsForJob (label selector)
 		{"get", "", "pods", "log"},      // Diagnostics: worker Pod log
 		{"get", "", "configmaps", ""},   // job-template ConfigMap probe
