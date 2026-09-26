@@ -199,13 +199,6 @@ func WithBootstrapTokenFile(declaredAt time.Time, path string) Option {
 	}
 }
 
-// WithClock replaces the store's internal clock, used only for the bootstrap
-// declaration-file TTL. Tests inject one so rotation can be exercised without
-// sleeping; production leaves it as time.Now.
-func WithClock(now func() time.Time) Option {
-	return func(s *Store) { s.nowFn = now }
-}
-
 // New returns a Store rooted at dir. Sub-directories are created on demand.
 func New(dir string, opts ...Option) *Store {
 	s := &Store{
