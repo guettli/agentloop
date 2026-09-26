@@ -26,29 +26,29 @@ func syncServer(t *testing.T, o syncOpts, hits *[]string, mergeBody *map[string]
 		*hits = append(*hits, req.Method+" "+req.URL.Path)
 		p := req.URL.Path
 		switch {
-		case req.Method == "GET" && p == "/repos/o/r":
+		case req.Method == http.MethodGet && p == "/repos/o/r":
 			_, _ = w.Write([]byte(forkRepoJSON))
-		case req.Method == "GET" && p == "/repos/o/r/pulls":
+		case req.Method == http.MethodGet && p == "/repos/o/r/pulls":
 			_, _ = w.Write([]byte(o.openPRs))
-		case req.Method == "GET" && p == "/repos/o/r/branches/main":
+		case req.Method == http.MethodGet && p == "/repos/o/r/branches/main":
 			_, _ = w.Write([]byte(`{"name":"main","commit":{"sha":"forksha"}}`))
-		case req.Method == "GET" && p == "/repos/upstream/r/branches/main":
+		case req.Method == http.MethodGet && p == "/repos/upstream/r/branches/main":
 			_, _ = w.Write([]byte(`{"name":"main","commit":{"sha":"upsha"}}`))
-		case req.Method == "GET" && strings.HasPrefix(p, "/repos/o/r/git/ref/"):
+		case req.Method == http.MethodGet && strings.HasPrefix(p, "/repos/o/r/git/ref/"):
 			if o.refExists {
 				_, _ = w.Write([]byte(`{"ref":"refs/heads/agentloop/sync-upstream","object":{"sha":"oldsha"}}`))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
-		case req.Method == "POST" && p == "/repos/o/r/git/refs": // CreateRef
+		case req.Method == http.MethodPost && p == "/repos/o/r/git/refs": // CreateRef
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"ref":"refs/heads/agentloop/sync-upstream","object":{"sha":"forksha"}}`))
-		case req.Method == "PATCH" && strings.HasPrefix(p, "/repos/o/r/git/refs/"): // UpdateRef
+		case req.Method == http.MethodPatch && strings.HasPrefix(p, "/repos/o/r/git/refs/"): // UpdateRef
 			_, _ = w.Write([]byte(`{"ref":"refs/heads/agentloop/sync-upstream","object":{"sha":"forksha"}}`))
-		case req.Method == "DELETE" && strings.HasPrefix(p, "/repos/o/r/git/refs/"):
+		case req.Method == http.MethodDelete && strings.HasPrefix(p, "/repos/o/r/git/refs/"):
 			w.WriteHeader(http.StatusNoContent)
-		case req.Method == "POST" && p == "/repos/o/r/merges":
+		case req.Method == http.MethodPost && p == "/repos/o/r/merges":
 			if mergeBody != nil {
 				b, _ := io.ReadAll(req.Body)
 				_ = json.Unmarshal(b, mergeBody)
@@ -63,10 +63,10 @@ func syncServer(t *testing.T, o syncOpts, hits *[]string, mergeBody *map[string]
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"sha":"mergesha"}`))
 			}
-		case req.Method == "POST" && p == "/repos/o/r/pulls":
+		case req.Method == http.MethodPost && p == "/repos/o/r/pulls":
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"number":42}`))
-		case req.Method == "POST" && strings.HasSuffix(p, "/labels"):
+		case req.Method == http.MethodPost && strings.HasSuffix(p, "/labels"):
 			_, _ = w.Write([]byte(`[{"name":"automerge"},{"name":"upstream-sync"}]`))
 		default:
 			t.Errorf("unexpected request %s %s", req.Method, p)
