@@ -218,6 +218,18 @@ func (s *Store) GetUser(name string) (*User, bool, error) {
 	return &u, true, nil
 }
 
+// userExistsLocked reports whether an approved user with this name exists. The
+// unlocked twin of GetUser, for callers that already hold s.mu (the bootstrap
+// impersonation guard) — GetUser locks, so calling it from under the lock would
+// deadlock. Must be called with s.mu held.
+func (s *Store) userExistsLocked(name string) (bool, error) {
+	if err := ValidateUsername(name); err != nil {
+		return false, err
+	}
+	var u User
+	return readJSON(s.userPath(name), &u)
+}
+
 // GetUserByHandle returns the approved user whose ID equals handle.
 //
 // This is used by the WebAuthn discoverable-login flow: the browser sends back

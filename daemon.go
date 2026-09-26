@@ -362,13 +362,22 @@ func newDaemonCmd() *cobra.Command {
 			uiData.PRState = mirrors.prState
 			uiData.HelperCmd = helperCmd()
 
+			// Built before webui.New so the declarations can be validated: a
+			// bootstrap token naming a registered passkey operator would let the
+			// credential act with that human's decrypted forge identity, so it is
+			// a fatal misconfiguration rather than something to serve.
+			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName),
+				store.WithBootstrapTokens(time.Now(), bootstrapTokens))
+			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
+				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
+			}
+
 			s, err := webui.New(webui.Config{
-				RPID:          rpID,
-				RPDisplayName: rpName,
-				Origins:       originList,
-				Data:          uiData,
-				Store: store.New(filepath.Join(resolvedData, webuiStoreDirName),
-					store.WithBootstrapTokens(time.Now(), bootstrapTokens)),
+				RPID:                  rpID,
+				RPDisplayName:         rpName,
+				Origins:               originList,
+				Data:                  uiData,
+				Store:                 webuiStore,
 				OnWebhook:             wake,
 				OnRepoPush:            wakeRepoTrigger,
 				OnWebhookVerified:     mirrors.noteWebhookDelivery,

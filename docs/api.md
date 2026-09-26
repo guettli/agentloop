@@ -70,7 +70,7 @@ Bearer tokens carry one or more scopes:
 | `config` | a narrow slice of `act`: the acpx-config and prompt endpoints only      |
 
 `config` exists for automation that should edit loop configuration and nothing
-else. `act` is 32 endpoints, three of which escalate — it mints successor tokens,
+else. `act` still gates 28 endpoints, three of which escalate — it mints successor tokens,
 it approves pending passkey registrations, and a passkey buys a cookie session
 that skips scope checks entirely — so an `act` token handed to an unattended
 consumer is effectively permanent operator access. A `config` token covers:
@@ -92,7 +92,7 @@ that repo's Secret mounted, on the next tick. It bounds the blast radius
 substantially; it does not remove it. A credential that must not reach a worker's
 secrets at all needs a scope over the prompt endpoints alone.
 
-Cookie sessions always behave as if both scopes are granted.
+Cookie sessions always behave as if every scope is granted.
 
 Missing-credential responses are `401`; scope-mismatch responses are `403`.
 Revoked and expired tokens are indistinguishable from unknown tokens — both
@@ -132,7 +132,7 @@ Each entry is `name:scopes:sha256hex` with an optional fourth field:
 | `name` | label in listings; also forms the token id, `bootstrap-<name>` |
 | `scopes` | `+`-separated (`read`, `config`, `read+act`); `read` is always included. Prefer the narrowest that works — `config` over `act` for a credential that only edits loop config |
 | `sha256hex` | hex SHA-256 of the plaintext, `agl_` prefix included |
-| `username` | optional principal, defaulting to `name`. It drives forge attribution and the action allowlist, so set it explicitly on a token that will touch those endpoints |
+| `username` | optional principal, defaulting to `name`. It drives forge attribution and the action allowlist. **It must not name a registered passkey operator** — the daemon refuses to start if it does, and refuses to authenticate the token if such a user is created later. A forge credential is resolved from this string alone, so naming a real user would let the token act with their decrypted forge PAT |
 
 A malformed value fails daemon startup rather than being skipped, so a typo
 cannot surface later as an unexplained `401`.
@@ -152,7 +152,8 @@ Three properties worth knowing before relying on them:
   since this process started", not "never used".
 
 Scope enforcement is identical to a minted token; declaring a credential in the
-environment is not a way around scopes.
+environment is not a way around scopes — nor around identity: a declaration may
+not name a registered operator (see `username` above).
 
 ## A quick `curl` walkthrough
 

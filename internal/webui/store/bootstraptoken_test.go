@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -235,10 +236,78 @@ func TestDeleteBootstrapTokenRefused(t *testing.T) {
 	if _, ok, _ := s.LookupToken("agl_nodelete", time.Now()); !ok {
 		t.Error("token stopped authenticating after a refused delete")
 	}
-	// The prefix is refused even for a name that was never declared, so the
-	// reserved ID space is not a per-token special case.
-	if err := s.DeleteToken(BootstrapTokenIDPrefix + "never-declared"); !errors.Is(err, ErrBootstrapTokenImmutable) {
-		t.Errorf("DeleteToken on an undeclared bootstrap id = %v, want ErrBootstrapTokenImmutable", err)
+	// An id that merely LOOKS like a bootstrap token but is declared nowhere must
+	// be a plain not-found. Answering "declared in the environment, go remove it
+	// and restart" would send the operator after a credential that does not exist.
+	if err := s.DeleteToken(BootstrapTokenIDPrefix + "never-declared"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("DeleteToken on an undeclared bootstrap id = %v, want fs.ErrNotExist", err)
+	}
+}
+
+// A declared username that belongs to a registered operator would let the holder
+// of the plaintext act with that human's decrypted forge identity, so it must be
+// refused — loudly at startup, and closed at authentication time for a user
+// approved after startup.
+func TestBootstrapTokenCannotImpersonateRegisteredUser(t *testing.T) {
+	dir := t.TempDir()
+	plaintext := "agl_impersonator"
+	tokens, err := ParseBootstrapTokens("seats:act:" + hashOf(plaintext) + ":alice")
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(dir, WithBootstrapTokens(time.Now(), tokens))
+
+	// No such user yet: valid, and it authenticates.
+	if err := s.ValidateBootstrapTokens(); err != nil {
+		t.Fatalf("ValidateBootstrapTokens with no such user: %v", err)
+	}
+	if _, ok, _ := s.LookupToken(plaintext, time.Now()); !ok {
+		t.Fatal("token did not authenticate before the user existed")
+	}
+
+	// Now alice registers a passkey and is approved.
+	id, err := NewUserHandle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveUser(&User{ID: id, Name: "alice", DisplayName: "Alice", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ValidateBootstrapTokens(); !errors.Is(err, ErrBootstrapTokenImpersonates) {
+		t.Errorf("ValidateBootstrapTokens = %v, want ErrBootstrapTokenImpersonates", err)
+	}
+	// Fails closed: the declaration must stop authenticating rather than start
+	// resolving alice's forge credential.
+	if got, ok, _ := s.LookupToken(plaintext, time.Now()); ok {
+		t.Errorf("token still authenticated as %q after that user was registered", got.Username)
+	}
+}
+
+// sha256("") is what the documented recipe emits when $TOKEN is unset, so it must
+// be a startup error rather than a credential that can never match.
+func TestParseBootstrapTokensRejectsEmptyStringDigest(t *testing.T) {
+	if _, err := ParseBootstrapTokens("a:read:" + hashOf("")); err == nil {
+		t.Error("the digest of the empty string was accepted")
+	}
+}
+
+// Every accessor must agree that a declared token exists.
+func TestGetTokenReturnsBootstrapToken(t *testing.T) {
+	tokens, err := ParseBootstrapTokens("seats:config:" + hashOf("agl_gettable"))
+	if err != nil {
+		t.Fatalf("ParseBootstrapTokens: %v", err)
+	}
+	s := New(t.TempDir(), WithBootstrapTokens(time.Now(), tokens))
+	got, ok, err := s.GetToken(BootstrapTokenIDPrefix + "seats")
+	if err != nil || !ok {
+		t.Fatalf("GetToken = (%v, %v, %v), want the declared token", got, ok, err)
+	}
+	if !got.HasScope(TokenScopeConfig) {
+		t.Errorf("scopes = %v, want config", got.Scopes)
+	}
+	if _, ok, _ := s.GetToken(BootstrapTokenIDPrefix + "absent"); ok {
+		t.Error("GetToken invented an undeclared bootstrap token")
 	}
 }
 

@@ -41,6 +41,15 @@ import (
 //     declaration would be indistinguishable from a typo, and rotation here is
 //     the deployment's job, not the token's.
 //
+// Two limits of a hash-only declaration, neither fixable here. The daemon cannot
+// verify the plaintext carries the `agl_` prefix or any particular entropy — it
+// only ever sees the digest — so a weak declared secret is the operator's
+// responsibility. And because the declaration is consulted BEFORE the on-disk
+// store, declaring the digest of a plaintext that is also a minted token shadows
+// that token: the declaration's scopes and username win, and revoking the minted
+// token no longer stops the plaintext working. That requires deliberately hashing
+// a live plaintext, so it is a footgun rather than an attack, but it is real.
+//
 // They ARE listed by ListTokens, so the token list stays an honest inventory of
 // everything that can authenticate. LastUsedAt is tracked for them too — it is
 // the only detection surface an operator has for a credential like this — but in
@@ -72,6 +81,30 @@ var bootstrapNamePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 // Token.Hash uses on disk.
 var bootstrapHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// sha256OfEmpty is hex(sha256("")), rejected as a declared hash — see the guard
+// in ParseBootstrapTokens.
+const sha256OfEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// ErrBootstrapTokenImpersonates is returned when a declaration names a username
+// that belongs to a real, passkey-registered operator.
+//
+// This matters more than it looks. A request's forge credential is resolved
+// purely from the principal's username (apiv1_actions.go forgeClientFor ->
+// GetForgeIdentity -> DecryptToken), and the loop's action allowlist is checked
+// against that identity's forge login. Before bootstrap tokens, a token's
+// Username was always a principal who had completed a WebAuthn ceremony;
+// declaring one in an env var breaks that binding. Left unchecked, whoever holds
+// a declared plaintext — an unattended agent seat, by design — could act with a
+// named human's decrypted forge PAT, post as them, and overwrite or disconnect
+// their forge identity, without their knowledge or consent.
+//
+// So a declared username must not be an existing user. Enforced twice: at
+// startup by ValidateBootstrapTokens (loud, fails the daemon) and again at
+// authentication time (fails closed) for a user registered after startup.
+var ErrBootstrapTokenImpersonates = errors.New(
+	"bootstrap token declares a username belonging to a registered operator; " +
+		"pick a name no passkey user has, so the credential cannot assume a human's forge identity")
+
 // BootstrapToken is one declared token: a name, the scopes it carries, the
 // SHA-256 of its plaintext, and the username it authenticates as.
 type BootstrapToken struct {
@@ -86,8 +119,10 @@ type BootstrapToken struct {
 	// Scopes is the normalised scope set — always contains "read".
 	Scopes []string
 
-	// Hash is the lowercase hex SHA-256 of the plaintext bearer string,
-	// including its "agl_" prefix. The plaintext never appears here.
+	// Hash is the lowercase hex SHA-256 of the plaintext bearer string, as the
+	// client will send it. The plaintext never appears here — which also means
+	// nothing here can check that it carries the "agl_" prefix or any minimum
+	// entropy; only the operator generating it can.
 	Hash string
 }
 
@@ -137,6 +172,16 @@ func ParseBootstrapTokens(raw string) ([]BootstrapToken, error) {
 			return nil, fmt.Errorf(
 				"entry %q: hash must be a hex SHA-256 digest of the plaintext (printf %%s \"$TOKEN\" | sha256sum)",
 				entry)
+		}
+		// The digest of the empty string is what the documented recipe emits when
+		// $TOKEN is unset -- the single most likely mistake in this workflow. It
+		// parses as valid hex and would start the daemon happily with a credential
+		// that can never authenticate, which is exactly the silent failure this
+		// parser exists to prevent.
+		if hash == sha256OfEmpty {
+			return nil, fmt.Errorf(
+				"entry %q: hash is the digest of the EMPTY string -- $TOKEN was probably unset when "+
+					"the digest was generated; no bearer string can ever match it", entry)
 		}
 		// normaliseScopes rejects unknown scopes and always adds "read", so a
 		// typo cannot silently widen or narrow what the token carries.
@@ -190,10 +235,49 @@ func (b BootstrapToken) token(declaredAt time.Time) *Token {
 func (s *Store) lookupBootstrapLocked(wantHash string, now time.Time) *Token {
 	for _, b := range s.bootstrap {
 		if subtle.ConstantTimeCompare([]byte(b.Hash), []byte(wantHash)) == 1 {
+			// Re-check the impersonation guard on every authentication, not just
+			// at startup: a passkey user matching this declared username may have
+			// been approved since. Fail closed -- refusing a machine credential
+			// is recoverable, handing it a human's forge PAT is not.
+			if ok, err := s.userExistsLocked(b.Username); err != nil || ok {
+				return nil
+			}
 			s.bootstrapLastUsed[b.Name] = now
 			t := b.token(s.bootstrapAt)
 			t.LastUsedAt = now
 			return t
+		}
+	}
+	return nil
+}
+
+// isDeclaredBootstrapID reports whether id names an actually-declared bootstrap
+// token. Takes s.mu itself, so it must NOT be called from under the lock.
+func (s *Store) isDeclaredBootstrapID(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.bootstrap {
+		if b.ID() == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateBootstrapTokens reports whether every declaration is safe to serve.
+// Call it once at startup, after New, and treat an error as fatal: a declaration
+// that names a registered operator would let the credential act as them.
+func (s *Store) ValidateBootstrapTokens() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.bootstrap {
+		ok, err := s.userExistsLocked(b.Username)
+		if err != nil {
+			return fmt.Errorf("bootstrap token %q: checking username %q: %w", b.Name, b.Username, err)
+		}
+		if ok {
+			return fmt.Errorf("bootstrap token %q declares username %q: %w",
+				b.Name, b.Username, ErrBootstrapTokenImpersonates)
 		}
 	}
 	return nil

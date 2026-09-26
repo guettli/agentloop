@@ -28,7 +28,7 @@ const TokenPlaintextPrefix = "agl_"
 //
 // TokenScopeConfig is a narrow slice of act, for automation that should edit
 // loop configuration and nothing else: the acpx-config and prompt endpoints. It
-// exists because act is 32 endpoints, three of which escalate — it mints
+// exists because act still gates 28 endpoints, three of which escalate — it mints
 // successor tokens, it approves pending passkey registrations, and a passkey
 // buys a cookie session that skips scope checks altogether — so handing act to
 // an unattended consumer hands it permanent operator access (issue #1343 Q2).
@@ -230,6 +230,18 @@ func (s *Store) GetToken(id string) (*Token, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Environment-declared tokens have no file; resolve them from the declaration
+	// so every accessor agrees on what exists. Without this, a token ListTokens
+	// reports and DeleteToken special-cases would read as not-found here.
+	for _, b := range s.bootstrap {
+		if b.ID() == id {
+			t := b.token(s.bootstrapAt)
+			if used, ok := s.bootstrapLastUsed[b.Name]; ok {
+				t.LastUsedAt = used
+			}
+			return t, true, nil
+		}
+	}
 	var t Token
 	ok, err := readJSON(s.tokenPath(id), &t)
 	if err != nil || !ok {
@@ -282,7 +294,11 @@ func (s *Store) ListTokens() ([]*Token, error) {
 func (s *Store) DeleteToken(id string) error {
 	// Checked before the pattern so the operator gets the reason rather than a
 	// 404 that would imply the credential is gone when it still authenticates.
-	if strings.HasPrefix(id, BootstrapTokenIDPrefix) {
+	// Only for an id that is ACTUALLY declared: answering "declared in the
+	// environment, go remove it and restart" for `bootstrap-typo`, which is
+	// declared nowhere, sends the operator after a credential that does not exist.
+	// An undeclared id falls through to the normal not-found path.
+	if strings.HasPrefix(id, BootstrapTokenIDPrefix) && s.isDeclaredBootstrapID(id) {
 		return ErrBootstrapTokenImmutable
 	}
 	if !tokenIDPattern.MatchString(id) {

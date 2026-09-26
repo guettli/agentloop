@@ -1137,9 +1137,9 @@ export interface paths {
          *     retype the whole thing.
          *
          *     Deliberately **not** part of `RepoConfigView` and deliberately gated on
-         *     the *write* scope: an acpx-config can carry an `env:` map, so anyone who
-         *     reads it should already be able to rewrite it. A `read`-scoped token
-         *     gets the rest of the repo config without this. (Secrets belong in the
+         *     the `config` scope rather than `read`: an acpx-config can carry an `env:`
+         *     map, so anyone who reads it should already be able to rewrite it. A
+         *     `read`-scoped token gets the rest of the repo config without this. (Secrets belong in the
          *     worker's Kubernetes Secret, not in `env:` — see docs/features.md — but
          *     the endpoint does not rely on that convention being followed.)
          */
@@ -4337,6 +4337,21 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            /**
+             * @description The token is declared in the daemon's environment
+             *     (`AGENTLOOP_BOOTSTRAP_TOKENS`) and is not this API's to remove. It
+             *     still exists and still authenticates — deliberately not a 404, which
+             *     would imply the credential was gone. Remove the declaration and
+             *     restart the daemon.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getMe: {

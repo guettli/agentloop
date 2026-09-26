@@ -150,6 +150,16 @@ func newServeCmd() *cobra.Command {
 				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
 			}
 
+			// Built before webui.New so the declarations can be validated: a
+			// bootstrap token naming a registered passkey operator would let the
+			// credential act with that human's decrypted forge identity, so it is
+			// a fatal misconfiguration rather than something to serve.
+			webuiStore := store.New(filepath.Join(resolvedData, webuiStoreDirName),
+				store.WithBootstrapTokens(time.Now(), bootstrapTokens))
+			if err := webuiStore.ValidateBootstrapTokens(); err != nil {
+				return fmt.Errorf("AGENTLOOP_BOOTSTRAP_TOKENS: %w", err)
+			}
+
 			s, err := webui.New(webui.Config{
 				RPID:          rpID,
 				RPDisplayName: rpName,
@@ -159,8 +169,7 @@ func newServeCmd() *cobra.Command {
 				// `serve` exposes the same /api/v1 auth path, so a token that
 				// works against one must work against the other — an
 				// inconsistency here would surface as an unexplained 401.
-				Store: store.New(filepath.Join(resolvedData, webuiStoreDirName),
-					store.WithBootstrapTokens(time.Now(), bootstrapTokens)),
+				Store:      webuiStore,
 				Metrics:    reg,
 				OTelStore:  otelStore,
 				ForgeUsage: forgeUsage,
