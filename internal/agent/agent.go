@@ -1066,6 +1066,14 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 	// Bounded independently of the run budget: see ensureSessionTimeout. Without
 	// this, a hung ensure consumes the whole budget and the attempt produces
 	// nothing (issue #1402).
+	// parent is kept so a deadline that came from ABOVE is not reported as this
+	// function's bound. Go propagates context.DeadlineExceeded to every derived
+	// context, so checking only the derived ctx.Err() would name the session-setup
+	// timeout for a run-budget expiry — which is precisely the "reports a cause it
+	// does not have" bug this commit exists to fix (#1401), reintroduced one level
+	// down. Not reachable today (the run chain is cancel-based, never
+	// deadline-based) but the comment above invites a deadline-carrying parent.
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, ensureSessionTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
@@ -1078,7 +1086,7 @@ func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
 		// signal ("signal: terminated"), which reads like an external kill rather
 		// than a bound this code chose -- which is exactly how gitops#599 was
 		// misread.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
 				spec.Session, ensureSessionTimeout, err, out)
 		}
@@ -1411,19 +1419,37 @@ const (
 )
 
 // ensureSessionTimeout bounds `acpx <agent> sessions ensure` on its own, rather
-// than letting it inherit the whole run budget.
+// than letting it inherit the whole run budget. On gitops#599 it consumed an
+// entire 30-minute run and was killed by the wind-down, so the retry never
+// reached the prompt at all — a wholly wasted attempt (issue #1402).
 //
-// It is a handshake that creates a session directory when one is missing, so it
-// should take seconds. On gitops#599 it instead consumed an entire 30-minute run
-// budget and was killed by the wind-down, so the retry never reached the prompt
-// at all — a wholly wasted attempt (issue #1402). Bounding it converts that into
-// a fast failure with the budget still intact for the next try. A run whose own
-// deadline is sooner still wins: context.WithTimeout keeps the earlier deadline.
+// FIVE minutes, and the number is chosen from the asymmetry of being wrong rather
+// than from a measurement, because no measurement of real `ensure` duration
+// exists anywhere in this repo:
+//
+//   - too LONG only wastes part of one run budget, which is the thing already
+//     happening today;
+//   - too SHORT fails a healthy-but-slow run, and via the restart budget that
+//     ends in NeedSupervisor — i.e. it would break working fleets to fix a
+//     hanging one.
+//
+// So this is deliberately generous. It still turns 30 wasted minutes into ~5,
+// which is most of the benefit at a fraction of the regression risk. Tighten it
+// once someone has measured; 2 minutes looked right by analogy with
+// preflightCommandTimeout, but `ensure` is not a local probe — it is where the
+// model binds at session creation (see pinDefaultModel and issue #982), so a cold
+// container or a provider retry loop happens inside this bound.
+//
+// The effective wait is this plus shutdownGrace (~25s): setGracefulCancel SIGTERMs
+// the direct child and cmd.WaitDelay must expire before CombinedOutput returns.
+//
+// A run whose own deadline is sooner still wins: context.WithTimeout keeps the
+// earlier deadline.
 //
 // A var rather than a const purely as a test seam — an honest test of the bound
-// has to hang a command and wait for it, and no one keeps a test that waits two
-// minutes. Same pattern, and same reason, as queueChmod below.
-var ensureSessionTimeout = 2 * time.Minute
+// has to hang a command and wait for it, and no one keeps a test that waits
+// minutes. Same pattern, and same reason, as queueChmod above.
+var ensureSessionTimeout = 5 * time.Minute
 
 // claudeAuthPreflightErrorKind tags the run failure staged when the Claude
 // subscription OAuth token is missing or expired before a "claude" agent run.
