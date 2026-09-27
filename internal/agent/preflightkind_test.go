@@ -156,13 +156,23 @@ func TestRunStagesEnsureSessionKindAtTheCallSite(t *testing.T) {
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A HOME of our own, so the run does not read whatever the ambient environment
+	// happens to have: queueDirPreflight resolves $HOME, and a developer machine
+	// with real credentials under it behaves differently from a clean CI container.
+	t.Setenv("HOME", dir)
 	promptPath, err := WritePrompt(runDir, "PROMPT")
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec := StartSpec{
-		Bin:        stub,
-		Config:     &Config{Agent: "claude"},
+		Bin: stub,
+		// NOT "claude": Run() does a Claude subscription-OAuth preflight before
+		// ensureSession (agent.go, gated on `ag == "claude"`), which fails first in
+		// any environment without ~/.claude/.credentials.json and stages
+		// authentication_failed instead. That is precisely how this test passed on
+		// a developer machine with real credentials and failed in CI on a clean
+		// container -- the test has to reach the step it claims to be about.
+		Config:     &Config{Agent: "gemini"},
 		CloneDir:   cloneDir,
 		Session:    "agentloop-test-ensure-fail",
 		PromptPath: promptPath,
