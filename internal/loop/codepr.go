@@ -60,7 +60,7 @@ func (r *Runner) reconcileCodePRs(ctx context.Context) error {
 		if slices.Contains(pr.Labels, PlanPRLabel) {
 			continue // reconcilePlanPRs handles plan PRs
 		}
-		issueNum, ok := issueFromCodeBranch(pr.Head)
+		issueNum, ok := IssueFromCodeBranch(pr.Head)
 		if !ok {
 			continue // not an agent-opened code PR; leave human work alone
 		}
@@ -149,11 +149,11 @@ func (r *Runner) closeCodePR(ctx context.Context, pr tracker.PR) error {
 	return nil
 }
 
-// issueFromCodeBranch parses the issue number out of an "issue-<N>" or
+// IssueFromCodeBranch parses the issue number out of an "issue-<N>" or
 // "issue-<N>-<slug>" head branch. Returns (0, false) for any other shape —
 // including "plan-issue-<N>", which is excluded by the leading "issue-"
 // requirement, and slug-less or non-numeric forms.
-func issueFromCodeBranch(branch string) (int, bool) {
+func IssueFromCodeBranch(branch string) (int, bool) {
 	const prefix = "issue-"
 	if !strings.HasPrefix(branch, prefix) {
 		return 0, false

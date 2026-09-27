@@ -20,31 +20,6 @@ import (
 	"github.com/guettli/agentloop/internal/tracker"
 )
 
-// issueBranchPrefix is the prefix for issue-driven PR branch names.
-// PRs with this prefix have a backing issue with the same number.
-const issueBranchPrefix = "issue-"
-
-// codePRNumber extracts the issue number from an "issue-<N>" or "issue-<N>-<slug>" branch.
-// Returns (0, false) for any other shape.
-func codePRNumber(branch string) (int, bool) {
-	if !strings.HasPrefix(branch, issueBranchPrefix) {
-		return 0, false
-	}
-	rest := branch[len(issueBranchPrefix):]
-	end := len(rest)
-	if i := strings.Index(rest, "-"); i >= 0 {
-		end = i
-	}
-	if end == 0 {
-		return 0, false
-	}
-	n, err := strconv.Atoi(rest[:end])
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
-}
-
 // pollAutoMerge drives the per-PR "carry to merged" flow plus the
 // self-healing review-mode behaviour for the prompt's OutputLabel issues.
 //
@@ -363,7 +338,7 @@ func (r *Runner) pollAutoMergeForLabel(ctx context.Context, p *config.Prompt) er
 	for _, pr := range prs {
 		// Skip PRs with a backing issue (branch prefix matches issue-<N>-)
 		// - those are handled by pollAutoMerge
-		if _, ok := codePRNumber(pr.Head); ok {
+		if _, ok := IssueFromCodeBranch(pr.Head); ok {
 			continue
 		}
 		// Check if PR was opened by agentloop

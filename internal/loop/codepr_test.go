@@ -398,9 +398,9 @@ func TestIssueFromCodeBranch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.describe, func(t *testing.T) {
-			gotNum, gotOk := issueFromCodeBranch(tc.in)
+			gotNum, gotOk := IssueFromCodeBranch(tc.in)
 			if gotNum != tc.wantNum || gotOk != tc.wantOk {
-				t.Errorf("issueFromCodeBranch(%q) = (%d, %v), want (%d, %v)",
+				t.Errorf("IssueFromCodeBranch(%q) = (%d, %v), want (%d, %v)",
 					tc.in, gotNum, gotOk, tc.wantNum, tc.wantOk)
 			}
 		})

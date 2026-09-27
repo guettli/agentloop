@@ -370,6 +370,12 @@ type Tracker interface {
 	// left empty — the reaper does not need it.
 	ListOpenPRs(ctx context.Context) ([]PR, error)
 
+	// PRAuthorIsAgentloop reports whether the PR was opened by agentloop.
+	// It checks if the PR author matches the authenticated identity or any
+	// configured bot username. Returns (false, nil) if the author cannot be
+	// determined (fail-closed).
+	PRAuthorIsAgentloop(ctx context.Context, pr *PR) (bool, error)
+
 	// DeleteBranch deletes the named branch from the bound repository.
 	// The code-PR reaper calls it after closing an orphan PR so the
 	// abandoned head branch does not accumulate. Implementations return
@@ -941,8 +947,8 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 			return nil, err
 		}
 		var user *User
-		if pr.User != nil {
-			user = &User{Login: pr.User.Login}
+		if pr.Author != nil {
+			user = &User{Login: pr.Author.Login}
 		}
 		return &PR{
 			Number:  pr.Number,
@@ -976,8 +982,8 @@ func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) 
 			continue
 		}
 		var user *User
-		if pr.User != nil {
-			user = &User{Login: pr.User.Login}
+		if pr.Author != nil {
+			user = &User{Login: pr.Author.Login}
 		}
 		return &PR{
 			Number:  pr.Number,
@@ -1387,8 +1393,8 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
 		var user *User
-		if pr.User != nil {
-			user = &User{Login: pr.User.Login}
+		if pr.Author != nil {
+			user = &User{Login: pr.Author.Login}
 		}
 		out = append(out, PR{
 			Number:  pr.Number,
@@ -1413,16 +1419,11 @@ func (c *Client) PRAuthorIsAgentloop(ctx context.Context, pr *PR) (bool, error) 
 	if pr == nil {
 		return false, nil
 	}
-	// If User is nil, fetch the PR to get the author
+	// If User is nil, fetch the PR to get the author. However, GetPR returns
+	// PRDetail which does not include the author, so we cannot determine
+	// authorship in this case. Return false to skip this PR (fail-closed).
 	if pr.User == nil {
-		detail, err := c.GetPR(ctx, pr.Number)
-		if err != nil {
-			return false, nil // fail-closed: can't determine author
-		}
-		// PRDetail doesn't have User, so we can't determine authorship
-		// from GetPR. This is a limitation of the current design - we
-		// only have user info when listing PRs, not when fetching by number.
-		// Return false to skip this PR (fail-closed).
+		_, _ = c.GetPR(ctx, pr.Number)
 		return false, nil
 	}
 	// Compare against the authenticated identity
@@ -1458,8 +1459,8 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
 		var user *User
-		if pr.User != nil {
-			user = &User{Login: pr.User.Login}
+		if pr.Author != nil {
+			user = &User{Login: pr.Author.Login}
 		}
 		out = append(out, PR{
 			Number:  pr.Number,
