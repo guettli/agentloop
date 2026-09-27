@@ -1449,7 +1449,7 @@ const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 // all three used to report QueueDirPreflightErrorKind (issue #1401): the tag
 // then named a filesystem-ownership problem for a failure that had nothing to do
 // with one, which sent an operator after a chmod that could not help, made
-// agentloop_run_failures_total{error_kind=...} count unlike things on one series,
+// agentloop_run_failures_total{error_kind=…} count unlike things on one series,
 // and defeated the per-run UI's whole reason for keeping these kinds apart.
 //
 // None of the three is special-cased in internal/loop (only
@@ -1459,6 +1459,39 @@ const (
 	WorkspaceSetupErrorKind = "workspace_setup_failed"
 	EnsureSessionErrorKind  = "ensure_session_failed"
 )
+
+// ensureSessionTimeout bounds `acpx <agent> sessions ensure` on its own, rather
+// than letting it inherit the whole run budget. On gitops#599 it consumed an
+// entire 30-minute run and was killed by the wind-down, so the retry never
+// reached the prompt at all — a wholly wasted attempt (issue #1402).
+//
+// FIVE minutes, and the number is chosen from the asymmetry of being wrong rather
+// than from a measurement, because no measurement of real `ensure` duration
+// exists anywhere in this repo:
+//
+//   - too LONG only wastes part of one run budget, which is the thing already
+//     happening today;
+//   - too SHORT fails a healthy-but-slow run, and via the restart budget that
+//     ends in NeedSupervisor — i.e. it would break working fleets to fix a
+//     hanging one.
+//
+// So this is deliberately generous. It still turns 30 wasted minutes into ~5,
+// which is most of the benefit at a fraction of the regression risk. Tighten it
+// once someone has measured; 2 minutes looked right by analogy with
+// preflightCommandTimeout, but `ensure` is not a local probe — it is where the
+// model binds at session creation (see pinDefaultModel and issue #982), so a cold
+// container or a provider retry loop happens inside this bound.
+//
+// The effective wait is this plus shutdownGrace (~25s): setGracefulCancel SIGTERMs
+// the direct child and cmd.WaitDelay must expire before CombinedOutput returns.
+//
+// A run whose own deadline is sooner still wins: context.WithTimeout keeps the
+// earlier deadline.
+//
+// A var rather than a const purely as a test seam — an honest test of the bound
+// has to hang a command and wait for it, and no one keeps a test that waits
+// minutes. Same pattern, and same reason, as queueChmod above.
+var ensureSessionTimeout = 5 * time.Minute
 
 // claudeAuthPreflightErrorKind tags the run failure staged when the Claude
 // subscription OAuth token is missing or expired before a "claude" agent run.
