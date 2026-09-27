@@ -693,6 +693,9 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 			if err := r.pollAutoMerge(ctx, p); err != nil {
 				errs = append(errs, fmt.Errorf("prompt %s poll-auto-merge: %w", p.Name, err))
 			}
+			if err := r.pollAutoMergeForLabel(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("prompt %s poll-auto-merge-label: %w", p.Name, err))
+			}
 		}
 	}
 	// Notify supervisors after every prompt has been processed so this tick's
@@ -959,8 +962,11 @@ func ciGateLabelDescription(p *config.Prompt) string {
 
 // autoMergeLabelDescription describes the opt-in marker a maintainer adds to a
 // code-flow PR (or its issue) to let agentloop merge it automatically once the
-// PR is CI-green and mergeable. agentloop never sets this label itself; it
-// ensures the label exists so a maintainer can add it.
+// PR is CI-green and mergeable. For PRs without a backing issue (like the
+// fork-sync PR), agentloop's label-driven auto-merge sweep handles them when
+// CI is green and mergeable. agentloop never sets this label itself; it ensures
+// the label exists so a maintainer can add it, or the fork-sync PR can be
+// labeled for automatic landing.
 func autoMergeLabelDescription(p *config.Prompt) string {
 	return fmt.Sprintf(
 		"Add to a %q PR (or its issue) to let agentloop merge it automatically once CI is green and the PR is mergeable.",
@@ -1068,10 +1074,10 @@ func (r *Runner) planInputLabel() string {
 // code agent cannot perform the merge from prose, so relying on it left the sync
 // stuck).
 //
-// The PR is landed by the repo's own merge automation (GitHub-native auto-merge
-// keyed on the label, or a maintainer) — agentloop's issue-driven automerge
-// (pollAutoMerge) tracks PRs via their backing OutputLabel issue and so does not
-// land this bare sync PR.
+// The PR is landed automatically when CI is green and mergeable. Agentloop's
+// label-driven auto-merge sweep (pollAutoMergeForLabel) identifies agentloop-
+// authored PRs without a backing issue and merges them when ready. This covers
+// the fork-sync PR which has no OutputLabel issue.
 //
 // The clean path dedups on a fixed sync branch inside SyncUpstream (a second run
 // reuses the open PR). The cheap issue gate below still runs first so a prior
@@ -1145,8 +1151,8 @@ func (r *Runner) fileUpstreamSyncConflictIssue(ctx context.Context, branch strin
 
 // autoMergeLabel returns the conventional automerge marker to put on the sync PR
 // (the repo's configured label, else the default). It signals intent for the
-// repo's merge automation; agentloop's own issue-driven automerge does not act
-// on this bare PR (see checkUpstreamSync).
+// repo's merge automation; agentloop's label-driven automerge sweep
+// (pollAutoMergeForLabel) handles this bare PR when CI is green and mergeable.
 func (r *Runner) autoMergeLabel() string {
 	for _, p := range r.Repo.Prompts {
 		if p.AutoMergeLabel != "" {

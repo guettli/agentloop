@@ -317,6 +317,7 @@ type fakePR struct {
 	Body    string
 	Labels  []string
 	HTMLURL string
+	User    *tracker.User
 }
 
 // mergeCall captures one MergePR invocation: which PR was merged and which
@@ -520,6 +521,7 @@ func (f *fakeTracker) CreatePR(_ context.Context, opts tracker.CreatePROpts) (in
 		Number:  num,
 		Head:    opts.Head,
 		HTMLURL: url,
+		User:    &tracker.User{Login: "test-owner"}, // Default to test-owner for agentloop PRs
 	}
 	return num, url, nil
 }
@@ -534,7 +536,7 @@ func (f *fakeTracker) UpdatePRBody(_ context.Context, number int, body string) e
 		if ref == nil {
 			return forges.ErrNotFound
 		}
-		pr = &fakePR{Number: number, Head: ref.Head, HTMLURL: ref.HTMLURL}
+		pr = &fakePR{Number: number, Head: ref.Head, HTMLURL: ref.HTMLURL, User: &tracker.User{Login: "test-owner"}}
 		f.prsByNumber[number] = pr
 	}
 	pr.Body = body
@@ -905,6 +907,7 @@ func (f *fakeTracker) ListPRsByLabel(_ context.Context, label string) ([]tracker
 			Head:    pr.Head,
 			HTMLURL: pr.HTMLURL,
 			Labels:  append([]string(nil), pr.Labels...),
+			User:    pr.User,
 		})
 	}
 	return out, nil
@@ -927,6 +930,7 @@ func (f *fakeTracker) ListOpenPRs(_ context.Context) ([]tracker.PR, error) {
 			Head:    pr.Head,
 			HTMLURL: pr.HTMLURL,
 			Labels:  append([]string(nil), pr.Labels...),
+			User:    pr.User,
 		})
 	}
 	return out, nil
@@ -964,6 +968,16 @@ func (f *fakeTracker) BranchHeadSHA(_ context.Context, branch string) (string, e
 }
 
 func (f *fakeTracker) AuthenticatedLogin(_ context.Context) (string, error) { return "", nil }
+
+func (f *fakeTracker) PRAuthorIsAgentloop(_ context.Context, pr *tracker.PR) (bool, error) {
+	// In tests, we consider PRs from the fake's prsByNumber as "agentloop"
+	// if they don't have a specific user set. For PRs with a User.Login set,
+	// we compare against "test-owner" (the default for fake tests).
+	if pr == nil || pr.User == nil {
+		return true, nil
+	}
+	return pr.User.Login == "test-owner", nil
+}
 
 func (f *fakeTracker) TransferIssue(_ context.Context, number int, targetOwner, targetRepo string) (string, error) {
 	if f.transferErr != nil {

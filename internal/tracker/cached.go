@@ -635,6 +635,11 @@ func (c *CachedClient) AuthenticatedLogin(ctx context.Context) (string, error) {
 	return c.under.AuthenticatedLogin(ctx)
 }
 
+// PRAuthorIsAgentloop forwards to the underlying client.
+func (c *CachedClient) PRAuthorIsAgentloop(ctx context.Context, pr *PR) (bool, error) {
+	return c.under.PRAuthorIsAgentloop(ctx, pr)
+}
+
 // BatchPRStatus forwards to the underlying client and, on success, folds
 // every returned PRStatus into the mirror: the PR row is upserted (so an
 // incidental GetPR later in the same tick is served from the freshly

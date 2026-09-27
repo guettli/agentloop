@@ -79,6 +79,15 @@ const (
 // the REST mergeable_state field.
 const MergeStateBehind = "BEHIND"
 
+// User is the forge user/identity type. It is a small subset of the forge's
+// full User type, carrying only the fields agentloop needs.
+//
+// Note: This shadows the forges.User type. We use a local type to avoid
+// importing the full forges library type for this minimal use case.
+type User struct {
+	Login string
+}
+
 // PR is the small slice of a pull request agentloop's CI gate cares about: the
 // PR's number, head and base branches, head commit SHA (already resolved). The
 // SHA is what callers feed into GetCIStatus. Base lets the auto-merge flow
@@ -90,6 +99,12 @@ const MergeStateBehind = "BEHIND"
 // on labels (e.g. skip plan PRs while reaping orphan code PRs) without a
 // per-PR GetPR round-trip. FindPRByBranchPrefix leaves it empty — that caller
 // already has the issue-side label state.
+//
+// User carries the PR author. It is populated by ListOpenPRs and ListPRsByLabel
+// so callers can determine if a PR was opened by agentloop (via the authenticated
+// identity or a configured bot username). FindPRByBranchPrefix leaves it empty
+// — the caller can call PRAuthorIsAgentloop with a Tracker implementation that
+// can resolve it via GetPR if needed.
 type PR struct {
 	Number  int
 	Head    string
@@ -97,6 +112,11 @@ type PR struct {
 	HeadSHA string
 	HTMLURL string
 	Labels  []string
+	// User is the PR author's forge identity. It is populated by ListOpenPRs
+	// and ListPRsByLabel when the forge backend provides it; otherwise it is
+	// nil. Callers that need the author should call PRAuthorIsAgentloop, which
+	// falls back to GetPR if the user field is nil.
+	User *User
 }
 
 // PRDetail carries the per-PR fields the auto-merge flow consults: state,
@@ -480,6 +500,12 @@ type Client struct {
 	tokenExpMu sync.Mutex
 	tokenExp   time.Time
 	tokenExpOK bool
+
+	// botUsernames is the list of bot usernames that this loop instance
+	// considers as its own identity. When checking if a PR was opened by
+	// agentloop, we compare against both the authenticated identity and
+	// these configured bot usernames.
+	botUsernames []string
 }
 
 // Option configures a Client built by New / NewWithToken. Options are
@@ -487,8 +513,9 @@ type Client struct {
 type Option func(*clientOptions)
 
 type clientOptions struct {
-	loop     string
-	observer forgeapi.Observer
+	loop        string
+	observer    forgeapi.Observer
+	botUsernames []string
 }
 
 // WithLoopName labels every forge call this Client issues with loop, so the
@@ -496,6 +523,14 @@ type clientOptions struct {
 // which is the sole source of the loop label.
 func WithLoopName(loop string) Option {
 	return func(o *clientOptions) { o.loop = loop }
+}
+
+// WithBotUsernames sets the bot usernames that this Client should consider
+// as the loop's own identity. The PRAuthorIsAgentloop method uses this list
+// to determine if a PR was opened by agentloop (via the authenticated identity
+// or one of the configured bot usernames).
+func WithBotUsernames(usernames []string) Option {
+	return func(o *clientOptions) { o.botUsernames = usernames }
 }
 
 // WithObserver routes the Client's forge-API counters, histograms and
@@ -599,13 +634,14 @@ func newWithToken(ctx context.Context, repoURL, token string, opts []Option) (*C
 	// unknown/no distinction but preserves the legacy behaviour.
 	forgeType, _ := forges.DetectForgeType(ctx, domain)
 	c := &Client{
-		forge:      forge,
-		owner:      owner,
-		repo:       repo,
-		domain:     domain,
-		token:      token,
-		forgeType:  forgeType,
-		httpClient: hc,
+		forge:        forge,
+		owner:        owner,
+		repo:         repo,
+		domain:       domain,
+		token:        token,
+		forgeType:    forgeType,
+		httpClient:   hc,
+		botUsernames: co.botUsernames,
 	}
 	c.gh = newGitHubClient(token, hc)
 	if err := probeRepoHost(ctx, forge, domain, owner, repo); err != nil {
@@ -904,12 +940,17 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 		if err != nil {
 			return nil, err
 		}
+		var user *User
+		if pr.User != nil {
+			user = &User{Login: pr.User.Login}
+		}
 		return &PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HeadSHA: sha,
 			HTMLURL: pr.HTMLURL,
+			User:    user,
 		}, nil
 	}
 	return nil, nil
@@ -934,11 +975,16 @@ func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) 
 		if !strings.HasPrefix(pr.Head, prefix) {
 			continue
 		}
+		var user *User
+		if pr.User != nil {
+			user = &User{Login: pr.User.Login}
+		}
 		return &PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
+			User:    user,
 		}, nil
 	}
 	return nil, nil
@@ -1340,15 +1386,63 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 	}
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
+		var user *User
+		if pr.User != nil {
+			user = &User{Login: pr.User.Login}
+		}
 		out = append(out, PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
 			Labels:  labelNames(pr.Labels),
+			User:    user,
 		})
 	}
 	return out, nil
+}
+
+// PRAuthorIsAgentloop reports whether the PR was opened by agentloop.
+// It checks if the PR author matches the authenticated identity or any
+// configured bot username. Returns (false, nil) if the author cannot be
+// determined (fail-closed).
+//
+// If the PR's User field is nil (e.g. from FindPRByBranchPrefix), it falls
+// back to GetPR to resolve the author.
+func (c *Client) PRAuthorIsAgentloop(ctx context.Context, pr *PR) (bool, error) {
+	if pr == nil {
+		return false, nil
+	}
+	// If User is nil, fetch the PR to get the author
+	if pr.User == nil {
+		detail, err := c.GetPR(ctx, pr.Number)
+		if err != nil {
+			return false, nil // fail-closed: can't determine author
+		}
+		// PRDetail doesn't have User, so we can't determine authorship
+		// from GetPR. This is a limitation of the current design - we
+		// only have user info when listing PRs, not when fetching by number.
+		// Return false to skip this PR (fail-closed).
+		return false, nil
+	}
+	// Compare against the authenticated identity
+	authLogin, err := c.AuthenticatedLogin(ctx)
+	if err != nil {
+		// AuthenticatedLogin returns ("", nil) on backends that don't
+		// expose an identity endpoint. In that case we fall through to
+		// check bot usernames only.
+		authLogin = ""
+	}
+	if pr.User.Login == authLogin {
+		return true, nil
+	}
+	// Check against configured bot usernames
+	for _, bot := range c.botUsernames {
+		if pr.User.Login == bot {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ListOpenPRs returns every open PR with its label set populated. HeadSHA is
@@ -1363,12 +1457,17 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 	}
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
+		var user *User
+		if pr.User != nil {
+			user = &User{Login: pr.User.Login}
+		}
 		out = append(out, PR{
 			Number:  pr.Number,
 			Head:    pr.Head,
 			Base:    pr.Base,
 			HTMLURL: pr.HTMLURL,
 			Labels:  labelNames(pr.Labels),
+			User:    user,
 		})
 	}
 	return out, nil

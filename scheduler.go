@@ -430,6 +430,7 @@ func runLoopForRepo(ctx context.Context, repo *config.Repo, dataDir, workerHelpe
 		tr, err = tracker.New(ctx, repo.Config.RepoURL,
 			tracker.WithLoopName(repo.Name),
 			tracker.WithObserver(reg),
+			tracker.WithBotUsernames(repo.Config.BotUsernames),
 		)
 	}
 	if err != nil {

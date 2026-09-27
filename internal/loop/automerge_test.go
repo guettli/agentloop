@@ -1309,3 +1309,136 @@ func TestAutoMergeIgnoresFsCleanupForReadyPR(t *testing.T) {
 		t.Fatalf("expected one MergePR call, got %+v", f.merged)
 	}
 }
+
+// TestAutoMergeForLabelAuthorCheck: pollAutoMergeForLabel only merges PRs
+// opened by agentloop (not human PRs).
+func TestAutoMergeForLabelAuthorCheck(t *testing.T) {
+	f := newFake()
+	f.add(100, "human", "open", config.DefaultAutoMergeLabel) // human PR - should NOT be merged
+	f.prsByNumber[100] = &fakePR{
+		Number:  100,
+		Head:    "feature-hr", // no issue- prefix
+		Base:    "main",
+		Labels:  []string{config.DefaultAutoMergeLabel},
+		HTMLURL: "https://fake.example/pr/100",
+	}
+	// seedReadyPR sets User to nil, and PRAuthorIsAgentloop returns false for nil user
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+	r.Repo.Config.BotUsernames = []string{"test-bot"} // human's login is "human", not "test-bot"
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("human PR should not be merged by label sweep, got %+v", f.merged)
+	}
+}
+
+// TestAutoMergeForLabelNoBackingIssue: pollAutoMergeForLabel only merges PRs
+// without a backing issue (no issue-<N>- prefix).
+func TestAutoMergeForLabelNoBackingIssue(t *testing.T) {
+	f := newFake()
+	// A PR with issue- prefix has a backing issue - should NOT be merged by label sweep
+	f.prsByNumber[200] = &fakePR{
+		Number:  200,
+		Head:    "issue-999-fix", // has issue- prefix - backed by issue
+		Base:    "main",
+		Labels:  []string{config.DefaultAutoMergeLabel},
+		HTMLURL: "https://fake.example/pr/200",
+		User:    &tracker.User{Login: "test-owner"},
+	}
+	f.ciStatus["sha-200"] = tracker.CIStatusSuccess
+	f.prDetails[200] = &tracker.PRDetail{
+		Number:       200,
+		State:        "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "issue-999-fix",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/200",
+		Labels:       []string{config.DefaultAutoMergeLabel},
+	}
+	f.prsByPrefix["issue-999-"] = &tracker.PR{
+		Number:  200,
+		Head:    "issue-999-fix",
+		HeadSHA: "sha-200",
+		HTMLURL: "https://fake.example/pr/200",
+	}
+
+	// A PR without issue- prefix - SHOULD be merged by label sweep
+	f.prsByNumber[201] = &fakePR{
+		Number:  201,
+		Head:    "agentloop/sync-upstream", // no issue- prefix
+		Base:    "main",
+		Labels:  []string{config.DefaultAutoMergeLabel},
+		HTMLURL: "https://fake.example/pr/201",
+		User:    &tracker.User{Login: "test-owner"},
+	}
+	f.prsByPrefix["agentloop/sync-upstream"] = &tracker.PR{
+		Number:  201,
+		Head:    "agentloop/sync-upstream",
+		HeadSHA: "sha-201",
+		HTMLURL: "https://fake.example/pr/201",
+	}
+	f.ciStatus["sha-201"] = tracker.CIStatusSuccess
+	f.prDetails[201] = &tracker.PRDetail{
+		Number:       201,
+		State:        "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "agentloop/sync-upstream",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/201",
+		Labels:       []string{config.DefaultAutoMergeLabel},
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Only the PR without issue- prefix should be merged
+	if len(f.merged) != 1 || f.merged[0].Number != 201 {
+		t.Fatalf("expected one merge of PR #201, got %+v", f.merged)
+	}
+}
+
+// TestAutoMergeForLabelCIFailure: pollAutoMergeForLabel doesn't merge PRs
+// with failing CI.
+func TestAutoMergeForLabelCIFailure(t *testing.T) {
+	f := newFake()
+	f.prsByNumber[300] = &fakePR{
+		Number:  300,
+		Head:    "feature-no-issue", // no issue- prefix
+		Base:    "main",
+		Labels:  []string{config.DefaultAutoMergeLabel},
+		HTMLURL: "https://fake.example/pr/300",
+		User:    &tracker.User{Login: "test-owner"},
+	}
+	f.prsByPrefix["feature-no-issue"] = &tracker.PR{
+		Number:  300,
+		Head:    "feature-no-issue",
+		HeadSHA: "sha-300",
+		HTMLURL: "https://fake.example/pr/300",
+	}
+	f.ciStatus["sha-300"] = tracker.CIStatusFailure // failing CI
+	f.prDetails[300] = &tracker.PRDetail{
+		Number:       300,
+		State:        "open",
+		Mergeability: tracker.MergeableYes,
+		Head:         "feature-no-issue",
+		Base:         "main",
+		HTMLURL:      "https://fake.example/pr/300",
+		Labels:       []string{config.DefaultAutoMergeLabel},
+	}
+
+	r := newRunner(t, f, "")
+	r.Repo.Prompts = []*config.Prompt{codeWithAutoMergePrompt()}
+
+	if err := r.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(f.merged) != 0 {
+		t.Fatalf("CI-failed PR should not be merged, got %+v", f.merged)
+	}
+}

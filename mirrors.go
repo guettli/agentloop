@@ -149,6 +149,7 @@ func (r *mirrorRegistry) trackerFor(ctx context.Context, l *config.Repo) (tracke
 		under, err := tracker.New(ctx, l.Config.RepoURL,
 			tracker.WithLoopName(l.Name),
 			tracker.WithObserver(r.reg),
+			tracker.WithBotUsernames(l.Config.BotUsernames),
 		)
 		if err != nil {
 			return nil, err

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	forges "github.com/git-pkgs/forge"
 
@@ -18,6 +19,31 @@ import (
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/tracker"
 )
+
+// issueBranchPrefix is the prefix for issue-driven PR branch names.
+// PRs with this prefix have a backing issue with the same number.
+const issueBranchPrefix = "issue-"
+
+// codePRNumber extracts the issue number from an "issue-<N>" or "issue-<N>-<slug>" branch.
+// Returns (0, false) for any other shape.
+func codePRNumber(branch string) (int, bool) {
+	if !strings.HasPrefix(branch, issueBranchPrefix) {
+		return 0, false
+	}
+	rest := branch[len(issueBranchPrefix):]
+	end := len(rest)
+	if i := strings.Index(rest, "-"); i >= 0 {
+		end = i
+	}
+	if end == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest[:end])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
 
 // pollAutoMerge drives the per-PR "carry to merged" flow plus the
 // self-healing review-mode behaviour for the prompt's OutputLabel issues.
@@ -317,6 +343,145 @@ func (r *Runner) pollAutoMergeOne(ctx context.Context, p *config.Prompt, issue f
 		return err
 	}
 	return r.closeMergedIssue(ctx, issue, detail)
+}
+
+// pollAutoMergeForLabel is the label-driven auto-merge sweep. It lists open PRs
+// carrying the auto-merge label, filters to agentloop-authored PRs without
+// backing issues, and merges them when CI is green and mergeable.
+//
+// This path handles PRs that agentloop opened directly (like the fork-sync PR
+// from #1391) without a backing OutputLabel issue.
+func (r *Runner) pollAutoMergeForLabel(ctx context.Context, p *config.Prompt) error {
+	prs, err := r.Tracker.ListPRsByLabel(ctx, p.AutoMergeLabel)
+	if err != nil {
+		if limited, reset, kind := tracker.IsRateLimitDetail(err); limited {
+			r.noteForgeRateLimit(p.Name, 0, "list auto-merge PRs", reset, kind)
+			return nil
+		}
+		return err
+	}
+	for _, pr := range prs {
+		// Skip PRs with a backing issue (branch prefix matches issue-<N>-)
+		// - those are handled by pollAutoMerge
+		if _, ok := codePRNumber(pr.Head); ok {
+			continue
+		}
+		// Check if PR was opened by agentloop
+		isAgentloop, err := r.Tracker.PRAuthorIsAgentloop(ctx, &pr)
+		if err != nil {
+			// Log and continue on error - one bad PR shouldn't stop the sweep
+			slog.WarnContext(ctx, "PRAuthorIsAgentloop failed",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			continue
+		}
+		if !isAgentloop {
+			continue
+		}
+		// Get PR detail for CI and mergeability check
+		detail, err := r.getPRDetailPrefetched(ctx, pr.Number)
+		if err != nil {
+			slog.WarnContext(ctx, "getPRDetailPrefetched failed",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			continue
+		}
+		if detail.State == "merged" || detail.Merged {
+			// PR already merged - clear waiting-for-review and close issue if any
+			// For PRs without backing issues, there's no issue to close
+			_ = r.clearWaitingForReview(ctx, p, detail)
+			continue
+		}
+		// Check CI status
+		status, err := r.getCIStatusPrefetched(ctx, pr.Number, pr.Head, pr.HeadSHA)
+		if err != nil {
+			slog.WarnContext(ctx, "getCIStatusPrefetched failed",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			continue
+		}
+		if status == tracker.CIStatusPending {
+			continue // wait
+		}
+		if status == tracker.CIStatusFailure {
+			// CI failed - don't merge, but don't fail the whole tick
+			slog.InfoContext(ctx, "CI failed on auto-merge PR, skipping",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number)
+			continue
+		}
+		// CI is green, check mergeability
+		switch detail.Mergeability {
+		case tracker.MergeableNo:
+			// Merge conflict - don't merge
+			slog.InfoContext(ctx, "merge conflict on auto-merge PR, skipping",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number)
+			continue
+		case tracker.MergeableUnknown:
+			continue // wait
+		case tracker.MergeableYes:
+			// Proceed to merge
+		default:
+			slog.WarnContext(ctx, "unknown mergeability",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "mergeability", detail.Mergeability)
+			continue
+		}
+		// Merge-order gate: stacked PRs must not be merged before parent
+		if detail.Base != r.Repo.Config.HeadBranch {
+			// This is a stacked PR - check if parent is still open
+			parentOpen, err := r.stackedPRParentIsOpen(ctx, detail)
+			if err != nil {
+				slog.WarnContext(ctx, "stackedPRParentIsOpen failed",
+					"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+				continue
+			}
+			if parentOpen {
+				continue // wait for parent
+			}
+		}
+		// Check behind base
+		if detail.MergeStateStatus == tracker.MergeStateBehind {
+			// Update branch behind base
+			_ = r.clearWaitingForReview(ctx, p, detail)
+			err := r.Tracker.UpdatePRBranch(ctx, detail.Number)
+			if err != nil {
+				slog.InfoContext(ctx, "update branch behind base failed",
+					"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			}
+			continue
+		}
+		// Check if merge is blocked
+		st := r.store(pr.Number)
+		blocked, _, err := st.Get(mergeBlockedSHAKey)
+		if err != nil {
+			slog.WarnContext(ctx, "st.Get failed",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			continue
+		}
+		if blocked != "" && pr.HeadSHA != "" && blocked == pr.HeadSHA {
+			// Blocked by branch protection - set waiting for review
+			_ = r.setWaitingForReview(ctx, p, detail)
+			continue
+		}
+		// Attempt merge
+		if err := r.Tracker.MergePR(ctx, detail.Number, p.MergeMethod); err != nil {
+			if tracker.IsMergeRuleViolation(err) {
+				// Record the block keyed on head SHA
+				if err := st.Set(mergeBlockedSHAKey, pr.HeadSHA); err != nil {
+					slog.WarnContext(ctx, "st.Set failed",
+						"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+				}
+				_ = r.setWaitingForReview(ctx, p, detail)
+				// Log and continue - one blocked PR shouldn't stop the sweep
+				slog.InfoContext(ctx, "merge blocked by branch protection",
+					"component", "loop", "loop", r.Repo.Name, "pr", pr.Number)
+				continue
+			}
+			slog.ErrorContext(ctx, "merge failed",
+				"component", "loop", "loop", r.Repo.Name, "pr", pr.Number, "err", err)
+			continue
+		}
+		_ = st.Delete(mergeBlockedSHAKey)
+		r.stats.merged++
+		_ = r.clearWaitingForReview(ctx, p, detail)
+	}
+	return nil
 }
 
 // updateBranchBehind heals a PR that is mergeable but behind its base (issue
