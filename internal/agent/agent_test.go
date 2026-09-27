@@ -671,6 +671,13 @@ exit 1
 	if !strings.Contains(err.Error(), "workspace setup failed") {
 		t.Errorf("unexpected error: %v", err)
 	}
+	// #1401: assert the kind the CALL SITE stages, not just that the writer
+	// honours whatever it is handed. The bug was a wrong constant passed here, so
+	// a test that only exercises the helper cannot catch a regression of it.
+	if kind, _ := readStagedErrorKind(t, runDir); kind != WorkspaceSetupErrorKind {
+		t.Errorf("staged errorKind = %q, want %q — a workspace-setup failure must not "+
+			"report some other cause", kind, WorkspaceSetupErrorKind)
+	}
 }
 
 func TestLoadConfigFallback(t *testing.T) {
