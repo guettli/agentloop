@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +10,32 @@ import (
 	"testing"
 	"time"
 )
+
+// readStagedErrorKind returns the errorKind staged into a run dir's output.json.
+func readStagedErrorKind(t *testing.T, runDir string) (kind, msg string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(runDir, "output.json"))
+	if err != nil {
+		t.Fatalf("reading staged output.json: %v", err)
+	}
+	var m struct {
+		Error struct {
+			Message string `json:"message"`
+			Data    struct {
+				ErrorKind string `json:"errorKind"`
+			} `json:"data"`
+		} `json:"error"`
+	}
+	// The file is JSON-RPC lines; the error line is the one that parses with an
+	// error member.
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if err := json.Unmarshal([]byte(line), &m); err == nil && m.Error.Data.ErrorKind != "" {
+			return m.Error.Data.ErrorKind, m.Error.Message
+		}
+	}
+	t.Fatalf("no errorKind found in staged output.json:\n%s", raw)
+	return "", ""
+}
 
 func writeTemp(t *testing.T, name, content string) string {
 	t.Helper()
@@ -667,6 +694,13 @@ exit 1
 	err = Run(context.Background(), spec)
 	if err == nil {
 		t.Fatal("expected error from failed setup script, got nil")
+	}
+	// #1401: assert the kind the CALL SITE stages, not just that the writer
+	// honours whatever it is handed. The bug was a wrong constant passed here, so
+	// a test that only exercises the helper cannot catch a regression of it.
+	if kind, _ := readStagedErrorKind(t, runDir); kind != WorkspaceSetupErrorKind {
+		t.Errorf("staged errorKind = %q, want %q — a workspace-setup failure must not "+
+			"report some other cause", kind, WorkspaceSetupErrorKind)
 	}
 	if !strings.Contains(err.Error(), "workspace setup failed") {
 		t.Errorf("unexpected error: %v", err)
