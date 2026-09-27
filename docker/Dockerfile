@@ -1,6 +1,11 @@
 # Multi-stage build for the agentloop binary. The runtime stage installs
-# the acpx CLI pinned in pnpm-lock.yaml; the agent CLI itself (Claude,
-# Codex, Gemini, …) is launched by acpx and is not baked into this image.
+# the acpx CLI pinned in pnpm-lock.yaml and the Gemini CLI (acpx auto-installs
+# the Claude/Codex adapters but not the gemini binary). Because both are pinned
+# in package.json and installed via `pnpm install --frozen-lockfile`, they are
+# baked into this image and available on the worker PATH via
+# `/agentloop/node_modules/.bin`. A worker that runs a different image (for
+# example a devcontainer: true loop, which uses an envbuilder-built image)
+# does not have them and cannot run the review step.
 # See KUBERNETES.md for the Kubernetes deployment that consumes the image.
 
 # SPA stage. The Web UI bundle is a build artifact (not committed — see
