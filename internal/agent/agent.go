@@ -784,7 +784,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		bin = ExeName
 	}
 	if err := runWorkspaceSetup(ctx, spec.CloneDir); err != nil {
-		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, WorkspaceSetupErrorKind, err); wErr != nil {
 			slog.ErrorContext(ctx, "writing workspace setup failure failed", "component", "agent", "err", wErr)
 		}
 		return err
@@ -801,7 +801,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 	// escalation comment renders the same cause the worker Pod log carries,
 	// mirroring workerPreflight's write-then-exit shape.
 	if err := queueDirPreflight(os.Getenv("HOME")); err != nil {
-		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, err); wErr != nil {
+		if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, QueueDirPreflightErrorKind, err); wErr != nil {
 			slog.ErrorContext(ctx, "writing queue-dir preflight failure failed", "component", "agent", "err", wErr)
 		}
 		return err
@@ -872,7 +872,7 @@ func Run(ctx context.Context, spec StartSpec) error {
 		if err := ensureSession(ctx, bin, runSpec); err != nil {
 			lastErr = fmt.Errorf("agent %q: ensureSession failed: %w", ag, err)
 			slog.ErrorContext(ctx, "agent failed to ensure session", "agent", ag, "err", err)
-			if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, lastErr); wErr != nil {
+			if wErr := writeStartupPreflightFailure(spec.OutputPath, spec.StderrPath, EnsureSessionErrorKind, lastErr); wErr != nil {
 				slog.ErrorContext(ctx, "writing ensureSession failure failed", "component", "agent", "err", wErr)
 			}
 			break
@@ -1063,11 +1063,33 @@ func runWorkspaceSetup(ctx context.Context, cloneDir string) error {
 // synchronously in spec.CloneDir. ensure is idempotent (a no-op when the
 // session already exists), so the only thing that matters is the exit code.
 func ensureSession(ctx context.Context, bin string, spec StartSpec) error {
+	// Bounded independently of the run budget: see ensureSessionTimeout. Without
+	// this, a hung ensure consumes the whole budget and the attempt produces
+	// nothing (issue #1402).
+	// parent is kept so a deadline that came from ABOVE is not reported as this
+	// function's bound. Go propagates context.DeadlineExceeded to every derived
+	// context, so checking only the derived ctx.Err() would name the session-setup
+	// timeout for a run-budget expiry — which is precisely the "reports a cause it
+	// does not have" bug this commit exists to fix (#1401), reintroduced one level
+	// down. Not reachable today (the run chain is cancel-based, never
+	// deadline-based) but the comment above invites a deadline-carrying parent.
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, ensureSessionTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, spec.ensureSessionArgs()...)
 	cmd.Dir = spec.CloneDir
 	cmd.Env = spec.buildCmdEnv()
 	setGracefulCancel(cmd)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		// Name the timeout explicitly. Otherwise the caller sees only the kill
+		// signal ("signal: terminated"), which reads like an external kill rather
+		// than a bound this code chose -- which is exactly how gitops#599 was
+		// misread.
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("acpx sessions ensure %q: exceeded the %s session-setup timeout: %w: %s",
+				spec.Session, ensureSessionTimeout, err, out)
+		}
 		return fmt.Errorf("acpx sessions ensure %q: %w: %s", spec.Session, err, out)
 	}
 	return nil
@@ -1380,6 +1402,55 @@ const startupDiagnosticHeader = "--- agentloop startup diagnostic ---"
 // leader-side dashboard can key metrics off the specific class.
 const QueueDirPreflightErrorKind = "queue_dir_preflight_failed"
 
+// WorkspaceSetupErrorKind and EnsureSessionErrorKind tag the other two
+// pre-prompt failures that stage themselves into output.json. They exist because
+// all three used to report QueueDirPreflightErrorKind (issue #1401): the tag
+// then named a filesystem-ownership problem for a failure that had nothing to do
+// with one, which sent an operator after a chmod that could not help, made
+// agentloop_run_failures_total{error_kind=…} count unlike things on one series,
+// and defeated the per-run UI's whole reason for keeping these kinds apart.
+//
+// None of the three is special-cased in internal/loop (only
+// worker_preflight_failed is, for infra routing), so these are observability
+// labels: adding them changes what an operator reads, not how a run is retried.
+const (
+	WorkspaceSetupErrorKind = "workspace_setup_failed"
+	EnsureSessionErrorKind  = "ensure_session_failed"
+)
+
+// ensureSessionTimeout bounds `acpx <agent> sessions ensure` on its own, rather
+// than letting it inherit the whole run budget. On gitops#599 it consumed an
+// entire 30-minute run and was killed by the wind-down, so the retry never
+// reached the prompt at all — a wholly wasted attempt (issue #1402).
+//
+// FIVE minutes, and the number is chosen from the asymmetry of being wrong rather
+// than from a measurement, because no measurement of real `ensure` duration
+// exists anywhere in this repo:
+//
+//   - too LONG only wastes part of one run budget, which is the thing already
+//     happening today;
+//   - too SHORT fails a healthy-but-slow run, and via the restart budget that
+//     ends in NeedSupervisor — i.e. it would break working fleets to fix a
+//     hanging one.
+//
+// So this is deliberately generous. It still turns 30 wasted minutes into ~5,
+// which is most of the benefit at a fraction of the regression risk. Tighten it
+// once someone has measured; 2 minutes looked right by analogy with
+// preflightCommandTimeout, but `ensure` is not a local probe — it is where the
+// model binds at session creation (see pinDefaultModel and issue #982), so a cold
+// container or a provider retry loop happens inside this bound.
+//
+// The effective wait is this plus shutdownGrace (~25s): setGracefulCancel SIGTERMs
+// the direct child and cmd.WaitDelay must expire before CombinedOutput returns.
+//
+// A run whose own deadline is sooner still wins: context.WithTimeout keeps the
+// earlier deadline.
+//
+// A var rather than a const purely as a test seam — an honest test of the bound
+// has to hang a command and wait for it, and no one keeps a test that waits
+// minutes. Same pattern, and same reason, as queueChmod above.
+var ensureSessionTimeout = 5 * time.Minute
+
 // claudeAuthPreflightErrorKind tags the run failure staged when the Claude
 // subscription OAuth token is missing or expired before a "claude" agent run.
 // It is deliberately acpx's own "authentication_failed" classification, not a
@@ -1534,19 +1605,26 @@ func writeClaudeAuthPreflightFailure(outputPath, stderrPath string, cause error)
 	return WritePreflightFailure(filepath.Dir(outputPath), claudeAuthPreflightErrorKind, cause)
 }
 
-// writeStartupPreflightFailure stages the queue-dir preflight cause into
+// writeStartupPreflightFailure stages a pre-prompt failure cause into
 // spec.OutputPath (as the JSON-RPC error line ParseResult expects) and
 // spec.StderrPath (as plain text for internal/loop.stderrTail), mirroring
 // runissue.go's writePreflightFailure. The two together are what let the
-// leader's escalation comment name the syscall and directory instead of the
-// generic "the agent run did not produce a parseable result" fallback.
+// leader's escalation comment name the real cause instead of the generic "the
+// agent run did not produce a parseable result" fallback.
+//
+// errorKind is a parameter, not a constant: this is called from three different
+// failure sites and used to tag all of them queue_dir_preflight_failed, so two
+// of the three reported a cause they did not have (issue #1401). The underlying
+// WritePreflightFailure was always parameterised — the constant was being added
+// one layer up for no reason.
+//
 // Missing paths are a no-op; a write failure is returned so the caller can
 // log it (the outer preflight error still propagates).
-func writeStartupPreflightFailure(outputPath, stderrPath string, cause error) error {
+func writeStartupPreflightFailure(outputPath, stderrPath, errorKind string, cause error) error {
 	if cause == nil || outputPath == "" {
 		return nil
 	}
-	return WritePreflightFailure(filepath.Dir(outputPath), QueueDirPreflightErrorKind, cause)
+	return WritePreflightFailure(filepath.Dir(outputPath), errorKind, cause)
 }
 
 // WritePreflightFailure stages a worker preflight failure as the run's
