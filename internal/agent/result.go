@@ -953,11 +953,49 @@ func IsInsufficientCredits(res Result) bool {
 // still real and still possible, so the fingerprint rule below stays; only the
 // evidence that motivated it was wrong.
 func AuthCredentialsValid(home string, now time.Time) bool {
-	creds := readCredentials(home)
-	if creds == nil || creds.ExpiresAt <= 0 {
+	return readCredentials(home).valid(now)
+}
+
+// AuthCredentialsRefreshable reports whether Claude Code can still renew the
+// credential on disk by itself, i.e. a refreshToken is present and its own
+// expiry (refreshTokenExpiresAt) is strictly in the future.
+//
+// This is the "the accessToken lapsed but nobody needs to log in" state. The
+// accessToken lives ~8h while the refreshToken lives ~24d, and Claude Code
+// refreshes the former from the latter *precisely when it has expired*: its
+// OAuth provider returns the cached token only while it is still fresh and
+// otherwise POSTs grant_type=refresh_token, failing only when no refreshToken
+// is available. Treating an expired accessToken as "signed out" therefore threw
+// away weeks of usable session and forced an interactive reconnect every ~8h
+// (issue #1415).
+//
+// A credential with no refreshToken, or whose refreshTokenExpiresAt is absent
+// (<=0) or past, is NOT refreshable: absent is not read as "never expires",
+// because guessing here is what would silently hand a dead token to a run.
+// Those states are the genuine "an operator must reconnect" ones.
+func AuthCredentialsRefreshable(home string, now time.Time) bool {
+	return readCredentials(home).refreshable(now)
+}
+
+// valid reports whether the accessToken itself is still usable. A nil receiver
+// (no readable credential) is never valid.
+func (c *credentials) valid(now time.Time) bool {
+	if c == nil || c.ExpiresAt <= 0 {
 		return false
 	}
-	return time.UnixMilli(creds.ExpiresAt).After(now)
+	return time.UnixMilli(c.ExpiresAt).After(now)
+}
+
+// refreshable reports whether Claude Code can still renew this credential by
+// itself. A nil receiver is never refreshable. It deliberately ignores
+// ExpiresAt: the CLI takes its refresh path for any non-fresh accessToken,
+// including the expiresAt<=0 state, so what matters here is only whether a live
+// refreshToken remains to renew from.
+func (c *credentials) refreshable(now time.Time) bool {
+	if c == nil || c.RefreshToken == "" || c.RefreshTokenExpiresAt <= 0 {
+		return false
+	}
+	return time.UnixMilli(c.RefreshTokenExpiresAt).After(now)
 }
 
 // ClaudeCredentialHealth reports the Claude subscription OAuth token's state at
@@ -1038,9 +1076,16 @@ func AuthHoldReleased(home string, now time.Time, recordedCreds string) bool {
 }
 
 // credentials is the subset of .credentials.json the loop reads.
+//
+// ExpiresAt is the short-lived accessToken expiry (~8h). RefreshToken and
+// RefreshTokenExpiresAt describe the far longer session (~24d) Claude Code
+// renews that accessToken from, and are what distinguish "needs a refresh the
+// CLI can do itself" from "needs a human" — see AuthCredentialsRefreshable.
 type credentials struct {
-	AccessToken string `json:"accessToken"`
-	ExpiresAt   int64  `json:"expiresAt"`
+	AccessToken           string `json:"accessToken"`
+	ExpiresAt             int64  `json:"expiresAt"`
+	RefreshToken          string `json:"refreshToken"`
+	RefreshTokenExpiresAt int64  `json:"refreshTokenExpiresAt"`
 }
 
 // readCredentials parses $HOME/.claude/.credentials.json, returning nil when
