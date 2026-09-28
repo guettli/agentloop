@@ -953,11 +953,7 @@ func IsInsufficientCredits(res Result) bool {
 // still real and still possible, so the fingerprint rule below stays; only the
 // evidence that motivated it was wrong.
 func AuthCredentialsValid(home string, now time.Time) bool {
-	creds := readCredentials(home)
-	if creds == nil || creds.ExpiresAt <= 0 {
-		return false
-	}
-	return time.UnixMilli(creds.ExpiresAt).After(now)
+	return readCredentials(home).valid(now)
 }
 
 // AuthCredentialsRefreshable reports whether Claude Code can still renew the
@@ -978,11 +974,28 @@ func AuthCredentialsValid(home string, now time.Time) bool {
 // because guessing here is what would silently hand a dead token to a run.
 // Those states are the genuine "an operator must reconnect" ones.
 func AuthCredentialsRefreshable(home string, now time.Time) bool {
-	creds := readCredentials(home)
-	if creds == nil || creds.RefreshToken == "" || creds.RefreshTokenExpiresAt <= 0 {
+	return readCredentials(home).refreshable(now)
+}
+
+// valid reports whether the accessToken itself is still usable. A nil receiver
+// (no readable credential) is never valid.
+func (c *credentials) valid(now time.Time) bool {
+	if c == nil || c.ExpiresAt <= 0 {
 		return false
 	}
-	return time.UnixMilli(creds.RefreshTokenExpiresAt).After(now)
+	return time.UnixMilli(c.ExpiresAt).After(now)
+}
+
+// refreshable reports whether Claude Code can still renew this credential by
+// itself. A nil receiver is never refreshable. It deliberately ignores
+// ExpiresAt: the CLI takes its refresh path for any non-fresh accessToken,
+// including the expiresAt<=0 state, so what matters here is only whether a live
+// refreshToken remains to renew from.
+func (c *credentials) refreshable(now time.Time) bool {
+	if c == nil || c.RefreshToken == "" || c.RefreshTokenExpiresAt <= 0 {
+		return false
+	}
+	return time.UnixMilli(c.RefreshTokenExpiresAt).After(now)
 }
 
 // ClaudeCredentialHealth reports the Claude subscription OAuth token's state at
