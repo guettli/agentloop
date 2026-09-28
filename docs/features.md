@@ -136,9 +136,10 @@ The model above is the Pro tier — the Gemini analogue of the fleet-default
 Gemini authenticates with a Google AI Studio API key delivered to the worker
 as the `GEMINI_API_KEY` env var (from the `agentloop-worker-env` Secret; see
 [KUBERNETES.md](../KUBERNETES.md)). Because `gemini --acp` does not
-auto-select an env key, the leader also writes `~/.gemini/settings.json` with
+auto-select an env key, the worker also writes `~/.gemini/settings.json` with
 `security.auth.selectedType: gemini-api-key` before launch — without it the
-agent returns "Authentication required" despite the key being present.
+agent returns "Authentication required" despite the key being present. The worker
+writes this because `ensureGeminiAPIKeyAuth` runs inside `agent.Run`.
 There is no subscription/OAuth option: Google ended consumer Gemini CLI
 "Login with Google" on 2026-06-18, so a Gemini/AI Pro subscription cannot
 drive a headless agent — use an API key (or Vertex AI), which is also what
