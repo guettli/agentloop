@@ -2256,7 +2256,40 @@ func TestRunRestartSyncFailureEscalates(t *testing.T) {
 func TestRunCrashWatchToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
-	r := newRunner(t, f, stub(t, "exit 1"))
+	// The stub sleeps before crashing, and the window is widened past the
+	// sleep. Without both, this test fails ~12% of the time on an idle
+	// machine and ~20% under load — it is how a documentation-only PR was
+	// blocked (issue #1416).
+	//
+	// watchStartup has two ways to conclude the agent is gone: it saw the
+	// process alive and then not (the branch this test is named for), or it
+	// never saw it alive and the window expired (the fallback for a process
+	// that died before the first poll). With an instant `exit 1` the process
+	// is visible at the first poll and dead ~2ms later, so which branch runs
+	// is a coin flip — measured at roughly 60/40 across runs.
+	//
+	// The failure is a third outcome, and it is the poller that is late, not
+	// the process: the stub has long since exited, but the loop's next poll
+	// lands after the 40ms deadline (overshoots of 59-112ms were measured),
+	// so the loop ends with seenLive already true. That skips the
+	// !seenLive fallback, and watchStartup returns having done nothing —
+	// leaving the issue in InProcessLabel and failing the assertion below.
+	//
+	// Sleeping 200ms means no plausible scheduling stall can span the whole
+	// life of the process, so the live-then-dead branch is taken (439 of 440
+	// observed calls) — which is also the branch this test means to cover.
+	// The window has to outlast the sleep with room to spare: under 8x CPU
+	// oversubscription a `sleep 0.2` stub took 1.19s of wall time before
+	// being observed dead, so 1s would be marginal. 5s is defaultCrashWatch,
+	// i.e. the production value, and the asymmetry favours it — too small a
+	// window fails hard, too large only costs time in the rare case where
+	// the exit is missed entirely.
+	//
+	// It is not free: this adds ~0.7s (Run drives ~4 dispatch cycles, so the
+	// sleep is paid about four times), taking the test from a ~0.9s to a
+	// ~1.6s median, and up to ~4.5s under load.
+	r := newRunner(t, f, stub(t, "sleep 0.2\nexit 1"))
+	r.CrashWatch = 5 * time.Second
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
