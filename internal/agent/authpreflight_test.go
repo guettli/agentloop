@@ -174,6 +174,92 @@ func TestClaudeAuthPreflightValid(t *testing.T) {
 	}
 }
 
+// TestClaudeAuthPreflightRefreshableIsLetThrough is the regression guard for
+// issue #1415: an expired accessToken whose refreshToken is still live must NOT
+// fail the preflight. Claude Code renews the accessToken from the refreshToken
+// exactly when it has lapsed, so blocking the run here is what forced an
+// interactive reconnect every ~8h and left an idle fleet unable to recover.
+func TestClaudeAuthPreflightRefreshableIsLetThrough(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	writeCredentials(t, home, mustJSON(t, map[string]any{
+		"claudeAiOauth": map[string]any{
+			"accessToken":           "abc",
+			"expiresAt":             now.Add(-2 * time.Hour).UnixMilli(),
+			"refreshToken":          "refresh-abc",
+			"refreshTokenExpiresAt": now.Add(20 * 24 * time.Hour).UnixMilli(),
+		},
+	}))
+	if err := claudeAuthPreflight(home, now); err != nil {
+		t.Fatalf("an expired accessToken with a live refreshToken must pass the preflight so the CLI can refresh: %v", err)
+	}
+}
+
+// TestClaudeAuthPreflightRefreshTokenLapsed: once the refreshToken itself has
+// expired there is no session left to renew from, so this is the genuine
+// "an operator must reconnect" state and must still fail fast. The message names
+// both expiries so the operator can see the whole session is gone, not just the
+// short-lived accessToken.
+func TestClaudeAuthPreflightRefreshTokenLapsed(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	writeCredentials(t, home, mustJSON(t, map[string]any{
+		"claudeAiOauth": map[string]any{
+			"accessToken":           "abc",
+			"expiresAt":             now.Add(-30 * 24 * time.Hour).UnixMilli(),
+			"refreshToken":          "refresh-abc",
+			"refreshTokenExpiresAt": now.Add(-2 * time.Hour).UnixMilli(),
+		},
+	}))
+	err := claudeAuthPreflight(home, now)
+	if err == nil {
+		t.Fatal("an expired refreshToken leaves no renewable session and must fail the preflight")
+	}
+	if !strings.Contains(err.Error(), "refreshToken expired at") {
+		t.Errorf("message should name the lapsed refreshToken, got: %v", err)
+	}
+}
+
+// TestAuthCredentialsRefreshable covers the predicate directly, including the
+// two states that must NOT be read as refreshable: a missing refreshToken, and a
+// refreshTokenExpiresAt that is absent (<=0). Absent is not "never expires" —
+// guessing there would hand a dead token to a run (AGENTS.md: fail, don't guess).
+func TestAuthCredentialsRefreshable(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Hour).UnixMilli()
+	future := now.Add(20 * 24 * time.Hour).UnixMilli()
+	for _, tc := range []struct {
+		name  string
+		oauth map[string]any
+		want  bool
+	}{
+		{"live refresh token", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": future}, true},
+		{"expired refresh token", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": past}, false},
+		{"no refresh token", map[string]any{"expiresAt": past, "refreshTokenExpiresAt": future}, false},
+		{"refresh expiry absent", map[string]any{"expiresAt": past, "refreshToken": "r"}, false},
+		{"refresh expiry zero", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			writeCredentials(t, home, mustJSON(t, map[string]any{"claudeAiOauth": tc.oauth}))
+			if got := AuthCredentialsRefreshable(home, now); got != tc.want {
+				t.Errorf("AuthCredentialsRefreshable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAuthCredentialsRefreshableNoCredentials: a missing file is not refreshable
+// (and must not panic), matching AuthCredentialsValid's never-fails contract.
+func TestAuthCredentialsRefreshableNoCredentials(t *testing.T) {
+	if AuthCredentialsRefreshable(t.TempDir(), time.Now()) {
+		t.Error("a home with no .credentials.json must not be reported refreshable")
+	}
+	if AuthCredentialsRefreshable("", time.Now()) {
+		t.Error("an empty home must not be reported refreshable")
+	}
+}
+
 // TestClaudeAuthPreflightNoHome: an unset HOME is a fast, self-describing error
 // rather than a nil "looks fine" — a worker with no HOME cannot authenticate.
 func TestClaudeAuthPreflightNoHome(t *testing.T) {
