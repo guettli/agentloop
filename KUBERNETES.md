@@ -896,6 +896,19 @@ empty for healthy repos. Use, in order of reliability:
 
 ## Auto-deploy with keel
 
+> **Not what this project's own production does any more.** The reference
+> deployment moved off keel to an **exact version tag** pinned in a separate
+> GitOps repo (gitops#491): a merge builds and tags `:vX.Y.Z`, Renovate opens and
+> auto-merges the pin bump, and Flux — tracking a CI-gated `released` ref, not
+> `main` — applies it. That trades keel's ~1-minute roll for a deploy that is
+> reviewable, revertable as one commit, and gated on CI having passed on the exact
+> sha. keel below remains a perfectly good option if you want the simple path and
+> control the cluster; just know that "merge to `main` deploys" is then true of
+> *your* setup and not of this repo's.
+>
+> Believing it was still true of this repo is how the fleet ran five versions
+> behind for days with a fix already built in the registry (#1415).
+
 A merge to `main` triggers CI to publish a new `:latest` digest to
 `ghcr.io/guettli/agentloop`. To roll the Pod onto that digest without a manual
 `kubectl rollout restart`, install [keel](https://keel.sh/) in the cluster and
@@ -945,7 +958,8 @@ session/bearer auth as the rest of the UI (issue #864).
 
 ## Rolling the daemon without losing in-flight runs
 
-keel (above) rolls the leader `Deployment` on every merge to `main` — and the
+Whatever rolls the leader `Deployment` — keel on a `:latest` digest change, or a
+pinned-tag bump applied by Flux (see the note under "Auto-deploy with keel") — the
 leader also **hosts the RunStore gRPC server** that PV-free worker Pods dial for
 every save (prompt, config, output, session snapshot, credential; see "Worker
 Jobs"). Because the `agentloop-runstore` `Service` (`:8090`) selects
