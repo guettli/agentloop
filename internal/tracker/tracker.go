@@ -519,8 +519,8 @@ type Client struct {
 type Option func(*clientOptions)
 
 type clientOptions struct {
-	loop        string
-	observer    forgeapi.Observer
+	loop         string
+	observer     forgeapi.Observer
 	botUsernames []string
 }
 
@@ -947,7 +947,7 @@ func (c *Client) FindPRByBranchPrefix(ctx context.Context, prefix string) (*PR, 
 			return nil, err
 		}
 		var user *User
-		if pr.Author != nil {
+		if pr.Author.Login != "" {
 			user = &User{Login: pr.Author.Login}
 		}
 		return &PR{
@@ -982,7 +982,7 @@ func (c *Client) FindMergedPRByBranchPrefix(ctx context.Context, prefix string) 
 			continue
 		}
 		var user *User
-		if pr.Author != nil {
+		if pr.Author.Login != "" {
 			user = &User{Login: pr.Author.Login}
 		}
 		return &PR{
@@ -1393,7 +1393,7 @@ func (c *Client) ListPRsByLabel(ctx context.Context, label string) ([]PR, error)
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
 		var user *User
-		if pr.Author != nil {
+		if pr.Author.Login != "" {
 			user = &User{Login: pr.Author.Login}
 		}
 		out = append(out, PR{
@@ -1459,7 +1459,7 @@ func (c *Client) ListOpenPRs(ctx context.Context) ([]PR, error) {
 	out := make([]PR, 0, len(prs))
 	for _, pr := range prs {
 		var user *User
-		if pr.Author != nil {
+		if pr.Author.Login != "" {
 			user = &User{Login: pr.Author.Login}
 		}
 		out = append(out, PR{

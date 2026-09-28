@@ -168,12 +168,13 @@ func (c *countingTracker) RerunFailedJobs(_ context.Context, runID int64) error 
 func (c *countingTracker) CreateIssue(context.Context, string, string, []string) (forges.Issue, error) {
 	return forges.Issue{}, nil
 }
-func (c *countingTracker) MergePR(context.Context, int, string) error           { return nil }
-func (c *countingTracker) UpdatePRBranch(context.Context, int) error            { return nil }
-func (c *countingTracker) CloseIssue(context.Context, int) error                { return nil }
-func (c *countingTracker) ReopenIssue(context.Context, int) error               { return nil }
-func (c *countingTracker) ClosePR(context.Context, int) error                   { return nil }
-func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error) { return nil, nil }
+func (c *countingTracker) MergePR(context.Context, int, string) error             { return nil }
+func (c *countingTracker) UpdatePRBranch(context.Context, int) error              { return nil }
+func (c *countingTracker) CloseIssue(context.Context, int) error                  { return nil }
+func (c *countingTracker) ReopenIssue(context.Context, int) error                 { return nil }
+func (c *countingTracker) ClosePR(context.Context, int) error                     { return nil }
+func (c *countingTracker) ListPRsByLabel(context.Context, string) ([]PR, error)   { return nil, nil }
+func (c *countingTracker) PRAuthorIsAgentloop(context.Context, *PR) (bool, error) { return false, nil }
 func (c *countingTracker) ListOpenPRs(context.Context) ([]PR, error) {
 	atomic.AddInt32(&c.listOpenPRsHit, 1)
 	if c.openPRsErr != nil {
