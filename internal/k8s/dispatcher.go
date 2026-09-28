@@ -311,7 +311,7 @@ func (d *JobDispatcher) Start(ctx context.Context, issue agent.Issue, spec agent
 
 	var podSpec PodSpec
 	if d.Devcontainer {
-		podSpec = overlayDevcontainerWorker(d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.DefaultImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
+		podSpec = overlayDevcontainerWorker(ctx, d.Template, d.AgentloopBinary, d.envbuilderImage(), d.WorkerImage, d.DefaultImage, d.envbuilderCacheRepo(), acpxConfigPath, issue, spec, d.GRPC)
 	} else {
 		podSpec = overlayWorkerCommand(d.Template, d.AgentloopBinary, d.WorkerImage, d.DefaultImage, acpxConfigPath, issue, spec, d.GRPC)
 	}
@@ -1221,7 +1221,7 @@ func overlayWorkerCommand(base PodSpec, binary, workerImage, defaultImage, acpxC
 // Secret, wired via DOCKER_CONFIG on the writable /data volume (see the
 // envbuilder-docker-config init container below) rather than a Secret file
 // mount, which envbuilder's temp-remount of "/" breaks on (#1187).
-func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
+func overlayDevcontainerWorker(ctx context.Context, base PodSpec, binary, envbuilderImage, fallbackImage, defaultImage, cacheRepo, acpxConfigPath string, issue agent.Issue, spec agent.StartSpec, grpc *GRPCWorkerConfig) PodSpec {
 	clone, err := deepCopyPodSpec(base)
 	if err != nil {
 		clone = base
@@ -1234,6 +1234,12 @@ func overlayDevcontainerWorker(base PodSpec, binary, envbuilderImage, fallbackIm
 	if c0 == nil {
 		return clone
 	}
+	// #1187 stopped the dispatcher from INJECTING read-only Secret mounts here,
+	// but mounts the job template declares on containers[0] reach envbuilder
+	// untouched — and envbuilder rebuilds "/" and temp-remounts everything it
+	// finds, which fails on a read-only mount. Drop those too (#1405).
+	volumes, _ := clone["volumes"].([]any)
+	stripReadOnlyMountsForDevcontainer(ctx, c0, volumes, issue)
 
 	// The image for the helper init containers below. The template may pin it;
 	// otherwise use the image this daemon runs (#476). The previous hardcoded
@@ -1599,4 +1605,97 @@ func (c *liveCache) get(key string, now time.Time) (bool, bool) {
 
 func (c *liveCache) put(key string, live bool, expires time.Time) {
 	c.entries[key] = liveCacheEntry{live: live, expires: expires}
+}
+
+// stripReadOnlyMountsForDevcontainer removes read-only volumeMounts from a
+// devcontainer worker's containers[0], logging each one it drops.
+//
+// WHY: in devcontainer mode containers[0] becomes coder/envbuilder, which
+// rebuilds "/" and temp-remounts every mount it finds. That fails on a
+// read-only mount and crash-loops the Pod — #1187 took down every devcontainer
+// repo exactly this way. #1187's fix stopped the dispatcher INJECTING read-only
+// Secret mounts, but it does not cover mounts the shared job template declares
+// on containers[0]: overlayDevcontainerWorker rewrites image/command/env/
+// securityContext and never touched volumeMounts, so those passed straight
+// through (#1405).
+//
+// containers[0] ONLY. Init containers are not replaced by envbuilder and run
+// with their own images, so their read-only mounts are fine — install-kubectl
+// in particular MUST keep its read-only /toolchain mount, or kubectl delivery
+// breaks for every devcontainer repo.
+//
+// Dropping a mount is correct rather than merely tolerable: a devcontainer repo
+// declares its own environment, so anything the shared template mounts is not
+// meant to reach it. The WARN names each dropped mount so a later "tool is
+// mysteriously missing" is greppable rather than invisible.
+func stripReadOnlyMountsForDevcontainer(ctx context.Context, c0 map[string]any, volumes []any, issue agent.Issue) {
+	mounts, _ := c0["volumeMounts"].([]any)
+	if len(mounts) == 0 {
+		return
+	}
+	alwaysRO := alwaysReadOnlyVolumeNames(volumes)
+	kept := make([]any, 0, len(mounts))
+	for _, m := range mounts {
+		mm, _ := m.(map[string]any)
+		if mm == nil {
+			kept = append(kept, m)
+			continue
+		}
+		name, _ := mm["name"].(string)
+		readOnly, _ := mm["readOnly"].(bool)
+		// An ImageVolume is mounted read-only by the kubelet whatever the field
+		// says, so trusting readOnly alone would let an ImageVolume added
+		// without the flag re-open this exact bug.
+		byVolumeType := alwaysRO[name]
+		if !readOnly && !byVolumeType {
+			kept = append(kept, m)
+			continue
+		}
+		reason := "readOnly: true"
+		if !readOnly {
+			reason = "backed by a volume type the kubelet always mounts read-only (image/secret/configMap/projected/downwardAPI), regardless of the readOnly field"
+		}
+		mountPath, _ := mm["mountPath"].(string)
+		slog.WarnContext(ctx,
+			"dropping read-only volumeMount for a devcontainer worker: envbuilder temp-remounts \"/\" and fails on read-only mounts, so this is NOT delivered — the repo's devcontainer must provide it (issue #1405)",
+			"component", "k8s", "issue", issue.Number, "issueURL", issue.URL,
+			"mount", name, "mountPath", mountPath, "reason", reason)
+	}
+	if len(kept) == len(mounts) {
+		return
+	}
+	c0["volumeMounts"] = kept
+}
+
+// alwaysReadOnlyVolumeSources are the volume types the kubelet mounts read-only
+// no matter what volumeMount.readOnly says. A mount referencing one is therefore
+// read-only even when the flag is absent, so the flag alone cannot be trusted.
+//
+// `secret` matters most: a read-only Secret volume is what crash-looped every
+// devcontainer repo in #1187 in the first place, and such a mount declared in
+// the job template without an explicit readOnly:true would otherwise sail
+// straight through this filter.
+var alwaysReadOnlyVolumeSources = []string{"image", "secret", "configMap", "projected", "downwardAPI"}
+
+// alwaysReadOnlyVolumeNames returns the names of volumes whose type forces a
+// read-only mount regardless of the volumeMount's own readOnly field.
+func alwaysReadOnlyVolumeNames(volumes []any) map[string]bool {
+	out := make(map[string]bool, len(volumes))
+	for _, v := range volumes {
+		vm, _ := v.(map[string]any)
+		if vm == nil {
+			continue
+		}
+		name, _ := vm["name"].(string)
+		if name == "" {
+			continue
+		}
+		for _, src := range alwaysReadOnlyVolumeSources {
+			if _, ok := vm[src]; ok {
+				out[name] = true
+				break
+			}
+		}
+	}
+	return out
 }
