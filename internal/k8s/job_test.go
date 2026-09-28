@@ -161,7 +161,7 @@ func TestOverlayDevcontainerWorker(t *testing.T) {
 		OutputPath: "/data/agentloop/acme/issues/42.meta/run-1/output.json",
 		StderrPath: "/data/agentloop/acme/issues/42.meta/run-1/stderr",
 	}
-	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop",
+	out := overlayDevcontainerWorker(context.Background(), template, "/agentloop-bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "ghcr.io/guettli/sharedinbox-dev:latest", "", "",
 		"/data/agentloop/acme/issues/42.meta/run-1/acpx-config", issue, spec, nil)
 	containers, _ := out["containers"].([]any)
@@ -224,7 +224,7 @@ func TestOverlayDevcontainerWorkerNoFallbackImage(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker"}},
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -258,7 +258,7 @@ func TestOverlayDevcontainerWorkerLayerCache(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker", "image": "ghcr.io/guettli/sharedinbox-dev:latest"}},
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", "ghcr.io/guettlibot/agentloop-devcontainer-cache", "",
 		agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
@@ -317,7 +317,7 @@ func TestOverlayDevcontainerWorkerNoLayerCache(t *testing.T) {
 	template := PodSpec{
 		"containers": []any{map[string]any{"name": "worker", "image": "img"}},
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 			Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, nil)
@@ -348,7 +348,7 @@ func TestOverlayDevcontainerWorkerClonesRepoInInitContainer(t *testing.T) {
 		HeadBranch:       "main",
 		CredentialHelper: "!'/agentloop-bin/agentloop' git-credential",
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop",
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
 		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 702}, agent.StartSpec{
 			Session: "s", CloneDir: "/data/agentloop/sharedinbox/issues/702", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 		}, grpc)
@@ -387,7 +387,7 @@ func TestEnsurePrepDataDirs(t *testing.T) {
 		PromptPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/prompt.md",
 		OutputPath: "/data/agentloop/sharedinbox/issues/702.meta/run-1/output.json",
 	}
-	out := overlayDevcontainerWorker(template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 702}, spec, nil)
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 702}, spec, nil)
 	ics, _ := out["initContainers"].([]any)
 	ic0, _ := ics[0].(map[string]any)
 	cmd, _ := ic0["command"].([]string)
@@ -2431,7 +2431,7 @@ func TestOverlayDevcontainerWorkerAddsNoAcpxMounts(t *testing.T) {
 		},
 		"volumes": []any{map[string]any{"name": "data", "emptyDir": map[string]any{}}},
 	}
-	out := overlayDevcontainerWorker(template, "/agentloop-bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
+	out := overlayDevcontainerWorker(context.Background(), template, "/agentloop-bin/agentloop", "ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 1}, agent.StartSpec{
 		Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e",
 	}, nil)
 
@@ -2525,5 +2525,225 @@ func TestOverlayWorkerCommandNoDefaultLeavesImageUnset(t *testing.T) {
 	c0 := out["containers"].([]any)[0].(map[string]any)
 	if _, set := c0["image"]; set {
 		t.Errorf("container[0].image = %v, want unset", c0["image"])
+	}
+}
+
+// TestOverlayDevcontainerWorkerStripsReadOnlyMounts is the #1405 guard: a
+// read-only volumeMount the job template declares on containers[0] must not
+// reach envbuilder, which temp-remounts "/" and crash-loops on one (#1187
+// redux). Writable mounts must survive untouched.
+func TestOverlayDevcontainerWorkerStripsReadOnlyMounts(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name":  "worker",
+				"image": "img",
+				"env":   []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+				"volumeMounts": []any{
+					map[string]any{"name": "data", "mountPath": "/data"},
+					map[string]any{"name": "toolchain", "mountPath": "/toolchain", "readOnly": true},
+					map[string]any{"name": "home", "mountPath": "/home/agentloop", "readOnly": false},
+				},
+			},
+		},
+		"volumes": []any{
+			map[string]any{"name": "data", "emptyDir": map[string]any{}},
+			map[string]any{"name": "toolchain", "image": map[string]any{"reference": "reg/toolchain@sha256:abc"}},
+			map[string]any{"name": "home", "emptyDir": map[string]any{}},
+		},
+	}
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 7},
+		agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, nil)
+
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+
+	got := map[string]bool{}
+	for _, m := range mounts {
+		mm, _ := m.(map[string]any)
+		name, _ := mm["name"].(string)
+		got[name] = true
+	}
+	if got["toolchain"] {
+		t.Error("read-only toolchain mount must be stripped: envbuilder crash-loops on it (#1405)")
+	}
+	if !got["data"] {
+		t.Error("writable mount without a readOnly field must survive")
+	}
+	if !got["home"] {
+		t.Error("mount with explicit readOnly:false must survive")
+	}
+	if len(mounts) != 2 {
+		t.Errorf("want 2 surviving mounts, got %d (%v)", len(mounts), got)
+	}
+}
+
+// TestOverlayDevcontainerWorkerStripsImageVolumeWithoutFlag: an ImageVolume is
+// mounted read-only by the kubelet whatever the volumeMount says, so a mount
+// that omits readOnly is still fatal to envbuilder and must be stripped.
+// Trusting the flag alone would silently re-open #1405.
+func TestOverlayDevcontainerWorkerStripsImageVolumeWithoutFlag(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name":  "worker",
+				"image": "img",
+				"env":   []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+				"volumeMounts": []any{
+					// No readOnly field at all, but ImageVolume-backed.
+					map[string]any{"name": "toolchain", "mountPath": "/toolchain"},
+					map[string]any{"name": "data", "mountPath": "/data"},
+				},
+			},
+		},
+		"volumes": []any{
+			map[string]any{"name": "toolchain", "image": map[string]any{"reference": "reg/toolchain@sha256:abc"}},
+			map[string]any{"name": "data", "emptyDir": map[string]any{}},
+		},
+	}
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 8},
+		agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, nil)
+
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+	for _, m := range mounts {
+		mm, _ := m.(map[string]any)
+		if name, _ := mm["name"].(string); name == "toolchain" {
+			t.Fatal("ImageVolume-backed mount must be stripped even without readOnly:true (kubelet mounts it read-only regardless)")
+		}
+	}
+	if len(mounts) != 1 {
+		t.Errorf("want only the writable data mount to survive, got %d", len(mounts))
+	}
+}
+
+// TestOverlayDevcontainerWorkerKeepsInitContainerReadOnlyMounts: init containers
+// are NOT replaced by envbuilder, so their read-only mounts must survive —
+// install-kubectl needs its read-only /toolchain mount to deliver kubectl.
+func TestOverlayDevcontainerWorkerKeepsInitContainerReadOnlyMounts(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name": "worker", "image": "img",
+				"env":          []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+				"volumeMounts": []any{map[string]any{"name": "data", "mountPath": "/data"}},
+			},
+		},
+		"initContainers": []any{
+			map[string]any{
+				"name": "install-kubectl", "image": "img",
+				"volumeMounts": []any{
+					map[string]any{"name": "toolchain", "mountPath": "/toolchain", "readOnly": true},
+				},
+			},
+		},
+		"volumes": []any{
+			map[string]any{"name": "data", "emptyDir": map[string]any{}},
+			map[string]any{"name": "toolchain", "image": map[string]any{"reference": "reg/toolchain@sha256:abc"}},
+		},
+	}
+	out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
+		"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 9},
+		agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, nil)
+
+	inits, _ := out["initContainers"].([]any)
+	found := false
+	for _, ic := range inits {
+		icm, _ := ic.(map[string]any)
+		if name, _ := icm["name"].(string); name != "install-kubectl" {
+			continue
+		}
+		icMounts, _ := icm["volumeMounts"].([]any)
+		for _, m := range icMounts {
+			mm, _ := m.(map[string]any)
+			if n, _ := mm["name"].(string); n == "toolchain" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Error("install-kubectl's read-only /toolchain mount must survive: init containers are not replaced by envbuilder, and stripping it breaks kubectl delivery")
+	}
+}
+
+// TestOverlayDevcontainerWorkerStripsSecretVolumeWithoutFlag closes the gap the
+// review found: the kubelet mounts secret/configMap/projected/downwardAPI volumes
+// read-only regardless of volumeMount.readOnly, exactly as it does ImageVolumes.
+// A read-only Secret volume is what crash-looped every devcontainer repo in
+// #1187, so a Secret mount declared without readOnly:true must still be stripped
+// — trusting the flag for these types would re-open that bug.
+func TestOverlayDevcontainerWorkerStripsSecretVolumeWithoutFlag(t *testing.T) {
+	for _, src := range []string{"secret", "configMap", "projected", "downwardAPI"} {
+		t.Run(src, func(t *testing.T) {
+			template := PodSpec{
+				"containers": []any{
+					map[string]any{
+						"name": "worker", "image": "img",
+						"env": []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+						"volumeMounts": []any{
+							// No readOnly field, but the volume type forces read-only.
+							map[string]any{"name": "forced", "mountPath": "/forced"},
+							map[string]any{"name": "data", "mountPath": "/data"},
+						},
+					},
+				},
+				"volumes": []any{
+					map[string]any{"name": "forced", src: map[string]any{}},
+					map[string]any{"name": "data", "emptyDir": map[string]any{}},
+				},
+			}
+			out := overlayDevcontainerWorker(context.Background(), template, "/bin/agentloop",
+				"ghcr.io/coder/envbuilder:1.3.0", "", "", "", "", agent.Issue{Number: 11},
+				agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, nil)
+
+			containers, _ := out["containers"].([]any)
+			c0, _ := containers[0].(map[string]any)
+			mounts, _ := c0["volumeMounts"].([]any)
+			for _, m := range mounts {
+				mm, _ := m.(map[string]any)
+				if n, _ := mm["name"].(string); n == "forced" {
+					t.Fatalf("%s volume is always mounted read-only by the kubelet; its mount must be stripped even without readOnly:true (#1187 was a Secret volume)", src)
+				}
+			}
+			if len(mounts) != 1 {
+				t.Errorf("want only the writable data mount to survive, got %d", len(mounts))
+			}
+		})
+	}
+}
+
+// TestOverlayWorkerCommandKeepsReadOnlyMounts pins the "devcontainer mode only"
+// guarantee the review found unpinned: a NON-devcontainer worker must keep every
+// mount, including read-only ones. If the strip ever leaked into the normal path
+// it would silently remove the toolchain from every ordinary worker.
+func TestOverlayWorkerCommandKeepsReadOnlyMounts(t *testing.T) {
+	template := PodSpec{
+		"containers": []any{
+			map[string]any{
+				"name": "worker", "image": "img",
+				"env": []any{map[string]any{"name": "HOME", "value": "/data/home"}},
+				"volumeMounts": []any{
+					map[string]any{"name": "toolchain", "mountPath": "/toolchain", "readOnly": true},
+					map[string]any{"name": "data", "mountPath": "/data"},
+				},
+			},
+		},
+		"volumes": []any{
+			map[string]any{"name": "toolchain", "image": map[string]any{"reference": "reg/t@sha256:abc"}},
+			map[string]any{"name": "data", "emptyDir": map[string]any{}},
+		},
+	}
+	out := overlayWorkerCommand(template, "/bin/agentloop", "", "", "", agent.Issue{Number: 12},
+		agent.StartSpec{Session: "s", CloneDir: "/c", PromptPath: "/p", OutputPath: "/o", StderrPath: "/e"}, nil)
+
+	containers, _ := out["containers"].([]any)
+	c0, _ := containers[0].(map[string]any)
+	mounts, _ := c0["volumeMounts"].([]any)
+	if len(mounts) != 2 {
+		t.Fatalf("a non-devcontainer worker must keep all mounts, got %d", len(mounts))
 	}
 }
