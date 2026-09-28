@@ -1552,12 +1552,20 @@ func claudeUsesSubscriptionOAuth(cfg *Config) bool {
 
 // claudeAuthPreflight returns a descriptive error when the Claude subscription
 // OAuth token at $HOME/.claude/.credentials.json is unusable (absent, malformed,
-// or with an expiresAt that is not strictly in the future), and nil when it is
-// usable. The usable/unusable decision delegates to AuthCredentialsValid so this
-// guard can never disagree with the auth-hold-release predicate that governs
-// when the fleet resumes; it only adds a human-readable reason naming which of
-// those states it found, so the staged run error, the worker log and the
-// leader's reconnect comment all quote the real cause.
+// or with no live token and nothing left to renew it from), and nil when it is
+// usable. The usable/unusable decision is exactly AuthCredentialsValid ||
+// AuthCredentialsRefreshable, the same pair the Web UI reconnect banner uses
+// (claudeAuth.Status), so the guard and the operator-facing banner can never
+// disagree about whether the subscription needs a human; it only adds a
+// human-readable reason naming which state it found, so the staged run error,
+// the worker log and the leader's reconnect comment all quote the real cause.
+//
+// It does NOT match the auth-hold-release predicate (AuthHoldReleased), which
+// stays valid-only on purpose: a hold releases only onto a credential that is
+// both unexpired and fingerprint-different, and "refreshable" is true of the
+// very token that just failed, so widening it there would release a hold back
+// onto the same dead credential. A held loop instead retries when the 30-minute
+// authHoldBackstop elapses, which is what lets a refresh actually happen.
 //
 // It cannot catch a token that is unexpired on disk but revoked server-side —
 // disk looks healthy — so that case still surfaces the normal way, as acpx's
@@ -1565,23 +1573,49 @@ func claudeUsesSubscriptionOAuth(cfg *Config) bool {
 // state that HANGS instead of failing fast: no token, or an expired one Claude
 // Code could not refresh, which is what stalled the fleet on 2026-09-03 and
 // burned a full 30-minute budget per plan run with zero tokens (issue #746).
+//
+// An expired accessToken alone is NOT that state. Claude Code renews it from
+// the refreshToken exactly when it has lapsed, so a refreshable credential is
+// let through to let the CLI self-heal; blocking it here meant the ~8h
+// accessToken expiry — not the ~24d session — set the re-authentication cadence,
+// and an idle fleet could never recover without a human (issue #1415). Only a
+// credential the CLI cannot renew still fails fast.
 func claudeAuthPreflight(home string, now time.Time) error {
 	if home == "" {
 		return errors.New("claude sign-in required: HOME is not set; cannot locate $HOME/.claude/.credentials.json for the subscription OAuth token")
 	}
-	if AuthCredentialsValid(home, now) {
+	// One read feeds both the decision and the message, so the reason quoted to
+	// the operator cannot describe a different credential than the one the
+	// decision was made on (restoreCredential and concurrent runs rewrite this
+	// file).
+	creds := readCredentials(home)
+	if creds.valid(now) || creds.refreshable(now) {
 		return nil
 	}
 	path := filepath.Join(home, ".claude", ".credentials.json")
 	var state string
-	switch creds := readCredentials(home); {
+	switch {
 	case creds == nil:
 		state = "no readable claudeAiOauth token on disk (file missing or malformed)"
 	case creds.ExpiresAt <= 0:
-		state = "the token has no valid expiry (expiresAt<=0), so Claude Code holds no usable session — this is the state a failed silent refresh leaves behind"
+		// Reached only when the refreshToken is gone too: expiresAt<=0 with a
+		// live refreshToken is refreshable above, because Claude Code takes its
+		// refresh path for that state just as for a past expiry. This branch is
+		// therefore the genuine 2026-08-25 / #746 state — a silent refresh that
+		// failed and left nothing behind to retry from.
+		state = "the token has no valid expiry (expiresAt<=0) and no live refreshToken, so Claude Code holds no usable session and has nothing to renew from — this is the state a failed silent refresh leaves behind"
 	default:
 		exp := time.UnixMilli(creds.ExpiresAt).UTC()
-		state = fmt.Sprintf("the token expired at %s (%s ago)", exp.Format(time.RFC3339), now.Sub(exp).Round(time.Second))
+		lapsed := fmt.Sprintf("the token expired at %s (%s ago)", exp.Format(time.RFC3339), now.Sub(exp).Round(time.Second))
+		switch {
+		case creds.RefreshToken == "":
+			state = lapsed + " and carries no refreshToken, so Claude Code cannot renew it"
+		case creds.RefreshTokenExpiresAt <= 0:
+			state = lapsed + " and its refreshToken has no expiry (refreshTokenExpiresAt<=0), so there is no session left to renew from"
+		default:
+			refreshExp := time.UnixMilli(creds.RefreshTokenExpiresAt).UTC()
+			state = lapsed + fmt.Sprintf(" and its refreshToken expired at %s, so the whole session has lapsed", refreshExp.Format(time.RFC3339))
+		}
 	}
 	return fmt.Errorf(
 		"claude sign-in required: %s (%s). The Claude subscription is signed out, so this "+

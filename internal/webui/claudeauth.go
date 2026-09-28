@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+
+	"github.com/guettli/agentloop/internal/agent"
 )
 
 // Claude Code (the agent acpx launches for `agent: claude`) authenticates with
@@ -63,12 +65,15 @@ const claudeAuthCodeTimeout = 90 * time.Second
 // the "paste code" step never leaks a lingering child process.
 const claudeAuthSessionTTL = 15 * time.Minute
 
-// claudeAuthExpiringSoonWindow is how far ahead of `expiresAt` the status
-// endpoint starts flagging the token as "expiring soon" so the SPA renders a
-// soft-warning banner. Because the OAuth session refreshes silently on every
-// use, only the *rare* case where the refresh token itself is close to being
-// rotated out benefits from this — a few days is enough for the operator to
+// claudeAuthExpiringSoonWindow is how far ahead of `refreshTokenExpiresAt` the
+// status endpoint starts flagging the session as "expiring soon" so the SPA
+// renders a soft-warning banner — a few days is enough for the operator to
 // re-auth at a convenient time rather than being paged mid-run (issue #966).
+//
+// It is measured against the refreshToken's expiry, NOT the accessToken's: the
+// accessToken lapses every ~8h and renews itself, so comparing this 7-day window
+// against it made ExpiringSoon permanently true and DaysUntilExpiry permanently
+// 0 — the banner was always lit and never told the operator anything (#1415).
 const claudeAuthExpiringSoonWindow = 7 * 24 * time.Hour
 
 // authorizeURLRE matches the OAuth authorize URL the login flow prints.
@@ -414,8 +419,11 @@ func (s *claudeAuthSession) kill() {
 type claudeAuthStatus struct {
 	// Connected is true when a credentials file with an OAuth token exists.
 	Connected bool `json:"connected"`
-	// Expired is true when the token exists but its expiry is in the past —
-	// the state that makes every run fail with authentication_failed.
+	// Expired is true when the credential exists but a human must reconnect:
+	// the accessToken is not usable AND no live refreshToken remains to renew it
+	// from. A lapsed accessToken alone does NOT set this — Claude Code renews
+	// that itself on the next run (#1415) — so this is the state that really
+	// makes every run fail with authentication_failed.
 	Expired bool `json:"expired"`
 	// InProgress is true while a reconnect session is awaiting a pasted code.
 	InProgress bool `json:"inProgress"`
@@ -423,7 +431,9 @@ type claudeAuthStatus struct {
 	Account string `json:"account,omitempty"`
 	// SubscriptionType is e.g. "max" / "pro", when known.
 	SubscriptionType string `json:"subscriptionType,omitempty"`
-	// ExpiresAt is the RFC3339 token expiry, when known.
+	// ExpiresAt is the RFC3339 expiry of the *session* (refreshTokenExpiresAt),
+	// when known — the date an operator must reconnect by. It is deliberately not
+	// the accessToken's expiry, which lapses every ~8h and renews itself.
 	ExpiresAt string `json:"expiresAt,omitempty"`
 	// AuthHold is true when at least one loop is parked in an auth-hold
 	// cooldown — i.e. real agent runs are failing to authenticate right now.
@@ -443,14 +453,15 @@ type claudeAuthStatus struct {
 	// either (issue #1163). Empty when no held loop recorded a detail — e.g. a
 	// legacy cooldown file written before the field existed.
 	AuthHoldError string `json:"authHoldError,omitempty"`
-	// ExpiringSoon is true when the token has not yet expired but its expiry
-	// falls inside claudeAuthExpiringSoonWindow. The SPA uses it to render a
-	// low-severity heads-up banner (issue #966) so the operator can reconnect
-	// at a convenient time rather than waking up to a stalled queue.
+	// ExpiringSoon is true when the session has not yet lapsed but its expiry
+	// (refreshTokenExpiresAt) falls inside claudeAuthExpiringSoonWindow. The SPA
+	// uses it to render a low-severity heads-up banner (issue #966) so the
+	// operator can reconnect at a convenient time rather than waking up to a
+	// stalled queue.
 	ExpiringSoon bool `json:"expiringSoon"`
-	// DaysUntilExpiry is the whole number of days remaining until the token
+	// DaysUntilExpiry is the whole number of days remaining until the session
 	// expires, rounded down. Only set when ExpiringSoon is true, so a healthy
-	// token (weeks away) does not clutter the banner with a running countdown.
+	// session (weeks away) does not clutter the banner with a running countdown.
 	DaysUntilExpiry int `json:"daysUntilExpiry,omitempty"`
 }
 
@@ -472,36 +483,48 @@ func (c *claudeAuth) Status() claudeAuthStatus {
 	}
 	st.Connected = true
 	st.SubscriptionType = creds.SubscriptionType
-	if creds.ExpiresAt > 0 {
-		exp := time.UnixMilli(creds.ExpiresAt)
-		now := c.now()
+	now := c.now()
+
+	// "Expired" means "a human must reconnect", and that is decided by exactly
+	// the pair the worker preflight uses, so the banner can never demand a
+	// reconnect the fleet does not need. An expired accessToken whose
+	// refreshToken is still live is NOT signed out: Claude Code renews it on the
+	// next run. Keying this on the ~8h accessToken alone is what lit the red
+	// "authentication expired" banner every 8 hours and drove the operator
+	// through an interactive re-auth the fleet could have done itself (#1415).
+	//
+	// A token with expiresAt<=0 and nothing to renew from still reports expired,
+	// which is the 2026-08-25 incident behaviour this must not regress: back
+	// then Expired stayed false while Connected was true, so the banner never
+	// fired while the whole fleet was dead.
+	st.Expired = !agent.AuthCredentialsValid(c.home, now) && !agent.AuthCredentialsRefreshable(c.home, now)
+
+	// The expiry an operator can act on is the refreshToken's (the ~24d session),
+	// not the accessToken's — the latter lapses every ~8h by design and renews
+	// itself. Reporting the accessToken here made ExpiringSoon permanently true
+	// and DaysUntilExpiry permanently 0 against the 7-day window, so the
+	// heads-up banner was always on and never meant anything (#966, #1415).
+	if creds.RefreshTokenExpiresAt > 0 {
+		exp := time.UnixMilli(creds.RefreshTokenExpiresAt)
 		st.ExpiresAt = exp.UTC().Format(time.RFC3339)
-		st.Expired = !now.Before(exp)
 		if !st.Expired {
 			if remaining := exp.Sub(now); remaining < claudeAuthExpiringSoonWindow {
 				st.ExpiringSoon = true
 				st.DaysUntilExpiry = int(remaining / (24 * time.Hour))
 			}
 		}
-	} else {
-		// A token with no positive expiry (expiresAt <= 0) is unusable, not
-		// "never expires": agent.AuthCredentialsValid rejects it and every run
-		// fails with "OAuth session expired and could not be refreshed". Before
-		// this, the guard above simply skipped, leaving Expired=false while
-		// Connected stayed true — so needsReconnect() read the token as healthy
-		// and the reconnect banner never fired even though the whole fleet was
-		// dead in the water. Flag it expired so the banner matches reality and
-		// stays consistent with AuthCredentialsValid (2026-08-25 auth incident).
-		st.Expired = true
 	}
 	st.Account = readClaudeAccount(c.home)
 	return st
 }
 
-// claudeCreds is the subset of .credentials.json we read.
+// claudeCreds is the subset of .credentials.json we read. ExpiresAt is the
+// short-lived accessToken (~8h, renewed automatically); RefreshTokenExpiresAt is
+// the ~24d session behind it and the only expiry an operator can act on.
 type claudeCreds struct {
-	ExpiresAt        int64  `json:"expiresAt"`
-	SubscriptionType string `json:"subscriptionType"`
+	ExpiresAt             int64  `json:"expiresAt"`
+	RefreshTokenExpiresAt int64  `json:"refreshTokenExpiresAt"`
+	SubscriptionType      string `json:"subscriptionType"`
 }
 
 // parseClaudeCreds pulls the claudeAiOauth block out of a credentials file,

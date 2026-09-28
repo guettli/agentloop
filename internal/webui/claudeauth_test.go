@@ -189,15 +189,19 @@ func TestClaudeAuthStatusZeroExpiry(t *testing.T) {
 // with plenty of headroom must not raise it, or the banner would sit there
 // forever and be ignored by the time re-auth actually matters.
 func TestClaudeAuthStatusExpiringSoon(t *testing.T) {
-	writeCreds := func(t *testing.T, home string, expiresAt time.Time) {
+	// newTestClaudeAuth freezes now() at 2026-07-07 12:00 UTC.
+	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
+	// The heads-up banner tracks the *session* (refreshTokenExpiresAt), not the
+	// ~8h accessToken which renews itself — so the fixture keeps the accessToken
+	// healthy and varies only the session expiry (#1415).
+	writeCreds := func(t *testing.T, home string, sessionExpiresAt time.Time) {
 		t.Helper()
-		body := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":%d,"subscriptionType":"max"}}`, expiresAt.UnixMilli())
+		body := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":%d,"refreshTokenExpiresAt":%d,"subscriptionType":"max"}}`,
+			now.Add(time.Hour).UnixMilli(), sessionExpiresAt.UnixMilli())
 		if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// newTestClaudeAuth freezes now() at 2026-07-07 12:00 UTC.
-	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
 
 	t.Run("inside the window flags expiringSoon with a day count", func(t *testing.T) {
 		c, home := newTestClaudeAuth(t, 0, "x")
@@ -234,6 +238,65 @@ func TestClaudeAuthStatusExpiringSoon(t *testing.T) {
 			t.Errorf("daysUntilExpiry = %d, want 0", st.DaysUntilExpiry)
 		}
 	})
+}
+
+// TestClaudeAuthStatusExpiredTracksTheSessionNotTheAccessToken is the regression
+// guard for the operator-facing half of issue #1415. The SPA drives its red
+// "Claude authentication expired — Reconnect Claude" banner off Expired
+// (needsReconnect in claudeAuth.svelte.ts), so keying that on the ~8h accessToken
+// made the UI demand an interactive re-auth every 8 hours even though the CLI
+// could renew the token itself. Expired must instead mean "no live session left",
+// staying false while the refreshToken can still renew and flipping true only
+// once it cannot.
+func TestClaudeAuthStatusExpiredTracksTheSessionNotTheAccessToken(t *testing.T) {
+	// newTestClaudeAuth freezes now() at 2026-07-07 12:00 UTC.
+	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
+	write := func(t *testing.T, home string, oauth string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"),
+			[]byte(`{"claudeAiOauth":{`+oauth+`,"subscriptionType":"max"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		oauth       string
+		wantExpired bool
+	}{
+		{
+			name:        "lapsed accessToken with a live refreshToken is not expired",
+			oauth:       fmt.Sprintf(`"accessToken":"t","refreshToken":"r","expiresAt":%d,"refreshTokenExpiresAt":%d`, now.Add(-2*time.Hour).UnixMilli(), now.Add(20*24*time.Hour).UnixMilli()),
+			wantExpired: false,
+		},
+		{
+			name:        "lapsed accessToken and lapsed refreshToken is expired",
+			oauth:       fmt.Sprintf(`"accessToken":"t","refreshToken":"r","expiresAt":%d,"refreshTokenExpiresAt":%d`, now.Add(-30*24*time.Hour).UnixMilli(), now.Add(-2*time.Hour).UnixMilli()),
+			wantExpired: true,
+		},
+		{
+			name:        "lapsed accessToken with no refreshToken is expired",
+			oauth:       fmt.Sprintf(`"accessToken":"t","refreshToken":"","expiresAt":%d`, now.Add(-2*time.Hour).UnixMilli()),
+			wantExpired: true,
+		},
+		{
+			// The 2026-08-25 incident state: must stay expired so the banner fires.
+			name:        "expiresAt<=0 with nothing to renew from is expired",
+			oauth:       `"accessToken":"","refreshToken":"","expiresAt":0`,
+			wantExpired: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, home := newTestClaudeAuth(t, 0, "x")
+			write(t, home, tc.oauth)
+			st := c.Status()
+			if !st.Connected {
+				t.Fatalf("a readable credential must report connected, got %+v", st)
+			}
+			if st.Expired != tc.wantExpired {
+				t.Errorf("Expired = %v, want %v (got %+v)", st.Expired, tc.wantExpired, st)
+			}
+		})
+	}
 }
 
 func TestResolveBinOverrideMissing(t *testing.T) {
