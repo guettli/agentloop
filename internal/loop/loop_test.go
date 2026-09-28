@@ -2256,7 +2256,27 @@ func TestRunRestartSyncFailureEscalates(t *testing.T) {
 func TestRunCrashWatchToSupervisor(t *testing.T) {
 	f := newFake()
 	f.add(1, "guettli", "open", "loop/plan")
-	r := newRunner(t, f, stub(t, "exit 1"))
+	// The stub sleeps before crashing, and the window is widened to match.
+	//
+	// watchStartup has two ways to conclude the agent is gone: it saw the
+	// process alive and then not (the branch this test is named for), or it
+	// never saw it alive at all and the window expired (the fallback for a
+	// process that died before the first poll). With the shared 40ms window
+	// and an instant `exit 1`, which branch runs is a race against process
+	// startup — and on a loaded runner a third outcome appears: the process
+	// starts inside the window but has not exited by the deadline, so
+	// watchStartup returns with the issue still in-process and the assertion
+	// below fails. That is how this test failed a documentation-only PR
+	// (issue #1416).
+	//
+	// Sleeping 200ms guarantees the process is observable across many 5ms
+	// polls, so the live-then-dead branch is taken deterministically — which
+	// is also the branch the test means to cover, rather than passing by way
+	// of the never-came-up fallback. The window must exceed the sleep, but
+	// costs nothing extra: watchStartup returns the moment it sees the exit,
+	// so the test still finishes in well under a second.
+	r := newRunner(t, f, stub(t, "sleep 0.2\nexit 1"))
+	r.CrashWatch = 5 * time.Second
 
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v", err)
