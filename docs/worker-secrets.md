@@ -68,6 +68,23 @@ family removes that gap entirely (issue #1185).
 > volumes (`temp remount: … permission denied`). So the `-files` mounts are
 > skipped for devcontainer repos; their `-env` Secrets still arrive as env vars.
 > File-shaped secrets in devcontainer mode need envbuilder ignore-path support.
+>
+> **The same applies to read-only mounts the job template declares.** #1187
+> covered only the mounts the dispatcher *injects*; a read-only `volumeMount` on
+> `containers[0]` in the shared job template reached envbuilder untouched and
+> crash-looped the Pod the same way. Those are now dropped too, and each one is
+> logged at WARN naming the mount and why (issue #1405). A mount counts as
+> read-only when it says so **or** when its volume type forces it — `image`,
+> `secret`, `configMap`, `projected`, `downwardAPI` are mounted read-only by the
+> kubelet whatever `readOnly` says.
+>
+> Only `containers[0]` is filtered: init containers are not replaced by
+> envbuilder, so theirs are kept (`install-kubectl` needs its read-only
+> `/toolchain` mount to deliver kubectl). The consequence for a devcontainer
+> repo is that anything the shared template mounts is simply not there — the
+> repo's own devcontainer must provide it. That is the intended split
+> (see [dev-environment.md](dev-environment.md)), but it is why the WARN names
+> each dropped mount: otherwise it surfaces later as a mysteriously missing tool.
 
 ## Migration / breaking change
 
