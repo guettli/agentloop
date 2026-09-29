@@ -969,10 +969,26 @@ func AuthCredentialsValid(home string, now time.Time) bool {
 // away weeks of usable session and forced an interactive reconnect every ~8h
 // (issue #1415).
 //
-// A credential with no refreshToken, or whose refreshTokenExpiresAt is absent
-// (<=0) or past, is NOT refreshable: absent is not read as "never expires",
-// because guessing here is what would silently hand a dead token to a run.
-// Those states are the genuine "an operator must reconnect" ones.
+// A credential with no refreshToken at all, or whose refreshTokenExpiresAt is
+// in the past, is NOT refreshable: those are the genuine "an operator must
+// reconnect" states.
+//
+// An ABSENT refreshTokenExpiresAt (<=0) alongside a present refreshToken IS
+// treated as refreshable. This reverses the original reading of that case, for
+// a measured reason: the credential the Reconnect-Claude flow actually writes
+// does not contain the field at all, so treating absent as "not refreshable"
+// made #1415's fix inert and left the ~8h accessToken expiry setting the
+// re-authentication cadence anyway — the fleet parked roughly every 8 hours and
+// needed a human each time (issue #1427).
+//
+// Attempting the refresh is not "silently handing a dead token to a run": the
+// CLI POSTs grant_type=refresh_token and gets an immediate success or a concrete
+// OAuth error, and a failure surfaces the normal way as acpx's
+// authentication_failed. That is the same risk profile claudeAuthPreflight
+// already accepts for a token that is unexpired on disk but revoked
+// server-side. The preflight exists to catch the state that HANGS (issue #746),
+// and a refresh attempt fails fast rather than hanging, so absent metadata does
+// not belong in it.
 func AuthCredentialsRefreshable(home string, now time.Time) bool {
 	return readCredentials(home).refreshable(now)
 }
@@ -992,10 +1008,24 @@ func (c *credentials) valid(now time.Time) bool {
 // including the expiresAt<=0 state, so what matters here is only whether a live
 // refreshToken remains to renew from.
 func (c *credentials) refreshable(now time.Time) bool {
-	if c == nil || c.RefreshToken == "" || c.RefreshTokenExpiresAt <= 0 {
+	if c == nil || c.RefreshToken == "" {
 		return false
 	}
-	return time.UnixMilli(c.RefreshTokenExpiresAt).After(now)
+	if c.RefreshTokenExpiresAt > 0 {
+		return time.UnixMilli(c.RefreshTokenExpiresAt).After(now)
+	}
+	// Expiry metadata absent. The credential the reconnect flow writes never
+	// carries this field, so absent is the NORMAL shape, not a red flag —
+	// reading it as "not refreshable" is what parked the fleet every ~8h
+	// (#1427). Trust the refreshToken, but only when the accessToken shows a
+	// real (if lapsed) expiry.
+	//
+	// expiresAt<=0 stays NOT refreshable on purpose: that is the distinct
+	// pathological state a failed silent refresh leaves behind, observed dead on
+	// 2026-08-25 ("OAuth session expired and could not be refreshed"). Keeping
+	// it unrefreshable preserves the reconnect banner for the genuinely broken
+	// credential while removing the 8-hourly false alarm for the healthy one.
+	return c.ExpiresAt > 0
 }
 
 // ClaudeCredentialState is the telemetry view of the Claude subscription
