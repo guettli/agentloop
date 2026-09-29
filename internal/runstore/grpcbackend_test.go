@@ -54,7 +54,9 @@ func TestGRPCConformance(t *testing.T) {
 // token) and the sibling .claude.json (account identity) must round-trip.
 func TestGRPCCredentialRoundTrip(t *testing.T) {
 	leaderHome := t.TempDir()
-	mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok1"}}`)
+	// expiresAt is load-bearing since #1419: PutCredential promotes a push only
+	// when it is strictly newer, so both copies need a comparable expiry.
+	mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok1","expiresAt":1000}}`)
 	mustWrite(t, filepath.Join(leaderHome, ".claude.json"), `{"oauthAccount":{"emailAddress":"a@b.c"}}`)
 
 	base := t.TempDir()
@@ -92,7 +94,7 @@ func TestGRPCCredentialRoundTrip(t *testing.T) {
 	}
 
 	// The in-run CLI refreshes the token; the worker pushes the refreshed copy back.
-	mustWrite(t, filepath.Join(workerHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok2"}}`)
+	mustWrite(t, filepath.Join(workerHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok2","expiresAt":2000}}`)
 	var buf bytes.Buffer
 	if err := sessionsnap.PackEntries(workerHome, runstore.CredentialEntries, &buf); err != nil {
 		t.Fatalf("pack: %v", err)
@@ -102,6 +104,95 @@ func TestGRPCCredentialRoundTrip(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(leaderHome, ".claude", ".credentials.json")); !strings.Contains(string(b), "tok2") {
 		t.Fatalf("leader credential not refreshed: %q", b)
+	}
+}
+
+// TestGRPCCredentialPushIsOrderedByExpiry is the #1419 guard: the leader keeps
+// the NEWEST credential regardless of which push arrives last. Without it, a
+// long run finishing late replays its older copy over one a shorter, later run
+// already refreshed — and since a refresh may rotate the refreshToken, that can
+// persist a refreshToken the rotation invalidated, costing the whole fleet its
+// login until a human reconnects.
+//
+// A stale push must still succeed: the worker did nothing wrong and its run is
+// over, so failing the RPC would turn a healthy no-op into a run failure.
+func TestGRPCCredentialPushIsOrderedByExpiry(t *testing.T) {
+	const leaderTok = `{"claudeAiOauth":{"accessToken":"leader","expiresAt":5000}}`
+	for _, tc := range []struct {
+		name       string
+		leader     string // "" ⇒ leader starts with no credential at all
+		push       string
+		wantInLead string
+	}{
+		{
+			name: "older push is ignored", leader: leaderTok,
+			push:       `{"claudeAiOauth":{"accessToken":"stale","expiresAt":4000}}`,
+			wantInLead: "leader",
+		},
+		{
+			name: "equal expiry is ignored (a run that never refreshed)", leader: leaderTok,
+			push:       `{"claudeAiOauth":{"accessToken":"same","expiresAt":5000}}`,
+			wantInLead: "leader",
+		},
+		{
+			name: "newer push is promoted", leader: leaderTok,
+			push:       `{"claudeAiOauth":{"accessToken":"fresh","expiresAt":6000}}`,
+			wantInLead: "fresh",
+		},
+		{
+			// An unreadable expiry can never be judged newer. This is the safe
+			// direction: a half-written archive is exactly how the leader would
+			// otherwise acquire the unusable "expiresAt:0" state (#1423).
+			name: "push with no usable expiry is ignored", leader: leaderTok,
+			push:       `{"claudeAiOauth":{"accessToken":"noexp","expiresAt":0}}`,
+			wantInLead: "leader",
+		},
+		{
+			// Bootstrap: an unauthenticated leader must still accept the first
+			// credential, or a fresh leader could never be seeded by a worker.
+			name: "leader with no credential accepts the push", leader: "",
+			push:       `{"claudeAiOauth":{"accessToken":"first","expiresAt":1}}`,
+			wantInLead: "first",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaderHome := t.TempDir()
+			if tc.leader != "" {
+				mustWrite(t, filepath.Join(leaderHome, ".claude", ".credentials.json"), tc.leader)
+			}
+			lis := bufconn.Listen(1 << 20)
+			go func() { _ = runstore.Serve(lis, t.TempDir(), leaderHome, "") }()
+			t.Cleanup(func() { _ = lis.Close() })
+			conn, err := grpc.NewClient("passthrough:///bufnet",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			cred, ok := runstore.NewGRPCClient(conn).(runstore.CredentialSyncer)
+			if !ok {
+				t.Fatal("grpc client does not implement CredentialSyncer")
+			}
+
+			workerHome := t.TempDir()
+			mustWrite(t, filepath.Join(workerHome, ".claude", ".credentials.json"), tc.push)
+			var buf bytes.Buffer
+			if err := sessionsnap.PackEntries(workerHome, runstore.CredentialEntries, &buf); err != nil {
+				t.Fatalf("pack: %v", err)
+			}
+			// Always a success, even when the push is discarded.
+			if err := cred.PutCredential(&buf); err != nil {
+				t.Fatalf("PutCredential must not fail on a stale push: %v", err)
+			}
+			b, err := os.ReadFile(filepath.Join(leaderHome, ".claude", ".credentials.json"))
+			if err != nil {
+				t.Fatalf("leader credential unreadable after push: %v", err)
+			}
+			if !strings.Contains(string(b), tc.wantInLead) {
+				t.Errorf("leader credential = %q, want it to contain %q", b, tc.wantInLead)
+			}
+		})
 	}
 }
 
