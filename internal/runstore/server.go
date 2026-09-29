@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -231,18 +233,111 @@ func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerSt
 // PutCredential unpacks a worker's credential archive over the leader's durable
 // $HOME copy — how an in-run OAuth refresh persists. Serialised so concurrent
 // pushes cannot interleave writes to .credentials.json.
+//
+// The push is accepted only when it is strictly NEWER than what the leader
+// already holds (CredentialFreshness). Without that, the last push to arrive
+// won regardless of age: a long run finishing late overwrites the credential a
+// shorter, later run already refreshed, and because a refresh may rotate the
+// refreshToken, the replayed copy can carry one the rotation invalidated —
+// costing the whole fleet its login until a human reconnects (issue #1419).
+//
+// This became the normal wake-up pattern rather than a rarity once #1417 let an
+// expired accessToken through: several workers dispatched after an idle period
+// now each restore the same lapsed credential and each refresh it concurrently.
+//
+// A stale push is a success, not an error: the worker did nothing wrong, its run
+// is finished, and failing the RPC would only turn a healthy no-op into a run
+// failure. The archive is buffered and unpacked to a temp dir first so the
+// comparison happens before anything touches the leader's copy — the credential
+// is small (GetCredential already buffers it whole for the same reason).
 func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]) error {
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
-	r := &credentialRecvReader{stream: stream}
-	s.credMu.Lock()
-	err := sessionsnap.Unpack(r, s.credentialHome)
-	s.credMu.Unlock()
+	// Bounded: this is worker-supplied data the leader does not control, and the
+	// leader is a single-replica Deployment, so an oversized push must not be
+	// able to OOM it and take the fleet down with it. (GetCredential buffers
+	// whole too, but that is the leader's OWN tree.) The archive is a handful of
+	// small JSON files; a stray directory once made this tree ~1700 files, which
+	// is exactly the shape this cap is for. Fail loudly rather than truncating.
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, io.LimitReader(&credentialRecvReader{stream: stream}, maxCredentialArchiveBytes+1)); err != nil {
+		return err
+	}
+	if buf.Len() > maxCredentialArchiveBytes {
+		return status.Errorf(codes.InvalidArgument,
+			"runstore: credential archive exceeds %d bytes; refusing to buffer it", maxCredentialArchiveBytes)
+	}
+
+	// Stage beside the leader's $HOME, not in /tmp: the credential is plaintext,
+	// so it stays on the same PVC that already holds it rather than touching the
+	// node's ephemeral storage, and this keeps working if the container ever gets
+	// a read-only root filesystem.
+	staging, err := os.MkdirTemp(filepath.Dir(s.credentialHome), ".agentloop-credential-")
 	if err != nil {
 		return err
 	}
+	defer func() { _ = os.RemoveAll(staging) }()
+	if err := sessionsnap.Unpack(bytes.NewReader(buf.Bytes()), staging); err != nil {
+		return err
+	}
+
+	promoted, incoming, current, err := s.promoteCredential(staging, buf.Bytes())
+	if err != nil {
+		return err
+	}
+	if promoted {
+		slog.Info("credential refreshed by a worker push",
+			"component", "runstore", "subsystem", "credential",
+			"expires_at_ms", incoming, "prior_expires_at_ms", current)
+	}
 	return stream.SendAndClose(&runstorepb.Ack{})
+}
+
+// maxCredentialArchiveBytes caps a single credential push. Generous for a few
+// JSON files, small enough that concurrent pushes cannot exhaust the leader.
+const maxCredentialArchiveBytes = 8 << 20
+
+// promoteCredential decides under credMu whether the staged archive supersedes
+// the leader's copy, and unpacks it when it does. It returns the decision and
+// both expiries for the caller to log — the Ack is deliberately sent OUTSIDE the
+// lock, because credMu also gates GetCredential (every worker's run start) and a
+// stalled client must not be able to hold it through a network write.
+func (s *Server) promoteCredential(staging string, archive []byte) (promoted bool, incoming, current int64, err error) {
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+
+	now := time.Now()
+	incoming, incomingOK := CredentialFreshness(staging, now)
+	current, currentOK := CredentialFreshness(s.credentialHome, now)
+	if !incomingOK {
+		// Nothing readable to promote. Never let that clobber a good copy — an
+		// empty or half-written archive is exactly how the leader would end up
+		// with the unusable "expiresAt:0" state (#1423).
+		slog.Warn("ignoring a credential push with no readable expiry",
+			"component", "runstore", "subsystem", "credential", "leader_expires_at_ms", current)
+		return false, incoming, current, nil
+	}
+	if currentOK && incoming == current {
+		// The common case by far, not an anomaly: the accessToken lives ~8h
+		// while runs take minutes, so most runs never refresh and push back
+		// exactly what they pulled. Logging this at Info would fire on nearly
+		// every run and bury the genuinely interesting out-of-order case below.
+		slog.Debug("credential push unchanged, nothing to promote",
+			"component", "runstore", "subsystem", "credential", "expires_at_ms", incoming)
+		return false, incoming, current, nil
+	}
+	if currentOK && incoming < current {
+		// The #1419 case: an out-of-order replay. Rare and worth seeing.
+		slog.Warn("ignoring a stale credential push; the leader already holds a newer credential",
+			"component", "runstore", "subsystem", "credential",
+			"incoming_expires_at_ms", incoming, "leader_expires_at_ms", current)
+		return false, incoming, current, nil
+	}
+	if err := sessionsnap.Unpack(bytes.NewReader(archive), s.credentialHome); err != nil {
+		return false, incoming, current, err
+	}
+	return true, incoming, current, nil
 }
 
 // GetCredential streams the leader's Claude credential archive. It packs into a
