@@ -1,9 +1,11 @@
 package runstore_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/guettli/agentloop/internal/runstore"
 )
@@ -73,6 +75,9 @@ func TestHasCredential(t *testing.T) {
 // a positive expiry must report ok=false, so such a credential can never be
 // judged newer than what the leader already holds — the safe direction.
 func TestCredentialFreshness(t *testing.T) {
+	now := time.Now()
+	soon := now.Add(8 * time.Hour).UnixMilli()
+	absurd := now.Add(10 * 365 * 24 * time.Hour).UnixMilli()
 	for _, tc := range []struct {
 		name   string
 		body   string // "" ⇒ write no file
@@ -86,7 +91,11 @@ func TestCredentialFreshness(t *testing.T) {
 		{name: "no claudeAiOauth block", body: `{"other":{"expiresAt":5}}`, wantOK: false},
 		{name: "zero expiry", body: `{"claudeAiOauth":{"expiresAt":0}}`, wantOK: false},
 		{name: "negative expiry", body: `{"claudeAiOauth":{"expiresAt":-1}}`, wantOK: false},
-		{name: "positive expiry", body: `{"claudeAiOauth":{"expiresAt":1770000000000}}`, wantMS: 1770000000000, wantOK: true},
+		{name: "positive expiry", body: fmt.Sprintf(`{"claudeAiOauth":{"expiresAt":%d}}`, soon), wantMS: soon, wantOK: true},
+		// Beyond the believable horizon: treated as corrupt, NOT as an unbeatable
+		// "newest". Otherwise no push could ever be promoted again and the fleet
+		// would be stuck on a credential whose refreshToken later rotations kill.
+		{name: "absurd far-future expiry", body: fmt.Sprintf(`{"claudeAiOauth":{"expiresAt":%d}}`, absurd), wantOK: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var home string
@@ -102,7 +111,7 @@ func TestCredentialFreshness(t *testing.T) {
 					}
 				}
 			}
-			ms, ok := runstore.CredentialFreshness(home)
+			ms, ok := runstore.CredentialFreshness(home, now)
 			if ok != tc.wantOK || ms != tc.wantMS {
 				t.Errorf("CredentialFreshness = (%d, %v), want (%d, %v)", ms, ok, tc.wantMS, tc.wantOK)
 			}

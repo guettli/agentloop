@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 )
 
 // File names written inside a run directory. These mirror the constants the
@@ -169,12 +170,29 @@ const freshnessAgent = "claude"
 // A missing, unreadable, malformed or non-positive expiresAt reports ok=false:
 // such a credential can never be judged newer than anything, which is the safe
 // direction — it means "do not let this overwrite what the leader already has".
-func CredentialFreshness(home string) (expiresAt int64, ok bool) {
+//
+// KNOWN LIMIT — the ordering is account-blind. "Newest" is not "right": if an
+// operator reconnects to a different Claude account while a worker holding the
+// OLD account's credential is mid-run, that worker's later refresh carries a
+// strictly greater expiry and is promoted, silently reverting the fleet to the
+// old account. Last-writer-by-arrival had the same hazard, so this is not a
+// regression — but it is now deterministic rather than racy. Closing it means
+// comparing oauthAccount.emailAddress from .claude.json (already in the archive)
+// and refusing a cross-account push.
+func CredentialFreshness(home string, now time.Time) (expiresAt int64, ok bool) {
 	if home == "" {
 		return 0, false
 	}
-	marker := agentCredentials[freshnessAgent].markers[0]
-	data, err := os.ReadFile(filepath.Join(home, marker))
+	agent, known := agentCredentials[freshnessAgent]
+	if !known || len(agent.markers) == 0 {
+		// Defence in depth: a missing key yields the zero agentCredential, and
+		// indexing its nil markers would panic. There is no gRPC recovery
+		// interceptor, so a panic here kills the leader daemon and with it the
+		// whole fleet. The tripwire test catches the edit that causes this, but
+		// the daemon must not be one map key away from dying.
+		return 0, false
+	}
+	data, err := os.ReadFile(filepath.Join(home, agent.markers[0]))
 	if err != nil {
 		return 0, false
 	}
@@ -186,11 +204,29 @@ func CredentialFreshness(home string) (expiresAt int64, ok bool) {
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		return 0, false
 	}
-	if wrapper.ClaudeAiOauth.ExpiresAt <= 0 {
+	exp := wrapper.ClaudeAiOauth.ExpiresAt
+	if exp <= 0 {
 		return 0, false
 	}
-	return wrapper.ClaudeAiOauth.ExpiresAt, true
+	// A nonsense far-future expiry would otherwise be unbeatable, so no push
+	// could ever be promoted again. That matters because the first worker
+	// refresh rotates the refreshToken server-side, invalidating the one the
+	// leader still stores — every later worker would then restore a dead
+	// refreshToken with no RPC path back. Treating an absurd value as unreadable
+	// makes the state self-clearing: the next real push wins.
+	//
+	// The horizon is deliberately far looser than the ~8h accessToken and the
+	// ~24d refreshToken, so only a corrupt value trips it.
+	if time.UnixMilli(exp).After(now.Add(credentialExpiryHorizon)) {
+		return 0, false
+	}
+	return exp, true
 }
+
+// credentialExpiryHorizon bounds a believable accessToken expiry. See
+// CredentialFreshness: past this, the value is treated as corrupt rather than
+// as an unbeatable "newest".
+const credentialExpiryHorizon = 90 * 24 * time.Hour
 
 // CredentialSyncer transfers the fleet-global agent credential between a
 // PV-free worker and the leader. It is separate from RunStore because the
