@@ -13,6 +13,7 @@
 package runstore
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -145,6 +146,50 @@ func HasCredential(home string) bool {
 		}
 	}
 	return false
+}
+
+// freshnessAgent is the agent whose credential expiry orders credential pushes.
+// See CredentialFreshness; a tripwire test fails if agentCredentials grows past
+// the single file-authenticated agent this assumes.
+const freshnessAgent = "claude"
+
+// CredentialFreshness reports how new the credential under home is, as the
+// Claude OAuth accessToken's expiresAt (ms epoch), and whether one was readable
+// at all. It is a *comparable ordering*, not a health check: a credential is
+// newer precisely when a refresh (or a fresh login) moved expiresAt forward.
+//
+// Why an ordering is needed: the leader accepts credential pushes from every
+// worker, and a long run finishing late can carry a credential that a shorter,
+// later run has already superseded. Claude Code's refresh response may rotate
+// the refreshToken (the new one defaults to the previous value only when the
+// response omits it), so replaying an older copy over a newer one can persist a
+// refreshToken the rotation already invalidated — which costs the whole fleet
+// its login until a human reconnects (issue #1419).
+//
+// A missing, unreadable, malformed or non-positive expiresAt reports ok=false:
+// such a credential can never be judged newer than anything, which is the safe
+// direction — it means "do not let this overwrite what the leader already has".
+func CredentialFreshness(home string) (expiresAt int64, ok bool) {
+	if home == "" {
+		return 0, false
+	}
+	marker := agentCredentials[freshnessAgent].markers[0]
+	data, err := os.ReadFile(filepath.Join(home, marker))
+	if err != nil {
+		return 0, false
+	}
+	var wrapper struct {
+		ClaudeAiOauth struct {
+			ExpiresAt int64 `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		return 0, false
+	}
+	if wrapper.ClaudeAiOauth.ExpiresAt <= 0 {
+		return 0, false
+	}
+	return wrapper.ClaudeAiOauth.ExpiresAt, true
 }
 
 // CredentialSyncer transfers the fleet-global agent credential between a

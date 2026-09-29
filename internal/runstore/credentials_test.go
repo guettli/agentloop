@@ -67,3 +67,69 @@ func TestHasCredential(t *testing.T) {
 		})
 	}
 }
+
+// CredentialFreshness is the ordering PutCredential uses to decide whether a
+// worker's push supersedes the leader's copy (#1419). Anything it cannot read as
+// a positive expiry must report ok=false, so such a credential can never be
+// judged newer than what the leader already holds — the safe direction.
+func TestCredentialFreshness(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string // "" ⇒ write no file
+		wantMS int64
+		wantOK bool
+		noHome bool
+	}{
+		{name: "no file", wantOK: false},
+		{name: "empty home", noHome: true, wantOK: false},
+		{name: "malformed json", body: `{`, wantOK: false},
+		{name: "no claudeAiOauth block", body: `{"other":{"expiresAt":5}}`, wantOK: false},
+		{name: "zero expiry", body: `{"claudeAiOauth":{"expiresAt":0}}`, wantOK: false},
+		{name: "negative expiry", body: `{"claudeAiOauth":{"expiresAt":-1}}`, wantOK: false},
+		{name: "positive expiry", body: `{"claudeAiOauth":{"expiresAt":1770000000000}}`, wantMS: 1770000000000, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var home string
+			if !tc.noHome {
+				home = t.TempDir()
+				if tc.body != "" {
+					p := filepath.Join(home, ".claude", ".credentials.json")
+					if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			ms, ok := runstore.CredentialFreshness(home)
+			if ok != tc.wantOK || ms != tc.wantMS {
+				t.Errorf("CredentialFreshness = (%d, %v), want (%d, %v)", ms, ok, tc.wantMS, tc.wantOK)
+			}
+		})
+	}
+}
+
+// TestCredentialFreshnessSingleAgentAssumption is a tripwire, not a behaviour
+// test. CredentialFreshness orders pushes by the CLAUDE accessToken's expiry
+// alone, which is sound only while claude is the single file-authenticated
+// agent. Add a second one and the credential archive carries two independent
+// credentials: a push that refreshes only the new agent's would be judged "not
+// newer" by claude's expiry and silently discarded, so that agent's refresh
+// would never persist.
+//
+// If this fails because CredentialEntries grew, revisit CredentialFreshness and
+// PutCredential together — do not just update the expectation.
+func TestCredentialFreshnessSingleAgentAssumption(t *testing.T) {
+	want := []string{".claude", ".claude.json"}
+	if len(runstore.CredentialEntries) != len(want) {
+		t.Fatalf("CredentialEntries = %v; a file-authenticated agent was added, so the "+
+			"claude-only ordering in CredentialFreshness no longer covers every credential "+
+			"in the archive (see this test's doc comment)", runstore.CredentialEntries)
+	}
+	for i, e := range want {
+		if runstore.CredentialEntries[i] != e {
+			t.Fatalf("CredentialEntries = %v, want %v", runstore.CredentialEntries, want)
+		}
+	}
+}

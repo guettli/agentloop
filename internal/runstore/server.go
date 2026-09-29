@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -231,17 +232,67 @@ func (s *Server) GetSessionSnapshot(ref *runstorepb.RunRef, stream grpc.ServerSt
 // PutCredential unpacks a worker's credential archive over the leader's durable
 // $HOME copy — how an in-run OAuth refresh persists. Serialised so concurrent
 // pushes cannot interleave writes to .credentials.json.
+//
+// The push is accepted only when it is strictly NEWER than what the leader
+// already holds (CredentialFreshness). Without that, the last push to arrive
+// won regardless of age: a long run finishing late overwrites the credential a
+// shorter, later run already refreshed, and because a refresh may rotate the
+// refreshToken, the replayed copy can carry one the rotation invalidated —
+// costing the whole fleet its login until a human reconnects (issue #1419).
+//
+// This became the normal wake-up pattern rather than a rarity once #1417 let an
+// expired accessToken through: several workers dispatched after an idle period
+// now each restore the same lapsed credential and each refresh it concurrently.
+//
+// A stale push is a success, not an error: the worker did nothing wrong, its run
+// is finished, and failing the RPC would only turn a healthy no-op into a run
+// failure. The archive is buffered and unpacked to a temp dir first so the
+// comparison happens before anything touches the leader's copy — the credential
+// is small (GetCredential already buffers it whole for the same reason).
 func (s *Server) PutCredential(stream grpc.ClientStreamingServer[runstorepb.CredentialChunk, runstorepb.Ack]) error {
 	if s.credentialHome == "" {
 		return status.Error(codes.FailedPrecondition, "runstore: credential home not configured")
 	}
-	r := &credentialRecvReader{stream: stream}
-	s.credMu.Lock()
-	err := sessionsnap.Unpack(r, s.credentialHome)
-	s.credMu.Unlock()
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, &credentialRecvReader{stream: stream}); err != nil {
+		return err
+	}
+
+	staging, err := os.MkdirTemp("", "agentloop-credential-")
 	if err != nil {
 		return err
 	}
+	defer func() { _ = os.RemoveAll(staging) }()
+	if err := sessionsnap.Unpack(bytes.NewReader(buf.Bytes()), staging); err != nil {
+		return err
+	}
+
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+
+	incoming, incomingOK := CredentialFreshness(staging)
+	current, currentOK := CredentialFreshness(s.credentialHome)
+	if !incomingOK {
+		// Nothing readable to promote. Never let that clobber a good copy — an
+		// empty or half-written archive is exactly how the leader would end up
+		// with the unusable "expiresAt:0" state (#1423).
+		slog.Warn("ignoring a credential push with no readable expiry",
+			"component", "runstore", "subsystem", "credential", "leader_expires_at_ms", current)
+		return stream.SendAndClose(&runstorepb.Ack{})
+	}
+	if currentOK && incoming <= current {
+		slog.Info("ignoring a stale credential push",
+			"component", "runstore", "subsystem", "credential",
+			"incoming_expires_at_ms", incoming, "leader_expires_at_ms", current)
+		return stream.SendAndClose(&runstorepb.Ack{})
+	}
+
+	if err := sessionsnap.Unpack(bytes.NewReader(buf.Bytes()), s.credentialHome); err != nil {
+		return err
+	}
+	slog.Info("credential refreshed by a worker push",
+		"component", "runstore", "subsystem", "credential",
+		"expires_at_ms", incoming, "prior_expires_at_ms", current)
 	return stream.SendAndClose(&runstorepb.Ack{})
 }
 
