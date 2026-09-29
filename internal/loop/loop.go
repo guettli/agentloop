@@ -2177,17 +2177,28 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// Snapshot credential health on EVERY run finish, not just auth
 		// failures, so the "expiresAt:0 yet not-expired" class of bug (the
 		// 2026-08-25 incident) is visible on any run's span.
-		connected, expired, expiresAtRaw := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
+		cred := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
+		// claude.expired alone is a poor alert signal since #1417: an expired
+		// accessToken is the NORMAL state every ~8h and Claude Code renews it on
+		// the next run. claude.refreshable is the one that separates "renews
+		// itself" from "needs a human", so key alerts on
+		// expired && !refreshable, not on expired.
 		span.SetAttributes(
-			attribute.Bool("claude.connected", connected),
-			attribute.Bool("claude.expired", expired),
-			attribute.Int64("claude.expiresAtRaw", expiresAtRaw))
+			attribute.Bool("claude.connected", cred.Connected),
+			attribute.Bool("claude.expired", cred.Expired),
+			attribute.Int64("claude.expiresAtRaw", cred.ExpiresAtRaw),
+			attribute.Bool("claude.refreshTokenPresent", cred.RefreshTokenPresent),
+			attribute.Int64("claude.refreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw),
+			attribute.Bool("claude.refreshable", cred.Refreshable))
 		slog.InfoContext(ctx, "run outcome",
 			"component", "loop", "issue", issue.Number, "branch", runBranch,
 			"errorKind", runErrorKind, "authIsError", authIsError,
 			"authHoldArmed", authHoldArmed, "authHoldSkipReason", authHoldSkipReason,
-			"claudeConnected", connected, "claudeExpired", expired,
-			"claudeExpiresAtRaw", expiresAtRaw)
+			"claudeConnected", cred.Connected, "claudeExpired", cred.Expired,
+			"claudeExpiresAtRaw", cred.ExpiresAtRaw,
+			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
+			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
+			"claudeRefreshable", cred.Refreshable)
 		// A non-empty errorKind means this run finished as a failure: runErrorKind
 		// is assigned only on the failure branches above, each of which returns
 		// before the success path, so on success it keeps its "" zero value and is
@@ -2778,8 +2789,20 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 		// signal an operator (or agent) tailing logs needs, instead of having
 		// to infer a fleet outage from a flood of per-issue cooldown skips.
 		// Independent of the Notifier below so it fires even when none is wired.
+		// Carry the credential's refresh half, not just the cause string. The
+		// 2026-09-28 hold logged cause="the token has no valid expiry
+		// (expiresAt<=0)" and nothing else, so afterwards nobody could tell
+		// whether a live refreshToken remained — i.e. whether a human was
+		// genuinely required or the fleet could have healed itself. These fields
+		// make the next occurrence answerable from the log alone (issue #1423).
+		cred := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
 		slog.ErrorContext(ctx, "FLEET AUTH HOLD ARMED — pausing all dispatch until the Claude subscription is reconnected",
 			"component", "loop", "loop", r.Repo.Name, "cause", errMsg,
+			"claudeConnected", cred.Connected, "claudeExpired", cred.Expired,
+			"claudeExpiresAtRaw", cred.ExpiresAtRaw,
+			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
+			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
+			"claudeRefreshable", cred.Refreshable,
 			"remediation", `Reconnect Claude in the AgentLoop UI, or run "claude auth login --claudeai" in the worker HOME`)
 	}
 	_ = lock.Release(r.lockPath(issue.Number))

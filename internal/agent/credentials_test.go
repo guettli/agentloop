@@ -126,34 +126,80 @@ func TestClaudeCredentialHealth(t *testing.T) {
 	future := now.Add(time.Hour).UnixMilli()
 	past := now.Add(-time.Hour).UnixMilli()
 
+	refreshFuture := now.Add(20 * 24 * time.Hour).UnixMilli()
+
 	tests := []struct {
-		name          string
-		body          []byte // nil ⇒ write no file
-		emptyHome     bool   // true ⇒ pass "" as home
-		wantConnected bool
-		wantExpired   bool
-		wantRaw       int64
+		name      string
+		body      []byte // nil ⇒ write no file
+		emptyHome bool   // true ⇒ pass "" as home
+		want      ClaudeCredentialState
 	}{
-		{name: "no file", wantConnected: false, wantExpired: true, wantRaw: 0},
-		{name: "empty home", emptyHome: true, wantConnected: false, wantExpired: true, wantRaw: 0},
+		{name: "no file", want: ClaudeCredentialState{Expired: true}},
+		{name: "empty home", emptyHome: true, want: ClaudeCredentialState{Expired: true}},
 		{
-			name:          "expiresAt zero",
-			body:          []byte(`{"claudeAiOauth":{"accessToken":"abc","expiresAt":0}}`),
-			wantConnected: true, wantExpired: true, wantRaw: 0,
+			name: "expiresAt zero",
+			body: []byte(`{"claudeAiOauth":{"accessToken":"abc","expiresAt":0}}`),
+			want: ClaudeCredentialState{Connected: true, Expired: true},
 		},
 		{
 			name: "past expiry",
 			body: mustJSON(t, map[string]any{
 				"claudeAiOauth": map[string]any{"accessToken": "abc", "expiresAt": past},
 			}),
-			wantConnected: true, wantExpired: true, wantRaw: past,
+			want: ClaudeCredentialState{Connected: true, Expired: true, ExpiresAtRaw: past},
 		},
 		{
 			name: "future expiry",
 			body: mustJSON(t, map[string]any{
 				"claudeAiOauth": map[string]any{"accessToken": "abc", "expiresAt": future},
 			}),
-			wantConnected: true, wantExpired: false, wantRaw: future,
+			want: ClaudeCredentialState{Connected: true, ExpiresAtRaw: future},
+		},
+		{
+			// The ordinary state every ~8h since #1417: the accessToken has
+			// lapsed but Claude Code renews it on the next run. Expired stays
+			// true (it describes the accessToken) while Refreshable says no human
+			// is needed — the distinction #1423 exists to make loggable.
+			name: "lapsed accessToken, live refreshToken",
+			body: mustJSON(t, map[string]any{
+				"claudeAiOauth": map[string]any{
+					"accessToken": "abc", "expiresAt": past,
+					"refreshToken": "r", "refreshTokenExpiresAt": refreshFuture,
+				},
+			}),
+			want: ClaudeCredentialState{
+				Connected: true, Expired: true, ExpiresAtRaw: past,
+				RefreshTokenPresent: true, RefreshTokenExpiresAtRaw: refreshFuture, Refreshable: true,
+			},
+		},
+		{
+			// The 2026-09-28 fleet hold's shape, in the variant that genuinely
+			// needs a human: nothing left to renew from.
+			name: "expiresAt zero with a dead refreshToken",
+			body: mustJSON(t, map[string]any{
+				"claudeAiOauth": map[string]any{
+					"accessToken": "", "expiresAt": 0,
+					"refreshToken": "r", "refreshTokenExpiresAt": past,
+				},
+			}),
+			want: ClaudeCredentialState{
+				Connected: true, Expired: true,
+				RefreshTokenPresent: true, RefreshTokenExpiresAtRaw: past,
+			},
+		},
+		{
+			// Same cause string, opposite verdict: recoverable without a human.
+			name: "expiresAt zero with a live refreshToken",
+			body: mustJSON(t, map[string]any{
+				"claudeAiOauth": map[string]any{
+					"accessToken": "", "expiresAt": 0,
+					"refreshToken": "r", "refreshTokenExpiresAt": refreshFuture,
+				},
+			}),
+			want: ClaudeCredentialState{
+				Connected: true, Expired: true,
+				RefreshTokenPresent: true, RefreshTokenExpiresAtRaw: refreshFuture, Refreshable: true,
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -165,10 +211,8 @@ func TestClaudeCredentialHealth(t *testing.T) {
 			if tc.body != nil {
 				writeCredentials(t, home, tc.body)
 			}
-			connected, expired, raw := ClaudeCredentialHealth(home, now)
-			if connected != tc.wantConnected || expired != tc.wantExpired || raw != tc.wantRaw {
-				t.Errorf("ClaudeCredentialHealth = (connected=%v expired=%v raw=%d), want (connected=%v expired=%v raw=%d)",
-					connected, expired, raw, tc.wantConnected, tc.wantExpired, tc.wantRaw)
+			if got := ClaudeCredentialHealth(home, now); got != tc.want {
+				t.Errorf("ClaudeCredentialHealth = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
