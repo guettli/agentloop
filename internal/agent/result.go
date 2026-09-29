@@ -998,25 +998,56 @@ func (c *credentials) refreshable(now time.Time) bool {
 	return time.UnixMilli(c.RefreshTokenExpiresAt).After(now)
 }
 
+// ClaudeCredentialState is the telemetry view of the Claude subscription
+// credential — everything an operator needs to tell a recoverable lapse from one
+// that needs a human, without exec-ing into the daemon.
+//
+// The refresh fields exist because the accessToken half alone cannot answer the
+// question that matters. An expiresAt<=0 hold and an ordinary 8h lapse look
+// identical in Connected/Expired, yet the first needs a reconnect only when the
+// refreshToken died with it — and nothing we logged recorded that, so the
+// 2026-09-28 fleet hold could not be classified after the fact (issue #1423).
+type ClaudeCredentialState struct {
+	// Connected is true when a claudeAiOauth block is present on disk.
+	Connected bool
+	// Expired follows the same rule as the Web UI reconnect banner: an expiry at
+	// or before now, OR a non-positive expiresAt — the unusable "expiresAt:0"
+	// state the 2026-08-25 incident hid (see claudeAuth.Status and #1178).
+	Expired bool
+	// ExpiresAtRaw is the raw accessToken expiresAt as stored, so a trace shows
+	// the exact value.
+	ExpiresAtRaw int64
+	// RefreshTokenPresent is true when a non-empty refreshToken is on disk.
+	RefreshTokenPresent bool
+	// RefreshTokenExpiresAtRaw is the raw refreshTokenExpiresAt as stored — the
+	// session's real lifetime (~24d), as opposed to the ~8h accessToken.
+	RefreshTokenExpiresAtRaw int64
+	// Refreshable is the decision the worker preflight actually makes: Claude
+	// Code can still renew this credential itself, so an expired accessToken is
+	// not an outage. It is exactly AuthCredentialsRefreshable's rule.
+	Refreshable bool
+}
+
 // ClaudeCredentialHealth reports the Claude subscription OAuth token's state at
 // $HOME/.claude/.credentials.json for telemetry at the run's decision points
-// (issue #1179): connected is true when a credentials block is present on disk,
-// expired follows the same rule as the Web UI reconnect banner (an expiry at or
-// before now, OR a non-positive expiresAt — the unusable "expiresAt:0" state
-// that the 2026-08-25 incident hid, see claudeAuth.Status and #1178), and
-// expiresAtRaw is the raw expiresAt as stored so an operator can see the exact
-// value from a trace without exec-ing into the daemon. It never fails: a
-// missing / unreadable / malformed file is reported as connected=false,
-// expired=true, expiresAtRaw=0.
-func ClaudeCredentialHealth(home string, now time.Time) (connected, expired bool, expiresAtRaw int64) {
+// (issue #1179). It never fails: a missing / unreadable / malformed file is
+// reported as Connected=false, Expired=true and everything else zero.
+//
+// One read feeds every field, so the accessToken and refreshToken halves can
+// never describe different versions of a file that concurrent runs rewrite.
+func ClaudeCredentialHealth(home string, now time.Time) ClaudeCredentialState {
 	creds := readCredentials(home)
 	if creds == nil {
-		return false, true, 0
+		return ClaudeCredentialState{Expired: true}
 	}
-	if creds.ExpiresAt <= 0 {
-		return true, true, creds.ExpiresAt
+	return ClaudeCredentialState{
+		Connected:                true,
+		Expired:                  !creds.valid(now),
+		ExpiresAtRaw:             creds.ExpiresAt,
+		RefreshTokenPresent:      creds.RefreshToken != "",
+		RefreshTokenExpiresAtRaw: creds.RefreshTokenExpiresAt,
+		Refreshable:              creds.refreshable(now),
 	}
-	return true, !now.Before(time.UnixMilli(creds.ExpiresAt)), creds.ExpiresAt
 }
 
 // CredentialsFingerprint returns a short, stable digest of the Claude OAuth
