@@ -140,6 +140,13 @@ func TestClaudeAuthSubmitWithoutStart(t *testing.T) {
 	}
 }
 
+// TestClaudeAuthStatusExpired: a merely-lapsed accessToken that still has a
+// refreshToken is NOT a reconnect-worthy state, even though the reconnect flow
+// writes no refreshTokenExpiresAt. Claude Code renews the ~8h accessToken from
+// the ~24d refresh session by itself, so showing the hard-error banner here
+// demanded a human roughly every 8 hours (#1427) — the exact cadence #1415 set
+// out to remove. Expired stays true only for a credential nothing can renew;
+// see TestClaudeAuthStatusZeroExpiry for that case, which still reports true.
 func TestClaudeAuthStatusExpired(t *testing.T) {
 	c, home := newTestClaudeAuth(t, 0, "x")
 	past := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC).UnixMilli() // now-24h
@@ -148,8 +155,11 @@ func TestClaudeAuthStatusExpired(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := c.Status()
-	if !st.Connected || !st.Expired {
-		t.Fatalf("expected connected & expired, got %+v", st)
+	if !st.Connected {
+		t.Fatalf("expected connected, got %+v", st)
+	}
+	if st.Expired {
+		t.Fatalf("a lapsed accessToken with a refreshToken is renewable, so it must NOT demand reconnect; got %+v", st)
 	}
 	// An already-expired token must NOT also be flagged as "expiring soon" —
 	// the SPA renders the hard-error banner in that case and a redundant

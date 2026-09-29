@@ -335,8 +335,20 @@ func TestAuthCredentialsRefreshable(t *testing.T) {
 		{"live refresh token", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": future}, true},
 		{"expired refresh token", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": past}, false},
 		{"no refresh token", map[string]any{"expiresAt": past, "refreshTokenExpiresAt": future}, false},
-		{"refresh expiry absent", map[string]any{"expiresAt": past, "refreshToken": "r"}, false},
-		{"refresh expiry zero", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": 0}, false},
+		// Absent/zero refreshTokenExpiresAt with a refreshToken present is
+		// REFRESHABLE (#1427). The credential the Reconnect-Claude flow actually
+		// writes has no such field, so reading absent as "not refreshable" made
+		// #1415's fix inert and parked the fleet every ~8h. The CLI is allowed to
+		// try; a genuinely dead session fails fast as authentication_failed.
+		{"refresh expiry absent", map[string]any{"expiresAt": past, "refreshToken": "r"}, true},
+		{"refresh expiry zero", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": 0}, true},
+		// Still NOT refreshable without a refreshToken, even with the field absent:
+		// absence of metadata is tolerated, absence of the token itself is not.
+		{"no refresh token and expiry absent", map[string]any{"expiresAt": past}, false},
+		// ...and absent metadata does NOT rescue the pathological expiresAt<=0
+		// state a failed silent refresh leaves behind (dead on 2026-08-25). Only
+		// a real, lapsed accessToken expiry is trusted.
+		{"zero access expiry and refresh expiry absent", map[string]any{"expiresAt": 0, "refreshToken": "r"}, false},
 		// Strict After: an expiry exactly at now is already gone, matching
 		// AuthCredentialsValid's boundary so the two predicates cannot disagree.
 		{"refresh expiry exactly now", map[string]any{"expiresAt": past, "refreshToken": "r", "refreshTokenExpiresAt": now.UnixMilli()}, false},
