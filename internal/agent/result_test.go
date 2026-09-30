@@ -830,6 +830,19 @@ func TestAuthError(t *testing.T) {
 		"invalid oauth token",
 		"invalid authentication credentials",
 		"authentication_failed",
+		// Issue #1435: Claude Code reports an unrenewable fleet credential with
+		// several different wordings. Only "failed to authenticate" matched, so
+		// the others took the generic failure path — posting their misleading
+		// "usually transient; retry ... close other Claude Code processes" text
+		// to the issue and burning the infra retry budget on runs that could
+		// never succeed, instead of arming the auth hold and asking the
+		// operator to reconnect.
+		"Internal error: Failed to refresh OAuth token: another Claude Code process is " +
+			"refreshing it or exited mid-refresh. This is usually transient; retry in a minute, " +
+			"and if it persists close other Claude Code processes or sign in again",
+		"Failed to refresh OAuth token",
+		"Internal error: Failed to authenticate: OAuth session expired and could not be refreshed",
+		"OAuth session expired",
 	}
 	for _, msg := range authFailures {
 		if !AuthError(msg) {
@@ -857,6 +870,10 @@ func TestAuthError(t *testing.T) {
 		// The generic startup wrapper that accompanied it is not auth either;
 		// it is transient (see TestTransientErrorQueueOwnerStartFailure).
 		"Session queue owner failed to start for session b3b30f91",
+		// Neighbouring wording that must NOT arm a fleet-wide hold: refreshing
+		// a *file* or a UI view has nothing to do with the OAuth credential.
+		"failed to refresh the run list",
+		"could not refresh cache",
 	}
 	for _, msg := range nonAuth {
 		if AuthError(msg) {
