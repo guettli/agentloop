@@ -810,7 +810,31 @@ func TransientError(msg string) bool {
 // wrong on its own terms — a session-connection status is not an auth signal,
 // whatever it is called. Keep the negative match here permanently; the upstream
 // rename only stops the string being alarming in logs.
-var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed`)
+// "failed to refresh oauth token" and "oauth session expired" are the SAME
+// condition as "failed to authenticate", reported with different wording.
+// Claude Code emits whichever fits the sub-case; the outcome is identical — the
+// fleet credential could not be renewed and no run can authenticate until an
+// operator reconnects.
+//
+// Missing them was expensive (issue #1435). A run failing with
+//
+//	Internal error: Failed to refresh OAuth token: another Claude Code process
+//	is refreshing it or exited mid-refresh. This is usually transient; retry in
+//	a minute, and if it persists close other Claude Code processes or sign in again
+//
+// did not match, so instead of arming the fleet auth hold it took the generic
+// failure path: that text was posted verbatim to the issue, the infra retry
+// budget was burned on runs that could never succeed, and the issue escalated
+// to NeedSupervisor. The message actively misleads — it says "transient",
+// "retry", and "close other Claude Code processes", none of which apply to an
+// expired fleet credential. A reader who follows it looks for a phantom
+// concurrent process instead of reconnecting.
+//
+// Arming the hold on these is safe even if a refresh ever does fail for a
+// genuinely transient reason: the hold carries a backstop expiry, and a
+// credential that becomes valid again releases it (the
+// credentials-modified-after-start check, issue #1162).
+var authErrorRE = regexp.MustCompile(`(?i)failed to authenticate|failed to refresh oauth token|oauth session expired|\b401\b[^\n]*(invalid|unauthorized|authentication|credentials|token|api key)|invalid[^\n]*(api key|token|authentication credentials|oauth)|authentication_failed`)
 
 // AuthError reports whether msg looks like a Claude re-auth failure. An empty
 // message is not an auth error — callers classify a result-less stream (a
