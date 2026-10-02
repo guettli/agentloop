@@ -39,12 +39,16 @@ import (
 // updates — the authorize host, scopes and token endpoint have all moved
 // between versions.
 //
-// NB: it must be `auth login` (the subscription sign-in that rewrites
+// NB: this flow must drive `auth login` (the subscription sign-in that rewrites
 // claudeAiOauth with the full scope set), NOT `setup-token` — the latter mints
 // a separate long-lived `sk-ant-oat01` token for CLAUDE_CODE_OAUTH_TOKEN and
-// never touches .credentials.json, so the agent would keep using the expired
-// token (the reconnect would appear to hang, since our success check watches
-// that file).
+// never touches .credentials.json, so THIS flow's success check (which watches
+// that file) would appear to hang forever.
+//
+// That is a constraint on this flow, not an argument against setup-token: it
+// needs its own success check and its own delivery path. Both live in
+// claudesetuptoken.go (operator entry points) and internal/agent/setuptoken.go
+// (store, worker delivery, expiry accounting) — see issue #1352.
 //
 // Only one reconnect is ever in flight: the daemon is a singleton leader with a
 // single credentials file, so a second Start supersedes the first.
@@ -463,15 +467,73 @@ type claudeAuthStatus struct {
 	// expires, rounded down. Only set when ExpiringSoon is true, so a healthy
 	// session (weeks away) does not clutter the banner with a running countdown.
 	DaysUntilExpiry int `json:"daysUntilExpiry,omitempty"`
+	// Mode names which credential the fleet authenticates with: "oauth" (the
+	// subscription session this page's reconnect flow manages), "setup-token"
+	// (an agentloop-managed long-lived token) or "operator-env" (a credential
+	// supplied through the worker environment, whose expiry agentloop does not
+	// know). Read from agent.ClaudeCredentialHealth so the UI, the run-outcome
+	// log and the auth-hold copy cannot disagree (issue #1352).
+	Mode string `json:"mode"`
+	// MintedAt is when a setup-token was stored (RFC3339), when one is active.
+	MintedAt string `json:"mintedAt,omitempty"`
+	// ExpiresAtSource says where ExpiresAt came from in setup-token mode:
+	// "cli", "operator" or "estimated". The UI must mark an "estimated" date
+	// as such — it is a guess from the one-year lifetime, and a token that in
+	// fact lapses earlier gives no advance warning at all.
+	ExpiresAtSource string `json:"expiresAtSource,omitempty"`
+	// SetupTokenEnabled reports whether the experimental setup-token entry
+	// points are open on this daemon, so the SPA renders the card only where
+	// it would work. See claudeSetupTokenGateEnvVar.
+	SetupTokenEnabled bool `json:"setupTokenEnabled"`
 }
 
 // Status reads the credentials file and reports the current auth state. It
 // never fails: a missing/unreadable file is simply "not connected".
 func (c *claudeAuth) Status() claudeAuthStatus {
 	c.mu.Lock()
-	inProgress := c.sess != nil
-	c.mu.Unlock()
-	st := claudeAuthStatus{InProgress: inProgress}
+	defer c.mu.Unlock()
+	return c.statusLocked()
+}
+
+// statusLocked is Status with c.mu already held, so the setup-token writers can
+// return the resulting status without dropping and retaking the lock (which
+// would let a concurrent write report a state neither call made).
+func (c *claudeAuth) statusLocked() claudeAuthStatus {
+	now := c.now()
+	st := claudeAuthStatus{
+		InProgress:        c.sess != nil,
+		Mode:              agent.ClaudeCredentialHealth(c.home, now).Mode,
+		SetupTokenEnabled: claudeSetupTokenEnabled(),
+	}
+
+	// In setup-token mode the credential the fleet uses is the long-lived
+	// token, so report THAT and not the session file — a .credentials.json
+	// sitting unused behind it says nothing about whether runs can
+	// authenticate, and reporting its expiry here is how the UI would come to
+	// tell the operator to reconnect a flow the fleet is not using.
+	if tok, ok := agent.ReadClaudeSetupToken(c.home); ok {
+		st.Connected = true
+		st.Account = tok.Account
+		if st.Account == "" {
+			st.Account = readClaudeAccount(c.home)
+		}
+		st.MintedAt = tok.MintedAt.UTC().Format(time.RFC3339)
+		st.ExpiresAt = tok.ExpiresAt.UTC().Format(time.RFC3339)
+		st.ExpiresAtSource = tok.ExpiresAtSource
+		// Nothing renews a setup-token, so "expired" is simply "past its
+		// expiry" — there is no refreshable middle state to exempt.
+		st.Expired = !tok.ExpiresAt.After(now)
+		if !st.Expired {
+			// The 30-day window, not the session's 7: rotating a setup-token
+			// needs a browser and a subscription login, so the heads-up has to
+			// be long enough to schedule rather than long enough to react.
+			if remaining := tok.ExpiresAt.Sub(now); remaining < agent.ClaudeSetupTokenExpiringSoonWindow {
+				st.ExpiringSoon = true
+				st.DaysUntilExpiry = int(remaining / (24 * time.Hour))
+			}
+		}
+		return st
+	}
 
 	data, err := os.ReadFile(c.credentialsPath())
 	if err != nil {
@@ -483,7 +545,6 @@ func (c *claudeAuth) Status() claudeAuthStatus {
 	}
 	st.Connected = true
 	st.SubscriptionType = creds.SubscriptionType
-	now := c.now()
 
 	// "Expired" means "a human must reconnect", and that is decided by exactly
 	// the pair the worker preflight uses, so the banner can never demand a
