@@ -718,6 +718,19 @@ func (s StartSpec) ensureSessionArgs() []string {
 // It merges os.Environ() with s.Config.Env, and for OpenRouter runs injects
 // ANTHROPIC_AUTH_TOKEN from OPENROUTER_API_KEY at execution time without
 // persisting it to the config struct or run artifacts.
+//
+// It also overlays CLAUDE_CODE_OAUTH_TOKEN from the agentloop-managed
+// setup-token store for a `claude` run (issue #1352). Two properties this
+// relies on:
+//
+//   - The token is set on the CHILD's environment only — never via os.Setenv.
+//     Putting it in the daemon's or worker's own environment would publish it
+//     to every unrelated child and to any os.Environ() dump, a leak the
+//     outbound redaction boundary cannot undo after the fact.
+//   - An explicit operator value wins. A CLAUDE_CODE_OAUTH_TOKEN already in
+//     cfg.Env or the process env is left alone, matching
+//     claudeUsesSubscriptionOAuth's reading of the same variable as an
+//     operator override agentloop must not second-guess.
 func (s StartSpec) buildCmdEnv() []string {
 	base := os.Environ()
 	var overlay map[string]string
@@ -725,6 +738,14 @@ func (s StartSpec) buildCmdEnv() []string {
 		overlay = make(map[string]string, len(s.Config.Env))
 		for k, v := range s.Config.Env {
 			overlay[k] = v
+		}
+	}
+	if s.Config != nil && s.Config.Agent == "claude" && overlay[claudeSetupTokenEnvVar] == "" && os.Getenv(claudeSetupTokenEnvVar) == "" {
+		if tok, ok := ReadClaudeSetupToken(os.Getenv("HOME")); ok {
+			if overlay == nil {
+				overlay = make(map[string]string, 1)
+			}
+			overlay[claudeSetupTokenEnvVar] = tok.Token
 		}
 	}
 	if s.Config != nil && s.Config.IsOpenRouter() {
@@ -1528,13 +1549,32 @@ func ensureGeminiAPIKeyAuth(home string) error {
 }
 
 // claudeUsesSubscriptionOAuth reports whether a "claude" agent run authenticates
-// with the subscription OAuth token on disk (true), rather than an API key /
-// OpenRouter backend / setup-token (false). It checks both the run's config env
-// and the worker process env, because either can carry the override — a
-// per-tool `env:` block (docs/features.md's OpenRouter tool) or a secret
-// exported onto the whole worker. It is the guard that keeps the credential
-// preflight from falsely parking an API-key-only fleet that has no
-// .credentials.json at all (issue #746 review).
+// with a subscription credential agentloop OWNS the expiry of (true), rather
+// than an API key / OpenRouter backend / an operator-supplied setup-token
+// (false). It checks both the run's config env and the worker process env,
+// because either can carry the override — a per-tool `env:` block
+// (docs/features.md's OpenRouter tool) or a secret exported onto the whole
+// worker. It is the guard that keeps the credential preflight from falsely
+// parking an API-key-only fleet that has no .credentials.json at all (issue
+// #746 review).
+//
+// Three states, and the distinction between the last two is what issue #1352
+// turns on:
+//
+//   - An override environment variable is set (OpenRouter, an API key, a bearer
+//     token, or an OPERATOR-supplied CLAUDE_CODE_OAUTH_TOKEN from the
+//     worker-env Secret) — false. agentloop knows nothing about that
+//     credential's expiry, so it must claim nothing and run no preflight.
+//   - No override env, but an agentloop-MANAGED setup-token is on disk — true.
+//     We minted or accepted that token and recorded its expiry, so the
+//     preflight applies; claudeAuthPreflight branches into its setup-token
+//     form, which checks the token rather than .credentials.json.
+//   - Neither — true, the ordinary subscription OAuth session.
+//
+// The managed token is deliberately NOT tested here: it is a file, never an
+// environment variable in this process (buildCmdEnv overlays it onto the acpx
+// child only), so the override loop below cannot see it and both remaining
+// states correctly want the preflight to run.
 func claudeUsesSubscriptionOAuth(cfg *Config) bool {
 	if cfg != nil && (cfg.IsOpenRouter() || strings.EqualFold(cfg.Provider, "openrouter")) {
 		return false
@@ -1580,9 +1620,16 @@ func claudeUsesSubscriptionOAuth(cfg *Config) bool {
 // accessToken expiry — not the ~24d session — set the re-authentication cadence,
 // and an idle fleet could never recover without a human (issue #1415). Only a
 // credential the CLI cannot renew still fails fast.
+// In setup-token mode it fails fast on the managed long-lived token instead,
+// with remediation that names a ROTATION — telling the operator to run
+// `claude auth login` there would send them through a flow the fleet is not
+// using, which is the defect class issue #1424 fixed for the hold copy.
 func claudeAuthPreflight(home string, now time.Time) error {
 	if home == "" {
 		return errors.New("claude sign-in required: HOME is not set; cannot locate $HOME/.claude/.credentials.json for the subscription OAuth token")
+	}
+	if tok, ok := ReadClaudeSetupToken(home); ok {
+		return claudeSetupTokenPreflight(home, now, tok)
 	}
 	// One read feeds both the decision and the message, so the reason quoted to
 	// the operator cannot describe a different credential than the one the
@@ -1624,6 +1671,34 @@ func claudeAuthPreflight(home string, now time.Time) error {
 			"AgentLoop Web UI, or run `claude auth login --claudeai` in the worker's HOME=%s. "+
 			"Runs resume automatically once the credentials are valid again — no manual retry needed",
 		state, path, home)
+}
+
+// claudeSetupTokenPreflight is claudeAuthPreflight's setup-token form: it fails
+// fast when the agentloop-managed long-lived token has reached its recorded
+// expiry, naming the rotation the operator has to perform.
+//
+// It deliberately does NOT fail on an "estimated" expiry that is still in the
+// future. That date is a guess (see ClaudeSetupToken.ExpiresAtSource), so a
+// token that in fact lapsed earlier still reaches the API and surfaces the
+// normal way, as acpx's own authentication_failed — which arms the fleet auth
+// hold. Refusing to dispatch on a guess would park a working fleet; the hold is
+// the ground truth here, exactly as it is for a token revoked server-side.
+func claudeSetupTokenPreflight(home string, now time.Time, tok ClaudeSetupToken) error {
+	if tok.ExpiresAt.After(now) {
+		return nil
+	}
+	expiry := tok.ExpiresAt.UTC().Format(time.RFC3339)
+	provenance := "as recorded when it was stored"
+	if tok.ExpiresAtSource == ClaudeSetupTokenSourceEstimated {
+		provenance = "estimated from the one-year lifetime, as nobody recorded the real date"
+	}
+	return fmt.Errorf(
+		"claude sign-in required: the long-lived Claude setup-token expired at %s (%s ago, %s), "+
+			"stored at %s. Every run — and every retry — will keep failing without ever reaching the API. "+
+			"To fix it, rotate the token: run `claude setup-token` on a machine with a browser and a Claude "+
+			"subscription, then paste the new token into \"Reconnect Claude\" in the AgentLoop Web UI. "+
+			"Runs resume automatically once a live token is stored — no manual retry needed",
+		expiry, now.Sub(tok.ExpiresAt).Round(time.Second), provenance, claudeSetupTokenPath(home))
 }
 
 // writeClaudeAuthPreflightFailure stages the Claude-auth preflight cause into
