@@ -2,12 +2,17 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	forges "github.com/git-pkgs/forge"
 
+	"github.com/guettli/agentloop/internal/agent"
 	"github.com/guettli/agentloop/internal/config"
+	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/meta"
 )
 
@@ -756,6 +761,192 @@ func TestPublishPlanPRChoosesQuestionsLabel(t *testing.T) {
 		}
 		if got != p.OutputLabel {
 			t.Errorf("got %q, want %q (empty QuestionsLabel must not divert)", got, p.OutputLabel)
+		}
+	})
+}
+
+// --- issue #1413: a plan run must produce a plan ---
+
+// successOutputJSON is successOutput for a final message that needs real JSON
+// escaping. successOutput interpolates text verbatim, which a payload with
+// newlines or quotes — every leaked-tool-call sample — would break.
+func successOutputJSON(t *testing.T, text string) string {
+	t.Helper()
+	b, err := json.Marshal(text)
+	if err != nil {
+		t.Fatalf("marshal final message: %v", err)
+	}
+	return `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":` +
+		string(b) + `}}}}
+{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn"}}
+`
+}
+
+// stageFinishedRun writes a stale lock plus one finished run whose output.json
+// is out, so finishOne processes it as a just-completed agent run.
+func stageFinishedRun(t *testing.T, r *Runner, n int, out string) {
+	t.Helper()
+	if err := lock.Write(r.lockPath(n), lock.Info{PID: 4000000, Match: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	runDir, err := r.store(n).CreateRun(now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, agent.OutputFile), []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFinishRejectsLeakedToolMarkupPlan is the #1413 regression test: the model
+// emitted its tool-call framing as prose, so the run "succeeded" with that
+// framing as its final message. It must escalate — not publish the markup into
+// the issue body and advance to loop/plan-done.
+func TestFinishRejectsLeakedToolMarkupPlan(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.stats = newTickStats()
+	p := planPrompt()
+	p.UpdateIssueBody = true
+
+	stageFinishedRun(t, r, 1, successOutputJSON(t, leakSample))
+
+	if err := r.finishOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("a rejected plan must escalate, labels = %v", got)
+	}
+	if contains(got, "loop/plan-done") {
+		t.Fatalf("a rejected plan must not reach loop/plan-done, labels = %v", got)
+	}
+	if strings.Contains(f.issues[1].Body, "<!-- "+planSectionMarker(p.Name)+" -->") {
+		t.Fatalf("a rejected plan must publish no managed block, body = %q", f.issues[1].Body)
+	}
+	if len(f.comments[1]) == 0 {
+		t.Fatal("expected an escalation comment naming the defect")
+	}
+	note := f.comments[1][len(f.comments[1])-1]
+	for _, want := range []string{"leaked raw tool-call markup", "<parameter=", "was not advanced"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("escalation comment is missing %q:\n%s", want, note)
+		}
+	}
+	if r.stats.finishedFail != 1 {
+		t.Errorf("finishedFail = %d, want 1", r.stats.finishedFail)
+	}
+}
+
+// TestFinishRejectsEmptyPlan covers the second hole #1413 names: a run that
+// reported output tokens but no final message was "successful", finishOne's
+// `case res.Text != ""` skipped postResult entirely, and the issue reached
+// loop/plan-done with no plan block at all.
+func TestFinishRejectsEmptyPlan(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.stats = newTickStats()
+	p := planPrompt()
+	p.UpdateIssueBody = true
+
+	// A terminal result with output tokens but no assistant message: res.Success
+	// is true (see ParseResult), res.Text is "".
+	stageFinishedRun(t, r, 1,
+		`{"jsonrpc":"2.0","id":"1","result":{"stopReason":"end_turn","usage":{"outputTokens":5}}}`+"\n")
+
+	if err := r.finishOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, SupervisorLabel) {
+		t.Fatalf("an empty plan must escalate, labels = %v", got)
+	}
+	if contains(got, "loop/plan-done") {
+		t.Fatalf("an empty plan must not reach loop/plan-done, labels = %v", got)
+	}
+	if len(f.comments[1]) == 0 || !strings.Contains(f.comments[1][len(f.comments[1])-1], "was empty") {
+		t.Errorf("escalation comment should say the final message was empty, got %v", f.comments[1])
+	}
+}
+
+// TestFinishPublishesNormalPlan is the regression guard for the two tests above:
+// an ordinary plan still publishes and still reaches loop/plan-done.
+func TestFinishPublishesNormalPlan(t *testing.T) {
+	f := newFake()
+	f.add(1, "guettli", "open", "loop/plan-in-process")
+	r := newRunner(t, f, "")
+	r.stats = newTickStats()
+	p := planPrompt()
+	p.UpdateIssueBody = true
+
+	stageFinishedRun(t, r, 1, successOutputJSON(t,
+		"## Plan\n\n1. Add the guard.\n2. Test it.\n"))
+
+	if err := r.finishOne(context.Background(), p, *f.issues[1]); err != nil {
+		t.Fatalf("finishOne: %v", err)
+	}
+
+	got := labelsOf(f, 1)
+	if !contains(got, "loop/plan-done") {
+		t.Fatalf("a normal plan must reach loop/plan-done, labels = %v", got)
+	}
+	if contains(got, SupervisorLabel) {
+		t.Fatalf("a normal plan must not escalate, labels = %v", got)
+	}
+	if !strings.Contains(f.issues[1].Body, "1. Add the guard.") {
+		t.Errorf("plan was not published into the issue body: %q", f.issues[1].Body)
+	}
+}
+
+// TestFinishRejectsLeakedToolMarkupNonPlan covers the comment-style sink: a
+// review whose final message is leaked framing escalates instead of being
+// posted, while one that is legitimately just a code block is unaffected (rule 3
+// of planTextDefect is plan-only).
+func TestFinishRejectsLeakedToolMarkupNonPlan(t *testing.T) {
+	t.Run("leaked markup escalates", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/review-in-process")
+		r := newRunner(t, f, "")
+		r.stats = newTickStats()
+
+		stageFinishedRun(t, r, 1, successOutputJSON(t, leakSample))
+
+		if err := r.finishOne(context.Background(), reviewPrompt(), *f.issues[1]); err != nil {
+			t.Fatalf("finishOne: %v", err)
+		}
+		got := labelsOf(f, 1)
+		if !contains(got, SupervisorLabel) {
+			t.Fatalf("a rejected review must escalate, labels = %v", got)
+		}
+		if contains(got, "loop/review-done") {
+			t.Fatalf("a rejected review must not reach loop/review-done, labels = %v", got)
+		}
+		if len(f.comments[1]) == 0 || strings.Contains(f.comments[1][0], "</tool_call>\n\n<sub>") {
+			t.Errorf("the leaked markup must not be posted as the review result, got %v", f.comments[1])
+		}
+	})
+
+	t.Run("a code-block-only reply is unaffected", func(t *testing.T) {
+		f := newFake()
+		f.add(1, "guettli", "open", "loop/review-in-process")
+		r := newRunner(t, f, "")
+		r.stats = newTickStats()
+
+		stageFinishedRun(t, r, 1, successOutputJSON(t, "```go\nfunc main() {}\n```"))
+
+		if err := r.finishOne(context.Background(), reviewPrompt(), *f.issues[1]); err != nil {
+			t.Fatalf("finishOne: %v", err)
+		}
+		got := labelsOf(f, 1)
+		if !contains(got, "loop/review-done") {
+			t.Fatalf("a code-only review must still finish, labels = %v", got)
+		}
+		if contains(got, SupervisorLabel) {
+			t.Fatalf("a code-only review must not escalate, labels = %v", got)
 		}
 	})
 }

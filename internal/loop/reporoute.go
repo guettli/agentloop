@@ -366,7 +366,23 @@ func (r *Runner) finalizeRepoRoutingRun(ctx context.Context, n int) error {
 		return st.Set(repoRouteCheckedKey, "1")
 	}
 	target := pending.Candidates[idx-1]
-	return r.proposeRepoMove(ctx, n, target, strings.TrimSpace(res.Text))
+	reason := strings.TrimSpace(res.Text)
+	// The justification IS the deliverable the author is asked to confirm, so a
+	// proposal whose reason is leaked tool-call framing must not be posted
+	// (issue #1413). Mark the issue checked so detection does not loop on it,
+	// and say so on the issue — skipping the check silently is exactly the
+	// failure mode #1413 is about.
+	if leaked := leakedToolMarkup(reason); leaked != "" {
+		slog.ErrorContext(ctx, "repo-route proposal rejected", "component", "reporoute",
+			"issue", n, "reason", leakedMarkupReason(leaked))
+		if err := st.Set(repoRouteCheckedKey, "1"); err != nil {
+			return err
+		}
+		return r.Tracker.CreateComment(ctx, n, fmt.Sprintf(
+			"%s the repo-routing check produced malformed output — it leaked raw tool-call markup (`%s`) instead of a justification — so no move was proposed and this issue stays where it is.",
+			agentloopCommentPrefix, leaked))
+	}
+	return r.proposeRepoMove(ctx, n, target, reason)
 }
 
 // proposeRepoMove posts the confirmation comment and parks the issue: it stores

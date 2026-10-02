@@ -66,6 +66,33 @@ advance](#answer--advance) for the shortcut that lets you post your
 answers **and** add `loop/code` in one go without tripping the
 multi-label guard.
 
+### A plan run must produce a plan
+
+A plan run whose final message is empty, or which leaks raw tool-call
+markup (`</tool_call>`, `</function>`, `<parameter=` and similar control
+tokens the model was supposed to wrap a tool call in), does **not** reach
+`loop/plan-done`. Nothing is published, the previously stored plan block
+is left untouched, and the issue escalates to `NeedSupervisor` with a
+comment naming the defect and quoting the rejected text.
+
+Recovery is the normal escalation recovery: remove `NeedSupervisor` and
+agentloop re-runs the plan prompt against a fresh session. There is no
+automatic retry on purpose — the model just emitted something that was
+not a plan, and a human should see that it happened.
+
+Markup inside backticks or a fenced code block does not count, so a plan
+that *discusses* tool-call syntax publishes normally.
+
+The same leak check applies to every other stored agent artifact: a
+review verdict, a comment-style result, a `@`-mention reply, a repo-chat
+reply and a repo-move justification are all rejected rather than stored,
+each surfacing the rejection where the person waiting for it will look.
+
+Plan blocks stored broken *before* this check existed keep their labels —
+no retroactive escalation sweep runs over them. The AgentLoop Web UI
+shows a **Plan malformed** chip on such an issue instead, with the
+detector's reason in the tooltip.
+
 ### Answer & advance
 
 You often want to do two things at once on a `loop/plan-done` issue:

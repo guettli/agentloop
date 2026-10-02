@@ -111,9 +111,17 @@ func hasManagedSection(body, marker string) bool {
 // Returns the label the caller should transition the issue to on success:
 // QuestionsLabel when the just-published body still contains an open
 // "## Questions" numbered list (and the prompt declared one), OutputLabel
-// otherwise. Returns "" when the plan text was empty and no body update
-// happened — the caller then leaves the issue's label alone so a retry can
-// still produce a plan (issue #576).
+// otherwise. Returns "" when no body update happened — which means exactly
+// that, and NOT "do not advance the label": the caller treats "" as "no
+// override" and keeps the route target it already computed. This doc comment
+// used to promise the opposite ("the caller then leaves the issue's label
+// alone"), a guarantee finishOne never implemented, so an empty plan reached
+// loop/plan-done with no plan block at all (issue #1413).
+//
+// Unusable plan text no longer reaches here: finishOne rejects it (empty,
+// leaked tool-call markup, comments/code only) via storedOutputDefect BEFORE
+// postResult is called, escalating to NeedSupervisor without transitioning. The
+// empty-text early return below stays as a defensive non-overwrite guard.
 //
 // When the run was a feedback-resume (pollPRFeedbackOne wrote
 // pendingPlanFeedbackKey + pendingPlanPrevKey), the loop also posts a
@@ -123,10 +131,11 @@ func hasManagedSection(body, marker string) bool {
 // have arrived in the meantime) and can jump straight to the diff
 // (issue #516).
 func (r *Runner) publishPlanPR(ctx context.Context, p *config.Prompt, issue forges.Issue, text string) (string, error) {
-	// Empty text means the agent produced no usable plan (e.g. the parser
-	// dropped every chunk as tool-call narration). Never overwrite an
-	// existing plan block with an empty one — leave the previous plan in
-	// place so a retried run can revise it (issue #576).
+	// Defence in depth: finishOne already escalates an empty plan before calling
+	// postResult (issue #1413), so this should be unreachable from the label
+	// lane. Keep it anyway — never overwrite a good previous plan block with an
+	// empty one (issue #576). It does not, and never did, stop the label
+	// transition; that is finishOne's job.
 	if strings.TrimSpace(text) == "" {
 		slog.WarnContext(ctx, "plan text is empty, leaving issue body unchanged",
 			"component", "plan", "issue", issue.Number)
