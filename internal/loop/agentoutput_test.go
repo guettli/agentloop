@@ -150,6 +150,13 @@ func TestLeakedToolMarkup(t *testing.T) {
 		{"inside an indented fence", "Example:\n\n   ```text\n   </invoke>\n   ```\n\nDone.", ""},
 		{"inside an HTML comment", "<!-- </tool_call> -->\nAll good.", ""},
 		{"bare pseudo-tag is not matched", "I called <Read> on the file.", ""},
+		// The bare "<invoke"/"<parameter" openers are ordinary prose mid-line:
+		// Java generics and C#/TS type arguments both produce them. Matching
+		// them anywhere escalated a perfectly good final message, so they are
+		// anchored to the start of a line — where a leak writes them and a type
+		// argument never appears.
+		{"generics mid-line are not a leak", "Takes a List<Parameter> and a Map<string, Invoke>.", ""},
+		{"generics on their own line are not a leak", "Signature:\n  List<Parameter> xs\n", ""},
 		{"earliest token wins", "x </function> y </tool_call> z", "</function>"},
 		{"longest token at the same offset wins", "<parameter=file_path>x", "<parameter="},
 		{"bare parameter tag", "<parameter name=\"x\">y", "<parameter"},

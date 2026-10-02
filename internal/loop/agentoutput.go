@@ -27,9 +27,11 @@ import (
 // reply that merely *discusses* the syntax (as this very issue's body does)
 // still publishes normally.
 //
-// Bare pseudo-tags such as "<Read>" are deliberately absent: they are too close
-// to legitimate HTML and Go generics to be safe. A real leak trips one of the
-// tokens below anyway.
+// Every token here is unambiguous: a closing tag, or an opener up to the "="
+// that only tool-call framing writes. Bare pseudo-tags such as "<Read>" are
+// deliberately absent — they are too close to legitimate HTML and Go generics
+// to be safe — and the bare "<invoke"/"<parameter" openers are handled
+// separately (see leakedToolMarkupLineTokens).
 var leakedToolMarkupTokens = []string{
 	"</tool_call>",
 	"<tool_call>",
@@ -39,6 +41,19 @@ var leakedToolMarkupTokens = []string{
 	"</parameter>",
 	"<invoke name=",
 	"</invoke>",
+}
+
+// leakedToolMarkupLineTokens are openers that are real leaks when the model
+// emits them, but are also ordinary prose elsewhere: "List<Parameter>" in Java
+// generics and "Map<string, Invoke>" both contain "<parameter"/"<invoke". They
+// are therefore matched only at the start of a line (leading whitespace
+// allowed), which is where a leaked tool call writes them and where a generic
+// type argument mid-sentence never appears.
+//
+// Dropping them entirely would be safe too — a real leak trips an unambiguous
+// token above anyway — but a lone "<parameter name=...>" line is a clear leak
+// worth naming, and anchoring costs nothing.
+var leakedToolMarkupLineTokens = []string{
 	"<invoke",
 	"<parameter",
 }
@@ -51,16 +66,39 @@ var leakedToolMarkupTokens = []string{
 func leakedToolMarkup(text string) string {
 	hay := strings.ToLower(stripCodeSpans(stripHTMLComments(text)))
 	best, bestAt := "", -1
-	for _, tok := range leakedToolMarkupTokens {
-		at := strings.Index(hay, tok)
+	consider := func(tok string, at int) {
 		if at < 0 {
-			continue
+			return
 		}
 		if bestAt < 0 || at < bestAt || (at == bestAt && len(tok) > len(best)) {
 			best, bestAt = tok, at
 		}
 	}
+	for _, tok := range leakedToolMarkupTokens {
+		consider(tok, strings.Index(hay, tok))
+	}
+	for _, tok := range leakedToolMarkupLineTokens {
+		consider(tok, indexAtLineStart(hay, tok))
+	}
 	return best
+}
+
+// indexAtLineStart returns the offset of the first occurrence of tok that
+// begins a line in s (ignoring leading whitespace on that line), or -1. s is
+// expected to be lower-cased already, as tok is.
+func indexAtLineStart(s, tok string) int {
+	for off := 0; off <= len(s); {
+		line := s[off:]
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, tok) {
+			return off + len(line) - len(trimmed)
+		}
+		off += len(line) + 1
+	}
+	return -1
 }
 
 // leakedMarkupReason renders the human-facing reason for a tok returned by
