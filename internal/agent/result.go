@@ -976,8 +976,30 @@ func IsInsufficientCredits(res Result) bool {
 // acpx's cosmetic session banner (see authErrorRE). Server-side revocation is
 // still real and still possible, so the fingerprint rule below stays; only the
 // evidence that motivated it was wrong.
+// In setup-token mode (an agentloop-managed long-lived token is on disk,
+// issue #1352) the credential this describes is the token, not the session
+// file: valid means "present and not past its expiry".
 func AuthCredentialsValid(home string, now time.Time) bool {
+	if claudeSetupTokenMode(home) {
+		return claudeSetupTokenValid(home, now)
+	}
 	return readCredentials(home).valid(now)
+}
+
+// claudeSetupTokenMode reports whether an agentloop-managed setup-token is the
+// credential the predicates in this file describe.
+//
+// It keys on the FILE, not on claudeCredentialMode's environment check, for two
+// reasons. These predicates answer "what is the state of the credential
+// agentloop manages", and an operator-supplied environment credential is not
+// one — agentloop knows neither its expiry nor its fingerprint, which is
+// exactly why claudeUsesSubscriptionOAuth skips the preflight for it. And a
+// file-only rule keeps them deterministic: an ANTHROPIC_* variable that happens
+// to be set in a developer's or CI's shell cannot change what they report.
+// ClaudeCredentialState.Mode carries the three-way distinction instead.
+func claudeSetupTokenMode(home string) bool {
+	_, ok := ReadClaudeSetupToken(home)
+	return ok
 }
 
 // AuthCredentialsRefreshable reports whether Claude Code can still renew the
@@ -1013,7 +1035,14 @@ func AuthCredentialsValid(home string, now time.Time) bool {
 // server-side. The preflight exists to catch the state that HANGS (issue #746),
 // and a refresh attempt fails fast rather than hanging, so absent metadata does
 // not belong in it.
+// In setup-token mode this is always false, and that is not a degradation:
+// a setup-token carries no refreshToken and nothing renews it. Rotation is a
+// deliberate human act (mint a new one, paste it in), so there is never a
+// "the CLI can heal this itself" state to let through.
 func AuthCredentialsRefreshable(home string, now time.Time) bool {
+	if claudeSetupTokenMode(home) {
+		return false
+	}
 	return readCredentials(home).refreshable(now)
 }
 
@@ -1080,6 +1109,23 @@ type ClaudeCredentialState struct {
 	// Code can still renew this credential itself, so an expired accessToken is
 	// not an outage. It is exactly AuthCredentialsRefreshable's rule.
 	Refreshable bool
+	// Mode names which credential a run in this process environment actually
+	// authenticates with: ClaudeCredentialModeOAuth, …SetupToken or
+	// …OperatorEnv. It is the single place every consumer — the run-outcome
+	// log, the auth-hold remediation copy, the Web UI status — reads the mode
+	// from, so none of them has to re-derive it and arrive at a different
+	// answer (issue #1352).
+	//
+	// The remaining fields describe the credential agentloop MANAGES, which in
+	// operator-env mode is not the one in use: agentloop knows neither that
+	// credential's expiry nor its fingerprint. Mode is what makes that
+	// readable rather than misleading.
+	Mode string
+	// SetupTokenExpiresAtSource is ClaudeSetupToken.ExpiresAtSource in
+	// setup-token mode, and empty otherwise. "estimated" means nobody
+	// confirmed the date — the one state in which a dead fleet gets no
+	// advance warning at all, so it has to be visible in telemetry too.
+	SetupTokenExpiresAtSource string
 }
 
 // ClaudeCredentialHealth reports the Claude subscription OAuth token's state at
@@ -1090,9 +1136,24 @@ type ClaudeCredentialState struct {
 // One read feeds every field, so the accessToken and refreshToken halves can
 // never describe different versions of a file that concurrent runs rewrite.
 func ClaudeCredentialHealth(home string, now time.Time) ClaudeCredentialState {
+	mode := claudeCredentialMode(home)
+	if tok, ok := ReadClaudeSetupToken(home); ok {
+		// A setup-token has no refreshToken half to report: nothing renews it,
+		// so RefreshTokenPresent / Refreshable are honestly false and the
+		// operator's only remedy is a rotation. ExpiresAtRaw carries the
+		// token's expiry in the same ms-epoch unit as the OAuth session's, so a
+		// single trace query reads both modes.
+		return ClaudeCredentialState{
+			Connected:                 true,
+			Expired:                   !tok.ExpiresAt.After(now),
+			ExpiresAtRaw:              tok.ExpiresAt.UnixMilli(),
+			Mode:                      mode,
+			SetupTokenExpiresAtSource: tok.ExpiresAtSource,
+		}
+	}
 	creds := readCredentials(home)
 	if creds == nil {
-		return ClaudeCredentialState{Expired: true}
+		return ClaudeCredentialState{Expired: true, Mode: mode}
 	}
 	return ClaudeCredentialState{
 		Connected:                true,
@@ -1101,6 +1162,7 @@ func ClaudeCredentialHealth(home string, now time.Time) ClaudeCredentialState {
 		RefreshTokenPresent:      creds.RefreshToken != "",
 		RefreshTokenExpiresAtRaw: creds.RefreshTokenExpiresAt,
 		Refreshable:              creds.refreshable(now),
+		Mode:                     mode,
 	}
 }
 
@@ -1112,7 +1174,13 @@ func ClaudeCredentialHealth(home string, now time.Time) ClaudeCredentialState {
 // text itself is never stored — only this digest — so an auth hold recorded
 // against a bad token can be compared with what is on disk later without
 // keeping a secret in the state file.
+// In setup-token mode it digests the setup-token instead, so a RE-MINTED token
+// releases an auth hold on the next tick rather than making the fleet wait out
+// the 30-minute authHoldBackstop (issue #1352).
 func CredentialsFingerprint(home string) string {
+	if claudeSetupTokenMode(home) {
+		return claudeSetupTokenFingerprint(home)
+	}
 	creds := readCredentials(home)
 	if creds == nil || creds.AccessToken == "" {
 		return ""
@@ -1123,7 +1191,14 @@ func CredentialsFingerprint(home string) string {
 
 // CredentialsModTime returns the modification time of $HOME/.claude/.credentials.json
 // and true if the file exists and can be stat'd, or zero time and false otherwise.
+//
+// In setup-token mode it reports the token file's mtime, so the loop's
+// "credentials replaced mid-flight" skip (internal/loop) recognises a rotation
+// that happened after a run was dispatched.
 func CredentialsModTime(home string) (time.Time, bool) {
+	if claudeSetupTokenMode(home) {
+		return claudeSetupTokenModTime(home)
+	}
 	if home == "" {
 		return time.Time{}, false
 	}

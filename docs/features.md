@@ -60,6 +60,14 @@ form and the underlying DB rows use:
   levels (instance / repo / issue) via optional, convention-named
   Kubernetes Secrets; no value is stored in the config DB. See
   [Injecting secrets into workers](../KUBERNETES.md#injecting-secrets-into-workers).
+- **Long-lived Claude setup-token** (experimental, off by default) — run
+  the fleet on a ~1-year `claude setup-token` credential instead of the
+  subscription OAuth session, trading a reconnect whenever the session
+  lapses for one rotation a year. Still billed to the subscription. Needs
+  `AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental` on the daemon; the session
+  login remains the recommended path. See
+  [KUBERNETES.md §Long-lived setup-token mode](../KUBERNETES.md#long-lived-setup-token-mode-experimental-not-the-recommended-path)
+  and [Web UI §Long-lived token](web-ui.md#long-lived-token-experimental).
 
 ## AI tools
 

@@ -1,9 +1,16 @@
 // Shared reactive state for the Claude subscription auth health. The global
 // banner in App.svelte renders off `claudeAuthState` and the Reconnect page
-// reads/refreshes it. Sourced from GET /api/v1/claude-auth, which reads the
-// daemon's $HOME/.claude/.credentials.json — the same token Claude Code uses
-// for every agent run. When it expires, every run fails with
+// reads/refreshes it. Sourced from GET /api/v1/claude-auth, which reports the
+// credential the fleet actually authenticates with — the same one Claude Code
+// uses for every agent run. When it expires, every run fails with
 // authentication_failed, so surfacing it here is what makes reconnect easy.
+//
+// That credential is no longer always $HOME/.claude/.credentials.json: in
+// setup-token mode it is an agentloop-managed long-lived token, which the
+// daemon reports in `status.mode` (issue #1352). Everything here keys on the
+// mode rather than assuming the session file, because the action that fixes a
+// broken credential differs between them — and copy that names the wrong flow
+// leaves the operator following steps that cannot help.
 
 import { api, type ClaudeAuthStatus } from "./api/client";
 
@@ -43,4 +50,31 @@ export async function refreshClaudeAuth(): Promise<void> {
 export function needsReconnect(s: ClaudeAuthStatus | null): boolean {
   if (!s) return false;
   return !s.connected || s.expired || s.authHold;
+}
+
+// isSetupTokenMode reports whether the fleet is running on the long-lived
+// agentloop-managed token rather than the subscription session. The banner and
+// the Reconnect page branch their copy on it: in this mode `claude auth login`
+// rewrites a file the live token outranks, so an operator who followed the
+// reconnect instructions would complete the whole flow and still be parked.
+export function isSetupTokenMode(s: ClaudeAuthStatus | null): boolean {
+  return s?.mode === "setup-token";
+}
+
+// fixActionLabel is the action that repairs the credential currently in use.
+// Operator-env mode gets neither: the daemon did not supply that credential and
+// cannot replace it, so claiming an action here would be a lie — the worker
+// Secret is the only place it can be changed.
+export function fixActionLabel(s: ClaudeAuthStatus | null): string {
+  if (isSetupTokenMode(s)) return "Rotate token →";
+  if (s?.mode === "operator-env") return "Auth details →";
+  return "Reconnect Claude →";
+}
+
+// expiryIsEstimated is true when the reported expiry is a guess from the
+// one-year lifetime rather than a date anyone confirmed. Surfaced wherever the
+// date is shown: it is the state in which a fleet can stop dead with no advance
+// warning, so the uncertainty has to be visible rather than implied.
+export function expiryIsEstimated(s: ClaudeAuthStatus | null): boolean {
+  return s?.expiresAtSource === "estimated";
 }

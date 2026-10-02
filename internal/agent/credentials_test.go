@@ -8,6 +8,18 @@ import (
 	"time"
 )
 
+// clearClaudeEnvOverrides empties every variable claudeCredentialMode reads, so
+// a test's reported credential mode depends only on the files it wrote. Without
+// it an ANTHROPIC_API_KEY (or any sibling) that happens to be set in a
+// developer's shell or a CI image would flip every mode assertion to
+// "operator-env" and the failure would look like a code bug.
+func clearClaudeEnvOverrides(t *testing.T) {
+	t.Helper()
+	for _, k := range claudeSubscriptionOAuthOverrideEnv {
+		t.Setenv(k, "")
+	}
+}
+
 func writeCredentials(t *testing.T, home string, body []byte) {
 	t.Helper()
 	dir := filepath.Join(home, ".claude")
@@ -204,6 +216,7 @@ func TestClaudeCredentialHealth(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			clearClaudeEnvOverrides(t)
 			var home string
 			if !tc.emptyHome {
 				home = t.TempDir()
@@ -211,8 +224,14 @@ func TestClaudeCredentialHealth(t *testing.T) {
 			if tc.body != nil {
 				writeCredentials(t, home, tc.body)
 			}
-			if got := ClaudeCredentialHealth(home, now); got != tc.want {
-				t.Errorf("ClaudeCredentialHealth = %+v, want %+v", got, tc.want)
+			// Every case here is a .credentials.json one, so they all report
+			// OAuth mode. Set it on the expectation rather than in each table
+			// row: the rows describe the credential, not the mode, and spelling
+			// it out eight times would bury the one thing that varies.
+			want := tc.want
+			want.Mode = ClaudeCredentialModeOAuth
+			if got := ClaudeCredentialHealth(home, now); got != want {
+				t.Errorf("ClaudeCredentialHealth = %+v, want %+v", got, want)
 			}
 		})
 	}

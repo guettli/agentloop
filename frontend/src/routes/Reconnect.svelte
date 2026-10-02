@@ -10,8 +10,11 @@
     claudeAuthState,
     refreshClaudeAuth,
     needsReconnect,
+    isSetupTokenMode,
+    expiryIsEstimated,
   } from "../lib/claudeAuth.svelte";
   import { links, navigate } from "../lib/router";
+  import ClaudeSetupToken from "../lib/ClaudeSetupToken.svelte";
   import GeminiReconnect from "../lib/GeminiReconnect.svelte";
 
   type Phase = "idle" | "starting" | "code" | "submitting" | "done";
@@ -30,6 +33,12 @@
   let redirectTimer: ReturnType<typeof setTimeout> | undefined;
 
   const status = $derived(claudeAuthState.status);
+  // In setup-token mode the credential in use is the long-lived token, not the
+  // session this flow writes — and the token outranks it. Saying so is the
+  // point: without it an operator would complete the reconnect, see the fleet
+  // stay parked, and have nothing explaining why (issue #1352).
+  const setupToken = $derived(isSetupTokenMode(status));
+  const estimated = $derived(expiryIsEstimated(status));
 
   // `?return=/loops/foo` sends the user back to the page they clicked the
   // banner from (issue #891) instead of dumping them on the dashboard. Only
@@ -132,6 +141,21 @@
   <section class="statuscard" class:bad={needsReconnect(status)}>
     {#if !claudeAuthState.loaded}
       <span class="muted">Checking current status…</span>
+    {:else if setupToken}
+      {#if status?.expired}
+        <strong>Long-lived token expired.</strong> Expired {fmtExpiry(status)}.
+      {:else}
+        <strong class="ok">Connected via the long-lived token.</strong>
+        {#if status?.account}{status.account}{/if}
+        <span class="muted">valid until {fmtExpiry(status)}</span>
+        {#if estimated}<span class="badge">estimated</span>{/if}
+      {/if}
+      <p class="modenote">
+        This page's flow writes the subscription session, which the long-lived
+        token takes precedence over — so completing it will not change how runs
+        authenticate while the token is in use. Manage the token in the
+        <strong>Long-lived token</strong> card below.
+      </p>
     {:else if !status?.connected}
       <strong>Not connected.</strong> No Claude credentials on the daemon.
     {:else if status.expired}
@@ -195,6 +219,7 @@
     </button>
   {/if}
 
+  <ClaudeSetupToken />
   <GeminiReconnect />
 </div>
 
@@ -229,6 +254,12 @@
   .statuscard.bad {
     border-color: var(--red);
     background: rgba(248, 81, 73, 0.12);
+  }
+  .modenote {
+    color: var(--muted);
+    font-size: 0.85rem;
+    line-height: 1.5;
+    margin: 0.5rem 0 0;
   }
   .ok {
     color: var(--green);

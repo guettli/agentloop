@@ -101,9 +101,34 @@ export type ClaudeAuthStatus = {
   authHoldError?: string;
   // expiringSoon is true when the token is still valid but within a few days
   // of its stored expiry. It drives a low-severity heads-up banner so the
-  // operator can reconnect at a convenient time (issue #966).
+  // operator can reconnect at a convenient time (issue #966). In setup-token
+  // mode the window is 30 days, not 7: rotating a year-long credential is a
+  // scheduled chore, not a reaction.
   expiringSoon: boolean;
   daysUntilExpiry?: number;
+  // mode names the credential the fleet authenticates with (issue #1352):
+  //
+  //   "oauth"        the subscription session this page's reconnect flow
+  //                  manages — the default, documented path.
+  //   "setup-token"  an agentloop-managed long-lived (~1 year) token.
+  //   "operator-env" a credential supplied through the worker environment,
+  //                  whose expiry the daemon does not know. Every expiry
+  //                  field above is silent in this mode, which is why the
+  //                  mode has to be rendered rather than inferred.
+  mode: "oauth" | "setup-token" | "operator-env";
+  // mintedAt is when a setup-token was stored, in setup-token mode.
+  mintedAt?: string;
+  // expiresAtSource says where `expiresAt` came from in setup-token mode:
+  // "cli" (printed by the CLI), "operator" (typed in by a human who read it
+  // from Anthropic) or "estimated" (a guess from the one-year lifetime). The
+  // UI must mark "estimated" as such — a token that in fact lapses earlier
+  // gives no advance warning at all, so presenting a guess as a confirmed
+  // date is the one way this mode can silently stop a fleet.
+  expiresAtSource?: "cli" | "operator" | "estimated";
+  // setupTokenEnabled reports whether the experimental setup-token entry
+  // points are open on this daemon. The card that manages the token renders
+  // only when they are; the endpoints 404 otherwise.
+  setupTokenEnabled: boolean;
 };
 
 // GeminiAuthStatus mirrors the hand-written /api/v1/gemini-auth response (not
@@ -477,12 +502,29 @@ export const api = {
     ),
 
   // Claude subscription reconnect (internal/webui/claudeauth.go). getClaudeAuth
-  // powers the banner/page; startClaudeAuth drives `claude setup-token` and
-  // returns the authorize URL; submitClaudeAuthCode completes the flow.
+  // powers the banner/page; startClaudeAuth drives `claude auth login
+  // --claudeai` and returns the authorize URL; submitClaudeAuthCode completes
+  // the flow by writing a fresh .credentials.json.
   getClaudeAuth: () => request<ClaudeAuthStatus>("GET", "/api/v1/claude-auth"),
   startClaudeAuth: () => request<{ url: string }>("POST", "/api/v1/claude-auth/start"),
   submitClaudeAuthCode: (code: string) =>
     request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/code", { code }),
+
+  // Long-lived setup-token auth (internal/webui/claudesetuptoken.go), the
+  // EXPERIMENTAL alternative to the flow above: the operator runs
+  // `claude setup-token` wherever they have a browser and pastes the result
+  // here, which switches the fleet onto a ~1-year credential. expiresAt is
+  // optional (YYYY-MM-DD or RFC3339); blank records the labelled one-year
+  // estimate. Both calls 404 unless the daemon opted in, so gate the UI on
+  // ClaudeAuthStatus.setupTokenEnabled rather than discovering it from a
+  // failed request.
+  setClaudeSetupToken: (token: string, expiresAt: string) =>
+    request<ClaudeAuthStatus>("POST", "/api/v1/claude-auth/setup-token", {
+      token,
+      expiresAt,
+    }),
+  removeClaudeSetupToken: () =>
+    request<ClaudeAuthStatus>("DELETE", "/api/v1/claude-auth/setup-token"),
 
   // Gemini reconnect (internal/webui/geminiauth.go). getGeminiAuth powers the
   // page; setGeminiAuthKey stores + validates a pasted AI Studio API key;

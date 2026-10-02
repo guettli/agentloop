@@ -904,7 +904,7 @@ func TestAuthHoldSurvivesUnexpiredButRejectedToken(t *testing.T) {
 	// rejected by the API.
 	writeCreds(t, home, "revoked-token", now().Add(4*time.Hour))
 
-	if err := r.setAuthCooldown(now().Add(30*time.Minute), ""); err != nil {
+	if err := r.setAuthCooldown(now().Add(30*time.Minute), "", agent.ClaudeCredentialModeOAuth); err != nil {
 		t.Fatal(err)
 	}
 	until, err := r.getCooldown()
@@ -1063,7 +1063,7 @@ func TestAuthCooldownReleasedOnValidCredentials(t *testing.T) {
 	f := newFake()
 	r := newRunner(t, f, "")
 
-	if err := r.setAuthCooldown(now().Add(30*time.Minute), ""); err != nil {
+	if err := r.setAuthCooldown(now().Add(30*time.Minute), "", agent.ClaudeCredentialModeOAuth); err != nil {
 		t.Fatal(err)
 	}
 	// With no credentials file yet, the cooldown is in effect.
