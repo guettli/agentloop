@@ -218,9 +218,10 @@
       <h3>Mint one on the daemon</h3>
       <p class="intro small">
         The daemon runs <code>claude setup-token</code> for you and hands you the
-        Anthropic sign-in link. Preferred when it works: the CLI reports the
-        token's real validity, so the expiry recorded here is sourced rather than
-        estimated.
+        Anthropic sign-in link. Preferred when it works: the token is never
+        displayed, so it does not pass through a clipboard, and where the CLI
+        reports the token's validity the expiry recorded here is sourced rather
+        than estimated.
       </p>
       <button
         class="primary"

@@ -1124,7 +1124,9 @@ How it works, once enabled:
     itself under a pty, hands you the Anthropic sign-in link, and takes the
     authorization code back. The token goes from the terminal straight into the
     `0600` store — it is never shown to you, never in a clipboard, never in a
-    scrollback. This is also the only way to get a *sourced* expiry (below).
+    scrollback. It is also the only way to get a *sourced* expiry (below), when
+    the CLI prints its validity line — if it does not, you get the same
+    labelled estimate a blank paste would give you, and nothing breaks.
   - **Paste one you minted elsewhere.** Run the command wherever you have a
     browser and paste the `sk-ant-oat01…` token it prints. Slightly worse on
     both counts above, but it cannot fail for environmental reasons, so it is
@@ -1156,7 +1158,10 @@ How it works, once enabled:
   `estimated`:
   - `cli` — the mint flow read it off the CLI's own "valid for …" line, which
     the CLI computes from the credential it just minted. Rounded to whole days,
-    so within ~12h of the truth. This is what minting on the daemon buys you.
+    so within ~12h of the truth. This is what minting on the daemon buys you
+    when that line is present; the parse is written from the shipped
+    renderer's source, and a wording it does not recognise falls through to
+    `estimated` rather than guessing.
   - `operator` — you typed in the date Anthropic showed you.
   - `estimated` — nobody knows: mint-time plus a year, and labelled as a guess
     everywhere it is shown. A token that in fact lapses earlier gives **no**

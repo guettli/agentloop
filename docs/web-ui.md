@@ -119,9 +119,10 @@ be automated — but the card offers two ways to get through it:
   `claude setup-token` under a pty, the same way the reconnect flow drives
   `claude auth login`: it hands you the Anthropic sign-in link and takes
   the authorization code back. The minted token is never displayed, so it
-  does not pass through a clipboard or a terminal scrollback — and the
-  CLI's own "valid for …" line gives the stored expiry a real source
-  instead of an estimate.
+  does not pass through a clipboard or a terminal scrollback — and where
+  the CLI prints a "valid for …" line, that gives the stored expiry a real
+  source instead of an estimate (if it does not, the expiry falls back to
+  the labelled estimate and nothing else changes).
 - **Paste one you minted elsewhere.** Run the command wherever you have a
   browser and paste the token. Slightly worse on both counts, but it
   cannot fail for environmental reasons, so it is the path that always

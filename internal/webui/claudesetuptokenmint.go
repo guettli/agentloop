@@ -39,9 +39,11 @@ import (
 
 // claudeSetupTokenArgs is the subcommand that mints a long-lived token.
 //
-// Verified against the real binary (claude-code 2.1.287): the subcommand takes
-// no arguments at all — `-h` is its only option — and under a pty it prints the
-// same oauth/authorize URL the login flow does, then prompts
+// Verified against the real binary in the worker image (claude-code 2.1.281, the
+// version #1441's Step 0 pinned — an earlier draft of this comment said 2.1.287,
+// which was never the version anyone ran): the subcommand takes no arguments at
+// all — `-h` is its only option — and under a pty it prints the same
+// oauth/authorize URL the login flow does, then prompts
 // "Paste code here if prompted > ".
 var claudeSetupTokenArgs = []string{"setup-token"}
 
@@ -66,7 +68,8 @@ var mintedSetupTokenRE = regexp.MustCompile(`(sk-ant-oat01[A-Za-z0-9_-]*)[^A-Za-
 // NORMALIZED copy of the output — see normalizePtyText for why the pattern has no
 // spaces in it.
 //
-// The shape is pinned to the shipped renderer, which formats the token screen as
+// The shape is pinned to the SHIPPED RENDERER, read out of the bundled cli.js,
+// which formats the token screen as
 //
 //	Your OAuth token (valid for <duration>):
 //	<token>
@@ -85,6 +88,21 @@ var mintedSetupTokenRE = regexp.MustCompile(`(sk-ant-oat01[A-Za-z0-9_-]*)[^A-Za-
 // lifetime. It is rounded to whole days, so a parsed date is within ~12h of the
 // truth, which is immaterial against the 30-day heads-up window and is why the
 // record is still labelled "cli" rather than being downgraded.
+//
+// HOW FAR THAT IS VERIFIED, because it is less far than the rest of this file.
+// #1441's Step 0 answered "does it print an expiry?" with NO, from the CLI's
+// --help output and the public docs. This supersedes that on the strength of the
+// renderer source — but the success screen itself has never been OBSERVED,
+// because reaching it requires a real browser consent against a real
+// subscription, which no test and no CI run can do. So the fixtures below are
+// transcriptions of that source, not captures, and AGENTS.md is explicit that a
+// hand-written fixture only proves the code agrees with its author.
+//
+// That is survivable precisely because of mintedSetupTokenExpiry's fall-through:
+// if the real screen words this differently, the parse misses, the record is
+// stored as "estimated", and the UI says so. The cost of being wrong here is the
+// sourced date, never the token. Capture a real screen on the next rotation and
+// this comment can become a claim instead of an inference.
 var claudeMintedExpiryRE = regexp.MustCompile(`YourOAuthtoken\(validfor(lessthanaday|1year|(\d{1,5})days?)\):`)
 
 // claudeMintedExpiryUnknownWindow is the expiry recorded when the CLI says the
