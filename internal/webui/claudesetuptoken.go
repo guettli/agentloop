@@ -1,0 +1,214 @@
+package webui
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/guettli/agentloop/internal/agent"
+)
+
+// The long-lived `claude setup-token` credential: a second way to authenticate
+// the fleet, alongside the subscription OAuth session the reconnect flow in
+// claudeauth.go manages (issue #1352).
+//
+// `claude setup-token` mints an `sk-ant-oat01…` token that is valid for a year
+// and that Claude Code reads from CLAUDE_CODE_OAUTH_TOKEN. Minting it needs a
+// browser and a one-time consent, so it cannot be automated — but it turns
+// "reconnect whenever the ~24d session lapses" into "rotate one credential once
+// a year". The store, the delivery to workers and the expiry accounting live in
+// internal/agent (setuptoken.go); this file is just the operator's way in.
+//
+// EXPERIMENTAL, and off by default. The entry points below 404 unless the
+// daemon sets AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental, and nothing here
+// changes the default auth mode: `claude auth login` / .credentials.json
+// remains the documented, recommended path. The gate exists because whether
+// driving Claude Code under agentloop with a setup-token stays inside the
+// subscription's intended use is an open question for the operator to settle,
+// and shipping the feature complete-but-dormant keeps that decision theirs. The
+// consumption path in internal/agent is deliberately NOT gated: it is driven by
+// the token file's presence, and that file can only exist if someone turned this
+// gate on and used it.
+//
+// This flow is paste-only. `claude setup-token` prints the token to the
+// terminal and saves it nowhere, so the operator runs it wherever they have a
+// browser and pastes the result here. Driving the binary under a pty from the
+// daemon (as the reconnect flow does for `auth login`) is a separate, droppable
+// follow-up: paste cannot fail for environmental reasons, so it is the path
+// that guarantees a token can always be supplied.
+
+// claudeSetupTokenGateEnvVar opts the daemon into the experimental setup-token
+// entry points. It must equal claudeSetupTokenGateValue exactly — a bare
+// non-empty check would let AGENTLOOP_CLAUDE_SETUP_TOKEN=0 enable it, which is
+// the opposite of what an operator writing that would mean.
+const claudeSetupTokenGateEnvVar = "AGENTLOOP_CLAUDE_SETUP_TOKEN"
+
+// claudeSetupTokenGateValue is the one value that enables the feature. Spelling
+// out "experimental" rather than "1" or "on" makes the daemon manifest state
+// what the operator is accepting.
+const claudeSetupTokenGateValue = "experimental"
+
+// setupTokenRE matches the shape `claude setup-token` emits. Checked before the
+// token is stored so an operator who pastes the authorize URL, a shell prompt
+// or a truncated copy is told so immediately, rather than discovering it when
+// the whole fleet starts failing auth.
+var setupTokenRE = regexp.MustCompile(`^sk-ant-oat01[A-Za-z0-9_-]{20,500}$`)
+
+// claudeSetupTokenEnabled reports whether the experimental entry points are
+// open on this daemon.
+func claudeSetupTokenEnabled() bool {
+	return os.Getenv(claudeSetupTokenGateEnvVar) == claudeSetupTokenGateValue
+}
+
+// validateSetupTokenShape rejects input that cannot be a `claude setup-token`
+// output.
+//
+// No message echoes the input. A rejected paste is still a secret — the
+// operator may have pasted the right token with a stray character, and these
+// messages reach the response body, the SPA and any proxy log in front of it.
+func validateSetupTokenShape(token string) error {
+	if token == "" {
+		return errors.New("token is required")
+	}
+	if strings.ContainsAny(token, " \t\r\n") {
+		return errors.New("token must not contain whitespace — paste only the token itself")
+	}
+	if !strings.HasPrefix(token, "sk-ant-oat01") {
+		return errors.New(`token does not look like a setup-token: expected it to start with "sk-ant-oat01". ` +
+			"Run `claude setup-token` and paste the token it prints, not the sign-in URL or the authorization code")
+	}
+	if !setupTokenRE.MatchString(token) {
+		return errors.New("token does not look like a setup-token: unexpected length or characters after the prefix. " +
+			"Copy the whole line `claude setup-token` printed, with nothing around it")
+	}
+	return nil
+}
+
+// parseSetupTokenExpiry parses the optional expiry an operator typed in, as
+// either an RFC3339 timestamp or a plain YYYY-MM-DD date (what Anthropic shows
+// them). An empty string yields the zero time, which the store turns into the
+// labelled "estimated" one-year expiry.
+//
+// Strict: an unparseable or already-past date is an error, not a silent
+// downgrade to the estimate. The whole value of an operator-supplied date is
+// that someone vouched for it, and quietly replacing it with a guess while
+// still labelling the record "operator" would make the UI claim a provenance
+// the date does not have.
+func parseSetupTokenExpiry(raw string, now time.Time) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			if !t.After(now) {
+				return time.Time{}, errors.New("the expiry date is in the past; leave it blank to record the estimated one-year expiry instead")
+			}
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, errors.New("could not parse the expiry date; use YYYY-MM-DD (e.g. 2027-01-31) or an RFC3339 timestamp, or leave it blank")
+}
+
+// SetSetupToken validates a pasted setup-token and stores it, switching the
+// fleet to setup-token mode. expiresAt is the operator-supplied expiry (may be
+// empty). The previous token, if any, is replaced atomically by the store's
+// temp-file+rename, so an in-flight run either reads the old token or the new
+// one and never a truncated file.
+func (c *claudeAuth) SetSetupToken(token, expiresAt string) (claudeAuthStatus, error) {
+	if c.home == "" {
+		return claudeAuthStatus{}, errors.New("HOME is not set; cannot locate the Claude credentials directory")
+	}
+	token = strings.TrimSpace(token)
+	if err := validateSetupTokenShape(token); err != nil {
+		return claudeAuthStatus{}, err
+	}
+	now := c.now()
+	exp, err := parseSetupTokenExpiry(expiresAt, now)
+	if err != nil {
+		return claudeAuthStatus{}, err
+	}
+	rec, err := agent.NewClaudeSetupToken(token, now, exp, agent.ClaudeSetupTokenSourceOperator)
+	if err != nil {
+		return claudeAuthStatus{}, err
+	}
+	rec.Account = readClaudeAccount(c.home)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := agent.WriteClaudeSetupToken(c.home, rec); err != nil {
+		return claudeAuthStatus{}, fmt.Errorf("store the setup-token: %w", err)
+	}
+	// Logged without the token, obviously — but also without any derived value
+	// an attacker could confirm a guess against. The expiry and its provenance
+	// are what an operator needs in the log.
+	slog.Info("stored a long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth",
+		"expires_at", rec.ExpiresAt.UTC().Format(time.RFC3339), "expires_at_source", rec.ExpiresAtSource)
+	return c.statusLocked(), nil
+}
+
+// RemoveSetupToken deletes the stored setup-token, reverting the fleet to the
+// subscription OAuth session in .credentials.json.
+func (c *claudeAuth) RemoveSetupToken() (claudeAuthStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := agent.RemoveClaudeSetupToken(c.home); err != nil {
+		return claudeAuthStatus{}, fmt.Errorf("remove the setup-token: %w", err)
+	}
+	slog.Info("removed the long-lived claude setup-token", "component", "webui", "subsystem", "claude-auth")
+	return c.statusLocked(), nil
+}
+
+// --- HTTP handlers -----------------------------------------------------------
+
+// handleClaudeSetupToken routes the experimental setup-token entry points:
+// POST stores a pasted token, DELETE removes it. Both are operator-only and
+// both 404 while the experimental gate is closed — a 404 rather than a 403
+// because with the gate closed the feature genuinely is not part of this
+// daemon's surface.
+func (s *Server) handleClaudeSetupToken(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticatedPrincipal(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !claudeSetupTokenEnabled() {
+		writeJSONError(w, http.StatusNotFound, "the long-lived setup-token auth mode is experimental and not enabled on this daemon "+
+			"(set "+claudeSetupTokenGateEnvVar+"="+claudeSetupTokenGateValue+" to enable it)")
+		return
+	}
+	switch r.Method {
+	case http.MethodDelete:
+		st, err := s.claudeAuth.RemoveSetupToken()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case http.MethodPost:
+		var req struct {
+			Token     string `json:"token"`
+			ExpiresAt string `json:"expiresAt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			// The decoder's message can quote the offending input, which for
+			// this body is the token itself. Report only that the body was not
+			// usable JSON.
+			writeJSONError(w, http.StatusBadRequest, "request body is not valid JSON")
+			return
+		}
+		st, err := s.claudeAuth.SetSetupToken(req.Token, req.ExpiresAt)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}

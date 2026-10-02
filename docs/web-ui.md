@@ -99,6 +99,44 @@ Two banner states surface at the top of the SPA:
   its stored expiry. Reconnect at a convenient time to avoid a stalled
   queue (issue #966). No runs are failing yet.
 
+### Long-lived token (experimental)
+
+The session above is one of two credentials the fleet can run on. The
+other is a long-lived (~1 year) token from `claude setup-token`, managed
+by the **Long-lived token** card on the same Reconnect page. It still
+bills against the Claude subscription; it just replaces "reconnect when
+the session lapses" with one rotation a year.
+
+It is **experimental and not the recommended path**. The card renders —
+and its endpoints answer — only when the daemon sets
+`AGENTLOOP_CLAUDE_SETUP_TOKEN=experimental`; otherwise it is absent
+entirely. Minting needs a browser and a one-time consent, so the operator
+runs `claude setup-token` themselves and pastes the result; the daemon
+cannot do it for them.
+
+What changes in the UI while a token is active:
+
+- The status card and banners describe the **token**, not the session
+  file sitting unused behind it, and name a *rotation* rather than a
+  reconnect. Claude Code ranks the token above the session, so
+  completing the reconnect flow would not change how runs authenticate —
+  the page says so explicitly instead of letting an operator discover it
+  by staying parked.
+- The expiring-soon window is **30 days**, not 7: rotating needs a
+  browser and a subscription login, so the heads-up has to be long enough
+  to schedule the chore.
+- An expiry marked **estimated** was never confirmed by anyone — the CLI
+  does not print one, so it is mint-time plus a year. Such a token can
+  lapse earlier with no warning, which is why the label is shown rather
+  than implied. Entering the date Anthropic showed you replaces the
+  guess.
+
+`authHold` stays mode-independent: it reports that runs are failing right
+now, which is the honest signal regardless of which credential they were
+using. See [KUBERNETES.md §Long-lived setup-token
+mode](https://github.com/guettli/agentloop/blob/main/KUBERNETES.md#long-lived-setup-token-mode-experimental-not-the-recommended-path)
+for storage, worker delivery and how to read the mode out of the logs.
+
 ## Reconnecting Gemini
 
 The `gemini` agent (`gemini --acp`) authenticates with a **Google AI

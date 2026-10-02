@@ -29,6 +29,13 @@ var SecretEnvVars = []string{
 	"BITBUCKET_TOKEN",
 	"FORGE_TOKEN", "FORGE_ADMIN_TOKEN",
 	"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+	// Claude subscription credentials that arrive as environment variables:
+	// an operator-supplied bearer token, and the long-lived `claude
+	// setup-token` output (issue #1352). The agentloop-managed setup-token is
+	// never put in this process's environment, so this entry only catches the
+	// operator-supplied form — the `sk-ant-` tokenPatterns entry below is what
+	// scrubs the managed one if it ever reaches outbound text.
+	"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
 	"OPENAI_API_KEY", "OPENROUTER_API_KEY",
 	"AGENTLOOP_WEBHOOK_SECRET", "AGENTLOOP_TOKEN_ENC_KEY",
 	"CLICKHOUSE_DSN", "CLICKHOUSE_PASSWORD",

@@ -2183,13 +2183,22 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 		// the next run. claude.refreshable is the one that separates "renews
 		// itself" from "needs a human", so key alerts on
 		// expired && !refreshable, not on expired.
+		//
+		// claude.credentialMode rides along on EVERY run, success and failure
+		// alike, because there is now more than one way the fleet can be
+		// authenticated (issue #1352): the subscription OAuth session, an
+		// agentloop-managed long-lived setup-token, or an operator-supplied
+		// environment credential. Without it, a failing run's logs cannot say
+		// which credential it even used — and two credential paths are only
+		// tolerable while that question is answerable after the fact.
 		span.SetAttributes(
 			attribute.Bool("claude.connected", cred.Connected),
 			attribute.Bool("claude.expired", cred.Expired),
 			attribute.Int64("claude.expiresAtRaw", cred.ExpiresAtRaw),
 			attribute.Bool("claude.refreshTokenPresent", cred.RefreshTokenPresent),
 			attribute.Int64("claude.refreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw),
-			attribute.Bool("claude.refreshable", cred.Refreshable))
+			attribute.Bool("claude.refreshable", cred.Refreshable),
+			attribute.String("claude.credentialMode", cred.Mode))
 		slog.InfoContext(ctx, "run outcome",
 			"component", "loop", "issue", issue.Number, "branch", runBranch,
 			"errorKind", runErrorKind, "authIsError", authIsError,
@@ -2198,7 +2207,8 @@ func (r *Runner) finishOne(ctx context.Context, p *config.Prompt, issue forges.I
 			"claudeExpiresAtRaw", cred.ExpiresAtRaw,
 			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
 			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
-			"claudeRefreshable", cred.Refreshable)
+			"claudeRefreshable", cred.Refreshable,
+			"claudeCredentialMode", cred.Mode)
 		// A non-empty errorKind means this run finished as a failure: runErrorKind
 		// is assigned only on the failure branches above, each of which returns
 		// before the success path, so on success it keeps its "" zero value and is
@@ -2802,7 +2812,12 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 	// persisted on the cooldown so the Web UI banner can report the real cause
 	// instead of guessing "expired / revoked / 401" (issue #1163).
 	errMsg := rateLimitAccountRE.ReplaceAllString(authMsg, "")
-	if err := r.setAuthCooldown(until, authHoldDetail(errMsg)); err != nil {
+	// The mode is captured at ARM time and persisted on the cooldown rather
+	// than re-derived when the skip reason is rendered: the mode at arm time is
+	// the one the operator has to act on, and it stays the honest answer even
+	// if someone switched modes since (issue #1352).
+	credMode := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now()).Mode
+	if err := r.setAuthCooldown(until, authHoldDetail(errMsg), credMode); err != nil {
 		return err
 	}
 	if newHold {
@@ -2816,6 +2831,13 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 		// whether a live refreshToken remained — i.e. whether a human was
 		// genuinely required or the fleet could have healed itself. These fields
 		// make the next occurrence answerable from the log alone (issue #1423).
+		//
+		// The remediation is mode-aware. A fleet running on a long-lived
+		// setup-token cannot be fixed by `claude auth login` — that rewrites
+		// .credentials.json, which the token outranks, so the operator would
+		// follow the instruction, see nothing change, and still be parked. Copy
+		// that names a flow the fleet is not using is the same defect #1424
+		// fixed; the mode makes it avoidable.
 		cred := agent.ClaudeCredentialHealth(os.Getenv("HOME"), r.now())
 		slog.ErrorContext(ctx, "FLEET AUTH HOLD ARMED — pausing all dispatch until the Claude subscription is reconnected",
 			"component", "loop", "loop", r.Repo.Name, "cause", errMsg,
@@ -2824,7 +2846,8 @@ func (r *Runner) handleAuthHold(ctx context.Context, p *config.Prompt, issue for
 			"claudeRefreshTokenPresent", cred.RefreshTokenPresent,
 			"claudeRefreshTokenExpiresAtRaw", cred.RefreshTokenExpiresAtRaw,
 			"claudeRefreshable", cred.Refreshable,
-			"remediation", `Reconnect Claude in the AgentLoop UI, or run "claude auth login --claudeai" in the worker HOME`)
+			"claudeCredentialMode", cred.Mode,
+			"remediation", authHoldRemediation(cred.Mode))
 	}
 	_ = lock.Release(r.lockPath(issue.Number))
 	if err := r.Tracker.SetLabels(ctx, issue.Number, withLoopLabel(issue, p.InputLabel)); err != nil {
@@ -6594,6 +6617,16 @@ type cooldownFile struct {
 	// other authentication_failed, so the copy must not either (issue #1163).
 	// Empty on rate-limit cooldowns and on legacy auth files.
 	Detail string `json:"detail,omitempty"`
+
+	// Mode records which Claude credential the fleet was authenticated with
+	// when an auth hold was armed: agent.ClaudeCredentialModeOAuth,
+	// …SetupToken or …OperatorEnv (issue #1352). It is persisted rather than
+	// re-derived at render time so cooldownSkipReason can name the remediation
+	// that actually applies — and so the reason stays truthful if the mode has
+	// changed since the hold armed. Empty on rate-limit cooldowns and on auth
+	// files written before the field existed, which read as OAuth mode (the
+	// only mode that existed then).
+	Mode string `json:"mode,omitempty"`
 }
 
 func (r *Runner) cooldownPath() string {
@@ -6682,9 +6715,9 @@ func cooldownSkipReason(cd cooldownFile) string {
 		if detail == "" {
 			detail = "the Claude subscription is signed out or its token expired"
 		}
-		return fmt.Sprintf("loop parked by a Claude auth hold — %s. Reconnect via the AgentLoop UI "+
-			"(Reconnect Claude) or `claude auth login --claudeai` in the worker HOME; the loop "+
-			"auto-resumes once the token is valid (backstop %s)", detail, until)
+		return fmt.Sprintf("loop parked by a Claude auth hold — %s. %s; the loop "+
+			"auto-resumes once the credential is valid again (backstop %s)",
+			detail, cooldownAuthRemediation(cd.Mode), until)
 	case cd.Message != "" || cd.Scope != "":
 		// A quota cooldown, reached only when Reason != auth. Message can be
 		// empty when the hit was classified by errorKind alone (rateLimitWait
@@ -6702,6 +6735,35 @@ func cooldownSkipReason(cd cooldownFile) string {
 	default:
 		return fmt.Sprintf("loop is in cooldown until %s", until)
 	}
+}
+
+// authHoldRemediation is the operator action that clears a fleet auth hold in
+// credential mode mode, for the one loud log line the hold arms with.
+//
+// Mode-awareness is not cosmetic. In setup-token mode `claude auth login`
+// rewrites .credentials.json, which a live CLAUDE_CODE_OAUTH_TOKEN outranks
+// (Claude Code's documented precedence), so an operator who followed the OAuth
+// copy would complete the whole reconnect flow and remain parked — with no hint
+// why. An unknown/empty mode reads as OAuth: that is what every cooldown
+// written before issue #1352 means.
+func authHoldRemediation(mode string) string {
+	if mode == agent.ClaudeCredentialModeSetupToken {
+		return `Rotate the long-lived Claude setup-token: run "claude setup-token" on a machine with a browser, ` +
+			`then paste the new token into "Reconnect Claude" in the AgentLoop UI`
+	}
+	return `Reconnect Claude in the AgentLoop UI, or run "claude auth login --claudeai" in the worker HOME`
+}
+
+// cooldownAuthRemediation is authHoldRemediation phrased for the per-loop
+// eligibility skip reason the Web UI renders. Same switch, same reason it has
+// to be a switch; the wording differs only because this one appears mid
+// sentence.
+func cooldownAuthRemediation(mode string) string {
+	if mode == agent.ClaudeCredentialModeSetupToken {
+		return "Rotate the long-lived setup-token: run `claude setup-token`, then paste the new token " +
+			"into Reconnect Claude in the AgentLoop UI"
+	}
+	return "Reconnect via the AgentLoop UI (Reconnect Claude) or `claude auth login --claudeai` in the worker HOME"
 }
 
 // authHoldReleased reports whether the auth hold recorded in cd is over: the
@@ -6751,12 +6813,15 @@ func (r *Runner) setRateLimitCooldown(until time.Time, scope, message string) er
 // reconnect bypasses the hold, the credentials on disk here are provably
 // unchanged since the run began, ensuring the recorded fingerprint accurately
 // reflects the credential that actually failed.
-func (r *Runner) setAuthCooldown(until time.Time, detail string) error {
+// mode is the credential mode observed when the hold armed, carried so the
+// skip reason can name the remediation that applies (issue #1352).
+func (r *Runner) setAuthCooldown(until time.Time, detail, mode string) error {
 	return r.writeCooldown(cooldownFile{
 		Until:  until,
 		Reason: cooldownReasonAuth,
 		Creds:  agent.CredentialsFingerprint(os.Getenv("HOME")),
 		Detail: detail,
+		Mode:   mode,
 	})
 }
 
