@@ -465,6 +465,12 @@
       {#if loopLabel}<span class="badge accent">{loopLabel}</span>{/if}
       {#if isUrgent}<span class="badge amber">Urgent</span>{/if}
       {#if isNeedSupervisor}<span class="badge red" title="Escalated to a supervisor; the loop is paused until this label is removed">NeedSupervisor</span>{/if}
+      <!-- Issue #1413: the plan block stored on this issue does not validate
+           (empty, or leaked raw tool-call markup). The title carries the
+           detector's reason so the reader knows whether to re-run the plan
+           prompt; re-running stays the existing deliberate flow, so there is
+           no action button here. -->
+      {#if iv.planDefect}<span class="badge amber" title={iv.planDefect}>Plan malformed</span>{/if}
       {#if running}<span class="badge accent">agent running</span>{/if}
       {#if !closed}
         <button

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/guettli/agentloop/internal/agent"
+	"github.com/guettli/agentloop/internal/config"
 	"github.com/guettli/agentloop/internal/lock"
 	"github.com/guettli/agentloop/internal/loop"
 	"github.com/guettli/agentloop/internal/meta"
@@ -2068,5 +2069,86 @@ func TestWaitingForYou_ExcludesNonGreenCodePR(t *testing.T) {
 	}
 	if view.Total != 3 {
 		t.Errorf("Total = %d, want 3", view.Total)
+	}
+}
+
+// TestReadIssueSurfacesPlanDefect verifies the display-only "Plan malformed"
+// signal (issue #1413): an issue whose plan block was stored broken — leaked
+// tool-call markup, or no block at all — reports a reason, while a healthy plan
+// and a plan that merely *discusses* the markup report none. Issues that have
+// not published a plan yet are ignored, so a fresh `loop/plan` ticket does not
+// warn about a block it was never supposed to have.
+func TestReadIssueSurfacesPlanDefect(t *testing.T) {
+	loopDir := t.TempDir()
+	dataDir := t.TempDir()
+	bodyUpdatingPlanLoop(t, loopDir, "demo")
+
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	for n := range 5 {
+		metaDir := filepath.Join(dataDir, "demo", "issues", strconv.Itoa(n+1)+MetaSuffix)
+		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bodies := map[int]string{
+		// 1: the #1405 shape — the whole block is leaked framing.
+		1: "<!-- agentloop:plan -->\n<parameter=file_path>x.go</parameter>\n</tool_call>\n<!-- /agentloop:plan -->\n",
+		// 2: plan-done with no managed block at all (the second #1413 hole).
+		2: "Just the issue text, no plan block.\n",
+		// 3: a healthy plan.
+		3: "<!-- agentloop:plan -->\n## Plan\n\n1. Do the thing.\n<!-- /agentloop:plan -->\n",
+		// 4: a plan that discusses the tokens — must not warn.
+		4: "<!-- agentloop:plan -->\n## Plan\n\nReject `</tool_call>` in the output.\n<!-- /agentloop:plan -->\n",
+		// 5: not past the plan stage yet, so a missing block is expected.
+		5: "No plan yet.\n",
+	}
+	labelsFor := map[int][]string{
+		1: {"loop/plan-done"},
+		2: {"loop/plan-done"},
+		3: {"loop/plan-done"},
+		4: {"loop/plan-done"},
+		5: {"loop/plan"},
+	}
+	d := NewData(storeFromDir(t, loopDir), dataDir)
+	d.IssueMirror = func(_ string, n int) ([]string, string, string, string, bool) {
+		return labelsFor[n], bodies[n], "t", "open", true
+	}
+
+	issues, _, err := d.IssuesWindow("demo", 0, 50, now, IssueFilter{})
+	if err != nil {
+		t.Fatalf("IssuesWindow: %v", err)
+	}
+	byNum := map[int]IssueView{}
+	for _, iv := range issues {
+		byNum[iv.Number] = iv
+	}
+	if got := byNum[1].PlanDefect; !strings.Contains(got, "leaked raw tool-call markup") {
+		t.Errorf("issue 1 PlanDefect = %q, want it to name the leak", got)
+	}
+	if got := byNum[2].PlanDefect; got != "no plan block was stored" {
+		t.Errorf("issue 2 PlanDefect = %q, want %q", got, "no plan block was stored")
+	}
+	if got := byNum[3].PlanDefect; got != "" {
+		t.Errorf("issue 3 (healthy plan) PlanDefect = %q, want empty", got)
+	}
+	if got := byNum[4].PlanDefect; got != "" {
+		t.Errorf("issue 4 (plan discussing the markup) PlanDefect = %q, want empty", got)
+	}
+	if got := byNum[5].PlanDefect; got != "" {
+		t.Errorf("issue 5 (still at loop/plan) PlanDefect = %q, want empty", got)
+	}
+}
+
+// TestPlanBlockDefectWithoutMirror pins the no-forge-mirror case: an empty body
+// means the mirror has not seen the issue (e.g. `agentloop serve`), not that the
+// plan vanished, so nothing is reported. Without this guard every plan-done
+// issue would carry a false "no plan block was stored" warning.
+func TestPlanBlockDefectWithoutMirror(t *testing.T) {
+	repo := &config.Repo{Prompts: []*config.Prompt{{
+		Name: "plan", InputLabel: "loop/plan", OutputLabel: "loop/plan-done", UpdateIssueBody: true,
+	}}}
+	if got := planBlockDefect(repo, []string{"loop/plan-done"}, ""); got != "" {
+		t.Errorf("planBlockDefect with no mirrored body = %q, want empty", got)
 	}
 }

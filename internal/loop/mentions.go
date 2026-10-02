@@ -524,7 +524,22 @@ func (r *Runner) finalizeAnswerRun(ctx context.Context, n int) error {
 		return nil
 	}
 	res, err := agent.ReadResult(runDir)
-	if err != nil || !res.Success || strings.TrimSpace(res.Text) == "" {
+	// A reply that is the model's tool-call framing emitted as prose is not an
+	// answer (issue #1413): posting it would hand the asker raw markup under
+	// agentloop's own name. Treat it as unusable output — the bounded retry below
+	// applies unchanged, and once the budget is spent dispatchAnswer posts the
+	// "I've tried N times" note, so the rejection reaches the human instead of
+	// becoming silence — but log the detector's reason per attempt so it is
+	// greppable in otelhouse.
+	leaked := ""
+	if err == nil && res.Success {
+		leaked = leakedToolMarkup(res.Text)
+	}
+	if leaked != "" {
+		slog.ErrorContext(ctx, "mention reply rejected", "component", "mentions",
+			"issue", n, "reason", leakedMarkupReason(leaked))
+	}
+	if err != nil || !res.Success || strings.TrimSpace(res.Text) == "" || leaked != "" {
 		// Transient failure: leave the attempt counter as-is so the next
 		// scanMentions dispatches again. The counter caps retries so a
 		// persistently failing mention cannot loop forever.

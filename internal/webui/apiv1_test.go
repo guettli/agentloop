@@ -395,6 +395,19 @@ func TestToAPIIssueViewOpenQuestions(t *testing.T) {
 	}
 }
 
+// TestToAPIIssueViewPlanDefect asserts the plan-defect reason (issue #1413) is
+// carried across the apiv1 boundary verbatim — the SPA shows it as the "Plan
+// malformed" chip's tooltip, so the detector's wording is what the human reads.
+func TestToAPIIssueViewPlanDefect(t *testing.T) {
+	const why = "the final message leaked raw tool-call markup (`</tool_call>`)"
+	if got := toAPIIssueView(IssueView{PlanDefect: why}, "", nil); got.PlanDefect != why {
+		t.Errorf("PlanDefect = %q, want %q", got.PlanDefect, why)
+	}
+	if got := toAPIIssueView(IssueView{}, "", nil); got.PlanDefect != "" {
+		t.Errorf("a healthy plan must map to an empty PlanDefect, got %q", got.PlanDefect)
+	}
+}
+
 // TestToAPIIssueViewHasPlanDiff asserts the HasPlanDiff flag (issue #1042) is
 // carried across the apiv1 boundary so the SPA can hide the "Plan diff" link
 // when there is no earlier revision to diff against.
