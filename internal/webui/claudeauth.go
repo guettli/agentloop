@@ -78,10 +78,24 @@ const claudeAuthExpiringSoonWindow = 7 * 24 * time.Hour
 
 // authorizeURLRE matches the OAuth authorize URL the login flow prints.
 // The host/path drift between Claude Code versions (claude.ai/oauth →
-// claude.com/cai/oauth), so we key on the stable `oauth/authorize` segment and
-// stop at the first whitespace, ESC (ANSI) or quote so trailing terminal
-// styling never bleeds into the captured URL.
-var authorizeURLRE = regexp.MustCompile(`https://[^\s\x1b"']*oauth/authorize[^\s\x1b"']*`)
+// claude.com/cai/oauth), so we key on the stable `oauth/authorize` segment.
+//
+// The character class excludes every C0 control byte and space, not just
+// whitespace/ESC/quotes, because the real binary prints the URL as an OSC-8
+// terminal hyperlink and the one byte separating its two copies is BEL. Verified
+// by capturing the raw pty output of `claude auth login --claudeai` on
+// claude-code 2.1.281 (the worker image's version) and 2.1.287:
+//
+//	\x1b]8;;<URL>\a<URL>\x1b]8;;\a
+//
+// The hyperlink's parameter and its visible text are the SAME url, so a class
+// that stops only at ESC matched straight through the BEL and returned 931
+// characters — two URLs joined by \a, with the second one swallowed into the
+// first's `state` parameter. That is not the URL the CLI printed, and it is what
+// the status endpoint handed the operator to click. Excluding \x00-\x20 stops the
+// match at the BEL and yields the single 465-character URL. No URL can contain a
+// control byte, so this cannot truncate a legitimate one.
+var authorizeURLRE = regexp.MustCompile(`https://[^\x00-\x20"']*oauth/authorize[^\x00-\x20"']*`)
 
 // claudeAuth manages the single in-flight `claude auth login` reconnect
 // session. The zero value is not usable; call newClaudeAuth.

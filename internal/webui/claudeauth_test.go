@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,14 @@ func writeFakeClaude(t *testing.T, home string, expiresAtMs int64, wantCode stri
 	body := fmt.Sprintf(`#!/bin/sh
 echo "Welcome to Claude Code"
 echo "Browser didn't open? Use the url below to sign in (c to copy)"
-echo "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&code_challenge=xyz&state=st"
+# The real binary prints the URL as an OSC-8 terminal hyperlink, whose
+# parameter and visible text are the SAME url with only a BEL between them:
+#   ESC ] 8 ; ; <url> BEL <url> ESC ] 8 ; ; BEL
+# Reproduced verbatim (captured from claude-code 2.1.281 and 2.1.287) because a
+# fixture that echoes a bare URL cannot tell a correct scrape from one that runs
+# the two copies together — which is exactly the bug the plain echo hid.
+url="https://claude.com/cai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&code_challenge=xyz&state=st"
+printf '\033]8;;%%s\a%%s\033]8;;\a\n' "$url" "$url"
 while true; do
   printf "Paste code here if prompted > "
   read code
@@ -84,8 +92,14 @@ func TestClaudeAuthReconnectHappyPath(t *testing.T) {
 	if want := "oauth/authorize"; !contains(url, want) {
 		t.Fatalf("authorize URL %q missing %q", url, want)
 	}
-	if contains(url, "\n") || contains(url, "\x1b") {
+	if contains(url, "\n") || contains(url, "\x1b") || contains(url, "\a") {
 		t.Fatalf("authorize URL not clean: %q", url)
+	}
+	// Exactly one URL. The binary emits it twice inside an OSC-8 hyperlink, so a
+	// scrape that does not stop at the BEL between the copies hands the operator
+	// a link whose `state` parameter has a second whole URL glued onto it.
+	if n := strings.Count(url, "https://"); n != 1 {
+		t.Fatalf("authorize URL carries %d URLs, want 1: %q", n, url)
 	}
 
 	st, err := c.SubmitCode("goodcode")
@@ -335,6 +349,58 @@ func TestResolveBinFromNpxCache(t *testing.T) {
 	}
 	if got != bin {
 		t.Fatalf("resolveBin = %q, want %q", got, bin)
+	}
+}
+
+// TestAuthorizeURLScrapeStopsAtTheOSC8BEL pins the scrape against the bytes the
+// real binary emits.
+//
+// Both flows print the authorize URL as an OSC-8 terminal hyperlink, and the
+// hyperlink's parameter and its visible text are the same URL with a single BEL
+// between them. The previous character class stopped only at whitespace, ESC and
+// quotes, so it matched straight through that BEL and returned both copies joined
+// — the second URL ending up inside the first one's `state` parameter. The flow
+// then handed that to the SPA as the link for the operator to click.
+//
+// The two inputs below are verbatim captures of the raw pty output, `auth login
+// --claudeai` on claude-code 2.1.281 (the worker image's version) and
+// `setup-token` on 2.1.287; the latter carries an `id=` parameter on the OSC-8
+// introducer where the former has none, so both introducer forms are covered.
+func TestAuthorizeURLScrapeStopsAtTheOSC8BEL(t *testing.T) {
+	const loginURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e" +
+		"&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback" +
+		"&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code" +
+		"+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins" +
+		"&code_challenge=WgwB8UUa8noBTqpr8kUL5o0Li64zrUVdKYcjIgIC578&code_challenge_method=S256" +
+		"&state=JNJrJbjL52uEdhRk45gO4YXAdd15iXf9x4HB2vXX02A"
+	const mintURL = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e" +
+		"&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback" +
+		"&scope=user%3Ainference" +
+		"&code_challenge=zmgu6MCKz50zugYEfawcw1PA67_Hb_yHFyovuTbmFG4&code_challenge_method=S256" +
+		"&state=5S_UqPG2WbIZvop9OVv6V4Oc6KJo9773301UOtV4oZ0"
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "auth login hyperlink without an id parameter",
+			raw:  "below\x1b[35Gto\x1b[44Gsign\r\r\n\x1b]8;;" + loginURL + "\a" + loginURL + "\x1b]8;;\a\r\r\n",
+			want: loginURL,
+		},
+		{
+			name: "setup-token hyperlink with an id parameter",
+			raw:  "copy)\r\r\n\r\r\n\x1b]8;id=1hy9w6b;" + mintURL + "\a" + mintURL + "\x1b]8;;\a\r\r\n",
+			want: mintURL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(authorizeURLRE.Find([]byte(tc.raw)))
+			if got != tc.want {
+				t.Fatalf("scraped URL\n got %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }
 
