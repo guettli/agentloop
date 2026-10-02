@@ -8,8 +8,20 @@
   // A softer yellow variant renders when the token is still valid but only a
   // few days from expiry (issue #966) so operators can re-auth at a
   // convenient time instead of waking up to a stalled queue.
+  //
+  // The copy is mode-aware (issue #1352). A fleet on the long-lived
+  // setup-token cannot be fixed by the reconnect flow — that rewrites
+  // .credentials.json, which a live CLAUDE_CODE_OAUTH_TOKEN outranks — so
+  // naming "Reconnect" there would send the operator through steps that
+  // provably cannot clear the hold, the same defect #1424 fixed.
   import { links, route } from "./router";
-  import { claudeAuthState, needsReconnect } from "./claudeAuth.svelte";
+  import {
+    claudeAuthState,
+    needsReconnect,
+    isSetupTokenMode,
+    fixActionLabel,
+    expiryIsEstimated,
+  } from "./claudeAuth.svelte";
 
   const needsAction = $derived(needsReconnect(claudeAuthState.status));
   const expiringSoon = $derived(
@@ -87,16 +99,25 @@
     return parts.length > 0 ? parts.join(" ") : "less than a minute";
   }
 
+  const setupToken = $derived(isSetupTokenMode(claudeAuthState.status));
+  const estimated = $derived(expiryIsEstimated(claudeAuthState.status));
+
   const headline = $derived(
     expiringSoon
-      ? "Claude authentication expires soon"
+      ? setupToken
+        ? "Claude setup-token expires soon"
+        : "Claude authentication expires soon"
       : rejected
         ? "Claude authentication is being rejected"
         : expired
-          ? "Claude authentication expired"
+          ? setupToken
+            ? "Claude setup-token expired"
+            : "Claude authentication expired"
           : "Claude authentication not connected",
   );
-  const linkLabel = $derived(expiringSoon ? "Reconnect now →" : "Reconnect Claude →");
+  const linkLabel = $derived(
+    expiringSoon && !setupToken ? "Reconnect now →" : fixActionLabel(claudeAuthState.status),
+  );
 </script>
 
 {#if show}
@@ -108,16 +129,30 @@
   >
     <strong>{headline}</strong>
     {#if expiringSoon}
-      — the stored token expires {expiryText}.
-      Reconnect at a convenient time to avoid a stalled queue.
+      — the stored token expires {expiryText}{estimated
+        ? " (estimated — nobody recorded the real date, so it may lapse sooner)"
+        : ""}.
+      {#if setupToken}
+        Rotate it at a convenient time to avoid a stalled queue.
+      {:else}
+        Reconnect at a convenient time to avoid a stalled queue.
+      {/if}
     {:else if rejected}
       — {heldLoops.length > 0
         ? `runs on ${heldLoops.join(", ")} are failing to authenticate`
-        : "agent runs are failing to authenticate"}. Reconnecting will issue a
-      fresh token.
+        : "agent runs are failing to authenticate"}.
+      {#if setupToken}
+        Rotating the long-lived token will replace the credential they are
+        failing on.
+      {:else}
+        Reconnecting will issue a fresh token.
+      {/if}
       {#if authHoldError}
         Last error: <code>{authHoldError}</code>.
       {/if}
+    {:else if setupToken}
+      — agent runs cannot reach the Claude API until the long-lived token is
+      rotated.
     {:else}
       — agent runs cannot reach the Claude API until you reconnect.
     {/if}
